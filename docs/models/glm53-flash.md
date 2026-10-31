@@ -207,11 +207,11 @@ differ at near-tie tokens, because ggml's S > 1 kernels round differently from S
 
 Per-position acceptance is `accepted/judged` (the `[MTP-GRAPH-POS]` log line); deeper drafts are not judged after a
 rejection, so `accepted/drafted` understates quality. Rebuilding the draft's K/V rows from true hiddens
-(`ZEROMOE_GLM_MTP_REBUILD_ROWS=1`) did not change acceptance and is off.
+made no difference to acceptance, so the draft keeps the rows it computed while drafting (the A/B switch was removed).
 
 The MTP GGUF is a separate file (`glm5-next`, block 45); the architecture alias `glm5next`/`glm5-next` is accepted.
 The 3090 whole-layer recipe leaves ~1 GiB free and the graph declines: use the offload-pool profile with
-`ZEROMOE_GLM5NEXT_GPU1_HOT_GIB` lowered so the draft fits on the 5060 Ti (`build_mtp_results/2026-10-31-glm53flash-graphmtp/`).
+`graph_gpu1_hot_gib` lowered so the draft fits on the 5060 Ti (`build_mtp_results/2026-10-31-glm53flash-graphmtp/`).
 
 ### DFlash2 config
 
