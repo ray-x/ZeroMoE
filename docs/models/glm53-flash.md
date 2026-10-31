@@ -223,7 +223,18 @@ by +1 with the real config is slightly worse (3.1 vs 3.25 tokens per cycle, 192 
 
 ### Speed
 
-Acceptance is not the limit. In the offload-pool profile ~80% of routed experts are cold on the CPU, so a window pass costs
-roughly linearly in tokens (S = 2: 2.0x, S = 4: ~3.5x of one decode step), and speculation cannot beat plain decode there
-(plain 9.5 tok/s; MTP window 4.2-5.8 tok/s). Speed-up needs a placement where most experts are device-resident, or a
-window pass whose CPU lane is overlapped.
+Measured on this box (AJ IQ2_XXS, offload pool, 3090 + 5060 Ti, 96 greedy tokens, palindrome prompt, quiet box; results in
+`build_mtp_results/2026-10-31-glm53flash-graphmtp/hot_ab/`): plain decode 77-81 ms/token (12.3-13.0 tok/s steady) with
+`graph_gpu1_hot_gib` of 6, 8, 14.2 alike; the hot-set size on the 5060 Ti does not move it.
+
+MTP, k = 3, window verification: one S = 4 pass takes 262 ms with the CPU lane (298 ms before the lane was enabled for
+windows; `bg.lane_multi_token`) and yields 2.6 tokens per cycle, so about 100 ms/token: slower than plain decode (6.8-7.9 vs
+8.2-10.4 tok/s decode wall). The CPU lane computes the cold experts of the layer while the GPU works, and its work grows
+linearly with the window: 50 ms per token for S = 1, 200 ms for S = 4, because consecutive tokens route to almost disjoint
+experts (about 80% of routed experts are cold here). The window therefore costs T(4)/T(1) ~ 3.3, above the 2.6 tokens it
+yields. Qwen3.8's 2x comes from a small cold fraction (13,000 hot experts, CPU half 13 ms of a 34 ms window, see
+`docs/design/mtp-graph-generic.md`).
+
+Acceptance (the draft) is therefore not the limit on this placement; the cold-expert CPU time per distinct expert is. A
+speed-up needs fewer cold experts per token (more resident experts, so a smaller quant or more VRAM), a faster CPU expert
+kernel, or sharing expert reads across the tokens of a window.

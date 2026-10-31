@@ -24,6 +24,7 @@ struct EarlyReadyGraphBuildSpec {
   int topk = 0;
   bool decode = false;
   int n_tokens = 0;
+  bool multi_token = false;  // the model's decode window (S > 1) may use a lane
   float swiglu_clamp = 0.0f;
   bool swiglu_clamp_fused = false;
   const char *name_prefix = "moe";
@@ -37,7 +38,7 @@ struct EarlyReadyGraphBuildSpec {
 
 inline std::unique_ptr<EarlyReadyLane> build_early_ready_graph_lane(
     const EarlyReadyGraphBuildSpec &s) {
-  if (!s.decode || s.n_tokens != 1 || !s.sched || !s.cuda || !s.cpu ||
+  if (!s.decode || s.n_tokens < 1 || (s.n_tokens != 1 && !s.multi_token) || !s.sched || !s.cuda || !s.cpu ||
       !s.ctx || !s.graph || s.device < 0 || s.layer < 0 || s.d_model <= 0 ||
       s.topk <= 0 || !s.input || !s.route_ids || !s.route_weights ||
       !s.cold_remap || !s.cold_mask || !s.cold_weights.valid() ||
@@ -59,8 +60,10 @@ inline std::unique_ptr<EarlyReadyLane> build_early_ready_graph_lane(
   lane->swiglu_clamp = s.swiglu_clamp;
   lane->swiglu_clamp_fused = s.swiglu_clamp_fused;
   const auto host_table = [&](ggml_tensor *src) -> ggml_tensor * {
+    // The lane looks the table up with flattened ids, so it keeps one [1, n_experts, 1]
+    // slice; a window's per-token slices of the route tables are identical.
     ggml_tensor *t = ggml_new_tensor_3d(s.ctx, src->type, src->ne[0],
-                                         src->ne[1], src->ne[2]);
+                                         src->ne[1], 1);
     if (!t) return nullptr;
     ggml_backend_buffer_t buf =
         ggml_backend_alloc_buffer(s.cpu, ggml_nbytes(t));
@@ -78,7 +81,7 @@ inline std::unique_ptr<EarlyReadyLane> build_early_ready_graph_lane(
   ggml_tensor *mask = host_table(s.cold_mask);
   if (!remap || !mask ||
       !lane->prepare(s.cpu, s.device, s.d_model, s.topk, s.cold_weights,
-                     remap, mask))
+                     remap, mask, s.n_tokens))
     return nullptr;
   lane->trace_layer = s.layer;
 

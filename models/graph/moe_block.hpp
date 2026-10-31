@@ -41,6 +41,7 @@ struct MoEBlockGraph {
   int device = -1;
   bool decode = false;
   int n_tokens = 0;
+  bool lane_multi_token = false;  // decode windows of S > 1 tokens may build a CPU lane
   const char *name_prefix = "moe";
   // Prefill only: keep the weighted per-branch sum on this backend so the
   // [D, topk, S] tensor never crosses GPUs through the host.
@@ -149,7 +150,8 @@ inline MoEBlockResult build_moe_block(const MoEBlockSpec &spec,
         .sched = bg.sched, .cuda = bg.cuda, .cpu = bg.cpu, .ctx = ctx,
         .graph = bg.graph, .device = bg.device, .layer = bl.layer,
         .d_model = spec.d_model, .topk = spec.topk, .decode = bg.decode,
-        .n_tokens = bg.n_tokens, .swiglu_clamp = bl.swiglu_clamp,
+        .n_tokens = bg.n_tokens, .multi_token = bg.lane_multi_token,
+        .swiglu_clamp = bl.swiglu_clamp,
         .swiglu_clamp_fused = bl.swiglu_clamp_fused,
         .name_prefix = bg.name_prefix, .input = bl.input,
         .route_ids = bl.route_ids, .route_weights = bl.route_weights,

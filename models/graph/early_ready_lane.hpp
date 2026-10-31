@@ -327,10 +327,10 @@ struct EarlyReadyLane {
     for (int e = 0; e < n_experts; ++e)
       cold_mask[e] = static_cast<const float *>(mask->data)[e] != 0.0f;
     // Conservative admission for metadata, pins and small FFN intermediates.
-    const size_t reserve = 2 * 1024 * 1024;
+    const size_t reserve = size_t(2 * 1024 * 1024) * n_tok;  // scratch and output grow with the window
     if (!MemoryGuard::try_reserve_host_bytes(reserve)) {
-      LOG_ERROR("[EARLY-READY-PREPARE] layer=%d failed host reservation; "
-                "fused_builder=%d\n", trace_layer,
+      LOG_ERROR("[EARLY-READY-PREPARE] layer=%d n_tok=%d failed host reservation; "
+                "fused_builder=%d\n", trace_layer, n_tok,
                 fused_builder_requested ? 1 : 0);
       return false;
     }
@@ -419,10 +419,10 @@ struct EarlyReadyLane {
         (scratch || fused_builder_used) &&
         meta + pin_bytes + scratch_bytes <= reservation;
     if (!prepared)
-      LOG_ERROR("[EARLY-READY-PREPARE] layer=%d fused_requested=%d "
+      LOG_ERROR("[EARLY-READY-PREPARE] layer=%d n_tok=%d fused_requested=%d "
                 "fused_used=%d scratch=%zu metadata=%zu pinned=%zu "
                 "reserved=%zu\n",
-                trace_layer, fused_builder_requested ? 1 : 0,
+                trace_layer, n_tok, fused_builder_requested ? 1 : 0,
                 fused_builder_used ? 1 : 0, scratch_bytes, meta, pin_bytes,
                 reservation);
     return prepared;

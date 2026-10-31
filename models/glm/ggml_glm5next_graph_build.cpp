@@ -430,6 +430,7 @@ ggml_tensor *build_ffn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
     bg.device = g.device;
     bg.decode = g.decode_mode;
     bg.n_tokens = g.S;
+    bg.lane_multi_token = true;
     bg.name_prefix = "glm5next";
     bg.pin_prefill_branch_sums = true;
     zeromoe::graph::MoEBlockLayer &bl = plan.layer;
