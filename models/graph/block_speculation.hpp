@@ -138,37 +138,30 @@ inline bool speculate_block(SpecTarget &target, BlockDraft &draft, const SpecCon
     }
     stats.drafted += drafts.size();
 
-    // Target steps y, d1..dk, stopping at the first rejected draft.
-    std::vector<float> wides(size_t(k + 1) * W), logits(V);
+    // Judge the distribution after y, d1..dj: draft d_{j+1} (j < k) or the bonus token (j == k).
+    std::vector<float> wides(size_t(k + 1) * W);
     int accepted = 0, correction = -1;
     bool rejected = false;
-    for (int j = 0; j <= k && !rejected; ++j) {
-      const int token = j == 0 ? seq.back() : drafts[size_t(j - 1)];
-      ++stats.target_steps;
-      if (!target.step(token, pos + j, std::span<float>(wides.data() + size_t(j) * W, W), logits,
-                       error))
-        return false;
+    const auto judge = [&](int j, std::span<const float> logits) {
       std::vector<int> context = seq;
       context.insert(context.end(), drafts.begin(), drafts.begin() + j);
-      if (j == k) {  // bonus token after the whole block
-        if (!select_token(logits, context, correction)) return false;
-        break;
-      }
+      if (j == k) return select_token(logits, context, correction);  // bonus token after the whole block
       const int d = drafts[size_t(j)];
+      ++stats.judged_at[size_t(std::min(j, 15))];
       if (greedy_mode) {
         int target_token = -1;
         if (!greedy(logits, context, target_token) || target_token < 0 || size_t(target_token) >= V) {
           error = "greedy selector failed on target logits";
           return false;
         }
-        if (target_token == d) { ++accepted; continue; }
+        if (target_token == d) { ++accepted; ++stats.accepted_at[size_t(std::min(j, 15))]; return true; }
         correction = target_token;
         rejected = true;
-        continue;
+        return true;
       }
       std::vector<float> p;
       if (!make_probs(logits, context, p)) return false;
-      if (uniform(rng) <= p[size_t(d)]) { ++accepted; continue; }
+      if (uniform(rng) <= p[size_t(d)]) { ++accepted; ++stats.accepted_at[size_t(std::min(j, 15))]; return true; }
       p[size_t(d)] = 0.0f;
       double sum = 0.0;
       for (float v : p) sum += v;
@@ -176,6 +169,36 @@ inline bool speculate_block(SpecTarget &target, BlockDraft &draft, const SpecCon
         for (float &v : p) v = static_cast<float>(v / sum);
       correction = detail::sample_probs(p, rng);
       rejected = true;
+      return true;
+    };
+
+    const bool batched = cfg.batch_verify && k >= 1 && target.supports_batch() &&
+                         target.supports_prefix_commit();
+    if (batched) {
+      // One pass over y, d1..dk, then judge; the target keeps only the accepted prefix.
+      std::vector<int> tokens;
+      tokens.push_back(seq.back());
+      tokens.insert(tokens.end(), drafts.begin(), drafts.end());
+      std::vector<float> plogits(size_t(k + 1) * V);
+      ++stats.target_batches;
+      stats.target_batch_tokens += tokens.size();
+      if (!target.step_batch(tokens, pos, wides, plogits, error)) return false;
+      for (int j = 0; j <= k && !rejected; ++j)
+        if (!judge(j, std::span<const float>(plogits.data() + size_t(j) * V, V))) return false;
+      if (correction < 0) { error = "correction distribution has no mass"; return false; }
+      if (!target.commit_prefix(accepted + 1, error)) return false;
+      if (accepted < k) ++stats.restores;
+    } else {
+      // Stepwise: the live state already stands after the accepted prefix, nothing to restore.
+      std::vector<float> logits(V);
+      for (int j = 0; j <= k && !rejected; ++j) {
+        const int token = j == 0 ? seq.back() : drafts[size_t(j - 1)];
+        ++stats.target_steps;
+        if (!target.step(token, pos + j, std::span<float>(wides.data() + size_t(j) * W, W), logits,
+                         error))
+          return false;
+        if (!judge(j, logits)) return false;
+      }
     }
     if (correction < 0) { error = "correction distribution has no mass"; return false; }
     stats.accepted += accepted;

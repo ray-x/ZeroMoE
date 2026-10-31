@@ -79,6 +79,17 @@ void glm5next_nextn_release();
 // Pipelined cluster decode: the next decode step may compute position `pos` again (a speculative pass at `pos`
 // used a token that was not kept; its KV row is overwritten). false when no decode graph is past `pos`.
 bool glm5next_full_graph_decode_rewind(StreamingEngine &engine, int pos);
+// Multi-token decode ("window") pass for speculative verification: `window` tokens per pass at
+// consecutive positions over the device state of the one-token decode graph. The pass leaves the
+// live KDA state untouched and returns one row per token (output hidden [window x D], logits
+// [window x V], and the drafter feature rows [window x taps*D] when taps are configured); the
+// caller then commits how many leading tokens were accepted. Attention is dense: needs
+// pos_base + window <= the indexer top_k. A window graph and the one-token graph replace each other.
+bool glm5next_full_graph_window_prepare(StreamingEngine &engine, int pos_base, int window);
+bool glm5next_full_graph_window_run(StreamingEngine &engine, int pos_base, int window,
+                                    float *hidden_rows, float *logits_rows, float *feature_rows);
+// Make the state after the first m (1..window) tokens of the last window pass the live state.
+bool glm5next_full_graph_window_commit(StreamingEngine &engine, int pos_base, int m);
 
 // Release scheduler buffers before the shared CUDA backend is torn down.
 void glm5next_full_graph_shutdown();

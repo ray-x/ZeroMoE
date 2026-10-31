@@ -481,6 +481,11 @@ bool glm5next_full_graph_decode_run(StreamingEngine &, float *, int,
                                     const int *) {
   return false;
 }
+bool glm5next_full_graph_window_prepare(StreamingEngine &, int, int) { return false; }
+bool glm5next_full_graph_window_run(StreamingEngine &, int, int, float *, float *, float *) {
+  return false;
+}
+bool glm5next_full_graph_window_commit(StreamingEngine &, int, int) { return false; }
 void glm5next_full_graph_shutdown() {}
 
 #endif

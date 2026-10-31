@@ -37,11 +37,32 @@ uint32_t advance(uint32_t h, int token, int position) {
   return mix(h, uint32_t(token), uint32_t(position)) & 0xFFFFFF;
 }
 
+bool g_batched = false;
+
 struct FakeTarget : SpecTarget {
   size_t V;
   uint32_t h = 12345;
-  int steps = 0;
+  int steps = 0, batches = 0;
+  std::vector<uint32_t> window_states;
   explicit FakeTarget(size_t vocab) : V(vocab) {}
+  bool supports_batch() const override { return g_batched; }
+  bool supports_prefix_commit() const override { return g_batched; }
+  bool step_batch(std::span<const int> tokens, int position, std::span<float> wide,
+                  std::span<float> logits, std::string &error) override {
+    ++batches;
+    window_states.clear();
+    for (size_t i = 0; i < tokens.size(); ++i) {
+      if (!step(tokens[i], position + int(i), wide.subspan(i * W, W), logits.subspan(i * V, V), error))
+        return false;
+      window_states.push_back(h);
+    }
+    return true;
+  }
+  bool commit_prefix(int m, std::string &error) override {
+    if (m < 1 || m > int(window_states.size())) { error = "bad prefix"; return false; }
+    h = window_states[size_t(m - 1)];
+    return true;
+  }
   bool step(int token, int position, std::span<float> wide, std::span<float> logits,
             std::string &) override {
     ++steps;
@@ -163,9 +184,11 @@ bool run(size_t V, int max_draft, int wrong_every, int max_new, int eos, bool us
 
 int main() {
   const size_t V = 64;
+  for (bool batched : {false, true})
   for (int k : {1, 3, 7})
     for (int wrong : {0, 2, 3, 5})
       for (bool sel : {true, false}) {
+        g_batched = batched;
         std::vector<int> got;
         SpecStats stats;
         bool bad = false;
@@ -173,10 +196,12 @@ int main() {
         CHECK(!bad);
         CHECK(got == plain_decode(V, {5, 9, 2, 11}, 40, -1));
         CHECK(stats.emitted == 40);
-        // Stepwise verification: never more target steps than emitted tokens.
-        CHECK(stats.target_steps <= stats.emitted);
+        // Stepwise verification never takes more target steps than emitted tokens; a batched pass
+        // takes at most one pass per cycle.
+        CHECK(batched ? stats.target_batches <= stats.cycles : stats.target_steps <= stats.emitted);
         if (wrong == 0) CHECK(stats.accepted == stats.drafted);
       }
+  g_batched = false;
   {  // EOS inside an accepted block ends generation at the same token as plain decoding
     const auto full = plain_decode(V, {5, 9, 2, 11}, 40, -1);
     const int eos = full[5];

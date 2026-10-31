@@ -12,8 +12,9 @@
 
 using namespace glm5next_graph;
 
-bool glm5next_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
-                                        const int *) {
+// `window` > 1 builds the multi-token decode pass used to verify speculative drafts: `window` tokens per
+// pass over the same device state, dense attention, and the KDA state kept after every token.
+static bool decode_prepare_impl(StreamingEngine &engine, int pos_base, int window) {
   const auto prepare_start = std::chrono::steady_clock::now();
   // A cluster node keeps the graph and drafts with the NextN graph; graph-native MTP runs the trunk on the graph.
   if (!graph_enabled_for(engine) ||
@@ -30,8 +31,10 @@ bool glm5next_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
     return false;
   const int capacity = static_cast<int>(rounded_capacity);
 
+  if (pos_base + window > capacity)
+    return false;
   if (g_graph && g_graph->ready && g_graph->engine == &engine &&
-      g_graph->decode_mode && g_graph->kv_capacity >= pos_base + 1 &&
+      g_graph->decode_mode && g_graph->S == window && g_graph->kv_capacity >= pos_base + window &&
       g_graph->decode_last_pos + 1 == pos_base &&
       (!g_phase_cache || g_graph->placement_generation == g_phase_cache->generation()))
     return true;
@@ -59,7 +62,8 @@ bool glm5next_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
   g->native_moe_cache = bailingmoe3_hybrid_cuda_graph_enabled();
   g->topology = g_glm5next_vram_cache;
   g->device = engine.gpu_device_id >= 0 ? engine.gpu_device_id : 0;
-  g->S = 1;
+  g->S = window;
+  g->window = window;
   g->decode_mode = true;
   g->kv_capacity = capacity;
   g->decode_last_pos = pos_base - 1;
@@ -115,7 +119,13 @@ bool glm5next_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
   // when the prompt graph actually produced a matching seed for every owner.
   std::vector<Glm5nextIndexerSeed> indexer_seeds;
   int expected_indexer_owners = 0;
-  if (g->indexer_kpool > 1 && g->indexer_top_k > 0 &&
+  if (window > 1 && pos_base + window > g->indexer_top_k) {
+    // The window pass attends densely; beyond top_k the plain decode would select sparsely.
+    LOG_ERROR("[GGML-GLM5NEXT-FULL-DECODE] window decode needs position+window <= indexer top_k=%d "
+              "(got %d+%d)\n", g->indexer_top_k, pos_base, window);
+    return false;
+  }
+  if (window == 1 && g->indexer_kpool > 1 && g->indexer_top_k > 0 &&
       g->indexer_top_k % g->indexer_kpool == 0 &&
       g_graph && g_graph->ready && !g_graph->decode_mode &&
       g_graph->engine == &engine && g_graph->total_tokens == pos_base &&
@@ -380,12 +390,21 @@ bool glm5next_full_graph_decode_rewind(StreamingEngine &engine, int pos) {
   return true;
 }
 
-bool glm5next_full_graph_decode_run(StreamingEngine &engine,
-                                    float *hidden_states, int pos_base,
-                                    const int *) {
+bool glm5next_full_graph_decode_prepare(StreamingEngine &engine, int pos_base, const int *) {
+  return decode_prepare_impl(engine, pos_base, 1);
+}
+
+bool glm5next_full_graph_window_prepare(StreamingEngine &engine, int pos_base, int window) {
+  return window > 1 && decode_prepare_impl(engine, pos_base, window);
+}
+
+// Shared by the one-token decode run and the window run. `window` rows of hidden/logits/features are
+// written to the optional destinations; the one-token path keeps the engine's logits/feature hand-off.
+static bool decode_run_impl(StreamingEngine &engine, float *hidden_states, int pos_base, int window,
+                            float *logits_out, float *features_out) {
   if (!graph_enabled_for(engine) || !hidden_states || pos_base < 0 || !g_graph ||
       !g_graph->ready || !g_graph->decode_mode || g_graph->engine != &engine ||
-      g_graph->S != 1 || pos_base >= g_graph->kv_capacity ||
+      g_graph->S != window || pos_base + window > g_graph->kv_capacity ||
       g_graph->decode_last_pos + 1 != pos_base ||
       (g_phase_cache && g_graph->placement_generation != g_phase_cache->generation()))
     return false;
@@ -399,19 +418,23 @@ bool glm5next_full_graph_decode_run(StreamingEngine &engine,
   const bool plain_residual = g.dsa_plain ||
                               engine.family_ops.family == ModelFamily::BailingMoE3;
   if ((!plain_residual &&
-       engine.hc_stream_elems() < (size_t)g.D * g.HC) ||
+       engine.hc_stream_elems() < (size_t)g.D * g.HC * window) ||
       !g.input || !g.attn_mask || !g.decode_indices)
     return false;
 
-  if (g.dsa_plain)
+  if (g.dsa_plain && window == 1)
     *static_cast<int32_t *>(g.positions->data) = pos_base;
   std::memcpy(g.input->data,
               plain_residual ? hidden_states : engine.hc_stream_data(),
-              (size_t)g.D * g.HC * sizeof(float));
-  *static_cast<int32_t *>(g.decode_indices->data) = pos_base;
+              (size_t)g.D * g.HC * window * sizeof(float));
+  auto *indices = static_cast<int32_t *>(g.decode_indices->data);
   auto *mask = static_cast<ggml_fp16_t *>(g.attn_mask->data);
-  for (int k = 0; k < g.kv_capacity; ++k)
-    mask[k] = ggml_fp32_to_fp16(k <= pos_base ? 0.0f : -INFINITY);
+  for (int t = 0; t < window; ++t) {
+    indices[t] = pos_base + t;
+    // Row t sees every cached position up to and including its own.
+    for (int k = 0; k < g.kv_capacity; ++k)
+      mask[(size_t)t * g.kv_capacity + k] = ggml_fp32_to_fp16(k <= pos_base + t ? 0.0f : -INFINITY);
+  }
 
   if (g.sparse_decode) {
     const int kpool = g.indexer_kpool;
@@ -672,7 +695,7 @@ bool glm5next_full_graph_decode_run(StreamingEngine &engine,
     return false;
   }
   ggml_backend_tensor_get(g.output, hidden_states, 0,
-                          (size_t)g.D * sizeof(float));
+                          (size_t)g.D * window * sizeof(float));
   if (Logger::instance().would_log(LogLevel::DEBUG)) {
     size_t bad = 0;
     double sum = 0.0, mx = 0.0;
@@ -685,6 +708,26 @@ bool glm5next_full_graph_decode_run(StreamingEngine &engine,
              "h[0..3]=%g %g %g %g\n",
              pos_base, bad, g.D, sum / g.D, mx, hidden_states[0],
              hidden_states[1], hidden_states[2], hidden_states[3]);
+  }
+  if (window > 1) {
+    // Window pass: rows go to the caller's buffers; the live state stays at pos_base-1 until the
+    // caller commits the accepted prefix.
+    if (!g.logits || !logits_out)
+      return false;
+    ggml_backend_tensor_get(g.logits, logits_out, 0, ggml_nbytes(g.logits));
+    LOG_INFO("[GGML-GLM5NEXT-WINDOW-TIME] pos=%d tokens=%d total=%.3f ms\n", pos_base, window,
+             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+    if (!g.feature_taps.empty() && features_out) {
+      const size_t width = (size_t)g.D * g.feature_taps.size();
+      std::vector<float> tap((size_t)g.D * window);
+      for (size_t i = 0; i < g.feature_taps.size(); ++i) {
+        ggml_backend_tensor_get(g.feature_taps[i], tap.data(), 0, tap.size() * sizeof(float));
+        for (int t = 0; t < window; ++t)
+          std::memcpy(features_out + (size_t)t * width + i * g.D, tap.data() + (size_t)t * g.D,
+                      (size_t)g.D * sizeof(float));
+      }
+    }
+    return true;
   }
   if (!g.feature_taps.empty()) {
     const size_t width = (size_t)g.D * g.feature_taps.size();
@@ -710,6 +753,33 @@ bool glm5next_full_graph_decode_run(StreamingEngine &engine,
   };
   LOG_INFO("[GGML-GLM5NEXT-FULL-DECODE-TIME] pos=%d total=%.3f ms\n",
            pos_base, ms(start, done));
+  return true;
+}
+
+bool glm5next_full_graph_decode_run(StreamingEngine &engine, float *hidden_states, int pos_base,
+                                    const int *) {
+  return decode_run_impl(engine, hidden_states, pos_base, 1, nullptr, nullptr);
+}
+
+bool glm5next_full_graph_window_run(StreamingEngine &engine, int pos_base, int window,
+                                    float *hidden_rows, float *logits_rows, float *feature_rows) {
+  return window > 1 && decode_run_impl(engine, hidden_rows, pos_base, window, logits_rows, feature_rows);
+}
+
+bool glm5next_full_graph_window_commit(StreamingEngine &engine, int pos_base, int m) {
+  if (!g_graph || !g_graph->ready || !g_graph->decode_mode || g_graph->engine != &engine ||
+      g_graph->window <= 1 || m < 1 || m > g_graph->window || g_graph->decode_last_pos + 1 != pos_base)
+    return false;
+  FullGraph &g = *g_graph;
+  if (g.kda_snap_state.size() != g.kda_state_storage.size() ||
+      g.kda_snap_hist.size() != g.kda_hist_storage.size())
+    return false;
+  for (size_t i = 0; i < g.kda_state_storage.size(); ++i) {
+    ggml_backend_tensor_copy(g.kda_snap_state[i][(size_t)m - 1], g.kda_state_storage[i]);
+    ggml_backend_tensor_copy(g.kda_snap_hist[i][(size_t)m - 1], g.kda_hist_storage[i]);
+  }
+  if (g.cuda) ggml_backend_synchronize(g.cuda);
+  g.decode_last_pos = pos_base + m - 1;
   return true;
 }
 

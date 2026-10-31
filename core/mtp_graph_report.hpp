@@ -3,6 +3,8 @@
 // Publishes a finished speculation run: feeds the engine's MTP counters and
 // writes the one-line "[MTP-GRAPH]" summary every graph-native MTP model uses.
 
+#include <cstdio>
+#include <string>
 #include "engine.hpp"
 #include "logger.hpp"
 #include "mtp_speculation.hpp"
@@ -24,4 +26,14 @@ inline void mtp_graph_report(const zeromoe::graph::SpecStats &stats) {
            (unsigned long long)stats.replay_tokens,
            (unsigned long long)stats.draft_steps, (unsigned long long)stats.restores,
            stats.truncated ? " (truncated at context capacity)" : "");
+  std::string by_position;
+  char cell[64];
+  for (size_t i = 0; i < stats.judged_at.size(); ++i) {
+    if (!stats.judged_at[i]) continue;
+    std::snprintf(cell, sizeof cell, " d%zu=%llu/%llu(%.0f%%)", i + 1,
+                  (unsigned long long)stats.accepted_at[i], (unsigned long long)stats.judged_at[i],
+                  100.0 * double(stats.accepted_at[i]) / double(stats.judged_at[i]));
+    by_position += cell;
+  }
+  LOG_INFO("[MTP-GRAPH-POS] accepted/judged by draft position:%s\n", by_position.c_str());
 }

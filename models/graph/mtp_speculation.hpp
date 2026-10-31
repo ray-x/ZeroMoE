@@ -177,6 +177,9 @@ struct SpecPrompt {
 };
 
 struct SpecStats {
+  // Per draft position (1 = the draft right after the pending token): how many were judged by the target
+  // (a rejection ends the cycle, so later positions are judged less often) and how many were accepted.
+  std::array<uint64_t, 16> judged_at{}, accepted_at{};
   uint64_t cycles = 0, drafted = 0, accepted = 0, emitted = 0;
   uint64_t target_steps = 0, draft_steps = 0, restores = 0;
   // Batched verification: passes, tokens they processed, and tokens replayed
@@ -753,7 +756,8 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
               std::fflush(conf_out);
             }
           }
-          if (accepted_j) ++accepted; else rejected = true;
+          ++stats.judged_at[size_t(std::min(j, 15))];
+          if (accepted_j) { ++accepted; ++stats.accepted_at[size_t(std::min(j, 15))]; } else rejected = true;
         }
         detail::spec_timing().judge += std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t_j).count();
@@ -822,7 +826,8 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
             std::fflush(conf_out);
           }
         }
-        if (accepted_j) ++accepted; else rejected = true;
+        ++stats.judged_at[size_t(std::min(j, 15))];
+        if (accepted_j) { ++accepted; ++stats.accepted_at[size_t(std::min(j, 15))]; } else rejected = true;
       }
       if (!rejected) {
         if (greedy_mode) {

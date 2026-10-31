@@ -365,6 +365,12 @@ struct FullGraph : zeromoe::graph::GraphCore {
   // Layer-output taps ([D, S], HC-collapsed) a drafter consumes; empty unless engine.glm_feature_layers is set.
   std::vector<ggml_tensor *> feature_taps;
   std::vector<ggml_tensor *> kda_hist_updates;
+  // Window decode (S > 1 tokens per pass, used to verify speculative drafts): the pass keeps the
+  // recurrent KDA state after EVERY token in these snapshot tensors instead of overwriting the live
+  // state, so a commit of the first m tokens is a device copy of snapshot m-1. [kda layer][token].
+  int window = 0;
+  std::vector<std::vector<ggml_tensor *>> kda_snap_state, kda_snap_hist;
+  std::vector<ggml_tensor *> pending_snap_state, pending_snap_hist;  // set by build_kda, consumed by its caller
   std::vector<int> dsa_layers;
   std::vector<std::pair<int, ggml_tensor *>> moe_route_ids;
   std::vector<std::pair<int, ggml_tensor *>> prefill_route_ids;
@@ -631,6 +637,11 @@ struct FullGraph : zeromoe::graph::GraphCore {
     kda_hist_storage.clear();
     kda_state_updates.clear();
     kda_hist_updates.clear();
+    kda_snap_state.clear();
+    kda_snap_hist.clear();
+    pending_snap_state.clear();
+    pending_snap_hist.clear();
+    window = 0;
     dsa_layers.clear();
     moe_route_ids.clear();
   prefill_route_ids.clear();

@@ -499,6 +499,10 @@ bool init_decode_state_arena(FullGraph &g) {
           !add_tensor(state_n * sizeof(float)) ||
           !add_tensor(hist_n * sizeof(float)))
         return false;
+      // A window pass also keeps the state after each of its tokens.
+      for (int t = 0; g.window > 1 && t < g.S; ++t)
+        if (!add_tensor(state_n * sizeof(float)) || !add_tensor(hist_n * sizeof(float)))
+          return false;
     } else {
       if ((size_t)g.kv_capacity >
           SIZE_MAX / (size_t)g.kv_cache_width / sizeof(ggml_fp16_t) ||

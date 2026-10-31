@@ -130,11 +130,33 @@ ggml_tensor *build_kda(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
 
   ggml_tensor *beta = ggml_mul_mat(ctx, beta_w, cur);
   beta = ggml_sigmoid(ctx, ggml_reshape_4d(ctx, beta, 1, g.H, g.S, 1));
-  ggml_tensor *scan =
-      ggml_gated_delta_net(ctx, q, k, v, decay, beta, state_in, 1);
-
-  const size_t value_row = ggml_row_size(scan->type, g.d_inner);
-  const size_t state_row = ggml_row_size(scan->type, g.hd * g.hd);
+  const bool window = g.decode_mode && g.S > 1;
+  const size_t value_row = ggml_row_size(GGML_TYPE_F32, g.d_inner);
+  const size_t state_row = ggml_row_size(GGML_TYPE_F32, g.hd * g.hd);
+  ggml_tensor *scan = nullptr;
+  ggml_tensor *window_core = nullptr;
+  g.pending_snap_state.clear();
+  g.pending_snap_hist.clear();
+  if (window) {
+    // One scan per token, chaining the state, so the state after each token exists for a prefix commit.
+    const auto slice = [&](ggml_tensor *x, int t) {
+      return ggml_view_4d(ctx, x, x->ne[0], x->ne[1], 1, 1, x->nb[1], x->nb[2], x->nb[3],
+                          (size_t)t * x->nb[2]);
+    };
+    ggml_tensor *state = state_in;
+    for (int t = 0; t < g.S; ++t) {
+      ggml_tensor *scan_t = ggml_gated_delta_net(ctx, slice(q, t), slice(k, t), slice(v, t),
+                                                 slice(decay, t), slice(beta, t), state, 1);
+      ggml_tensor *core_t = ggml_cont(
+          ctx, ggml_view_4d(ctx, scan_t, g.hd, g.H, 1, 1, head_row, value_row, value_row, 0));
+      state = ggml_cont(ctx, ggml_view_4d(ctx, scan_t, g.hd, g.hd, g.H, 1, head_row, state_row,
+                                          state_row * g.H, (size_t)g.d_inner * sizeof(float)));
+      g.pending_snap_state.push_back(state);
+      window_core = window_core ? ggml_concat(ctx, window_core, core_t, 2) : core_t;
+    }
+  } else {
+    scan = ggml_gated_delta_net(ctx, q, k, v, decay, beta, state_in, 1);
+  }
   // ggml-cuda's gated_delta_net kernel stores the per-head state TRANSPOSED
   // relative to the [k][v] math convention this codebase's own legacy CPU
   // qwen4exp_gdn_delta_step (and, by the identical pattern, the KDA
@@ -149,13 +171,18 @@ ggml_tensor *build_kda(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
   // size (hd==hd), no crash, just wrong values from the very first decode
   // token onward. Transpose+materialize here so the exported tensor's own
   // byte layout already matches what the flat copy-out assumes.
-  ggml_tensor *state_raw =
-      ggml_view_4d(ctx, scan, g.hd, g.hd, g.H, 1, head_row, state_row,
-                   state_row * g.H, (size_t)g.d_inner * g.S * sizeof(float));
-  *state_out = g.decode_mode ? ggml_cont(ctx, state_raw)
-                             : ggml_cont(ctx, ggml_transpose(ctx, state_raw));
-  ggml_tensor *core = ggml_view_4d(ctx, scan, g.hd, g.H, g.S, 1, head_row,
-                                   value_row, value_row * g.S, 0);
+  if (window) {
+    *state_out = g.pending_snap_state.back();
+  } else {
+    ggml_tensor *state_raw =
+        ggml_view_4d(ctx, scan, g.hd, g.hd, g.H, 1, head_row, state_row,
+                     state_row * g.H, (size_t)g.d_inner * g.S * sizeof(float));
+    *state_out = g.decode_mode ? ggml_cont(ctx, state_raw)
+                               : ggml_cont(ctx, ggml_transpose(ctx, state_raw));
+  }
+  ggml_tensor *core = window ? window_core
+                             : ggml_view_4d(ctx, scan, g.hd, g.H, g.S, 1, head_row,
+                                            value_row, value_row * g.S, 0);
   ggml_tensor *norm = ggml_mul(ctx, ggml_rms_norm(ctx, core, c.eps), norm_w);
   ggml_tensor *gate = ggml_mul_mat(ctx, ga, cur);
   if (!bailing)
@@ -168,6 +195,14 @@ ggml_tensor *build_kda(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
       ggml_cont(ctx, ggml_view_3d(ctx, conv_in, g.d_conv - 1, 3 * g.d_inner, 1,
                                   conv_in->nb[1], conv_in->nb[2],
                                   ggml_row_size(conv_in->type, g.S)));
+  if (window) {
+    // History after token t = the d_conv-1 columns of [history | qkv] that end at token t.
+    for (int t = 0; t < g.S; ++t)
+      g.pending_snap_hist.push_back(ggml_cont(
+          ctx, ggml_view_3d(ctx, conv_in, g.d_conv - 1, 3 * g.d_inner, 1, conv_in->nb[1],
+                            conv_in->nb[2], ggml_row_size(conv_in->type, t + 1))));
+    *hist_out = g.pending_snap_hist.back();
+  }
   // The exported state/history tensors are otherwise expanded into the graph only at its end, which keeps the
   // layer's conv input and scan output (both scale with S) live for the whole graph; schedule the copies here.
   ggml_build_forward_expand(g.graph, *hist_out);
@@ -499,7 +534,7 @@ ggml_tensor *build_dsa(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
   if (g.decode_mode) {
     if (!kv_cache || !g.decode_indices)
       return nullptr;
-    ggml_tensor *cache_row = ggml_reshape_2d(ctx, kv, g.kv_lora, 1);
+    ggml_tensor *cache_row = ggml_reshape_2d(ctx, kv, g.kv_lora, g.S);
     kv_cache_updated = ggml_set_rows(ctx, kv_cache, cache_row, g.decode_indices);
     if (!kv_cache_updated)
       return nullptr;
@@ -649,7 +684,7 @@ ggml_tensor *build_glm_dsa_attn(FullGraph &g, ggml_context *ctx, ggml_tensor *cu
   if (g.decode_mode) {
     if (!kv_cache || !g.decode_indices)
       return nullptr;
-    ggml_tensor *updated = ggml_set_rows(ctx, kv_cache, ggml_reshape_2d(ctx, kcur, row, 1), g.decode_indices);
+    ggml_tensor *updated = ggml_set_rows(ctx, kv_cache, ggml_reshape_2d(ctx, kcur, row, g.S), g.decode_indices);
     if (!updated)
       return nullptr;
     k = ggml_reshape_3d(ctx, updated, row, g.kv_capacity, 1);

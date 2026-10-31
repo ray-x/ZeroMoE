@@ -8,6 +8,7 @@
 // state needs no checkpoint because verification is stepwise (see speculate()).
 
 #include "engine.hpp"
+#include "ggml_glm5next_graph.hpp"
 #include "mtp_speculation.hpp"
 #include "spec_tokens.hpp"
 
@@ -111,6 +112,103 @@ class GlmGraphTarget final : public SpecTarget {
   LockFreePrefetcher &prefetcher_;
   Wide wide_;
   std::vector<float> hidden_;
+};
+
+// Verifies a whole window of tokens in ONE multi-token pass of the decode graph (built for
+// `window` tokens; a short batch is padded with its last token and the padding is discarded).
+// The pass keeps the KDA state after every token, so commit_prefix(m) just promotes snapshot m-1
+// and a rejection costs a few device copies instead of a restore plus replay.
+class GlmWindowTarget final : public SpecTarget {
+ public:
+  GlmWindowTarget(StreamingEngine &engine, GlmGraphTarget::Wide wide,
+                  int window)
+      : engine_(engine), wide_(wide), window_(window) {}
+
+  bool supports_batch() const override { return true; }
+  bool supports_prefix_commit() const override { return true; }
+
+  bool step(int token, int position, std::span<float> wide, std::span<float> logits,
+            std::string &error) override {
+    const int tokens[1] = {token};
+    return step_batch(std::span<const int>(tokens, 1), position, wide, logits, error) &&
+           commit_prefix(1, error);
+  }
+
+  bool step_batch(std::span<const int> tokens, int position, std::span<float> wide,
+                  std::span<float> logits, std::string &error) override {
+    const auto &c = engine_.model_file.architecture_config;
+    const size_t D = size_t(c.hidden), V = size_t(c.vocab), n = tokens.size();
+    const size_t width = wide_ == GlmGraphTarget::Wide::NormalizedHidden
+                             ? D : D * engine_.glm_feature_layers.size();
+    if (n == 0 || n > size_t(window_) || wide.size() != n * width || logits.size() != n * V) {
+      error = "window step buffers have the wrong size";
+      return false;
+    }
+    padded_.assign(tokens.begin(), tokens.end());
+    padded_.resize(size_t(window_), tokens.back());
+    hidden_.assign(size_t(window_) * D, 0.0f);
+    for (int i = 0; i < window_; ++i)
+      if (!spec_embed_token(engine_, padded_[size_t(i)], hidden_.data() + size_t(i) * D)) {
+        error = "token embedding failed";
+        return false;
+      }
+    if (c.hc_mult > 1) hc_expand_embedding(engine_, hidden_.data(), window_, int(D));
+    if (!glm5next_full_graph_window_prepare(engine_, position, window_)) {
+      error = "window decode graph is not ready";
+      return false;
+    }
+    all_logits_.resize(size_t(window_) * V);
+    all_features_.assign(size_t(window_) * D * std::max<size_t>(1, engine_.glm_feature_layers.size()), 0.0f);
+    if (!glm5next_full_graph_window_run(engine_, position, window_, hidden_.data(), all_logits_.data(),
+                                        all_features_.data())) {
+      error = "window decode graph execution failed";
+      return false;
+    }
+    std::copy_n(all_logits_.begin(), n * V, logits.begin());
+    for (size_t i = 0; i < n; ++i) {
+      std::span<float> row = wide.subspan(i * width, width);
+      if (wide_ == GlmGraphTarget::Wide::NormalizedHidden) {
+        if (!glm_normalized_target_hidden(engine_, hidden_.data() + i * D, row.data())) {
+          error = "target hidden normalisation failed";
+          return false;
+        }
+      } else {
+        std::copy_n(all_features_.begin() + i * width, width, row.begin());
+      }
+    }
+    const auto finite = [](std::span<const float> v) {
+      return std::all_of(v.begin(), v.end(), [](float x) { return std::isfinite(x); });
+    };
+    if (!finite(wide) || !finite(logits)) {
+      error = "window step produced non-finite output";
+      return false;
+    }
+    position_ = position;
+    return true;
+  }
+
+  bool commit_prefix(int m, std::string &error) override {
+    if (glm5next_full_graph_window_commit(engine_, position_, m)) return true;
+    error = "window prefix commit failed";
+    return false;
+  }
+  bool save(int &, std::string &error) override {
+    error = "window verification commits by prefix and keeps no checkpoints";
+    return false;
+  }
+  bool restore(int, std::string &error) override {
+    error = "window verification commits by prefix and keeps no checkpoints";
+    return false;
+  }
+  void release(int) override {}
+
+ private:
+  StreamingEngine &engine_;
+  GlmGraphTarget::Wide wide_;
+  int window_;
+  int position_ = 0;
+  std::vector<int> padded_;
+  std::vector<float> hidden_, all_logits_, all_features_;
 };
 
 }  // namespace zeromoe::graph

@@ -737,7 +737,27 @@ struct GlmAttention final : zeromoe::graph::AttentionBlock {
                l, attn != nullptr, so != nullptr, ho != nullptr);
         return nullptr;
   }
-      if (g.decode_mode) {
+      if (g.decode_mode && g.window > 1) {
+        // Window pass: the live state stays untouched; every token's state goes to its own snapshot
+        // (committed later by glm5next_full_graph_window_commit).
+        if ((int)g.pending_snap_state.size() != g.S || (int)g.pending_snap_hist.size() != g.S)
+          return nullptr;
+        std::vector<ggml_tensor *> state_snaps, hist_snaps;
+        for (int t = 0; t < g.S; ++t) {
+          ggml_tensor *ss = new_decode_state_tensor(g, g.ctx, GGML_TYPE_F32, {g.hd, g.hd, g.H, 1},
+                                                    "glm5next_window_kda_state");
+          ggml_tensor *hs = new_decode_state_tensor(g, g.ctx, GGML_TYPE_F32, {hist, 3 * g.d_inner, 1},
+                                                    "glm5next_window_kda_history");
+          if (!ss || !hs)
+            return nullptr;
+          g.kda_state_updates.push_back(ggml_cpy(g.ctx, g.pending_snap_state[(size_t)t], ss));
+          g.kda_hist_updates.push_back(ggml_cpy(g.ctx, g.pending_snap_hist[(size_t)t], hs));
+          state_snaps.push_back(ss);
+          hist_snaps.push_back(hs);
+        }
+        g.kda_snap_state.push_back(std::move(state_snaps));
+        g.kda_snap_hist.push_back(std::move(hist_snaps));
+      } else if (g.decode_mode) {
         g.kda_state_updates.push_back(ggml_cpy(g.ctx, so, si));
         g.kda_hist_updates.push_back(ggml_cpy(g.ctx, ho, hi));
         if (!g.kda_state_updates.back() || !g.kda_hist_updates.back()) {
@@ -1020,7 +1040,7 @@ bool build_graph(FullGraph &g) {
                            (size_t)kv_tokens * g.S * sizeof(ggml_fp16_t),
                            "glm5next_full_causal_mask");
   if (g.decode_mode)
-    g.decode_indices = host_input(g, g.ctx, GGML_TYPE_I32, {1}, sizeof(int32_t),
+    g.decode_indices = host_input(g, g.ctx, GGML_TYPE_I32, {g.S}, (size_t)g.S * sizeof(int32_t),
                                   "glm5next_full_decode_kv_index");
   if (!g.input || !g.attn_mask || (g.decode_mode && !g.decode_indices))
     return false;

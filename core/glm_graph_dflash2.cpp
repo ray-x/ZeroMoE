@@ -2,6 +2,7 @@
 
 #include "engine.hpp"
 #include "full_graph_model.hpp"
+#include "graph_settings_global.hpp"
 #include "logger.hpp"
 #include "mtp_graph_report.hpp"
 #include "safetensors_adapter.hpp"
@@ -123,12 +124,25 @@ bool glm_graph_dflash2_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
   }
   prompt.last_logits = last_logits;
 
-  // The trunk's decode graph must be resident BEFORE the draft claims device memory.
+  // Verify a whole window of tokens per pass when the multi-token decode graph can run (dense
+  // attention: the window must end inside the indexer's top_k). Otherwise verify stepwise.
+  const bool window_fits = int(n) + max_new_tokens + max_draft + 1 <= c.glm5next_indexer_top_k;
+  const bool use_window = zeromoe::graphsettings::active_settings().tun.mtp_window.value != 0 &&
+                          max_draft + 1 <= 8 && window_fits;
+  const int window = use_window ? max_draft + 1 : 1;
+  LOG_INFO("[SPEC] target verification: %s (window=%d, context end %d, indexer top_k %d)\n",
+           use_window ? "multi-token window pass" : "stepwise", window,
+           int(n) + max_new_tokens + max_draft + 1, c.glm5next_indexer_top_k);
+  // The target's decode graph must be resident BEFORE the draft claims device memory: the draft
+  // would otherwise starve the decode build's free-VRAM floor and the target would run in a
+  // different configuration.
   {
     const int build_token = prompt_ids.back();
     const ModelGraphRequest request{ModelGraphPhase::Decode, 1, int(n), &build_token,
                                     nullptr, nullptr, 0};
-    if (!graph_model->build(engine, request)) {
+    const bool built = use_window ? glm5next_full_graph_window_prepare(engine, int(n), window)
+                                  : graph_model->build(engine, request);
+    if (!built) {
       error = "target decode graph could not be built before draft admission";
       return false;
     }
@@ -152,9 +166,12 @@ bool glm_graph_dflash2_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
            memory.setup_ms, memory.weights, memory.state, memory.device_workspace,
            memory.host_workspace, max_draft);
 
-  GlmGraphTarget target(engine, ram_mgr, prefetcher, GlmGraphTarget::Wide::CapturedFeatures);
+  GlmGraphTarget stepwise_target(engine, ram_mgr, prefetcher, GlmGraphTarget::Wide::CapturedFeatures);
+  GlmWindowTarget window_target(engine, GlmGraphTarget::Wide::CapturedFeatures, window);
+  SpecTarget &target = use_window ? static_cast<SpecTarget &>(window_target)
+                                  : static_cast<SpecTarget &>(stepwise_target);
   const SpecConfig spec{V, width, max_draft, max_new_tokens, eos_id, max_position,
-                        /*batch_verify=*/false};
+                        /*batch_verify=*/true};
   SpecStats stats;
   const bool ok = speculate_block(
       target, *runtime, spec, prompt, distribution, rng,

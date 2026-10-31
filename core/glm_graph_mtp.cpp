@@ -2,6 +2,7 @@
 
 #include "engine.hpp"
 #include "full_graph_model.hpp"
+#include "graph_settings_global.hpp"
 #include "logger.hpp"
 #include "mtp_graph_report.hpp"
 
@@ -13,6 +14,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cmath>
 #include <memory>
 
@@ -72,14 +74,25 @@ bool glm_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
   }
   prompt.last_logits = last_logits;
 
-  // The target's decode graph must be resident BEFORE the draft claims device
-  // memory: the draft would otherwise starve the decode build's free-VRAM
-  // floor and the target would run in a different configuration.
+  // Verify a whole window of tokens per pass when the multi-token decode graph can run (dense
+  // attention: the window must end inside the indexer's top_k). Otherwise verify stepwise.
+  const bool window_fits = int(n) + max_new_tokens + max_draft + 1 <= c.glm5next_indexer_top_k;
+  const bool use_window = zeromoe::graphsettings::active_settings().tun.mtp_window.value != 0 &&
+                          max_draft + 1 <= 8 && window_fits;
+  const int window = use_window ? max_draft + 1 : 1;
+  LOG_INFO("[SPEC] target verification: %s (window=%d, context end %d, indexer top_k %d)\n",
+           use_window ? "multi-token window pass" : "stepwise", window,
+           int(n) + max_new_tokens + max_draft + 1, c.glm5next_indexer_top_k);
+  // The target's decode graph must be resident BEFORE the draft claims device memory: the draft
+  // would otherwise starve the decode build's free-VRAM floor and the target would run in a
+  // different configuration.
   {
     const int build_token = prompt_ids.back();
     const ModelGraphRequest request{ModelGraphPhase::Decode, 1, int(n), &build_token,
                                     nullptr, nullptr, 0};
-    if (!graph_model->build(engine, request)) {
+    const bool built = use_window ? glm5next_full_graph_window_prepare(engine, int(n), window)
+                                  : graph_model->build(engine, request);
+    if (!built) {
       error = "target decode graph could not be built before draft admission";
       return false;
     }
@@ -104,17 +117,41 @@ bool glm_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
                std::chrono::steady_clock::now() - setup_started).count(),
            memory.weights, memory.state, memory.device_workspace, memory.host_workspace);
 
-  GlmGraphTarget target(engine, ram_mgr, prefetcher, GlmGraphTarget::Wide::NormalizedHidden);
+  // Times the draft's steps (the shared GraphMtpDraft is left untouched).
+  struct TimedDraft final : SpecDraft {
+    explicit TimedDraft(SpecDraft &d) : inner(d) {}
+    bool step(int token, int position, std::span<const float> hidden, std::span<float> next_hidden,
+              std::span<float> logits, std::string &error) override {
+      const auto t0 = std::chrono::steady_clock::now();
+      const bool ok = inner.step(token, position, hidden, next_hidden, logits, error);
+      ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      ++steps;
+      return ok;
+    }
+    bool rewind(int position, std::string &error) override { return inner.rewind(position, error); }
+    int next_position() const override { return inner.next_position(); }
+    SpecDraft &inner;
+    double ms = 0.0;
+    int steps = 0;
+  };
+  GlmGraphTarget stepwise_target(engine, ram_mgr, prefetcher, GlmGraphTarget::Wide::NormalizedHidden);
+  GlmWindowTarget window_target(engine, GlmGraphTarget::Wide::NormalizedHidden, window);
+  SpecTarget &target = use_window ? static_cast<SpecTarget &>(window_target)
+                                  : static_cast<SpecTarget &>(stepwise_target);
   GraphMtpDraft draft(
       std::move(runtime),
       [&engine](int token, float *out) { return spec_embed_token(engine, token, out); }, D);
-  const SpecConfig config{V, D, max_draft, max_new_tokens, eos_id, max_position,
-                          /*batch_verify=*/false};
+  const SpecConfig config{V, D, max_draft, max_new_tokens, eos_id, max_position, /*batch_verify=*/true};
   SpecStats stats;
+  TimedDraft timed_draft(draft);
+  const auto speculate_started = std::chrono::steady_clock::now();
   const bool ok = speculate(
-      target, draft, config, prompt, distribution, rng,
+      target, timed_draft, config, prompt, distribution, rng,
       [&](int token) { return spec_emit_token(sequence, token, eos_id, emit); }, stats,
       error, greedy);
+  LOG_INFO("[GLM-MTP-PROFILE] speculate=%.1f ms, draft steps=%d total %.1f ms (%.2f ms each)\n",
+           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - speculate_started).count(),
+           timed_draft.steps, timed_draft.ms, timed_draft.steps ? timed_draft.ms / timed_draft.steps : 0.0);
   mtp_graph_report(stats);
   return ok;
 }
