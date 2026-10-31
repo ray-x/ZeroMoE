@@ -188,3 +188,34 @@ Gotchas:
   limit is per-block instruction work (scale/min handling, scalar setup, one row at a time), not vector width or DRAM. A
   restructured kernel could gain up to ~1.6x on the CPU part (71 -> ~55 ms/token); untried, and a changed float summation order needs a
   same-input trace.
+
+## Draft modes: graph-native MTP and DFlash2 (branch `codex/glm-draft-support`, 2026-10-31)
+
+Both run the trunk on the full decode graph and verify every token with it (stepwise, no layered path, no KDA checkpoint
+needed); a graph or draft failure fails the request. Greedy output is identical to plain decode (checked on 48 tokens).
+**They are not faster yet**: verification is one token at a time, so a cycle costs a trunk step per token plus the draft.
+A batched (S = k+1) decode graph with per-token KDA snapshots is the missing piece.
+
+| | MTP | DFlash2 |
+|---|---|---|
+| config | `spec_type = "draft-mtp"`, `spec_draft_model = <MTP GGUF>`, `mtp_graph = true` | `spec_type = "dflash2"`, `spec_draft_model = <.safetensors>`, optional `spec_dflash2_config = <config.json>` |
+| draft | `models/glm/glm5next_mtp_graph.cpp` (NextN block, dense latent attention, own F16 K/V) | `models/glm/glm_dflash2_graph.cpp` (5 layers, grouped convs, injected target features, candidate selector) |
+| driver | `core/glm_graph_mtp.cpp` -> `speculate()` | `core/glm_graph_dflash2.cpp` -> `speculate_block()` (`models/graph/block_speculation.hpp`) |
+| draft device | `mtp_draft_device` (default: trunk device); ~5 GiB | same; ~2.7 GiB + LM-head copy |
+| measured | 66% of drafts accepted (47 drafted, k = 3) | 1-6% (see below) |
+
+The MTP GGUF is a separate file (`glm5-next`, block 45); the architecture alias `glm5next`/`glm5-next` is accepted.
+The 3090 whole-layer recipe leaves ~1 GiB free and the graph declines: use the offload-pool profile with
+`ZEROMOE_GLM5NEXT_GPU1_HOT_GIB` lowered so the draft fits on the 5060 Ti (`build_mtp_results/2026-10-31-glm53flash-graphmtp/`).
+
+### DFlash2 status
+
+`GLM-5.3-Flash-DFlash2.safetensors` has no config.json. Geometry (5 layers, 32/8 heads x 128, FFN 12288, 16-wide conv groups,
+selector rank 256, 5 feature layers) is read from the tensors; block size, mask token, feature layer ids, rope theta/style,
+rms eps and selector top-k are **assumed** and logged as such at startup. Calibration sweep (palindrome prompt, 64 tokens,
+accepted drafts / cycles): even-spread layers 10/53, layers 12,22,32,43 13/50, rope 1e4 13/50, eps 1e-5 17/46, interleaved
+rope 4/59, layers shifted by +1 13/50, by -1 11/52. None gets near a working drafter (a block drafter should accept the first
+token well over 50% of the time), so either the assumed settings or the feature definition (HC-collapsed layer output) is wrong,
+or there is a bug that no test has caught: the convolution maths is tested against a plain loop
+(`tests/test_dflash2_ops.cpp`) and the driver against a fake target (`tests/test_block_speculation.cpp`), but no intermediate
+value has been compared with a reference run. Needed to close this: the checkpoint's config.json (or any reference activations).

@@ -921,6 +921,15 @@ public:
     // qwen4exp_wide_export so the full graph publishes the draft's inputs.
  bool mtp_graph_native = false;
     int mtp_draft_device = -1;  // see EngineConfig::mtp_draft_device
+    // Block-drafter (DFlash2) feature capture. glm_feature_layers lists the trunk layers whose
+    // HC-collapsed outputs the graphs export; each position's row is
+    // glm_feature_layers.size() * hidden floats, concatenated in listed order.
+    // glm_feature_rows holds the prompt positions (sized by the generation loop before
+    // prefill), glm_feature_last the most recent decode step.
+    std::vector<int> glm_feature_layers;
+    std::vector<float> glm_feature_rows;
+    std::vector<float> glm_feature_last;
+    std::string dflash2_config_path;  // GLM5NEXT: optional HF config.json of the safetensors drafter
  // Request-scoped hook for preparing the Qwen4Exp draft graph after the target
  // decode graph is admitted but before full-graph prefill executes.
  bool qwen4exp_mtp_prefetch_requested = false;

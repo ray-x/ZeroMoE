@@ -93,6 +93,12 @@ add_executable(mtp_speculation_test EXCLUDE_FROM_ALL
 target_include_directories(mtp_speculation_test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/models/graph)
 
+add_executable(block_speculation_test EXCLUDE_FROM_ALL
+    tests/test_block_speculation.cpp)
+target_include_directories(block_speculation_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/models/graph)
+add_test(NAME block_speculation COMMAND block_speculation_test)
+
 # ---------------------------------------------------------------------------
 # Build options
 # ---------------------------------------------------------------------------
@@ -885,6 +891,7 @@ if(GGML_CUDA)
         models/graph/mtp_graph_runtime.cpp
         models/qwen/qwen4exp_mtp_graph.cpp
         models/glm/glm5next_mtp_graph.cpp
+        models/glm/glm_dflash2_graph.cpp
         backends/ggml/ggml_moe_transfer_manager.cpp
         backends/ggml/ggml_moe_runner.cpp
         backends/ggml/ggml_router_runner.cpp
@@ -932,6 +939,7 @@ if(GGML_CUDA)
         core/spec_tokens.cpp
         core/qwen4exp_graph_mtp.cpp
         core/glm_graph_mtp.cpp
+        core/glm_graph_dflash2.cpp
         backends/cpu/kernels_cpu.cpp
         models/qwen/qwen_moe.cpp
         models/base/model_factory.cpp
@@ -1026,6 +1034,7 @@ if(GGML_CUDA)
         models/graph/mtp_graph_runtime.cpp
         models/qwen/qwen4exp_mtp_graph.cpp
         models/glm/glm5next_mtp_graph.cpp
+        models/glm/glm_dflash2_graph.cpp
         backends/ggml/ggml_moe_transfer_manager.cpp
         backends/ggml/ggml_moe_runner.cpp
         backends/ggml/ggml_router_runner.cpp
@@ -1074,6 +1083,7 @@ if(GGML_CUDA)
         core/qwen4exp_graph_mtp.cpp
         models/qwen/dflash2_draft.cpp
         core/glm_graph_mtp.cpp
+        core/glm_graph_dflash2.cpp
         backends/cpu/kernels_cpu.cpp
         models/qwen/qwen_moe.cpp
         models/base/model_factory.cpp

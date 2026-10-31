@@ -91,6 +91,26 @@ struct DenseCpuConfigJson {
   std::vector<std::string> layer_types;
 };
 
+// Optional DFlash2 checkpoint config (HF config.json with a dflash_config object).
+// Every field is optional; <= 0 / empty / -1 means "not present".
+struct Dflash2ConfigJson {
+  bool present = false;
+  int block_size = 0;
+  int mask_token_id = -1;
+  int conv_kernel_size = 0;
+  int conv_group_size = 0;
+  int selector_rank = 0;
+  int selector_top_k = 0;
+  int n_layers = 0;
+  int n_heads = 0;
+  int n_kv_heads = 0;
+  int head_dim = 0;
+  float eps = 0.0f;
+  float rope_theta = 0.0f;
+  int rope_neox = -1; // rope_is_neox_style: -1 unknown, 0 interleaved, 1 NeoX
+  std::vector<int> target_layer_ids;
+};
+
 class SafetensorsAdapter {
  public:
   // Parse a full safetensors file on disk.
@@ -129,6 +149,9 @@ class SafetensorsAdapter {
 
   // Parse a DFlash/HF-style config.json file and return the populated view.
   static DenseCpuConfigJson parse_dense_config_json(const std::string &path);
+
+  // Parse a DFlash2 config.json (top-level keys plus the nested dflash_config).
+  static Dflash2ConfigJson parse_dflash2_config_json(const std::string &path);
 
   // Merge config.json ground-truth values into a dense contract.
   static DenseCpuContract apply_dense_config_json(const DenseCpuContract &contract,

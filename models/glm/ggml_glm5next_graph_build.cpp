@@ -1112,12 +1112,23 @@ bool build_graph(FullGraph &g) {
   GlmAttention attention_block(g, bp_attn);
   GlmFfn ffn_block(g, bp_pilot, bp_ffn);
   GlmHcPlan plan(g, attention_block, ffn_block);
+  g.feature_taps.clear();
+  const std::vector<int> &feature_layers = g.engine->glm_feature_layers;
   for (int l = 0; l < g.n_layers; ++l) {
     if ((*g.engine).cluster_layer_outside_range(l)) continue;  // the other cluster node's layer
     res = plan.build_layer(res, l);
     if (!res)
       return false;
+    if (std::find(feature_layers.begin(), feature_layers.end(), l) != feature_layers.end()) {
+      ggml_tensor *tap = g.dsa_plain ? res : hc_mean(g, g.ctx, res);
+      ggml_set_output(tap);
+      ggml_build_forward_expand(g.graph, tap);
+      g.feature_taps.push_back(tap);
+    }
   }
+  // Layers are listed ascending and unique; a missing tap means an id past the trunk.
+  if (g.feature_taps.size() != feature_layers.size())
+    return false;
 
   g.final_streams = res;
   // The surrounding generation loop applies output_norm.weight immediately

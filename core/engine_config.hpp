@@ -522,6 +522,10 @@ struct EngineConfig {
   // Qwen4Exp MTP runs on the full-graph target with a graph-native draft (spec_type="draft-mtp"); the layered
   // speculators were removed, so false is refused at startup. Kept as a key for old configs.
   bool mtp_graph = true;
+  // GLM5NEXT only: the DFlash2 drafter is a .safetensors file (spec_draft_model) without GGUF metadata;
+  // spec_dflash2_config optionally names its HF config.json (block size, mask token, target layer ids,
+  // rope, selector width). Qwen4Exp's GGUF drafter ignores it.
+  std::string dflash2_config_path;
   // CUDA device for the graph-native GLM NextN draft (weights, K/V, workspace).
   // -1 = the trunk's device. A second GPU keeps the draft out of the trunk's VRAM
   // budget; only the hidden row and logits cross between devices.
@@ -2879,6 +2883,7 @@ inline bool EngineConfig::load(const std::string &path) {
       return false;
     }
   }
+  dflash2_config_path = doc.root.get_str("spec_dflash2_config");
   mtp_graph = doc.root.get_bool("mtp_graph", mtp_graph);
   mtp_draft_device = (int)doc.root.get_int("mtp_draft_device", mtp_draft_device);
   if (mtp_draft_device < -1) mtp_draft_device = -1;

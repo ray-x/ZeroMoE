@@ -190,6 +190,18 @@ bool glm5next_full_graph_run(StreamingEngine &engine, float *hidden_states,
   const auto synced = std::chrono::steady_clock::now();
   ggml_backend_tensor_get(g.output, hidden_states, 0,
                           (size_t)g.D * S * sizeof(float));
+  if (!g.feature_taps.empty()) {
+    const size_t width = (size_t)g.D * g.feature_taps.size();
+    std::vector<float> tap((size_t)g.D * S);
+    if (engine.glm_feature_rows.size() < (size_t)(pos_base + S) * width)
+      return false;
+    for (size_t i = 0; i < g.feature_taps.size(); ++i) {
+      ggml_backend_tensor_get(g.feature_taps[i], tap.data(), 0, tap.size() * sizeof(float));
+      for (int t = 0; t < S; ++t)
+        std::memcpy(engine.glm_feature_rows.data() + (size_t)(pos_base + t) * width + i * g.D,
+                    tap.data() + (size_t)t * g.D, (size_t)g.D * sizeof(float));
+    }
+  }
 
   for (size_t i = 0; i < g.kda_layers.size(); ++i) {
     const int l = g.kda_layers[i];

@@ -22,6 +22,7 @@
 #include "dflash2_draft.hpp"
 #include "qwen/ggml_qwen4exp_graph.hpp"
 #include "glm_graph_mtp.hpp"
+#include "glm_graph_dflash2.hpp"
 #include "shutdown.hpp"
 #include <unordered_map>
 #include <vector>
@@ -1023,6 +1024,9 @@ const bool token_loop_diag_enabled =
     // wait? GPU dispatch?), and guessing further at VRAM-placement timing
     // without that breakdown was no longer well-founded. See CLAUDE.md.
     auto prefill_snap_start = perf().snapshot();
+    // A block drafter consumes the trunk's captured layer outputs of every prompt position.
+    if (engine.dflash2_enabled && engine.family_ops.family == ModelFamily::GLM5NEXT)
+        engine.glm_feature_rows.assign(prompt_ids.size() * (size_t)D * engine.glm_feature_layers.size(), 0.0f);
     PERF_START(prefill);
     engine.qwen4exp_mtp_prefetch_requested =
         !unbatched_prefill && engine.mtp_enabled && engine.mtp_graph_native &&
@@ -1580,7 +1584,12 @@ const bool token_loop_diag_enabled =
             }
             LOG_INFO("[MTP-GREEDY] selector=%s temperature=%.3f\n",
                      mtp_greedy ? "direct-argmax" : "probability-vector", temperature);
-            if (engine.family_ops.family == ModelFamily::GLM5NEXT) {
+            if (engine.family_ops.family == ModelFamily::GLM5NEXT && engine.dflash2_enabled) {
+                mtp_started = glm_graph_dflash2_run(
+                    engine, ram_mgr, prefetcher, prompt_ids, hidden_states, logits, max_new_tokens,
+                    mtp_eos_id, mtp_distribution, sequence, sampler.rng, emit_mtp,
+                    mtp_error, mtp_greedy);
+            } else if (engine.family_ops.family == ModelFamily::GLM5NEXT) {
                 mtp_started = glm_graph_mtp_run(
                     engine, ram_mgr, prefetcher, prompt_ids, hidden_states, logits, max_new_tokens,
                     mtp_eos_id, mtp_distribution, sequence, sampler.rng, emit_mtp,
@@ -1598,7 +1607,8 @@ const bool token_loop_diag_enabled =
             }
             if (!mtp_started) {
                 engine.qwen4exp_full_graph_failure =
-                    "graph-native MTP failed: " + mtp_error;
+                    std::string(engine.dflash2_enabled ? "graph-native DFlash2" : "graph-native MTP") +
+                    " failed: " + mtp_error;
                 LOG_ERROR("[MTP-GRAPH] %s\n",
                           engine.qwen4exp_full_graph_failure.c_str());
                 return;

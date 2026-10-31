@@ -686,6 +686,16 @@ bool glm5next_full_graph_decode_run(StreamingEngine &engine,
              pos_base, bad, g.D, sum / g.D, mx, hidden_states[0],
              hidden_states[1], hidden_states[2], hidden_states[3]);
   }
+  if (!g.feature_taps.empty()) {
+    const size_t width = (size_t)g.D * g.feature_taps.size();
+    engine.glm_feature_last.resize(width);
+    for (size_t i = 0; i < g.feature_taps.size(); ++i)
+      ggml_backend_tensor_get(g.feature_taps[i], engine.glm_feature_last.data() + i * g.D, 0,
+                              (size_t)g.D * sizeof(float));
+    if (engine.glm_feature_rows.size() >= (size_t)(pos_base + 1) * width)
+      std::memcpy(engine.glm_feature_rows.data() + (size_t)pos_base * width,
+                  engine.glm_feature_last.data(), width * sizeof(float));
+  }
   g.decode_last_pos = pos_base;
   engine.glm5next_full_graph_output_ready = true;
   if (g.logits && engine.qwen4exp_full_graph_logits_target &&

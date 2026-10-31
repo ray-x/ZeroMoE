@@ -419,6 +419,7 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
   engine.mtp_graph_native = config.mtp_graph && config.mtp_enabled;
   engine.qwen4exp_wide_export = engine.mtp_graph_native;
   engine.mtp_draft_device = config.mtp_draft_device;
+  engine.dflash2_config_path = config.dflash2_config_path;
   engine.mtp_draft_tokens = config.mtp_draft_tokens;
   engine.dflash2_enabled = config.dflash2_enabled;
   engine.dflash2_model_path = config.dflash2_model_path;

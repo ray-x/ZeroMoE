@@ -362,6 +362,8 @@ struct FullGraph : zeromoe::graph::GraphCore {
   std::vector<ggml_tensor *> kda_state_storage;
   std::vector<ggml_tensor *> kda_hist_storage;
   std::vector<ggml_tensor *> kda_state_updates;
+  // Layer-output taps ([D, S], HC-collapsed) a drafter consumes; empty unless engine.glm_feature_layers is set.
+  std::vector<ggml_tensor *> feature_taps;
   std::vector<ggml_tensor *> kda_hist_updates;
   std::vector<int> dsa_layers;
   std::vector<std::pair<int, ggml_tensor *>> moe_route_ids;

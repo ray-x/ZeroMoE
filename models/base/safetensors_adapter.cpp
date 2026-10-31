@@ -867,6 +867,58 @@ DenseCpuConfigJson SafetensorsAdapter::parse_dense_config_json(const std::string
   return cfg;
 }
 
+Dflash2ConfigJson SafetensorsAdapter::parse_dflash2_config_json(const std::string &path) {
+  Dflash2ConfigJson cfg;
+  std::ifstream f(path);
+  if (!f)
+    return cfg;
+  std::string json((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  try {
+    JsonParser parser(json);
+    JsonValue root = parser.parse();
+    if (root.type != JsonType::Object)
+      return cfg;
+    cfg.present = true;
+    const auto find = [](const JsonValue &obj, const char *key) -> const JsonValue * {
+      auto it = obj.object_value.find(key);
+      return it == obj.object_value.end() ? nullptr : &it->second;
+    };
+    // dflash_config keys win over top-level ones of the same name.
+    const JsonValue *nested = find(root, "dflash_config");
+    const auto lookup = [&](const char *key) -> const JsonValue * {
+      if (nested && nested->type == JsonType::Object)
+        if (const JsonValue *v = find(*nested, key)) return v;
+      return find(root, key);
+    };
+    const auto number = [&](const char *key, int &dst) {
+      if (const JsonValue *v = lookup(key)) dst = json_int_or(*v, dst);
+    };
+    number("block_size", cfg.block_size);
+    number("mask_token_id", cfg.mask_token_id);
+    number("conv_kernel_size", cfg.conv_kernel_size);
+    number("conv_group_size", cfg.conv_group_size);
+    number("selector_rank", cfg.selector_rank);
+    number("selector_top_k", cfg.selector_top_k);
+    number("num_hidden_layers", cfg.n_layers);
+    number("num_attention_heads", cfg.n_heads);
+    number("num_key_value_heads", cfg.n_kv_heads);
+    number("head_dim", cfg.head_dim);
+    if (const JsonValue *v = lookup("rms_norm_eps")) cfg.eps = json_float_or(*v, cfg.eps);
+    if (const JsonValue *v = lookup("rope_theta")) cfg.rope_theta = json_float_or(*v, cfg.rope_theta);
+    if (const JsonValue *rp = find(root, "rope_parameters"); rp && rp->type == JsonType::Object)
+      if (const JsonValue *v = find(*rp, "rope_theta"))
+        cfg.rope_theta = json_float_or(*v, cfg.rope_theta);
+    if (const JsonValue *v = lookup("rope_is_neox_style"))
+      if (v->type == JsonType::String) cfg.rope_neox = v->string_value == "true" ? 1 : 0;
+    if (const JsonValue *v = lookup("target_layer_ids"); v && v->type == JsonType::Array)
+      for (const auto &e : v->array_value)
+        if (e.type == JsonType::Number) cfg.target_layer_ids.push_back(static_cast<int>(e.number_value));
+  } catch (...) {
+    cfg = Dflash2ConfigJson{};
+  }
+  return cfg;
+}
+
 DenseCpuContract SafetensorsAdapter::apply_dense_config_json(const DenseCpuContract &contract,
                                                              const DenseCpuConfigJson &cfg) {
   if (!cfg.present)

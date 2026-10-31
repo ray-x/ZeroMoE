@@ -7,6 +7,7 @@
 
 #if defined(ZEROMOE_USE_GGML_CUDA)
 #include "glm5next_mtp_graph.hpp"
+#include "glm_graph_target.hpp"
 #include "mtp_graph_draft.hpp"
 #include "mtp_graph_runtime.hpp"
 
@@ -15,102 +16,11 @@
 #include <cmath>
 #include <memory>
 
-extern void layers_forward_gguf(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
-                                LockFreePrefetcher &prefetcher, float *hidden_states,
-                                int S, int pos_base, const int *token_ids);
-extern void hc_expand_embedding(StreamingEngine &engine, const float *hidden_states,
-                                int S, int D);
-extern void rmsnorm_row(float *out, const float *x, const float *w, int D, float eps);
-
 namespace {
 
 using namespace zeromoe::graph;
 
 constexpr size_t kDraftBudgetBytes = size_t{6} << 30;  // NextN weights + head copy + K/V + workspace
-
-bool all_finite(std::span<const float> v) {
-  return std::all_of(v.begin(), v.end(), [](float x) { return std::isfinite(x); });
-}
-
-// output_norm of the trunk's raw (HC-collapsed) hidden row: the input the NextN block consumes.
-bool normalized_target_hidden(const StreamingEngine &engine, const float *raw, float *out) {
-  const auto &c = engine.model_file.architecture_config;
-  auto it = engine.resident_layers.find("output_norm.weight");
-  if (it == engine.resident_layers.end() || !it->second.host_ptr) return false;
-  rmsnorm_row(out, raw, reinterpret_cast<const float *>(it->second.host_ptr), c.hidden, c.eps);
-  return all_finite(std::span<const float>(out, size_t(c.hidden)));
-}
-
-// One token through the production full-graph decode path. `wide` is the
-// output_norm'd hidden the NextN block consumes; `logits` come from the same
-// graph's LM head. Anything that is not the full graph is an error: this path
-// never falls back to layered execution. Verification is stepwise, so the
-// recurrent KDA state never needs a checkpoint (see speculate()).
-class GlmGraphTarget final : public SpecTarget {
- public:
-  GlmGraphTarget(StreamingEngine &engine, RAMSafetyManager &ram,
-                 LockFreePrefetcher &prefetcher)
-      : engine_(engine), ram_(ram), prefetcher_(prefetcher) {}
-
-  bool step(int token, int position, std::span<float> wide, std::span<float> logits,
-            std::string &error) override {
-    const auto &c = engine_.model_file.architecture_config;
-    const size_t D = size_t(c.hidden);
-    if (wide.size() != D || logits.size() != size_t(c.vocab)) {
-      error = "target step buffers have the wrong size";
-      return false;
-    }
-    hidden_.assign(D, 0.0f);
-    if (!spec_embed_token(engine_, token, hidden_.data())) {
-      error = "token embedding failed";
-      return false;
-    }
-    if (c.hc_mult > 1) hc_expand_embedding(engine_, hidden_.data(), 1, int(D));
-    engine_.glm5next_full_graph_output_ready = false;
-    engine_.qwen4exp_full_graph_logits_ready = false;
-    engine_.qwen4exp_full_graph_logits_target = logits.data();
-    engine_.qwen4exp_full_graph_logits_target_size = c.vocab;
-    layers_forward_gguf(engine_, ram_, prefetcher_, hidden_.data(), 1, position, &token);
-    engine_.qwen4exp_full_graph_logits_target = nullptr;
-    engine_.qwen4exp_full_graph_logits_target_size = 0;
-    if (!engine_.qwen4exp_full_graph_failure.empty()) {
-      error = engine_.qwen4exp_full_graph_failure;
-      return false;
-    }
-    if (!engine_.glm5next_full_graph_output_ready ||
-        !engine_.qwen4exp_full_graph_logits_ready) {
-      error = "target step did not execute on the GLM full decode graph";
-      return false;
-    }
-    engine_.glm5next_full_graph_output_ready = false;
-    engine_.qwen4exp_full_graph_logits_ready = false;
-    if (!normalized_target_hidden(engine_, hidden_.data(), wide.data())) {
-      error = "target hidden normalisation failed";
-      return false;
-    }
-    if (!all_finite(wide) || !all_finite(logits)) {
-      error = "target step produced non-finite output";
-      return false;
-    }
-    return true;
-  }
-
-  bool save(int &, std::string &error) override {
-    error = "stepwise GLM verification keeps no target checkpoints";
-    return false;
-  }
-  bool restore(int, std::string &error) override {
-    error = "stepwise GLM verification keeps no target checkpoints";
-    return false;
-  }
-  void release(int) override {}
-
- private:
-  StreamingEngine &engine_;
-  RAMSafetyManager &ram_;
-  LockFreePrefetcher &prefetcher_;
-  std::vector<float> hidden_;
-};
 
 }  // namespace
 
@@ -150,12 +60,13 @@ bool glm_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
   prompt.tokens = prompt_ids;
   prompt.wide.resize(n * D);
   for (size_t i = 0; i < n; ++i)
-    if (!normalized_target_hidden(engine, prompt_hidden.data() + i * D,
-                                  prompt.wide.data() + i * D)) {
+    if (!glm_normalized_target_hidden(engine, prompt_hidden.data() + i * D,
+                                      prompt.wide.data() + i * D)) {
       error = "prompt hidden normalisation failed";
       return false;
     }
-  if (last_logits.size() != V || !all_finite(last_logits)) {
+  if (last_logits.size() != V || !std::all_of(last_logits.begin(), last_logits.end(),
+                                              [](float x) { return std::isfinite(x); })) {
     error = "prompt last-token logits are missing or non-finite";
     return false;
   }
@@ -193,7 +104,7 @@ bool glm_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
                std::chrono::steady_clock::now() - setup_started).count(),
            memory.weights, memory.state, memory.device_workspace, memory.host_workspace);
 
-  GlmGraphTarget target(engine, ram_mgr, prefetcher);
+  GlmGraphTarget target(engine, ram_mgr, prefetcher, GlmGraphTarget::Wide::NormalizedHidden);
   GraphMtpDraft draft(
       std::move(runtime),
       [&engine](int token, float *out) { return spec_embed_token(engine, token, out); }, D);

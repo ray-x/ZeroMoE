@@ -1,6 +1,7 @@
 // EngineRunner phases: load_model.
 // Split from the former run_engine() in src/main.cpp; bodies are unchanged except where
 // a former local became an EngineRunner member of the same name.
+#include "glm_graph_dflash2.hpp"
 #include "engine_runner.hpp"
 #include "qwen/dflash2_config.hpp"
 #include "graph_settings_global.hpp"
@@ -211,7 +212,8 @@ std::expected<void, std::string> EngineRunner::load_model() {
   }
   // DFlash2 block drafter: validate the draft now (allocates nothing) and take
   // its tap layers, so the graph built below publishes those layer inputs.
-  if (config.dflash2_enabled) {
+  // GLM5NEXT's DFlash2 drafter is a safetensors file, set up after the graph (glm_dflash2_prepare below).
+  if (config.dflash2_enabled && detect_model_family(engine.model_file) != ModelFamily::GLM5NEXT) {
     if (config.dflash2_model_path.empty() || config.dflash2_vocab.empty())
       return std::unexpected("spec_type = \"dflash2\" needs spec_draft_model and spec_draft_vocab");
     GGUFFile dflash2_file;
@@ -246,6 +248,11 @@ std::expected<void, std::string> EngineRunner::load_model() {
            "supported: its full-graph path was removed and only the slow "
            "layer-by-layer path remains, without maintenance. Use DeepSeek-V4.1 "
            "(arch \"deepseek41\").\n";
+  }
+  if (engine.dflash2_enabled && engine.family_ops.family == ModelFamily::GLM5NEXT) {
+    std::string dflash2_error;
+    if (!glm_dflash2_prepare(engine, dflash2_error))
+      return std::unexpected("DFlash2 setup failed: " + dflash2_error);
   }
   if (config.mtp_enabled && config.mtp_graph && !engine.mtp_enabled &&
       engine.family_ops.family == ModelFamily::GLM5NEXT) {
