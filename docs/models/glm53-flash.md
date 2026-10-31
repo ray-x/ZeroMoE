@@ -191,10 +191,11 @@ Gotchas:
 
 ## Draft modes: graph-native MTP and DFlash2 (branch `codex/glm-draft-support`, 2026-10-31)
 
-Both run the trunk on the full decode graph and verify every token with it (stepwise, no layered path, no KDA checkpoint
-needed); a graph or draft failure fails the request. Greedy output is identical to plain decode (checked on 48 tokens).
-**They are not faster yet**: verification is one token at a time, so a cycle costs a trunk step per token plus the draft.
-A batched (S = k+1) decode graph with per-token KDA snapshots is the missing piece.
+Both run the trunk on the full decode graph and verify with it (no layered path); a graph or draft failure fails the request.
+Verification is batched when the context fits the dense-attention window (`pos + k + 1 <= indexer_top_k`, `mtp_window`
+default on): one S = k+1 decode pass with per-token KDA state snapshots, committing the snapshot of the last accepted token.
+Beyond that window it falls back to stepwise verification. Stepwise output is identical to plain decode; window output can
+differ at near-tie tokens, because ggml's S > 1 kernels round differently from S = 1.
 
 | | MTP | DFlash2 |
 |---|---|---|
@@ -202,20 +203,27 @@ A batched (S = k+1) decode graph with per-token KDA snapshots is the missing pie
 | draft | `models/glm/glm5next_mtp_graph.cpp` (NextN block, dense latent attention, own F16 K/V) | `models/glm/glm_dflash2_graph.cpp` (5 layers, grouped convs, injected target features, candidate selector) |
 | driver | `core/glm_graph_mtp.cpp` -> `speculate()` | `core/glm_graph_dflash2.cpp` -> `speculate_block()` (`models/graph/block_speculation.hpp`) |
 | draft device | `mtp_draft_device` (default: trunk device); ~5 GiB | same; ~2.7 GiB + LM-head copy |
-| measured | 66% of drafts accepted (47 drafted, k = 3) | 1-6% (see below) |
+| acceptance (palindrome prompt, 96-192 greedy tokens, k = 7) | d1 71-77%, d2 63-71%, d3 59-71%; 2.8 tokens per cycle | d1 76%, d2 69%, d3 71%, d4 77%; 3.25 tokens per cycle |
+
+Per-position acceptance is `accepted/judged` (the `[MTP-GRAPH-POS]` log line); deeper drafts are not judged after a
+rejection, so `accepted/drafted` understates quality. Rebuilding the draft's K/V rows from true hiddens
+(`ZEROMOE_GLM_MTP_REBUILD_ROWS=1`) did not change acceptance and is off.
 
 The MTP GGUF is a separate file (`glm5-next`, block 45); the architecture alias `glm5next`/`glm5-next` is accepted.
 The 3090 whole-layer recipe leaves ~1 GiB free and the graph declines: use the offload-pool profile with
 `ZEROMOE_GLM5NEXT_GPU1_HOT_GIB` lowered so the draft fits on the 5060 Ti (`build_mtp_results/2026-10-31-glm53flash-graphmtp/`).
 
-### DFlash2 status
+### DFlash2 config
 
-`GLM-5.3-Flash-DFlash2.safetensors` has no config.json. Geometry (5 layers, 32/8 heads x 128, FFN 12288, 16-wide conv groups,
-selector rank 256, 5 feature layers) is read from the tensors; block size, mask token, feature layer ids, rope theta/style,
-rms eps and selector top-k are **assumed** and logged as such at startup. Calibration sweep (palindrome prompt, 64 tokens,
-accepted drafts / cycles): even-spread layers 10/53, layers 12,22,32,43 13/50, rope 1e4 13/50, eps 1e-5 17/46, interleaved
-rope 4/59, layers shifted by +1 13/50, by -1 11/52. None gets near a working drafter (a block drafter should accept the first
-token well over 50% of the time), so either the assumed settings or the feature definition (HC-collapsed layer output) is wrong,
-or there is a bug that no test has caught: the convolution maths is tested against a plain loop
-(`tests/test_dflash2_ops.cpp`) and the driver against a fake target (`tests/test_block_speculation.cpp`), but no intermediate
-value has been compared with a reference run. Needed to close this: the checkpoint's config.json (or any reference activations).
+The checkpoint ships without config.json; the published one (`incoai/GLM-5.3-Flash-DFlash2`) is `configs/glm53flash-dflash2.json`:
+block 8, mask token 154856, selector top-k 16, rms eps 1e-5, rope theta 1e4 (NeoX), feature layers 5,14,24,33,42 taken as the
+output of each layer (HC-collapsed by mean). These are the built-in defaults for a 5-feature drafter on the 45-layer trunk.
+Guessing them first (mask 154821, eps 1e-6, theta 1e6, layers 1,11,22,32,42) gave 1-6% acceptance; shifting the feature layers
+by +1 with the real config is slightly worse (3.1 vs 3.25 tokens per cycle, 192 tokens).
+
+### Speed
+
+Acceptance is not the limit. In the offload-pool profile ~80% of routed experts are cold on the CPU, so a window pass costs
+roughly linearly in tokens (S = 2: 2.0x, S = 4: ~3.5x of one decode step), and speculation cannot beat plain decode there
+(plain 9.5 tok/s; MTP window 4.2-5.8 tok/s). Speed-up needs a placement where most experts are device-resident, or a
+window pass whose CPU lane is overlapped.

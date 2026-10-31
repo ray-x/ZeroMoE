@@ -135,25 +135,26 @@ bool resolve_config(const SafetensorsModelInfo &model, const Dflash2ConfigJson &
   if (from_json(json.block_size > 0)) c.block_size = json.block_size;
   else assume("block_size=" + std::to_string(c.block_size));
   if (from_json(json.mask_token_id >= 0)) c.mask_token_id = json.mask_token_id;
-  else { c.mask_token_id = 154821; assume("mask_token_id=154821 ([MASK] of the GLM tokenizer)"); }
+  else { c.mask_token_id = 154856; assume("mask_token_id=154856"); }
   if (from_json(json.selector_top_k > 0)) c.selector_top_k = json.selector_top_k;
   else assume("selector_top_k=" + std::to_string(c.selector_top_k));
   if (from_json(json.eps > 0.0f)) c.eps = json.eps;
-  else assume("rms_norm_eps=1e-6");
+  else assume("rms_norm_eps=1e-5");
   if (from_json(json.rope_theta > 0.0f)) c.rope_theta = json.rope_theta;
-  else assume("rope_theta=1e6");
+  else assume("rope_theta=1e4");
   if (from_json(json.rope_neox >= 0)) c.rope_neox = json.rope_neox != 0;
   else assume("rope_is_neox_style=true");
   if (from_json(!json.target_layer_ids.empty())) c.target_layers = json.target_layer_ids;
   else {
-    // The DFlash reference spreads the feature layers evenly over [1, n-3].
-    const int span = trunk_layers - 3 - 1;
-    for (int i = 0; i < n_features; ++i)
-      c.target_layers.push_back(n_features == 1 ? trunk_layers / 2
-                                                : 1 + (2 * i * span + (n_features - 1)) / (2 * (n_features - 1)));
+    // Published GLM-5.3-Flash-DFlash2 layout; any other checkpoint needs its config.json.
+    if (n_features == 5 && trunk_layers == 45) c.target_layers = {5, 14, 24, 33, 42};
+    else {
+      error = "DFlash2 target_layer_ids are unknown for this checkpoint; pass its config.json (spec_dflash2_config)";
+      return false;
+    }
     std::string text = "target_layer_ids=[";
     for (size_t i = 0; i < c.target_layers.size(); ++i) text += (i ? "," : "") + std::to_string(c.target_layers[i]);
-    assume(text + "] (DFlash even-spread heuristic)");
+    assume(text + "] (published GLM-5.3-Flash layout)");
   }
   if (static_cast<int>(c.target_layers.size()) != n_features ||
       !std::is_sorted(c.target_layers.begin(), c.target_layers.end()) ||

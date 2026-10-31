@@ -19,12 +19,12 @@ namespace glm_dflash2 {
 // which are listed in `assumed` so a run never silently depends on a guess.
 struct Config {
   int hidden = 0, n_layers = 0, n_heads = 0, n_kv_heads = 0, head_dim = 0, ffn = 0;
-  int conv_kernel = 2, conv_group = 0, selector_rank = 0, selector_top_k = 8;
+  int conv_kernel = 2, conv_group = 0, selector_rank = 0, selector_top_k = 16;
   int vocab = 0;
   int block_size = 8;
   int mask_token_id = -1;
   std::vector<int> target_layers;  // ascending: trunk layers whose outputs feed `fc`
-  float eps = 1e-6f, rope_theta = 1.0e6f;
+  float eps = 1e-5f, rope_theta = 1.0e4f;
   bool rope_neox = true;
   std::vector<std::string> assumed;  // fields that did not come from the checkpoint or its config
 };

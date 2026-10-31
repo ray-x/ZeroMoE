@@ -1,0 +1,27 @@
+{
+ "architectures": [
+  "DFlash2DraftModel"
+ ],
+ "dflash_config": {
+  "block_size": 8,
+  "conv_group_size": 16,
+  "conv_kernel_size": 2,
+  "mask_token_id": 154856,
+  "selector_rank": 256,
+  "selector_top_k": 16,
+  "target_layer_ids": [
+   5,
+   14,
+   24,
+   33,
+   42
+  ]
+ },
+ "rms_norm_eps": 1e-05,
+ "rope_parameters": {
+  "rope_theta": 10000.0,
+  "rope_type": "default"
+ },
+ "num_target_layers": 45,
+ "head_dim": 128
+}
