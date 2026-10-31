@@ -367,13 +367,9 @@ public:
     bool has_engram_model = false;
     GGUFFile dense_model_file;      // separate dense GGUF (config.dense_model_path); optional
     bool has_dense_model = false;
-    // Standalone "shared" MTP/NextN checkpoint (config.mtp_model_path),
-    // Qwen4Exp's own convention -- see EngineConfig::mtp_model_path's own
-    // comment. Only its blk.<n_layers>.* tensors are read (resident-loaded
-    // whole, via initialize_resident_memory's explicit-source overload --
-    // see graph_initializer.cpp's qwen4exp_nextn_manifest); token_embd/
-    // output are deliberately absent from this file and resolved from
-    // model_file instead wherever the NextN forward pass needs them.
+    // Optional standalone MTP/NextN checkpoint (config.mtp_model_path).
+    // Its draft-block tensors are resident-loaded from this source; token
+    // embeddings and the output head fall back to model_file when absent.
     GGUFFile mtp_model_file;
     bool has_mtp_model = false;
 
@@ -924,6 +920,7 @@ public:
     // Graph-native Qwen4Exp MTP (EngineConfig::mtp_graph). Implies
     // qwen4exp_wide_export so the full graph publishes the draft's inputs.
  bool mtp_graph_native = false;
+    int mtp_draft_device = -1;  // see EngineConfig::mtp_draft_device
  // Request-scoped hook for preparing the Qwen4Exp draft graph after the target
  // decode graph is admitted but before full-graph prefill executes.
  bool qwen4exp_mtp_prefetch_requested = false;

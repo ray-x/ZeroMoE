@@ -114,14 +114,10 @@ struct EngineConfig {
   std::string dspark_dump_path;
   std::string
       dense_model_path; // Optional: separate GGUF for dense layers (e.g. 4-bit)
-  // Optional: a standalone "shared" MTP/NextN checkpoint (Qwen4Exp's own
-  // mtp-*-shared-*.gguf convention) -- carries ONLY the dedicated draft-
-  // block tensors (blk.<n_layers>.*: attention, MoE, HC, nextn.* bridge/
-  // head) and deliberately omits token_embd.weight/output.weight, which
-  // this engine instead reuses directly from the already-loaded base
-  // model (see StreamingEngine::mtp_model_file / has_mtp_model). Distinct
-  // from GLM5NEXT/GLM_DSA's own NextN tensors, which already live inside
-  // model_path itself and need no second file.
+  // Optional standalone MTP/NextN GGUF. Qwen4Exp uses its shared-checkpoint
+  // convention; GLM5NEXT/GLM_DSA may also store the single NextN block here
+  // instead of in the base GGUF. In either case, token_embd.weight/output
+  // may be reused from the base model.
   std::string mtp_model_path;
 
   // Generation parameters
@@ -526,6 +522,10 @@ struct EngineConfig {
   // Qwen4Exp MTP runs on the full-graph target with a graph-native draft (spec_type="draft-mtp"); the layered
   // speculators were removed, so false is refused at startup. Kept as a key for old configs.
   bool mtp_graph = true;
+  // CUDA device for the graph-native GLM NextN draft (weights, K/V, workspace).
+  // -1 = the trunk's device. A second GPU keeps the draft out of the trunk's VRAM
+  // budget; only the hidden row and logits cross between devices.
+  int mtp_draft_device = -1;
 
   // moe_gpu_accum: accumulate routed-expert outputs on the DEVICE and download
   // one [S,D] per layer, instead of downloading every expert's [n,D] output so
@@ -2880,6 +2880,8 @@ inline bool EngineConfig::load(const std::string &path) {
     }
   }
   mtp_graph = doc.root.get_bool("mtp_graph", mtp_graph);
+  mtp_draft_device = (int)doc.root.get_int("mtp_draft_device", mtp_draft_device);
+  if (mtp_draft_device < -1) mtp_draft_device = -1;
   mtp_draft_tokens =
       (int)doc.root.get_int("spec_draft_n_max", mtp_draft_tokens);
   if (mtp_draft_tokens < 1) mtp_draft_tokens = 1;

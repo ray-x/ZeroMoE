@@ -884,6 +884,7 @@ if(GGML_CUDA)
         models/graph/ggml_moe_graph_builder.cpp
         models/graph/mtp_graph_runtime.cpp
         models/qwen/qwen4exp_mtp_graph.cpp
+        models/glm/glm5next_mtp_graph.cpp
         backends/ggml/ggml_moe_transfer_manager.cpp
         backends/ggml/ggml_moe_runner.cpp
         backends/ggml/ggml_router_runner.cpp
@@ -930,6 +931,7 @@ if(GGML_CUDA)
         models/glm/ggml_glm5next_proj_backend.cpp
         core/spec_tokens.cpp
         core/qwen4exp_graph_mtp.cpp
+        core/glm_graph_mtp.cpp
         backends/cpu/kernels_cpu.cpp
         models/qwen/qwen_moe.cpp
         models/base/model_factory.cpp
@@ -1023,6 +1025,7 @@ if(GGML_CUDA)
         models/graph/ggml_moe_graph_builder.cpp
         models/graph/mtp_graph_runtime.cpp
         models/qwen/qwen4exp_mtp_graph.cpp
+        models/glm/glm5next_mtp_graph.cpp
         backends/ggml/ggml_moe_transfer_manager.cpp
         backends/ggml/ggml_moe_runner.cpp
         backends/ggml/ggml_router_runner.cpp
@@ -1070,6 +1073,7 @@ if(GGML_CUDA)
         core/spec_tokens.cpp
         core/qwen4exp_graph_mtp.cpp
         models/qwen/dflash2_draft.cpp
+        core/glm_graph_mtp.cpp
         backends/cpu/kernels_cpu.cpp
         models/qwen/qwen_moe.cpp
         models/base/model_factory.cpp

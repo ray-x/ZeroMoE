@@ -27,6 +27,7 @@
 #include "memory_guard.hpp" // deterministic host-budget admission arithmetic
 #include "dsv41_router_selection.hpp"
 #include "deepseek_cache_policy.hpp"
+#include "model_family.hpp"
 #include "option_b_global_hot.hpp" // Option-B global-pool hot-set selection (header-only)
 #include <algorithm>
 #include <array>
@@ -3019,6 +3020,14 @@ void test_tokenizer_metadata_shard() {
   std::cout << "Tokenizer metadata shard fallback PASSED.\n";
 }
 
+void test_glm53flash_architecture_alias() {
+  GGUFFile base, mtp;
+  base.kv_string["general.architecture"] = "glm5next";
+  mtp.kv_string["general.architecture"] = "glm5-next";
+  assert(detect_model_family(base) == ModelFamily::GLM5NEXT);
+  assert(detect_model_family(mtp) == detect_model_family(base));
+}
+
 int main(int argc, char **argv) {
   std::cout << "=== ZeroMoE Component Tests ===\n";
   struct TestEntry {
@@ -3061,6 +3070,7 @@ int main(int argc, char **argv) {
       // currently aborts (assert) on a pre-existing, unrelated failure, and
       // registration order is execution order here.
       {"qwen4exp_layer_detection", test_qwen4exp_layer_detection},
+      {"glm53flash_arch_alias", test_glm53flash_architecture_alias},
       {"qwen4exp_gdn_delta_step", test_qwen4exp_gdn_delta_step},
       {"qwen4exp_gdn_delta_chunk", test_qwen4exp_gdn_delta_chunk},
       {"qwen4exp_l2_norm", test_qwen4exp_l2_norm},

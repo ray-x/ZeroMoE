@@ -449,26 +449,39 @@ bool GGUFGraphInitializer::build_model_graph(StreamingEngine &engine,
       engine.has_mtp_model && !nextn_in_base && detect_model_family(file) == ModelFamily::Qwen4Exp;
   if (engine.has_mtp_model && nextn_in_base && detect_model_family(file) == ModelFamily::Qwen4Exp)
     n_layer_nextn = engine.mtp_model_file.get_config_int("nextn_predict_layers", 0);
+  // GLM NextN draft in a separate MTP GGUF: the base file has no nextn block and the draft file declares
+  // nextn_predict_layers = 1 with block_count = base + 1, so the block sits at index n_layers.
+  const ModelFamily metadata_family = detect_model_family(file);
+  const bool glm_mtp_outside_base =
+      engine.has_mtp_model && n_layer_nextn == 0 &&
+      (metadata_family == ModelFamily::GLM5NEXT || metadata_family == ModelFamily::GLM_DSA) &&
+      engine.mtp_model_file.get_config_int("nextn_predict_layers", 0) == 1 &&
+      static_cast<int64_t>(engine.mtp_model_file.get_config_int("block_count", 0)) ==
+          static_cast<int64_t>(n_layer_all) + 1;
   if (qwen4exp_shared_mtp) {
     n_layer_nextn = engine.mtp_model_file.get_config_int("nextn_predict_layers", 0);
+  } else if (glm_mtp_outside_base) {
+    n_layer_nextn = 1;
   }
-  if (n_layer_nextn < 0 || (!qwen4exp_shared_mtp && n_layer_nextn >= n_layer_all)) {
+  const bool nextn_outside_base =
+      qwen4exp_shared_mtp || glm_mtp_outside_base;
+  if (n_layer_nextn < 0 || (!nextn_outside_base && n_layer_nextn >= n_layer_all)) {
     LOG_STREAM_ERROR() << "[GRAPH] Invalid nextn_predict_layers="
                        << n_layer_nextn << " for block_count=" << n_layer_all
                        << " -- expected 0 <= nextn_predict_layers < block_count.\n";
     return false;
   }
   c.n_layer_nextn = n_layer_nextn;
-  c.n_layers = qwen4exp_shared_mtp ? n_layer_all : (n_layer_all - n_layer_nextn);
+  c.n_layers = nextn_outside_base ? n_layer_all : (n_layer_all - n_layer_nextn);
   if (n_layer_nextn > 0) {
     LOG_STREAM_INFO()
         << "[GRAPH] block_count=" << n_layer_all
         << " nextn_predict_layers=" << n_layer_nextn
         << " -- using n_layers=" << c.n_layers
-        << (qwen4exp_shared_mtp
-                ? " for the target forward pass (shared MTP file's own "
+        << (nextn_outside_base
+                ? " for the target forward pass (the separate MTP file's "
                   "extra block sits at layer index n_layers, not carved "
-                  "out of the base file's own trunk count); "
+                  "out of the base file's trunk count); "
                 : " for the target forward pass (excludes NextN/MTP draft "
                   "block(s); ")
         << "MTP is enabled only after model-gated validation below).\n";
@@ -590,6 +603,8 @@ bool GGUFGraphInitializer::build_model_graph(StreamingEngine &engine,
   // below now read instead of the old scattered is_mla-bool checks. See
   // family_ops.hpp for the full rationale.
   ModelFamily fam = detect_model_family(file);
+  const bool glm_family = fam == ModelFamily::GLM5NEXT ||
+                          fam == ModelFamily::GLM_DSA;
   if (fam == ModelFamily::MiMo2) {
     std::string reason;
     if (!configure_mimo2(file, c, reason)) {
@@ -1808,6 +1823,24 @@ if (fam == ModelFamily::Qwen4Exp) {
                              "generation\n";
       } else {
         const std::string p = "blk." + std::to_string(mtp_layer) + ".";
+        GGUFFile &mtp_source =
+            engine.has_mtp_model ? engine.mtp_model_file : file;
+        bool source_compatible = true;
+        if (engine.has_mtp_model) {
+          source_compatible =
+              detect_model_family(engine.mtp_model_file) == fam &&
+              (engine.mtp_model_file.get_config_int("block_count", 0) ==
+                   n_layer_all ||
+               glm_mtp_outside_base) &&
+              engine.mtp_model_file.get_config_int(
+                  "nextn_predict_layers", 0) == 1 &&
+              engine.mtp_model_file.get_config_int("embedding_length", 0) ==
+                  c.hidden &&
+              engine.mtp_model_file.get_config_int("expert_count", 0) ==
+                  c.n_experts &&
+              engine.mtp_model_file.get_config_int("expert_used_count", 0) ==
+                  c.topk;
+        }
         const char *required[] = {
             "nextn.eh_proj.weight", "nextn.enorm.weight", "nextn.hnorm.weight",
             "attn_norm.weight",
@@ -1819,14 +1852,17 @@ if (fam == ModelFamily::Qwen4Exp) {
             "ffn_down_shexp.weight",
         };
         std::string missing;
+        if (!source_compatible)
+          missing = "MTP GGUF metadata does not match the GLM target";
         for (const char *suffix : required) {
-          if (file.tensors.find(p + suffix) == file.tensors.end()) {
+          if (mtp_source.tensors.find(p + suffix) ==
+              mtp_source.tensors.end()) {
             if (!missing.empty()) missing += ", ";
             missing += suffix;
           }
         }
         auto has = [&](const std::string &name) {
-          return file.tensors.find(name) != file.tensors.end();
+          return mtp_source.tensors.find(name) != mtp_source.tensors.end();
         };
         if (!missing.empty() || !has(p + "ffn_gate_exps.weight") ||
             !has(p + "ffn_up_exps.weight") ||
@@ -1839,7 +1875,12 @@ if (fam == ModelFamily::Qwen4Exp) {
           mtp_active = true;
           LOG_STREAM_INFO() << "[MTP] GLM NextN validation passed: one extra "
                                "DSA/MLA+MoE block at layer "
-                            << mtp_layer << "\n";
+                            << mtp_layer
+                            << (engine.has_mtp_model
+                                    ? " from " +
+                                          engine.mtp_model_file.resolved_file_path
+                                    : " inline")
+                            << "\n";
         }
       }
     } else {
@@ -2306,7 +2347,7 @@ if (fam == ModelFamily::Qwen4Exp) {
     }
   }
 
-  if (mtp_active && fam != ModelFamily::Qwen4Exp) {
+  if (mtp_active && glm_family && !engine.has_mtp_model) {
     const int l = c.n_layers;
     const std::string p = "blk." + std::to_string(l) + ".";
     // The GLM reference MTP block reuses the target token embedding/output
@@ -2336,6 +2377,39 @@ if (fam == ModelFamily::Qwen4Exp) {
     dense_preload_manifest.push_back(p + "ffn_gate_shexp.weight");
     dense_preload_manifest.push_back(p + "ffn_up_shexp.weight");
     dense_preload_manifest.push_back(p + "ffn_down_shexp.weight");
+    engine.layers_experts[l].resize(std::max(1, c.n_experts));
+    for (int e = 0; e < c.n_experts; ++e) {
+      engine.layers_experts[l][e].expert_id = -1;
+      engine.layers_experts[l][e].slab_buffer = nullptr;
+      engine.layers_experts[l][e].slab_capacity = 0;
+    }
+  }
+
+  if (mtp_active && glm_family && engine.has_mtp_model) {
+    const int l = c.n_layers;
+    const std::string p = "blk." + std::to_string(l) + ".";
+    std::vector<std::string> glm_nextn_manifest = {
+        p + "nextn.eh_proj.weight", p + "nextn.enorm.weight",
+        p + "nextn.hnorm.weight", p + "attn_norm.weight",
+        p + "attn_q_a.weight", p + "attn_q_a_norm.weight",
+        p + "attn_q_b.weight", p + "attn_kv_a_mqa.weight",
+        p + "attn_kv_a_norm.weight", p + "attn_k_b.weight",
+        p + "attn_v_b.weight", p + "attn_output.weight",
+        p + "ffn_norm.weight", p + "ffn_gate_inp.weight",
+        p + "exp_probs_b.bias", p + "ffn_gate_shexp.weight",
+        p + "ffn_up_shexp.weight", p + "ffn_down_shexp.weight",
+        p + "ffn_gate_exps.weight", p + "ffn_up_exps.weight",
+        p + "ffn_down_exps.weight"};
+    for (const char *optional : {"nextn.embed_tokens.weight",
+                                 "nextn.shared_head_norm.weight",
+                                 "nextn.shared_head_head.weight",
+                                 "ffn_gate_inp_shexp.weight"}) {
+      if (engine.mtp_model_file.tensors.find(p + optional) !=
+          engine.mtp_model_file.tensors.end())
+        glm_nextn_manifest.push_back(p + optional);
+    }
+    engine.initialize_resident_memory(glm_nextn_manifest,
+                                      &engine.mtp_model_file);
     engine.layers_experts[l].resize(std::max(1, c.n_experts));
     for (int e = 0; e < c.n_experts; ++e) {
       engine.layers_experts[l][e].expert_id = -1;

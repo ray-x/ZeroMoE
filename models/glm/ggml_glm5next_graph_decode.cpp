@@ -15,8 +15,9 @@ using namespace glm5next_graph;
 bool glm5next_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
                                         const int *) {
   const auto prepare_start = std::chrono::steady_clock::now();
-  // MTP's own speculator runs on the legacy path; a cluster node keeps the graph and drafts with the NextN graph.
-  if (!graph_enabled_for(engine) || (engine.mtp_enabled && engine.cluster_layer_hi <= 0) || pos_base < 0 ||
+  // A cluster node keeps the graph and drafts with the NextN graph; graph-native MTP runs the trunk on the graph.
+  if (!graph_enabled_for(engine) ||
+      (engine.mtp_enabled && !engine.mtp_graph_native && engine.cluster_layer_hi <= 0) || pos_base < 0 ||
       engine.max_t <= 0 ||
       pos_base >= engine.max_t)
     return false;

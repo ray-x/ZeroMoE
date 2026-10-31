@@ -198,11 +198,8 @@ std::expected<void, std::string> EngineRunner::load_model() {
           4096, allow_unaligned_direct_io(engine.dense_model_file));
   }
 
-  // Optional standalone "shared" MTP/NextN checkpoint (Qwen4Exp convention
-  // -- see EngineConfig::mtp_model_path's own comment). Loaded BEFORE
-  // build_model_graph below so graph_initializer.cpp's own MTP validation
-  // can see engine.has_mtp_model/mtp_model_file when deciding whether
-  // Qwen4Exp MTP is actually available for this run.
+  // Optional standalone MTP/NextN checkpoint. Load it before build_model_graph
+  // so family-specific validation can inspect its metadata and tensors.
   if (!config.mtp_model_path.empty()) {
     if (!engine.mtp_model_file.load_header(config.mtp_model_path)) {
       return std::unexpected("Failed to parse MTP GGUF (mtp_model_path)");
@@ -250,6 +247,12 @@ std::expected<void, std::string> EngineRunner::load_model() {
            "layer-by-layer path remains, without maintenance. Use DeepSeek-V4.1 "
            "(arch \"deepseek41\").\n";
   }
+  if (config.mtp_enabled && config.mtp_graph && !engine.mtp_enabled &&
+      engine.family_ops.family == ModelFamily::GLM5NEXT) {
+    return std::unexpected(
+        "graph-native GLM MTP was requested but the NextN block failed validation "
+        "(check mtp_model_path and the [MTP] log lines); not falling back to layered MTP");
+  }
   engine.qwen4exp_full_graph_required =
       engine.family_ops.family == ModelFamily::Qwen4Exp &&
       qwen4exp_full_graph_decode_enabled();
@@ -259,7 +262,7 @@ std::expected<void, std::string> EngineRunner::load_model() {
         "Qwen4Exp full-graph decode is enabled but full-graph prefill is "
         "disabled; configure both graph phases or explicitly exempt this run");
   }
-  // MTP is graph-native only (the layer-by-layer speculators were removed): Qwen4Exp's graph MTP, and GLM-DSA's
+  // MTP is graph-native only (the layer-by-layer speculators were removed): Qwen4Exp's and GLM5NEXT's graph MTP, and GLM-DSA's
   // NextN block on the cluster node that owns the LM head (the pipelined two-host decode). Anything else is refused
   // here instead of switching the model's graph off.
   if (engine.mtp_enabled) {
@@ -269,8 +272,11 @@ std::expected<void, std::string> EngineRunner::load_model() {
       if (!engine.mtp_graph_native)
         return std::unexpected("Qwen4Exp MTP runs only on the full graph (mtp_graph = true); the layered MTP "
                                "speculator was removed");
+    } else if (fam == ModelFamily::GLM5NEXT && engine.mtp_graph_native) {
+      // GLM-5.3 Flash: NextN draft from the separate MTP GGUF on the full-graph target (glm_graph_mtp.cpp).
+      engine.qwen4exp_wide_export = false;
     } else {
-      engine.mtp_graph_native = false;  // Qwen4Exp's graph MTP only
+      engine.mtp_graph_native = false;  // Qwen4Exp and GLM5NEXT graph MTP only
       engine.qwen4exp_wide_export = false;
       const bool glm_head_node = fam == ModelFamily::GLM_DSA && engine.cluster_layer_hi > 0 &&
                                  engine.cluster_layer_hi >= n_layers;

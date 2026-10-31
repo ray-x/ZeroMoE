@@ -21,6 +21,7 @@
 #include "qwen4exp_graph_mtp.hpp"
 #include "dflash2_draft.hpp"
 #include "qwen/ggml_qwen4exp_graph.hpp"
+#include "glm_graph_mtp.hpp"
 #include "shutdown.hpp"
 #include <unordered_map>
 #include <vector>
@@ -1579,15 +1580,22 @@ const bool token_loop_diag_enabled =
             }
             LOG_INFO("[MTP-GREEDY] selector=%s temperature=%.3f\n",
                      mtp_greedy ? "direct-argmax" : "probability-vector", temperature);
-            mtp_started = engine.dflash2_enabled
-                ? qwen4exp_graph_dflash2_run(
-                      engine, ram_mgr, prefetcher, prompt_ids, logits, max_new_tokens,
-                      mtp_eos_id, mtp_distribution, sequence, sampler.rng, emit_mtp,
-                      mtp_error, mtp_greedy)
-                : qwen4exp_graph_mtp_run(
-                      engine, ram_mgr, prefetcher, prompt_ids, logits, max_new_tokens,
-                      mtp_eos_id, mtp_distribution, sequence, sampler.rng, emit_mtp,
-                      mtp_error, mtp_greedy, mtp_support);
+            if (engine.family_ops.family == ModelFamily::GLM5NEXT) {
+                mtp_started = glm_graph_mtp_run(
+                    engine, ram_mgr, prefetcher, prompt_ids, hidden_states, logits, max_new_tokens,
+                    mtp_eos_id, mtp_distribution, sequence, sampler.rng, emit_mtp,
+                    mtp_error, mtp_greedy);
+            } else {
+                mtp_started = engine.dflash2_enabled
+                    ? qwen4exp_graph_dflash2_run(
+                          engine, ram_mgr, prefetcher, prompt_ids, logits, max_new_tokens,
+                          mtp_eos_id, mtp_distribution, sequence, sampler.rng, emit_mtp,
+                          mtp_error, mtp_greedy)
+                    : qwen4exp_graph_mtp_run(
+                          engine, ram_mgr, prefetcher, prompt_ids, logits, max_new_tokens,
+                          mtp_eos_id, mtp_distribution, sequence, sampler.rng, emit_mtp,
+                          mtp_error, mtp_greedy, mtp_support);
+            }
             if (!mtp_started) {
                 engine.qwen4exp_full_graph_failure =
                     "graph-native MTP failed: " + mtp_error;

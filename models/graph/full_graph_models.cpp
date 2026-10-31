@@ -1173,7 +1173,7 @@ class Glm5NextGraphModel final : public FullGraphModelBase<Glm5NextGraphModel> {
 
   bool supports_prefill_continuation(const StreamingEngine &) const override { return true; }
 
-  // MTP and multi-token decode are not graph-supported.
+  // Multi-token decode is not graph-supported; MTP only through the graph-native driver.
   bool accepts(const StreamingEngine &e, const ModelGraphRequest &r) const {
     return r.phase != ModelGraphPhase::Decode ||
            (r.n_tokens == 1 && r.pos_base >= 0);
