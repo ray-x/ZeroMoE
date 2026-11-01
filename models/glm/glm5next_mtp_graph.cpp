@@ -203,15 +203,18 @@ std::shared_ptr<MtpGraphState> build(std::shared_ptr<StreamingEngine> owner,
     const bool routed = suffix == "ffn_gate_exps.weight" || suffix == "ffn_up_exps.weight" ||
                         suffix == "ffn_down_exps.weight";
     if (opts.cpu_experts && routed) {
-      // Aliases the engine's resident host copy: no extra host memory, nothing in VRAM.
+      // Aliases the engine's resident host copy (no extra host memory, nothing in VRAM) when it is aligned for ggml's CPU
+      // buffers, which assert on a misaligned pointer; otherwise the tensor gets its own CPU copy.
+      void *host = const_cast<void *>(static_cast<const void *>(source->host_ptr));
+      const bool aligned = reinterpret_cast<uintptr_t>(host) % 64 == 0;
       ggml_backend_buffer_t buffer =
-          ggml_backend_cpu_buffer_from_ptr(const_cast<void *>(static_cast<const void *>(source->host_ptr)),
-                                           ggml_nbytes(t));
-      if (!buffer || ggml_backend_tensor_alloc(buffer, t, const_cast<void *>(static_cast<const void *>(source->host_ptr))) !=
-                         GGML_STATUS_SUCCESS) {
-        error = "cannot alias the GLM draft expert tensor on the CPU: " + name;
+          aligned ? ggml_backend_cpu_buffer_from_ptr(host, ggml_nbytes(t)) : ggml_backend_alloc_buffer(g->cpu, ggml_nbytes(t));
+      if (!buffer ||
+          ggml_backend_tensor_alloc(buffer, t, aligned ? host : ggml_backend_buffer_get_base(buffer)) != GGML_STATUS_SUCCESS) {
+        error = "cannot place the GLM draft expert tensor on the CPU: " + name;
         return false;
       }
+      if (!aligned) ggml_backend_tensor_set(t, host, 0, ggml_nbytes(t));
       g->host_buffers.push_back(buffer);
       return true;
     }
