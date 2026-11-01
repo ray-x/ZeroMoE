@@ -99,6 +99,12 @@ target_include_directories(block_speculation_test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/models/graph)
 add_test(NAME block_speculation COMMAND block_speculation_test)
 
+add_executable(promotion_policy_test EXCLUDE_FROM_ALL
+    tests/test_promotion_policy.cpp)
+target_include_directories(promotion_policy_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/models/graph)
+add_test(NAME promotion_policy COMMAND promotion_policy_test)
+
 # ---------------------------------------------------------------------------
 # Build options
 # ---------------------------------------------------------------------------

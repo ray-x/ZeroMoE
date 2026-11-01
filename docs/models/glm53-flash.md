@@ -266,20 +266,55 @@ Same box and prompt as below (palindrome, greedy, 160 tokens, 3090 + 5060 Ti, of
   before draft admission") since the multi-token CPU lane was enabled; it ran before that (3.25 tokens per cycle at 192 tokens).
   The failure has not been investigated.
 
-### Speed
+### Graph-native MTP: measured recipe (2026-11-01)
 
-Measured on this box (AJ IQ2_XXS, offload pool, 3090 + 5060 Ti, 96 greedy tokens, palindrome prompt, quiet box; results in
-`build_mtp_results/2026-10-31-glm53flash-graphmtp/hot_ab/`): plain decode 77-81 ms/token (12.3-13.0 tok/s steady) with
-`graph_gpu1_hot_gib` of 6, 8, 14.2 alike; the hot-set size on the 5060 Ti does not move it.
+Config: `configs/bench/glm53flash_mtp_offload_pool.toml` (MTP GGUF draft, `spec_draft_n_max = 2`, offload pool, 3090 + 5060 Ti).
+Workload: 18 held-out coding prompts (`tests/moe_usage_survey/prompts`, every 4th of the coding categories), 96 greedy tokens
+each, aggregate decode speed (graph setup per request included), `--threads 10`. Plain decode is the same prompts with no draft.
 
-MTP, k = 3, window verification: one S = 4 pass takes 262 ms with the CPU lane (298 ms before the lane was enabled for
-windows; `bg.lane_multi_token`) and yields 2.6 tokens per cycle, so about 100 ms/token: slower than plain decode (6.8-7.9 vs
-8.2-10.4 tok/s decode wall). The CPU lane computes the cold experts of the layer while the GPU works, and its work grows
-linearly with the window: 50 ms per token for S = 1, 200 ms for S = 4, because consecutive tokens route to almost disjoint
-experts (the live lane counter shows 32-43% of routed experts are cold, 2.5-3.4 per layer per token, depending on the hot-set size). The window therefore costs T(4)/T(1) ~ 3.3, above the 2.6 tokens it
-yields. Qwen3.8's 2x comes from a small cold fraction (13,000 hot experts, CPU half 13 ms of a 34 ms window, see
-`docs/design/mtp-graph-generic.md`).
+| setup | decode |
+|---|---|
+| plain decode, 13 GiB hot on the 5060 Ti, assist 3/1 | 13.49 tok/s |
+| plain decode, same, assist 6/2 | 12.64 tok/s |
+| MTP k = 3, draft experts on the CPU, 12 GiB hot, window assist 6/2 | 13.65 tok/s |
+| MTP k = 2, same | 14.04 tok/s |
+| MTP k = 2, `graph_gpu1_hot_gib = "auto"` (12.17 GiB) | **14.35 tok/s** (+6% over plain) |
+| the published config run from the file | 14.38 tok/s |
 
-Acceptance (the draft) is therefore not the limit on this placement; the cold-expert CPU time per distinct expert is. A
-speed-up needs fewer cold experts per token (more resident experts, so a smaller quant or more VRAM), a faster CPU expert
-kernel, or sharing expert reads across the tokens of a window.
+What produced the gain, in the order it was found (palindrome prompt, 160 tokens, steady decode):
+
+1. **Draft experts on the CPU (`graph_mtp_cpu_experts`).** 96% of the MTP draft is the NextN layer's 288 routed experts. With them in
+   host memory the draft needs 0.71 GB of VRAM instead of 5.09 GB, at +2.3 ms per draft step, and the 5060 Ti holds 12 GiB of hot
+   experts instead of 8 (cold routes 46.7% to 36.3%, verify window 258 to 220 ms).
+2. **GPU assist for decode windows.** The assist (cold experts copied to a VRAM ring and computed on a GPU while the CPU lane
+   works) used to apply only to single-token steps. `EarlyReadyLane` now builds it for S > 1 on MMQ layers. A 4-token window drops
+   from 220 to 171 ms with 6 slots on the 3090 and 2 on the 5060 Ti (`graph_window_assist_slots`, `graph_window_assist2_slots`);
+   4 slots on the 5060 Ti is worse (195 ms: its x8 link stalls the tail).
+3. **Window size.** The window's CPU lane time is linear in the tokens verified (about 0.33 ms per cold row, ~11.6 rows per layer
+   call at k = 3), so k = 2 beats k = 3 here (14.04 vs 13.65) although acceptance is lower per cycle at k = 3.
+4. **`graph_gpu1_hot_gib = "auto"`.** Free VRAM on the second GPU minus the draft (1.0 GiB with CPU experts, 5.4 GiB with GPU
+   experts, 3.2 GiB for DFlash2), the 1.8 GiB prefill workspace and a 0.4 GiB margin, computed once from the empty card.
+5. **`moe_cache_gb = 0`** sizes the 3090 cache to fill the card (about 15 GB at context 4096) instead of the former fixed 12.4 GB.
+
+**Why the CPU lane is the limit.** A live counter in the lane (`[GLM5NEXT-LANE] CPU-offloaded routes`) shows 32-43% of routed
+experts are cold (2.5-3.4 per layer per token, depending on the hot-set size), and a 4-token window computes about four times as
+many as one plain step because consecutive tokens route to nearly disjoint experts. A `perf` profile of the window lane shows 67%
+of CPU time in `ggml_vec_dot_iq2_xxs_q8_K` (the AVX-512 kernel of patch 0009) and under 2% in barriers and activation quantization;
+the lane is as fast with 6 threads as with 10. Raw sequential DRAM reads reach 51 GB/s with 4-6 threads, the lane about 20 GB/s.
+Per output token, MTP (k = 3, 12 GiB hot) costs ~82 ms against ~62 ms for plain decode before window assist: the GPU side amortizes
+(20 vs 30 ms) but the CPU side does not (57 vs 32 ms), because 29% of the verified rows belong to rejected drafts.
+
+**Promotion (`graph_promote_budget`, off by default).** After each decode pass, experts the CPU lane just computed are copied from
+their pinned DDR copy into free slots of the 3090's aliased VRAM cache by a paced worker (512 KiB chunks, so the lane's own layer
+outputs never queue behind a whole expert), then moved from the cold to the hot route map between passes. The free slots come
+from lowering `pinned_vram_capacity` (900 leaves 909), are filled at start-up from the usage ranking, evicted least recently used
+(ties: lowest ranking count, nothing touched in the last 4 steps), and keep their contents across requests. The first
+promotions of each run are compared byte for byte with the DDR copy. Result: it removes 2-3 points of cold routes on the coding
+set but not decode time (14.35 tok/s with and without; 14.04 with 1400 pins), because the freed pins cost what the pool wins on
+short generations. It helped one long single prompt (62.0 to 54.6 ms/token) and is chaotic across budgets, so it stays off.
+With a whole-card hot set of the same size, a ranking built from coding prompts only is no better than the shipped one
+(held-out cold routes 43.8% against 44.1%, `bench/ranking_coverage.py`).
+
+**Not worth pursuing here.** DFlash2 (section above), more than 2 slots of second-GPU window assist, more than 6 threads for the
+lane, a coding-specific ranking, a CPU version of DFlash2 (dense, 2.7 GB read per draft pass).
+

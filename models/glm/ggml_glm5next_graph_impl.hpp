@@ -95,6 +95,8 @@ bool early_ready_wanted(bool has_overlap_work);
 bool split_load_wanted();
 // Number of resident cold experts per layer the lane may run on a second CUDA stream (0 = off).
 int gpu_assist_slots();
+int gpu_assist_slots_for(int n_tokens);
+int gpu_assist2_slots_for(int n_tokens);
 // The CUDA device that is not the trunk (core) device: hot experts and the second assist ring live there.
 int second_gpu_device(int core_device);
 int gpu_assist2_device(int core_device);

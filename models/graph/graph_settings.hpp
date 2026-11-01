@@ -135,6 +135,8 @@ struct GraphSettings {
   Resolved<double> prefill_split;
   Resolved<long> prefill_ahead;
   Resolved<long> promote_budget;
+  Resolved<long> window_assist_slots;
+  Resolved<long> window_assist2_slots;
   Resolved<double> gpu1_hot_gib;
   Resolved<double> core_hot_gib;
   Resolved<std::string> gpu1_whole_layers;  // Qwen: comma list of layers whose every expert not on GPU 0 goes to GPU 1 (first claim on graph_gpu1_hot_gib)
@@ -394,6 +396,10 @@ inline const std::vector<Field<long>> &long_fields() {
        claims_for(F::Glm), {}, false},
       {"promote_budget", ZEROMOE_SETTINGS_REF(tun.promote_budget), 0, Parse::IntStrict,
        claims_for(Family::Glm), {}, false},
+      {"window_assist_slots", ZEROMOE_SETTINGS_REF(tun.window_assist_slots), 6, Parse::IntStrict,
+       claims_for(Family::Glm), {}, false},
+      {"window_assist2_slots", ZEROMOE_SETTINGS_REF(tun.window_assist2_slots), 2, Parse::IntStrict,
+       claims_for(Family::Glm), {}, false},
       {"prefill_ahead", ZEROMOE_SETTINGS_REF(tun.prefill_ahead), 2, Parse::IntStrict,
        claims_for(F::Glm), {}, false},
       {"cpu_lm_head", ZEROMOE_SETTINGS_REF(tun.cpu_lm_head), 0, Parse::FlagOn,
@@ -640,6 +646,7 @@ if (name == "mem_guard_floor_mb")
   if (name == "assist2_device") return n >= -1 && n <= 1000;
   if (name == "prefill_ahead") return n >= 0 && n <= 1000;
   if (name == "promote_budget") return n >= 0 && n <= 1024;
+  if (name == "window_assist_slots" || name == "window_assist2_slots") return n >= 0 && n <= 8;
   if (name == "pilot_k") return n >= 0 && n <= 16;
   if (name == "pilot_cold_k") return n >= 0 && n <= 8;
   if (name == "pilot_gate_min_samples") return n >= 1 && n <= 1000000;
@@ -735,6 +742,8 @@ inline const char *meaning(const std::string &name) {
       {"prefill_ahead", "GLM prefill read-ahead layers (0 disables)."},
       {"gpu1_hot_gib", "Hot-expert budget on the second GPU, in GiB (0 disables). GLM: unset or auto fills the free VRAM."},
       {"core_hot_gib", "GLM hot-expert budget on the CoreEngine GPU, in GiB (0 disables; unset or auto fills the VRAM dense weights and the graph do not need)."},
+      {"window_assist_slots", "GLM speculative decode windows (more than one token per pass): GPU-assist slots on the trunk GPU. A window has several times a token's cold experts, so it uses more slots than single-token decode."},
+      {"window_assist2_slots", "GLM speculative decode windows: GPU-assist slots on the second GPU (its link is slower; more than 2 stalls the tail)."},
       {"promote_budget", "GLM decode: copy up to this many frequently routed cold experts per token from pinned DDR into free VRAM cache slots (0 disables)."},
       {"graph_pin_gb", "GLM graph-RAM pin budget in GiB (0 uses engine default capped at 24)."},
       {"graph_resident_gb", "GLM full-graph resident expert budget in GiB (0 disables)."},
@@ -896,6 +905,8 @@ inline const std::vector<Override> &family_overrides() {
        "GPU assist of 3 slots is the measured setting for the GLM graph (docs/GLM5.3-Flash-baseline.md)"},
       {Family::Ling, "prefill_min_batch", 2,
        "value used by Ling31FlashGraphModel before the resolver existed"},
+      {Family::Glm, "mtp_cpu_experts", 1,
+       "the NextN layer's routed experts are 96% of the draft and cost ~2 ms per draft step on the CPU; in VRAM they displace ~650 hot experts (docs/models/glm53-flash.md)"},
       {Family::Glm, "alloc_floor_mib", 2048,
        "GLM keeps a 2 GiB graph allocator admission floor by default"},
   };

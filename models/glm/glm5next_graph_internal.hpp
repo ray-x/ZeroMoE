@@ -133,6 +133,8 @@ struct PartialExpertLayer {
   // the cache), -1 for a free dynamic slot, otherwise the expert it holds or is receiving.
   std::vector<int32_t> dyn_owner;
   std::vector<uint64_t> dyn_use;
+  std::vector<uint32_t> dyn_prior;  // usage-ranking count of the expert a slot holds (tie-break for eviction)
+  std::vector<uint32_t> prior;       // n_experts: usage-ranking count, 0 when unranked
   std::vector<uint8_t> dyn_busy;  // copy in flight
   std::vector<uint8_t> is_cold;   // n_experts: served by the CPU lane (promotion candidates)
   std::vector<int> slot_last_use;

@@ -43,7 +43,7 @@ EarlyReadyLane *adopt_cold_lane(FullGraph &g, int layer,
         *o->store, layer, split_load_wanted(),
         "[GGML-GLM5NEXT-OFFLOAD]");
   }
-  if (gpu_assist_slots() > 0 && offload_layer(layer) && gpu_assist_layer_ok(g, layer)) {
+  if (gpu_assist_slots_for(g.S) > 0 && offload_layer(layer) && gpu_assist_layer_ok(g, layer)) {
     if (OffloadState *o = get_offload(*g.engine)) {
       // One backend + one ring per assist device, shared by every lane of this graph; freed with the last lane.
       // Device 0: ZEROMOE_GLM5NEXT_ASSIST_DEVICE (default the trunk's device), GPU_ASSIST slots. Optional device 1:
@@ -64,11 +64,11 @@ EarlyReadyLane *adopt_cold_lane(FullGraph &g, int layer,
         const long v = zeromoe::graphsettings::active_settings().tun.assist_device.value;
         return v >= 0 ? static_cast<int>(v) : g.device;
       }();
-      std::shared_ptr<GpuAssistShared> shared = make_ring(shared_weak[0], assist_dev, gpu_assist_slots());
+      std::shared_ptr<GpuAssistShared> shared = make_ring(shared_weak[0], assist_dev, gpu_assist_slots_for(g.S));
       std::shared_ptr<GpuAssistShared> shared2;
       const int assist2_dev = gpu_assist2_device(g.device);
-      if (assist2_dev >= 0 && assist2_dev != assist_dev && gpu_assist2_slots() > 0)
-        shared2 = make_ring(shared_weak[1], assist2_dev, gpu_assist2_slots());
+      if (assist2_dev >= 0 && assist2_dev != assist_dev && gpu_assist2_slots_for(g.S) > 0)
+        shared2 = make_ring(shared_weak[1], assist2_dev, gpu_assist2_slots_for(g.S));
       lane->balanced_assist = true;  // CPU / assist split by measured per-expert cost (GLM)
       if (pilot_copy_on() && g.decode_mode && stage_layer_active(g, layer)) {
         if (StageRuntime *st = get_stage(g)) {

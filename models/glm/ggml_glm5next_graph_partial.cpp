@@ -364,10 +364,23 @@ double glm_gpu1_hot_gib(const FullGraph &g) {
     const int chunk = set_chunk > 0 ? (int)set_chunk : glm5next_default_prefill_chunk();
     // A chunk of >= 64 tokens runs the second GPU's hot branch in prefill: ~2.6-2.7 GB of workspace there, flat
     // from 128 to 256 tokens (measured on a 3090).
-    const double reserve_gib = 1.0 + (chunk >= 64 ? 2.75 : 0.0);
+    double reserve_gib = 1.0 + (chunk >= 64 ? 2.75 : 0.0);
+    // A speculative draft placed on this GPU (mtp_draft_device) is admitted after the target graph, so its memory
+    // is not taken yet at this first plan: keep it free.
+    const StreamingEngine &e = *g.engine;
+    const char *draft = "no draft";
+    if (e.dflash2_enabled && e.mtp_draft_device == dev) {
+      reserve_gib += 3.2;  // measured 2.70 GiB of DFlash2 dense weights plus workspace
+      draft = "DFlash2 draft";
+    } else if (e.has_mtp_model && e.mtp_draft_device == dev) {
+      const bool cpu_experts = zeromoe::graphsettings::active_settings().tun.mtp_cpu_experts.value != 0;
+      reserve_gib += cpu_experts ? 1.0 : 5.4;  // measured 0.71 GB (experts on the CPU) / 5.09 GB (on the GPU) plus workspace
+      draft = cpu_experts ? "MTP draft, experts on the CPU" : "MTP draft, experts on the GPU";
+    }
     g_gpu1_hot_resolved_gib = std::max(0.0, free_gib - reserve_gib);
     LOG_INFO("[GGML-GLM5NEXT-GPU1-HOT] auto budget %.2f GiB on device %d (free %.2f GiB - %.2f GiB for the assist "
-             "ring and a %d-token prefill chunk)\n", g_gpu1_hot_resolved_gib, dev, free_gib, reserve_gib, chunk);
+             "ring, a %d-token prefill chunk and %s)\n", g_gpu1_hot_resolved_gib, dev, free_gib, reserve_gib, chunk,
+             draft);
   }
   return g_gpu1_hot_resolved_gib;
 }

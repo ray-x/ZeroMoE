@@ -169,6 +169,17 @@ int gpu_assist2_slots() {
   return n;
 }
 
+// Slot counts for a graph that verifies `n_tokens` tokens per pass: a speculative window has several times a single token's cold
+// experts, so it uses its own (larger) counts.
+int gpu_assist_slots_for(int n_tokens) {
+  if (n_tokens <= 1) return gpu_assist_slots();
+  return std::max(0, std::min(8, int(zeromoe::graphsettings::active_settings().tun.window_assist_slots.value)));
+}
+int gpu_assist2_slots_for(int n_tokens) {
+  if (n_tokens <= 1) return gpu_assist2_slots();
+  return std::max(0, std::min(8, int(zeromoe::graphsettings::active_settings().tun.window_assist2_slots.value)));
+}
+
 int gpu_assist_slots() {
   static const int n = std::max(
       0, std::min(8, int(zeromoe::graphsettings::active_settings()
