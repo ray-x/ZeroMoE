@@ -615,10 +615,12 @@ static bool decode_run_impl(StreamingEngine &engine, float *hidden_states, int p
                    routed, c.topk, moe_layers, 100.0 * (1.0 - cold_t / routed), 100.0 * staged_t / routed,
                    100.0 * assist_t / routed, 100.0 * (cold_t - assist_t - staged_t) / routed);
       }
-      uint64_t calls = 0, split = 0, a_runs = 0, a_experts = 0;
+      uint64_t calls = 0, split = 0, a_runs = 0, a_experts = 0, routed_rows = 0, cold_rows = 0;
       int64_t wait = 0, compute = 0, stall = 0, a_stall = 0, b_us = 0, p1 = 0, p2 = 0, pl = 0;
       for (auto &entry : g.early_ready) {
         calls += entry.second->calls;
+        routed_rows += entry.second->routed_rows;
+        cold_rows += entry.second->cold_rows;
         split += entry.second->split_runs;
         wait += entry.second->wait_us;
         compute += entry.second->compute_us;
@@ -641,6 +643,9 @@ static bool decode_run_impl(StreamingEngine &engine, float *hidden_states, int p
                  (unsigned long long)a_runs, (unsigned long long)a_experts, a_stall / 1000.0 / lane_tokens,
                  EarlyReadyLane::balance_cost_us[0], EarlyReadyLane::balance_cost_us[1],
                  EarlyReadyLane::balance_cost_us[2]);
+      LOG_INFO("[GLM5NEXT-LANE] CPU-offloaded routes: %.1f%% (%llu of %llu routed rows, %.2f cold experts per row-group of %d)\n",
+               routed_rows ? 100.0 * (double)cold_rows / (double)routed_rows : 0.0, (unsigned long long)cold_rows,
+               (unsigned long long)routed_rows, calls ? (double)cold_rows / (double)calls : 0.0, g.S);
       LOG_INFO("[GLM5NEXT-LANE] breakdown ms/token: begin_load=%.1f phase1_graph=%.1f phase2_graph=%.1f unsplit_graph=%.1f assist_wait=%.1f\n",
                b_us / 1000.0 / lane_tokens, p1 / 1000.0 / lane_tokens, p2 / 1000.0 / lane_tokens, pl / 1000.0 / lane_tokens,
                a_stall / 1000.0 / lane_tokens);

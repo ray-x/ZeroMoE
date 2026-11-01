@@ -159,6 +159,7 @@ struct EarlyReadyLane {
   size_t reservation = 0;
   uint64_t calls = 0, early_calls = 0, gpu_pending = 0;  // `calls` is the per-token generation (§3.8)
   uint64_t all_hot_visits = 0, all_hot_skips = 0;
+  uint64_t routed_rows = 0, cold_rows = 0;  // routed (token, expert) rows seen / owned by this CPU lane
   uint64_t output_uploads = 0;
   int64_t wait_us = 0, compute_us = 0;
   // Profiler-free per-layer attribution: the host gap between this lane's
@@ -830,6 +831,8 @@ struct EarlyReadyLane {
       if (!std::isfinite(weights[i])) report_nonfinite_weights(i, n_rows);
       cold_count += cpu_mask[ids[i]] != 0.0f;
     }
+    routed_rows += (uint64_t)n_rows;
+    cold_rows += (uint64_t)cold_count;
     const cudaError_t tail = cudaStreamQuery(producer_stream);
     GGML_ASSERT(tail == cudaSuccess || tail == cudaErrorNotReady);
     gpu_pending += tail == cudaErrorNotReady;
