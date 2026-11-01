@@ -40,6 +40,25 @@ record is not reproduced on the current code with these prompts (it used one pro
 prompt). The AJ run used the offload pool too (pool 88 holds all of AJ's experts), not the whole-layer placement of the old record. The files are also different models (teacher-forced top-1
 agreement 77%, mean KL 0.35). The GSQ-RCO file reads 34.5% more expert bytes per token; its CPU kernel is a different, less optimised one.
 
+## GLM-5.3-Flash (AJ IQ2_XXS), graph-native MTP, 3090 + 5060 Ti (2026-11-01)
+**Model files:** target `GLM-5.3-Flash-AJ-IQ2_XXS-0000{1,2}-of-00002.gguf` (87.35 GB, 2.230 bpw), draft `GLM-5.3-Flash-MTP-Q4_K.gguf` (4.27 GiB, one NextN layer, 288 routed experts). **Code:** branch `codex/glm-draft-support` merged with master `4aab666`; ggml `8baabd53b` + patches 0001-0017 + host-node 0001-0003; see `git log -- configs/bench/perf-baselines.md` for the commit that records this row.
+
+Config: `configs/bench/glm53flash_mtp_offload_pool.toml` (`spec_draft_n_max = 2`, `graph_mtp_cpu_experts`, `graph_gpu1_hot_gib = "auto"`, window assist 6/2), `--threads 10`,
+`--graph-offload-usage-file docs/ssd-offload/data/glm53flash_usage_base_plus_decode100.txt --graph-alloc-floor-mib 512`, run under `scripts/run_capped.sh --limit-gb 112`.
+Workload: the 18 held-out coding prompts of `tests/moe_usage_survey/prompts` (every 4th of the coding categories; `bench/make_survey_sets.py`-style split), 96 greedy tokens each,
+one engine session, aggregate `Rates: decode=` figure (per-request graph setup included). Plain decode uses the same prompts, `pool_base` config, 13 GiB hot on the 5060 Ti, default assist (3/1).
+
+| Metric | Baseline | Config / note |
+|---|---|---|
+| decode, MTP k = 2 | **14.38 tok/s** (1,728 tokens / 120.2 s) | clean tree 2026-11-01; first MTP number above plain decode on this placement |
+| decode, plain, same prompts | 13.37-13.49 tok/s | 13.49 earlier build, 13.37 clean tree; 35% of routed experts cold (2.8 per layer per token) |
+| decode, MTP k = 2, GSQ-RCO 3.0-bit file | 14.42 tok/s (plain 13.59) | host_ram_gb = 26 (the 16 GB host budget refuses the window graph's lane scratch for this file) |
+| decode, palindrome prompt, steady (pos >= 30) | MTP 16.5 tok/s (window 136 ms), plain 16.1 tok/s (62 ms) | single prompt, 160 tokens, 14.2 GiB hot for plain, auto (12.2 GiB) for MTP |
+| verify window, 4 tokens, palindrome | 171 ms with window assist 6/2 (220 ms without) | `[GGML-GLM5NEXT-WINDOW-TIME]`, median |
+| draft | 5.1 ms per step with the draft's experts on the CPU (2.8 ms on the GPU); 0.71 GB VRAM instead of 5.09 GB | `graph_mtp_cpu_experts` |
+
+Not baselines: promotion (`graph_promote_budget`) is break-even (14.35 tok/s with, 14.35 without); DFlash2 is slower (11.0 tok/s at k = 3, 5.6 at the published block of 8). Details and the full sweep: `docs/models/glm53-flash.md`.
+
 ## GLM-5.3-Flash (AJ IQ2_XXS), 3090 + 5060 Ti
 **Model file:** `GLM-5.3-Flash-AJ-IQ2_XXS-0000{1,2}-of-00002.gguf`, IQ2_XXS/IQ2_S experts, 87.35 GB (81.35 GiB), 2.230 bpw. **Code:** record commit `e247325` (2026-10-16), older ggml fork; see the table above.
 

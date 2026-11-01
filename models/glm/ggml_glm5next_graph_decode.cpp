@@ -644,7 +644,7 @@ static bool decode_run_impl(StreamingEngine &engine, float *hidden_states, int p
                  (unsigned long long)a_runs, (unsigned long long)a_experts, a_stall / 1000.0 / lane_tokens,
                  EarlyReadyLane::balance_cost_us[0], EarlyReadyLane::balance_cost_us[1],
                  EarlyReadyLane::balance_cost_us[2]);
-      LOG_INFO("[GLM5NEXT-LANE] CPU-offloaded routes: %.1f%% (%llu of %llu routed rows, %.2f cold experts per row-group of %d)\n",
+      LOG_DEBUG("[GLM5NEXT-LANE] CPU-offloaded routes: %.1f%% (%llu of %llu routed rows, %.2f cold experts per row-group of %d)\n",
                routed_rows ? 100.0 * (double)cold_rows / (double)routed_rows : 0.0, (unsigned long long)cold_rows,
                (unsigned long long)routed_rows, calls ? (double)cold_rows / (double)calls : 0.0, g.S);
       LOG_INFO("[GLM5NEXT-LANE] breakdown ms/token: begin_load=%.1f phase1_graph=%.1f phase2_graph=%.1f unsplit_graph=%.1f assist_wait=%.1f\n",

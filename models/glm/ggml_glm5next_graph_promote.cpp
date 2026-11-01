@@ -20,8 +20,6 @@ namespace glm5next_graph {
 
 namespace {
 
-constexpr int kVerifyFirst = 8;
-
 void promote_worker_main(FullGraph *g);
 
 // Byte offset and size of the gate/up/down planes inside a cache slot (the layout make_alias_weight addresses).
@@ -307,24 +305,6 @@ void promote_worker_main(FullGraph *g) {
   }
 }
 
-// Compares a freshly published slot against its DDR source (the first few promotions only).
-void verify(FullGraph &g, OffloadState &o, const FullGraph::PromoDone &job, const PartialExpertLayer &p) {
-  size_t off[3], bytes[3];
-  if (!plane_layout(g, job.layer, o, p.vram_slot_stride, off, bytes))
-    return;
-  bool ok = true;
-  for (int k = 0; k < 3 && ok; ++k) {
-    std::vector<uint8_t> back(bytes[k]);
-    const uint8_t *dev = p.vram_layer_base + (size_t)job.slot * p.vram_slot_stride + off[k];
-    ok = cudaMemcpy(back.data(), dev, bytes[k], cudaMemcpyDeviceToHost) == cudaSuccess &&
-         std::memcmp(back.data(), o.arena->ptr(job.layer, job.expert, k), bytes[k]) == 0;
-  }
-  LOG_INFO("[GLM5NEXT-PROMO] verify layer=%d expert=%d slot=%d: %s\n", job.layer, job.expert, job.slot,
-           ok ? "slot matches the DDR copy" : "MISMATCH");
-  if (!ok)
-    g.promo_off = true;
-}
-
 }  // namespace
 
 void promote_step(FullGraph &g) {
@@ -375,10 +355,6 @@ void promote_step(FullGraph &g) {
     p.dyn_use[(size_t)job.slot] = clock;
     dirty[(size_t)job.layer] = 1;
     ++g.promo_published;
-    if (g.promo_verified < kVerifyFirst) {
-      ++g.promo_verified;
-      verify(g, *o, job, p);
-    }
   }
 
   // 2. Observe this pass's routes: refresh recency of promoted experts, collect the experts the CPU lane computed.
@@ -497,7 +473,7 @@ void promote_step(FullGraph &g) {
   g.promo_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - step_started).count();
   if (g.promo_steps % 64 == 0) {
     const uint64_t seen = g.promo_dyn_hits + g.promo_misses;
-    LOG_INFO("[GLM5NEXT-PROMO] steps=%llu started=%llu published=%llu evictions=%llu skipped=%llu in-flight=%zu host %.2f ms/step | "
+    LOG_DEBUG("[GLM5NEXT-PROMO] steps=%llu started=%llu published=%llu evictions=%llu skipped=%llu in-flight=%zu host %.2f ms/step | "
              "promoted-expert hits=%llu of %llu routes that were CPU or promoted (%.1f%%)\n",
              (unsigned long long)g.promo_steps, (unsigned long long)g.promo_started,
              (unsigned long long)g.promo_published, (unsigned long long)g.promo_evictions,

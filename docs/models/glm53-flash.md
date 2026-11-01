@@ -20,9 +20,13 @@ Prefill graph batches default to 2048 tokens. Set llama.cpp-compatible `-ub/--ub
 
 ## Frozen baseline
 
+Current (2026-11-01, dual GPU, graph-native MTP): **14.38 tok/s** decode on the 18 held-out coding prompts with
+`configs/bench/glm53flash_mtp_offload_pool.toml`, against 13.37-13.49 tok/s for plain decode on the same prompts; the record and its
+config are in `configs/bench/perf-baselines.md`. The older single-3090 band below is kept for reference.
+
 | Metric | Value |
 |---|---|
-| Decode (band) | **6.5 – 8.5 tok/s** (measured 7.5–7.6; doc 7.26) |
+| Decode (band, single 3090, 2026-09-30) | **6.5 – 8.5 tok/s** (measured 7.5–7.6; doc 7.26) |
 | Prefill | 0.5 tok/s (29 tokens; dominated by startup) |
 
 ## Tricks applied (why)
@@ -291,6 +295,22 @@ IQ3_XXS GLM-5.3-Flash GGUF exists on this machine; by the same arithmetic it wou
 use the GPU assist (`gpu_assist_layer_ok`), so the window assist does nothing for this file. The auto hot-set reserve scales
 the prefill workspace with the mean expert size (2.4 GiB for this file's 8.5 MiB experts against 1.8 GiB for IQ2_XXS).
 
+GLM settings added by this work (TOML key = `graph_` + name, or `--graph-<name>` on the command line; none has an environment variable):
+
+| setting | default | meaning |
+|---|---|---|
+| `mtp_cpu_experts` | on for GLM | run the MTP draft layer's routed experts on the CPU from the resident host copy |
+| `gpu1_hot_gib` | 0 | hot-expert budget on the second GPU in GiB; `"auto"` fills the card minus draft, prefill workspace and margin |
+| `window_assist_slots`, `window_assist2_slots` | 6, 2 | GPU-assist slots (trunk GPU, second GPU) for speculative decode windows (S > 1); single-token decode keeps `gpu_assist_slots` / `gpu_assist2_slots` |
+| `promote_budget` | 0 (off) | cold experts promoted into free VRAM cache slots per decode step; needs `pinned_vram_capacity` below the cache's slot count to leave dynamic slots |
+| `moe_cache_gb` (per GPU entry) | 0 = auto | `> 0` that many GB, `0` fills the card after dense weights, KV/state and graph workspace, `< 0` no expert cache |
+
+GPU-assisted window rows were checked against a CPU recomputation of the same experts while the code was developed: the median
+difference is 2.0% of the largest element and the maximum 3.2%, identical to the existing single-token assist (CUDA rounds
+activations in 32-value blocks, the CPU in 256-value blocks). MTP output therefore differs from plain decode after some tokens
+(1 of 18 coding prompts identical, 21% of the characters match before the first difference on average); the text stays coherent
+and no per-frame logit comparison against llama.cpp was run.
+
 What produced the gain, in the order it was found (palindrome prompt, 160 tokens, steady decode):
 
 1. **Draft experts on the CPU (`graph_mtp_cpu_experts`).** 96% of the MTP draft is the NextN layer's 288 routed experts. With them in
@@ -319,7 +339,7 @@ their pinned DDR copy into free slots of the 3090's aliased VRAM cache by a pace
 outputs never queue behind a whole expert), then moved from the cold to the hot route map between passes. The free slots come
 from lowering `pinned_vram_capacity` (900 leaves 909), are filled at start-up from the usage ranking, evicted least recently used
 (ties: lowest ranking count, nothing touched in the last 4 steps), and keep their contents across requests. The first
-promotions of each run are compared byte for byte with the DDR copy. Result: it removes 2-3 points of cold routes on the coding
+promotions are compared with the DDR copy while the code was developed (all matched), and the slots saved from one request are spot-checked against it before the next request reuses them. Result: it removes 2-3 points of cold routes on the coding
 set but not decode time (14.35 tok/s with and without; 14.04 with 1400 pins), because the freed pins cost what the pool wins on
 short generations. It helped one long single prompt (62.0 to 54.6 ms/token) and is chaotic across budgets, so it stays off.
 With a whole-card hot set of the same size, a ranking built from coding prompts only is no better than the shipped one

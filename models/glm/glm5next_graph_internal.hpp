@@ -318,7 +318,7 @@ struct FullGraph : zeromoe::graph::GraphCore {
   std::unique_ptr<PromoWorker> promo_worker;
   size_t promo_pending = 0;  // copies queued, running, or finished but not yet published
   uint64_t promo_clock = 0, promo_started = 0, promo_published = 0, promo_evictions = 0, promo_dyn_hits = 0,
-           promo_misses = 0, promo_skipped = 0, promo_verified = 0, promo_steps = 0;
+           promo_misses = 0, promo_skipped = 0, promo_steps = 0;
   double promo_ms = 0.0;  // host time spent in promote_step
 
 
