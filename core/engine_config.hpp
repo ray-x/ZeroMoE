@@ -28,7 +28,11 @@ struct GpuConfig {
   double vram_gb = 0.0;      // Usable VRAM budget (0 = auto-detect)
   double dense_gb = 0.0;     // GB reserved for dense layers
   double kv_cache_gb = 0.0;  // GB reserved for KV cache
-  double moe_cache_gb = 0.0; // GB reserved for expert LRU cache
+  // GB reserved for the expert LRU cache. > 0: that size. 0 (or unset): auto, grow to fill the VRAM the dense
+  // weights, KV/state and graph workspace leave free. < 0: no expert cache on this GPU.
+  double moe_cache_gb = 0.0;
+  bool moe_cache_auto = false;     // moe_cache_gb was 0/unset in the config
+  bool moe_cache_disabled = false; // moe_cache_gb was negative; moe_cache_gb itself is then 0
   // > 0: size the cache to FILL the VRAM that dense weights, KV and graph workspace do not claim, ignoring
   // moe_cache_gb (so a copied or stale config cannot waste memory). Dual-role GPU: cache = free VRAM after the
   // dense weights are resident - this many GB. Vault GPU: cache = total VRAM - this many GB (it includes the
@@ -3133,6 +3137,12 @@ gdn_proj_ggml = doc.root.get_bool("gdn_proj_ggml", gdn_proj_ggml);
     gc.dense_gb = gt.get_double("dense_gb");
     gc.kv_cache_gb = gt.get_double("kv_cache_gb");
     gc.moe_cache_gb = gt.get_double("moe_cache_gb");
+    if (gc.moe_cache_gb < 0.0) {
+      gc.moe_cache_disabled = true;
+      gc.moe_cache_gb = 0.0;
+    } else {
+      gc.moe_cache_auto = gc.moe_cache_gb == 0.0;
+    }
     gc.moe_cache_reserve_gb = gt.get_double("moe_cache_reserve_gb");
     gc.active_layer_weight = gt.get_int("active_layer_weight", 0);
     gc.active_layer_capacity_slots =
@@ -3270,14 +3280,14 @@ inline bool EngineConfig::validate() {
       if (gc.kv_cache_gb <= 0)
         gc.kv_cache_gb = std::min(5.0, available * 0.3);
       if (gc.role == "dense+moe" && gc.moe_cache_gb <= 0 &&
-          !qwen4exp_option_b_disable_legacy_cache) {
+          !gc.moe_cache_disabled && !qwen4exp_option_b_disable_legacy_cache) {
         gc.moe_cache_gb = available - gc.dense_gb - gc.kv_cache_gb;
         if (gc.moe_cache_gb < 0)
           gc.moe_cache_gb = 0;
       }
     }
     if (gc.role == "moe") {
-      if (gc.moe_cache_gb <= 0 &&
+      if (gc.moe_cache_gb <= 0 && !gc.moe_cache_disabled &&
           !qwen4exp_option_b_disable_legacy_cache)
         gc.moe_cache_gb = gc.vram_gb - 1.0;
     }
@@ -4592,7 +4602,7 @@ role         = "dense"          # "dense", "moe", or "dense+moe"
 vram_gb      = 16.0             # 0 = auto-detect
 dense_gb     = 7.5              # GB for dense layers (attn, norms, embed, lm_head)
 kv_cache_gb  = 4.5              # GB for KV cache
-moe_cache_gb = 0                # no expert cache on this GPU
+moe_cache_gb = -1               # < 0: no expert cache on this GPU (0 = auto-fill, > 0 = that many GB)
 
 # GPU 1: Expert Vault — MoE LRU cache
 [[gpus]]

@@ -35,6 +35,10 @@ Prefill graph batches default to 2048 tokens. Set llama.cpp-compatible `-ub/--ub
 
 - `host_ram_gb=106` needs `106 + 21.5 = 127.5 GiB` of `MemAvailable`; on a 125 GiB box preflight
   refuses, so run under `run_capped.sh` with .
+- `moe_cache_gb` on the GPU: `> 0` is that size in GB, `0` (or unset) grows the cache to fill the VRAM left after the
+  dense arena, KV/state and graph workspace (the 3090 gets ~15.0 GB at context 4096; the log line
+  `[GPU] moe_cache_gb=0 (auto)` shows the arithmetic), `< 0` disables it. 16 GB does not fit: prefill and the decode state
+  arena are declined.
 - `graph_alloc_floor_mib = 512` (root TOML) is required for the GSQ-RCO profile or the dense arena
   refuses and decode silently falls back to legacy. The old
   `ZEROMOE_GLM5NEXT_ALLOC_FLOOR_MIB` env alias is not wired to the settings resolver on current

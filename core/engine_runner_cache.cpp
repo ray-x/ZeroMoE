@@ -639,8 +639,41 @@ std::expected<void, std::string> EngineRunner::setup_vram_expert_cache() {
     const double fallback_config_gb = fallback_gb * kBytesPerGb / 1.0e9;
     // The cap is the core GPU's free VRAM minus the graph's reserve: it only bounds the core GPU. Another card keeps its
     // configured size (a 24 GB card next to a 16 GB core was cut to 9.3 GiB by the core's figure).
+    bool core_cache_disabled = false;
     for (auto &gc : fallback_config.gpus) {
-      if (gc.device_id == gpu.get_core_device() && gc.moe_cache_gb > fallback_config_gb)
+      if (gc.device_id == gpu.get_core_device()) {
+        core_cache_disabled = gc.moe_cache_disabled;
+        if (gc.moe_cache_auto && glm_shared_expert_cache && !option_b_disable_legacy_cache) {
+          // moe_cache_gb = 0: grow the cache until only what the graph still needs after it is left free. The
+          // graph allocates its dense arena and KV/state arena after this point, so reserve both rather than
+          // the flat 6 GiB used for other families.
+          size_t dense_bytes = 0;
+          for (const auto &entry : engine.model_file.tensors) {
+            if (entry.first.find("_exps") != std::string::npos ||
+                entry.first.rfind("token_embd", 0) == 0)
+              continue;
+            dense_bytes += entry.second.size_bytes;
+          }
+          constexpr double kStateGibPer1kCtx = 0.19; // measured: 0.76 GiB at 4096 on the 45-layer GLM-5.3-Flash
+          // Device memory taken between this sizing and the dense arena (pinned staging, fast-path copies, CUDA
+          // contexts): 0.7 GiB measured, and the dense estimate below is ~0.15 GiB under the arena.
+          constexpr double kPreArenaGib = 0.9;
+          // Free memory the prefill admission needs after the arena (0.2 GiB + 0.85 MiB/token + 1 GiB margin, a
+          // 512-token batch) and the decode state arena plus its workspace need, whichever is larger.
+          constexpr double kPrefillFloorGib = 1.8;
+          const double state_gb = kStateGibPer1kCtx * std::max(1, engine.max_t) / 1024.0;
+          const double dense_gb = (double)dense_bytes / kBytesPerGb;
+          const double margin_gb = std::max(kPrefillFloorGib, state_gb + 0.75);
+          const double auto_gb =
+              std::max(0.0, free_gb - dense_gb - kPreArenaGib - margin_gb);
+          gc.moe_cache_gb = auto_gb * kBytesPerGb / 1.0e9;
+          LOG_STREAM_INFO()
+              << "[GPU] moe_cache_gb=0 (auto): expert cache grows to " << auto_gb << " GiB = free " << free_gb
+              << " - dense ~" << dense_gb << " - pre-arena " << kPreArenaGib << " - graph reserve "
+              << margin_gb << " GiB (KV/state ~" << state_gb << ")\n";
+        }
+      }
+      if (gc.device_id == gpu.get_core_device() && gc.moe_cache_gb > fallback_config_gb && !gc.moe_cache_auto)
         gc.moe_cache_gb = fallback_config_gb;
     }
     if (graph_engine_caps(engine).replaces_active_layer_area) {
@@ -713,7 +746,7 @@ std::expected<void, std::string> EngineRunner::setup_vram_expert_cache() {
     gpu.setup_expert_cache(expert_slab_bytes, cfg.n_experts, fallback_config,
                            expert_layer_slab_bytes,
                            fallback_gb <= 0.0 ||
-                               option_b_disable_legacy_cache,
+                               option_b_disable_legacy_cache || core_cache_disabled,
                            dsv41_shared_dynamic_pool
                                ? compact_shared_dynamic_slots : 0,
                            compact_shared_dynamic_gpu_id);
