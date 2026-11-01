@@ -283,6 +283,14 @@ each, aggregate decode speed (graph setup per request included), `--threads 10`.
 | MTP k = 2, `graph_gpu1_hot_gib = "auto"` (12.17 GiB) | **14.35 tok/s** (+6% over plain) |
 | the published config run from the file | 14.38 tok/s |
 
+The same recipe on the GSQ-RCO 3.0-bit file (Q2_K/Q3_K/Q4_K experts, `/data/sda/models/glm53flash`, 18 prompts, `host_ram_gb = 26`):
+plain decode 13.59 tok/s (48% of routed experts cold, 3.8 per layer per token), MTP k = 2 with CPU draft experts and
+`graph_gpu1_hot_gib = "auto"` **14.42 tok/s** (+6%, same as the AJ file's 14.38). The larger quant is not faster: its experts are
+1.5x as big, so fewer are resident and each cold read costs more, which the K-quants' faster CPU dot product only cancels. No
+IQ3_XXS GLM-5.3-Flash GGUF exists on this machine; by the same arithmetic it would be slower than IQ2_XXS. K-quant layers do not
+use the GPU assist (`gpu_assist_layer_ok`), so the window assist does nothing for this file. The auto hot-set reserve scales
+the prefill workspace with the mean expert size (2.4 GiB for this file's 8.5 MiB experts against 1.8 GiB for IQ2_XXS).
+
 What produced the gain, in the order it was found (palindrome prompt, 160 tokens, steady decode):
 
 1. **Draft experts on the CPU (`graph_mtp_cpu_experts`).** 96% of the MTP draft is the NextN layer's 288 routed experts. With them in

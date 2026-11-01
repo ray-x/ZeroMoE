@@ -364,7 +364,16 @@ double glm_gpu1_hot_gib(const FullGraph &g) {
     const int chunk = set_chunk > 0 ? (int)set_chunk : glm5next_default_prefill_chunk();
     // A chunk of >= 64 tokens runs the second GPU's hot branch in prefill: ~2.6-2.7 GB of workspace there, flat
     // from 128 to 256 tokens (measured on a 3090).
-    double reserve_gib = 1.0 + (chunk >= 64 ? 2.75 : 0.0);
+    // The prefill workspace grows with the expert size (measured with the 6.3 MiB IQ2_XXS experts; the 9.7 MiB
+    // K-quant experts of the GSQ-RCO file ran out of memory with the unscaled reserve), so scale it by the mean expert.
+    const auto &cfg = g.engine->model_file.architecture_config;
+    double expert_bytes = 0.0;
+    for (const auto &entry : g.engine->model_file.tensors)
+      if (entry.first.find("_exps") != std::string::npos) expert_bytes += (double)entry.second.size_bytes;
+    const double layers = std::max(1, cfg.n_layers - cfg.first_dense);
+    const double mean_expert_mib =
+        cfg.n_experts > 0 ? expert_bytes / ((double)cfg.n_experts * layers) / (1024.0 * 1024.0) : 6.3;
+    double reserve_gib = 1.0 + (chunk >= 64 ? 2.75 * std::max(1.0, mean_expert_mib / 6.3) : 0.0);
     // A speculative draft placed on this GPU (mtp_draft_device) is admitted after the target graph, so its memory
     // is not taken yet at this first plan: keep it free.
     const StreamingEngine &e = *g.engine;
