@@ -115,6 +115,23 @@ Changes behind these numbers: decode CPU lane defaults to 10 threads (was 6); th
 `ZEROMOE_GLM5NEXT_PREFILL_CPU_THREADS` variables no longer exist; the early-ready lane names
 the cause (layer, call, input hidden state, weights) before aborting on a non-finite router weight.
 
+### Is a coding-specific ranking better? (2026-11-01, held out)
+
+54 coding prompts (python, js/ts, c/c++, go, sql, bash, html, css, git, debugging, ...; `tests/moe_usage_survey/prompts`, 96 decode
+tokens each, plain decode, `graph_usage_record_file`) train a ranking; 18 other coding prompts (every 4th) test it.
+`bench/ranking_coverage.py` reports the share of the test routes outside the hot set (global_topn, floor 1/layer):
+
+| ranking | cold, 3,575 hot experts | cold, 4,300 hot experts |
+|---|---|---|
+| shipped (base + 100 mixed-prompt decode survey) | 44.1% | 37.7% |
+| coding train set only | 43.8% | 37.5% |
+| shipped + coding train set | 43.3% | 37.0% |
+| prefill survey (prefill routing) | 57.4% | 51.4% |
+
+A task-specific ranking gains under one point: GLM-5.3-Flash routing is flat (256 experts, top 8), so the hot set size is what matters,
+about 1.4 points of cold routes per GiB of resident experts (3,575 -> 4,300 experts is ~4.5 GiB).
+Do not rank from prefill routing for decode.
+
 ### Ranking matched to this model file (2026-10-30, in-sample)
 
 The shipped usage ranking was collected on the AJ IQ2_XXS file; GSQ-RCO routes differently (77% top-1 agreement), so the hot sets
