@@ -104,6 +104,8 @@ bool glm_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
                        : (engine.gpu_device_id >= 0 ? engine.gpu_device_id : 0);
   options.capacity = max_position;
   options.device_budget = kDraftBudgetBytes;
+  options.cpu_experts = zeromoe::graphsettings::active_settings().tun.mtp_cpu_experts.value != 0;
+  options.cpu_threads = engine.omp_max_threads;
   std::shared_ptr<StreamingEngine> borrowed(std::shared_ptr<void>(), &engine);
   const auto setup_started = std::chrono::steady_clock::now();
   auto runtime = glm5next_mtp::create(borrowed, options, error);

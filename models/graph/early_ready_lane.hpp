@@ -159,6 +159,7 @@ struct EarlyReadyLane {
   size_t reservation = 0;
   uint64_t calls = 0, early_calls = 0, gpu_pending = 0;  // `calls` is the per-token generation (§3.8)
   uint64_t all_hot_visits = 0, all_hot_skips = 0;
+  std::vector<int32_t> last_route_ids;      // experts routed by the latest call (n_tok * topk rows)
   uint64_t routed_rows = 0, cold_rows = 0;  // routed (token, expert) rows seen / owned by this CPU lane
   uint64_t output_uploads = 0;
   int64_t wait_us = 0, compute_us = 0;
@@ -242,6 +243,14 @@ struct EarlyReadyLane {
     for (int e = 0; e < n_experts; ++e) cold_mask[e] = cpu_mask[e] != 0.0f;
   }
 
+  // Replaces the host route tables with the first n_experts entries of `remap`/`mask` (the cold branch's current
+  // map) and re-reads the cached copies. Same restriction as refresh_routes().
+  void set_routes(const int32_t *remap, const float *mask) {
+    std::copy(remap, remap + n_experts, cpu_remap);
+    std::copy(mask, mask + n_experts, cpu_mask);
+    refresh_routes();
+  }
+
   // Called on the CPU lane right before its graph runs with the routed experts
   // this lane owns (mask != 0, deduplicated, in route order). Return false to
   // fail the token. Used by the SSD-offload path to make them resident.
@@ -286,6 +295,9 @@ struct EarlyReadyLane {
   } assists[2];  // [0] primary assist device, [1] optional second device (own ring and link)
   Assist &assist = assists[0];
   // SwiGLU clamp applied by the private graph (0 = none); set before prepare().
+  // A decode window (n_tok > 1) may use the assist too: the owner sets this when every expert plane takes ggml's
+  // MMQ path, whose negative-id skip the assist graph relies on for the routes it does not own.
+  bool assist_window_ok = false;
   float swiglu_clamp = 0.0f;
   bool swiglu_clamp_fused = false;
 
@@ -451,16 +463,16 @@ struct EarlyReadyLane {
       assist.plane[i] = assist.ring[i]->nb[2];
     }
     rw.gate = assist.ring[0]; rw.up = assist.ring[1]; rw.down = assist.ring[2];
-    assist.x = ggml_new_tensor_3d(assist.ctx, GGML_TYPE_F32, d, 1, 1);
-    assist.ids = ggml_new_tensor_2d(assist.ctx, GGML_TYPE_I32, k, 1);
-    assist.w = ggml_new_tensor_3d(assist.ctx, GGML_TYPE_F32, 1, k, 1);
+    assist.x = ggml_new_tensor_3d(assist.ctx, GGML_TYPE_F32, d, 1, n_tok);
+    assist.ids = ggml_new_tensor_2d(assist.ctx, GGML_TYPE_I32, k, n_tok);
+    assist.w = ggml_new_tensor_3d(assist.ctx, GGML_TYPE_F32, 1, k, n_tok);
     const moe_routed::FfnNodes ffn = moe_routed::expert_ffn(assist.ctx, rw, assist.x, assist.ids,
                                                            swiglu_clamp, swiglu_clamp_fused);
     assist.out = ggml_mul(assist.ctx, ffn.down, assist.w);
     assist.graph = ggml_new_graph_custom(assist.ctx, 128, false);
     ggml_build_forward_expand(assist.graph, assist.out);
     assist.buf = ggml_backend_alloc_ctx_tensors(assist.ctx, assist.be);
-    assist.result.assign(static_cast<size_t>(d) * k, 0.0f);
+    assist.result.assign(static_cast<size_t>(d) * k * n_tok, 0.0f);
     return assist.buf != nullptr;
   }
 
@@ -831,6 +843,7 @@ struct EarlyReadyLane {
       if (!std::isfinite(weights[i])) report_nonfinite_weights(i, n_rows);
       cold_count += cpu_mask[ids[i]] != 0.0f;
     }
+    last_route_ids.assign(ids, ids + n_rows);
     routed_rows += (uint64_t)n_rows;
     cold_rows += (uint64_t)cold_count;
     const cudaError_t tail = cudaStreamQuery(producer_stream);
@@ -909,7 +922,8 @@ struct EarlyReadyLane {
     int32_t assisted[2][8];
     int n_assisted[2] = {0, 0};
     int64_t assist_launch_us[2] = {0, 0}, cpu_graph_us = 0;
-    if (n_tok == 1 && expert_planes && n_owned > 1 && (assists[0].graph || assists[1].graph)) {
+    if ((n_tok == 1 || (assist_window_ok && n_rows <= 256)) && expert_planes && n_owned > 1 &&
+        (assists[0].graph || assists[1].graph)) {
       const auto is_pending = [&](int32_t e) {
         for (int32_t p : pending) if (p == e) return true;
         return false;
@@ -961,9 +975,9 @@ struct EarlyReadyLane {
           ++taken;
         }
         if (n_assisted[a] > 0) {
-          int32_t slot_ids[64];
-          float slot_w[64];
-          for (int i = 0; i < k; ++i) {
+          int32_t slot_ids[256];
+          float slot_w[256];
+          for (int i = 0; i < n_rows; ++i) {
             slot_ids[i] = -1;
             slot_w[i] = 0.0f;
             for (int j = 0; j < n_assisted[a]; ++j)
@@ -972,9 +986,9 @@ struct EarlyReadyLane {
                 slot_w[i] = weights[i] * original_mask[ids[i]];
               }
           }
-          ggml_backend_tensor_set_async(A.be, A.x, input, 0, static_cast<size_t>(d) * sizeof(float));
-          ggml_backend_tensor_set_async(A.be, A.ids, slot_ids, 0, k * sizeof(int32_t));
-          ggml_backend_tensor_set_async(A.be, A.w, slot_w, 0, k * sizeof(float));
+          ggml_backend_tensor_set_async(A.be, A.x, input, 0, static_cast<size_t>(d) * n_tok * sizeof(float));
+          ggml_backend_tensor_set_async(A.be, A.ids, slot_ids, 0, n_rows * sizeof(int32_t));
+          ggml_backend_tensor_set_async(A.be, A.w, slot_w, 0, n_rows * sizeof(float));
           GGML_ASSERT(ggml_backend_graph_compute_async(A.be, A.graph) == GGML_STATUS_SUCCESS);
           assist_launch_us[a] = ggml_time_us();
           // The CPU graphs below must not compute these experts.
@@ -1067,7 +1081,7 @@ struct EarlyReadyLane {
           balance_update(a + 1, (a1 - a0 > 50 ? elapsed : std::min(est, elapsed)) / n_assisted[a]);
         }
         float *out = static_cast<float *>(output->data);
-        for (int i = 0; i < k; ++i)
+        for (int i = 0; i < n_rows; ++i)
           for (int j = 0; j < n_assisted[a]; ++j)
             if (assisted[a][j] == ids[i])
               std::memcpy(out + static_cast<size_t>(i) * d, A.result.data() + static_cast<size_t>(i) * d,

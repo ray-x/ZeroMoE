@@ -10,6 +10,9 @@ struct Options {
   int capacity = 32;
   size_t device_budget = 0;
   bool diagnostics = false;
+  // Run the draft layer's routed experts (96% of its weights) on the CPU, aliasing the resident host copy.
+  bool cpu_experts = false;
+  int cpu_threads = 0;
 };
 
 // Builds the GLM5NEXT NextN block as a standalone graph (one token per replay)

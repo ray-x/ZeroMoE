@@ -207,6 +207,8 @@ bool publish_dynamic_uploads(FullGraph &g);
 RouteTap &route_tap();
 void route_tap_flush(RouteTap &t);
 void update_partial_routes(FullGraph &g, int pos_base, double compute_ms);
+void promote_step(FullGraph &g);
+bool refresh_alias_maps(FullGraph &g, int layer);
 bool hold_graph_vram_experts(FullGraph &g);
 void release_graph_vram_experts(FullGraph &g);
 ggml_tensor *static_full_weight(FullGraph &g, ggml_context *ctx, const std::string &name);

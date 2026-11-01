@@ -8,6 +8,7 @@
 #include "ggml_bailingmoe3_graph.hpp"
 #include "ggml_glm5next_graph_impl.hpp"
 #include "full_graph_boundary_probe.hpp"
+#include "aliased_expert_placement.hpp"
 #include "early_ready_offload_strategy.hpp"
 #include "early_ready_graph_builder.hpp"
 #include "moe_block.hpp"
@@ -100,6 +101,7 @@ EarlyReadyLane *adopt_cold_lane(FullGraph &g, int layer,
           lane->assists[1].graph = nullptr;
           LOG_WARN("[GGML-GLM5NEXT-EARLY-READY] layer=%d second GPU assist unavailable\n", layer);
         }
+        lane->assist_window_ok = zeromoe::graph::layer_experts_take_mmq(*g.engine, layer);
         adapter.expert_planes = [o, layer](int expert, const void *planes[3]) {
           if (!o->residency->ready({layer, expert}) || !o->store->is_pinned(layer, expert))
             return false;  // an unpinned slot would make the async copy a blocking staged one

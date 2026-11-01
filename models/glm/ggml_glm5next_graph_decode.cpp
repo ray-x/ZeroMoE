@@ -575,6 +575,7 @@ static bool decode_run_impl(StreamingEngine &engine, float *hidden_states, int p
     return false;
   }
   release_graph_vram_experts(g);
+  promote_step(g);
   if (!g.early_ready.empty()) {
     static int lane_tokens = 0;
     // Decode-only placement: the lane's residency adapter sees only cold routes, so VRAM hits are the remainder of

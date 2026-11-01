@@ -6,6 +6,7 @@
 #include "logger.hpp"
 #include "model_family.hpp"
 #include "ggml-alloc.h"
+#include "ggml-cpu.h"
 #include "ggml-cuda.h"
 #include "moe_routed_ggml.hpp"
 
@@ -199,6 +200,21 @@ std::shared_ptr<MtpGraphState> build(std::shared_ptr<StreamingEngine> owner,
     }
     ggml_set_name(t, name.c_str());
     weights[suffix] = t;
+    const bool routed = suffix == "ffn_gate_exps.weight" || suffix == "ffn_up_exps.weight" ||
+                        suffix == "ffn_down_exps.weight";
+    if (opts.cpu_experts && routed) {
+      // Aliases the engine's resident host copy: no extra host memory, nothing in VRAM.
+      ggml_backend_buffer_t buffer =
+          ggml_backend_cpu_buffer_from_ptr(const_cast<void *>(static_cast<const void *>(source->host_ptr)),
+                                           ggml_nbytes(t));
+      if (!buffer || ggml_backend_tensor_alloc(buffer, t, const_cast<void *>(static_cast<const void *>(source->host_ptr))) !=
+                         GGML_STATUS_SUCCESS) {
+        error = "cannot alias the GLM draft expert tensor on the CPU: " + name;
+        return false;
+      }
+      g->host_buffers.push_back(buffer);
+      return true;
+    }
     uploads.emplace_back(t, source);
     return true;
   };
@@ -358,12 +374,16 @@ std::shared_ptr<MtpGraphState> build(std::shared_ptr<StreamingEngine> owner,
     error = "cannot create GLM draft scheduler";
     return nullptr;
   }
+  ggml_backend_t expert_backend = opts.cpu_experts ? g->cpu : g->cuda;
+  if (opts.cpu_experts && opts.cpu_threads > 0)
+    ggml_backend_cpu_set_n_threads(g->cpu, opts.cpu_threads);
   for (auto *node : {ffn.gate, ffn.up, ffn.down}) {
-    if (!ggml_backend_supports_op(g->cuda, node)) {
-      error = "CUDA backend does not support the GLM draft expert quantization";
+    if (!ggml_backend_supports_op(expert_backend, node)) {
+      error = opts.cpu_experts ? "CPU backend does not support the GLM draft expert quantization"
+                               : "CUDA backend does not support the GLM draft expert quantization";
       return nullptr;
     }
-    ggml_backend_sched_set_tensor_backend(g->sched, node, g->cuda);
+    ggml_backend_sched_set_tensor_backend(g->sched, node, expert_backend);
   }
   ggml_backend_sched_set_tensor_backend(g->sched, g->logits, g->cuda);
   g->allocate_to_measure = true;
@@ -386,8 +406,9 @@ std::shared_ptr<MtpGraphState> build(std::shared_ptr<StreamingEngine> owner,
   };
   const double build_ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - build_started).count();
-  LOG_INFO("[GLM-MTP-GRAPH-BUILD] weights=%zu state=%zu upload_ms=%.2f build_ms=%.2f\n",
-           g->device_weight_bytes, g->device_state_bytes, upload_ms, build_ms);
+  LOG_INFO("[GLM-MTP-GRAPH-BUILD] weights=%zu state=%zu upload_ms=%.2f build_ms=%.2f experts=%s\n",
+           g->device_weight_bytes, g->device_state_bytes, upload_ms, build_ms,
+           opts.cpu_experts ? "CPU (host copy)" : "GPU");
   return g;
 }
 }  // namespace

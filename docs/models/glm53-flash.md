@@ -242,6 +242,30 @@ output of each layer (HC-collapsed by mean). These are the built-in defaults for
 Guessing them first (mask 154821, eps 1e-6, theta 1e6, layers 1,11,22,32,42) gave 1-6% acceptance; shifting the feature layers
 by +1 with the real config is slightly worse (3.1 vs 3.25 tokens per cycle, 192 tokens).
 
+### DFlash2 versus MTP (2026-11-01, measured)
+
+Same box and prompt as below (palindrome, greedy, 160 tokens, 3090 + 5060 Ti, offload pool), draft on the 5060 Ti, results in
+`build_mtp_results/2026-10-31-glm53flash-graphmtp/hot_ab/` (`df_k3`, `cpuexp_h12`):
+
+| draft | draft weights in VRAM | hot experts on the 5060 Ti | tokens / cycle | window (verify pass) | steady decode |
+|---|---|---|---|---|---|
+| DFlash2, block verified k = 3 | **2.70 GiB** (5 dense layers, `weights=2702291968`) | 10 GiB | 2.71 | 242 ms | 11.0 tok/s |
+| MTP, draft experts on the GPU, k = 3 | 4.74 GiB | 8 GiB | 2.67 | 257 ms | 10.1-11.2 tok/s |
+| MTP, draft experts on the CPU (`graph_mtp_cpu_experts`), k = 3 | **0.71 GiB** | 12 GiB | 2.86 | 220 ms | 12.5 tok/s |
+
+* DFlash2 acceptance by position (k = 3): 80 / 72 / 61 %. It drafts the whole block in one pass (59 draft passes for 59
+  cycles), so draft time is not what limits it.
+* DFlash2 is **dense**: all 2.7 GiB are used by every draft pass. It cannot run from host memory the way the MoE draft can (a
+  CPU pass would read ~2.7 GB, ~135 ms at the lane's 20 GB/s), so its VRAM cost is fixed. MTP's NextN layer is a mixture of 288
+  experts (96% of its weights) of which 8 run per step (~116 MB), which is why `graph_mtp_cpu_experts` costs only +2.3 ms per
+  draft step and returns 4.4 GB to hot experts.
+* Net: DFlash2 is smaller than the GPU-resident MTP draft but larger than the CPU-expert MTP draft, and verifying a longer
+  block costs more CPU lane time (about 40 ms per extra verified token). With the VRAM it frees, MTP with CPU draft experts is
+  about 14% faster than DFlash2 on this placement. DFlash2 is not pursued further here.
+* Open: DFlash2 with the published block of 8 (`spec_draft_n_max = 7`) fails at startup ("target decode graph could not be built
+  before draft admission") since the multi-token CPU lane was enabled; it ran before that (3.25 tokens per cycle at 192 tokens).
+  The failure has not been investigated.
+
 ### Speed
 
 Measured on this box (AJ IQ2_XXS, offload pool, 3090 + 5060 Ti, 96 greedy tokens, palindrome prompt, quiet box; results in
@@ -252,7 +276,7 @@ MTP, k = 3, window verification: one S = 4 pass takes 262 ms with the CPU lane (
 windows; `bg.lane_multi_token`) and yields 2.6 tokens per cycle, so about 100 ms/token: slower than plain decode (6.8-7.9 vs
 8.2-10.4 tok/s decode wall). The CPU lane computes the cold experts of the layer while the GPU works, and its work grows
 linearly with the window: 50 ms per token for S = 1, 200 ms for S = 4, because consecutive tokens route to almost disjoint
-experts (about 80% of routed experts are cold here). The window therefore costs T(4)/T(1) ~ 3.3, above the 2.6 tokens it
+experts (the live lane counter shows 32-43% of routed experts are cold, 2.5-3.4 per layer per token, depending on the hot-set size). The window therefore costs T(4)/T(1) ~ 3.3, above the 2.6 tokens it
 yields. Qwen3.8's 2x comes from a small cold fraction (13,000 hot experts, CPU half 13 ms of a 34 ms window, see
 `docs/design/mtp-graph-generic.md`).
 

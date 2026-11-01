@@ -1080,6 +1080,31 @@ static bool layer_experts_take_mmq(FullGraph &g, int layer) {
   return zeromoe::graph::layer_experts_take_mmq(*g.engine, layer);
 }
 
+// The hot (trunk-GPU alias) or cold (CPU lane) branch map of one layer, from its current hot/cold lists. Shared by the
+// initial graph build and by run-time promotion so both address the cache identically.
+static bool build_alias_branch_map(FullGraph &g, PartialExpertLayer *p, int layer, bool hot,
+                                   moe_partial::ExpertBranchMap *out) {
+  const size_t n = (size_t)std::max(0, g.engine->model_file.architecture_config.n_experts);
+  const bool ling_batch = g.engine->family_ops.family == ModelFamily::BailingMoE3;
+  const bool allow_batched_negative_skip =
+      (!ling_batch || g.S > 64) && layer_experts_take_mmq(g, layer);
+  zeromoe::graph::AliasedLayerPlacement lp;
+  lp.primary.experts = p->hot;
+  lp.primary.slot_by_expert = p->vram_slot_by_expert;
+  lp.secondary.experts = p->hot1;
+  lp.cold = p->cold;
+  zeromoe::graph::AliasedMapRequest req;
+  req.n_experts = (int)n;
+  req.n_tokens = g.S;
+  req.decode = g.decode_mode;
+  // Only the cold branch consults RAM readiness (it caches one snapshot per build).
+  req.full_ddr_view = !hot && (offload_layer(layer) || partial_layer_ram_ready(g, layer));
+  req.secondary_active = g.gpu1 != nullptr;
+  req.policy = allow_batched_negative_skip ? moe_partial::SentinelPolicy::AutoBatched
+                                           : moe_partial::SentinelPolicy::Auto;
+  return hot ? zeromoe::graph::build_primary_map(lp, req, out) : zeromoe::graph::build_cold_map(lp, req, out);
+}
+
 ggml_tensor *partial_map(FullGraph &g, ggml_context *ctx, int layer, bool hot,
                          bool mask) {
   PartialExpertLayer *p = partial_layer(g, layer);
@@ -1155,21 +1180,7 @@ ggml_tensor *partial_map(FullGraph &g, ggml_context *ctx, int layer, bool hot,
                                   : moe_partial::SentinelPolicy::Auto;
   moe_partial::ExpertBranchMap branch_map;
   if (use_alias) {
-    zeromoe::graph::AliasedLayerPlacement lp;
-    lp.primary.experts = p->hot;
-    lp.primary.slot_by_expert = p->vram_slot_by_expert;
-    lp.secondary.experts = p->hot1;
-    lp.cold = p->cold;
-    zeromoe::graph::AliasedMapRequest req;
-    req.n_experts = (int)n;
-    req.n_tokens = g.S;
-    req.decode = g.decode_mode;
-    // Only the cold branch consults RAM readiness (it caches one snapshot per build).
-    req.full_ddr_view = !hot && (offload_layer(layer) || partial_layer_ram_ready(g, layer));
-    req.secondary_active = g.gpu1 != nullptr;
-    req.policy = policy;
-    if (!(hot ? zeromoe::graph::build_primary_map(lp, req, &branch_map)
-              : zeromoe::graph::build_cold_map(lp, req, &branch_map)))
+    if (!build_alias_branch_map(g, p, layer, hot, &branch_map))
       return nullptr;
   } else {
     branch_map = moe_partial::ExpertBranchMap::build(
@@ -1268,6 +1279,36 @@ bool upload_partial_maps(FullGraph &g, PartialExpertLayer &p) {
              cudaGetErrorString(err));
     return false;
   }
+  return true;
+}
+
+// Re-derives one layer's hot/cold maps from p.hot / p.cold after a run-time residency change, writes them to the
+// graph's input tensors and to the layer's CPU-lane route tables. Call between graph runs only.
+bool refresh_alias_maps(FullGraph &g, int layer) {
+  PartialExpertLayer *p = partial_layer(g, layer);
+  if (!p || !g.vram_reference_experts || !p->hot_map || !p->hot_mask || !p->cold_map || !p->cold_mask)
+    return false;
+  moe_partial::ExpertBranchMap hot_map, cold_map;
+  if (!build_alias_branch_map(g, p, layer, true, &hot_map) ||
+      !build_alias_branch_map(g, p, layer, false, &cold_map))
+    return false;
+  const size_t n = (size_t)g.engine->model_file.architecture_config.n_experts;
+  const size_t count = n * (size_t)g.S;
+  const auto set = [](ggml_tensor *t, const void *data, size_t bytes) {
+    return t && t->data && ggml_nbytes(t) == bytes &&
+           cudaMemcpy(t->data, data, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
+  };
+  if (hot_map.route_ids().size() != count || cold_map.route_ids().size() != count ||
+      !set(p->hot_map, hot_map.route_ids().data(), count * sizeof(int32_t)) ||
+      !set(p->hot_mask, hot_map.route_mask().data(), count * sizeof(float)) ||
+      !set(p->cold_map, cold_map.route_ids().data(), count * sizeof(int32_t)) ||
+      !set(p->cold_mask, cold_map.route_mask().data(), count * sizeof(float))) {
+    LOG_WARN("[GLM5NEXT-PROMO] map upload failed for layer %d: %s\n", layer, cudaGetErrorString(cudaGetLastError()));
+    return false;
+  }
+  auto lane = g.early_ready.find(layer);
+  if (lane != g.early_ready.end() && lane->second)
+    lane->second->set_routes(cold_map.route_ids().data(), cold_map.route_mask().data());
   return true;
 }
 

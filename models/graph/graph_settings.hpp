@@ -134,6 +134,7 @@ struct GraphSettings {
   Resolved<long> prefill_prefetch;
   Resolved<double> prefill_split;
   Resolved<long> prefill_ahead;
+  Resolved<long> promote_budget;
   Resolved<double> gpu1_hot_gib;
   Resolved<double> core_hot_gib;
   Resolved<std::string> gpu1_whole_layers;  // Qwen: comma list of layers whose every expert not on GPU 0 goes to GPU 1 (first claim on graph_gpu1_hot_gib)
@@ -179,6 +180,7 @@ struct GraphSettings {
   Resolved<long> decode_topk;  // Qwen4Exp: device top-k width for decode logits (0 = off)
   Resolved<std::string> dense_requant;
   Resolved<long> mtp_prompt_window;  // draft catches up on only the last N prompt tokens (0 = all)
+  Resolved<long> mtp_cpu_experts;
   // Graph allocator admission floor in MiB. 0 leaves the built-in default
   // (family-specific). Replaces the family-specific alloc-floor env knobs.
   Resolved<long> alloc_floor_mib;
@@ -390,6 +392,8 @@ inline const std::vector<Field<long>> &long_fields() {
        claims_for(F::Glm), {}, false},
       {"prefill_prefetch", ZEROMOE_SETTINGS_REF(tun.prefill_prefetch), -1, Parse::TriState,
        claims_for(F::Glm), {}, false},
+      {"promote_budget", ZEROMOE_SETTINGS_REF(tun.promote_budget), 0, Parse::IntStrict,
+       claims_for(Family::Glm), {}, false},
       {"prefill_ahead", ZEROMOE_SETTINGS_REF(tun.prefill_ahead), 2, Parse::IntStrict,
        claims_for(F::Glm), {}, false},
       {"cpu_lm_head", ZEROMOE_SETTINGS_REF(tun.cpu_lm_head), 0, Parse::FlagOn,
@@ -409,6 +413,8 @@ inline const std::vector<Field<long>> &long_fields() {
        claims_for(Family::Qwen), {}, false},
       {"promo_decay_every", ZEROMOE_SETTINGS_REF(tun.promo_decay_every), 16000000, Parse::IntStrict,
        claims_for(Family::Qwen), {}, false},
+      {"mtp_cpu_experts", ZEROMOE_SETTINGS_REF(tun.mtp_cpu_experts), 0, Parse::FlagOn,
+       claims_for(Family::Glm), {}, false},
       {"mtp_prefill_overlap", ZEROMOE_SETTINGS_REF(tun.mtp_prefill_overlap), 0, Parse::FlagOn,
        claims_for(Family::Qwen), {}, false},
       {"mtp_target_head_subset", ZEROMOE_SETTINGS_REF(tun.mtp_target_head_subset), 1, Parse::FlagOn,
@@ -633,6 +639,7 @@ if (name == "mem_guard_floor_mb")
   if (name == "gpu1_min_layer") return n >= 0 && n <= 1000000;
   if (name == "assist2_device") return n >= -1 && n <= 1000;
   if (name == "prefill_ahead") return n >= 0 && n <= 1000;
+  if (name == "promote_budget") return n >= 0 && n <= 1024;
   if (name == "pilot_k") return n >= 0 && n <= 16;
   if (name == "pilot_cold_k") return n >= 0 && n <= 8;
   if (name == "pilot_gate_min_samples") return n >= 1 && n <= 1000000;
@@ -728,6 +735,7 @@ inline const char *meaning(const std::string &name) {
       {"prefill_ahead", "GLM prefill read-ahead layers (0 disables)."},
       {"gpu1_hot_gib", "Hot-expert budget on the second GPU, in GiB (0 disables). GLM: unset or auto fills the free VRAM."},
       {"core_hot_gib", "GLM hot-expert budget on the CoreEngine GPU, in GiB (0 disables; unset or auto fills the VRAM dense weights and the graph do not need)."},
+      {"promote_budget", "GLM decode: copy up to this many frequently routed cold experts per token from pinned DDR into free VRAM cache slots (0 disables)."},
       {"graph_pin_gb", "GLM graph-RAM pin budget in GiB (0 uses engine default capped at 24)."},
       {"graph_resident_gb", "GLM full-graph resident expert budget in GiB (0 disables)."},
       {"cpu_lm_head", "Keep GLM output norm/weight on CPU (low-VRAM fallback; default off)."},
@@ -795,6 +803,7 @@ inline const char *meaning(const std::string &name) {
       {"promo_freq_weight", "Qwen4Exp adaptive expert promotion: eviction-score weight for an expert's hit count; higher keeps frequently used experts longer."},
       {"promo_decay_every", "Qwen4Exp adaptive expert promotion: halve all hit counts after this many hits; the default effectively disables decay within a session."},
       {"mtp_prompt_window", "Qwen4Exp graph-native MTP: the draft head catches up on only the last N prompt tokens after prefill (earlier positions are masked out of its attention; the target still verifies every token, so output is unchanged). 0 = every prompt token, one S=1 step each (about 1.6 ms)."},
+      {"mtp_cpu_experts", "GLM graph-native MTP: run the draft layer's routed experts on the CPU from host memory instead of holding ~4 GiB of them in VRAM. Off by default."},
       {"mtp_prefill_overlap", "Qwen4Exp graph-native MTP: overlap draft setup with prompt prefill when free VRAM allows. Off by default."},
       {"mtp_draft_vocab", "Qwen4Exp graph-native MTP: path of a little-endian u32 token-id list (unique ids below the vocabulary). The draft head then scores only those tokens (about a third of a draft step at the full 248k vocabulary); the target still verifies every token, so output is unchanged and only draft acceptance can change. Empty (default): the whole vocabulary."},
       {"mtp_target_head_subset", "Qwen4Exp graph-native MTP: also score the TARGET LM head on the mtp_draft_vocab subset instead of the full 248k vocabulary, scattering the subset logits into a persistent floored row so the sampler, device top-k and greedy scan are unchanged. Saves about 0.83 ms per decode window (one 400 MB head matvec becomes 67 MB) at the cost of never sampling a token outside the subset (2.5% of rows in-distribution, 12% out of distribution, measured 2026-12-10). On by default since 2026-12-11 (+9% sampled MTP); takes effect only with mtp_draft_vocab and graph_decode_topk > 0. Set false for the exact full-vocabulary distribution."},

@@ -129,6 +129,12 @@ struct PartialExpertLayer {
   uint8_t *hot1_vram_layer_base = nullptr;
   size_t hot1_vram_layer_slots = 0;
   size_t hot1_vram_slot_stride = 0;
+  // promote_budget: dyn_owner[slot] is -2 for a slot the graph never writes (a static hot expert or a slot outside
+  // the cache), -1 for a free dynamic slot, otherwise the expert it holds or is receiving.
+  std::vector<int32_t> dyn_owner;
+  std::vector<uint64_t> dyn_use;
+  std::vector<uint8_t> dyn_busy;  // copy in flight
+  std::vector<uint8_t> is_cold;   // n_experts: served by the CPU lane (promotion candidates)
   std::vector<int> slot_last_use;
   std::vector<uint32_t> miss_count;
   std::vector<uint8_t> slot_in_flight;
@@ -283,6 +289,35 @@ struct FullGraph : zeromoe::graph::GraphCore {
   double dynamic_compute_ms_ema = 0.0;
   double dynamic_upload_ms_per_job = 0.0;
   std::unique_ptr<DynamicUploadState> dynamic_upload;
+
+  // Run-time promotion of cold experts into free slots of the aliased VRAM cache (promote_budget). A worker thread
+  // moves each expert in small paced chunks so the layer outputs that the CPU lanes send to the GPU never queue
+  // behind a whole expert's DMA.
+  struct PromoTask {
+    int layer = -1, slot = -1, expert = -1;
+    uint8_t *dst = nullptr;
+    const void *src[3] = {};
+    size_t off[3] = {}, bytes[3] = {};
+  };
+  struct PromoDone {
+    int layer = -1, slot = -1, expert = -1;
+    bool ok = false;
+  };
+  struct PromoWorker {
+    std::mutex m;
+    std::condition_variable cv;
+    std::deque<PromoTask> queue;
+    std::vector<PromoDone> done;
+    bool stopping = false;
+    std::thread thread;
+  };
+  bool promo_configured = false, promo_off = false;
+  cudaStream_t promo_stream = nullptr;
+  std::unique_ptr<PromoWorker> promo_worker;
+  size_t promo_pending = 0;  // copies queued, running, or finished but not yet published
+  uint64_t promo_clock = 0, promo_started = 0, promo_published = 0, promo_evictions = 0, promo_dyn_hits = 0,
+           promo_misses = 0, promo_skipped = 0, promo_verified = 0, promo_steps = 0;
+  double promo_ms = 0.0;  // host time spent in promote_step
 
 
   ggml_tensor *indexer_pool_member_ids = nullptr; // [kpool, n_pools], I32
@@ -519,6 +554,7 @@ struct FullGraph : zeromoe::graph::GraphCore {
     partial_hot_records = 0;
     vram_reference_bytes = 0;
     partial_usage_file.clear();
+    promote_release();
     partial_experts.clear();
     vram_expert_holds.clear();
     dynamic_clock = 0;
@@ -530,7 +566,28 @@ struct FullGraph : zeromoe::graph::GraphCore {
 
   ~FullGraph() { destroy(); }
 
+  void promote_release() {
+    if (promo_worker) {
+      {
+        std::lock_guard<std::mutex> lock(promo_worker->m);
+        promo_worker->stopping = true;
+      }
+      promo_worker->cv.notify_all();
+      if (promo_worker->thread.joinable())
+        promo_worker->thread.join();
+      promo_worker.reset();
+    }
+    if (promo_stream) {
+      cudaStreamSynchronize(promo_stream);
+      cudaStreamDestroy(promo_stream);
+      promo_stream = nullptr;
+    }
+    promo_pending = 0;
+    promo_configured = promo_off = false;
+  }
+
   void destroy() {
+    promote_release();
     // The speculative ring's async copies write into gpu1_buffers owned by
     // this graph.  Join and drain them before any of those buffers are
     // released, including the retry path after a declined graph build.
