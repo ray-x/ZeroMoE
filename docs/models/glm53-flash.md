@@ -262,9 +262,11 @@ Same box and prompt as below (palindrome, greedy, 160 tokens, 3090 + 5060 Ti, of
 * Net: DFlash2 is smaller than the GPU-resident MTP draft but larger than the CPU-expert MTP draft, and verifying a longer
   block costs more CPU lane time (about 40 ms per extra verified token). With the VRAM it frees, MTP with CPU draft experts is
   about 14% faster than DFlash2 on this placement. DFlash2 is not pursued further here.
-* Open: DFlash2 with the published block of 8 (`spec_draft_n_max = 7`) fails at startup ("target decode graph could not be built
-  before draft admission") since the multi-token CPU lane was enabled; it ran before that (3.25 tokens per cycle at 192 tokens).
-  The failure has not been investigated.
+* DFlash2 with the published block of 8 (`spec_draft_n_max = 7`) failed at startup with "target decode graph could not be built
+  before draft admission": an 8-token verify pass needs a 1.2 GiB scheduler buffer on the 3090 and the auto-sized expert cache had
+  left less. `moe_cache_gb = 0` now reserves 0.3 GiB per verified token beyond 4. The block of 8 starts, accepts 24% of what it
+  drafts (d1 56%, d2 70%, d3 86%, then too few judged to read) and decodes at 5.6 tok/s: the long block costs more CPU lane time
+  than the extra accepted tokens return (box not quiet during this run, so read it as a lower bound).
 
 ### Graph-native MTP: measured recipe (2026-11-01)
 
