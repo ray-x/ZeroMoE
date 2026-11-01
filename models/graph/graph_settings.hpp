@@ -136,6 +136,7 @@ struct GraphSettings {
   Resolved<long> prefill_ahead;
   Resolved<long> promote_budget;
   Resolved<long> window_assist_slots;
+  Resolved<long> assist_verify;
   Resolved<long> window_assist2_slots;
   Resolved<double> gpu1_hot_gib;
   Resolved<double> core_hot_gib;
@@ -396,6 +397,8 @@ inline const std::vector<Field<long>> &long_fields() {
        claims_for(F::Glm), {}, false},
       {"promote_budget", ZEROMOE_SETTINGS_REF(tun.promote_budget), 0, Parse::IntStrict,
        claims_for(Family::Glm), {}, false},
+      {"assist_verify", ZEROMOE_SETTINGS_REF(tun.assist_verify), 0, Parse::IntStrict,
+       claims_for(Family::Glm), {}, false},
       {"window_assist_slots", ZEROMOE_SETTINGS_REF(tun.window_assist_slots), 6, Parse::IntStrict,
        claims_for(Family::Glm), {}, false},
       {"window_assist2_slots", ZEROMOE_SETTINGS_REF(tun.window_assist2_slots), 2, Parse::IntStrict,
@@ -646,6 +649,7 @@ if (name == "mem_guard_floor_mb")
   if (name == "assist2_device") return n >= -1 && n <= 1000;
   if (name == "prefill_ahead") return n >= 0 && n <= 1000;
   if (name == "promote_budget") return n >= 0 && n <= 1024;
+  if (name == "assist_verify") return n >= 0 && n <= 1000;
   if (name == "window_assist_slots" || name == "window_assist2_slots") return n >= 0 && n <= 8;
   if (name == "pilot_k") return n >= 0 && n <= 16;
   if (name == "pilot_cold_k") return n >= 0 && n <= 8;
@@ -742,6 +746,7 @@ inline const char *meaning(const std::string &name) {
       {"prefill_ahead", "GLM prefill read-ahead layers (0 disables)."},
       {"gpu1_hot_gib", "Hot-expert budget on the second GPU, in GiB (0 disables). GLM: unset or auto fills the free VRAM."},
       {"core_hot_gib", "GLM hot-expert budget on the CoreEngine GPU, in GiB (0 disables; unset or auto fills the VRAM dense weights and the graph do not need)."},
+      {"assist_verify", "Debug: recompute the first N GPU-assisted lane calls of each layer on the CPU and log the difference (0 disables)."},
       {"window_assist_slots", "GLM speculative decode windows (more than one token per pass): GPU-assist slots on the trunk GPU. A window has several times a token's cold experts, so it uses more slots than single-token decode."},
       {"window_assist2_slots", "GLM speculative decode windows: GPU-assist slots on the second GPU (its link is slower; more than 2 stalls the tail)."},
       {"promote_budget", "GLM decode: copy up to this many frequently routed cold experts per token from pinned DDR into free VRAM cache slots (0 disables)."},

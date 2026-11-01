@@ -663,7 +663,12 @@ std::expected<void, std::string> EngineRunner::setup_vram_expert_cache() {
           constexpr double kPrefillFloorGib = 1.8;
           const double state_gb = kStateGibPer1kCtx * std::max(1, engine.max_t) / 1024.0;
           const double dense_gb = (double)dense_bytes / kBytesPerGb;
-          const double margin_gb = std::max(kPrefillFloorGib, state_gb + 0.75);
+          // A speculative window of more than 4 tokens needs a larger scheduler workspace on this device (an 8-token DFlash2
+          // block ran out of memory with the 4-token margin).
+          constexpr double kWindowGibPerExtraToken = 0.3;
+          const int window = (engine.mtp_enabled || engine.dflash2_enabled) ? std::max(1, engine.mtp_draft_tokens + 1) : 1;
+          const double window_gb = kWindowGibPerExtraToken * std::max(0, window - 4);
+          const double margin_gb = std::max(kPrefillFloorGib, state_gb + 0.75) + window_gb;
           const double auto_gb =
               std::max(0.0, free_gb - dense_gb - kPreArenaGib - margin_gb);
           gc.moe_cache_gb = auto_gb * kBytesPerGb / 1.0e9;

@@ -102,6 +102,7 @@ EarlyReadyLane *adopt_cold_lane(FullGraph &g, int layer,
           LOG_WARN("[GGML-GLM5NEXT-EARLY-READY] layer=%d second GPU assist unavailable\n", layer);
         }
         lane->assist_window_ok = zeromoe::graph::layer_experts_take_mmq(*g.engine, layer);
+        lane->assist_verify_left = (int)zeromoe::graphsettings::active_settings().tun.assist_verify.value;
         adapter.expert_planes = [o, layer](int expert, const void *planes[3]) {
           if (!o->residency->ready({layer, expert}) || !o->store->is_pinned(layer, expert))
             return false;  // an unpinned slot would make the async copy a blocking staged one

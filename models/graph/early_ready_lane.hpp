@@ -298,6 +298,8 @@ struct EarlyReadyLane {
   // A decode window (n_tok > 1) may use the assist too: the owner sets this when every expert plane takes ggml's
   // MMQ path, whose negative-id skip the assist graph relies on for the routes it does not own.
   bool assist_window_ok = false;
+  // Debug: for the first `assist_verify_left` assisted calls recompute the assisted rows on the CPU and log the difference.
+  int assist_verify_left = 0;
   float swiglu_clamp = 0.0f;
   bool swiglu_clamp_fused = false;
 
@@ -1065,6 +1067,7 @@ struct EarlyReadyLane {
     }
     {
       int total_assisted = 0;
+      std::vector<int32_t> assisted_all;
       for (int a = 0; a < 2; ++a) {
         if (n_assisted[a] == 0) continue;
         Assist &A = assists[a];
@@ -1091,6 +1094,7 @@ struct EarlyReadyLane {
           cpu_mask[assisted[a][j]] = original_mask[assisted[a][j]];
         }
         total_assisted += n_assisted[a];
+        for (int j = 0; j < n_assisted[a]; ++j) assisted_all.push_back(assisted[a][j]);
       }
       const int cpu_experts = n_owned - total_assisted;
       if (balanced_assist && cpu_experts > 0 && cpu_graph_us > 0)
@@ -1098,6 +1102,35 @@ struct EarlyReadyLane {
       if (total_assisted > 0) {
         ++assist_runs;
         assist_experts += static_cast<uint64_t>(total_assisted);
+      }
+      if (assist_verify_left > 0 && total_assisted > 0) {
+        --assist_verify_left;
+        const auto is_assisted = [&](int32_t e) {
+          return std::find(assisted_all.begin(), assisted_all.end(), e) != assisted_all.end();
+        };
+        float *out = static_cast<float *>(output->data);
+        const size_t n_out = static_cast<size_t>(d) * n_rows;
+        std::vector<float> merged(out, out + n_out);
+        for (int j = 0; j < n_owned; ++j) {
+          if (is_assisted(owned[j])) { cpu_remap[owned[j]] = original_remap[owned[j]]; cpu_mask[owned[j]] = original_mask[owned[j]]; }
+          else { cpu_remap[owned[j]] = -1; cpu_mask[owned[j]] = 0.0f; }
+        }
+        GGML_ASSERT(ggml_backend_graph_compute(cpu, graph) == GGML_STATUS_SUCCESS);
+        double worst = 0.0, scale = 0.0;
+        int rows = 0;
+        for (int i = 0; i < n_rows; ++i) {
+          if (!is_assisted(ids[i])) continue;
+          ++rows;
+          for (int c = 0; c < d; ++c) {
+            const size_t at = static_cast<size_t>(i) * d + c;
+            worst = std::max(worst, static_cast<double>(std::fabs(merged[at] - out[at])));
+            scale = std::max(scale, static_cast<double>(std::fabs(out[at])));
+          }
+        }
+        std::copy(merged.begin(), merged.end(), out);
+        for (int j = 0; j < n_owned; ++j) { cpu_remap[owned[j]] = original_remap[owned[j]]; cpu_mask[owned[j]] = original_mask[owned[j]]; }
+        std::fprintf(stderr, "[EARLY-READY-ASSIST-VERIFY] layer=%d n_tok=%d assisted experts=%zu rows=%d max|GPU-CPU|=%.3g (max|CPU|=%.3g, rel %.2e)\n",
+                     trace_layer, n_tok, assisted_all.size(), rows, worst, scale, scale > 0 ? worst / scale : 0.0);
       }
     }
     if (staged_launched) {
