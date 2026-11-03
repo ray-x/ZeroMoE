@@ -225,7 +225,9 @@ bridge is the ring: the coroutine awaits a ring descriptor, the engine thread pu
   backend, deterministic test executor; reimplement `WorkerSession`/`MasterSession` as coroutines on
   the net thread with an engine-thread ring bridge; the existing session tests are the acceptance
   suite and must pass unchanged. No wire change.
-* **C:** raw io_uring backend (`SEND_ZC`, registered buffers, optional SQPOLL), enabled only if phase-3
+* **C:** raw io_uring backend, built on the ring wrapper in `memory/io_uring_backend.hpp` (extract the shared
+  ring setup/submit/complete code rather than writing a second one; that file serves NVMe expert reads and
+  is currently one ring per worker thread, not thread-safe) (`SEND_ZC`, registered buffers, optional SQPOLL), enabled only if phase-3
   timings on the real link show the transport above about 5% of the token time (same rule as before).
 * **D:** engine glue: pinned slots from `cudaMallocHost`, CUDA-event-gated publish of D2H copies,
   `WorkerHandler` for the DeepSeek V4.1 layer range.
