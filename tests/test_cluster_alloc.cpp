@@ -2,6 +2,7 @@
 // A global operator new counts every heap allocation in the process; the steady-state window must see 0.
 // Built without sanitizers (they interpose operator new).
 #include "async_link.hpp"
+#include "async_worker.hpp"
 #include "cluster_link.hpp"
 
 #include <atomic>
@@ -66,6 +67,82 @@ Task<int> co_client(Proactor &p, AsyncLink &link, int warm, int iters, long *cou
   co_return bad;
 }
 }  // namespace
+
+// ---- full stack: blocking MasterSession + AsyncWorkerSession (net thread + engine thread) with an in-place handler ----
+namespace {
+struct InPlaceHandler final : WorkerHandler {
+  bool begin_session(const SessionParams &, std::string &) override { return true; }
+  StepOutcome step(MsgType, const StepView &, const std::atomic<bool> &, ResultPayload &, std::string &) override {
+    return StepOutcome::Failed;   // never used: step_in_place is overridden
+  }
+  StepOutcome step_in_place(MsgType, const StepRef &s, const std::atomic<bool> &, ResultBuf &out, std::string &) override {
+    out.mode = ResultMode::TopK; out.n_tokens = 1; out.k = 4;
+    const std::int32_t id = s.token(0) + static_cast<std::int32_t>(s.pos_base);
+    for (int i = 0; i < 4; ++i) { out.ids[i] = id + i; out.logits[i] = static_cast<float>(i); }
+    out.carry_bytes = 16;
+    for (int i = 0; i < 16; ++i) out.carry[i] = static_cast<std::uint8_t>(s.boundary_bytes ? s.boundary[0] : i);
+    out.us_compute = 5;
+    return StepOutcome::Ok;
+  }
+  bool rollback(std::uint32_t, std::string &) override { return true; }
+  void end_session() override {}
+};
+}  // namespace
+
+static int run_session_phase(bool pipelined) {
+  TcpListener l; std::string err;
+  TcpSocket a, b;
+  if (l.listen("127.0.0.1", 0, &err) != Status::Ok ||
+      tcp_connect("127.0.0.1", l.bound_port(), a, deadline_after(2s), &err) != Status::Ok ||
+      l.accept(b, deadline_after(2s), &err) != Status::Ok) { std::fprintf(stderr, "setup failed\n"); return 2; }
+  a.tune({}); b.tune({});
+  ClusterLink mlink(std::move(a));
+  Proactor p;
+  AsyncLink wlink(p, std::move(b));
+  InPlaceHandler h;
+  AsyncWorkerOptions ao; ao.slot_bytes = 1u << 16;
+  AsyncWorkerSession w(wlink, h, ao);
+  Status wst = Status::Protocol;
+  std::thread net([&] { wst = p.run_until_complete(w.run()); });
+  std::thread engine([&] { w.engine_loop(); });
+
+  PhaseRing mring(1 << 15), nring(1 << 15), ering(1 << 15);   // tracing is on during the allocation count
+  w.set_trace(&nring, &ering);
+  MasterSession m(mlink, 1, 5s);
+  m.set_trace(&mring);
+  SessionParams sp; sp.max_tokens = 100;
+  std::string why;
+  if (m.begin(sp, why) != Status::Ok) { std::fprintf(stderr, "begin failed: %s\n", why.c_str()); return 1; }
+  constexpr int kWarm = 300, kIters = 5000;
+  std::vector<std::uint8_t> boundary(16384, 3);
+  const std::uint8_t carry[16] = {};
+  ResultPayload r;
+  r.ids.reserve(8); r.logits.reserve(8); r.carry.reserve(32);
+  int bad = 0;
+  for (int i = 0; i < kWarm + kIters && !bad; ++i) {
+    if (i == kWarm) { g_allocs = 0; g_count = true; }
+    const std::int32_t tok = 1000 + i;
+    if (pipelined) {
+      // keep two steps in flight
+      if (m.submit(false, &tok, 1, boundary.data(), boundary.size(), carry, sizeof(carry)) != Status::Ok) bad = 1;
+      if (m.outstanding() >= 2 && m.collect(r) != Status::Ok) bad = 2;
+    } else {
+      if (m.step(false, &tok, 1, boundary.data(), boundary.size(), carry, sizeof(carry), r) != Status::Ok) bad = 3;
+      else if (r.ids.size() != 4 || r.ids[0] != tok + i || r.carry.size() != 16) bad = 4;
+    }
+  }
+  while (m.outstanding() && !bad) if (m.collect(r) != Status::Ok) bad = 5;
+  g_count = false;
+  const long counted = g_allocs.load();
+  (void)m.end();
+  engine.join();
+  if (mring.recorded() < static_cast<std::uint64_t>(kIters) * 3 || ering.recorded() < static_cast<std::uint64_t>(kIters) * 2) { std::fprintf(stderr, "FAIL: tracing recorded too little\n"); return 1; }
+  net.join();
+  std::printf("full stack (%s master): allocations over %d steps (master, net thread, engine thread): %ld\n",
+              pipelined ? "pipelined" : "blocking", kIters, counted);
+  if (bad || wst != Status::Ok || counted != 0) { std::fprintf(stderr, "FAIL (session phase, bad=%d wst=%s)\n", bad, status_name(wst)); return 1; }
+  return 0;
+}
 
 static int run_coroutine_phase() {
   Proactor p;
@@ -141,6 +218,8 @@ int main() {
   std::printf("steady-state allocations over %d steps (both sides): %ld\n", kIters, allocs);
   if (failures.load() || allocs != 0) { std::fprintf(stderr, "FAIL\n"); return 1; }
   if (const int rc = run_coroutine_phase()) return rc;
+  if (const int rc = run_session_phase(false)) return rc;
+  if (const int rc = run_session_phase(true)) return rc;
   std::puts("cluster_alloc_test: all passed");
   return 0;
 }

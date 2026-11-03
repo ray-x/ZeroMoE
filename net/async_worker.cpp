@@ -33,6 +33,7 @@ void AsyncWorkerSession::finish(Status st, std::string why) {
 
 bool AsyncWorkerSession::push_cmd(const Cmd &c) {
   if (!to_engine_.try_push(c)) return false;
+  p_.external_begin();   // balanced by the completion the completer pops
   return true;
 }
 
@@ -40,13 +41,13 @@ Task<Status> AsyncWorkerSession::send_ack(MsgType acked, std::uint64_t seq, std:
                                           std::uint32_t code, std::string msg) {
   AckPayload a{acked, code, std::move(msg)};
   const auto bytes = encode_ack(a);
-  co_return co_await link_.send(MsgType::Ack, session, seq, bytes, Clock::now() + opts_.send_timeout);
+  co_return co_await link_.send(MsgType::Ack, session, seq, bytes, p_.now() + opts_.send_timeout);
 }
 
 Task<void> AsyncWorkerSession::fail(Status st, std::uint64_t seq, std::uint32_t session, std::string why) {
   ErrorPayload e{static_cast<std::uint32_t>(st), why};
   const auto bytes = encode_error(e);
-  (void)co_await link_.send(MsgType::Error, session, seq, bytes, Clock::now() + opts_.send_timeout);
+  (void)co_await link_.send(MsgType::Error, session, seq, bytes, p_.now() + opts_.send_timeout);
   finish(st, std::move(why));
 }
 
@@ -57,7 +58,7 @@ Task<Status> AsyncWorkerSession::reader() {
   std::vector<std::uint8_t> ctl;   // small control payloads; keeps its capacity
   for (;;) {
     if (finished_) break;
-    const auto deadline = opts_.idle_timeout.count() < 0 ? Clock::time_point::max() : Clock::now() + opts_.idle_timeout;
+    const auto deadline = opts_.idle_timeout.count() < 0 ? Clock::time_point::max() : p_.now() + opts_.idle_timeout;
     Status st = co_await link_.recv_header(h, deadline);
     if (st != Status::Ok) { finish(st, std::string("link ended: ") + status_name(st)); break; }
 
@@ -75,7 +76,7 @@ Task<Status> AsyncWorkerSession::reader() {
         break;
       }
       st = co_await link_.recv_payload(slots_.data(d), static_cast<std::size_t>(h.payload_len),
-                                       Clock::now() + opts_.send_timeout);
+                                       p_.now() + opts_.send_timeout);
       StepRef ref;
       if (st == Status::Ok && decode_step_ref(reinterpret_cast<const std::uint8_t *>(slots_.data(d)),
                                               static_cast<std::size_t>(h.payload_len), ref) != Status::Ok)
@@ -93,6 +94,7 @@ Task<Status> AsyncWorkerSession::reader() {
                           std::to_string(ref.pos_base));
         break;
       }
+      if (trace_net_) trace_net_->record(Phase::WorkerStepRecv, h.seq, h.session);
       d.len = static_cast<std::uint32_t>(h.payload_len);
       d.seq = h.seq;
       Cmd c;
@@ -110,12 +112,12 @@ Task<Status> AsyncWorkerSession::reader() {
     // Everything else is a small control frame.
     if (h.payload_len > (64u << 10)) { co_await fail(Status::TooLarge, h.seq, h.session, "control payload too large"); break; }
     ctl.resize(static_cast<std::size_t>(h.payload_len));
-    st = co_await link_.recv_payload(ctl.data(), ctl.size(), Clock::now() + opts_.send_timeout);
+    st = co_await link_.recv_payload(ctl.data(), ctl.size(), p_.now() + opts_.send_timeout);
     if (st != Status::Ok) { finish(st, std::string("receiving ") + msg_type_name(h.type) + ": " + status_name(st)); break; }
 
     switch (h.type) {
       case MsgType::Ping:   // answered here so liveness is visible while a step computes
-        (void)co_await link_.send(MsgType::Pong, h.session, h.seq, ctl, Clock::now() + opts_.send_timeout);
+        (void)co_await link_.send(MsgType::Pong, h.session, h.seq, ctl, p_.now() + opts_.send_timeout);
         continue;
 
       case MsgType::SessionBegin: {
@@ -207,6 +209,7 @@ Task<void> AsyncWorkerSession::completer() {
   for (;;) {
     const Status st = co_await p_.pop(from_engine_, d);
     if (st != Status::Ok) break;
+    p_.external_end();
     const std::string reason(d.reason);
     switch (d.kind) {
       case DoneKind::Stop:
@@ -234,8 +237,10 @@ Task<void> AsyncWorkerSession::completer() {
         }
         if (d.outcome == kOk && !finished_) {
           position_.fetch_add(d.n_tokens);
-          const auto &bytes = result_bufs_[d.result_index];
-          (void)co_await link_.send(MsgType::Result, d.session, d.seq, bytes, Clock::now() + opts_.send_timeout);
+          const auto &slot = result_bufs_[d.result_index];
+          (void)co_await link_.send(MsgType::Result, d.session, d.seq, 0, slot.bytes.data(), slot.len, nullptr, 0,
+                                    p_.now() + opts_.send_timeout);
+          if (trace_net_) trace_net_->record(Phase::WorkerResultSent, d.seq, d.session);
         }
         // kCancelled: the engine restored its state and sent no RESULT (queued steps behind a cancelled one are
         // flushed the same way). Once every step in flight has completed or been flushed, the master gets its ACK.
@@ -305,11 +310,10 @@ void AsyncWorkerSession::engine_loop() {
       }
       case CmdKind::Step: {
         d.kind = DoneKind::Step;
-        StepView view;
+        StepRef view;
         std::string err;
-        ResultPayload result;
         StepOutcome oc = StepOutcome::Failed;
-        if (decode_step(reinterpret_cast<const std::uint8_t *>(slots_.data(c.slot)), c.slot.len, view) == Status::Ok) {
+        if (decode_step_ref(reinterpret_cast<const std::uint8_t *>(slots_.data(c.slot)), c.slot.len, view) == Status::Ok) {
           if (cancel_.load()) {
             // A cancel is pending: steps queued behind it are not run. The first one restores the state.
             oc = StepOutcome::Cancelled;
@@ -323,11 +327,15 @@ void AsyncWorkerSession::engine_loop() {
             }
           } else {
             flushed = false;
-            oc = handler_.step(static_cast<MsgType>(c.msg_type), view, cancel_, result, err);
+            if (trace_engine_) trace_engine_->record(Phase::WorkerEngineBegin, c.seq, c.session);
+            oc = handler_.step_in_place(static_cast<MsgType>(c.msg_type), view, cancel_, result_scratch_, err);
           }
         } else {
           err = "undecodable step";
         }
+        if (trace_engine_)
+          trace_engine_->record(Phase::WorkerEngineEnd, c.seq, c.session,
+                                oc == StepOutcome::Ok ? 0 : oc == StepOutcome::Cancelled ? 1 : 2);
         slots_.release(c.slot);   // the handler is done with the tensor bytes
         if (oc == StepOutcome::Cancelled && !flushed) {
           flushed = true;
@@ -341,7 +349,11 @@ void AsyncWorkerSession::engine_loop() {
         if (oc == StepOutcome::Ok) {
           d.n_tokens = view.n_tokens;
           d.result_index = static_cast<std::uint32_t>(next_result);
-          result_bufs_[next_result] = encode_result(result);
+          const ResultBuf &rb = result_scratch_;
+          auto &slot = result_bufs_[next_result];
+          slot.len = encode_result_into(slot.bytes.data(), slot.bytes.size(), rb.mode, rb.n_tokens, rb.k, rb.ids, rb.logits,
+                                        rb.us_h2d, rb.us_compute, rb.us_head, rb.carry, rb.carry_bytes);
+          if (slot.len == 0) { d.outcome = kFailed; set_reason(d.reason, "step answer does not fit a RESULT frame"); }
           next_result = (next_result + 1) % kResultBufs;
         } else if (oc == StepOutcome::Failed) {
           set_reason(d.reason, err);

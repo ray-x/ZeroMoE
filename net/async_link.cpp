@@ -134,7 +134,7 @@ Task<Status> async_connect(Proactor &p, std::string host, std::uint16_t port, Tc
     if (err == 0) { out = TcpSocket(fd); co_return Status::Ok; }
     ::close(fd);
     if (err == ECONNREFUSED || err == ETIMEDOUT || err == EHOSTUNREACH || err == ENETUNREACH) {
-      if (Clock::now() + Millis(50) >= deadline) {
+      if (p.now() + Millis(50) >= deadline) {
         if (error) *error = std::string("connect: ") + std::strerror(err);
         co_return Status::Timeout;
       }

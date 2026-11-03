@@ -12,6 +12,7 @@
 #pragma once
 
 #include "cluster_link.hpp"
+#include "phase_trace.hpp"
 
 #include <array>
 #include <atomic>
@@ -26,6 +27,20 @@ namespace zeromoe::net {
 
 enum class StepOutcome { Ok, Cancelled, Failed };
 
+// Caller-owned storage a handler fills in place (no vectors): the worker session owns one and encodes it into the RESULT
+// frame. Capacities bound what one step may answer: a window of top-k rows plus the hyper-connection carry.
+struct ResultBuf {
+  static constexpr std::size_t kMaxEntries = 1024;   // n_tokens * k
+  static constexpr std::size_t kMaxCarry = 256;      // bytes
+  ResultMode mode = ResultMode::Argmax;
+  std::uint32_t n_tokens = 0, k = 0;
+  std::uint32_t us_h2d = 0, us_compute = 0, us_head = 0;
+  std::uint32_t carry_bytes = 0;
+  std::int32_t ids[kMaxEntries];
+  float logits[kMaxEntries];                         // TopK only
+  std::uint8_t carry[kMaxCarry];
+};
+
 // The engine glue implements this. Calls come from one thread (the thread that called serve()).
 class WorkerHandler {
  public:
@@ -36,6 +51,11 @@ class WorkerHandler {
   // `error`; the session ends. `result` is sent only for Ok.
   virtual StepOutcome step(MsgType kind, const StepView &step, const std::atomic<bool> &cancel,
                            ResultPayload &result, std::string &error) = 0;
+  // The allocation-free form of step(): the step is a view into the receive slot (valid only during the call) and the
+  // answer is written into `out`. The default adapts to step() (copies into vector types, so it allocates); a handler for
+  // the real data plane overrides this and leaves step() unused. Return Failed with `error` set if the answer would not fit.
+  virtual StepOutcome step_in_place(MsgType kind, const StepRef &step, const std::atomic<bool> &cancel, ResultBuf &out,
+                                    std::string &error);
   // Restore state to `pos` (a position the session has already passed, or the position before a
   // cancelled step). false + reason refuses a rollback; for the post-cancel call a refusal is fatal.
   virtual bool rollback(std::uint32_t pos, std::string &reason) = 0;
@@ -128,6 +148,9 @@ class MasterSession {
 
   Status end(std::string *reason = nullptr);
 
+  // Optional: record submit/sent/result-received per step into a ring this thread owns (see phase_trace.hpp).
+  void set_trace(PhaseRing *ring) { trace_ = ring; }
+
   std::uint32_t position() const { return position_.load(); }
   SessionState state() const { return state_.load(); }
   bool usable() const { return state_.load() == SessionState::Active; }
@@ -151,6 +174,8 @@ class MasterSession {
   std::uint32_t send_pos_ = 0;   // where the next submitted step starts (position_ + outstanding tokens)
   bool cancel_pending_ = false;
   std::uint64_t cancel_ack_seq_ = 0;
+  Frame rx_frame_;
+  PhaseRing *trace_ = nullptr;
 };
 
 }  // namespace zeromoe::net
