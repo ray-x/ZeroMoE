@@ -99,10 +99,54 @@ Receive loops handle partial reads and writes. Types:
 | `DECODE_STEP` | M -> W | pos, token ID(s), boundary tensor (+ carry); S > 1 for MTP windows |
 | `RESULT` | W -> M | token ID(s) or top-k logits (see 6), timings |
 | `ROLLBACK` | M -> W | truncate KV/state to `pos` (speculation, prefix reuse) |
-| `CANCEL` / `ERROR` / `PING` | both | |
+| `ACK` | W -> M | answers SESSION_BEGIN / SESSION_END / ROLLBACK / CANCEL: acked type, code (0 = ok), reason |
+| `CANCEL` / `ERROR` / `PING` / `PONG` | both | |
+
+### Session lifecycle (implemented in `net/cluster_session.*`)
+
+`begin -> (prefill chunk | decode step)* [rollback | cancel]* -> end`, one session per link.
+
+* **Position** is committed when the worker sends the RESULT. The worker rejects a step whose
+  `pos_base` is not exactly its position, a step outside the active session, a second
+  SESSION_BEGIN, and a rollback to a later position. A violation ends the session with an ERROR
+  frame; nothing is guessed.
+* **Rollback(pos)** moves both sides back (`pos <= position`); the handler restores KV/state and
+  may refuse (ACK code != 0, the session stays usable).
+* **Cancel** targets the step in flight (`seq` echoed). The worker's reader thread sets a flag the
+  handler polls between layers; a cancelled step restores state to the position before it and
+  answers ACK(CANCEL) with no RESULT, so the master's `step()` returns `Cancelled` with the
+  position unchanged. If the step finishes first the master gets the RESULT and silently consumes
+  the late ACK. The CANCEL is sent under the same lock as the step, so it can never overtake it.
+* **PING** is answered by the worker's reader thread, so liveness is visible during a step.
+* A failed handler step, a timeout, a dropped link or a protocol violation leaves the master
+  session `Failed` (close the link); the worker calls `end_session()` on every exit path.
 
 Failure handling: every receive has a timeout. A lost peer or protocol error aborts the
 request with a logged reason and ends the session; the engine does not hang or degrade silently.
+
+### Threading model
+
+* **Worker:** a reader thread owns `recv` (answers PING, raises the cancel flag, queues frames); the
+  serving thread owns the handler and the GPU. The queue carries about one item per token, so its
+  cost is far below the step time; a mutex/condvar is adequate today.
+* **Proposal (2026-11-03, from review): proactor network thread + lock-free SPSC rings** between the
+  network thread (io_uring) and the CUDA thread. Assessment:
+  * The ring itself is cheap to adopt: every queue here is single-producer/single-consumer, and the
+    queue is behind `WorkerSession::pop`. What it removes is lock cost (tens of ns), not wake-up
+    latency (a sleeping consumer costs 20-50 us per futex wake). The win only appears if the
+    consumer spins on the ring for the short window in which a result is expected, which is the
+    same busy-poll decision as `SO_BUSY_POLL` and is cheap to take for the last few hundred us of a
+    25+ ms step.
+  * The part with real value is **slot hand-off for prefill overlap**: the network thread owns a
+    ring of pinned send slots; the CUDA thread publishes a slot index after its D2H completes
+    (cudaEvent / `cudaLaunchHostFunc`, never publish before the copy is done) and starts the next
+    chunk. Descriptors move through the ring; tensor bytes never do.
+  * Rules if adopted: power-of-two capacity, head and tail on separate cache lines,
+    acquire/release only, terminal status (link closed, cancel) as an in-band item, bounded
+    back-pressure (producer waits, never drops), and a TSan test next to the mutex version.
+  * Not before measurement: decode has one message each way per token and no overlap to win, and
+    the io_uring proactor is phase 6 by the same rule as the transport (adopt when phase-3
+    timings show the transport above ~5% of token time).
 
 ## 6. Sampling
 
@@ -180,15 +224,18 @@ cache sizing and GPU list; the handshake checks only the model identity and spli
 * `net/` (host-only, POSIX sockets, no CUDA/ggml/logger; on the include path):
   `cluster_protocol.{hpp,cpp}` (frame header, message codecs, HELLO compatibility check),
   `tcp_socket.{hpp,cpp}` (deadline-based send/recv, listener, connect-with-retry),
-  `cluster_link.{hpp,cpp}` (framed channel, master/worker handshake). Built as the
-  `zeromoe_net` static library. Still to come: session lifecycle with rollback/cancel,
-  pinned double buffers (`boundary_buffer.hpp`, needs CUDA so it will live with the engine
-  glue), the latency shim and the link-test tool.
+  `cluster_link.{hpp,cpp}` (framed channel, master/worker handshake, thread-safe send, the
+  latency shim `LinkSim`), `cluster_session.{hpp,cpp}` (`MasterSession`, `WorkerSession`,
+  `WorkerHandler` interface the engine implements). Built as the `zeromoe_net` static library.
+  Still to come: pinned double buffers (`boundary_buffer.hpp`, needs CUDA so it will live with the
+  engine glue) and the engine-side `WorkerHandler`/master driver.
 * `models/graph/`: layer-range support in the `FullGraphModel` interface
   (`lo`, `hi`, `has_embedding`, `has_head`); DeepSeek V4.1 adapter is the first user.
 * `core/`: master and worker entry points on the generation loop; worker has no API server.
 * `tests/test_cluster_net.cpp` (CTest `cluster_net`): codecs, framing, loopback mock worker,
-  partial transfers, fault injection. Host-only, runs in under a second.
+  partial transfers, fault injection, the latency shim. `tests/test_cluster_session.cpp` (CTest
+  `cluster_session`): lifecycle, rollback, cancel (including a 300-iteration cancel/complete race),
+  worker-side enforcement, failure paths. Host-only; both are clean under ASan/UBSan and TSan.
 
 ## 11. Phases
 
@@ -237,7 +284,11 @@ No second host is available, so the whole feature is built and verified on one m
   latency and serialization delay per message so that overlap logic, timeouts and the chunked
   prefill pipeline are exercised with realistic wire time. `tc netem` on `lo` is an alternative
   but needs root; the shim does not. The shim is a test aid and is reported in the log line
-  whenever it is enabled; a run with the shim on is never a performance result.
+  whenever it is enabled; a run with the shim on is never a performance result. Implemented as
+  `LinkSim` in `net/cluster_link.*`: a sender-side FIFO pipe (frames occupy it for
+  `bytes*8/bandwidth`, arrive `latency` later, the sender never blocks) and exposed as
+  `--sim-latency-us/--sim-bandwidth-mbps` on `cluster_link_test`. Checked against the model:
+  940 Mb/s bulk goodput 885 Mb/s; timer wake-ups add about 90 us per hop on top of the modelled delay.
 * **Fault injection** (loopback makes these cheap): kill the worker mid-prefill and mid-decode,
   drop the connection, truncate a message, send a bad magic/version, stall the peer past the
   timeout, wrong `split_layer` or GGUF in the handshake. Each must produce a logged abort of the

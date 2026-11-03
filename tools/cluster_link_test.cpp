@@ -6,8 +6,11 @@
 //   master host:  cluster_link_test client --peer 10.0.0.2:7600 [--sizes 16384,65536,1048576]
 //                                          [--iters 2000] [--warmup 200] [--bulk-mb 256]
 //                                          [--iface eno1] [--busy-poll-us 50] [--csv out.csv]
+//                                          [--sim-latency-us 150 --sim-bandwidth-mbps 940]   (test aid, see below)
 //
 // Loopback numbers are a floor for the software path; they say nothing about the real cable.
+// --sim-* model a link in software (per direction, applied on both sides if set on both); a run with
+// them is a model check, never a measurement.
 #include "cluster_link.hpp"
 
 #include <algorithm>
@@ -29,13 +32,14 @@ struct Args {
   std::string mode, listen = "0.0.0.0:7600", peer = "127.0.0.1:7600", iface, csv;
   std::vector<std::size_t> sizes{16384, 65536, 1u << 20};
   int iters = 2000, warmup = 200, busy_poll_us = 0, bulk_mb = 256, timeout_s = 30;
+  LinkSim sim;
   bool once = false;
 };
 
 void usage() {
   std::fputs("usage: cluster_link_test server|client [--listen H:P] [--peer H:P] [--sizes a,b,c]\n"
              "       [--iters N] [--warmup N] [--bulk-mb N] [--iface IF] [--busy-poll-us N]\n"
-             "       [--csv FILE] [--timeout-s N] [--once]\n", stderr);
+             "       [--csv FILE] [--timeout-s N] [--sim-latency-us N] [--sim-bandwidth-mbps N] [--once]\n", stderr);
 }
 
 bool parse(int argc, char **argv, Args &a) {
@@ -56,6 +60,8 @@ bool parse(int argc, char **argv, Args &a) {
     else if (k == "--busy-poll-us") a.busy_poll_us = std::atoi(v);
     else if (k == "--bulk-mb") a.bulk_mb = std::atoi(v);
     else if (k == "--timeout-s") a.timeout_s = std::atoi(v);
+    else if (k == "--sim-latency-us") a.sim.latency_us = static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10));
+    else if (k == "--sim-bandwidth-mbps") a.sim.bandwidth_mbps = std::atof(v);
     else if (k == "--sizes") {
       a.sizes.clear();
       std::string s = v;
@@ -110,6 +116,7 @@ int run_server(const Args &a) {
     SocketOptions so; so.busy_poll_us = a.busy_poll_us;
     s.tune(so);
     ClusterLink link(std::move(s));
+    link.set_sim(a.sim);
     Frame f;
     std::vector<std::uint8_t> none;
     for (;;) {
@@ -138,7 +145,9 @@ int run_client(const Args &a) {
   SocketOptions so; so.busy_poll_us = a.busy_poll_us;
   s.tune(so);
   ClusterLink link(std::move(s));
+  link.set_sim(a.sim);
   print_iface(a.iface);
+  std::printf("link shim: %s\n", a.sim.describe().c_str());
   std::printf("peer %s, %d iters (+%d warmup), busy_poll_us=%d\n", a.peer.c_str(), a.iters, a.warmup, a.busy_poll_us);
   std::printf("%10s %10s %10s %10s %10s %10s %12s\n", "bytes", "min_us", "p50_us", "p99_us", "max_us", "mean_us", "MB/s(rt)");
 

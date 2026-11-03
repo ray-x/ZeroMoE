@@ -1,6 +1,71 @@
 #include "cluster_link.hpp"
 
+#include <algorithm>
+
 namespace zeromoe::net {
+
+std::string LinkSim::describe() const {
+  if (!active()) return "off";
+  return "SIMULATED link: latency " + std::to_string(latency_us) + " us one way, bandwidth " +
+         (bandwidth_mbps > 0 ? std::to_string(static_cast<long>(bandwidth_mbps)) + " Mb/s" : std::string("unlimited")) +
+         " (not a performance result)";
+}
+
+ClusterLink::~ClusterLink() { stop_pump(true); }
+
+void ClusterLink::close() {
+  stop_pump(false);
+  sock_.close();
+}
+
+void ClusterLink::set_sim(const LinkSim &sim) {
+  stop_pump(false);
+  sim_ = sim;
+  {
+    std::lock_guard<std::mutex> g(sim_mu_);
+    stopping_ = false;
+    queue_.clear();
+    wire_free_ = Clock::time_point{};
+  }
+  pump_status_ = static_cast<int>(Status::Ok);
+  if (sim_.active()) pump_ = std::thread([this] { pump(); });
+}
+
+void ClusterLink::stop_pump(bool flush) {
+  if (!pump_.joinable()) return;
+  {
+    std::lock_guard<std::mutex> g(sim_mu_);
+    stopping_ = true;
+    flush_on_stop_ = flush;
+  }
+  sim_cv_.notify_all();
+  pump_.join();
+}
+
+// Delivery thread of the shim: writes each queued frame to the real socket at its modelled time.
+void ClusterLink::pump() {
+  std::unique_lock<std::mutex> lk(sim_mu_);
+  for (;;) {
+    if (queue_.empty()) {
+      if (stopping_) return;
+      sim_cv_.wait(lk);
+      continue;
+    }
+    if (stopping_ && !flush_on_stop_) return;
+    const auto at = queue_.front().deliver_at;
+    if (Clock::now() < at && !stopping_) {
+      sim_cv_.wait_until(lk, at);
+      continue;
+    }
+    Pending p = std::move(queue_.front());
+    queue_.pop_front();
+    lk.unlock();
+    // While flushing at shutdown, do not wait out the modelled latency; a dead peer must not hold close.
+    const Status st = sock_.send_all(p.bytes.data(), p.bytes.size(), deadline_after(Millis(5000)));
+    if (st != Status::Ok) pump_status_ = static_cast<int>(st);
+    lk.lock();
+  }
+}
 
 Status ClusterLink::send(MsgType type, std::uint32_t session, std::uint64_t seq,
                          std::uint32_t flags, const void *a, std::size_t na, const void *b,
@@ -14,7 +79,30 @@ Status ClusterLink::send(MsgType type, std::uint32_t session, std::uint64_t seq,
   if (h.payload_len > kMaxPayloadBytes) return Status::TooLarge;
   std::uint8_t hdr[kHeaderSize];
   encode_header(h, hdr);
+
+  if (sim_.active()) {
+    const auto st = static_cast<Status>(pump_status_.load());
+    if (st != Status::Ok) return st;
+    Pending p;
+    p.bytes.reserve(kHeaderSize + na + nb);
+    p.bytes.insert(p.bytes.end(), hdr, hdr + kHeaderSize);
+    if (na) p.bytes.insert(p.bytes.end(), static_cast<const std::uint8_t *>(a), static_cast<const std::uint8_t *>(a) + na);
+    if (nb) p.bytes.insert(p.bytes.end(), static_cast<const std::uint8_t *>(b), static_cast<const std::uint8_t *>(b) + nb);
+    std::lock_guard<std::mutex> g(sim_mu_);
+    const auto now = Clock::now();
+    const auto start = std::max(now, wire_free_);
+    const double ser_us = sim_.bandwidth_mbps > 0
+                              ? static_cast<double>(p.bytes.size()) * 8.0 / sim_.bandwidth_mbps
+                              : 0.0;
+    wire_free_ = start + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double, std::micro>(ser_us));
+    p.deliver_at = wire_free_ + std::chrono::microseconds(sim_.latency_us);
+    queue_.push_back(std::move(p));
+    sim_cv_.notify_one();
+    return Status::Ok;
+  }
+
   const auto deadline = deadline_after(timeout);
+  std::lock_guard<std::mutex> g(send_mu_);
   // Header and first buffer go out in one gather write; the second buffer follows.
   if (na == 0) return sock_.send_all2(hdr, kHeaderSize, b, nb, deadline);
   Status s = sock_.send_all2(hdr, kHeaderSize, a, na, deadline);
@@ -48,7 +136,7 @@ Status ClusterLink::recv_expect(MsgType expect, Frame &out, Millis timeout,
                         ? e.message
                         : std::string("(undecodable error frame)");
     }
-    return Status::Protocol;
+    return Status::PeerError;
   }
   return out.header.type == expect ? Status::Ok : Status::Protocol;
 }

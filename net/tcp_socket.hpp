@@ -45,6 +45,8 @@ class TcpSocket {
   void close();
   // Unblocks a peer thread's pending recv/send (used to cancel).
   void shutdown_both();
+  // Stops reads only: a blocked recv() returns Closed, while data already queued for sending still goes out.
+  void shutdown_read();
 
   // Applies the options; unsupported ones are skipped, never fatal.
   void tune(const SocketOptions &o);

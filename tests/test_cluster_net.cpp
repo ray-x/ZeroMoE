@@ -123,14 +123,15 @@ void test_hello() {
 
 void test_step_result() {
   const std::int32_t toks[3] = {11, -1, 70000};
-  std::vector<std::uint8_t> frame = encode_step_prefix(5, toks, 3, 16, 4);
-  for (int i = 0; i < 20; ++i) frame.push_back(static_cast<std::uint8_t>(i));
+  const std::uint8_t carry_bytes[4] = {200, 201, 202, 203};
+  std::vector<std::uint8_t> frame = encode_step_prefix(5, toks, 3, 16, carry_bytes, 4);
+  for (int i = 0; i < 16; ++i) frame.push_back(static_cast<std::uint8_t>(i));
   StepView v;
   CHECK_EQ_STATUS(decode_step(frame.data(), frame.size(), v), Status::Ok);
   CHECK(v.pos_base == 5 && v.n_tokens == 3 && v.token_ids[1] == -1 && v.token_ids[2] == 70000);
   CHECK(v.boundary_bytes == 16 && v.carry_bytes == 4);
   CHECK(v.boundary && v.boundary[0] == 0 && v.boundary[15] == 15);
-  CHECK(v.carry && v.carry[0] == 16);
+  CHECK(v.carry && v.carry[0] == 200 && v.carry[3] == 203);
   CHECK_EQ_STATUS(decode_step(frame.data(), frame.size() - 1, v), Status::BadPayload);  // truncated tensor
   frame.push_back(0);
   CHECK_EQ_STATUS(decode_step(frame.data(), frame.size(), v), Status::BadPayload);      // trailing bytes
@@ -253,7 +254,7 @@ void test_session_roundtrip() {
     std::uint64_t sum = 0;
     for (auto b : tensor) sum += b;
     const std::int32_t tok = 1000;
-    auto prefix = encode_step_prefix(7, &tok, 1, bytes, 0);
+    auto prefix = encode_step_prefix(7, &tok, 1, bytes, nullptr, 0);
     const std::uint64_t seq = 100 + bytes;
     CHECK_EQ_STATUS(m->send(MsgType::DecodeStep, 5, seq, 0, prefix.data(), prefix.size(),
                             tensor.data(), tensor.size(), 5s), Status::Ok);
@@ -370,7 +371,7 @@ void test_stall_and_dribble() {
     Pair p; CHECK(make_pair(p));
     ClusterLink rx(std::move(p.b));
     const std::int32_t tok = 5;
-    auto prefix = encode_step_prefix(0, &tok, 1, 0, 0);
+    auto prefix = encode_step_prefix(0, &tok, 1, 0, nullptr, 0);
     Header h; h.type = MsgType::DecodeStep; h.seq = 9; h.payload_len = prefix.size();
     std::vector<std::uint8_t> all(kHeaderSize);
     encode_header(h, all.data());
@@ -458,6 +459,71 @@ void test_cancel_unblocks_recv() {
   CHECK(Clock::now() - t0 < 3s);
 }
 
+void test_sim() {
+  CHECK(!LinkSim{}.active());
+  LinkSim sim; sim.latency_us = 2000; sim.bandwidth_mbps = 100;
+  CHECK(sim.active() && sim.describe().find("SIMULATED") != std::string::npos);
+  CHECK(LinkSim{}.describe() == "off");
+  const std::size_t payload = 16384 - kHeaderSize;   // a 16 KB frame: 1.31 ms on a 100 Mb/s pipe
+  const double ser_ms = static_cast<double>(payload + kHeaderSize) * 8 / 100.0 / 1000.0;
+  std::vector<std::uint8_t> data(payload, 7);
+  { // one frame arrives after serialization + latency, not before
+    Pair p; CHECK(make_pair(p));
+    ClusterLink tx(std::move(p.a)), rx(std::move(p.b));
+    tx.set_sim(sim);
+    Frame f;
+    const auto t0 = Clock::now();
+    CHECK_EQ_STATUS(tx.send(MsgType::Ping, 1, 1, data, 1s), Status::Ok);
+    CHECK(Clock::now() - t0 < 1ms);                                  // the sender does not block
+    CHECK_EQ_STATUS(rx.recv(f, 2s), Status::Ok);
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    CHECK(ms >= ser_ms + 2.0 - 0.2 && ms < ser_ms + 2.0 + 15.0);
+  }
+  { // a burst queues behind itself: n frames take n * serialization + latency, in order
+    Pair p; CHECK(make_pair(p));
+    ClusterLink tx(std::move(p.a)), rx(std::move(p.b));
+    tx.set_sim(sim);
+    const auto t0 = Clock::now();
+    for (std::uint64_t i = 0; i < 10; ++i) CHECK_EQ_STATUS(tx.send(MsgType::Ping, 1, i, data, 1s), Status::Ok);
+    CHECK(Clock::now() - t0 < 20ms);
+    Frame f;
+    for (std::uint64_t i = 0; i < 10; ++i) { CHECK_EQ_STATUS(rx.recv(f, 2s), Status::Ok); CHECK(f.header.seq == i); }
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    CHECK(ms >= 10 * ser_ms + 2.0 - 0.5 && ms < 10 * ser_ms + 2.0 + 20.0);
+  }
+  { // frames still queued when the link is destroyed are delivered
+    Pair p; CHECK(make_pair(p));
+    ClusterLink rx(std::move(p.b));
+    {
+      ClusterLink tx(std::move(p.a));
+      tx.set_sim(sim);
+      CHECK_EQ_STATUS(tx.send(MsgType::Ping, 1, 5, data, 1s), Status::Ok);
+    }
+    Frame f;
+    CHECK_EQ_STATUS(rx.recv(f, 2s), Status::Ok);
+    CHECK(f.header.seq == 5 && f.payload == data);
+  }
+  { // concurrent senders never interleave frames
+    Pair p; CHECK(make_pair(p));
+    ClusterLink tx(std::move(p.a)), rx(std::move(p.b));
+    std::vector<std::thread> ts;
+    for (int t = 0; t < 4; ++t)
+      ts.emplace_back([&, t] {
+        std::vector<std::uint8_t> d(50000, static_cast<std::uint8_t>(t));
+        for (int i = 0; i < 20; ++i) (void)tx.send(MsgType::Ping, 1, t * 100 + i, d, 5s);
+      });
+    Frame f;
+    for (int i = 0; i < 80; ++i) {
+      CHECK_EQ_STATUS(rx.recv(f, 5s), Status::Ok);
+      const auto want = static_cast<std::uint8_t>(f.header.seq / 100);
+      bool uniform = f.payload.size() == 50000;
+      for (auto b : f.payload) if (b != want) { uniform = false; break; }
+      CHECK(uniform);
+    }
+    for (auto &t : ts) t.join();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -472,6 +538,7 @@ int main() {
   test_worker_dies_mid_session();
   test_connect_failures();
   test_cancel_unblocks_recv();
+  test_sim();
   if (failures) { std::fprintf(stderr, "%d failure(s)\n", failures); return 1; }
   std::puts("cluster_net_test: all passed");
   return 0;
