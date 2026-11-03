@@ -535,6 +535,8 @@ add_library(zeromoe_net STATIC
     net/cluster_link.cpp)
 target_include_directories(zeromoe_net PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/net)
 target_link_libraries(zeromoe_net PUBLIC Threads::Threads)
+add_executable(cluster_link_test tools/cluster_link_test.cpp)
+target_link_libraries(cluster_link_test PRIVATE zeromoe_net)
 add_executable(cluster_net_test tests/test_cluster_net.cpp)
 target_link_libraries(cluster_net_test PRIVATE zeromoe_net)
 add_test(NAME cluster_net COMMAND cluster_net_test)
