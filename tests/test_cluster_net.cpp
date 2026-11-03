@@ -146,10 +146,11 @@ void test_step_result() {
   ResultPayload r; r.mode = ResultMode::TopK; r.n_tokens = 2; r.k = 3;
   r.ids = {1, 2, 3, 4, 5, 6}; r.logits = {0.5f, -1.f, 2.f, 3.f, 4.f, 5.5f};
   r.us_h2d = 10; r.us_compute = 20000; r.us_head = 30;
+  r.carry = {1, 2, 3, 4};
   auto rb = encode_result(r);
   ResultPayload q;
   CHECK_EQ_STATUS(decode_result(rb.data(), rb.size(), q), Status::Ok);
-  CHECK(q.ids == r.ids && q.logits == r.logits && q.us_compute == 20000);
+  CHECK(q.ids == r.ids && q.logits == r.logits && q.us_compute == 20000 && q.carry == r.carry);
   CHECK_EQ_STATUS(decode_result(rb.data(), rb.size() - 4, q), Status::BadPayload);
   ResultPayload am; am.mode = ResultMode::Argmax; am.n_tokens = 4; am.k = 1; am.ids = {9, 8, 7, 6};
   auto ab = encode_result(am);

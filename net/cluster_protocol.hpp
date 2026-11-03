@@ -221,18 +221,24 @@ struct ResultRef {
   std::uint32_t us_h2d = 0, us_compute = 0, us_head = 0;
   const std::uint8_t *ids = nullptr;     // n_tokens*k little-endian int32
   const std::uint8_t *logits = nullptr;  // n_tokens*k little-endian float32 (null for Argmax)
+  // State the master needs for the next step: DeepSeek V4.1's last-FFN hyper-connection pre-gate, which feeds the
+  // next token's first attention and is produced on the worker (the last layer). Opaque bytes, may be empty.
+  const std::uint8_t *carry = nullptr;
+  std::uint32_t carry_bytes = 0;
   std::int32_t id(std::size_t i) const;
   float logit(std::size_t i) const;
 };
 Status decode_result_ref(const std::uint8_t *p, std::size_t n, ResultRef &out);
-constexpr std::size_t result_size(ResultMode mode, std::uint32_t n_tokens, std::uint32_t k) {
-  return 24 + static_cast<std::size_t>(n_tokens) * k * (mode == ResultMode::Argmax ? 4 : 8);
+constexpr std::size_t result_size(ResultMode mode, std::uint32_t n_tokens, std::uint32_t k,
+                                  std::uint32_t carry_bytes = 0) {
+  return 28 + static_cast<std::size_t>(n_tokens) * k * (mode == ResultMode::Argmax ? 4 : 8) + carry_bytes;
 }
 // logits may be null for Argmax. Returns the size, or 0 when `cap` is too small.
 std::size_t encode_result_into(std::uint8_t *dst, std::size_t cap, ResultMode mode,
                                std::uint32_t n_tokens, std::uint32_t k, const std::int32_t *ids,
                                const float *logits, std::uint32_t us_h2d, std::uint32_t us_compute,
-                               std::uint32_t us_head);
+                               std::uint32_t us_head, const void *carry = nullptr,
+                               std::uint32_t carry_bytes = 0);
 
 // ---- RESULT ------------------------------------------------------------------------------
 
@@ -244,6 +250,7 @@ struct ResultPayload {
   std::vector<float> logits;        // n_tokens * k (empty for Argmax)
   // Worker-side timing, microseconds: h2d, compute, d2h/head.
   std::uint32_t us_h2d = 0, us_compute = 0, us_head = 0;
+  std::vector<std::uint8_t> carry;  // see ResultRef::carry
 };
 std::vector<std::uint8_t> encode_result(const ResultPayload &r);
 Status decode_result(const std::uint8_t *p, std::size_t n, ResultPayload &r);

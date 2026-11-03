@@ -350,6 +350,7 @@ Status decode_result_ref(const std::uint8_t *p, std::size_t n, ResultRef &x) {
   x.us_h2d = r.u32();
   x.us_compute = r.u32();
   x.us_head = r.u32();
+  x.carry_bytes = r.u32();
   if (!r.ok() || mode > 1) return Status::BadPayload;
   x.mode = static_cast<ResultMode>(mode);
   if (x.mode == ResultMode::Argmax && x.k != 1) return Status::BadPayload;
@@ -359,13 +360,16 @@ Status decode_result_ref(const std::uint8_t *p, std::size_t n, ResultRef &x) {
   if (entries > r.remaining() / per_entry) return Status::BadPayload;
   x.ids = r.bytes(static_cast<std::size_t>(entries * 4));
   x.logits = x.mode == ResultMode::TopK ? r.bytes(static_cast<std::size_t>(entries * 4)) : nullptr;
+  if (x.carry_bytes > r.remaining()) return Status::BadPayload;
+  x.carry = r.bytes(x.carry_bytes);
   return r.ok() && r.remaining() == 0 ? Status::Ok : Status::BadPayload;
 }
 
 std::size_t encode_result_into(std::uint8_t *dst, std::size_t cap, ResultMode mode, std::uint32_t n_tokens,
                                std::uint32_t k, const std::int32_t *ids, const float *logits,
-                               std::uint32_t us_h2d, std::uint32_t us_compute, std::uint32_t us_head) {
-  const std::size_t need = result_size(mode, n_tokens, k);
+                               std::uint32_t us_h2d, std::uint32_t us_compute, std::uint32_t us_head,
+                               const void *carry, std::uint32_t carry_bytes) {
+  const std::size_t need = result_size(mode, n_tokens, k, carry_bytes);
   if (cap < need) return 0;
   auto put32 = [&](std::size_t off, std::uint32_t v) { for (int i = 0; i < 4; ++i) dst[off + i] = static_cast<std::uint8_t>(v >> (8 * i)); };
   put32(0, static_cast<std::uint32_t>(mode));
@@ -374,19 +378,24 @@ std::size_t encode_result_into(std::uint8_t *dst, std::size_t cap, ResultMode mo
   put32(12, us_h2d);
   put32(16, us_compute);
   put32(20, us_head);
+  put32(24, carry_bytes);
   const std::size_t entries = static_cast<std::size_t>(n_tokens) * k;
-  for (std::size_t i = 0; i < entries; ++i) put32(24 + 4 * i, static_cast<std::uint32_t>(ids[i]));
-  if (mode == ResultMode::TopK)
-    for (std::size_t i = 0; i < entries; ++i) put32(24 + 4 * entries + 4 * i, std::bit_cast<std::uint32_t>(logits[i]));
+  for (std::size_t i = 0; i < entries; ++i) put32(28 + 4 * i, static_cast<std::uint32_t>(ids[i]));
+  std::size_t off = 28 + 4 * entries;
+  if (mode == ResultMode::TopK) {
+    for (std::size_t i = 0; i < entries; ++i) put32(off + 4 * i, std::bit_cast<std::uint32_t>(logits[i]));
+    off += 4 * entries;
+  }
+  if (carry_bytes) std::memcpy(dst + off, carry, carry_bytes);
   return need;
 }
 
 std::vector<std::uint8_t> encode_result(const ResultPayload &x) {
   const std::size_t entries = static_cast<std::size_t>(x.n_tokens) * x.k;
   // Same validation the decoder applies: ids/logits must match the declared shape.
-  std::vector<std::uint8_t> v(result_size(x.mode, x.n_tokens, x.k));
+  std::vector<std::uint8_t> v(result_size(x.mode, x.n_tokens, x.k, static_cast<std::uint32_t>(x.carry.size())));
   if (x.ids.size() != entries || (x.mode == ResultMode::TopK && x.logits.size() != entries)) v.clear();
-  else encode_result_into(v.data(), v.size(), x.mode, x.n_tokens, x.k, x.ids.data(), x.logits.data(), x.us_h2d, x.us_compute, x.us_head);
+  else encode_result_into(v.data(), v.size(), x.mode, x.n_tokens, x.k, x.ids.data(), x.logits.data(), x.us_h2d, x.us_compute, x.us_head, x.carry.data(), static_cast<std::uint32_t>(x.carry.size()));
   return v;
 }
 
@@ -404,6 +413,7 @@ Status decode_result(const std::uint8_t *p, std::size_t n, ResultPayload &x) {
     x.logits.resize(entries);
     for (std::size_t i = 0; i < entries; ++i) x.logits[i] = ref.logit(i);
   }
+  x.carry.assign(ref.carry, ref.carry + ref.carry_bytes);
   return Status::Ok;
 }
 
