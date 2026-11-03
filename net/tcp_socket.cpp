@@ -74,11 +74,22 @@ void TcpSocket::shutdown_both() {
   if (fd_ >= 0) ::shutdown(fd_, SHUT_RDWR);
 }
 
+void TcpSocket::shutdown_read() {
+  if (fd_ >= 0) ::shutdown(fd_, SHUT_RD);
+}
+
 void TcpSocket::tune(const SocketOptions &o) {
   if (fd_ < 0) return;
   if (o.nodelay) {
     const int one = 1;
     ::setsockopt(fd_, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+  }
+  {  // detect a dead peer (unplugged cable, crashed host) within about 10 s instead of 2 hours
+    const int on = 1, idle = 5, intvl = 1, cnt = 5;
+    ::setsockopt(fd_, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
+    ::setsockopt(fd_, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+    ::setsockopt(fd_, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+    ::setsockopt(fd_, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
   }
   if (o.send_buffer_bytes > 0)
     ::setsockopt(fd_, SOL_SOCKET, SO_SNDBUF, &o.send_buffer_bytes, sizeof(int));

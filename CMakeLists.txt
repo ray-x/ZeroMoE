@@ -532,7 +532,8 @@ include_directories(${ZEROMOE_INCLUDE_DIRS})
 add_library(zeromoe_net STATIC
     net/cluster_protocol.cpp
     net/tcp_socket.cpp
-    net/cluster_link.cpp)
+    net/cluster_link.cpp
+    net/cluster_session.cpp)
 target_include_directories(zeromoe_net PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/net)
 target_link_libraries(zeromoe_net PUBLIC Threads::Threads)
 add_executable(cluster_link_test tools/cluster_link_test.cpp)
@@ -541,6 +542,10 @@ add_executable(cluster_net_test tests/test_cluster_net.cpp)
 target_link_libraries(cluster_net_test PRIVATE zeromoe_net)
 add_test(NAME cluster_net COMMAND cluster_net_test)
 set_tests_properties(cluster_net PROPERTIES TIMEOUT 120 LABELS "cluster loopback")
+add_executable(cluster_session_test tests/test_cluster_session.cpp)
+target_link_libraries(cluster_session_test PRIVATE zeromoe_net)
+add_test(NAME cluster_session COMMAND cluster_session_test)
+set_tests_properties(cluster_session PROPERTIES TIMEOUT 180 LABELS "cluster loopback")
 
 # ---------------------------------------------------------------------------
 # Full engine build (Linux + CUDA Toolkit)

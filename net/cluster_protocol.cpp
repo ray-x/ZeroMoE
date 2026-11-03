@@ -23,13 +23,14 @@ const char *msg_type_name(MsgType t) {
     case MsgType::Error: return "ERROR";
     case MsgType::Ping: return "PING";
     case MsgType::Pong: return "PONG";
+    case MsgType::Ack: return "ACK";
   }
   return "?";
 }
 
 bool msg_type_valid(std::uint16_t raw) {
   return raw >= static_cast<std::uint16_t>(MsgType::Hello) &&
-         raw <= static_cast<std::uint16_t>(MsgType::Pong);
+         raw <= static_cast<std::uint16_t>(MsgType::Ack);
 }
 
 const char *status_name(Status s) {
@@ -45,6 +46,10 @@ const char *status_name(Status s) {
     case Status::BadPayload: return "bad payload";
     case Status::Mismatch: return "incompatible peer";
     case Status::Protocol: return "protocol violation";
+    case Status::Cancelled: return "cancelled";
+    case Status::Refused: return "refused by peer";
+    case Status::PeerError: return "peer reported an error";
+    case Status::Failed: return "local step failed";
   }
   return "?";
 }
@@ -260,13 +265,14 @@ Status decode_session_params(const std::uint8_t *p, std::size_t n, SessionParams
 
 std::vector<std::uint8_t> encode_step_prefix(std::uint32_t pos_base, const std::int32_t *tokens,
                                              std::uint32_t n_tokens, std::uint64_t boundary_bytes,
-                                             std::uint64_t carry_bytes) {
+                                             const void *carry, std::uint64_t carry_bytes) {
   ByteWriter w;
   w.u32(pos_base);
   w.u32(n_tokens);
   w.u64(boundary_bytes);
   w.u64(carry_bytes);
   for (std::uint32_t i = 0; i < n_tokens; ++i) w.u32(static_cast<std::uint32_t>(tokens[i]));
+  w.bytes(carry, static_cast<std::size_t>(carry_bytes));
   return std::move(w.data());
 }
 
@@ -285,8 +291,8 @@ Status decode_step(const std::uint8_t *p, std::size_t n, StepView &out) {
   if (!r.ok()) return Status::BadPayload;
   if (out.boundary_bytes > r.remaining() || out.carry_bytes > r.remaining() - out.boundary_bytes)
     return Status::BadPayload;
-  out.boundary = r.bytes(static_cast<std::size_t>(out.boundary_bytes));
   out.carry = r.bytes(static_cast<std::size_t>(out.carry_bytes));
+  out.boundary = r.bytes(static_cast<std::size_t>(out.boundary_bytes));
   if (!r.ok() || r.remaining() != 0) return Status::BadPayload;
   return Status::Ok;
 }
@@ -342,6 +348,23 @@ Status decode_rollback(const std::uint8_t *p, std::size_t n, std::uint32_t &pos)
   ByteReader r(p, n);
   pos = r.u32();
   return r.ok() && r.remaining() == 0 ? Status::Ok : Status::BadPayload;
+}
+
+std::vector<std::uint8_t> encode_ack(const AckPayload &a) {
+  ByteWriter w;
+  w.u16(static_cast<std::uint16_t>(a.acked));
+  w.u32(a.code);
+  w.str(a.message);
+  return std::move(w.data());
+}
+
+Status decode_ack(const std::uint8_t *p, std::size_t n, AckPayload &a) {
+  ByteReader r(p, n);
+  const std::uint16_t t = r.u16();
+  a.code = r.u32();
+  if (!r.str(a.message) || r.remaining() != 0 || !msg_type_valid(t)) return Status::BadPayload;
+  a.acked = static_cast<MsgType>(t);
+  return Status::Ok;
 }
 
 std::vector<std::uint8_t> encode_error(const ErrorPayload &e) {

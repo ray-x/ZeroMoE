@@ -1,0 +1,442 @@
+// Session lifecycle over loopback: begin / step / rollback / cancel / end, worker-side enforcement,
+// failure paths (docs/design/cluster-pipeline.md, section 5 and 11a). Host-only.
+#include "cluster_session.hpp"
+
+#include <atomic>
+#include <cstdio>
+#include <memory>
+#include <random>
+#include <thread>
+
+using namespace zeromoe::net;
+using namespace std::chrono_literals;
+
+static int failures = 0;
+#define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); ++failures; } } while (0)
+#define CHECK_ST(a, b) do { Status _a = (a); if (_a != (b)) { std::fprintf(stderr, "FAIL line %d: %s is '%s', want '%s'\n", __LINE__, #a, status_name(_a), status_name(b)); ++failures; } } while (0)
+
+namespace {
+
+// The engine glue, mocked. `state_pos` is the "engine's" own position: a step mutates it at the start
+// (like a real step writing KV) so that a cancel genuinely leaves dirty state for rollback() to repair.
+struct MockHandler final : WorkerHandler {
+  std::atomic<int> begins{0}, ends{0}, rollbacks{0}, steps{0};
+  std::atomic<std::uint32_t> state_pos{0};
+  std::atomic<int> step_ms{0};
+  std::atomic<bool> ignore_cancel{false};
+  std::atomic<int> refuse_begins{0};
+  std::atomic<bool> refuse_rollback{false};
+  std::atomic<int> fail_at_step{-1};
+  std::atomic<bool> desync{false};
+
+  bool begin_session(const SessionParams &, std::string &reason) override {
+    if (refuse_begins.load() > 0) { --refuse_begins; reason = "out of memory (mock)"; return false; }
+    ++begins;
+    state_pos = 0;
+    return true;
+  }
+  StepOutcome step(MsgType, const StepView &s, const std::atomic<bool> &cancel, ResultPayload &r, std::string &err) override {
+    const int n = ++steps;
+    if (n == fail_at_step.load()) { err = "mock kernel failure"; return StepOutcome::Failed; }
+    if (state_pos.load() != s.pos_base) desync = true;
+    state_pos += s.n_tokens;                       // dirty state, committed only if the step completes
+    for (int ms = 0; ms < step_ms.load(); ++ms) {
+      if (!ignore_cancel.load() && cancel.load()) return StepOutcome::Cancelled;
+      std::this_thread::sleep_for(1ms);
+    }
+    r.mode = ResultMode::Argmax; r.n_tokens = 1; r.k = 1;
+    r.ids = {static_cast<std::int32_t>((s.token_ids.empty() ? 0 : s.token_ids[0]) + s.pos_base)};
+    return StepOutcome::Ok;
+  }
+  bool rollback(std::uint32_t pos, std::string &reason) override {
+    if (refuse_rollback.load()) { reason = "mock cannot roll back"; return false; }
+    ++rollbacks;
+    state_pos = pos;
+    return true;
+  }
+  void end_session() override { ++ends; }
+};
+
+struct Rig {
+  std::unique_ptr<ClusterLink> master, worker;
+  MockHandler h;
+  std::unique_ptr<WorkerSession> ws;
+  std::thread th;
+  Status worker_status = Status::Ok;
+  std::string worker_reason;
+  bool ok = false;
+
+  explicit Rig(WorkerSessionOptions opts = {}, LinkSim sim = {}) {
+    TcpListener l;
+    TcpSocket a, b;
+    std::string err;
+    if (l.listen("127.0.0.1", 0, &err) != Status::Ok) return;
+    if (tcp_connect("127.0.0.1", l.bound_port(), a, deadline_after(2s), &err) != Status::Ok) return;
+    if (l.accept(b, deadline_after(2s), &err) != Status::Ok) return;
+    a.tune({}); b.tune({});
+    master = std::make_unique<ClusterLink>(std::move(a));
+    worker = std::make_unique<ClusterLink>(std::move(b));
+    if (sim.active()) { master->set_sim(sim); worker->set_sim(sim); }
+    ws = std::make_unique<WorkerSession>(*worker, h, opts);
+    th = std::thread([this] { worker_status = ws->serve(&worker_reason); });
+    ok = true;
+  }
+  void join() { if (th.joinable()) th.join(); }
+  ~Rig() {
+    if (master) master->shutdown();   // unblock a worker still serving
+    join();
+  }
+};
+
+struct Step {
+  std::vector<std::int32_t> tokens;
+  std::vector<float> boundary;
+};
+Status do_step(MasterSession &m, bool prefill, std::uint32_t n, std::int32_t first, ResultPayload &r,
+               std::string *why = nullptr) {
+  std::vector<std::int32_t> tok(n);
+  for (std::uint32_t i = 0; i < n; ++i) tok[i] = first + static_cast<std::int32_t>(i);
+  std::vector<float> boundary(n * 64, 1.5f);
+  const float carry[4] = {1, 2, 3, 4};
+  return m.step(prefill, tok.data(), n, boundary.data(), boundary.size() * sizeof(float), carry, sizeof(carry), r, why);
+}
+
+SessionParams params() { SessionParams p; p.max_tokens = 100; return p; }
+
+void test_lifecycle() {
+  Rig rig; CHECK(rig.ok);
+  MasterSession m(*rig.master, 7, 5s);
+  std::string why;
+  CHECK_ST(m.begin(params(), why), Status::Ok);
+  CHECK(m.state() == SessionState::Active && m.position() == 0);
+  ResultPayload r;
+  CHECK_ST(do_step(m, true, 5, 100, r), Status::Ok);
+  CHECK(m.position() == 5 && r.ids[0] == 100 + 0);
+  CHECK_ST(do_step(m, true, 4, 200, r), Status::Ok);
+  CHECK(m.position() == 9 && r.ids[0] == 200 + 5);
+  for (int i = 0; i < 3; ++i) CHECK_ST(do_step(m, false, 1, 300 + i, r), Status::Ok);
+  CHECK(m.position() == 12 && r.ids[0] == 302 + 11);
+  CHECK_ST(m.end(&why), Status::Ok);
+  CHECK(m.state() == SessionState::Ended);
+  rig.join();
+  CHECK_ST(rig.worker_status, Status::Ok);
+  CHECK(rig.h.begins == 1 && rig.h.ends == 1 && !rig.h.desync);
+  CHECK(rig.ws->position() == 12);
+}
+
+void test_rollback() {
+  Rig rig; CHECK(rig.ok);
+  MasterSession m(*rig.master, 1, 5s);
+  std::string why; ResultPayload r;
+  CHECK_ST(m.begin(params(), why), Status::Ok);
+  CHECK_ST(do_step(m, true, 10, 1, r), Status::Ok);
+  CHECK_ST(m.rollback(6, why), Status::Ok);
+  CHECK(m.position() == 6 && rig.h.state_pos == 6 && rig.h.rollbacks == 1);
+  CHECK_ST(do_step(m, false, 1, 50, r), Status::Ok);        // continues from the rolled-back position
+  CHECK(r.ids[0] == 50 + 6 && m.position() == 7);
+  CHECK_ST(m.rollback(7, why), Status::Ok);                   // to the current position: allowed, no-op
+  CHECK_ST(m.rollback(50, why), Status::Refused);             // forward: refused locally
+  CHECK(m.usable());
+  rig.h.refuse_rollback = true;
+  CHECK_ST(m.rollback(2, why), Status::Refused);              // the worker's handler refuses
+  CHECK(why.find("mock cannot roll back") != std::string::npos);
+  CHECK(m.usable() && m.position() == 7);
+  rig.h.refuse_rollback = false;
+  CHECK_ST(do_step(m, false, 1, 60, r), Status::Ok);          // session still healthy
+  CHECK_ST(m.end(), Status::Ok);
+}
+
+void test_begin_refused() {
+  Rig rig; CHECK(rig.ok);
+  rig.h.refuse_begins = 1;
+  MasterSession m(*rig.master, 1, 5s);
+  std::string why;
+  CHECK_ST(m.begin(params(), why), Status::Refused);
+  CHECK(why.find("out of memory") != std::string::npos);
+  CHECK(m.state() == SessionState::Idle);
+  CHECK_ST(m.begin(params(), why), Status::Ok);               // retry on the same link works
+  ResultPayload r;
+  CHECK_ST(do_step(m, false, 1, 1, r), Status::Ok);
+  CHECK_ST(m.end(), Status::Ok);
+}
+
+// Raw frames, as a buggy or hostile master would send them.
+void test_worker_enforcement() {
+  auto begin_raw = [](Rig &rig, std::uint32_t session) {
+    Frame f; AckPayload a;
+    CHECK_ST(rig.master->send(MsgType::SessionBegin, session, 1, encode_session_params(params()), 1s), Status::Ok);
+    CHECK_ST(rig.master->recv_expect(MsgType::Ack, f, 2s), Status::Ok);
+    CHECK_ST(decode_ack(f.payload.data(), f.payload.size(), a), Status::Ok);
+    CHECK(a.code == 0);
+  };
+  auto step_raw = [](Rig &rig, std::uint32_t session, std::uint64_t seq, std::uint32_t pos) {
+    const std::int32_t tok = 1;
+    auto prefix = encode_step_prefix(pos, &tok, 1, 0, nullptr, 0);
+    return rig.master->send(MsgType::DecodeStep, session, seq, prefix, 1s);
+  };
+  { // position gap
+    Rig rig; CHECK(rig.ok);
+    begin_raw(rig, 3);
+    CHECK_ST(step_raw(rig, 3, 2, 5), Status::Ok);             // worker is at 0
+    Frame f;
+    CHECK_ST(rig.master->recv_expect(MsgType::Result, f, 2s), Status::PeerError);
+    rig.join();
+    CHECK_ST(rig.worker_status, Status::Protocol);
+    CHECK(rig.h.ends == 1 && rig.h.steps == 0);
+  }
+  { // step without a session
+    Rig rig; CHECK(rig.ok);
+    CHECK_ST(step_raw(rig, 3, 1, 0), Status::Ok);
+    Frame f;
+    CHECK_ST(rig.master->recv_expect(MsgType::Result, f, 2s), Status::PeerError);
+    rig.join();
+    CHECK_ST(rig.worker_status, Status::Protocol);
+  }
+  { // wrong session id
+    Rig rig; CHECK(rig.ok);
+    begin_raw(rig, 3);
+    CHECK_ST(step_raw(rig, 4, 2, 0), Status::Ok);
+    Frame f;
+    CHECK_ST(rig.master->recv_expect(MsgType::Result, f, 2s), Status::PeerError);
+    rig.join();
+    CHECK_ST(rig.worker_status, Status::Protocol);
+  }
+  { // second SESSION_BEGIN while one is active: refused, the first session carries on
+    Rig rig; CHECK(rig.ok);
+    begin_raw(rig, 3);
+    Frame f; AckPayload a;
+    CHECK_ST(rig.master->send(MsgType::SessionBegin, 9, 5, encode_session_params(params()), 1s), Status::Ok);
+    CHECK_ST(rig.master->recv_expect(MsgType::Ack, f, 2s), Status::Ok);
+    CHECK_ST(decode_ack(f.payload.data(), f.payload.size(), a), Status::Ok);
+    CHECK(a.code != 0 && f.header.seq == 5);
+    CHECK_ST(step_raw(rig, 3, 6, 0), Status::Ok);
+    CHECK_ST(rig.master->recv_expect(MsgType::Result, f, 2s), Status::Ok);
+    CHECK(rig.h.begins == 1);
+  }
+  { // garbage step payload
+    Rig rig; CHECK(rig.ok);
+    begin_raw(rig, 3);
+    std::vector<std::uint8_t> junk{1, 2, 3};
+    CHECK_ST(rig.master->send(MsgType::DecodeStep, 3, 2, junk, 1s), Status::Ok);
+    Frame f;
+    CHECK_ST(rig.master->recv_expect(MsgType::Result, f, 2s), Status::PeerError);
+    rig.join();
+    CHECK_ST(rig.worker_status, Status::BadPayload);
+  }
+  { // a frame type a worker never expects
+    Rig rig; CHECK(rig.ok);
+    begin_raw(rig, 3);
+    std::vector<std::uint8_t> none;
+    CHECK_ST(rig.master->send(MsgType::Result, 3, 2, none, 1s), Status::Ok);
+    Frame f;
+    CHECK_ST(rig.master->recv_expect(MsgType::Result, f, 2s), Status::PeerError);
+    rig.join();
+    CHECK_ST(rig.worker_status, Status::Protocol);
+  }
+}
+
+void test_cancel_midstep() {
+  Rig rig; CHECK(rig.ok);
+  MasterSession m(*rig.master, 1, 10s);
+  std::string why; ResultPayload r;
+  CHECK_ST(m.begin(params(), why), Status::Ok);
+  CHECK_ST(do_step(m, true, 4, 10, r), Status::Ok);
+  rig.h.step_ms = 3000;
+  std::thread c([&] { std::this_thread::sleep_for(60ms); CHECK_ST(m.cancel(), Status::Ok); });
+  const auto t0 = Clock::now();
+  CHECK_ST(do_step(m, false, 1, 77, r), Status::Cancelled);
+  c.join();
+  CHECK(Clock::now() - t0 < 2s);                              // did not wait out the 3 s step
+  CHECK(m.position() == 4 && m.usable());
+  CHECK(rig.h.state_pos == 4);                                // dirty state was repaired by rollback
+  rig.h.step_ms = 0;
+  CHECK_ST(do_step(m, false, 1, 78, r), Status::Ok);          // same position, link in sync
+  CHECK(r.ids[0] == 78 + 4 && m.position() == 5);
+  CHECK_ST(m.cancel(), Status::Ok);                           // nothing in flight: no-op, no stale ACK
+  CHECK_ST(do_step(m, false, 1, 79, r), Status::Ok);
+  CHECK(r.ids[0] == 79 + 5);
+  CHECK_ST(m.end(), Status::Ok);
+  rig.join();
+  CHECK_ST(rig.worker_status, Status::Ok);
+  CHECK(!rig.h.desync);
+}
+
+// A handler that never looks at the cancel flag: the step completes, the master gets a RESULT and
+// must swallow the late ACK.
+void test_cancel_ignored_by_handler() {
+  Rig rig; CHECK(rig.ok);
+  rig.h.ignore_cancel = true;
+  rig.h.step_ms = 150;
+  MasterSession m(*rig.master, 1, 10s);
+  std::string why; ResultPayload r;
+  CHECK_ST(m.begin(params(), why), Status::Ok);
+  std::thread c([&] { std::this_thread::sleep_for(30ms); (void)m.cancel(); });
+  CHECK_ST(do_step(m, false, 1, 5, r), Status::Ok);
+  c.join();
+  CHECK(m.position() == 1);
+  rig.h.step_ms = 0;
+  CHECK_ST(do_step(m, false, 1, 6, r), Status::Ok);           // the late ACK did not poison the link
+  CHECK(r.ids[0] == 6 + 1);
+  CHECK_ST(m.end(), Status::Ok);
+}
+
+void test_cancel_race_stress() {
+  Rig rig; CHECK(rig.ok);
+  MasterSession m(*rig.master, 1, 10s);
+  std::string why; ResultPayload r;
+  CHECK_ST(m.begin(params(), why), Status::Ok);
+  std::mt19937 rng(12345);
+  int ok = 0, cancelled = 0;
+  for (int i = 0; i < 300; ++i) {
+    rig.h.step_ms = static_cast<int>(rng() % 4);
+    const auto delay = std::chrono::microseconds(rng() % 3000);
+    const std::uint32_t before = m.position();
+    std::thread c([&] { std::this_thread::sleep_for(delay); (void)m.cancel(); });
+    const Status st = do_step(m, false, 1, 1000 + i, r);
+    c.join();
+    if (st == Status::Ok) { ++ok; CHECK(m.position() == before + 1); CHECK(r.ids[0] == 1000 + i + static_cast<std::int32_t>(before)); }
+    else if (st == Status::Cancelled) { ++cancelled; CHECK(m.position() == before); }
+    else { CHECK_ST(st, Status::Ok); break; }
+    CHECK(rig.h.state_pos == m.position());                   // worker and master agree after every step
+  }
+  CHECK(ok > 0 && cancelled > 0);                             // both interleavings were exercised
+  std::printf("  cancel stress: %d completed, %d cancelled\n", ok, cancelled);
+  rig.h.step_ms = 0;
+  CHECK_ST(do_step(m, false, 1, 1, r), Status::Ok);
+  CHECK_ST(m.end(), Status::Ok);
+  CHECK(!rig.h.desync);
+}
+
+void test_step_failure() {
+  Rig rig; CHECK(rig.ok);
+  rig.h.fail_at_step = 2;
+  MasterSession m(*rig.master, 1, 5s);
+  std::string why; ResultPayload r;
+  CHECK_ST(m.begin(params(), why), Status::Ok);
+  CHECK_ST(do_step(m, false, 1, 1, r), Status::Ok);
+  CHECK_ST(do_step(m, false, 1, 2, r, &why), Status::PeerError);
+  CHECK(why.find("mock kernel failure") != std::string::npos);
+  CHECK(m.state() == SessionState::Failed);
+  CHECK_ST(do_step(m, false, 1, 3, r), Status::Protocol);     // a failed session never sends again
+  rig.join();
+  CHECK_ST(rig.worker_status, Status::Failed);
+  CHECK(rig.h.ends == 1);
+}
+
+void test_link_failures() {
+  { // master drops while the worker is idle
+    Rig rig; CHECK(rig.ok);
+    MasterSession m(*rig.master, 1, 5s);
+    std::string why;
+    CHECK_ST(m.begin(params(), why), Status::Ok);
+    rig.master->close();
+    rig.join();
+    CHECK_ST(rig.worker_status, Status::Closed);
+    CHECK(rig.h.ends == 1);
+  }
+  { // master drops while the worker computes
+    Rig rig; CHECK(rig.ok);
+    rig.h.step_ms = 200;
+    rig.h.ignore_cancel = true;
+    MasterSession m(*rig.master, 1, 5s);
+    std::string why; ResultPayload r;
+    CHECK_ST(m.begin(params(), why), Status::Ok);
+    std::thread c([&] { std::this_thread::sleep_for(50ms); rig.master->shutdown(); });  // shutdown, not close: another thread is receiving
+    const Status st = do_step(m, false, 1, 1, r);
+    c.join();
+    CHECK(st != Status::Ok);
+    const auto t0 = Clock::now();
+    rig.join();
+    CHECK(Clock::now() - t0 < 3s);
+    CHECK(rig.worker_status != Status::Ok && rig.h.ends == 1);
+  }
+  { // worker dies while the master waits for a result
+    Rig rig; CHECK(rig.ok);
+    rig.h.step_ms = 3000;
+    rig.h.ignore_cancel = true;
+    MasterSession m(*rig.master, 1, 10s);
+    std::string why; ResultPayload r;
+    CHECK_ST(m.begin(params(), why), Status::Ok);
+    std::thread c([&] { std::this_thread::sleep_for(60ms); rig.worker->shutdown(); });
+    const auto t0 = Clock::now();
+    const Status st = do_step(m, false, 1, 1, r, &why);
+    c.join();
+    CHECK(st == Status::Closed);
+    CHECK(Clock::now() - t0 < 2s);                            // reported promptly, not after the 10 s step timeout
+    CHECK(m.state() == SessionState::Failed);
+    rig.join();                                               // the handler finishes its sleep first
+  }
+  { // step timeout
+    Rig rig; CHECK(rig.ok);
+    rig.h.step_ms = 600;
+    rig.h.ignore_cancel = true;
+    MasterSession m(*rig.master, 1, 100ms);
+    std::string why; ResultPayload r;
+    CHECK_ST(m.begin(params(), why), Status::Ok);
+    CHECK_ST(do_step(m, false, 1, 1, r), Status::Timeout);
+    CHECK(m.state() == SessionState::Failed);
+  }
+  { // worker idle timeout
+    WorkerSessionOptions o; o.idle_timeout = 150ms;
+    Rig rig(o); CHECK(rig.ok);
+    MasterSession m(*rig.master, 1, 5s);
+    std::string why;
+    CHECK_ST(m.begin(params(), why), Status::Ok);
+    rig.join();
+    CHECK_ST(rig.worker_status, Status::Timeout);
+    CHECK(rig.h.ends == 1);
+  }
+}
+
+// PING is answered by the reader thread, so liveness is visible while a step is running.
+void test_ping_during_compute() {
+  Rig rig; CHECK(rig.ok);
+  rig.h.step_ms = 400;
+  rig.h.ignore_cancel = true;
+  Frame f;
+  CHECK_ST(rig.master->send(MsgType::SessionBegin, 1, 1, encode_session_params(params()), 1s), Status::Ok);
+  CHECK_ST(rig.master->recv_expect(MsgType::Ack, f, 2s), Status::Ok);
+  const std::int32_t tok = 1;
+  CHECK_ST(rig.master->send(MsgType::DecodeStep, 1, 2, encode_step_prefix(0, &tok, 1, 0, nullptr, 0), 1s), Status::Ok);
+  std::this_thread::sleep_for(50ms);
+  const auto t0 = Clock::now();
+  std::vector<std::uint8_t> none;
+  CHECK_ST(rig.master->send(MsgType::Ping, 1, 99, none, 1s), Status::Ok);
+  CHECK_ST(rig.master->recv_expect(MsgType::Pong, f, 2s), Status::Ok);
+  CHECK(f.header.seq == 99 && Clock::now() - t0 < 200ms);     // well before the 400 ms step ends
+  CHECK_ST(rig.master->recv_expect(MsgType::Result, f, 2s), Status::Ok);
+}
+
+void test_with_simulated_link() {
+  LinkSim sim; sim.latency_us = 2000; sim.bandwidth_mbps = 1000;
+  Rig rig({}, sim); CHECK(rig.ok);
+  MasterSession m(*rig.master, 1, 5s);
+  std::string why; ResultPayload r;
+  const auto t0 = Clock::now();
+  CHECK_ST(m.begin(params(), why), Status::Ok);               // 1 round trip = 4 ms
+  for (int i = 0; i < 5; ++i) CHECK_ST(do_step(m, false, 1, i, r), Status::Ok);
+  CHECK_ST(m.end(), Status::Ok);
+  const auto dt = std::chrono::duration_cast<Millis>(Clock::now() - t0);
+  CHECK(dt >= 7 * 4ms - 2ms);                                 // 7 round trips of >= 4 ms each
+  rig.join();
+  CHECK_ST(rig.worker_status, Status::Ok);
+}
+
+}  // namespace
+
+int main() {
+  test_lifecycle();
+  test_rollback();
+  test_begin_refused();
+  test_worker_enforcement();
+  test_cancel_midstep();
+  test_cancel_ignored_by_handler();
+  test_cancel_race_stress();
+  test_step_failure();
+  test_link_failures();
+  test_ping_during_compute();
+  test_with_simulated_link();
+  if (failures) { std::fprintf(stderr, "%d failure(s)\n", failures); return 1; }
+  std::puts("cluster_session_test: all passed");
+  return 0;
+}

@@ -34,6 +34,7 @@ enum class MsgType : std::uint16_t {
   Error = 10,
   Ping = 11,
   Pong = 12,
+  Ack = 13,  // reply to SESSION_BEGIN / SESSION_END / ROLLBACK / CANCEL
 };
 
 const char *msg_type_name(MsgType t);
@@ -53,6 +54,10 @@ enum class Status : std::uint8_t {
   BadPayload,   // payload failed to decode
   Mismatch,     // handshake refused: peers are not compatible
   Protocol,     // a valid frame at the wrong time (unexpected type, wrong seq/session)
+  Cancelled,    // the step was cancelled; the session is still usable at its last position
+  Refused,      // the peer answered a request with a non-zero Ack code
+  PeerError,    // the peer sent an ERROR frame (its message is reported separately)
+  Failed,       // a local handler failed (the peer is told with an ERROR frame)
 };
 const char *status_name(Status s);
 
@@ -159,9 +164,10 @@ Status decode_session_params(const std::uint8_t *p, std::size_t n, SessionParams
 
 // ---- PREFILL_CHUNK / DECODE_STEP ---------------------------------------------------------
 //
-// pos_base, token ids for the chunk, the boundary tensor ([D*HC] values per token, row-major by
-// token) and the optional per-token carry (hyper-connection pre-mix). The tensor bytes are
-// opaque to the protocol; their layout is fixed by HelloInfo (dtype, hidden, hc_mult).
+// pos_base, token ids for the chunk, the optional per-token carry (hyper-connection pre-mix) and the
+// boundary tensor ([D*HC] values per token, row-major by token), in that order: the carry is small and
+// travels with the prefix, so the (large) boundary tensor is the one buffer that is never copied. The
+// tensor bytes are opaque to the protocol; their layout is fixed by HelloInfo (dtype, hidden, hc_mult).
 
 struct StepView {
   std::uint32_t pos_base = 0;
@@ -173,14 +179,13 @@ struct StepView {
   std::uint64_t carry_bytes = 0;
 };
 
-// The boundary and carry are appended by the caller of encode_step_prefix: the sender builds a
-// prefix (everything up to the tensors) and sends prefix + tensors as one frame without an extra
-// copy of the tensor.
+// encode_step_prefix builds everything up to the boundary tensor (header fields, tokens, carry); the
+// sender sends prefix + boundary as one frame without an extra copy of the tensor.
 std::vector<std::uint8_t> encode_step_prefix(std::uint32_t pos_base,
                                              const std::int32_t *tokens,
                                              std::uint32_t n_tokens,
                                              std::uint64_t boundary_bytes,
-                                             std::uint64_t carry_bytes);
+                                             const void *carry, std::uint64_t carry_bytes);
 Status decode_step(const std::uint8_t *p, std::size_t n, StepView &out);
 
 // ---- RESULT ------------------------------------------------------------------------------
@@ -201,6 +206,16 @@ Status decode_result(const std::uint8_t *p, std::size_t n, ResultPayload &r);
 
 std::vector<std::uint8_t> encode_rollback(std::uint32_t pos);
 Status decode_rollback(const std::uint8_t *p, std::size_t n, std::uint32_t &pos);
+
+// ---- ACK ---------------------------------------------------------------------------------
+
+struct AckPayload {
+  MsgType acked = MsgType::SessionBegin;  // which request this answers
+  std::uint32_t code = 0;                 // 0 = ok
+  std::string message;                    // reason when code != 0
+};
+std::vector<std::uint8_t> encode_ack(const AckPayload &a);
+Status decode_ack(const std::uint8_t *p, std::size_t n, AckPayload &a);
 
 struct ErrorPayload {
   std::uint32_t code = 0;
