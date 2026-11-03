@@ -188,6 +188,52 @@ std::vector<std::uint8_t> encode_step_prefix(std::uint32_t pos_base,
                                              const void *carry, std::uint64_t carry_bytes);
 Status decode_step(const std::uint8_t *p, std::size_t n, StepView &out);
 
+// ---- allocation-free data plane ------------------------------------------------------------------
+//
+// The per-token messages (steps and results) have an in-place form: decode returns a view into the
+// receive buffer, encode writes into caller storage. After warm-up the decode path allocates nothing
+// (tests/test_cluster_alloc.cpp enforces it). The vector-based forms above are the control-plane
+// convenience layer built on these.
+
+struct StepRef {
+  std::uint32_t pos_base = 0;
+  std::uint32_t n_tokens = 0;
+  const std::uint8_t *tokens = nullptr;  // n_tokens little-endian int32, possibly unaligned
+  const std::uint8_t *carry = nullptr;
+  std::uint64_t carry_bytes = 0;
+  const std::uint8_t *boundary = nullptr;
+  std::uint64_t boundary_bytes = 0;
+  std::int32_t token(std::uint32_t i) const;
+};
+Status decode_step_ref(const std::uint8_t *p, std::size_t n, StepRef &out);
+constexpr std::size_t step_prefix_size(std::uint32_t n_tokens, std::uint64_t carry_bytes) {
+  return 24 + 4ull * n_tokens + carry_bytes;
+}
+// Writes the same bytes as encode_step_prefix. Returns the size, or 0 when `cap` is too small.
+std::size_t encode_step_prefix_into(std::uint8_t *dst, std::size_t cap, std::uint32_t pos_base,
+                                    const std::int32_t *tokens, std::uint32_t n_tokens,
+                                    std::uint64_t boundary_bytes, const void *carry,
+                                    std::uint64_t carry_bytes);
+
+struct ResultRef {
+  ResultMode mode = ResultMode::TopK;
+  std::uint32_t n_tokens = 0, k = 0;
+  std::uint32_t us_h2d = 0, us_compute = 0, us_head = 0;
+  const std::uint8_t *ids = nullptr;     // n_tokens*k little-endian int32
+  const std::uint8_t *logits = nullptr;  // n_tokens*k little-endian float32 (null for Argmax)
+  std::int32_t id(std::size_t i) const;
+  float logit(std::size_t i) const;
+};
+Status decode_result_ref(const std::uint8_t *p, std::size_t n, ResultRef &out);
+constexpr std::size_t result_size(ResultMode mode, std::uint32_t n_tokens, std::uint32_t k) {
+  return 24 + static_cast<std::size_t>(n_tokens) * k * (mode == ResultMode::Argmax ? 4 : 8);
+}
+// logits may be null for Argmax. Returns the size, or 0 when `cap` is too small.
+std::size_t encode_result_into(std::uint8_t *dst, std::size_t cap, ResultMode mode,
+                               std::uint32_t n_tokens, std::uint32_t k, const std::int32_t *ids,
+                               const float *logits, std::uint32_t us_h2d, std::uint32_t us_compute,
+                               std::uint32_t us_head);
+
 // ---- RESULT ------------------------------------------------------------------------------
 
 struct ResultPayload {

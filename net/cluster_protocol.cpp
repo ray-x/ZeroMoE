@@ -124,15 +124,17 @@ bool ByteReader::str(std::string &out) {
 // ---- header --------------------------------------------------------------------------------
 
 void encode_header(const Header &h, std::uint8_t out[kHeaderSize]) {
-  ByteWriter w;
-  w.u32(kMagic);
-  w.u16(h.version);
-  w.u16(static_cast<std::uint16_t>(h.type));
-  w.u32(h.flags);
-  w.u32(h.session);
-  w.u64(h.seq);
-  w.u64(h.payload_len);
-  std::memcpy(out, w.data().data(), kHeaderSize);
+  // Written in place: this runs for every frame in both directions and must not allocate.
+  auto put = [&](std::size_t off, std::uint64_t v, int bytes) {
+    for (int i = 0; i < bytes; ++i) out[off + i] = static_cast<std::uint8_t>(v >> (8 * i));
+  };
+  put(0, kMagic, 4);
+  put(4, h.version, 2);
+  put(6, static_cast<std::uint16_t>(h.type), 2);
+  put(8, h.flags, 4);
+  put(12, h.session, 4);
+  put(16, h.seq, 8);
+  put(24, h.payload_len, 8);
 }
 
 Status decode_header(const std::uint8_t in[kHeaderSize], Header &h) {
@@ -263,56 +265,84 @@ Status decode_session_params(const std::uint8_t *p, std::size_t n, SessionParams
 
 // ---- steps ---------------------------------------------------------------------------------
 
-std::vector<std::uint8_t> encode_step_prefix(std::uint32_t pos_base, const std::int32_t *tokens,
-                                             std::uint32_t n_tokens, std::uint64_t boundary_bytes,
-                                             const void *carry, std::uint64_t carry_bytes) {
-  ByteWriter w;
-  w.u32(pos_base);
-  w.u32(n_tokens);
-  w.u64(boundary_bytes);
-  w.u64(carry_bytes);
-  for (std::uint32_t i = 0; i < n_tokens; ++i) w.u32(static_cast<std::uint32_t>(tokens[i]));
-  w.bytes(carry, static_cast<std::size_t>(carry_bytes));
-  return std::move(w.data());
+std::int32_t StepRef::token(std::uint32_t i) const {
+  const std::uint8_t *q = tokens + 4ull * i;
+  return static_cast<std::int32_t>(static_cast<std::uint32_t>(q[0]) | (static_cast<std::uint32_t>(q[1]) << 8) |
+                                   (static_cast<std::uint32_t>(q[2]) << 16) | (static_cast<std::uint32_t>(q[3]) << 24));
 }
 
-Status decode_step(const std::uint8_t *p, std::size_t n, StepView &out) {
+Status decode_step_ref(const std::uint8_t *p, std::size_t n, StepRef &out) {
   ByteReader r(p, n);
   out.pos_base = r.u32();
   out.n_tokens = r.u32();
   out.boundary_bytes = r.u64();
   out.carry_bytes = r.u64();
   if (!r.ok()) return Status::BadPayload;
-  // Bound the token count by what the buffer can actually hold before allocating.
+  // Bound every length by what the buffer holds before using it (no overflow, no allocation).
   if (out.n_tokens > r.remaining() / 4) return Status::BadPayload;
-  out.token_ids.resize(out.n_tokens);
-  for (std::uint32_t i = 0; i < out.n_tokens; ++i)
-    out.token_ids[i] = static_cast<std::int32_t>(r.u32());
+  out.tokens = r.bytes(4ull * out.n_tokens);
   if (!r.ok()) return Status::BadPayload;
-  if (out.boundary_bytes > r.remaining() || out.carry_bytes > r.remaining() - out.boundary_bytes)
+  if (out.carry_bytes > r.remaining() || out.boundary_bytes > r.remaining() - out.carry_bytes)
     return Status::BadPayload;
   out.carry = r.bytes(static_cast<std::size_t>(out.carry_bytes));
   out.boundary = r.bytes(static_cast<std::size_t>(out.boundary_bytes));
-  if (!r.ok() || r.remaining() != 0) return Status::BadPayload;
+  return r.ok() && r.remaining() == 0 ? Status::Ok : Status::BadPayload;
+}
+
+Status decode_step(const std::uint8_t *p, std::size_t n, StepView &out) {
+  StepRef ref;
+  const Status st = decode_step_ref(p, n, ref);
+  if (st != Status::Ok) return st;
+  out.pos_base = ref.pos_base;
+  out.n_tokens = ref.n_tokens;
+  out.token_ids.resize(ref.n_tokens);
+  for (std::uint32_t i = 0; i < ref.n_tokens; ++i) out.token_ids[i] = ref.token(i);
+  out.boundary = ref.boundary;
+  out.boundary_bytes = ref.boundary_bytes;
+  out.carry = ref.carry;
+  out.carry_bytes = ref.carry_bytes;
   return Status::Ok;
+}
+
+std::size_t encode_step_prefix_into(std::uint8_t *dst, std::size_t cap, std::uint32_t pos_base,
+                                    const std::int32_t *tokens, std::uint32_t n_tokens,
+                                    std::uint64_t boundary_bytes, const void *carry,
+                                    std::uint64_t carry_bytes) {
+  const std::size_t need = step_prefix_size(n_tokens, carry_bytes);
+  if (cap < need) return 0;
+  auto put32 = [&](std::size_t off, std::uint32_t v) { for (int i = 0; i < 4; ++i) dst[off + i] = static_cast<std::uint8_t>(v >> (8 * i)); };
+  auto put64 = [&](std::size_t off, std::uint64_t v) { for (int i = 0; i < 8; ++i) dst[off + i] = static_cast<std::uint8_t>(v >> (8 * i)); };
+  put32(0, pos_base);
+  put32(4, n_tokens);
+  put64(8, boundary_bytes);
+  put64(16, carry_bytes);
+  for (std::uint32_t i = 0; i < n_tokens; ++i) put32(24 + 4ull * i, static_cast<std::uint32_t>(tokens[i]));
+  if (carry_bytes) std::memcpy(dst + 24 + 4ull * n_tokens, carry, static_cast<std::size_t>(carry_bytes));
+  return need;
+}
+
+std::vector<std::uint8_t> encode_step_prefix(std::uint32_t pos_base, const std::int32_t *tokens,
+                                             std::uint32_t n_tokens, std::uint64_t boundary_bytes,
+                                             const void *carry, std::uint64_t carry_bytes) {
+  std::vector<std::uint8_t> v(step_prefix_size(n_tokens, carry_bytes));
+  encode_step_prefix_into(v.data(), v.size(), pos_base, tokens, n_tokens, boundary_bytes, carry, carry_bytes);
+  return v;
 }
 
 // ---- RESULT --------------------------------------------------------------------------------
 
-std::vector<std::uint8_t> encode_result(const ResultPayload &x) {
-  ByteWriter w;
-  w.u32(static_cast<std::uint32_t>(x.mode));
-  w.u32(x.n_tokens);
-  w.u32(x.k);
-  w.u32(x.us_h2d);
-  w.u32(x.us_compute);
-  w.u32(x.us_head);
-  for (std::int32_t id : x.ids) w.u32(static_cast<std::uint32_t>(id));
-  for (float v : x.logits) w.f32(v);
-  return std::move(w.data());
+std::int32_t ResultRef::id(std::size_t i) const {
+  const std::uint8_t *q = ids + 4 * i;
+  return static_cast<std::int32_t>(static_cast<std::uint32_t>(q[0]) | (static_cast<std::uint32_t>(q[1]) << 8) |
+                                   (static_cast<std::uint32_t>(q[2]) << 16) | (static_cast<std::uint32_t>(q[3]) << 24));
+}
+float ResultRef::logit(std::size_t i) const {
+  const std::uint8_t *q = logits + 4 * i;
+  return std::bit_cast<float>(static_cast<std::uint32_t>(q[0]) | (static_cast<std::uint32_t>(q[1]) << 8) |
+                              (static_cast<std::uint32_t>(q[2]) << 16) | (static_cast<std::uint32_t>(q[3]) << 24));
 }
 
-Status decode_result(const std::uint8_t *p, std::size_t n, ResultPayload &x) {
+Status decode_result_ref(const std::uint8_t *p, std::size_t n, ResultRef &x) {
   ByteReader r(p, n);
   const std::uint32_t mode = r.u32();
   x.n_tokens = r.u32();
@@ -322,18 +352,59 @@ Status decode_result(const std::uint8_t *p, std::size_t n, ResultPayload &x) {
   x.us_head = r.u32();
   if (!r.ok() || mode > 1) return Status::BadPayload;
   x.mode = static_cast<ResultMode>(mode);
+  if (x.mode == ResultMode::Argmax && x.k != 1) return Status::BadPayload;
   const std::uint64_t entries = static_cast<std::uint64_t>(x.n_tokens) * x.k;
   const std::uint64_t per_entry = x.mode == ResultMode::Argmax ? 4 : 8;
-  if (x.mode == ResultMode::Argmax && x.k != 1) return Status::BadPayload;
+  if (x.n_tokens != 0 && x.k > r.remaining() / per_entry / x.n_tokens) return Status::BadPayload;
   if (entries > r.remaining() / per_entry) return Status::BadPayload;
-  x.ids.resize(static_cast<std::size_t>(entries));
-  for (auto &id : x.ids) id = static_cast<std::int32_t>(r.u32());
-  x.logits.clear();
-  if (x.mode == ResultMode::TopK) {
-    x.logits.resize(static_cast<std::size_t>(entries));
-    for (auto &v : x.logits) v = r.f32();
-  }
+  x.ids = r.bytes(static_cast<std::size_t>(entries * 4));
+  x.logits = x.mode == ResultMode::TopK ? r.bytes(static_cast<std::size_t>(entries * 4)) : nullptr;
   return r.ok() && r.remaining() == 0 ? Status::Ok : Status::BadPayload;
+}
+
+std::size_t encode_result_into(std::uint8_t *dst, std::size_t cap, ResultMode mode, std::uint32_t n_tokens,
+                               std::uint32_t k, const std::int32_t *ids, const float *logits,
+                               std::uint32_t us_h2d, std::uint32_t us_compute, std::uint32_t us_head) {
+  const std::size_t need = result_size(mode, n_tokens, k);
+  if (cap < need) return 0;
+  auto put32 = [&](std::size_t off, std::uint32_t v) { for (int i = 0; i < 4; ++i) dst[off + i] = static_cast<std::uint8_t>(v >> (8 * i)); };
+  put32(0, static_cast<std::uint32_t>(mode));
+  put32(4, n_tokens);
+  put32(8, k);
+  put32(12, us_h2d);
+  put32(16, us_compute);
+  put32(20, us_head);
+  const std::size_t entries = static_cast<std::size_t>(n_tokens) * k;
+  for (std::size_t i = 0; i < entries; ++i) put32(24 + 4 * i, static_cast<std::uint32_t>(ids[i]));
+  if (mode == ResultMode::TopK)
+    for (std::size_t i = 0; i < entries; ++i) put32(24 + 4 * entries + 4 * i, std::bit_cast<std::uint32_t>(logits[i]));
+  return need;
+}
+
+std::vector<std::uint8_t> encode_result(const ResultPayload &x) {
+  const std::size_t entries = static_cast<std::size_t>(x.n_tokens) * x.k;
+  // Same validation the decoder applies: ids/logits must match the declared shape.
+  std::vector<std::uint8_t> v(result_size(x.mode, x.n_tokens, x.k));
+  if (x.ids.size() != entries || (x.mode == ResultMode::TopK && x.logits.size() != entries)) v.clear();
+  else encode_result_into(v.data(), v.size(), x.mode, x.n_tokens, x.k, x.ids.data(), x.logits.data(), x.us_h2d, x.us_compute, x.us_head);
+  return v;
+}
+
+Status decode_result(const std::uint8_t *p, std::size_t n, ResultPayload &x) {
+  ResultRef ref;
+  const Status st = decode_result_ref(p, n, ref);
+  if (st != Status::Ok) return st;
+  x.mode = ref.mode; x.n_tokens = ref.n_tokens; x.k = ref.k;
+  x.us_h2d = ref.us_h2d; x.us_compute = ref.us_compute; x.us_head = ref.us_head;
+  const std::size_t entries = static_cast<std::size_t>(ref.n_tokens) * ref.k;
+  x.ids.resize(entries);
+  for (std::size_t i = 0; i < entries; ++i) x.ids[i] = ref.id(i);
+  x.logits.clear();
+  if (ref.mode == ResultMode::TopK) {
+    x.logits.resize(entries);
+    for (std::size_t i = 0; i < entries; ++i) x.logits[i] = ref.logit(i);
+  }
+  return Status::Ok;
 }
 
 // ---- ROLLBACK / ERROR ----------------------------------------------------------------------
