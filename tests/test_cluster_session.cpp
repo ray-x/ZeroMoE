@@ -450,6 +450,167 @@ void test_with_simulated_link() {
 
 }  // namespace
 
+// ---- pipelined master (several steps in flight): coroutine worker only ------------------------------------------
+
+Status submit_one(MasterSession &m, std::uint32_t n, std::int32_t first, bool prefill = false) {
+  std::vector<std::int32_t> tok(n);
+  for (std::uint32_t i = 0; i < n; ++i) tok[i] = first + static_cast<std::int32_t>(i);
+  std::vector<float> boundary(n * 64, 1.5f);
+  const float carry[4] = {1, 2, 3, 4};
+  return m.submit(prefill, tok.data(), n, boundary.data(), boundary.size() * sizeof(float), carry, sizeof(carry));
+}
+
+void test_pipelined_basic() {
+  Rig rig; CHECK(rig.ok);
+  MasterSession m(*rig.master, 1, 5s);
+  std::string why; ResultPayload r;
+  CHECK_ST(m.begin(params(), why), Status::Ok);
+  // fill the window: each step starts where the previous ends, results come back in order
+  CHECK_ST(submit_one(m, 4, 100, true), Status::Ok);
+  CHECK_ST(submit_one(m, 3, 200, true), Status::Ok);
+  CHECK_ST(submit_one(m, 1, 300), Status::Ok);
+  CHECK(m.outstanding() == 3 && m.position() == 0);
+  CHECK_ST(submit_one(m, 1, 400), Status::Protocol);               // window full: refused locally, session intact
+  CHECK(m.usable());
+  CHECK_ST(m.collect(r), Status::Ok); CHECK(r.ids[0] == 100 + 0 && m.position() == 4);
+  CHECK_ST(m.collect(r), Status::Ok); CHECK(r.ids[0] == 200 + 4 && m.position() == 7);
+  CHECK_ST(submit_one(m, 1, 500), Status::Ok);                      // a slot freed up: pipeline keeps going
+  CHECK_ST(m.collect(r), Status::Ok); CHECK(r.ids[0] == 300 + 7 && m.position() == 8);
+  CHECK_ST(m.collect(r), Status::Ok); CHECK(r.ids[0] == 500 + 8 && m.position() == 9);
+  CHECK(m.outstanding() == 0);
+  CHECK_ST(m.collect(r), Status::Protocol);                         // nothing outstanding
+  CHECK_ST(m.rollback(5, why), Status::Ok);                         // rollback with nothing outstanding resets both ends
+  CHECK_ST(submit_one(m, 1, 600), Status::Ok);
+  CHECK_ST(m.collect(r), Status::Ok); CHECK(r.ids[0] == 600 + 5);
+  CHECK_ST(submit_one(m, 1, 700), Status::Ok);
+  CHECK_ST(m.rollback(2, why), Status::Protocol);                   // steps outstanding: refused locally
+  CHECK_ST(m.collect(r), Status::Ok);
+  CHECK_ST(m.end(), Status::Ok);
+  rig.join();
+  CHECK_ST(rig.worker_status, Status::Ok);
+  CHECK(!rig.h.desync);
+}
+
+// Wire time and compute overlap: with 15 ms one-way latency and 20 ms steps, serial costs 35 ms per step and the
+// pipeline about 20 ms per step.
+void test_pipelined_overlap() {
+  LinkSim sim; sim.latency_us = 15000;
+  auto run = [&](bool pipelined) {
+    Rig rig({}, sim); CHECK(rig.ok);
+    rig.h.step_ms = 20;
+    MasterSession m(*rig.master, 1, 10s);
+    std::string why; ResultPayload r;
+    CHECK_ST(m.begin(params(), why), Status::Ok);
+    const auto t0 = Clock::now();
+    constexpr int kSteps = 8;
+    if (pipelined) {
+      int sent = 0, got = 0;
+      while (got < kSteps) {
+        while (sent < kSteps && m.outstanding() < MasterSession::kWindow) { CHECK_ST(submit_one(m, 1, sent), Status::Ok); ++sent; }
+        CHECK_ST(m.collect(r), Status::Ok);
+        ++got;
+      }
+    } else {
+      for (int i = 0; i < kSteps; ++i) CHECK_ST(do_step(m, false, 1, i, r), Status::Ok);
+    }
+    const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    CHECK(m.position() == kSteps);
+    CHECK_ST(m.end(), Status::Ok);
+    return ms;
+  };
+  const double serial = run(false), piped = run(true);
+  std::printf("  overlap: serial %.0f ms, pipelined %.0f ms\n", serial, piped);
+  CHECK(piped < serial * 0.8);
+}
+
+void test_pipelined_cancel() {
+  Rig rig; CHECK(rig.ok);
+  MasterSession m(*rig.master, 1, 10s);
+  std::string why; ResultPayload r;
+  CHECK_ST(m.begin(params(), why), Status::Ok);
+  CHECK_ST(do_step(m, true, 4, 10, r), Status::Ok);
+  rig.h.step_ms = 3000;
+  const int steps_before = rig.h.steps;
+  for (int i = 0; i < 3; ++i) CHECK_ST(submit_one(m, 1, 77 + i), Status::Ok);
+  std::thread c([&] { std::this_thread::sleep_for(80ms); CHECK_ST(m.cancel(), Status::Ok); });
+  const auto t0 = Clock::now();
+  CHECK_ST(m.collect(r), Status::Cancelled);                        // first collect reports the abandonment
+  c.join();
+  CHECK(Clock::now() - t0 < 2s);
+  CHECK(m.outstanding() == 0 && m.position() == 4 && m.usable());
+  CHECK(rig.h.state_pos == 4);                                       // the handler was rolled back exactly once to the first cancelled step
+  CHECK(rig.h.steps == steps_before + 1);                            // the two queued steps were flushed, never run
+  rig.h.step_ms = 0;
+  CHECK_ST(do_step(m, false, 1, 90, r), Status::Ok);                 // next step starts at the committed position
+  CHECK(r.ids[0] == 90 + 4 && m.position() == 5);
+  CHECK_ST(m.end(), Status::Ok);
+  CHECK(!rig.h.desync);
+}
+
+void test_pipelined_race_stress() {
+  Rig rig; CHECK(rig.ok);
+  MasterSession m(*rig.master, 1, 10s);
+  std::string why; ResultPayload r;
+  CHECK_ST(m.begin(params(), why), Status::Ok);
+  std::mt19937 rng(4242);
+  int ok = 0, cancelled = 0;
+  for (int round = 0; round < 200; ++round) {
+    rig.h.step_ms = static_cast<int>(rng() % 3);
+    const unsigned n = 1 + rng() % MasterSession::kWindow;
+    const auto delay = std::chrono::microseconds(rng() % 4000);
+    const std::uint32_t base = m.position();
+    for (unsigned i = 0; i < n; ++i) CHECK_ST(submit_one(m, 1, 1000 + round * 10 + static_cast<int>(i)), Status::Ok);
+    std::thread c([&] { std::this_thread::sleep_for(delay); (void)m.cancel(); });
+    bool aborted = false;
+    for (unsigned i = 0; i < n && !aborted; ++i) {
+      const Status st = m.collect(r);
+      if (st == Status::Ok) {
+        ++ok;
+        CHECK(r.ids[0] == 1000 + round * 10 + static_cast<int>(i) + static_cast<int>(base + i));
+      } else if (st == Status::Cancelled) {
+        ++cancelled; aborted = true;
+      } else { CHECK_ST(st, Status::Ok); aborted = true; }
+    }
+    c.join();
+    CHECK(m.outstanding() == 0);
+    CHECK(rig.h.state_pos == m.position());                          // worker and master agree after every round
+    if (!m.usable()) break;
+  }
+  CHECK(ok > 0 && cancelled > 0);
+  std::printf("  pipelined cancel stress: %d steps completed, %d rounds cancelled\n", ok, cancelled);
+  rig.h.step_ms = 0;
+  CHECK_ST(do_step(m, false, 1, 1, r), Status::Ok);
+  CHECK_ST(m.end(), Status::Ok);
+  CHECK(!rig.h.desync);
+}
+
+void test_window_enforced_by_worker() {
+  Rig rig; CHECK(rig.ok);
+  rig.h.step_ms = 500;
+  Frame f;
+  CHECK_ST(rig.master->send(MsgType::SessionBegin, 1, 1, encode_session_params(params()), 1s), Status::Ok);
+  CHECK_ST(rig.master->recv_expect(MsgType::Ack, f, 2s), Status::Ok);
+  const std::int32_t tok = 1;
+  for (std::uint32_t i = 0; i < 4; ++i)                              // window is 3: the fourth is a violation
+    CHECK_ST(rig.master->send(MsgType::DecodeStep, 1, 2 + i, encode_step_prefix(i, &tok, 1, 0, nullptr, 0), 1s), Status::Ok);
+  bool got_error = false;
+  for (int i = 0; i < 6 && !got_error; ++i) {
+    if (rig.master->recv(f, 3s) != Status::Ok) break;
+    got_error = f.header.type == MsgType::Error;
+  }
+  CHECK(got_error);
+  rig.join();
+  CHECK_ST(rig.worker_status, Status::Protocol);
+}
+
+static void run_pipelined_suite() {
+  test_pipelined_basic();
+  test_pipelined_overlap();
+  test_pipelined_cancel();
+  test_pipelined_race_stress();
+  test_window_enforced_by_worker();
+}
+
 static void run_suite() {
   std::printf("   %s\n", "test_lifecycle"); std::fflush(stdout); test_lifecycle();
   std::printf("   %s\n", "test_rollback"); std::fflush(stdout); test_rollback();
@@ -469,6 +630,7 @@ int main() {
     g_async_worker = async;
     std::printf("-- worker: %s\n", async ? "coroutines (AsyncWorkerSession)" : "blocking (WorkerSession)");
     run_suite();
+    if (async) { std::puts("-- pipelined master (coroutine worker)"); run_pipelined_suite(); }
   }
   if (failures) { std::fprintf(stderr, "%d failure(s)\n", failures); return 1; }
   std::puts("cluster_session_test: all passed");

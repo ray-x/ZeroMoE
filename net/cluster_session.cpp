@@ -233,32 +233,46 @@ Status MasterSession::begin(const SessionParams &params, std::string &reason) {
   if (st != Status::Ok) return fail(st);
   if (ack.code != 0) { reason = ack.message; return Status::Refused; }  // the link stays healthy; state stays Idle
   position_ = 0;
+  send_pos_ = 0;
   state_ = SessionState::Active;
   return Status::Ok;
 }
 
-Status MasterSession::step(bool prefill, const std::int32_t *tokens, std::uint32_t n_tokens, const void *boundary,
-                           std::size_t boundary_bytes, const void *carry, std::size_t carry_bytes,
-                           ResultPayload &out, std::string *reason) {
+Status MasterSession::submit(bool prefill, const std::int32_t *tokens, std::uint32_t n_tokens, const void *boundary,
+                             std::size_t boundary_bytes, const void *carry, std::size_t carry_bytes,
+                             std::string *reason) {
   if (state_ != SessionState::Active) { if (reason) *reason = "session not active"; return Status::Protocol; }
-  std::uint64_t seq;
+  std::lock_guard<std::mutex> g(mu_);
+  if (count_ >= kWindow) { if (reason) *reason = "window full"; return Status::Protocol; }
+  const std::uint64_t seq = ++seq_;
+  // A stack buffer for small prefixes keeps the decode path free of heap use.
+  std::uint8_t small[512];
+  std::vector<std::uint8_t> big;
+  const std::size_t need = step_prefix_size(n_tokens, carry_bytes);
+  std::uint8_t *pre = small;
+  if (need > sizeof(small)) { big.resize(need); pre = big.data(); }
+  encode_step_prefix_into(pre, need, send_pos_, tokens, n_tokens, boundary_bytes, carry, carry_bytes);
+  // Sent under the lock: a CANCEL from another thread can then never overtake a step it is meant to cover.
+  const Status st = link_.send(prefill ? MsgType::PrefillChunk : MsgType::DecodeStep, id_, seq, 0, pre, need, boundary,
+                               boundary_bytes, step_timeout_);
+  if (st != Status::Ok) {
+    if (reason) *reason = std::string("send step: ") + status_name(st);
+    return fail(st);
+  }
+  ring_[(head_ + count_) % kWindow] = {seq, n_tokens};
+  ++count_;
+  send_pos_ += n_tokens;
+  return Status::Ok;
+}
+
+Status MasterSession::collect(ResultPayload &out, std::string *reason) {
+  if (state_ != SessionState::Active) { if (reason) *reason = "session not active"; return Status::Protocol; }
+  Outstanding front;
   {
     std::lock_guard<std::mutex> g(mu_);
-    seq = ++seq_;
-    cur_seq_ = seq;
-    in_flight_ = true;
-    cancel_pending_ = false;
-    const auto prefix = encode_step_prefix(position_, tokens, n_tokens, boundary_bytes, carry, carry_bytes);
-    // Sent under the lock: a CANCEL from another thread can then never overtake its step.
-    const Status st = link_.send(prefill ? MsgType::PrefillChunk : MsgType::DecodeStep, id_, seq, 0, prefix.data(),
-                                 prefix.size(), boundary, boundary_bytes, step_timeout_);
-    if (st != Status::Ok) {
-      in_flight_ = false;
-      if (reason) *reason = std::string("send step: ") + status_name(st);
-      return fail(st);
-    }
+    if (count_ == 0) { if (reason) *reason = "nothing outstanding"; return Status::Protocol; }
+    front = ring_[head_];
   }
-
   Status outcome = Status::Ok;
   std::string why;
   const auto deadline = deadline_after(step_timeout_);
@@ -275,15 +289,15 @@ Status MasterSession::step(bool prefill, const std::int32_t *tokens, std::uint32
       outcome = Status::PeerError;
       break;
     }
-    if (h.type == MsgType::Result && h.seq == seq) {
+    if (h.type == MsgType::Result && h.seq == front.seq) {
       outcome = decode_result(f.payload.data(), f.payload.size(), out) == Status::Ok ? Status::Ok : Status::BadPayload;
       if (outcome != Status::Ok) why = "undecodable RESULT";
       break;
     }
     AckPayload ack;
-    if (h.type == MsgType::Ack && h.seq == seq && decode_ack(f.payload.data(), f.payload.size(), ack) == Status::Ok &&
+    if (h.type == MsgType::Ack && decode_ack(f.payload.data(), f.payload.size(), ack) == Status::Ok &&
         ack.acked == MsgType::Cancel) {
-      outcome = Status::Cancelled;
+      outcome = Status::Cancelled;   // the worker finished or flushed everything outstanding; nothing more will come
       break;
     }
     outcome = Status::Protocol;
@@ -294,33 +308,50 @@ Status MasterSession::step(bool prefill, const std::int32_t *tokens, std::uint32
   bool drain = false;
   {
     std::lock_guard<std::mutex> g(mu_);
-    in_flight_ = false;
-    // A CANCEL was sent but the step finished first: its ACK is still on the wire and must be consumed.
-    drain = cancel_pending_ && outcome == Status::Ok;
-    cancel_pending_ = false;
+    if (outcome == Status::Ok) {
+      head_ = (head_ + 1) % kWindow;
+      --count_;
+      position_ += front.n_tokens;
+      // A CANCEL was sent but the steps finished first: its ACK is still on the wire and must be consumed.
+      drain = cancel_pending_ && count_ == 0;
+      if (drain) cancel_pending_ = false;
+    } else if (outcome == Status::Cancelled) {
+      head_ = 0; count_ = 0; cancel_pending_ = false;
+      send_pos_ = position_;
+    }
   }
   if (drain) {
     AckPayload ack;
     std::string dr;
-    const Status st = wait_ack(MsgType::Cancel, seq, control_timeout_, ack, &dr);
+    const Status st = wait_ack(MsgType::Cancel, cancel_ack_seq_, control_timeout_, ack, &dr);
     if (st != Status::Ok) { if (reason) *reason = dr; return fail(st); }
   }
   if (reason) *reason = why;
-  if (outcome == Status::Ok) { position_ += n_tokens; return Status::Ok; }
-  if (outcome == Status::Cancelled) return Status::Cancelled;
+  if (outcome == Status::Ok || outcome == Status::Cancelled) return outcome;
   return fail(outcome);
+}
+
+Status MasterSession::step(bool prefill, const std::int32_t *tokens, std::uint32_t n_tokens, const void *boundary,
+                           std::size_t boundary_bytes, const void *carry, std::size_t carry_bytes,
+                           ResultPayload &out, std::string *reason) {
+  Status st = submit(prefill, tokens, n_tokens, boundary, boundary_bytes, carry, carry_bytes, reason);
+  if (st != Status::Ok) return st;
+  return collect(out, reason);
 }
 
 Status MasterSession::cancel() {
   std::lock_guard<std::mutex> g(mu_);
-  if (!in_flight_ || cancel_pending_) return Status::Ok;
-  const Status st = link_.send(MsgType::Cancel, id_, cur_seq_, std::vector<std::uint8_t>{}, control_timeout_);
+  if (count_ == 0 || cancel_pending_) return Status::Ok;
+  const std::uint64_t seq = ring_[(head_ + count_ - 1) % kWindow].seq;   // covers the newest outstanding step
+  cancel_ack_seq_ = seq;
+  const Status st = link_.send(MsgType::Cancel, id_, seq, std::vector<std::uint8_t>{}, control_timeout_);
   if (st == Status::Ok) cancel_pending_ = true;
   return st;
 }
 
 Status MasterSession::rollback(std::uint32_t pos, std::string &reason) {
   if (state_ != SessionState::Active) { reason = "session not active"; return Status::Protocol; }
+  if (count_ != 0) { reason = "steps outstanding"; return Status::Protocol; }
   if (pos > position_) { reason = "cannot roll forward"; return Status::Refused; }
   const std::uint64_t seq = ++seq_;
   Status st = link_.send(MsgType::Rollback, id_, seq, encode_rollback(pos), control_timeout_);
@@ -330,6 +361,7 @@ Status MasterSession::rollback(std::uint32_t pos, std::string &reason) {
   if (st != Status::Ok) return fail(st);
   if (ack.code != 0) { reason = ack.message; return Status::Refused; }
   position_ = pos;
+  send_pos_ = pos;
   return Status::Ok;
 }
 

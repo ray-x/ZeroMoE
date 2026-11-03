@@ -42,6 +42,8 @@ class AsyncWorkerSession {
   void engine_loop();
 
   std::uint32_t position() const { return position_.load(std::memory_order_relaxed); }
+  // Steps the master may have in flight (each holds one of the 4 payload slots until the engine has used it).
+  static constexpr unsigned kWindow = 3;
 
  private:
   enum class CmdKind : std::uint32_t { Begin, Step, Rollback, End, Shutdown };
@@ -89,7 +91,9 @@ class AsyncWorkerSession {
   AsyncEvent completer_done_;
 
   // net-thread session state
-  bool active_ = false, begin_inflight_ = false, step_inflight_ = false, control_inflight_ = false;
+  bool active_ = false, begin_inflight_ = false, control_inflight_ = false;
+  unsigned inflight_ = 0;                 // accepted steps whose completion has not been processed yet
+  std::uint32_t accept_pos_ = 0;          // position after every accepted step (what the next step must start at)
   bool cancel_ack_pending_ = false, finished_ = false, stop_sent_ = false;
   std::uint32_t session_ = 0;
   std::atomic<std::uint32_t> position_{0};

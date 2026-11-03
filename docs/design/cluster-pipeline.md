@@ -268,12 +268,21 @@ bridge is the ring: the coroutine awaits a ring descriptor, the engine thread pu
   PING during a step, simulated link) now runs against **both** worker implementations and passes under
   ASan/UBSan and TSan. Bug found by the suite: a session finished by the completer (handler failure) left the
   reader parked in recv; `finish()` now shuts down the read side to wake it.
-  Known limits: results are encoded into a ring of 4 buffers on the engine thread (the `WorkerHandler`
-  interface still uses vector-based `StepView`/`ResultPayload`, so the handler path allocates; an in-place handler
-  interface is the next DoD step), one step may be in flight (pipelined prefill needs a window), and the master
-  side stays the blocking `MasterSession`, which is the right sync half for a single engine thread.
-  Remaining for B: a pipelined master (several steps in flight for chunked prefill), a deterministic test
-  executor (virtual clock), and a per-phase timestamp ring.
+  **Slice 3 (pipelined master, done):** `MasterSession::submit()/collect()` keep up to `kWindow = 3` steps in flight
+  (each starts where the previous ends; `position()` counts collected steps only; `step()` is submit+collect). The
+  coroutine worker accepts the window (it checks each step against the position after all accepted steps) and answers
+  in order. **Cancel covers everything outstanding:** the worker flushes steps queued behind the cancelled one without
+  running them, restores the handler once to the first abandoned step's position, and sends the ACK when nothing is
+  left in flight; `collect()` then returns `Cancelled`, `outstanding()` is 0 and `position()` is the last committed
+  step. Rollback requires nothing outstanding. The worker rejects a fourth in-flight step. Tests (coroutine worker):
+  window fill/drain, a wire-vs-compute overlap check (15 ms latency, 20 ms steps, 8 steps: serial 300 ms vs
+  pipelined 193 ms), cancel with three steps outstanding (2 flushed, handler run once), and a 200-round randomized
+  submit/cancel race that checks master and handler positions agree after every round; clean under ASan/UBSan and
+  TSan, 5 repeat runs without a flake. The blocking `WorkerSession` still runs one step at a time.
+  Known limits: results are encoded into a ring of 4 buffers on the engine thread and the `WorkerHandler`
+  interface still uses vector-based `StepView`/`ResultPayload` (the handler path allocates; an in-place interface is
+  the next DoD step); `MasterSession` is blocking (the sync half for the engine thread).
+  Remaining for B: a deterministic test executor (virtual clock), and a per-phase timestamp ring.
 * **C:** raw io_uring backend, built on the ring wrapper in `memory/io_uring_backend.hpp` (extract the shared
   ring setup/submit/complete code rather than writing a second one; that file serves NVMe expert reads and
   is currently one ring per worker thread, not thread-safe) (`SEND_ZC`, registered buffers, optional SQPOLL), enabled only if phase-3

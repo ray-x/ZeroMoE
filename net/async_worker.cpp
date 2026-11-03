@@ -62,9 +62,10 @@ Task<Status> AsyncWorkerSession::reader() {
     if (st != Status::Ok) { finish(st, std::string("link ended: ") + status_name(st)); break; }
 
     if (h.type == MsgType::PrefillChunk || h.type == MsgType::DecodeStep) {
-      if (!active_ || h.session != session_ || step_inflight_ || control_inflight_) {
+      if (!active_ || h.session != session_ || inflight_ >= kWindow || control_inflight_) {
         co_await fail(Status::Protocol, h.seq, h.session,
-                      std::string(msg_type_name(h.type)) + " outside the active session");
+                      inflight_ >= kWindow ? "more steps in flight than the window allows"
+                                           : std::string(msg_type_name(h.type)) + " outside the active session");
         break;
       }
       SlotDesc d;
@@ -86,9 +87,9 @@ Task<Status> AsyncWorkerSession::reader() {
         else finish(st, std::string("receiving step: ") + status_name(st));
         break;
       }
-      if (ref.pos_base != position_.load()) {
+      if (ref.pos_base != accept_pos_) {
         co_await fail(Status::Protocol, h.seq, h.session,
-                      "position gap: worker at " + std::to_string(position_.load()) + ", step starts at " +
+                      "position gap: worker expects " + std::to_string(accept_pos_) + ", step starts at " +
                           std::to_string(ref.pos_base));
         break;
       }
@@ -101,7 +102,8 @@ Task<Status> AsyncWorkerSession::reader() {
       c.seq = h.seq;
       c.slot = d;
       if (!push_cmd(c)) { co_await fail(Status::Protocol, h.seq, h.session, "engine queue full"); break; }
-      step_inflight_ = true;
+      accept_pos_ += ref.n_tokens;
+      ++inflight_;
       continue;
     }
 
@@ -140,7 +142,7 @@ Task<Status> AsyncWorkerSession::reader() {
           finish(Status::Ok, "");
           break;
         }
-        if (step_inflight_ || control_inflight_) { co_await fail(Status::Protocol, h.seq, h.session, "SESSION_END during a step"); break; }
+        if (inflight_ || control_inflight_) { co_await fail(Status::Protocol, h.seq, h.session, "SESSION_END during a step"); break; }
         Cmd c;
         c.kind = CmdKind::End; c.session = h.session; c.seq = h.seq;
         if (!push_cmd(c)) { co_await fail(Status::Protocol, h.seq, h.session, "engine queue full"); break; }
@@ -150,7 +152,7 @@ Task<Status> AsyncWorkerSession::reader() {
       }
 
       case MsgType::Cancel:
-        if (step_inflight_) {   // the handler polls the flag; the ACK follows the step's completion
+        if (inflight_) {   // the handler polls the flag; the ACK follows the completion of every step in flight
           cancel_.store(true);
           cancel_ack_pending_ = true;
           cancel_seq_ = h.seq;
@@ -161,7 +163,7 @@ Task<Status> AsyncWorkerSession::reader() {
         continue;
 
       case MsgType::Rollback: {
-        if (!active_ || h.session != session_ || step_inflight_ || control_inflight_) {
+        if (!active_ || h.session != session_ || inflight_ || control_inflight_) {
           co_await fail(Status::Protocol, h.seq, h.session, "ROLLBACK outside the active session or during a step");
           break;
         }
@@ -217,6 +219,7 @@ Task<void> AsyncWorkerSession::completer() {
           active_ = true;
           session_ = d.session;
           position_.store(0);
+          accept_pos_ = 0;
           (void)co_await send_ack(MsgType::SessionBegin, d.seq, d.session, 0, "");
         } else {
           (void)co_await send_ack(MsgType::SessionBegin, d.seq, d.session, 2, reason.empty() ? "refused" : reason);
@@ -224,7 +227,7 @@ Task<void> AsyncWorkerSession::completer() {
         break;
 
       case DoneKind::Step: {
-        step_inflight_ = false;
+        --inflight_;
         if (d.outcome == kFailed) {
           co_await fail(Status::Failed, d.seq, d.session, reason.empty() ? "step failed" : reason);
           break;
@@ -234,10 +237,12 @@ Task<void> AsyncWorkerSession::completer() {
           const auto &bytes = result_bufs_[d.result_index];
           (void)co_await link_.send(MsgType::Result, d.session, d.seq, bytes, Clock::now() + opts_.send_timeout);
         }
-        // kCancelled: the engine already restored its state; no RESULT. The ACK below tells the master.
-        if (cancel_ack_pending_) {
+        // kCancelled: the engine restored its state and sent no RESULT (queued steps behind a cancelled one are
+        // flushed the same way). Once every step in flight has completed or been flushed, the master gets its ACK.
+        if (cancel_ack_pending_ && inflight_ == 0) {
           cancel_.store(false);   // cleared before the ACK, so it can never leak into the master's next step
           cancel_ack_pending_ = false;
+          accept_pos_ = position_.load();   // steps the master abandoned are forgotten
           (void)co_await send_ack(MsgType::Cancel, cancel_seq_, d.session, 0, "");
         }
         break;
@@ -247,6 +252,7 @@ Task<void> AsyncWorkerSession::completer() {
         control_inflight_ = false;
         if (d.outcome == kOk) {
           position_.store(pending_rollback_pos_);
+          accept_pos_ = pending_rollback_pos_;
           (void)co_await send_ack(MsgType::Rollback, d.seq, d.session, 0, "");
         } else {
           (void)co_await send_ack(MsgType::Rollback, d.seq, d.session, 4, reason.empty() ? "refused" : reason);
@@ -278,6 +284,7 @@ void AsyncWorkerSession::engine_loop() {
   bool engine_active = false;
   Cmd c;
   std::size_t next_result = 0;
+  bool flushed = false;   // state already restored to the first cancelled step's position
   auto publish = [&](const Done &d) {
     from_engine_.push_wait(d);
     p_.wake();
@@ -303,12 +310,27 @@ void AsyncWorkerSession::engine_loop() {
         ResultPayload result;
         StepOutcome oc = StepOutcome::Failed;
         if (decode_step(reinterpret_cast<const std::uint8_t *>(slots_.data(c.slot)), c.slot.len, view) == Status::Ok) {
-          oc = handler_.step(static_cast<MsgType>(c.msg_type), view, cancel_, result, err);
+          if (cancel_.load()) {
+            // A cancel is pending: steps queued behind it are not run. The first one restores the state.
+            oc = StepOutcome::Cancelled;
+            if (!flushed) {
+              std::string refusal;
+              if (!handler_.rollback(view.pos_base, refusal)) {
+                oc = StepOutcome::Failed;
+                err = "cannot restore state after cancel: " + refusal;
+              }
+              flushed = true;
+            }
+          } else {
+            flushed = false;
+            oc = handler_.step(static_cast<MsgType>(c.msg_type), view, cancel_, result, err);
+          }
         } else {
           err = "undecodable step";
         }
         slots_.release(c.slot);   // the handler is done with the tensor bytes
-        if (oc == StepOutcome::Cancelled) {
+        if (oc == StepOutcome::Cancelled && !flushed) {
+          flushed = true;
           std::string refusal;
           if (!handler_.rollback(view.pos_base, refusal)) {
             oc = StepOutcome::Failed;

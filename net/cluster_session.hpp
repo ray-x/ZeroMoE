@@ -13,6 +13,7 @@
 
 #include "cluster_link.hpp"
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -106,6 +107,18 @@ class MasterSession {
               std::size_t boundary_bytes, const void *carry, std::size_t carry_bytes,
               ResultPayload &out, std::string *reason = nullptr);
 
+  // ---- pipelined form (needs the coroutine worker; the blocking WorkerSession runs one step at a time) ----
+  // submit() sends a step and returns at once; collect() returns the oldest outstanding step's answer, in order.
+  // Up to kWindow steps may be outstanding; each starts where the previous one ends. position() counts only
+  // collected (committed) steps. If a cancel (or a worker failure) hits, collect() returns Cancelled for the first
+  // step it reaches and ALL still-outstanding steps are abandoned: position() stays at the last committed step.
+  static constexpr unsigned kWindow = 3;
+  unsigned outstanding() const { return count_; }
+  Status submit(bool prefill, const std::int32_t *tokens, std::uint32_t n_tokens, const void *boundary,
+                std::size_t boundary_bytes, const void *carry, std::size_t carry_bytes,
+                std::string *reason = nullptr);
+  Status collect(ResultPayload &out, std::string *reason = nullptr);
+
   // Move the worker back to `pos` (<= position()). Refused if the worker cannot.
   Status rollback(std::uint32_t pos, std::string &reason);
 
@@ -131,10 +144,13 @@ class MasterSession {
   std::atomic<std::uint32_t> position_{0};
   std::uint64_t seq_ = 0;
 
-  std::mutex mu_;  // guards in_flight_/cur_seq_/cancel_pending_ and orders CANCEL after its STEP frame
-  bool in_flight_ = false;
+  struct Outstanding { std::uint64_t seq = 0; std::uint32_t n_tokens = 0; };
+  std::mutex mu_;  // guards the outstanding ring, cancel_pending_ and orders CANCEL after its STEP frames
+  std::array<Outstanding, kWindow> ring_{};
+  unsigned head_ = 0, count_ = 0;
+  std::uint32_t send_pos_ = 0;   // where the next submitted step starts (position_ + outstanding tokens)
   bool cancel_pending_ = false;
-  std::uint64_t cur_seq_ = 0;
+  std::uint64_t cancel_ack_seq_ = 0;
 };
 
 }  // namespace zeromoe::net
