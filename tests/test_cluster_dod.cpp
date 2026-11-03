@@ -135,15 +135,18 @@ void test_inplace_codecs() {
 
   const std::int32_t ids[6] = {1, 2, 3, 4, 5, -6};
   const float lg[6] = {0.5f, -1.f, 2.f, 3.f, 4.f, 5.5f};
-  const std::size_t rn = encode_result_into(buf, sizeof(buf), ResultMode::TopK, 2, 3, ids, lg, 1, 2, 3);
-  CHECK(rn == result_size(ResultMode::TopK, 2, 3));
+  const float carry_f[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+  const std::size_t rn = encode_result_into(buf, sizeof(buf), ResultMode::TopK, 2, 3, ids, lg, 1, 2, 3, carry_f, sizeof(carry_f));
+  CHECK(rn == result_size(ResultMode::TopK, 2, 3, sizeof(carry_f)));
   ResultRef r;
   CHECK(decode_result_ref(buf, rn, r) == Status::Ok);
   CHECK(r.n_tokens == 2 && r.k == 3 && r.id(5) == -6 && r.logit(2) == 2.f && r.us_compute == 2);
+  CHECK(r.carry_bytes == sizeof(carry_f) && std::memcmp(r.carry, carry_f, sizeof(carry_f)) == 0);
   ResultPayload full;
-  CHECK(decode_result(buf, rn, full) == Status::Ok && full.ids.size() == 6 && full.logits[5] == 5.5f);
+  CHECK(decode_result(buf, rn, full) == Status::Ok && full.ids.size() == 6 && full.logits[5] == 5.5f && full.carry.size() == sizeof(carry_f));
   CHECK(encode_result(full).size() == rn);
-  CHECK(encode_result_into(buf, rn - 1, ResultMode::TopK, 2, 3, ids, lg, 1, 2, 3) == 0);
+  CHECK(encode_result_into(buf, rn - 1, ResultMode::TopK, 2, 3, ids, lg, 1, 2, 3, carry_f, sizeof(carry_f)) == 0);
+  CHECK(decode_result_ref(buf, rn - 1, r) == Status::BadPayload);   // truncated carry
   // overflow-sized shape is rejected, not trusted
   std::uint8_t evil[24] = {};
   evil[4] = evil[5] = evil[6] = evil[7] = 0xFF;   // n_tokens = 2^32-1

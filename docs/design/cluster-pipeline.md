@@ -54,6 +54,32 @@ The wire dtype is the engine's boundary dtype (F32 today). **No lossy boundary c
 per `CLAUDE.md`, small rounding changes can flip routed experts, and the bandwidth is not the
 bottleneck (section 7). INT8 or FP16 boundary requires a same-input A/B first.
 
+## 3a. Phase-2 code findings (2026-11-03, read from `models/deepseek/ggml_deepseek_v41_graph_decode.cpp`)
+
+* **The layer loop is simple to range-limit.** `build()` runs `for l in [0, n_layers)` over `DsvHcPlan::build_layer`,
+  then the final HC collapse (`ggml_dsv4_hc_pre`), then `logits_node`. A range `[lo, hi)` changes the loop bounds;
+  the collapse and head are built only when `hi == n_layers`. The input is the engine's `hc_stream_buf`
+  (`D*HC` floats) copied into `g.input`; the output streams are `g.final_streams`.
+* **Engine state that is the boundary.** `StreamingEngine::hc_stream_buf` (`D*HC` floats) and
+  `hc_pending_pre_mix` (`HC` floats). Inside a token the "carry" is a graph tensor passed layer to layer
+  (`DsvHcPlan::carry`), so at the split it is part of the boundary (already in STEP). `g.token` and `g.pos` feed
+  the cache-MoE hash routing and the Engram layers, so both nodes need them (already in STEP).
+* **Cross-token dependency (new requirement).** After a token, `hc_pending_pre_mix` is set from the last layer's
+  FFN pre-gate (`dsv41_final_pre_mix`) and becomes the *next* token's first-attention carry. With a split that
+  value is produced on the worker and consumed on the master, so **RESULT carries it back** (`ResultPayload::carry`,
+  implemented in the wire format with tests).
+* **Not yet in the graph:** `hc_carry_in` is fed from `e.hc_pending_pre_mix`; for the second range it must be fed
+  from the first range's carry output instead. The decode graph is built with `decode_gpu_hc` on by default;
+  the host-node variant (`ZEROMOE_DEEPSEEK_V41_DECODE_GPU_HC=0`) is out of scope for the split.
+* **Blockers for two engine instances in one process.** File-scope singletons in the decode file:
+  `std::unique_ptr<DecodeGraph> decode`, `runtime_engine/ram/prefetch/scratch`, `runtime_moe`,
+  `cache_moe_graph_failed_engine`, and the global `v41_cache_moe_sites_*` tables (reset on every build). Engine
+  startup also loads, preloads and sizes caches for **all** layers, so a half-model node does not yet save memory.
+  Per-instance state (`hc_stream_buf`, Engram position) is already in `StreamingEngine`.
+* **Host constraint.** The dev host has 125 GiB RAM and the model's frozen recipe needs ~92 GiB RSS, so two
+  full instances cannot coexist; and other agents' benchmarks hold both GPUs. Any phase-2 run on GPU needs a
+  quiet box (`nvidia-smi`, `pgrep`, `MemAvailable`).
+
 ## 4. Roles and graph structure
 
 * A node runs a `FullGraphModel` adapter over a **layer range** `[lo, hi)` with a role flag.
