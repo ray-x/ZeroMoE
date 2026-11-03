@@ -678,6 +678,7 @@ if(GGML_CUDA)
         core/engine_runner_ram.cpp
         core/engine_runner_preload.cpp
         core/engine_runner_session.cpp
+        core/cluster_range_driver.cpp
         core/engine_runner_api.cpp
         core/perf_report_summary.cpp
         core/perf_report_dump_a.cpp

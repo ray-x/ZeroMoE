@@ -196,7 +196,8 @@ std::expected<void, std::string> EngineRunner::run() {
     return result;
   if (auto result = start_workers(); !result)
     return result;
-  auto serve_result = config.serve_api ? run_api() : run_repl();
+  const bool range_driver = !config.cluster_boundary_out.empty() || !config.cluster_boundary_in.empty();
+  auto serve_result = range_driver ? run_range_driver() : config.serve_api ? run_api() : run_repl();
   if (!serve_result)
     request_failure = serve_result.error();
   if (auto result = shutdown_and_report(); !result)

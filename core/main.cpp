@@ -261,7 +261,9 @@ void print_usage(bool all = false) {
       << "  -n, --predict <N>  Maximum new tokens to generate per response "
          "(default: 1024)\n"
       << "  --cluster-split-layer <N> DeepSeek-V4.1 decode: run layers [0,N) and [N,end) as two graphs (split check)\n"
-      << "  --cluster-layer-range <LO:HI> Qwen 3.8: run only layers [LO,HI) (pipeline node); needs the boundary driver\n"
+      << "  --cluster-layer-range <LO:HI> Qwen 3.8: run only layers [LO,HI) (pipeline node)\n"
+      << "  --cluster-boundary-in/--cluster-boundary-out <dir>, --cluster-prompt-tokens/--cluster-decode-tokens <file>\n"
+      << "                          range driver: run token files through the layer range, exchanging boundary files\n"
       << "  -ub, --ubatch-size <N>  Physical maximum prefill graph batch\n"
       << "  -t, --threads <N>  CPU thread limit (default: auto)\n"
         << " --ignore-eos Continue generation through EOS/stop tokens\n"
@@ -456,6 +458,7 @@ int deepseek_trace_pos_cli = -1;
 int ubatch_size_cli = -1;
 int cluster_split_layer_cli = 0;
 int cluster_layer_lo_cli = -1, cluster_layer_hi_cli = -1;
+std::string cluster_boundary_in_cli, cluster_boundary_out_cli, cluster_prompt_tokens_cli, cluster_decode_tokens_cli;
   int gpu_id = 0;
   int threads_cli = -1;
   bool ignore_eos_cli = false;
@@ -592,6 +595,14 @@ int cluster_layer_lo_cli = -1, cluster_layer_hi_cli = -1;
     } else if (arg == "--cluster-layer-range") {
       std::cerr << "Error: --cluster-layer-range requires a value\n";
       return 1;
+    } else if (arg == "--cluster-boundary-in" && i + 1 < argc) {
+      cluster_boundary_in_cli = argv[++i];
+    } else if (arg == "--cluster-boundary-out" && i + 1 < argc) {
+      cluster_boundary_out_cli = argv[++i];
+    } else if (arg == "--cluster-prompt-tokens" && i + 1 < argc) {
+      cluster_prompt_tokens_cli = argv[++i];
+    } else if (arg == "--cluster-decode-tokens" && i + 1 < argc) {
+      cluster_decode_tokens_cli = argv[++i];
     } else if (arg == "--main-gpu" && i + 1 < argc) {
       gpu_id = std::stoi(argv[++i]);
       gpu_cli_given = true;
@@ -877,6 +888,10 @@ int cluster_layer_lo_cli = -1, cluster_layer_hi_cli = -1;
     config.prefill_batch_tokens = ubatch_size_cli;
   if (cluster_split_layer_cli > 0)
     config.cluster_split_layer = cluster_split_layer_cli;
+  if (!cluster_boundary_in_cli.empty()) config.cluster_boundary_in = cluster_boundary_in_cli;
+  if (!cluster_boundary_out_cli.empty()) config.cluster_boundary_out = cluster_boundary_out_cli;
+  if (!cluster_prompt_tokens_cli.empty()) config.cluster_prompt_tokens = cluster_prompt_tokens_cli;
+  if (!cluster_decode_tokens_cli.empty()) config.cluster_decode_tokens = cluster_decode_tokens_cli;
   if (cluster_layer_hi_cli > 0) {
     config.cluster_layer_lo = cluster_layer_lo_cli;
     config.cluster_layer_hi = cluster_layer_hi_cli;

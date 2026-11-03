@@ -893,6 +893,13 @@ struct EngineConfig {
   // does not end at the last layer leaves its output streams there instead of computing the head. See cluster-pipeline.md.
   int cluster_layer_lo = 0;
   int cluster_layer_hi = 0;
+  // Range-driver files (cluster_range_driver.cpp): with a boundary directory set, the process runs the token files through
+  // its layer range instead of the REPL. `in` holds the previous node's boundary files (required unless the range starts at
+  // layer 0), `out` receives this node's boundary files, or the logits files if the range ends at the head.
+  std::string cluster_boundary_in;
+  std::string cluster_boundary_out;
+  std::string cluster_prompt_tokens;   // whitespace-separated token ids
+  std::string cluster_decode_tokens;   // teacher-forced decode input tokens
 
   // Hard ceiling on TOTAL extra RAM (across ALL layers combined) the
   // window above may claim beyond the normal per-layer caps. This is the
@@ -2535,6 +2542,10 @@ inline bool EngineConfig::load(const std::string &path) {
       doc.root.get_int("cluster_split_layer", cluster_split_layer);
   cluster_layer_lo = doc.root.get_int("cluster_layer_lo", cluster_layer_lo);
   cluster_layer_hi = doc.root.get_int("cluster_layer_hi", cluster_layer_hi);
+  cluster_boundary_in = doc.root.get_str("cluster_boundary_in", cluster_boundary_in);
+  cluster_boundary_out = doc.root.get_str("cluster_boundary_out", cluster_boundary_out);
+  cluster_prompt_tokens = doc.root.get_str("cluster_prompt_tokens", cluster_prompt_tokens);
+  cluster_decode_tokens = doc.root.get_str("cluster_decode_tokens", cluster_decode_tokens);
   prefill_window_extra_gb =
       doc.root.get_double("prefill_window_extra_gb", prefill_window_extra_gb);
   prefill_retention_weight =
