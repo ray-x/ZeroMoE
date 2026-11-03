@@ -888,6 +888,11 @@ struct EngineConfig {
   // ranges, [0, N) then [N, n_layers), handing the hyper-connection streams and carry between them. 0 = one graph.
   // In-process correctness mode: the same results as 0, bit for bit, or the split is wrong.
   int cluster_split_layer = 0;
+  // Qwen 3.8 (qwen4exp) layer range this process runs: layers [cluster_layer_lo, cluster_layer_hi). hi = 0 means the whole
+  // model. A range that does not start at 0 takes the hyper-connection streams as its input (engine.hc_stream_buf); one that
+  // does not end at the last layer leaves its output streams there instead of computing the head. See cluster-pipeline.md.
+  int cluster_layer_lo = 0;
+  int cluster_layer_hi = 0;
 
   // Hard ceiling on TOTAL extra RAM (across ALL layers combined) the
   // window above may claim beyond the normal per-layer caps. This is the
@@ -2528,6 +2533,8 @@ inline bool EngineConfig::load(const std::string &path) {
       doc.root.get_int("prefill_batch_tokens", prefill_batch_tokens);
   cluster_split_layer =
       doc.root.get_int("cluster_split_layer", cluster_split_layer);
+  cluster_layer_lo = doc.root.get_int("cluster_layer_lo", cluster_layer_lo);
+  cluster_layer_hi = doc.root.get_int("cluster_layer_hi", cluster_layer_hi);
   prefill_window_extra_gb =
       doc.root.get_double("prefill_window_extra_gb", prefill_window_extra_gb);
   prefill_retention_weight =

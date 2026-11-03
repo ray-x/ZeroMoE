@@ -42,6 +42,7 @@ bool feed_decode_common_inputs(FullGraph &g, int pos_base) {
 bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
                                         const int *token_ids) {
   const auto decode_prepare_started = std::chrono::steady_clock::now();
+  qwen4exp_restrict_config_to_range(engine);
   if (!full_graph_decode_enabled_for_engine(engine) || pos_base < 0 ||
       (engine.family_ops.family != ModelFamily::Qwen4Exp &&
        engine.family_ops.family != ModelFamily::Qwen))
@@ -348,6 +349,7 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
     g->conv_dim = 2 * g->key_dim + g->value_dim;
     g->d_conv = c.ssm_conv_kernel;
     g->decode_mode = true;
+    // (the range check runs after device_expert_layers is set, below)
     g->kv_capacity = env_decode_kv_capacity(engine.max_t, required);
     g->decode_last_pos = pos_base - 1;
     // device_expert_layers_shrink: only ever nonzero when the caller (the
@@ -378,6 +380,8 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
     g->device_expert_partial_gate_up = g->device_expert_layers > 0 &&
                                        !g->device_expert_trailing &&
                                        zeromoe::graphsettings::active_settings().tun.partial_gate_up.value != 0;
+    if (!qwen4exp_apply_cluster_range(*g, engine))
+      return nullptr;
     g->state_source_graph = state_source;
     g->dense_source_graph = dense_source;
     g->expert_source_graph = expert_source;

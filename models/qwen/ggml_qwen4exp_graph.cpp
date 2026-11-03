@@ -332,6 +332,7 @@ int qwen4exp_full_graph_suggested_batch() { return qwen4exp_graph::g_qwen4exp_su
 
 bool qwen4exp_full_graph_prepare(StreamingEngine &engine, int S, int pos_base,
                                  const int *token_ids) {
+  qwen4exp_restrict_config_to_range(engine);
   const bool supported_family =
       engine.family_ops.family == ModelFamily::Qwen4Exp ||
       engine.family_ops.family == ModelFamily::Qwen;
@@ -493,6 +494,8 @@ bool qwen4exp_full_graph_prepare(StreamingEngine &engine, int S, int pos_base,
   g->device_expert_partial_gate_up = g->device_expert_layers > 0 &&
                                      !g->device_expert_trailing &&
                                      zeromoe::graphsettings::active_settings().tun.partial_gate_up.value != 0;
+  if (!qwen4exp_apply_cluster_range(*g, engine))
+    return false;
   plan_expert_vram_split(*g); // must run before init_device_expert_arena
   // Keep the immutable model-weight arenas across requests.  The old
   // prefill's scheduler owns a large activation workspace, so release that
