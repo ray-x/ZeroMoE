@@ -45,6 +45,7 @@ class Proactor {
   void stop();              // thread-safe
   void wake();              // thread-safe; cheap when the loop is running
   void post(std::coroutine_handle<> h);  // thread-safe; resumes h on the loop thread
+  void defer(std::coroutine_handle<> h) { ready_.push_back(h); }  // loop thread only: resume h on the next turn
 
   // Starts `t` on this loop (loop thread, or before run()).
   void spawn(Task<void> t) { detach(std::move(t)); }

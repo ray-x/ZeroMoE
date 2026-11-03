@@ -1,5 +1,6 @@
 // Session lifecycle over loopback: begin / step / rollback / cancel / end, worker-side enforcement,
 // failure paths (docs/design/cluster-pipeline.md, section 5 and 11a). Host-only.
+#include "async_worker.hpp"
 #include "cluster_session.hpp"
 
 #include <atomic>
@@ -57,11 +58,18 @@ struct MockHandler final : WorkerHandler {
   void end_session() override { ++ends; }
 };
 
+// Which worker implementation the whole suite runs against: the blocking WorkerSession (reader thread + queue) or
+// the coroutine AsyncWorkerSession (net thread + engine thread). Behavior must be identical.
+static bool g_async_worker = false;
+
 struct Rig {
-  std::unique_ptr<ClusterLink> master, worker;
+  std::unique_ptr<ClusterLink> master, worker;   // worker: blocking implementation only
   MockHandler h;
   std::unique_ptr<WorkerSession> ws;
-  std::thread th;
+  std::unique_ptr<Proactor> proactor;            // coroutine implementation
+  std::unique_ptr<AsyncLink> alink;
+  std::unique_ptr<AsyncWorkerSession> aws;
+  std::thread th, engine_th;
   Status worker_status = Status::Ok;
   std::string worker_reason;
   bool ok = false;
@@ -75,13 +83,31 @@ struct Rig {
     if (l.accept(b, deadline_after(2s), &err) != Status::Ok) return;
     a.tune({}); b.tune({});
     master = std::make_unique<ClusterLink>(std::move(a));
-    worker = std::make_unique<ClusterLink>(std::move(b));
-    if (sim.active()) { master->set_sim(sim); worker->set_sim(sim); }
-    ws = std::make_unique<WorkerSession>(*worker, h, opts);
-    th = std::thread([this] { worker_status = ws->serve(&worker_reason); });
+    if (sim.active()) master->set_sim(sim);
+    if (!g_async_worker) {
+      worker = std::make_unique<ClusterLink>(std::move(b));
+      if (sim.active()) worker->set_sim(sim);
+      ws = std::make_unique<WorkerSession>(*worker, h, opts);
+      th = std::thread([this] { worker_status = ws->serve(&worker_reason); });
+    } else {
+      proactor = std::make_unique<Proactor>();
+      alink = std::make_unique<AsyncLink>(*proactor, std::move(b));
+      AsyncWorkerOptions ao;
+      ao.idle_timeout = opts.idle_timeout;
+      ao.send_timeout = opts.send_timeout;
+      ao.slot_bytes = 1u << 20;
+      aws = std::make_unique<AsyncWorkerSession>(*alink, h, ao);
+      th = std::thread([this] { worker_status = proactor->run_until_complete(aws->run(&worker_reason)); });
+      engine_th = std::thread([this] { aws->engine_loop(); });
+    }
     ok = true;
   }
-  void join() { if (th.joinable()) th.join(); }
+  std::uint32_t position() const { return g_async_worker ? aws->position() : ws->position(); }
+  void kill_worker_link() { if (g_async_worker) alink->shutdown(); else worker->shutdown(); }
+  void join() {
+    if (th.joinable()) th.join();
+    if (engine_th.joinable()) engine_th.join();
+  }
   ~Rig() {
     if (master) master->shutdown();   // unblock a worker still serving
     join();
@@ -121,7 +147,7 @@ void test_lifecycle() {
   rig.join();
   CHECK_ST(rig.worker_status, Status::Ok);
   CHECK(rig.h.begins == 1 && rig.h.ends == 1 && !rig.h.desync);
-  CHECK(rig.ws->position() == 12);
+  CHECK(rig.position() == 12);
 }
 
 void test_rollback() {
@@ -357,7 +383,7 @@ void test_link_failures() {
     MasterSession m(*rig.master, 1, 10s);
     std::string why; ResultPayload r;
     CHECK_ST(m.begin(params(), why), Status::Ok);
-    std::thread c([&] { std::this_thread::sleep_for(60ms); rig.worker->shutdown(); });
+    std::thread c([&] { std::this_thread::sleep_for(60ms); rig.kill_worker_link(); });
     const auto t0 = Clock::now();
     const Status st = do_step(m, false, 1, 1, r, &why);
     c.join();
@@ -417,25 +443,33 @@ void test_with_simulated_link() {
   for (int i = 0; i < 5; ++i) CHECK_ST(do_step(m, false, 1, i, r), Status::Ok);
   CHECK_ST(m.end(), Status::Ok);
   const auto dt = std::chrono::duration_cast<Millis>(Clock::now() - t0);
-  CHECK(dt >= 7 * 4ms - 2ms);                                 // 7 round trips of >= 4 ms each
+  CHECK(dt >= (g_async_worker ? 7 * 2ms : 7 * 4ms) - 2ms);    // 7 round trips; 2 ms per direction on each shimmed side
   rig.join();
   CHECK_ST(rig.worker_status, Status::Ok);
 }
 
 }  // namespace
 
+static void run_suite() {
+  std::printf("   %s\n", "test_lifecycle"); std::fflush(stdout); test_lifecycle();
+  std::printf("   %s\n", "test_rollback"); std::fflush(stdout); test_rollback();
+  std::printf("   %s\n", "test_begin_refused"); std::fflush(stdout); test_begin_refused();
+  std::printf("   %s\n", "test_worker_enforcement"); std::fflush(stdout); test_worker_enforcement();
+  std::printf("   %s\n", "test_cancel_midstep"); std::fflush(stdout); test_cancel_midstep();
+  std::printf("   %s\n", "test_cancel_ignored_by_handler"); std::fflush(stdout); test_cancel_ignored_by_handler();
+  std::printf("   %s\n", "test_cancel_race_stress"); std::fflush(stdout); test_cancel_race_stress();
+  std::printf("   %s\n", "test_step_failure"); std::fflush(stdout); test_step_failure();
+  std::printf("   %s\n", "test_link_failures"); std::fflush(stdout); test_link_failures();
+  std::printf("   %s\n", "test_ping_during_compute"); std::fflush(stdout); test_ping_during_compute();
+  std::printf("   %s\n", "test_with_simulated_link"); std::fflush(stdout); test_with_simulated_link();
+}
+
 int main() {
-  test_lifecycle();
-  test_rollback();
-  test_begin_refused();
-  test_worker_enforcement();
-  test_cancel_midstep();
-  test_cancel_ignored_by_handler();
-  test_cancel_race_stress();
-  test_step_failure();
-  test_link_failures();
-  test_ping_during_compute();
-  test_with_simulated_link();
+  for (const bool async : {false, true}) {
+    g_async_worker = async;
+    std::printf("-- worker: %s\n", async ? "coroutines (AsyncWorkerSession)" : "blocking (WorkerSession)");
+    run_suite();
+  }
   if (failures) { std::fprintf(stderr, "%d failure(s)\n", failures); return 1; }
   std::puts("cluster_session_test: all passed");
   return 0;

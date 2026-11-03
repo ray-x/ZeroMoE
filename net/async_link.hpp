@@ -1,18 +1,20 @@
 // async_link.hpp -- the framed channel as coroutines on a Proactor. Same wire format as ClusterLink (cluster_link.hpp),
 // so an AsyncLink and a blocking ClusterLink interoperate; only the waiting differs.
 //
-// Rules: one coroutine sends and one coroutine receives at a time (a second concurrent send or receive is a
-// programming error and returns Status::Protocol); a deadline covers a whole frame.
+// Rules: sends from several coroutines are serialized (a frame is never interleaved); one coroutine receives at a
+// time (a second concurrent recv() is a programming error and returns Status::Protocol); a deadline covers a whole
+// frame.
 #pragma once
 
 #include "cluster_link.hpp"
+#include "coro_sync.hpp"
 #include "proactor.hpp"
 
 namespace zeromoe::net {
 
 class AsyncLink {
  public:
-  AsyncLink(Proactor &p, TcpSocket sock) : p_(p), sock_(std::move(sock)) {}
+  AsyncLink(Proactor &p, TcpSocket sock) : p_(p), send_mu_(p), sock_(std::move(sock)) {}
   AsyncLink(const AsyncLink &) = delete;
   AsyncLink &operator=(const AsyncLink &) = delete;
   ~AsyncLink() { close(); }
@@ -23,6 +25,8 @@ class AsyncLink {
     sock_.close();
   }
   void shutdown() { sock_.shutdown_both(); }
+  // Ends only the receiving direction: a coroutine parked in recv() wakes with Closed, queued sends still go out.
+  void shutdown_read() { sock_.shutdown_read(); }
   const std::string &last_error() const { return sock_.last_error(); }
   Proactor &proactor() { return p_; }
 
@@ -35,14 +39,19 @@ class AsyncLink {
   }
   // Header is validated before the payload is read or allocated. `out.payload` keeps its capacity across calls.
   Task<Status> recv(Frame &out, Clock::time_point deadline);
+  // The same receive in two steps, so the caller can choose where the payload lands (a pinned slot, no copy). The
+  // header is validated by recv_header; recv_payload then reads exactly `n` bytes.
+  Task<Status> recv_header(Header &out, Clock::time_point deadline);
+  Task<Status> recv_payload(void *dst, std::size_t n, Clock::time_point deadline);
 
  private:
   Task<Status> write_all(const void *a, std::size_t na, const void *b, std::size_t nb, Clock::time_point deadline);
   Task<Status> read_exact(void *data, std::size_t n, Clock::time_point deadline);
 
   Proactor &p_;
+  AsyncMutex send_mu_;
   TcpSocket sock_;
-  bool sending_ = false, receiving_ = false;
+  bool receiving_ = false;
 };
 
 Task<Status> async_accept(Proactor &p, TcpListener &l, TcpSocket &out, Clock::time_point deadline,
