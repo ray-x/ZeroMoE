@@ -5,12 +5,23 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <random>
 #include <thread>
 
 using namespace zeromoe::net;
 using namespace std::chrono_literals;
+
+// Test loops run on either I/O backend: epoll readiness (default) or io_uring completions (g_uring).
+static bool g_uring = false;
+struct TestProactor : Proactor {
+  TestProactor() {
+    if (!g_uring) return;
+    std::string err;
+    if (!enable_uring({}, &err)) { std::fprintf(stderr, "io_uring unavailable: %s\n", err.c_str()); std::exit(77); }
+  }
+};
 
 static int failures = 0;
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); ++failures; } } while (0)
@@ -90,7 +101,7 @@ struct Rig {
       ws = std::make_unique<WorkerSession>(*worker, h, opts);
       th = std::thread([this] { worker_status = ws->serve(&worker_reason); });
     } else {
-      proactor = std::make_unique<Proactor>();
+      proactor = std::make_unique<TestProactor>();
       alink = std::make_unique<AsyncLink>(*proactor, std::move(b));
       AsyncWorkerOptions ao;
       ao.idle_timeout = opts.idle_timeout;
@@ -626,11 +637,14 @@ static void run_suite() {
 }
 
 int main() {
-  for (const bool async : {false, true}) {
-    g_async_worker = async;
-    std::printf("-- worker: %s\n", async ? "coroutines (AsyncWorkerSession)" : "blocking (WorkerSession)");
+  struct Cfg { bool async, uring; const char *name; };
+  for (const Cfg c : {Cfg{false, false, "blocking worker"}, Cfg{true, false, "coroutine worker, epoll"},
+                      Cfg{true, true, "coroutine worker, io_uring"}}) {
+    g_async_worker = c.async;
+    g_uring = c.uring;
+    std::printf("-- worker: %s\n", c.name);
     run_suite();
-    if (async) { std::puts("-- pipelined master (coroutine worker)"); run_pipelined_suite(); }
+    if (c.async) { std::puts("-- pipelined master"); run_pipelined_suite(); }
   }
   if (failures) { std::fprintf(stderr, "%d failure(s)\n", failures); return 1; }
   std::puts("cluster_session_test: all passed");

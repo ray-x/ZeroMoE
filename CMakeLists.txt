@@ -537,7 +537,8 @@ add_library(zeromoe_net STATIC
     net/proactor.cpp
     net/async_link.cpp
     net/async_worker.cpp
-    net/phase_trace.cpp)
+    net/phase_trace.cpp
+    net/uring.cpp)
 target_include_directories(zeromoe_net PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/net)
 target_link_libraries(zeromoe_net PUBLIC Threads::Threads)
 add_executable(cluster_link_test tools/cluster_link_test.cpp)

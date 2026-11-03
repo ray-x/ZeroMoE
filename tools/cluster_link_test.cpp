@@ -7,10 +7,14 @@
 //                                          [--iters 2000] [--warmup 200] [--bulk-mb 256]
 //                                          [--iface eno1] [--busy-poll-us 50] [--csv out.csv]
 //                                          [--sim-latency-us 150 --sim-bandwidth-mbps 940]   (test aid, see below)
+//                                          [--io blocking|epoll|uring] [--sqpoll] [--zc-kb N] [--spin-us N]
+//   --io selects the I/O engine under the framed link: blocking sockets (default), the coroutine Proactor on epoll, or on
+//   io_uring (raw syscalls). The two sides need not match. --sim-* applies to the blocking engine only.
 //
 // Loopback numbers are a floor for the software path; they say nothing about the real cable.
 // --sim-* model a link in software (per direction, applied on both sides if set on both); a run with
 // them is a model check, never a measurement.
+#include "async_link.hpp"
 #include "cluster_link.hpp"
 
 #include <algorithm>
@@ -33,6 +37,9 @@ struct Args {
   std::vector<std::size_t> sizes{16384, 65536, 1u << 20};
   int iters = 2000, warmup = 200, busy_poll_us = 0, bulk_mb = 256, timeout_s = 30;
   LinkSim sim;
+  std::string io = "blocking";
+  bool sqpoll = false;
+  int zc_kb = 0, spin_us = 0;
   bool once = false;
 };
 
@@ -49,6 +56,7 @@ bool parse(int argc, char **argv, Args &a) {
     const std::string k = argv[i];
     auto val = [&]() -> const char * { return i + 1 < argc ? argv[++i] : nullptr; };
     if (k == "--once") { a.once = true; continue; }
+    if (k == "--sqpoll") { a.sqpoll = true; continue; }
     const char *v = val();
     if (!v) return false;
     if (k == "--listen") a.listen = v;
@@ -60,6 +68,9 @@ bool parse(int argc, char **argv, Args &a) {
     else if (k == "--busy-poll-us") a.busy_poll_us = std::atoi(v);
     else if (k == "--bulk-mb") a.bulk_mb = std::atoi(v);
     else if (k == "--timeout-s") a.timeout_s = std::atoi(v);
+    else if (k == "--io") a.io = v;
+    else if (k == "--zc-kb") a.zc_kb = std::atoi(v);
+    else if (k == "--spin-us") a.spin_us = std::atoi(v);
     else if (k == "--sim-latency-us") a.sim.latency_us = static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10));
     else if (k == "--sim-bandwidth-mbps") a.sim.bandwidth_mbps = std::atof(v);
     else if (k == "--sizes") {
@@ -75,7 +86,7 @@ bool parse(int argc, char **argv, Args &a) {
       }
     } else return false;
   }
-  return (a.mode == "server" || a.mode == "client") && a.iters > 0 && a.warmup >= 0 &&
+  return (a.io == "blocking" || a.io == "epoll" || a.io == "uring") && (a.mode == "server" || a.mode == "client") && a.iters > 0 && a.warmup >= 0 &&
          !a.sizes.empty() && a.bulk_mb >= 0 && a.bulk_mb <= 4096;
 }
 
@@ -99,7 +110,7 @@ double pct(const std::vector<double> &sorted, double p) {
   return sorted[i];
 }
 
-int run_server(const Args &a) {
+int run_server_blocking(const Args &a) {
   std::string host, err;
   std::uint16_t port = 0;
   if (!parse_endpoint(a.listen, host, port)) { std::fprintf(stderr, "bad --listen\n"); return 2; }
@@ -133,7 +144,7 @@ int run_server(const Args &a) {
   }
 }
 
-int run_client(const Args &a) {
+int run_client_blocking(const Args &a) {
   std::string host, err;
   std::uint16_t port = 0;
   if (!parse_endpoint(a.peer, host, port)) { std::fprintf(stderr, "bad --peer\n"); return 2; }
@@ -197,6 +208,125 @@ int run_client(const Args &a) {
   std::vector<std::uint8_t> none;
   (void)link.send(MsgType::SessionEnd, 1, ++seq, none, to);
   return 0;
+}
+
+// ---- coroutine engines -----------------------------------------------------------------------------------------------
+
+bool setup_loop(Proactor &p, const Args &a) {
+  p.set_spin(std::chrono::microseconds(a.spin_us));
+  if (a.io != "uring") return true;
+  UringRing::Options o; o.sqpoll = a.sqpoll;
+  std::string err;
+  if (!p.enable_uring(o, &err)) { std::fprintf(stderr, "io_uring unavailable: %s\n", err.c_str()); return false; }
+  std::printf("io engine: io_uring%s%s, spin %d us\n", a.sqpoll ? " +SQPOLL" : "", a.zc_kb ? " +zero-copy" : "", a.spin_us);
+  return true;
+}
+
+Task<void> async_server(Proactor &p, const Args &a, TcpListener &l, int *rc) {
+  TcpSocket s;
+  std::string err;
+  if (co_await async_accept(p, l, s, p.now() + (a.once ? Millis(a.timeout_s * 1000) : Millis(24 * 3600 * 1000)), &err) != Status::Ok) {
+    std::fprintf(stderr, "accept: %s\n", err.c_str()); *rc = 1; co_return;
+  }
+  SocketOptions so; so.busy_poll_us = a.busy_poll_us;
+  s.tune(so);
+  AsyncLink link(p, std::move(s));
+  if (a.zc_kb) link.set_zero_copy_threshold(static_cast<std::size_t>(a.zc_kb) * 1024);
+  Frame f;
+  for (;;) {
+    Status st = co_await link.recv(f, p.now() + Millis(a.timeout_s * 1000));
+    if (st != Status::Ok) { std::fprintf(stderr, "session ended: %s\n", status_name(st)); break; }
+    if (f.header.type == MsgType::SessionEnd) break;
+    if (f.header.type != MsgType::Ping) continue;
+    const bool empty = (f.header.flags & kFlagEmptyReply) != 0;
+    st = co_await link.send(MsgType::Pong, f.header.session, f.header.seq, 0, f.payload.data(),
+                            empty ? 0 : f.payload.size(), nullptr, 0, p.now() + Millis(a.timeout_s * 1000));
+    if (st != Status::Ok) { std::fprintf(stderr, "send: %s\n", status_name(st)); break; }
+  }
+}
+
+Task<void> async_client(Proactor &p, const Args &a, const std::string &host, std::uint16_t port, int *rc) {
+  TcpSocket s;
+  std::string err;
+  if (co_await async_connect(p, host, port, s, p.now() + Millis(a.timeout_s * 1000), &err) != Status::Ok) {
+    std::fprintf(stderr, "connect: %s\n", err.c_str()); *rc = 1; co_return;
+  }
+  SocketOptions so; so.busy_poll_us = a.busy_poll_us;
+  s.tune(so);
+  AsyncLink link(p, std::move(s));
+  if (a.zc_kb) link.set_zero_copy_threshold(static_cast<std::size_t>(a.zc_kb) * 1024);
+  print_iface(a.iface);
+  std::printf("peer %s, %d iters (+%d warmup), io=%s\n", a.peer.c_str(), a.iters, a.warmup, a.io.c_str());
+  std::printf("%10s %10s %10s %10s %10s %10s %12s\n", "bytes", "min_us", "p50_us", "p99_us", "max_us", "mean_us", "MB/s(rt)");
+  std::ofstream csv;
+  if (!a.csv.empty()) { csv.open(a.csv); csv << "bytes,min_us,p50_us,p99_us,max_us,mean_us,mbps_roundtrip\n"; }
+  const Millis to(a.timeout_s * 1000);
+  Frame f;
+  std::uint64_t seq = 0;
+  for (std::size_t bytes : a.sizes) {
+    if (bytes > kMaxPayloadBytes) continue;
+    std::vector<std::uint8_t> payload(bytes);
+    for (std::size_t i = 0; i < bytes; ++i) payload[i] = static_cast<std::uint8_t>(i * 131 + 7);
+    std::vector<double> us;
+    us.reserve(static_cast<std::size_t>(a.iters));
+    for (int i = 0; i < a.warmup + a.iters; ++i) {
+      const auto t0 = Clock::now();
+      Status st = co_await link.send(MsgType::Ping, 1, ++seq, 0, payload.data(), payload.size(), nullptr, 0, p.now() + to);
+      if (st == Status::Ok) st = co_await link.recv(f, p.now() + to);
+      if (st != Status::Ok) { std::fprintf(stderr, "size %zu iter %d: %s\n", bytes, i, status_name(st)); *rc = 1; co_return; }
+      if (f.header.seq != seq || f.payload != payload) { std::fprintf(stderr, "size %zu iter %d: echo mismatch\n", bytes, i); *rc = 1; co_return; }
+      if (i >= a.warmup) us.push_back(std::chrono::duration<double, std::micro>(Clock::now() - t0).count());
+    }
+    std::sort(us.begin(), us.end());
+    const double mean = std::accumulate(us.begin(), us.end(), 0.0) / static_cast<double>(us.size());
+    const double mbps = mean > 0 ? (2.0 * static_cast<double>(bytes)) / mean : 0;
+    std::printf("%10zu %10.1f %10.1f %10.1f %10.1f %10.1f %12.1f\n", bytes, us.front(), pct(us, 0.5), pct(us, 0.99), us.back(), mean, mbps);
+    if (csv) csv << bytes << ',' << us.front() << ',' << pct(us, 0.5) << ',' << pct(us, 0.99) << ',' << us.back() << ',' << mean << ',' << mbps << '\n';
+  }
+  if (a.bulk_mb > 0) {
+    const std::size_t chunk = 4u << 20;
+    std::vector<std::uint8_t> payload(chunk, 0x5A);
+    const int n = std::max(1, a.bulk_mb / 4);
+    const auto t0 = Clock::now();
+    for (int i = 0; i < n; ++i) {
+      Status st = co_await link.send(MsgType::Ping, 1, ++seq, kFlagEmptyReply, payload.data(), payload.size(), nullptr, 0, p.now() + to);
+      if (st == Status::Ok) st = co_await link.recv(f, p.now() + to);
+      if (st != Status::Ok) { std::fprintf(stderr, "bulk: %s\n", status_name(st)); *rc = 1; co_return; }
+    }
+    const double sec = std::chrono::duration<double>(Clock::now() - t0).count();
+    const double mb = static_cast<double>(n) * static_cast<double>(chunk) / 1e6;
+    std::printf("bulk one-way: %.0f MB in %.2f s = %.1f MB/s (%.0f Mb/s)\n", mb, sec, mb / sec, 8 * mb / sec);
+  }
+  std::vector<std::uint8_t> none;
+  (void)co_await link.send(MsgType::SessionEnd, 1, ++seq, none, p.now() + to);
+}
+
+int run_server(const Args &a) {
+  if (a.io == "blocking") return run_server_blocking(a);
+  std::string host, err; std::uint16_t port = 0;
+  if (!parse_endpoint(a.listen, host, port)) { std::fprintf(stderr, "bad --listen\n"); return 2; }
+  TcpListener l;
+  if (l.listen(host, port, &err) != Status::Ok) { std::fprintf(stderr, "listen: %s\n", err.c_str()); return 1; }
+  std::printf("listening on %s:%u\n", host.c_str(), l.bound_port());
+  std::fflush(stdout);
+  int rc = 0;
+  do {
+    Proactor p;
+    if (!setup_loop(p, a)) return 1;
+    p.run_until_complete(async_server(p, a, l, &rc));
+  } while (!a.once && rc == 0);
+  return rc;
+}
+
+int run_client(const Args &a) {
+  if (a.io == "blocking") return run_client_blocking(a);
+  std::string host; std::uint16_t port = 0;
+  if (!parse_endpoint(a.peer, host, port)) { std::fprintf(stderr, "bad --peer\n"); return 2; }
+  Proactor p;
+  if (!setup_loop(p, a)) return 1;
+  int rc = 0;
+  p.run_until_complete(async_client(p, a, host, port, &rc));
+  return rc;
 }
 
 }  // namespace

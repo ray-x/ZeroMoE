@@ -1,6 +1,7 @@
 #include "async_link.hpp"
 
 #include <arpa/inet.h>
+#include <sys/uio.h>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
@@ -14,6 +15,31 @@ Task<Status> AsyncLink::write_all(const void *a, std::size_t na, const void *b, 
                                   Clock::time_point deadline) {
   const auto *pa = static_cast<const std::uint8_t *>(a);
   const auto *pb = static_cast<const std::uint8_t *>(b);
+  if (p_.uring_enabled()) {
+    const bool zc = zc_threshold_ && na + nb >= zc_threshold_ && p_.uring_zero_copy_supported();
+    while (na + nb > 0) {
+      iovec iov[2];
+      int cnt = 0;
+      if (na) iov[cnt++] = {const_cast<std::uint8_t *>(pa), na};
+      if (nb) iov[cnt++] = {const_cast<std::uint8_t *>(pb), nb};
+      msghdr m{};                     // lives in this frame until the kernel is done with it
+      m.msg_iov = iov;
+      m.msg_iovlen = static_cast<std::size_t>(cnt);
+      const auto r = co_await p_.uring_sendmsg(sock_.fd(), &m, MSG_NOSIGNAL, zc, deadline);
+      if (r.st != Status::Ok) co_return r.st;
+      if (r.res >= 0) {
+        std::size_t n = static_cast<std::size_t>(r.res);
+        const std::size_t from_a = n < na ? n : na;
+        pa += from_a; na -= from_a;
+        pb += n - from_a; nb -= n - from_a;
+        continue;
+      }
+      if (r.res == -EAGAIN || r.res == -EINTR) continue;
+      sock_.note_error("send", -r.res);
+      co_return (r.res == -EPIPE || r.res == -ECONNRESET) ? Status::Closed : Status::Io;
+    }
+    co_return Status::Ok;
+  }
   while (na + nb > 0) {
     std::size_t n = 0;
     const auto r = sock_.send_some(pa, na, pb, nb, n);
@@ -36,6 +62,19 @@ Task<Status> AsyncLink::write_all(const void *a, std::size_t na, const void *b, 
 Task<Status> AsyncLink::read_exact(void *data, std::size_t n, Clock::time_point deadline) {
   auto *p = static_cast<std::uint8_t *>(data);
   std::size_t got = 0;
+  if (p_.uring_enabled()) {
+    while (got < n) {
+      // MSG_WAITALL: the kernel keeps reading until the buffer is full, so a whole header or payload is one operation.
+      const auto r = co_await p_.uring_recv(sock_.fd(), p + got, n - got, MSG_WAITALL, deadline);
+      if (r.st != Status::Ok) co_return r.st;
+      if (r.res > 0) { got += static_cast<std::size_t>(r.res); continue; }
+      if (r.res == 0) co_return Status::Closed;
+      if (r.res == -EAGAIN || r.res == -EINTR) continue;
+      sock_.note_error("recv", -r.res);
+      co_return r.res == -ECONNRESET ? Status::Closed : Status::Io;
+    }
+    co_return Status::Ok;
+  }
   while (got < n) {
     std::size_t k = 0;
     const auto r = sock_.recv_some(p + got, n - got, k);

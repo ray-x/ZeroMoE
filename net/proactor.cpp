@@ -33,8 +33,88 @@ Proactor::Proactor() {
 }
 
 Proactor::~Proactor() {
+  if (uring_ && uring_->valid()) {
+    // Operations still in flight point into coroutine frames that may be gone: cancel everything and discard the
+    // completions WITHOUT looking at their user_data, then let the ring close.
+    if (io_uring_sqe *sqe = uring_->get_sqe()) {
+      sqe->opcode = IORING_OP_ASYNC_CANCEL;
+      sqe->cancel_flags = IORING_ASYNC_CANCEL_ANY | IORING_ASYNC_CANCEL_ALL;
+      sqe->fd = -1;
+    }
+    uring_->submit();
+    for (int quiet = 0; quiet < 20; ++quiet) {
+      if (uring_->reap([](std::uint64_t, std::int32_t, std::uint32_t) {})) quiet = 0;
+      else ::usleep(1000);
+    }
+  }
   if (epfd_ >= 0) ::close(epfd_);
   if (evfd_ >= 0) ::close(evfd_);
+}
+
+bool Proactor::enable_uring(const UringRing::Options &o, std::string *error) {
+  auto ring = std::make_unique<UringRing>();
+  if (!ring->init(o, error)) return false;
+  if (!ring->supports(IORING_OP_RECV) || !ring->supports(IORING_OP_SENDMSG) || !ring->supports(IORING_OP_ASYNC_CANCEL)) {
+    if (error) *error = "kernel io_uring lacks RECV/SENDMSG/ASYNC_CANCEL";
+    return false;
+  }
+  epoll_event ev{};
+  ev.events = EPOLLIN;
+  ev.data.fd = ring->fd();
+  if (::epoll_ctl(epfd_, EPOLL_CTL_ADD, ring->fd(), &ev) != 0) {
+    if (error) *error = "cannot add the io_uring fd to epoll";
+    return false;
+  }
+  uring_ = std::move(ring);
+  return true;
+}
+
+void Proactor::uring_submit(UringWait *w) {
+  io_uring_sqe *sqe = uring_->get_sqe();
+  while (!sqe) { uring_->submit(); ++uring_submits_; sqe = uring_->get_sqe(); }
+  w->prep(w, sqe);
+  sqe->user_data = reinterpret_cast<std::uint64_t>(static_cast<Waiter *>(w));
+  ++uring_inflight_;
+  arm_timer(w);          // submission itself is batched: flush_uring() runs once per loop turn
+}
+
+bool Proactor::uring_timeout(Waiter *base) {
+  auto *w = static_cast<UringWait *>(base);
+  Proactor &p = *w->p;
+  p.detach_waiter(w);                 // drop the timer; the op stays in flight until the kernel returns it
+  if (w->notif_wait) return true;     // the bytes are already sent; only the buffer release is pending
+  p.uring_cancel(w);
+  return true;
+}
+
+void Proactor::uring_cancel(UringWait *w) {
+  w->cancelled = true;
+  io_uring_sqe *sqe = uring_->get_sqe();
+  while (!sqe) { uring_->submit(); ++uring_submits_; sqe = uring_->get_sqe(); }
+  sqe->opcode = IORING_OP_ASYNC_CANCEL;
+  sqe->addr = reinterpret_cast<std::uint64_t>(static_cast<Waiter *>(w));
+  sqe->user_data = 0;                  // the cancel's own completion carries no waiter
+}
+
+void Proactor::reap_uring() {
+  if (!uring_) return;
+  uring_->reap([this](std::uint64_t ud, std::int32_t res, std::uint32_t flags) {
+    if (ud == 0) return;                                  // completion of a cancel request
+    auto *w = static_cast<UringWait *>(reinterpret_cast<Waiter *>(ud));
+    if (flags & IORING_CQE_F_NOTIF) {                     // zero-copy: the kernel is done with the buffer
+      --uring_inflight_;
+      complete(w, Status::Ok);
+      return;
+    }
+    w->res = res;
+    if (flags & IORING_CQE_F_MORE) { w->notif_wait = true; return; }   // result now, buffer release later
+    --uring_inflight_;
+    complete(w, w->cancelled && res == -ECANCELED ? Status::Timeout : Status::Ok);
+  });
+}
+
+void Proactor::flush_uring() {
+  if (uring_ && uring_->queued()) { uring_->submit(); ++uring_submits_; }
 }
 
 void Proactor::stop() {
@@ -194,7 +274,11 @@ void Proactor::poll_waiters() {
 void Proactor::fire_timers() {
   if (heap_.empty()) return;
   const auto now = this->now();
-  while (!heap_.empty() && slots_[heap_[0]].at <= now) complete(slots_[heap_[0]].w, Status::Timeout);
+  while (!heap_.empty() && slots_[heap_[0]].at <= now) {
+    Waiter *w = slots_[heap_[0]].w;
+    if (w->on_timeout) w->on_timeout(w);   // must remove its own timer
+    else complete(w, Status::Timeout);
+  }
 }
 
 void Proactor::run_ready() {
@@ -210,9 +294,11 @@ void Proactor::run() {
   while (!stop_.load(std::memory_order_acquire)) {
     ++iterations_;
     drain_posted();
+    reap_uring();
     poll_waiters();
     fire_timers();
     run_ready();
+    flush_uring();   // everything the coroutines queued this turn goes to the kernel in one call
     if (stop_.load(std::memory_order_acquire)) break;
 
     // Busy-poll window: only while a ring waiter exists, so an idle loop never burns a core.
@@ -220,6 +306,7 @@ void Proactor::run() {
       const auto spin_end = Clock::now() + spin_;
       unsigned n = 0;
       while (Clock::now() < spin_end && !stop_.load(std::memory_order_relaxed)) {
+        reap_uring();
         poll_waiters();
         if (!ready_.empty() || has_posted_.load(std::memory_order_relaxed)) break;
         if ((++n & 63u) == 0) {
@@ -259,6 +346,7 @@ void Proactor::run() {
       sleeping_.store(false, std::memory_order_relaxed);
       continue;
     }
+    reap_uring();
     poll_waiters();
     if (!ready_.empty()) { sleeping_.store(false, std::memory_order_relaxed); continue; }
     const int r = ::epoll_wait(epfd_, evs.data(), static_cast<int>(evs.size()), timeout_ms);
