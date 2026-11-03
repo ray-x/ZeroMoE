@@ -53,7 +53,6 @@ Task<Status> AsyncLink::read_exact(void *data, std::size_t n, Clock::time_point 
 Task<Status> AsyncLink::send(MsgType type, std::uint32_t session, std::uint64_t seq, std::uint32_t flags,
                              const void *a, std::size_t na, const void *b, std::size_t nb,
                              Clock::time_point deadline) {
-  if (sending_) co_return Status::Protocol;
   Header h;
   h.type = type;
   h.flags = flags;
@@ -63,7 +62,7 @@ Task<Status> AsyncLink::send(MsgType type, std::uint32_t session, std::uint64_t 
   if (h.payload_len > kMaxPayloadBytes) co_return Status::TooLarge;
   std::uint8_t hdr[kHeaderSize];
   encode_header(h, hdr);
-  sending_ = true;
+  co_await send_mu_.lock();
   Status st;
   if (na == 0) {
     st = co_await write_all(hdr, kHeaderSize, b, nb, deadline);
@@ -71,8 +70,20 @@ Task<Status> AsyncLink::send(MsgType type, std::uint32_t session, std::uint64_t 
     st = co_await write_all(hdr, kHeaderSize, a, na, deadline);
     if (st == Status::Ok && nb) st = co_await write_all(b, nb, nullptr, 0, deadline);
   }
-  sending_ = false;
+  send_mu_.unlock();
   co_return st;
+}
+
+Task<Status> AsyncLink::recv_header(Header &out, Clock::time_point deadline) {
+  std::uint8_t hdr[kHeaderSize];
+  Status st = co_await read_exact(hdr, kHeaderSize, deadline);
+  if (st == Status::Ok) st = decode_header(hdr, out);
+  co_return st;
+}
+
+Task<Status> AsyncLink::recv_payload(void *dst, std::size_t n, Clock::time_point deadline) {
+  if (n == 0) co_return Status::Ok;
+  co_return co_await read_exact(dst, n, deadline);
 }
 
 Task<Status> AsyncLink::recv(Frame &out, Clock::time_point deadline) {

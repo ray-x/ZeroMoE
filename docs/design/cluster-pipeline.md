@@ -257,10 +257,23 @@ bridge is the ring: the coroutine awaits a ring descriptor, the engine thread pu
   from other threads; clean under ASan/UBSan and TSan. `cluster_alloc` now also drives a coroutine ping-pong
   (client, server and proactor on one loop): **0 allocations over 5000 steps** (frames pooled, timers removed from
   the heap when a wait completes, so it does not grow).
-  Remaining for B: reimplement `WorkerSession`/`MasterSession` as coroutines on `AsyncLink` with the
-  engine-thread ring bridge (the existing `cluster_session` tests are the acceptance suite and must pass
-  unchanged), a deterministic test executor (virtual clock) for protocol tests without sockets, and a per-phase
-  timestamp ring.
+  **Slice 2 (worker as coroutines, done):** `net/async_worker.*` (`AsyncWorkerSession`) and `net/coro_sync.hpp`
+  (`AsyncMutex`, `AsyncEvent`). Same protocol, same `WorkerHandler`, same enforcement rules as the blocking
+  `WorkerSession`, built as the Half-Sync/Half-Async split: a `reader()` coroutine (frames in, checks, commands out)
+  and a `completer()` coroutine (completions in, RESULT/ACK/ERROR out) on the net thread, and `engine_loop()` on the
+  engine thread, joined by two SPSC rings. Step payloads are received straight into a pool of slots (no copy); the
+  session state is plain data because both coroutines share one thread; `cancel` is the single atomic. The whole
+  `cluster_session` suite (lifecycle, rollback, begin refusal, worker-side enforcement, cancel mid-step, cancel
+  ignored by the handler, the 300-iteration cancel/complete race, handler failure, link failures, idle timeout,
+  PING during a step, simulated link) now runs against **both** worker implementations and passes under
+  ASan/UBSan and TSan. Bug found by the suite: a session finished by the completer (handler failure) left the
+  reader parked in recv; `finish()` now shuts down the read side to wake it.
+  Known limits: results are encoded into a ring of 4 buffers on the engine thread (the `WorkerHandler`
+  interface still uses vector-based `StepView`/`ResultPayload`, so the handler path allocates; an in-place handler
+  interface is the next DoD step), one step may be in flight (pipelined prefill needs a window), and the master
+  side stays the blocking `MasterSession`, which is the right sync half for a single engine thread.
+  Remaining for B: a pipelined master (several steps in flight for chunked prefill), a deterministic test
+  executor (virtual clock), and a per-phase timestamp ring.
 * **C:** raw io_uring backend, built on the ring wrapper in `memory/io_uring_backend.hpp` (extract the shared
   ring setup/submit/complete code rather than writing a second one; that file serves NVMe expert reads and
   is currently one ring per worker thread, not thread-safe) (`SEND_ZC`, registered buffers, optional SQPOLL), enabled only if phase-3
