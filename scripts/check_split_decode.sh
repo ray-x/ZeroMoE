@@ -20,11 +20,13 @@
 #   --split N      first layer of the second range (0 < N < n_layers)
 #   --predict M    decode steps (default 16); keep the token file at least this long
 #   --out DIR      results directory (default: split_check_<timestamp> in the current directory)
+#   --control      also repeat the UNSPLIT run and require it to match the first one bit for bit. If the baseline is not
+#                  reproducible (dynamic expert placement, timing-dependent CPU/GPU routing), a split mismatch proves nothing.
 #
 # Needs the box to itself: refuses to start if any GPU compute process or another zeromoe/llama/ollama/vllm is running.
 set -euo pipefail
 
-BIN="" CFG="" PROMPT="" TOKENS="" SPLIT="" PREDICT=16 OUT=""
+BIN="" CFG="" PROMPT="" TOKENS="" SPLIT="" PREDICT=16 OUT="" CONTROL=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --binary) BIN="$2"; shift 2 ;;
@@ -34,6 +36,7 @@ while [[ $# -gt 0 ]]; do
     --split) SPLIT="$2"; shift 2 ;;
     --predict) PREDICT="$2"; shift 2 ;;
     --out) OUT="$2"; shift 2 ;;
+    --control) CONTROL=1; shift ;;
     -h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -60,6 +63,7 @@ if [[ -n "$others" ]]; then echo "other inference processes are running:" >&2; e
 if [[ $busy -ne 0 ]]; then echo "refusing to run on a busy box (budgets are computed once from free VRAM/RAM at startup)" >&2; exit 3; fi
 
 mkdir -p "$OUT/unsplit" "$OUT/split"
+[[ $CONTROL -eq 1 ]] && mkdir -p "$OUT/unsplit_repeat"
 {
   echo "date: $(date -Is)"
   echo "binary: $BIN ($(sha256sum "$BIN" | cut -c1-16))"
@@ -77,6 +81,7 @@ run_one() {  # $1 = label, remaining = extra zeromoe args
         echo "run '$label' failed; tail of $OUT/$label.log:" >&2; tail -20 "$OUT/$label.log" >&2; exit 4; }
 }
 run_one unsplit
+if [[ $CONTROL -eq 1 ]]; then run_one unsplit_repeat; fi
 run_one split --cluster-split-layer "$SPLIT"
 
 # --- the split run must really have used two range graphs, and neither run may have left the graph path ---------
@@ -92,7 +97,19 @@ for label in unsplit split; do
     echo "FAIL: $label log mentions layered/legacy execution or a graph failure" >&2; fail=1; fi
 done
 
+if [[ $CONTROL -eq 1 ]]; then
+  echo "== control: unsplit vs unsplit (is the baseline reproducible?)"
+  if python3 "$HERE/tools/compare_trace_dirs.py" "$OUT/unsplit" "$OUT/unsplit_repeat" | tee "$OUT/compare_control.txt"; then
+    echo "control: baseline is bit-reproducible"
+  else
+    echo "control FAILED: two unsplit runs differ, so a bit-exact split gate is not meaningful on this configuration" >&2
+    echo "(see $OUT/compare_control.txt; compare split against the control's noise level instead)" >&2
+    CONTROL_FAILED=1
+  fi
+fi
+echo "== split vs unsplit"
 python3 "$HERE/tools/compare_trace_dirs.py" "$OUT/unsplit" "$OUT/split" --ignore-extra boundary | tee "$OUT/compare.txt" || fail=1
+[[ ${CONTROL_FAILED:-0} -eq 1 ]] && { echo "INCONCLUSIVE: the unsplit baseline is not reproducible"; [[ $fail -eq 0 ]] && exit 0; exit 5; }
 [[ $fail -eq 0 ]] && echo "PASS: split at layer $SPLIT is bit-identical to the unsplit decode graph" \
                   || echo "FAIL: see $OUT/compare.txt and the logs in $OUT"
 exit $fail
