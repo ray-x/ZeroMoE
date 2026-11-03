@@ -478,6 +478,7 @@ public:
     bool qwen4exp_option_b_right_size_top_n = false;
     int qwen4exp_option_b_global_top_k = 0;
     int prefill_batch_tokens = 0; // EngineConfig::prefill_batch_tokens (0 = family default)
+    int cluster_split_layer = 0;  // EngineConfig::cluster_split_layer (0 = unsplit decode graph)
     bool capture_prefill_usage = false; // derived from prefill_pin_file and freeze_usage_stats
     int omp_max_threads = 0; // EngineConfig::omp_max_threads; set by -t/--threads
   bool ignore_eos = false; // continue generation past EOS/stop tokens

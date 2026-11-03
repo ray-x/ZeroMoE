@@ -261,6 +261,7 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
   engine.qwen4exp_option_b_global_top_k =
       config.qwen4exp_option_b_global_top_k;
   engine.prefill_batch_tokens = config.prefill_batch_tokens;
+  engine.cluster_split_layer = config.cluster_split_layer;
   engine.capture_prefill_usage =
       !config.prefill_pin_file.empty() && !config.freeze_usage_stats;
   engine.ignore_eos = config.ignore_eos;
