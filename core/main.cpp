@@ -260,6 +260,7 @@ void print_usage(bool all = false) {
          "4096)\n"
       << "  -n, --predict <N>  Maximum new tokens to generate per response "
          "(default: 1024)\n"
+      << "  --cluster-split-layer <N> DeepSeek-V4.1 decode: run layers [0,N) and [N,end) as two graphs (split check)\n"
       << "  -ub, --ubatch-size <N>  Physical maximum prefill graph batch\n"
       << "  -t, --threads <N>  CPU thread limit (default: auto)\n"
         << " --ignore-eos Continue generation through EOS/stop tokens\n"
@@ -452,6 +453,7 @@ int deepseek_trace_pos_cli = -1;
   int max_ctx = 4096;
   int max_new_tokens = 1024;
 int ubatch_size_cli = -1;
+int cluster_split_layer_cli = 0;
   int gpu_id = 0;
   int threads_cli = -1;
   bool ignore_eos_cli = false;
@@ -555,6 +557,20 @@ int ubatch_size_cli = -1;
       }
     } else if (arg == "--ubatch-size" || arg == "-ub") {
       std::cerr << "Error: --ubatch-size requires a value\n";
+      return 1;
+    } else if (arg == "--cluster-split-layer" && i + 1 < argc) {
+      try {
+        size_t end = 0;
+        const std::string value = argv[++i];
+        cluster_split_layer_cli = std::stoi(value, &end);
+        if (end != value.size() || cluster_split_layer_cli <= 0)
+          throw std::invalid_argument("cluster-split-layer");
+      } catch (const std::exception &) {
+        std::cerr << "Error: --cluster-split-layer must be a positive integer\n";
+        return 1;
+      }
+    } else if (arg == "--cluster-split-layer") {
+      std::cerr << "Error: --cluster-split-layer requires a value\n";
       return 1;
     } else if (arg == "--main-gpu" && i + 1 < argc) {
       gpu_id = std::stoi(argv[++i]);
@@ -839,6 +855,8 @@ int ubatch_size_cli = -1;
     config.max_new_tokens = max_new_tokens;
   if (ubatch_size_cli > 0)
     config.prefill_batch_tokens = ubatch_size_cli;
+  if (cluster_split_layer_cli > 0)
+    config.cluster_split_layer = cluster_split_layer_cli;
   if (ignore_eos_cli)
     config.ignore_eos = true;
   if (threads_cli > 0)

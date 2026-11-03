@@ -322,13 +322,13 @@ number in `configs/bench/perf-baselines.md` once measured.
 ## 9. Configuration
 
 ```toml
-[cluster]
-role = "master"            # or "worker"
-peer = "10.0.0.2:7600"     # loopback dev: "127.0.0.1:7600"; worker: listen = same
-split_layer = 24
-boundary_dtype = "f32"
-result_mode = "topk"       # topk | argmax
-topk = 64
+cluster_split_layer = 24    # implemented (phase 2): in-process split check; 0 = off
+# Planned for phase 3 (flat root keys, before the first [[gpus]] table, like every other engine key):
+# cluster_role = "master"            # or "worker"
+# cluster_peer = "10.0.0.2:7600"     # loopback dev: "127.0.0.1:7600"; worker: cluster_listen = same
+# cluster_boundary_dtype = "f32"
+# cluster_result_mode = "topk"       # topk | argmax
+# cluster_topk = 64
 ```
 
 Root keys go before the first `[[gpus]]` table. Each node has its own config, model path,
@@ -368,9 +368,26 @@ cache sizing and GPU list; the handshake checks only the model identity and spli
    Loopback reference (2026-11-03, this host, 16 KB echo): p50 18.8 us, p99 33.7 us.
 1. **Protocol + loopback.** Framing, handshake, session lifecycle, timeouts; mock worker; unit
    tests.
-2. **Layer-range adapter.** Single process, two engine instances splitting DeepSeek V4.1 at `K`
-   in memory (no network): prove bitwise equality with single node (gate 2). This isolates split
-   correctness from transport.
+2. **Layer-range decode graph, split check in one engine** (decided 2026-11-03; the original "two engine
+   instances in one process" needs the decode graph de-singletoned and layer-range-aware startup, and the
+   host cannot hold two instances anyway). Implemented, compile-checked, **not yet run on hardware** (the
+   GPUs were busy with another agent's benchmark):
+   * `models/deepseek/ggml_deepseek_v41_graph_decode.cpp`: `DecodeGraph` has `[layer_lo, layer_hi)`. A range
+     that does not end at the last layer exports `final_streams` + the last FFN pre-gate instead of building
+     the collapse and head. Split-mode graphs live in `range_graphs` next to the production `decode`; the
+     shared cache-MoE site table is not reset when a second range is built. Public entry points:
+     `deepseek_v41_decode_range_prepare/run` (explicit buffers, `DsvRangeIO`) and
+     `deepseek_v41_split_decode_prepare/run`, which compose the two ranges exactly like the unsplit run and
+     leave the same end-of-token engine state (`hc_stream_buf`, `hc_pending_pre_mix`).
+   * Switch: `cluster_split_layer = N` (root TOML key) or `--cluster-split-layer N`; `DeepSeekV41GraphModel`
+     routes decode through the split pair when set. Default 0 = unchanged production path.
+   * Gate: `scripts/check_split_decode.sh` runs the same prompt with forced tokens unsplit and split,
+     with `--trace-dir`, and `tools/compare_trace_dirs.py` requires every traced tensor (per-layer input,
+     hc-ffn-pre, route ids/weights, moe-out, final hidden) to be bit-identical, reporting the first
+     difference in computation order. `tests/test_compare_trace_dirs.py` covers the comparator.
+   * Not covered by this step: prefill still runs unsplit (so both ranges share one prefilled state); range
+     startup (loading/preloading only `[lo,hi)`), the prefetch "router pilot" of the last layer in a range
+     reaching into the other node's layers, and MTP.
 3. **Two nodes on loopback, decode, batch 1.** Correctness, lifecycle, fault injection and
    phase timings (with the latency shim for shape only). **Deferred until a second host exists:**
    the real-link phase timings and the comparison with the phase-0 prediction.
