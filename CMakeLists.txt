@@ -511,6 +511,7 @@ set(ZEROMOE_GGML_SRC_DIR "${ZEROMOE_GGML_ROOT}/src")
 # them (checked by layout_map.py).
 set(ZEROMOE_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/core
+    ${CMAKE_CURRENT_SOURCE_DIR}/net
     ${CMAKE_CURRENT_SOURCE_DIR}/memory
     ${CMAKE_CURRENT_SOURCE_DIR}/models/base
     ${CMAKE_CURRENT_SOURCE_DIR}/models/graph
@@ -523,6 +524,21 @@ set(ZEROMOE_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/backends/ggml
     ${CMAKE_CURRENT_SOURCE_DIR}/backends/exl3)
 include_directories(${ZEROMOE_INCLUDE_DIRS})
+
+# ---------------------------------------------------------------------------
+# net/: two-node pipeline cluster transport (docs/design/cluster-pipeline.md).
+# Host-only (POSIX sockets, no CUDA/ggml), so it builds and tests on any Linux host.
+# ---------------------------------------------------------------------------
+add_library(zeromoe_net STATIC
+    net/cluster_protocol.cpp
+    net/tcp_socket.cpp
+    net/cluster_link.cpp)
+target_include_directories(zeromoe_net PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/net)
+target_link_libraries(zeromoe_net PUBLIC Threads::Threads)
+add_executable(cluster_net_test tests/test_cluster_net.cpp)
+target_link_libraries(cluster_net_test PRIVATE zeromoe_net)
+add_test(NAME cluster_net COMMAND cluster_net_test)
+set_tests_properties(cluster_net PROPERTIES TIMEOUT 120 LABELS "cluster loopback")
 
 # ---------------------------------------------------------------------------
 # Full engine build (Linux + CUDA Toolkit)

@@ -177,13 +177,18 @@ cache sizing and GPU list; the handshake checks only the model identity and spli
 
 ## 10. Code layout (proposed)
 
-* `cluster/` : `protocol.hpp` (framing, message types), `transport.hpp/.cpp` (blocking TCP,
-  busy-poll), `cluster_session.hpp/.cpp` (handshake, session, rollback), `boundary_buffer.hpp`
-  (pinned double buffers).
+* `net/` (host-only, POSIX sockets, no CUDA/ggml/logger; on the include path):
+  `cluster_protocol.{hpp,cpp}` (frame header, message codecs, HELLO compatibility check),
+  `tcp_socket.{hpp,cpp}` (deadline-based send/recv, listener, connect-with-retry),
+  `cluster_link.{hpp,cpp}` (framed channel, master/worker handshake). Built as the
+  `zeromoe_net` static library. Still to come: session lifecycle with rollback/cancel,
+  pinned double buffers (`boundary_buffer.hpp`, needs CUDA so it will live with the engine
+  glue), the latency shim and the link-test tool.
 * `models/graph/`: layer-range support in the `FullGraphModel` interface
   (`lo`, `hi`, `has_embedding`, `has_head`); DeepSeek V4.1 adapter is the first user.
 * `core/`: master and worker entry points on the generation loop; worker has no API server.
-* `tests/native/`: protocol framing tests, loopback mock-worker test, partial read/write tests.
+* `tests/test_cluster_net.cpp` (CTest `cluster_net`): codecs, framing, loopback mock worker,
+  partial transfers, fault injection. Host-only, runs in under a second.
 
 ## 11. Phases
 
