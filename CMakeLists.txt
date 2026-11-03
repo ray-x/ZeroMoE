@@ -536,7 +536,8 @@ add_library(zeromoe_net STATIC
     net/cluster_session.cpp
     net/proactor.cpp
     net/async_link.cpp
-    net/async_worker.cpp)
+    net/async_worker.cpp
+    net/phase_trace.cpp)
 target_include_directories(zeromoe_net PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/net)
 target_link_libraries(zeromoe_net PUBLIC Threads::Threads)
 add_executable(cluster_link_test tools/cluster_link_test.cpp)
@@ -558,6 +559,14 @@ add_executable(cluster_coro_test tests/test_cluster_coro.cpp)
 target_link_libraries(cluster_coro_test PRIVATE zeromoe_net)
 add_test(NAME cluster_coro COMMAND cluster_coro_test)
 set_tests_properties(cluster_coro PROPERTIES TIMEOUT 180 LABELS "cluster loopback")
+add_executable(cluster_virtual_test tests/test_cluster_virtual.cpp)
+target_link_libraries(cluster_virtual_test PRIVATE zeromoe_net)
+add_test(NAME cluster_virtual COMMAND cluster_virtual_test)
+set_tests_properties(cluster_virtual PROPERTIES TIMEOUT 120 LABELS "cluster loopback")
+add_executable(cluster_phase_test tests/test_cluster_phase.cpp)
+target_link_libraries(cluster_phase_test PRIVATE zeromoe_net)
+add_test(NAME cluster_phase COMMAND cluster_phase_test)
+set_tests_properties(cluster_phase PROPERTIES TIMEOUT 120 LABELS "cluster loopback")
 add_executable(cluster_session_test tests/test_cluster_session.cpp)
 target_link_libraries(cluster_session_test PRIVATE zeromoe_net)
 add_test(NAME cluster_session COMMAND cluster_session_test)

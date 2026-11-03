@@ -42,6 +42,21 @@ class Proactor {
   // exist (0 = never spin).
   void run();
   void set_spin(std::chrono::microseconds spin) { spin_ = spin; }
+
+  // Time source for every deadline and timer on this loop. Code that computes deadlines for coroutines on this loop must
+  // use now() (not Clock::now()) so that virtual time works.
+  Clock::time_point now() const { return virtual_ ? vnow_ : Clock::now(); }
+  // Virtual time (tests): the clock only moves when the loop has nothing to do, and then jumps straight to the earliest
+  // timer. A 60 s timeout costs microseconds of real time and the order of events is deterministic. Rules: call
+  // before run(); the scenario must live on the loop thread (peers as coroutines, or sockets written synchronously by the
+  // test). If another thread is computing a reply, the loop cannot know and will jump past its deadline.
+  void use_virtual_time() { virtual_ = true; vnow_ = Clock::now(); }
+  bool virtual_time() const { return virtual_; }
+  void advance_virtual(Millis d) { vnow_ += d; }
+  // Work another thread owes this loop (e.g. a command handed to the engine thread whose completion will be posted).
+  // Virtual time never jumps while any is outstanding, so a reply that is only slow in real time cannot miss a deadline.
+  void external_begin() { external_.fetch_add(1, std::memory_order_acq_rel); }
+  void external_end() { external_.fetch_sub(1, std::memory_order_acq_rel); }
   void stop();              // thread-safe
   void wake();              // thread-safe; cheap when the loop is running
   void post(std::coroutine_handle<> h);  // thread-safe; resumes h on the loop thread
@@ -76,7 +91,7 @@ class Proactor {
     Status await_resume() const noexcept { return st; }
   };
   struct SleepWait : Waiter {
-    bool await_ready() const noexcept { return deadline <= Clock::now(); }
+    bool await_ready() const noexcept { return deadline <= p->now(); }
     void await_suspend(std::coroutine_handle<> c) { h = c; p->arm_timer_only(this); }
     Status await_resume() const noexcept { return Status::Ok; }
   };
@@ -95,7 +110,7 @@ class Proactor {
   SleepWait sleep_until(Clock::time_point tp) {
     SleepWait w; w.p = this; w.deadline = tp; return w;
   }
-  SleepWait sleep_for(Millis d) { return sleep_until(Clock::now() + d); }
+  SleepWait sleep_for(Millis d) { return sleep_until(now() + d); }
   template <class T, std::size_t N>
   PopWait<T, N> pop(SpscRing<T, N> &ring, T &out, Clock::time_point deadline = Clock::time_point::max()) {
     PopWait<T, N> w;
@@ -140,6 +155,9 @@ class Proactor {
   void run_ready();
 
   int epfd_ = -1, evfd_ = -1;
+  std::atomic<int> external_{0};
+  bool virtual_ = false;
+  Clock::time_point vnow_{};
   std::atomic<bool> stop_{false};
   std::atomic<bool> has_posted_{false};
   std::atomic<bool> sleeping_{false};

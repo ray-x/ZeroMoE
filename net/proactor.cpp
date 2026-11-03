@@ -193,7 +193,7 @@ void Proactor::poll_waiters() {
 
 void Proactor::fire_timers() {
   if (heap_.empty()) return;
-  const auto now = Clock::now();
+  const auto now = this->now();
   while (!heap_.empty() && slots_[heap_[0]].at <= now) complete(slots_[heap_[0]].w, Status::Timeout);
 }
 
@@ -247,7 +247,9 @@ void Proactor::run() {
 
     // Sleep. Announce it, then re-check everything a producer could have changed before we announced.
     int timeout_ms = -1;
-    if (!heap_.empty()) {
+    if (virtual_) {
+      timeout_ms = heap_.empty() ? -1 : (external_.load(std::memory_order_acquire) > 0 ? 1 : 0);
+    } else if (!heap_.empty()) {
       const auto delta = std::chrono::duration_cast<std::chrono::microseconds>(slots_[heap_[0]].at - Clock::now());
       timeout_ms = delta.count() <= 0 ? 0 : static_cast<int>((delta.count() + 999) / 1000);
     }
@@ -262,6 +264,7 @@ void Proactor::run() {
     const int r = ::epoll_wait(epfd_, evs.data(), static_cast<int>(evs.size()), timeout_ms);
     ++epoll_waits_;
     sleeping_.store(false, std::memory_order_relaxed);
+    if (virtual_ && r == 0 && !heap_.empty() && external_.load(std::memory_order_acquire) == 0) vnow_ = std::max(vnow_, slots_[heap_[0]].at);
     for (int i = 0; i < r; ++i) {
       const int fd = evs[static_cast<std::size_t>(i)].data.fd;
       if (fd == evfd_) { std::uint64_t v; (void)!::read(evfd_, &v, sizeof(v)); continue; }

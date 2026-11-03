@@ -41,6 +41,10 @@ class AsyncWorkerSession {
   // Engine thread. Runs the handler for the commands run() hands over; returns once the session is over.
   void engine_loop();
 
+  // Optional timestamps; each ring has exactly one writer: `net` is written by the net thread (step received, result
+  // sent), `engine` by the engine thread (handler begin/end).
+  void set_trace(PhaseRing *net, PhaseRing *engine) { trace_net_ = net; trace_engine_ = engine; }
+
   std::uint32_t position() const { return position_.load(std::memory_order_relaxed); }
   // Steps the master may have in flight (each holds one of the 4 payload slots until the engine has used it).
   static constexpr unsigned kWindow = 3;
@@ -86,9 +90,12 @@ class AsyncWorkerSession {
   SlotChannel<4> slots_;
   SpscRing<Cmd, 16> to_engine_;
   SpscRing<Done, 16> from_engine_;
-  std::array<std::vector<std::uint8_t>, kResultBufs> result_bufs_;  // written by the engine thread, sent by the net thread
+  struct ResultSlot { std::array<std::uint8_t, result_size(ResultMode::TopK, ResultBuf::kMaxEntries, 1, ResultBuf::kMaxCarry)> bytes; std::size_t len = 0; };
+  std::array<ResultSlot, kResultBufs> result_bufs_;   // written by the engine thread, sent by the net thread
+  ResultBuf result_scratch_;                          // the handler's in-place answer (engine thread only)
   std::atomic<bool> cancel_{false};
   AsyncEvent completer_done_;
+  PhaseRing *trace_net_ = nullptr, *trace_engine_ = nullptr;
 
   // net-thread session state
   bool active_ = false, begin_inflight_ = false, control_inflight_ = false;

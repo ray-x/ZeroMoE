@@ -279,10 +279,32 @@ bridge is the ring: the coroutine awaits a ring descriptor, the engine thread pu
   pipelined 193 ms), cancel with three steps outstanding (2 flushed, handler run once), and a 200-round randomized
   submit/cancel race that checks master and handler positions agree after every round; clean under ASan/UBSan and
   TSan, 5 repeat runs without a flake. The blocking `WorkerSession` still runs one step at a time.
-  Known limits: results are encoded into a ring of 4 buffers on the engine thread and the `WorkerHandler`
-  interface still uses vector-based `StepView`/`ResultPayload` (the handler path allocates; an in-place interface is
-  the next DoD step); `MasterSession` is blocking (the sync half for the engine thread).
-  Remaining for B: a deterministic test executor (virtual clock), and a per-phase timestamp ring.
+  **Slice 4 (virtual time, in-place handler, phase trace; done):**
+  * *Virtual clock* (`Proactor::use_virtual_time()`, `now()`): the clock moves only when the loop is idle and then jumps
+    to the earliest timer, so a 10-minute timeout costs microseconds and event order is deterministic. All deadlines in
+    the coroutine code come from `Proactor::now()`. Work owed by another thread (a command handed to the engine thread)
+    is counted (`external_begin/end`, balanced by the worker session) and virtual time never jumps while any is
+    outstanding, so a reply that is merely slow in real time cannot miss a deadline. `cluster_virtual`: ten virtual
+    minutes of sleepers, a 30 s readiness deadline, a peer dribbling one byte per virtual second (the frame deadline
+    covers the whole frame: 30 s times out, 120 s succeeds), and the coroutine worker's 10-minute idle timeout firing at
+    exactly 600000.0 virtual ms with the engine thread really running; all in well under 2 s of real time.
+    Rule: a virtual-time scenario must live on the loop thread apart from counted engine work.
+  * *In-place handler:* `WorkerHandler::step_in_place(kind, StepRef, cancel, ResultBuf&, error)` takes the step as a view
+    into the receive slot and writes the answer into a session-owned `ResultBuf` (bounded ids/logits/carry arrays); the
+    worker encodes it into a fixed result slot. The default adapts to the old `step()` (and allocates); a real handler
+    overrides it. `cluster_alloc` now runs the **full stack** (blocking `MasterSession` or pipelined master, coroutine
+    worker, engine thread, in-place handler, tracing on): **0 allocations over 5000 steps** across the master, net and
+    engine threads. This also required `MasterSession::collect()` to reuse its receive frame.
+  * *Phase trace* (`net/phase_trace.*`): `PhaseRing` is a preallocated single-writer ring of 24-byte events (one per
+    thread, shared-nothing), recording is a clock read plus stores. Master records submit / sent / result-received /
+    cancelled; the worker's net thread records step-received / result-sent and its engine thread handler begin / end.
+    `merge_rings`, `phase_duration`, `phase_report` and `write_phase_csv` summarize offline. Timestamps are per host: on
+    one host (loopback) master and worker events can be compared, across hosts only the worker's own durations
+    (RESULT `us_*`) are meaningful. First loopback read-out (5 ms handler, 16 KB-class steps): handler 5.16 ms, step
+    total 5.35 ms, **engine end to result on the wire p50 105 us**: the engine-thread to net-thread wake-up costs about
+    100 us, which a spin window on the net thread would remove (candidate for the real-link tuning pass).
+  Remaining for stage B: none. Stage C (io_uring backend) stays gated on real-link timings; stage D (engine glue: pinned
+  slots, CUDA-event-gated publish, a `WorkerHandler` for the DeepSeek V4.1 layer range) needs the GPU.
 * **C:** raw io_uring backend, built on the ring wrapper in `memory/io_uring_backend.hpp` (extract the shared
   ring setup/submit/complete code rather than writing a second one; that file serves NVMe expert reads and
   is currently one ring per worker thread, not thread-safe) (`SEND_ZC`, registered buffers, optional SQPOLL), enabled only if phase-3
@@ -374,7 +396,7 @@ cache sizing and GPU list; the handshake checks only the model identity and spli
   `cluster_link.{hpp,cpp}` (framed channel, master/worker handshake, thread-safe send, the
   latency shim `LinkSim`), `cluster_session.{hpp,cpp}` (`MasterSession`, `WorkerSession`,
   `WorkerHandler` interface the engine implements), `spsc_ring.hpp` and `slot_channel.hpp`
-  (header-only shared-nothing hand-off primitives), `coro.hpp`, `proactor.*`, `async_link.*` (coroutine layer). Built as the `zeromoe_net` static library.
+  (header-only shared-nothing hand-off primitives), `coro.hpp`, `coro_sync.hpp`, `proactor.*`, `async_link.*`, `async_worker.*` (coroutine layer), `phase_trace.*` (timestamp ring). Built as the `zeromoe_net` static library.
   Still to come: pinned double buffers (`boundary_buffer.hpp`, needs CUDA so it will live with the
   engine glue) and the engine-side `WorkerHandler`/master driver.
 * `models/graph/`: layer-range support in the `FullGraphModel` interface

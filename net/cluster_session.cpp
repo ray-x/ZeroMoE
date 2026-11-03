@@ -1,6 +1,35 @@
 #include "cluster_session.hpp"
 
+#include <algorithm>
+
 namespace zeromoe::net {
+
+StepOutcome WorkerHandler::step_in_place(MsgType kind, const StepRef &ref, const std::atomic<bool> &cancel,
+                                         ResultBuf &out, std::string &error) {
+  StepView view;
+  view.pos_base = ref.pos_base;
+  view.n_tokens = ref.n_tokens;
+  view.token_ids.resize(ref.n_tokens);
+  for (std::uint32_t i = 0; i < ref.n_tokens; ++i) view.token_ids[i] = ref.token(i);
+  view.boundary = ref.boundary; view.boundary_bytes = ref.boundary_bytes;
+  view.carry = ref.carry; view.carry_bytes = ref.carry_bytes;
+  ResultPayload r;
+  const StepOutcome oc = step(kind, view, cancel, r, error);
+  if (oc != StepOutcome::Ok) return oc;
+  const std::size_t entries = static_cast<std::size_t>(r.n_tokens) * r.k;
+  if (entries > ResultBuf::kMaxEntries || r.carry.size() > ResultBuf::kMaxCarry || r.ids.size() != entries ||
+      (r.mode == ResultMode::TopK && r.logits.size() != entries)) {
+    error = "step answer does not fit a ResultBuf";
+    return StepOutcome::Failed;
+  }
+  out.mode = r.mode; out.n_tokens = r.n_tokens; out.k = r.k;
+  out.us_h2d = r.us_h2d; out.us_compute = r.us_compute; out.us_head = r.us_head;
+  std::copy(r.ids.begin(), r.ids.end(), out.ids);
+  if (r.mode == ResultMode::TopK) std::copy(r.logits.begin(), r.logits.end(), out.logits);
+  out.carry_bytes = static_cast<std::uint32_t>(r.carry.size());
+  std::copy(r.carry.begin(), r.carry.end(), out.carry);
+  return StepOutcome::Ok;
+}
 
 // =================================================================================================
 // WorkerSession
@@ -245,6 +274,7 @@ Status MasterSession::submit(bool prefill, const std::int32_t *tokens, std::uint
   std::lock_guard<std::mutex> g(mu_);
   if (count_ >= kWindow) { if (reason) *reason = "window full"; return Status::Protocol; }
   const std::uint64_t seq = ++seq_;
+  if (trace_) trace_->record(Phase::MasterSubmit, seq, id_);
   // A stack buffer for small prefixes keeps the decode path free of heap use.
   std::uint8_t small[512];
   std::vector<std::uint8_t> big;
@@ -259,6 +289,7 @@ Status MasterSession::submit(bool prefill, const std::int32_t *tokens, std::uint
     if (reason) *reason = std::string("send step: ") + status_name(st);
     return fail(st);
   }
+  if (trace_) trace_->record(Phase::MasterSent, seq, id_);
   ring_[(head_ + count_) % kWindow] = {seq, n_tokens};
   ++count_;
   send_pos_ += n_tokens;
@@ -276,7 +307,7 @@ Status MasterSession::collect(ResultPayload &out, std::string *reason) {
   Status outcome = Status::Ok;
   std::string why;
   const auto deadline = deadline_after(step_timeout_);
-  Frame f;
+  Frame &f = rx_frame_;   // reused: keeps its payload capacity, so a steady-state collect() allocates nothing
   for (;;) {
     const auto left = std::chrono::duration_cast<Millis>(deadline - Clock::now());
     Status st = link_.recv(f, left.count() < 1 ? Millis(1) : left);
@@ -308,6 +339,7 @@ Status MasterSession::collect(ResultPayload &out, std::string *reason) {
   bool drain = false;
   {
     std::lock_guard<std::mutex> g(mu_);
+    if (trace_) trace_->record(outcome == Status::Ok ? Phase::MasterResultRecv : Phase::MasterCancelled, front.seq, id_);
     if (outcome == Status::Ok) {
       head_ = (head_ + 1) % kWindow;
       --count_;
