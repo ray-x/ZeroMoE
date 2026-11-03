@@ -59,6 +59,12 @@ class TcpSocket {
   // Closed is returned for EOF; `got_any` reports whether EOF came mid-message.
   Status recv_all(void *data, std::size_t n, Clock::time_point deadline, bool *got_any = nullptr);
 
+  // One non-blocking attempt, for the coroutine layer (net/async_link.*). `n` is the bytes moved; WouldBlock means
+  // wait for readiness and call again; Closed is EOF or a reset peer; Error leaves the text in last_error().
+  enum class IoResult { Ok, WouldBlock, Closed, Error };
+  IoResult send_some(const void *a, std::size_t na, const void *b, std::size_t nb, std::size_t &n);
+  IoResult recv_some(void *data, std::size_t cap, std::size_t &n);
+
   // Text for the last Io failure (strerror).
   const std::string &last_error() const { return err_; }
 
@@ -78,6 +84,9 @@ class TcpListener {
   // host "127.0.0.1", "10.0.0.2", or "0.0.0.0". port 0 picks a free port; bound_port() reports it.
   Status listen(const std::string &host, std::uint16_t port, std::string *error);
   std::uint16_t bound_port() const { return port_; }
+  int fd() const { return fd_; }
+  // One non-blocking accept attempt: Ok, Timeout (nothing pending: wait for readability), or Io.
+  Status try_accept(TcpSocket &out, std::string *error);
   Status accept(TcpSocket &out, Clock::time_point deadline, std::string *error);
 
  private:

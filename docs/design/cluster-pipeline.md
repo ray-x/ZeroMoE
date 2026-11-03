@@ -247,10 +247,20 @@ bridge is the ring: the coroutine awaits a ring descriptor, the engine thread pu
 
 * **A (done):** `SpscRing`, `SlotChannel`, in-place codecs, allocation-free data plane with a test,
   thread-safe link, sync `MasterSession`/`WorkerSession`, latency shim.
-* **B:** `Proactor` interface, coroutine `Task`, pooled frame allocator, awaitables over a poll
-  backend, deterministic test executor; reimplement `WorkerSession`/`MasterSession` as coroutines on
-  the net thread with an engine-thread ring bridge; the existing session tests are the acceptance
-  suite and must pass unchanged. No wire change.
+* **B (slice 1 done, 2026-11-03):** `net/coro.hpp` (`FramePool`, `Task<T>`, `detach`), `net/proactor.*`
+  (single-thread epoll loop: one-shot fd readiness for read and write at once, an indexed timer heap, a
+  mutex-protected `post()` and an eventfd `wake()`, ring waiters polled by the loop with an optional spin
+  window), `net/async_link.*` (`AsyncLink` send/recv with the same wire format as `ClusterLink`, `async_accept`,
+  `async_connect` with retry). Tests (`cluster_coro`): tasks, timers, readiness and deadlines, a 600-wait
+  randomized timer-heap stress, interop in both directions with the blocking link (0 B to 5 MiB), two async ends in
+  one loop, bad frames, connect/accept failures, the ring bridge with and without spin, `post()` and `stop()`
+  from other threads; clean under ASan/UBSan and TSan. `cluster_alloc` now also drives a coroutine ping-pong
+  (client, server and proactor on one loop): **0 allocations over 5000 steps** (frames pooled, timers removed from
+  the heap when a wait completes, so it does not grow).
+  Remaining for B: reimplement `WorkerSession`/`MasterSession` as coroutines on `AsyncLink` with the
+  engine-thread ring bridge (the existing `cluster_session` tests are the acceptance suite and must pass
+  unchanged), a deterministic test executor (virtual clock) for protocol tests without sockets, and a per-phase
+  timestamp ring.
 * **C:** raw io_uring backend, built on the ring wrapper in `memory/io_uring_backend.hpp` (extract the shared
   ring setup/submit/complete code rather than writing a second one; that file serves NVMe expert reads and
   is currently one ring per worker thread, not thread-safe) (`SEND_ZC`, registered buffers, optional SQPOLL), enabled only if phase-3
@@ -342,7 +352,7 @@ cache sizing and GPU list; the handshake checks only the model identity and spli
   `cluster_link.{hpp,cpp}` (framed channel, master/worker handshake, thread-safe send, the
   latency shim `LinkSim`), `cluster_session.{hpp,cpp}` (`MasterSession`, `WorkerSession`,
   `WorkerHandler` interface the engine implements), `spsc_ring.hpp` and `slot_channel.hpp`
-  (header-only shared-nothing hand-off primitives). Built as the `zeromoe_net` static library.
+  (header-only shared-nothing hand-off primitives), `coro.hpp`, `proactor.*`, `async_link.*` (coroutine layer). Built as the `zeromoe_net` static library.
   Still to come: pinned double buffers (`boundary_buffer.hpp`, needs CUDA so it will live with the
   engine glue) and the engine-side `WorkerHandler`/master driver.
 * `models/graph/`: layer-range support in the `FullGraphModel` interface
