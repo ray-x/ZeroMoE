@@ -261,6 +261,7 @@ void print_usage(bool all = false) {
       << "  -n, --predict <N>  Maximum new tokens to generate per response "
          "(default: 1024)\n"
       << "  --cluster-split-layer <N> DeepSeek-V4.1 decode: run layers [0,N) and [N,end) as two graphs (split check)\n"
+      << "  --cluster-layer-range <LO:HI> Qwen 3.8: run only layers [LO,HI) (pipeline node); needs the boundary driver\n"
       << "  -ub, --ubatch-size <N>  Physical maximum prefill graph batch\n"
       << "  -t, --threads <N>  CPU thread limit (default: auto)\n"
         << " --ignore-eos Continue generation through EOS/stop tokens\n"
@@ -454,6 +455,7 @@ int deepseek_trace_pos_cli = -1;
   int max_new_tokens = 1024;
 int ubatch_size_cli = -1;
 int cluster_split_layer_cli = 0;
+int cluster_layer_lo_cli = -1, cluster_layer_hi_cli = -1;
   int gpu_id = 0;
   int threads_cli = -1;
   bool ignore_eos_cli = false;
@@ -571,6 +573,24 @@ int cluster_split_layer_cli = 0;
       }
     } else if (arg == "--cluster-split-layer") {
       std::cerr << "Error: --cluster-split-layer requires a value\n";
+      return 1;
+    } else if (arg == "--cluster-layer-range" && i + 1 < argc) {
+      const std::string value = argv[++i];
+      const auto colon = value.find(':');
+      try {
+        size_t e1 = 0, e2 = 0;
+        if (colon == std::string::npos) throw std::invalid_argument("range");
+        cluster_layer_lo_cli = std::stoi(value.substr(0, colon), &e1);
+        cluster_layer_hi_cli = std::stoi(value.substr(colon + 1), &e2);
+        if (e1 != colon || e2 != value.size() - colon - 1 || cluster_layer_lo_cli < 0 ||
+            cluster_layer_hi_cli <= cluster_layer_lo_cli)
+          throw std::invalid_argument("range");
+      } catch (const std::exception &) {
+        std::cerr << "Error: --cluster-layer-range must be LO:HI with 0 <= LO < HI\n";
+        return 1;
+      }
+    } else if (arg == "--cluster-layer-range") {
+      std::cerr << "Error: --cluster-layer-range requires a value\n";
       return 1;
     } else if (arg == "--main-gpu" && i + 1 < argc) {
       gpu_id = std::stoi(argv[++i]);
@@ -857,6 +877,10 @@ int cluster_split_layer_cli = 0;
     config.prefill_batch_tokens = ubatch_size_cli;
   if (cluster_split_layer_cli > 0)
     config.cluster_split_layer = cluster_split_layer_cli;
+  if (cluster_layer_hi_cli > 0) {
+    config.cluster_layer_lo = cluster_layer_lo_cli;
+    config.cluster_layer_hi = cluster_layer_hi_cli;
+  }
   if (ignore_eos_cli)
     config.ignore_eos = true;
   if (threads_cli > 0)

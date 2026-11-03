@@ -148,6 +148,12 @@ ggml_tensor *build_split_gpu1_tensor(FullGraph &g, ggml_context *ctx, const std:
                                      const std::vector<int> &ids);
 // Allocates g.expert1 on gpu1 (size of the block's routed experts, with a free-VRAM floor). Fails closed.
 bool init_gpu1_expert_arena(FullGraph &g);
+// Applies engine.cluster_layer_lo/hi to a graph being created (after g.n_layers is set). A whole-model request is a no-op.
+// Returns false, with the reason logged, when the range is invalid or needs a feature a range graph does not support.
+bool qwen4exp_apply_cluster_range(FullGraph &g, StreamingEngine &engine);
+// For a range node, drops the PLE layers outside the range from the engine's config view, so the host n-gram gather
+// (the 27 GB memory-mapped table) is never touched on a node that does not own a PLE layer. Idempotent.
+void qwen4exp_restrict_config_to_range(StreamingEngine &engine);
 bool type_ok(GGUFType type);
 void verify_cuda_graphs_compiled_in(ggml_backend_t cuda_backend);
 int layer_timing_parse_layer(const char *name);
@@ -447,6 +453,14 @@ using zeromoe::graph::new_tensor;
 using zeromoe::graph::resident;
 
 struct FullGraph : zeromoe::graph::GraphCore {
+  // Layer range this graph covers (two-node pipeline). layer_hi == 0 means the whole model; n_layers stays the model's
+  // global layer count so everything indexed by global layer keeps working.
+  int layer_lo = 0;
+  int layer_hi = 0;
+  int range_end() const { return layer_hi > 0 ? layer_hi : n_layers; }
+  bool range_first() const { return layer_lo == 0; }
+  bool range_last() const { return range_end() >= n_layers; }
+  bool ranged() const { return layer_lo != 0 || range_end() != n_layers; }
   FullGraph() { mem_tag = "GGML-QWEN-FULL-MEM"; }
 
   // Chunked prefill: the tokens before this batch, and per full-attention layer the host inputs holding the K/V rows of

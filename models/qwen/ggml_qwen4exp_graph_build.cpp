@@ -466,7 +466,7 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
   const bool promo_tap = g.decode_mode && g.engine->qwen4exp_expert_promotion > 0;
   const bool ids_tap = usage_track_enabled || promo_tap;
   g.usage_tap_enabled = usage_track_enabled;
-  for (int l = 0; l < g.n_layers; ++l) {
+  for (int l = g.layer_lo; l < g.range_end(); ++l) {
     const std::string p = "blk." + std::to_string(l) + ".";
     if (g.engine->family_ops.family == ModelFamily::Qwen) {
       if (const char *probe_dir =
@@ -947,6 +947,11 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
     g.logits = ggml_mul_mat(g.ctx, out_weight, lm_in);
     ggml_set_output(g.logits);
     ggml_build_forward_expand(g.graph, g.logits);
+  } else if (!g.range_last()) {
+    // A range that stops before the last layer ends here: its streams are the next node's input. No head, no collapse.
+    g.final_streams = res;
+    ggml_set_output(g.final_streams);
+    ggml_build_forward_expand(g.graph, g.final_streams);
   } else {
     ggml_tensor *on = resident_tensor(g, g.ctx, "output_hc_norm.weight");
     ggml_tensor *od = resident_tensor(g, g.ctx, "output_hc_down.weight");

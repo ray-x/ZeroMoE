@@ -208,6 +208,40 @@ void qwen4exp_bind_second_gpu(FullGraph &g) {
   LOG_INFO("[GGML-QWEN-FULL] second GPU: device %d joins the scheduler as a backend\n", second);
 }
 
+void qwen4exp_restrict_config_to_range(StreamingEngine &engine) {
+  if (engine.cluster_layer_hi <= 0) return;
+  auto &c = engine.model_file.architecture_config;
+  auto &layers = c.ple_layers;
+  layers.erase(std::remove_if(layers.begin(), layers.end(),
+                              [&](int64_t l) { return l < engine.cluster_layer_lo || l >= engine.cluster_layer_hi; }),
+               layers.end());
+}
+
+bool qwen4exp_apply_cluster_range(FullGraph &g, StreamingEngine &engine) {
+  if (engine.cluster_layer_hi <= 0 && engine.cluster_layer_lo == 0) return true;   // whole model
+  const int lo = engine.cluster_layer_lo, hi = engine.cluster_layer_hi > 0 ? engine.cluster_layer_hi : g.n_layers;
+  auto reject = [&](const char *why) {
+    LOG_ERROR("[QWEN-RANGE] layers [%d,%d) of %d cannot run: %s\n", lo, hi, g.n_layers, why);
+    return false;
+  };
+  if (engine.family_ops.family == ModelFamily::Qwen) return reject("only the qwen4exp family supports layer ranges");
+  if (lo < 0 || hi > g.n_layers || lo >= hi) return reject("invalid range");
+  if (g.S != 1 && g.decode_mode) return reject("a range graph needs qwen4exp_decode_window = 1");
+  if (engine.mtp_enabled) return reject("MTP is not supported on a range node");
+  if (engine.qwen4exp_track_router_usage) return reject("router usage tracking assumes a whole-model graph");
+  if (engine.qwen4exp_expert_promotion > 0) return reject("expert promotion assumes a whole-model graph");
+  if (engine.qwen4exp_wide_export) return reject("the MTP wide-residual export is whole-model only");
+  if (g.device_expert_layers != 0)
+    return reject("graph_device_expert_layers must be 0 (use per-expert hot/cold placement, cpu_affinity_layers or "
+                  "option-B selected layers restricted to the range)");
+  g.layer_lo = lo;
+  g.layer_hi = hi;
+  LOG_INFO("[QWEN-RANGE] graph covers layers [%d,%d) of %d (%s%s)\n", lo, hi, g.n_layers,
+           lo == 0 ? "first: embedding side" : "inputs the previous node's streams",
+           hi == g.n_layers ? ", last: head side" : ", outputs streams for the next node");
+  return true;
+}
+
 bool type_ok(GGUFType type) {
   return static_cast<uint32_t>(type) < static_cast<uint32_t>(GGML_TYPE_COUNT);
 }
