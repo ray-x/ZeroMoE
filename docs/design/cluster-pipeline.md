@@ -1,0 +1,252 @@
+# Two-node pipeline-parallel cluster
+
+Status: design draft (2026-11-03). Supersedes the first draft ("2-Node P2P LLM Inference
+Cluster"); the review changes are listed in section 12.
+
+## 1. Goal and non-goals
+
+Run one model across two ZeroMoE nodes over a direct 1 GbE cable. The **master** serves the API,
+tokenizes, embeds and runs layers `[0, K)`. The **worker** runs layers `[K, N)`, the final norm
+and the LM head, and returns the sampling result.
+
+**Why:** capacity. Each node holds roughly half the dense weights, half the expert working set
+and half the KV, so a model that is `Insufficient` on one node can be `Fits` (full graph) on
+each node. Pipeline parallelism does **not** speed up one sequence: decode time per token is
+`T_master + T_worker + 2 * T_hop`. The cluster should approach single-node full-fit speed minus
+about 0.5 ms, never exceed it.
+
+Non-goals (first version): more than 2 nodes, tensor/expert parallelism, node failover,
+multimodal input, authentication beyond binding to the cable interface.
+
+## 2. Hardware and network
+
+* Target: 2 workstations (Dell Precision 5820), onboard Intel NIC, direct cable, isolated subnet
+  (`10.0.0.1/30`, `10.0.0.2/30`). **The link speed is not assumed to be 1 Gb/s**: it may be
+  somewhat lower or higher. Read it with `ethtool <if>` and measure it in phase 0; every budget
+  in this document is a function of the measured throughput and RTT, not of a nominal 1 GbE.
+* **Development has no second host.** Phases 1-4 run both nodes on this machine over loopback
+  (section 11a). Real-link numbers come later and must not be extrapolated from loopback.
+* MTU 9000 only if both NICs accept it (verify with `ip link set mtu 9000`). Gain is small:
+  a 16 KB message is 2 jumbo frames or 11 standard frames.
+* Latency tuning that matters more than the I/O API: `ethtool -C <if> rx-usecs 0 tx-usecs 0`
+  (no interrupt coalescing), IRQ affinity next to the net thread, `SO_BUSY_POLL`, a pinned
+  net thread.
+* Wire time for a boundary message is `bytes / measured_throughput` (about 0.14 ms per 16 KB
+  at a true 1 GbE). Measure
+  RTT with the phase-0 ping-pong before any budget is trusted.
+
+## 3. What crosses the boundary (DeepSeek V4.1 Flash)
+
+Read from `models/deepseek/ggml_deepseek_v41_graph_decode.cpp`, not assumed:
+
+| Item | Shape / dtype | Notes |
+|---|---|---|
+| Residual streams `res` | F32 `[D, HC, S]` (`D = hidden`, `HC = hc_mult`) | Hyper-connections: HC copies of the hidden state, **not** one vector. Payload is `D*HC*4*S` bytes per message. Read D and HC from the GGUF. |
+| GPU-HC carry | F32 `[HC, 1]` (`hc_carry_in`) | The pre-mix carried between layers when `decode_gpu_hc` is on. Must cross too (or be recomputed on the worker; decide in phase 2 by A/B). |
+| Token IDs and positions | int32 `[S]`, `pos_base` | The worker needs them: MoE hash routing reads `g.token`/`g.pos`, and Engram layers hash the token n-gram history (`dsv41_engram_next_pos`, `hash_batch`). |
+
+Model facts (`docs/models/deepseek41-flash.md`): 40 layers, 384 experts, top-6, compressed MLA,
+hyper-connections, Engram layers. Engram layer IDs decide where `K` may fall: the split must
+keep each Engram layer's state on the node that owns the layer, and the token history must be
+mirrored to both nodes.
+
+The wire dtype is the engine's boundary dtype (F32 today). **No lossy boundary compression in v1**:
+per `CLAUDE.md`, small rounding changes can flip routed experts, and the bandwidth is not the
+bottleneck (section 7). INT8 or FP16 boundary requires a same-input A/B first.
+
+## 4. Roles and graph structure
+
+* A node runs a `FullGraphModel` adapter over a **layer range** `[lo, hi)` with a role flag.
+  Master: embedding (DDR by default), layers `[0, K)`, ends with D2H copy of the boundary.
+  Worker: starts with H2D copy of the boundary, layers `[K, N)`, final norm, LM head, sampler.
+* Two CUDA graphs, one per node, cut at the boundary. The existing monolithic graph builder
+  takes the layer range as input; no change to per-layer math (operation order must remain the
+  llama.cpp reference sequence).
+* **Memory plan is per node and per range.** Each node reports `Fits/Insufficient/Unknown/Unsupported`
+  for its own range with the usual rules. A node that is `Fits` must run graph decode; a graph
+  failure on either node aborts the request. The worker never falls back silently, and the
+  master never falls back to local execution of the worker's layers.
+* `K` is configuration (`cluster.split_layer`), chosen from measured per-layer cost and memory,
+  not hardcoded at 24. `first_dense` layers stay on the master.
+
+## 5. Transport
+
+**v1: plain TCP, blocking, framed, busy-poll.** One persistent connection (plus an optional
+second for control). Reasons: a boundary hop is two messages per token against a 25 ms budget;
+io_uring `SQPOLL`/`SEND_ZC` saves microseconds and costs a core and complexity, and zero-copy
+is slower for 16 KB messages. Revisit only if phase-3 phase timings show the transport above
+about 5% of the token time.
+
+Socket settings: `TCP_NODELAY`; re-arm `TCP_QUICKACK` after each recv if used; `SO_BUSY_POLL`;
+send/recv buffers sized under `net.core.{w,r}mem_max`; bind to the cable interface only.
+
+Memory: boundary buffers are `cudaMallocHost` pinned (`PinnedFloatBuffer`), double-buffered.
+Path is VRAM -> pinned host -> NIC. There is no direct VRAM-to-NIC path on this hardware.
+
+**Framing** (TCP is a stream, so every message has a header):
+
+```
+magic u32 | version u16 | type u16 | seq u64 | session u32 | flags u32 | payload_len u64 | payload
+```
+
+Receive loops handle partial reads and writes. Types:
+
+| Type | Direction | Payload |
+|---|---|---|
+| `HELLO` / `HELLO_ACK` | both | build/commit hash, GGUF identity (name, size, hash of metadata), architecture, `N`, `K`, boundary dtype/shape, context size, feature flags. Mismatch => refuse to start. |
+| `SESSION_BEGIN` / `SESSION_END` | M -> W | session id, sampling params, max tokens, seed |
+| `PREFILL_CHUNK` | M -> W | pos_base, S, token IDs, boundary tensor (+ carry) |
+| `DECODE_STEP` | M -> W | pos, token ID(s), boundary tensor (+ carry); S > 1 for MTP windows |
+| `RESULT` | W -> M | token ID(s) or top-k logits (see 6), timings |
+| `ROLLBACK` | M -> W | truncate KV/state to `pos` (speculation, prefix reuse) |
+| `CANCEL` / `ERROR` / `PING` | both | |
+
+Failure handling: every receive has a timeout. A lost peer or protocol error aborts the
+request with a logged reason and ends the session; the engine does not hang or degrade silently.
+
+## 6. Sampling
+
+Default: the worker returns **top-k logits** (k = 64 by default; about 512 B) and the master
+samples. This keeps the API, penalties, grammar, stop conditions and
+`ZEROMOE_TEACHER_FORCE_TOKEN_FILE` entirely on the master. Greedy runs may request
+`RESULT = argmax token only` (4 B) via a flag. The sampler code stays in
+`core/generation_loop.hpp`; no second copy on the worker.
+
+## 7. Execution flow and budget
+
+**Decode** (strictly serial for one sequence):
+
+```
+master: layers [0,K) -> D2H -> send        (T_m + ~20us)
+wire:   boundary                           (~0.14 ms per 16 KB, scale by HC)
+worker: recv -> H2D -> layers [K,N) -> head (T_w)
+wire:   result                             (~50-100 us RTT-bound)
+master: sample -> next token
+```
+
+Both nodes idle half the time for one sequence. Ways to fill the pipeline, in order of expected
+value: (a) multi-token windows (MTP batched verify; one hop verifies a window, see
+`docs/design/mtp-graph-generic.md`), (b) two or more concurrent sequences interleaved, (c)
+nothing (accept the 50% idle).
+
+**Prefill** is chunked so master and worker overlap: master computes chunk i+1 while chunk i is
+on the wire and on the worker. Network cost is small (100 tok/s x boundary bytes, a few MB/s
+against 117 MB/s); the real constraint is expert streaming: small chunks re-stream the same
+experts from NVMe per chunk. **Chunk size is chosen by expert-load amortization**, default
+`prefill_batch_tokens`, not by network limits.
+
+**Target.** The first draft's 40 tok/s is not a design input. The frozen single-node DeepSeek
+V4.1 baseline is 1.8-3.2 tok/s, SSD-read bound; the cluster's target is "each node `Fits` and
+decode reaches the speed of the same model fully resident, minus hop cost". Record the real
+number in `configs/bench/perf-baselines.md` once measured.
+
+## 8. Correctness gates (mandatory, from `CLAUDE.md`)
+
+1. Adapter whitelists the exact `general.architecture` and validates topology for the range
+   before large allocation; per-node memory plan logged.
+2. Teacher-forced run: identical prompt and decode tokens through llama.cpp, single-node
+   ZeroMoE and the cluster. Compare the boundary hidden state (`[D, HC]` plus carry) at layer
+   `K`, per-layer routed expert IDs/weights on both nodes, and final logits. The cluster must
+   be **bitwise equal** to single-node ZeroMoE on the same hardware placement (no rounding is
+   introduced by the transport); differences point at the split, not the model.
+3. Stateful pieces (Engram history, KV, any recurrent state) compared across prefill -> decode
+   handoff and after `ROLLBACK`.
+4. `tools/check_full_graph_moe_run.py --full-fit` on each node's log; no layered or legacy
+   expert dispatch when the plan fits.
+5. Benchmark only after 1-4. Name the GPUs on each node, model file, quant, size, bpw and
+   commit hash with every number; report prefill, graph build/upload, steady decode and
+   end-to-end separately, plus per-phase decode timing (master compute, D2H, send, wire,
+   recv, H2D, worker compute, result).
+6. Do not benchmark on a busy shared host: check `nvidia-smi` and `pgrep -af` on both nodes first
+   (GPU Co-existence Guard).
+
+## 9. Configuration
+
+```toml
+[cluster]
+role = "master"            # or "worker"
+peer = "10.0.0.2:7600"     # loopback dev: "127.0.0.1:7600"; worker: listen = same
+split_layer = 24
+boundary_dtype = "f32"
+result_mode = "topk"       # topk | argmax
+topk = 64
+```
+
+Root keys go before the first `[[gpus]]` table. Each node has its own config, model path,
+cache sizing and GPU list; the handshake checks only the model identity and split.
+
+## 10. Code layout (proposed)
+
+* `cluster/` : `protocol.hpp` (framing, message types), `transport.hpp/.cpp` (blocking TCP,
+  busy-poll), `cluster_session.hpp/.cpp` (handshake, session, rollback), `boundary_buffer.hpp`
+  (pinned double buffers).
+* `models/graph/`: layer-range support in the `FullGraphModel` interface
+  (`lo`, `hi`, `has_embedding`, `has_head`); DeepSeek V4.1 adapter is the first user.
+* `core/`: master and worker entry points on the generation loop; worker has no API server.
+* `tests/native/`: protocol framing tests, loopback mock-worker test, partial read/write tests.
+
+## 11. Phases
+
+0. **Link test tool.** Standalone ping-pong at 16 KB, 64 KB and 1 MB. Built and run on loopback
+   now (it validates the tool and gives a floor); run on the real cable when the second host
+   exists: record NIC speed, RTT and throughput with and without coalescing, MTU 1500 vs 9000.
+1. **Protocol + loopback.** Framing, handshake, session lifecycle, timeouts; mock worker; unit
+   tests.
+2. **Layer-range adapter.** Single process, two engine instances splitting DeepSeek V4.1 at `K`
+   in memory (no network): prove bitwise equality with single node (gate 2). This isolates split
+   correctness from transport.
+3. **Two nodes on loopback, decode, batch 1.** Correctness, lifecycle, fault injection and
+   phase timings (with the latency shim for shape only). **Deferred until a second host exists:**
+   the real-link phase timings and the comparison with the phase-0 prediction.
+4. **Chunked prefill**, with chunk-size sweep against expert-load amortization (expert streaming
+   is host-local, so this sweep is valid on one host; overlap with wire time uses the shim).
+5. **MTP windows** and optional sequence interleaving.
+6. **Transport optimization** (io_uring, zero-copy) only where phase-3 timings justify it.
+
+## 11a. Single-host (loopback) development and test
+
+No second host is available, so the whole feature is built and verified on one machine:
+
+* **Two processes, one host.** `zeromoe --config worker.toml` listens on `127.0.0.1:7600`;
+  the master connects to it. The transport is the same TCP code as the real link; only the
+  address changes. A single-process in-memory pair (phase 2) is kept as the split-correctness
+  test.
+* **Resource partitioning is mandatory.** Both processes see the same GPUs and RAM, and each
+  computes its VRAM and DDR budgets once at startup from `cudaMemGetInfo`/`MemAvailable`. Start
+  the worker first and let it finish allocation, then start the master, or (better) give each a
+  disjoint GPU with `CUDA_VISIBLE_DEVICES` and explicit `host_ram_gb`, `moe_cache_gb` and
+  `ram_pinned_budget_gb` caps so the two plans do not overcommit the box. Each config must
+  state its cap; the per-node memory plan is logged as usual. `run.sh`'s `MemAvailable` check
+  applies to the sum of both nodes.
+* **Do not use loopback numbers as cluster performance.** Loopback RTT is about 10-30 us and
+  bandwidth is many GB/s, and both nodes compete for the same SSD, host RAM bandwidth and CPU.
+  Loopback proves **correctness, protocol, lifecycle and failure handling**. It cannot prove
+  throughput. Benchmark claims wait for two hosts.
+* **Network emulation (optional, to exercise timing paths).** An in-process delay shim in the
+  transport (`cluster.sim_latency_us`, `cluster.sim_bandwidth_mbps`, default off) adds a fixed
+  latency and serialization delay per message so that overlap logic, timeouts and the chunked
+  prefill pipeline are exercised with realistic wire time. `tc netem` on `lo` is an alternative
+  but needs root; the shim does not. The shim is a test aid and is reported in the log line
+  whenever it is enabled; a run with the shim on is never a performance result.
+* **Fault injection** (loopback makes these cheap): kill the worker mid-prefill and mid-decode,
+  drop the connection, truncate a message, send a bad magic/version, stall the peer past the
+  timeout, wrong `split_layer` or GGUF in the handshake. Each must produce a logged abort of the
+  request, not a hang or a silent local fallback.
+* **Parity on one host.** Teacher-forced runs of single-node, loopback-cluster and llama.cpp
+  use the same GPUs; the loopback cluster must equal single-node ZeroMoE on the same placement
+  bitwise, which is the gate that matters before real hardware exists.
+
+## 12. Changes from the first draft
+
+| First draft | This design | Why |
+|---|---|---|
+| `io_uring` + `SQPOLL` + `SEND_ZC` from day one | plain TCP + busy-poll, io_uring later | Hop count and message size make syscall cost irrelevant; zero-copy loses at 16 KB. |
+| "VRAM -> PCIe -> NIC" via pinned memory | D2H into pinned host, then NIC | `cudaHostAlloc` is host memory; no GPUDirect on this NIC. |
+| "Fragmentation state machine for MTU" | Message framing + partial read/write loops | TCP is a stream; the kernel fragments to MTU. |
+| Boundary 8192 x FP16 | `[D, HC]` F32 + carry + token IDs/positions | Hyper-connections and Engram/hash routing (code-verified). |
+| INT8 boundary as a planned optimization | Not in v1 | Parity rules; bandwidth is not the bottleneck. |
+| Master computes token N+1 while slave works | Serial for one sequence; MTP windows or sequence interleave fill the pipeline | Autoregressive dependency. |
+| Slave samples | Worker returns top-k logits, master samples | API, penalties, teacher forcing stay on master. |
+| 40 tok/s target | Parity with single-node full-fit minus hop cost | Single-node baseline is 1.8-3.2 tok/s; the benefit is memory, not speed. |
+| No handshake, rollback, timeouts | Specified in section 5 | Needed for speculation and for failing loudly. |
+| Hardcoded split at 24 | `cluster.split_layer`, Engram-aware | Balance by measured cost. |
