@@ -195,6 +195,11 @@ cache sizing and GPU list; the handshake checks only the model identity and spli
 0. **Link test tool.** Standalone ping-pong at 16 KB, 64 KB and 1 MB. Built and run on loopback
    now (it validates the tool and gives a floor); run on the real cable when the second host
    exists: record NIC speed, RTT and throughput with and without coalescing, MTU 1500 vs 9000.
+   Tool: `tools/cluster_link_test.cpp` (CMake target `cluster_link_test`):
+   `cluster_link_test server --listen 0.0.0.0:7600` on the worker,
+   `cluster_link_test client --peer 10.0.0.2:7600 --iface eno1 --csv link.csv` on the master.
+   It reports min/p50/p99/max/mean RTT per payload size, round-trip MB/s and one-way bulk goodput.
+   Loopback reference (2026-11-03, this host, 16 KB echo): p50 18.8 us, p99 33.7 us.
 1. **Protocol + loopback.** Framing, handshake, session lifecycle, timeouts; mock worker; unit
    tests.
 2. **Layer-range adapter.** Single process, two engine instances splitting DeepSeek V4.1 at `K`
