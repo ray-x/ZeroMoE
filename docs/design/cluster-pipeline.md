@@ -124,29 +124,116 @@ Receive loops handle partial reads and writes. Types:
 Failure handling: every receive has a timeout. A lost peer or protocol error aborts the
 request with a logged reason and ends the session; the engine does not hang or degrade silently.
 
-### Threading model
+## 5a. Communication architecture (ACE patterns, modern C++)
 
-* **Worker:** a reader thread owns `recv` (answers PING, raises the cancel flag, queues frames); the
-  serving thread owns the handler and the GPU. The queue carries about one item per token, so its
-  cost is far below the step time; a mutex/condvar is adequate today.
-* **Proposal (2026-11-03, from review): proactor network thread + lock-free SPSC rings** between the
-  network thread (io_uring) and the CUDA thread. Assessment:
-  * The ring itself is cheap to adopt: every queue here is single-producer/single-consumer, and the
-    queue is behind `WorkerSession::pop`. What it removes is lock cost (tens of ns), not wake-up
-    latency (a sleeping consumer costs 20-50 us per futex wake). The win only appears if the
-    consumer spins on the ring for the short window in which a result is expected, which is the
-    same busy-poll decision as `SO_BUSY_POLL` and is cheap to take for the last few hundred us of a
-    25+ ms step.
-  * The part with real value is **slot hand-off for prefill overlap**: the network thread owns a
-    ring of pinned send slots; the CUDA thread publishes a slot index after its D2H completes
-    (cudaEvent / `cudaLaunchHostFunc`, never publish before the copy is done) and starts the next
-    chunk. Descriptors move through the ring; tensor bytes never do.
-  * Rules if adopted: power-of-two capacity, head and tail on separate cache lines,
-    acquire/release only, terminal status (link closed, cancel) as an in-band item, bounded
-    back-pressure (producer waits, never drops), and a TSan test next to the mutex version.
-  * Not before measurement: decode has one message each way per token and no overlap to win, and
-    the io_uring proactor is phase 6 by the same rule as the transport (adopt when phase-3
-    timings show the transport above ~5% of token time).
+The transport follows the pattern language of the ADAPTIVE Communication Environment (ACE) and
+expresses it with C++20/23 instead of ACE's class hierarchies, singletons and virtual dispatch.
+
+### ACE patterns and what they become here
+
+| ACE pattern | Role in ZeroMoE cluster | Form |
+|---|---|---|
+| Wrapper Facade | OS sockets, `poll`, io_uring behind typed handles | `TcpSocket`, `TcpListener` (done) |
+| Acceptor-Connector | Decouples "establish a connection" from "what the service does with it": connect/accept + HELLO produce a ready link; the session code never sees how it came to exist | `tcp_connect`, `TcpListener`, `master_handshake` / `worker_handshake` (done) |
+| Service Handler | One object per peer connection holding its protocol state | `MasterSession`, `WorkerSession` (done, sync form) |
+| Half-Sync/Half-Async | Async layer does I/O, a queueing layer hands work over, a sync layer runs blocking code. The sync layer here is the CUDA thread, which must call blocking CUDA APIs | network thread -> SPSC rings -> engine thread (below) |
+| Active Object / Task + Message_Queue | The engine thread executes requests from a queue; callers get results back asynchronously | `WorkerHandler` driven from a ring; `SlotChannel` is the message queue (done) |
+| Message_Block | Zero-copy message chains | descriptor + pinned slot; gather send of prefix + tensor (done) |
+| Proactor | Initiate an operation, get a completion | coroutine awaitables over a completion backend (stage B) |
+| Reactor / Timer_Queue | Readiness demux and timeouts | the poll/epoll backend and a timer wheel behind the same awaitables (stage B) |
+| Strategy / Component Configurator | Pick transport at start-up (blocking TCP, io_uring, shim, later RDMA) | C++20 concepts + a config switch, not virtual base classes |
+| Leader/Followers, multi-reactor pools | Scale to many connections | **not used**: one peer connection |
+
+ACE's own lessons we keep: separate event demultiplexing from service logic; make ownership of every
+object explicit; make timeouts first class; never block the demultiplexer. Lessons we avoid: a global
+reactor singleton, deep inheritance, and macros. Dependencies stay at zero (raw `io_uring` syscalls as
+in `memory/io_uring_backend.hpp`, not liburing).
+
+### Layout (Half-Sync/Half-Async, shared-nothing)
+
+```
+ NIC <-> [ net thread: Proactor + coroutines ] --SPSC rings--> [ engine thread: CUDA, sync ]
+              owns: socket, timers, session                          owns: GPU stream, KV, handler
+              state, receive/send slots                              (WorkerHandler / master driver)
+```
+
+* **Shared-nothing between threads.** Each datum has one owner. The net thread owns the socket,
+  session state machine and timers; the engine thread owns the GPU. They exchange only trivially
+  copyable descriptors through `SpscRing`, and bytes through `SlotChannel` slots (pinned memory
+  allocated once). No mutex on the hot path, no shared mutable object, no `shared_ptr` across the
+  boundary. Cancel is an in-band descriptor, plus one atomic flag the engine polls between layers.
+* **Thread-per-core, honestly sized.** The Seastar model scales by one shard per core with many
+  connections; here there is one connection, so the shard count is 1 and what we take is the
+  *discipline*: pinned threads, no cross-thread locks, explicit message passing. This host has 6
+  cores / 12 threads, one NUMA node, and the cores are also needed by OpenMP expert kernels, the
+  NVMe prefetcher and the GPU driver thread. Therefore: the net thread **sleeps** on its completion
+  source by default, and **spins only while a reply is outstanding**, which is free on the master (its
+  GPU is idle while the worker computes) and on the worker (idle while waiting for the boundary).
+  Core placement is configuration (`cluster.net_cpu`, `cluster.engine_cpu`), unpinned by default.
+* **Why not more shards.** A second net thread would only add a hand-off. Chunked prefill overlap
+  comes from the slot ring (CUDA thread publishes chunk i, keeps computing chunk i+1), not from
+  more network threads.
+
+### C++20 coroutines (the "invisible" proactor)
+
+Scope: **the net thread only.** The engine thread stays synchronous; a coroutine never `co_await`s a
+CUDA call, because a blocking CUDA call on the net thread would stall every timer and receive. The
+bridge is the ring: the coroutine awaits a ring descriptor, the engine thread publishes it.
+
+* What it buys: protocol logic as straight-line code. `handshake`, `begin`, `step` and `cancel`
+  become sequential `co_await`s, which removes the reader thread, the `Item` queue and the
+  flag-ordering reasoning in `WorkerSession` (cancel becomes "await the first of: step done, cancel
+  frame"). Time-outs are `co_await with_deadline(op, t)`.
+* Awaitables: `accept`, `connect`, `recv_exact`, `send_all` (gather), `sleep_until`, `ring_pop`.
+  Each completes through one `Proactor` interface; backends: poll/epoll readiness (portable
+  baseline, behaves as a Proactor to callers) and raw io_uring (completion-native, `SEND_ZC`, fixed
+  buffers), chosen by config. The session code is written once against the awaitables.
+* Rules: coroutine frames come from a per-thread pooled allocator (promise `operator new`), because
+  default frames heap-allocate and the data plane must not allocate; coroutine parameters are
+  values or pointers into pools, never references to locals of a caller that may return; no
+  exceptions (status codes as today), `unhandled_exception` logs and aborts the request; coroutine
+  headers are included only from host `.cpp` files, never from `.cu` (CUDA C++17); the boundary to
+  CUDA code is plain structs and rings.
+* Cost accepted: harder debugging than a state machine, and a hand-written scheduler. Mitigation:
+  a deterministic test executor (virtual clock, scripted completions) so protocol tests need no
+  sockets and no sleeps.
+
+### Data-oriented design
+
+* **Hot/cold split.** Control plane (HELLO, SESSION_BEGIN, ERROR, ACK) may build strings and vectors:
+  it runs a handful of times per request. Data plane (PREFILL_CHUNK, DECODE_STEP, RESULT, PING) must
+  not allocate after warm-up. Enforced by `tests/test_cluster_alloc.cpp`, which counts every
+  `operator new` over 5000 round trips (both sides, 16 KB tensor): 0. The test already paid for
+  itself: `encode_header` built each header through a growing vector (6 allocations per frame).
+* **Fixed layouts, in-place access.** Wire structs are fixed-offset little-endian; decoding returns a
+  view into the receive buffer (`StepRef`, `ResultRef`) and encoding writes into caller storage
+  (`encode_*_into`). The vector forms are layered on top for tests and the control plane.
+* **Pools, not allocation.** Boundary tensors live in pinned slots allocated at start-up
+  (`SlotChannel`); a slot is a descriptor `{index, len, seq, tag}` that moves between threads while the
+  bytes stay put. Sizes derive from the HELLO-agreed shape (`D*HC*dtype*chunk_tokens`), so capacity
+  is known before the first token.
+* **Arrays of plain data.** Windowed results (MTP) are `n_tokens x k` contiguous id and logit arrays,
+  not vectors of structs; per-step timing counters are a flat struct of integers appended to RESULT.
+* **Measure by counters, not by feel.** Per-phase timestamps (master compute, D2H, send, wire, recv,
+  H2D, worker compute, result) are stored in a preallocated ring of PODs and dumped after the run.
+
+### Staging
+
+* **A (done):** `SpscRing`, `SlotChannel`, in-place codecs, allocation-free data plane with a test,
+  thread-safe link, sync `MasterSession`/`WorkerSession`, latency shim.
+* **B:** `Proactor` interface, coroutine `Task`, pooled frame allocator, awaitables over a poll
+  backend, deterministic test executor; reimplement `WorkerSession`/`MasterSession` as coroutines on
+  the net thread with an engine-thread ring bridge; the existing session tests are the acceptance
+  suite and must pass unchanged. No wire change.
+* **C:** raw io_uring backend (`SEND_ZC`, registered buffers, optional SQPOLL), enabled only if phase-3
+  timings on the real link show the transport above about 5% of the token time (same rule as before).
+* **D:** engine glue: pinned slots from `cudaMallocHost`, CUDA-event-gated publish of D2H copies,
+  `WorkerHandler` for the DeepSeek V4.1 layer range.
+
+Ring rules (implemented): power-of-two capacity, producer and consumer state on separate cache
+lines, acquire/release only on the hot path, bounded back-pressure (a full ring blocks the producer,
+never drops), a sleeping side is signalled by a semaphore only when it announced it sleeps, and a
+TSan-clean stress test of 2M items plus a 200k-message slot-ownership test.
 
 ## 6. Sampling
 
@@ -226,7 +313,8 @@ cache sizing and GPU list; the handshake checks only the model identity and spli
   `tcp_socket.{hpp,cpp}` (deadline-based send/recv, listener, connect-with-retry),
   `cluster_link.{hpp,cpp}` (framed channel, master/worker handshake, thread-safe send, the
   latency shim `LinkSim`), `cluster_session.{hpp,cpp}` (`MasterSession`, `WorkerSession`,
-  `WorkerHandler` interface the engine implements). Built as the `zeromoe_net` static library.
+  `WorkerHandler` interface the engine implements), `spsc_ring.hpp` and `slot_channel.hpp`
+  (header-only shared-nothing hand-off primitives). Built as the `zeromoe_net` static library.
   Still to come: pinned double buffers (`boundary_buffer.hpp`, needs CUDA so it will live with the
   engine glue) and the engine-side `WorkerHandler`/master driver.
 * `models/graph/`: layer-range support in the `FullGraphModel` interface
@@ -235,7 +323,10 @@ cache sizing and GPU list; the handshake checks only the model identity and spli
 * `tests/test_cluster_net.cpp` (CTest `cluster_net`): codecs, framing, loopback mock worker,
   partial transfers, fault injection, the latency shim. `tests/test_cluster_session.cpp` (CTest
   `cluster_session`): lifecycle, rollback, cancel (including a 300-iteration cancel/complete race),
-  worker-side enforcement, failure paths. Host-only; both are clean under ASan/UBSan and TSan.
+  worker-side enforcement, failure paths. `tests/test_cluster_dod.cpp` (`cluster_dod`): ring, slot
+  channel, in-place codecs. `tests/test_cluster_alloc.cpp` (`cluster_alloc`): zero allocations in the
+  steady-state data plane (runs without sanitizers). Host-only; the others are clean under
+  ASan/UBSan and TSan.
 
 ## 11. Phases
 
