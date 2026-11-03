@@ -305,10 +305,34 @@ bridge is the ring: the coroutine awaits a ring descriptor, the engine thread pu
     100 us, which a spin window on the net thread would remove (candidate for the real-link tuning pass).
   Remaining for stage B: none. Stage C (io_uring backend) stays gated on real-link timings; stage D (engine glue: pinned
   slots, CUDA-event-gated publish, a `WorkerHandler` for the DeepSeek V4.1 layer range) needs the GPU.
-* **C:** raw io_uring backend, built on the ring wrapper in `memory/io_uring_backend.hpp` (extract the shared
-  ring setup/submit/complete code rather than writing a second one; that file serves NVMe expert reads and
-  is currently one ring per worker thread, not thread-safe) (`SEND_ZC`, registered buffers, optional SQPOLL), enabled only if phase-3
-  timings on the real link show the transport above about 5% of the token time (same rule as before).
+* **C (implemented 2026-11-04, opt-in, off by default):** `net/uring.*` is a small standalone raw-syscall ring (no
+  liburing). It does not share `memory/io_uring_backend.hpp` as first planned: that ring is specialised for batched file
+  reads and includes engine headers (`direct_io.hpp`, `perf_timer.hpp`), while `net/` stays dependency-free.
+  `Proactor::enable_uring()` adds the ring fd to the epoll set, so timers, readiness waits, SPSC-ring waiters and
+  io_uring operations share one loop. Operations: `uring_recv`, `uring_sendmsg` (optionally `SENDMSG_ZC`), and
+  `AsyncLink` uses them when the loop has a ring: one `MSG_WAITALL` recv per header or payload, one gather sendmsg per
+  frame, with SQEs queued during a loop turn and handed over in one `io_uring_enter`.
+  **Deadlines:** a timeout submits `ASYNC_CANCEL` and the coroutine resumes only when the original operation's CQE comes
+  back (`Status::Timeout` if it was cancelled), so a buffer in a coroutine frame is never written after it is gone. The
+  destructor cancels what is still in flight and discards those completions without dereferencing them.
+  **Tests:** the whole coroutine suite, the session suite (blocking, coroutine/epoll, coroutine/io_uring, with the
+  pipelined master and both cancel races) and the allocation test now run on both backends: all pass, 0 allocations
+  over 5000 steps on io_uring too; ASan/UBSan and TSan clean. io_uring-specific: timeout cancels the pending recv, bytes
+  arriving after a timeout are not written into the dead request's buffer, zero-copy sends of 100 KiB and 3 MiB match,
+  SQPOLL runs the same ping-pong.
+  **Loopback measurements** (this host, 2026-11-04, load average 7-13 from other agents' jobs, echo of a 16 KiB frame,
+  p50 over 5000 round trips, 4 rounds): blocking 22.8-24.9 us, coroutine/epoll 22.4-26.2 us, coroutine/io_uring
+  22.7-25.8 us. The orderings change from round to round: **no measurable difference**. One run each at 64 KiB: 43-45 us
+  (blocking, epoll), 45.6 (io_uring); at 1 MiB 447-459 us. SQPOLL was worse at small sizes (28 vs 21-24 us at 16 KiB), and
+  zero-copy was worse above 64 KiB, as predicted (64 KiB: 56 us vs 44; 1 MiB: 550 vs 450). Spin windows changed nothing
+  here. io_uring needs two loop turns per operation (reap, then resume): 20801 iterations vs 10401 for 5000 steps.
+  **Decision rule (unchanged):** keep epoll as the default. Switch a node to io_uring only if phase-3 timings on the
+  real link show the transport above about 5% of the token time AND an A/B on that link shows a gain; try SQPOLL only if
+  a core can be spared and zero-copy only for payloads well above 64 KiB (prefill chunks). Loopback says nothing about
+  a NIC, whose interrupt and DMA behaviour is exactly what these options change. `tools/cluster_link_test.cpp` takes
+  `--io blocking|epoll|uring [--sqpoll] [--zc-kb N] [--spin-us N]` so the same A/B can be run on the cable.
+  Not done: engine config keys for the I/O engine (there is no engine glue to read them yet), registered buffers and fixed
+  files (they pay for many small operations, not 16 KiB messages), multishot receive.
 * **D:** engine glue: pinned slots from `cudaMallocHost`, CUDA-event-gated publish of D2H copies,
   `WorkerHandler` for the DeepSeek V4.1 layer range.
 
@@ -396,7 +420,7 @@ cache sizing and GPU list; the handshake checks only the model identity and spli
   `cluster_link.{hpp,cpp}` (framed channel, master/worker handshake, thread-safe send, the
   latency shim `LinkSim`), `cluster_session.{hpp,cpp}` (`MasterSession`, `WorkerSession`,
   `WorkerHandler` interface the engine implements), `spsc_ring.hpp` and `slot_channel.hpp`
-  (header-only shared-nothing hand-off primitives), `coro.hpp`, `coro_sync.hpp`, `proactor.*`, `async_link.*`, `async_worker.*` (coroutine layer), `phase_trace.*` (timestamp ring). Built as the `zeromoe_net` static library.
+  (header-only shared-nothing hand-off primitives), `coro.hpp`, `coro_sync.hpp`, `proactor.*`, `async_link.*`, `async_worker.*` (coroutine layer), `uring.*` (optional io_uring backend), `phase_trace.*` (timestamp ring). Built as the `zeromoe_net` static library.
   Still to come: pinned double buffers (`boundary_buffer.hpp`, needs CUDA so it will live with the
   engine glue) and the engine-side `WorkerHandler`/master driver.
 * `models/graph/`: layer-range support in the `FullGraphModel` interface

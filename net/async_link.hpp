@@ -29,6 +29,9 @@ class AsyncLink {
   void shutdown_read() { sock_.shutdown_read(); }
   const std::string &last_error() const { return sock_.last_error(); }
   Proactor &proactor() { return p_; }
+  // With an io_uring Proactor, sends of at least `bytes` use zero-copy SENDMSG_ZC (0 = never; it only pays for large
+  // payloads and the coroutine waits for the kernel's buffer-release notification before it continues).
+  void set_zero_copy_threshold(std::size_t bytes) { zc_threshold_ = bytes; }
 
   // `b` (optional) is sent after `a` in the same frame without being copied.
   Task<Status> send(MsgType type, std::uint32_t session, std::uint64_t seq, std::uint32_t flags, const void *a,
@@ -52,6 +55,7 @@ class AsyncLink {
   AsyncMutex send_mu_;
   TcpSocket sock_;
   bool receiving_ = false;
+  std::size_t zc_threshold_ = 0;
 };
 
 Task<Status> async_accept(Proactor &p, TcpListener &l, TcpSocket &out, Clock::time_point deadline,

@@ -20,11 +20,13 @@
 #include "coro.hpp"
 #include "spsc_ring.hpp"
 #include "tcp_socket.hpp"
+#include "uring.hpp"
 
 #include <atomic>
 #include <chrono>
 #include <coroutine>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -81,6 +83,7 @@ class Proactor {
     int fd = -1;
     std::uint8_t dir = 0;          // 1 = read, 2 = write (fd waiters)
     bool (*poll)(Waiter *) = nullptr;  // ring waiters: true when satisfied
+    bool (*on_timeout)(Waiter *) = nullptr;  // io_uring ops: cancel instead of completing; true = handled
     Clock::time_point deadline = Clock::time_point::max();
   };
   static constexpr std::uint32_t kNoSlot = 0xFFFFFFFFu;
@@ -104,6 +107,53 @@ class Proactor {
     void await_suspend(std::coroutine_handle<> c) { h = c; p->arm_poller(this); }
     Status await_resume() const noexcept { return ready_now ? Status::Ok : st; }
   };
+
+  // ---- io_uring operations (optional; see enable_uring) --------------------------------------------------------
+  // Completion-based I/O: the kernel moves the bytes and the coroutine resumes with the result, instead of being told
+  // "readable" and then calling recv. A deadline cancels the operation and resumes with Status::Timeout only after the
+  // kernel has handed the buffer back, so a buffer in the awaiting coroutine's frame is never written after it is gone.
+  struct UringResult { Status st; int res; };   // st Ok: the op completed and res is its result (>= 0 bytes, < 0 -errno)
+  struct UringWait : Waiter {
+    int res = 0;
+    bool cancelled = false, notif_wait = false;
+    void (*prep)(UringWait *, io_uring_sqe *) = nullptr;
+    bool await_ready() const noexcept { return false; }
+    void await_suspend(std::coroutine_handle<> c) { h = c; p->uring_submit(this); }
+    UringResult await_resume() const noexcept { return {st, res}; }
+  };
+  struct UringRecv : UringWait { int sock; void *buf; std::size_t len; int flags; };
+  struct UringSendMsg : UringWait { int sock; const void *msg; int flags; bool zc; };
+  // Enables the ring (call before run()). The ring fd joins the epoll set, so timers, readiness waits, rings and
+  // io_uring operations all share one loop. false: unsupported/forbidden here; keep using the epoll path.
+  bool enable_uring(const UringRing::Options &o, std::string *error = nullptr);
+  bool uring_enabled() const { return uring_ != nullptr; }
+  bool uring_zero_copy_supported() const { return uring_ && uring_->supports(IORING_OP_SENDMSG_ZC); }
+  UringRecv uring_recv(int fd, void *buf, std::size_t len, int msg_flags, Clock::time_point deadline) {
+    UringRecv w; w.p = this; w.sock = fd; w.buf = buf; w.len = len; w.flags = msg_flags; w.deadline = deadline;
+    w.prep = [](UringWait *b, io_uring_sqe *sqe) {
+      auto *self = static_cast<UringRecv *>(b);
+      sqe->opcode = IORING_OP_RECV; sqe->fd = self->sock;
+      sqe->addr = reinterpret_cast<std::uint64_t>(self->buf); sqe->len = static_cast<std::uint32_t>(self->len);
+      sqe->msg_flags = static_cast<std::uint32_t>(self->flags);
+    };
+    w.on_timeout = &Proactor::uring_timeout;
+    return w;
+  }
+  // `msg` (a msghdr with its iovec) must stay valid until the op completes: keep it in the calling coroutine's frame.
+  UringSendMsg uring_sendmsg(int fd, const void *msghdr_ptr, int msg_flags, bool zero_copy, Clock::time_point deadline) {
+    UringSendMsg w; w.p = this; w.sock = fd; w.msg = msghdr_ptr; w.flags = msg_flags; w.zc = zero_copy; w.deadline = deadline;
+    w.prep = [](UringWait *b, io_uring_sqe *sqe) {
+      auto *self = static_cast<UringSendMsg *>(b);
+      sqe->opcode = self->zc ? IORING_OP_SENDMSG_ZC : IORING_OP_SENDMSG; sqe->fd = self->sock;
+      sqe->addr = reinterpret_cast<std::uint64_t>(self->msg); sqe->len = 1;
+      sqe->msg_flags = static_cast<std::uint32_t>(self->flags);
+    };
+    w.on_timeout = &Proactor::uring_timeout;
+    return w;
+  }
+  // Statistics for tests: operations in flight, SQE batches handed to the kernel.
+  unsigned uring_inflight() const { return uring_inflight_; }
+  std::uint64_t uring_submits() const { return uring_submits_; }
 
   IoWait wait_readable(int fd, Clock::time_point deadline = Clock::time_point::max()) { return io(fd, 1, deadline); }
   IoWait wait_writable(int fd, Clock::time_point deadline = Clock::time_point::max()) { return io(fd, 2, deadline); }
@@ -138,6 +188,11 @@ class Proactor {
   // coroutines currently waiting (no stale entries, no growth after warm-up).
   struct Slot { Waiter *w = nullptr; Clock::time_point at{}; std::uint32_t pos = 0; };
 
+  void uring_submit(UringWait *w);
+  static bool uring_timeout(Waiter *w);
+  void uring_cancel(UringWait *w);
+  void reap_uring();
+  void flush_uring();
   void arm_fd(Waiter *w);
   void arm_timer_only(Waiter *w);
   void arm_poller(Waiter *w);
@@ -155,6 +210,9 @@ class Proactor {
   void run_ready();
 
   int epfd_ = -1, evfd_ = -1;
+  std::unique_ptr<UringRing> uring_;
+  unsigned uring_inflight_ = 0;
+  std::uint64_t uring_submits_ = 0;
   std::atomic<int> external_{0};
   bool virtual_ = false;
   Clock::time_point vnow_{};

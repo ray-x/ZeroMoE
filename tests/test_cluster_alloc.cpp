@@ -29,6 +29,16 @@ void operator delete[](void *p, std::size_t) noexcept { std::free(p); }
 using namespace zeromoe::net;
 using namespace std::chrono_literals;
 
+// Test loops run on either I/O backend: epoll readiness (default) or io_uring completions (g_uring).
+static bool g_uring = false;
+struct TestProactor : Proactor {
+  TestProactor() {
+    if (!g_uring) return;
+    std::string err;
+    if (!enable_uring({}, &err)) { std::fprintf(stderr, "io_uring unavailable: %s\n", err.c_str()); std::exit(77); }
+  }
+};
+
 // ---- coroutine data plane: both ends on one Proactor ----------------------------------------------------------
 namespace {
 Task<void> co_server(Proactor &p, AsyncLink &link, int n) {
@@ -97,7 +107,7 @@ static int run_session_phase(bool pipelined) {
       l.accept(b, deadline_after(2s), &err) != Status::Ok) { std::fprintf(stderr, "setup failed\n"); return 2; }
   a.tune({}); b.tune({});
   ClusterLink mlink(std::move(a));
-  Proactor p;
+  TestProactor p;
   AsyncLink wlink(p, std::move(b));
   InPlaceHandler h;
   AsyncWorkerOptions ao; ao.slot_bytes = 1u << 16;
@@ -145,7 +155,7 @@ static int run_session_phase(bool pipelined) {
 }
 
 static int run_coroutine_phase() {
-  Proactor p;
+  TestProactor p;
   TcpListener l;
   std::string err;
   TcpSocket a, b;
@@ -217,9 +227,13 @@ int main() {
   const long allocs = g_allocs.load();
   std::printf("steady-state allocations over %d steps (both sides): %ld\n", kIters, allocs);
   if (failures.load() || allocs != 0) { std::fprintf(stderr, "FAIL\n"); return 1; }
-  if (const int rc = run_coroutine_phase()) return rc;
-  if (const int rc = run_session_phase(false)) return rc;
-  if (const int rc = run_session_phase(true)) return rc;
+  for (const bool uring : {false, true}) {
+    g_uring = uring;
+    std::printf("-- backend: %s\n", uring ? "io_uring" : "epoll");
+    if (const int rc = run_coroutine_phase()) return rc;
+    if (const int rc = run_session_phase(false)) return rc;
+    if (const int rc = run_session_phase(true)) return rc;
+  }
   std::puts("cluster_alloc_test: all passed");
   return 0;
 }

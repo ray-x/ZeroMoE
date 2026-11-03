@@ -74,6 +74,8 @@ void TcpSocket::shutdown_both() {
   if (fd_ >= 0) ::shutdown(fd_, SHUT_RDWR);
 }
 
+void TcpSocket::note_error(const char *what, int err) { err_ = std::string(what) + ": " + std::strerror(err); }
+
 void TcpSocket::shutdown_read() {
   if (fd_ >= 0) ::shutdown(fd_, SHUT_RD);
 }

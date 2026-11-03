@@ -7,6 +7,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <cstdio>
+#include <cstdlib>
 #include <algorithm>
 #include <cstring>
 #include <memory>
@@ -15,6 +16,16 @@
 
 using namespace zeromoe::net;
 using namespace std::chrono_literals;
+
+// Test loops run on either I/O backend: epoll readiness (default) or io_uring completions (g_uring).
+static bool g_uring = false;
+struct TestProactor : Proactor {
+  TestProactor() {
+    if (!g_uring) return;
+    std::string err;
+    if (!enable_uring({}, &err)) { std::fprintf(stderr, "io_uring unavailable: %s\n", err.c_str()); std::exit(77); }
+  }
+};
 
 static int failures = 0;
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); ++failures; } } while (0)
@@ -37,7 +48,7 @@ Task<void> sum_many(int n, long *out) {
 }
 
 void test_task_basics() {
-  Proactor p;
+  TestProactor p;
   CHECK(p.run_until_complete(mid(3)) == 18);       // a=6, b=12
   long total = 0;
   p.run_until_complete(sum_many(1000, &total));
@@ -66,7 +77,7 @@ Task<void> timers_scenario(Proactor &p, std::vector<int> *order, double *elapsed
   co_await p.sleep_until(Clock::now() - 1s);   // a deadline in the past returns without suspending
 }
 void test_timers() {
-  Proactor p;
+  TestProactor p;
   std::vector<int> order;
   double ms = 0;
   p.run_until_complete(timers_scenario(p, &order, &ms));
@@ -121,7 +132,7 @@ Task<void> readiness_scenario(Proactor &p, Pair &pr) {
   co_await p.sleep_for(20ms);
 }
 void test_readiness() {
-  Proactor p; Pair pr; CHECK(make_pair(pr));
+  TestProactor p; Pair pr; CHECK(make_pair(pr));
   p.run_until_complete(readiness_scenario(p, pr));
   p.forget(pr.a.fd()); p.forget(pr.b.fd());
 }
@@ -141,7 +152,7 @@ Task<void> stress_scenario(Proactor &p, std::vector<StressSlot> *slots) {
   co_await p.sleep_for(700ms);
 }
 void test_timer_heap_stress() {
-  Proactor p;
+  TestProactor p;
   std::mt19937 rng(7);
   constexpr int kN = 600;
   std::vector<StressSlot> slots(kN);
@@ -188,7 +199,7 @@ Task<void> async_echo_server(Proactor &p, TcpListener &l, int *frames) {
 }
 
 void test_sync_client_async_server() {
-  Proactor p;
+  TestProactor p;
   TcpListener l; std::string err;
   CHECK(l.listen("127.0.0.1", 0, &err) == Status::Ok);
   std::atomic<bool> good{true};
@@ -238,7 +249,7 @@ Task<void> async_client(Proactor &p, std::uint16_t port, bool *good) {
 }
 
 void test_async_client_sync_server() {
-  Proactor p;
+  TestProactor p;
   TcpListener l; std::string err;
   CHECK(l.listen("127.0.0.1", 0, &err) == Status::Ok);
   std::thread server([&] {
@@ -284,7 +295,7 @@ Task<void> ping_client(Proactor &p, std::uint16_t port, int n, int *done) {
   co_await p.sleep_for(20ms);
 }
 void test_both_async() {
-  Proactor p;
+  TestProactor p;
   TcpListener l; std::string err;
   CHECK(l.listen("127.0.0.1", 0, &err) == Status::Ok);
   p.spawn(ping_server(p, l));
@@ -353,7 +364,7 @@ Task<void> bad_frames_scenario(Proactor &p) {
     CHECK_ST(s1, Status::Timeout);
   }
 }
-void test_bad_frames() { Proactor p; p.run_until_complete(bad_frames_scenario(p)); }
+void test_bad_frames() { TestProactor p; p.run_until_complete(bad_frames_scenario(p)); }
 
 Task<void> connect_scenario(Proactor &p) {
   std::string err;
@@ -372,10 +383,10 @@ Task<void> connect_scenario(Proactor &p) {
   CHECK_ST(co_await async_accept(p, quiet, none, Clock::now() + 100ms, &err), Status::Timeout);
 }
 void test_connect_accept() {
-  Proactor p;
+  TestProactor p;
   p.run_until_complete(connect_scenario(p));
   { // the worker starts listening late: connect keeps retrying and succeeds
-    Proactor q;
+    TestProactor q;
     TcpListener l; std::string err;
     CHECK(l.listen("127.0.0.1", 0, &err) == Status::Ok);
     const std::uint16_t port = l.bound_port();
@@ -395,6 +406,88 @@ void test_connect_accept() {
   }
 }
 
+// ---- io_uring specifics (only on the io_uring backend) -----------------------------------------------------------------
+
+Task<void> uring_timeout_scenario(Proactor &p) {
+  Pair pr; CHECK(make_pair(pr));
+  AsyncLink rx(p, std::move(pr.b));
+  CHECK(p.uring_enabled());
+  { // a deadline cancels the pending recv and resumes only after the kernel returned the buffer
+    Frame f;
+    const auto t0 = p.now();
+    CHECK_ST(co_await rx.recv(f, p.now() + 80ms), Status::Timeout);
+    const auto ms = std::chrono::duration<double, std::milli>(p.now() - t0).count();
+    CHECK(ms >= 75 && ms < 2000);
+    CHECK(p.uring_inflight() == 0);          // the cancelled op is fully accounted for
+  }
+  { // bytes that arrive AFTER the timeout must not be written into the dead request's buffer: the next read sees them intact
+    Pair q; CHECK(make_pair(q));
+    AsyncLink r2(p, std::move(q.b));
+    Frame dead;
+    CHECK_ST(co_await r2.recv(dead, p.now() + 40ms), Status::Timeout);
+    const std::vector<std::uint8_t> payload(100, 9);
+    ClusterLink tx(std::move(q.a));
+    CHECK_ST(tx.send(MsgType::Ping, 1, 42, payload, 1s), Status::Ok);
+    Frame f;
+    CHECK_ST(co_await r2.recv(f, p.now() + 2s), Status::Ok);
+    CHECK(f.header.seq == 42 && f.payload == payload);
+  }
+}
+
+Task<void> uring_zc_scenario(Proactor &p, std::size_t bytes, bool *good) {
+  Pair pr; CHECK(make_pair(pr));
+  AsyncLink tx(p, std::move(pr.a));
+  tx.set_zero_copy_threshold(64 * 1024);
+  CHECK(p.uring_zero_copy_supported());
+  std::vector<std::uint8_t> data(bytes);
+  std::iota(data.begin(), data.end(), std::uint8_t(3));
+  std::thread rx([&, sock = std::make_shared<TcpSocket>(std::move(pr.b))]() mutable {
+    ClusterLink link(std::move(*sock));
+    Frame f;
+    *good = link.recv(f, 10s) == Status::Ok && f.payload == data;
+  });
+  const std::size_t cut = bytes / 4;
+  CHECK_ST(co_await tx.send(MsgType::Ping, 1, 1, 0, data.data(), cut, data.data() + cut, bytes - cut, p.now() + 10s), Status::Ok);
+  co_await p.sleep_for(50ms);
+  rx.join();
+}
+
+void test_uring_specific() {
+  if (!g_uring) return;
+  { TestProactor p; p.run_until_complete(uring_timeout_scenario(p)); }
+  for (std::size_t n : {std::size_t(100 << 10), std::size_t(3u << 20)}) {   // zero-copy needs a real receiver, so it runs on a thread
+    TestProactor p; bool good = false;
+    p.run_until_complete(uring_zc_scenario(p, n, &good));
+    CHECK(good);
+  }
+  { // SQPOLL: the kernel polls the SQ; the same ping-pong must still work
+    Proactor p;
+    std::string err;
+    UringRing::Options o; o.sqpoll = true;
+    if (!p.enable_uring(o, &err)) { std::printf("  (sqpoll unavailable here: %s)\n", err.c_str()); }
+    else {
+      TcpListener l;
+      CHECK(l.listen("127.0.0.1", 0, &err) == Status::Ok);
+      p.spawn(ping_server(p, l));
+      int done = 0;
+      p.run_until_complete(ping_client(p, l.bound_port(), 500, &done));
+      CHECK(done == 500);
+    }
+  }
+  { // batching: coroutines queue their operations during a turn and the loop hands them over together
+    TestProactor p;
+    TcpListener l; std::string err;
+    CHECK(l.listen("127.0.0.1", 0, &err) == Status::Ok);
+    p.spawn(ping_server(p, l));
+    int done = 0;
+    p.run_until_complete(ping_client(p, l.bound_port(), 1000, &done));
+    CHECK(done == 1000);
+    CHECK(p.uring_submits() > 0 && p.uring_inflight() == 0);
+    std::printf("  uring: %llu submit calls for ~%d operations (iterations %llu)\n",
+                static_cast<unsigned long long>(p.uring_submits()), done * 4, static_cast<unsigned long long>(p.iterations()));
+  }
+}
+
 // ---- ring bridge and cross-thread -------------------------------------------------------------------------
 
 Task<void> ring_consumer(Proactor &p, SpscRing<std::uint64_t, 64> &ring, std::uint64_t n, bool *ordered) {
@@ -407,7 +500,7 @@ Task<void> ring_consumer(Proactor &p, SpscRing<std::uint64_t, 64> &ring, std::ui
   CHECK_ST(co_await p.pop(ring, unused, Clock::now() + 60ms), Status::Timeout);   // nothing more: deadline
 }
 void run_ring_test(std::chrono::microseconds spin) {
-  Proactor p;
+  TestProactor p;
   p.set_spin(spin);
   SpscRing<std::uint64_t, 64> ring;
   constexpr std::uint64_t kN = 20000;
@@ -442,12 +535,12 @@ Task<void> post_scenario(Proactor &p, std::thread::id *loop_thread, std::thread:
   co_await PostAwait{p, resumed_on};
 }
 void test_post_and_stop() {
-  Proactor p;
+  TestProactor p;
   std::thread::id loop{}, resumed{};
   p.run_until_complete(post_scenario(p, &loop, &resumed));
   CHECK(loop == resumed && loop != std::thread::id{});
   // stop() from another thread ends run() promptly even though the loop is asleep
-  Proactor q;
+  TestProactor q;
   std::thread stopper([&] { std::this_thread::sleep_for(80ms); q.stop(); });
   const auto t0 = Clock::now();
   q.run();
@@ -459,7 +552,7 @@ void test_post_and_stop() {
 
 }  // namespace
 
-int main() {
+static void run_all() {
   test_task_basics();
   test_timers();
   test_readiness();
@@ -471,6 +564,15 @@ int main() {
   test_connect_accept();
   test_ring_bridge();
   test_post_and_stop();
+  test_uring_specific();
+}
+
+int main() {
+  for (const bool uring : {false, true}) {
+    g_uring = uring;
+    std::printf("-- backend: %s\n", uring ? "io_uring" : "epoll");
+    run_all();
+  }
   if (failures) { std::fprintf(stderr, "%d failure(s)\n", failures); return 1; }
   std::puts("cluster_coro_test: all passed");
   return 0;

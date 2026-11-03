@@ -65,6 +65,7 @@ class TcpSocket {
   IoResult send_some(const void *a, std::size_t na, const void *b, std::size_t nb, std::size_t &n);
   IoResult recv_some(void *data, std::size_t cap, std::size_t &n);
 
+  void note_error(const char *what, int err);   // records "what: strerror(err)" for last_error()
   // Text for the last Io failure (strerror).
   const std::string &last_error() const { return err_; }
 
