@@ -140,6 +140,43 @@ Status TcpSocket::send_all2(const void *a, std::size_t na, const void *b, std::s
   return Status::Ok;
 }
 
+TcpSocket::IoResult TcpSocket::send_some(const void *a, std::size_t na, const void *b, std::size_t nb,
+                                         std::size_t &n) {
+  n = 0;
+  if (fd_ < 0) return IoResult::Closed;
+  iovec iov[2];
+  int cnt = 0;
+  if (na) iov[cnt++] = {const_cast<void *>(a), na};
+  if (nb) iov[cnt++] = {const_cast<void *>(b), nb};
+  if (cnt == 0) return IoResult::Ok;
+  msghdr m{};
+  m.msg_iov = iov;
+  m.msg_iovlen = cnt;
+  for (;;) {
+    const ssize_t r = ::sendmsg(fd_, &m, MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (r >= 0) { n = static_cast<std::size_t>(r); return IoResult::Ok; }
+    if (errno == EINTR) continue;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) return IoResult::WouldBlock;
+    err_ = errno_text("send");
+    return errno == EPIPE || errno == ECONNRESET ? IoResult::Closed : IoResult::Error;
+  }
+}
+
+TcpSocket::IoResult TcpSocket::recv_some(void *data, std::size_t cap, std::size_t &n) {
+  n = 0;
+  if (fd_ < 0) return IoResult::Closed;
+  if (cap == 0) return IoResult::Ok;
+  for (;;) {
+    const ssize_t r = ::recv(fd_, data, cap, MSG_DONTWAIT);
+    if (r > 0) { n = static_cast<std::size_t>(r); return IoResult::Ok; }
+    if (r == 0) return IoResult::Closed;
+    if (errno == EINTR) continue;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) return IoResult::WouldBlock;
+    err_ = errno_text("recv");
+    return errno == ECONNRESET ? IoResult::Closed : IoResult::Error;
+  }
+}
+
 Status TcpSocket::recv_all(void *data, std::size_t n, Clock::time_point deadline, bool *got_any) {
   if (fd_ < 0) return Status::Closed;
   auto *p = static_cast<std::uint8_t *>(data);
@@ -194,6 +231,22 @@ Status TcpListener::listen(const std::string &host, std::uint16_t port, std::str
   port_ = ntohs(a.sin_port);
   fd_ = fd;
   return Status::Ok;
+}
+
+Status TcpListener::try_accept(TcpSocket &out, std::string *error) {
+  if (fd_ < 0) return Status::Closed;
+  for (;;) {
+    const int c = ::accept4(fd_, nullptr, nullptr, SOCK_CLOEXEC);
+    if (c >= 0) {
+      if (!set_nonblocking(c)) { ::close(c); if (error) *error = errno_text("fcntl"); return Status::Io; }
+      out = TcpSocket(c);
+      return Status::Ok;
+    }
+    if (errno == EINTR) continue;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) return Status::Timeout;
+    if (error) *error = errno_text("accept");
+    return Status::Io;
+  }
 }
 
 Status TcpListener::accept(TcpSocket &out, Clock::time_point deadline, std::string *error) {
