@@ -42,7 +42,8 @@ if command -v nvidia-smi >/dev/null 2>&1; then
   apps="$(nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader 2>/dev/null || true)"
   [[ -n "$apps" ]] && { echo "GPU compute processes are running:" >&2; echo "$apps" >&2; busy=1; }
 fi
-others="$(pgrep -af 'zeromoe|llama-bench|llama-server|llama-cli|ollama|vllm' | grep -v 'check_split_qwen' || true)"
+# Match the executable name, not the command line: a shell that merely mentions "zeromoe" in its text is not an inference run.
+others="$(pgrep -l -x 'zeromoe|llama-bench|llama-server|llama-cli|ollama|vllm' || true)"
 [[ -n "$others" ]] && { echo "other inference processes are running:" >&2; echo "$others" | cut -c1-200 >&2; busy=1; }
 [[ $busy -eq 0 ]] || { echo "refusing to run on a busy box" >&2; exit 3; }
 
