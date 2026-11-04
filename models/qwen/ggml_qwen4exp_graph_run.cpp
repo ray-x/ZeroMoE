@@ -392,6 +392,17 @@ bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
                             static_cast<size_t>(g.D) * g.HC * sizeof(float));
     g.decode_last_pos = pos_base;
     g.decode_host_state_dirty = false;
+    // The PLE n-gram window advances once per decoded token on whichever node owns the PLE layer (the early return
+    // must not skip it, or the next step hashes a stale window).
+    if (has_ple_layer(engine.model_file.architecture_config)) {
+      auto &hist = engine.qwen4exp_ple_tok_hist;
+      hist.push_back(token_ids[0]);
+      const int keep = std::max(
+          0, engine.model_file.architecture_config.ple_ngram_size - 1);
+      if (static_cast<int>(hist.size()) > keep)
+        hist.erase(hist.begin(), hist.end() - keep);
+      engine.qwen4exp_ple_next_pos = pos_base + 1;
+    }
     return true;
   }
   const bool need_host_hidden =

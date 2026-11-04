@@ -62,8 +62,13 @@ run_node whole   "$WHOLE" --cluster-boundary-out "$OUT/whole"
 run_node node_a  "$ACFG"  --cluster-layer-range "0:$SPLIT"        --cluster-boundary-out "$OUT/a"
 run_node node_b  "$BCFG"  --cluster-layer-range "$SPLIT:$NL"      --cluster-boundary-in "$OUT/a" --cluster-boundary-out "$OUT/b"
 
-grep -q "built layer range\|\[QWEN-RANGE\] graph covers layers \[0,$SPLIT)" "$OUT/node_a.log" || { echo "FAIL: node A did not report its layer range" >&2; exit 5; }
-grep -q "\[QWEN-RANGE\] graph covers layers \[$SPLIT,$NL)" "$OUT/node_b.log" || { echo "FAIL: node B did not report its layer range" >&2; exit 5; }
+cfg_log() { sed -n 's/^log_path *= *"\(.*\)"/\1/p' "$1" | head -1; }   # the engine logs to the config's log_path
+saw_range() {  # label config pattern: the console log or the config's log file must show the range line
+  grep -q "$3" "$OUT/$1.log" 2>/dev/null && return 0
+  local lf; lf="$(cfg_log "$2")"; [[ -n "$lf" && -f "$lf" ]] && grep -q "$3" "$lf"
+}
+saw_range node_a "$ACFG" "QWEN-RANGE\] graph covers layers \[0,$SPLIT)" || { echo "FAIL: node A did not report its layer range" >&2; exit 5; }
+saw_range node_b "$BCFG" "QWEN-RANGE\] graph covers layers \[$SPLIT,$NL)" || { echo "FAIL: node B did not report its layer range" >&2; exit 5; }
 
 compare() {  # dirA dirB label
   local a="$1" b="$2" label="$3" n=0 bad=0 first=""
