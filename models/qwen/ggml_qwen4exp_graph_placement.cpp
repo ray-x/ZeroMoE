@@ -556,7 +556,7 @@ size_t full_expert_source_bytes(const StreamingEngine &engine,
   const int limit = layer_limit > 0 ? std::min(layer_limit, c.n_layers)
                                     : c.n_layers;
   for (int layer = 0; layer < limit; ++layer) {
-    if (engine.qwen_ram_vram_only_layer(layer))
+    if (engine.qwen_ram_vram_only_layer(layer) || engine.cluster_layer_outside_range(layer))
       continue;
     // When main.cpp prepared a complete graph-RAM arena, the three packed
     // expert planes for this layer are already resident in DDR.  The full

@@ -381,7 +381,7 @@ bool qwen4exp_full_graph_prepare(StreamingEngine &engine, int S, int pos_base,
       !prefill_compact_arena_needed;
   if (engine.qwen_ram_preload_all_experts) {
     for (int layer = 0; layer < c.n_layers; ++layer) {
-      if (engine.qwen_ram_vram_only_layer(layer))
+      if (engine.qwen_ram_vram_only_layer(layer) || engine.cluster_layer_outside_range(layer))
         continue;
       if (!engine.graph_ram_layer_ready(layer)) {
         LOG_WARN("[GGML-QWEN-FULL] disabled: ram_preload_all_experts "
