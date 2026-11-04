@@ -14,6 +14,8 @@
 #include "engine_runner.hpp"
 #include "generation_loop.hpp"
 
+#include <chrono>
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -82,23 +84,34 @@ std::expected<void, std::string> EngineRunner::run_range_driver() {
            forced.size(), in_dir.empty() ? "-" : in_dir.c_str(), out_dir.c_str());
 
   std::vector<float> logits(static_cast<size_t>(V));
+  // Timing: compute = the layer range only (layers_forward_gguf incl. the host embed/expand and the output read-back of
+  // the graph); io = boundary/logits file read+write. Files stand in for the network here, so io is not link time.
+  struct StepTime { std::string tag; double compute_ms, io_ms; };
+  std::vector<StepTime> times;
+  using Clock = std::chrono::steady_clock;
+  auto ms_since = [](Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
   auto step = [&](const std::string &tag, const int *ids, int S, int pos) -> std::expected<void, std::string> {
     const size_t stream_floats = static_cast<size_t>(S) * HC * D;
+    double io_ms = 0.0;
     std::vector<float> hidden(static_cast<size_t>(S) * D, 0.0f);
     if (first) {
       for (int s = 0; s < S; ++s) embed_token(engine, ids[s], D, hidden.data() + static_cast<size_t>(s) * D);
       hc_expand_embedding(engine, hidden.data(), S, D);
     } else {
       std::vector<float> in;
+      const auto t_io = Clock::now();
       if (!read_f32(in_dir / ("b_" + tag + ".f32"), stream_floats, in, err)) return std::unexpected("range driver: " + err);
       engine.hc_stream_buf = std::move(in);
+      io_ms += ms_since(t_io);
     }
     if (last) {
       engine.qwen4exp_full_graph_logits_target = logits.data();
       engine.qwen4exp_full_graph_logits_target_size = V;
       engine.qwen4exp_full_graph_logits_ready = false;
     }
+    const auto t_fwd = Clock::now();
     layers_forward_gguf(engine, ram_mgr, prefetcher, hidden.data(), S, pos, ids);
+    const double compute_ms = ms_since(t_fwd);
     engine.qwen4exp_full_graph_logits_target = nullptr;
     engine.qwen4exp_full_graph_logits_target_size = 0;
     engine.full_graph_output_ready = false;
@@ -109,14 +122,21 @@ std::expected<void, std::string> EngineRunner::run_range_driver() {
       if (!engine.qwen4exp_full_graph_logits_ready)
         return std::unexpected("range driver: the graph produced no logits at step " + tag);
       engine.qwen4exp_full_graph_logits_ready = false;
+      const auto t_io = Clock::now();
       if (!write_f32(out_dir / ("logits_" + tag + ".f32"), logits.data(), logits.size(), err))
         return std::unexpected("range driver: " + err);
+      io_ms += ms_since(t_io);
     } else {
       if (engine.hc_stream_buf.size() < stream_floats)
         return std::unexpected("range driver: no boundary streams were produced at step " + tag);
+      const auto t_io = Clock::now();
       if (!write_f32(out_dir / ("b_" + tag + ".f32"), engine.hc_stream_buf.data(), stream_floats, err))
         return std::unexpected("range driver: " + err);
+      io_ms += ms_since(t_io);
     }
+    times.push_back({tag, compute_ms, io_ms});
+    LOG_INFO("[RANGE-TIME] step=%s tokens=%d pos=%d compute_ms=%.3f io_ms=%.3f bytes=%zu\n", tag.c_str(), S, pos, compute_ms,
+             io_ms, stream_floats * sizeof(float));
     return {};
   };
 
@@ -135,6 +155,28 @@ std::expected<void, std::string> EngineRunner::run_range_driver() {
     char tag[32];
     std::snprintf(tag, sizeof(tag), "dec%04zu", i);
     if (auto r = step(tag, &forced[i], 1, n + static_cast<int>(i)); !r) return r;
+  }
+  {
+    // Summary: prefill = the "prefill*" steps; decode statistics skip the first 3 decode steps (graph warm-up), like
+    // the engine's decode_tok_s.
+    double pre_ms = 0.0, pre_tok = 0.0;
+    std::vector<double> dec;
+    for (const auto &t : times) {
+      if (t.tag.rfind("prefill", 0) == 0) pre_ms += t.compute_ms;
+      else dec.push_back(t.compute_ms);
+    }
+    pre_tok = static_cast<double>(n);
+    std::vector<double> steady(dec.size() > 3 ? dec.begin() + 3 : dec.end(), dec.end());
+    double mean = 0.0;
+    for (double v : steady) mean += v;
+    if (!steady.empty()) mean /= static_cast<double>(steady.size());
+    std::sort(steady.begin(), steady.end());
+    const double p50 = steady.empty() ? 0.0 : steady[steady.size() / 2];
+    const double p95 = steady.empty() ? 0.0 : steady[std::min(steady.size() - 1, static_cast<size_t>(steady.size() * 0.95))];
+    LOG_INFO("[RANGE-SUMMARY] layers [%d,%d) prefill: %d tokens %.1f ms (%.1f tok/s); decode (steps>=3, n=%zu): mean %.2f ms "
+             "p50 %.2f p95 %.2f -> %.1f tok/s equivalent\n",
+             lo, hi, n, pre_ms, pre_ms > 0 ? pre_tok * 1000.0 / pre_ms : 0.0, steady.size(), mean, p50, p95,
+             mean > 0 ? 1000.0 / mean : 0.0);
   }
   LOG_INFO("[RANGE-DRIVER] done: %zu prefill chunk(s) and %zu decode step(s) written to %s\n", static_cast<size_t>(chunk_index),
            forced.size(), out_dir.c_str());
