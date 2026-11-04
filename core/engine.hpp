@@ -2849,6 +2849,11 @@ public:
         for (size_t layer = 0; layer < requested.size(); ++layer) {
             if (!requested[layer] || layers_experts[layer].size() < (size_t)n_experts)
                 continue;
+            // Cluster range node: layers outside [cluster_layer_lo, cluster_layer_hi) belong to the other node and
+            // are never executed here, so they get no DDR arena (about 0.66 GiB each for Qwen 3.8 Flash).
+            if (cluster_layer_hi > 0 &&
+                ((int)layer < cluster_layer_lo || (int)layer >= cluster_layer_hi))
+                continue;
 
             size_t gb = 0, ub = 0, db = 0;
             const GGUFTensor *gM = nullptr, *uM = nullptr, *dM = nullptr;
