@@ -154,6 +154,21 @@ bool graph_dense_weight_name(const std::string &name) {
          name == "output_norm.weight";
 }
 
+// True when a graph weight belongs to the other node of a cluster layer range: "blk.N.*" outside [layer_lo, range_end),
+// and the output head (norm, hyper-connection head, projection) on a range that does not end at the last layer. A whole
+// model graph keeps everything.
+static bool weight_outside_range(const FullGraph &g, const std::string &name) {
+  if (!g.ranged())
+    return false;
+  if (name.rfind("blk.", 0) == 0) {
+    const int layer = std::atoi(name.c_str() + 4);
+    return layer < g.layer_lo || layer >= g.range_end();
+  }
+  if (name.rfind("output", 0) == 0)
+    return !g.range_last();
+  return false;
+}
+
 bool init_device_dense_arena(FullGraph &g) {
   if (g.dense_source_graph) {
     FullGraph &source = *g.dense_source_graph;
@@ -174,7 +189,7 @@ bool init_device_dense_arena(FullGraph &g) {
   size_t bytes = 0;
   int tensors = 0;
   for (const auto &[name, q] : g.engine->resident_layers) {
-    if (!q.host_ptr || !graph_dense_weight_name(name))
+    if (!q.host_ptr || !graph_dense_weight_name(name) || weight_outside_range(g, name))
       continue;
     constexpr size_t kTensorSlack = 4096;
     if (bytes > SIZE_MAX - q.meta.size_bytes - kTensorSlack)
@@ -226,7 +241,7 @@ bool init_device_state_arena(FullGraph &g) {
     bytes += n + kSlack;
     return true;
   };
-  for (int l = 0; l < g.n_layers; ++l) {
+  for (int l = g.layer_lo; l < g.range_end(); ++l) {   // a cluster range node holds state for its own layers only
     if (!qwen4exp_is_gdn_layer(c, l) && g.decode_mode) {
       const size_t kv = static_cast<size_t>(g.kv_capacity) * g.Hkv * g.hd *
                         sizeof(float);
