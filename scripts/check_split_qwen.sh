@@ -13,17 +13,20 @@
 # script checks only that the keys named in --same-keys agree, it cannot prove placement equality for you.
 #
 #   scripts/check_split_qwen.sh --binary B --whole-config W.toml --a-config A.toml --b-config B.toml \
+#       [--env-whole/--env-a/--env-b "VAR=val ..."]   (e.g. --env-b CUDA_VISIBLE_DEVICES=1 puts node B on the second card)
 #       --prompt-tokens P.txt --decode-tokens T.txt --split 24 [--out DIR] [--control]
 #
 # Run on a quiet box: refuses to start if a GPU compute process or another inference process is running. Node A and node B
 # run one after the other (A must finish before B reads its files), so each can use the whole machine.
 set -euo pipefail
+ENV_whole="" ENV_whole_repeat="" ENV_node_a="" ENV_node_b=""
 BIN="" WHOLE="" ACFG="" BCFG="" PROMPT="" DECODE="" SPLIT="" OUT="" CONTROL=0 NL=48
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --binary) BIN="$2"; shift 2 ;; --whole-config) WHOLE="$2"; shift 2 ;; --a-config) ACFG="$2"; shift 2 ;;
     --b-config) BCFG="$2"; shift 2 ;; --prompt-tokens) PROMPT="$2"; shift 2 ;; --decode-tokens) DECODE="$2"; shift 2 ;;
     --split) SPLIT="$2"; shift 2 ;; --layers) NL="$2"; shift 2 ;; --out) OUT="$2"; shift 2 ;; --control) CONTROL=1; shift ;;
+    --env-whole) ENV_whole="$2"; ENV_whole_repeat="$2"; shift 2 ;; --env-a) ENV_node_a="$2"; shift 2 ;; --env-b) ENV_node_b="$2"; shift 2 ;;
     -h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -50,8 +53,9 @@ mkdir -p "$OUT"
 
 run_node() {  # label config extra-args...
   local label="$1" cfg="$2"; shift 2
+  local ev="ENV_$label"; local -a envp=(); [[ -n "${!ev:-}" ]] && envp=(env ${!ev})   # e.g. --env-b CUDA_VISIBLE_DEVICES=1
   echo "== run: $label"
-  "$HERE/scripts/run_capped.sh" -- "$BIN" --config "$cfg" --temp 0 --force-start \
+  "$HERE/scripts/run_capped.sh" -- "${envp[@]}" "$BIN" --config "$cfg" --temp 0 --force-start \
       --cluster-prompt-tokens "$PROMPT" --cluster-decode-tokens "$DECODE" "$@" > "$OUT/$label.log" 2>&1 || {
         echo "run '$label' failed; tail of $OUT/$label.log:" >&2; tail -20 "$OUT/$label.log" >&2; exit 4; }
   grep -qiE 'layered|legacy per-expert' "$OUT/$label.log" && { echo "FAIL: $label fell into layered/legacy execution" >&2; exit 5; }
