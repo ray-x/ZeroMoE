@@ -3111,6 +3111,12 @@ public:
         return true;
     }
 
+    // True for a layer that belongs to the other node of a cluster layer range: this process never runs it, so it needs
+    // no DDR arena, no expert source and no placement.
+    bool cluster_layer_outside_range(int layer) const {
+        return cluster_layer_hi > 0 && (layer < cluster_layer_lo || layer >= cluster_layer_hi);
+    }
+
     bool qwen_ram_vram_only_layer(int layer) const {
         return layer >= 0 &&
                (size_t)layer < qwen_ram_vram_only_layers.size() &&

@@ -159,7 +159,7 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
   // graph construction. Models with lazy host expert ownership stay on the
   // established layered path.
   for (int layer = 0; layer < c.n_layers; ++layer) {
-    if (engine.qwen_ram_vram_only_layer(layer))
+    if (engine.qwen_ram_vram_only_layer(layer) || engine.cluster_layer_outside_range(layer))
       continue;
     if (!engine.graph_ram_layer_ready(layer)) {
       LOG_ERROR("[GGML-QWEN-FULL-DECODE] refusing decode: layer=%d has no "
@@ -782,7 +782,7 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
     // gate refuses.
     int ddr_layers = 0;
     for (int layer = 0; layer < c.n_layers; ++layer) {
-      if (device_expert_block_covers(*g, layer))
+      if (device_expert_block_covers(*g, layer) || engine.cluster_layer_outside_range(layer))
         continue;
       if (!engine.graph_ram_layer_ready(layer)) {
         LOG_ERROR("[QWEN35MOE-GRAPH] planner selected a full-fit run, but "
