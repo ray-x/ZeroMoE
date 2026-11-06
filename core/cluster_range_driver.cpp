@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <thread>
 
 namespace {
 
@@ -49,10 +50,37 @@ bool read_f32(const fs::path &path, size_t count, std::vector<float> &out, std::
   return true;
 }
 
-bool write_f32(const fs::path &path, const float *data, size_t count, std::string &err) {
+bool write_f32(const fs::path &path0, const float *data, size_t count, std::string &err) {
+  // Written under a temporary name and renamed, so a polling reader on the other node never sees a partial file.
+  const fs::path path = path0.string() + ".tmp";
+  struct Rename { const fs::path &from, &to; ~Rename() { std::error_code ec; fs::rename(from, to, ec); } } rename_on_exit{path, path0};
   std::ofstream out(path, std::ios::binary | std::ios::trunc);
   out.write(reinterpret_cast<const char *>(data), static_cast<std::streamsize>(count * sizeof(float)));
   if (!out) { err = "cannot write " + path.string(); return false; }
+  return true;
+}
+
+// Polls for a file written by the neighbouring node (live mode). Gives up after 15 minutes.
+bool wait_for_file(const fs::path &path, std::string &err) {
+  for (int i = 0; i < 900 * 200; ++i) {
+    std::error_code ec;
+    if (fs::exists(path, ec)) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  err = "timed out waiting for " + path.string();
+  return false;
+}
+
+bool write_token(const fs::path &path0, int tok, std::string &err) {
+  const fs::path path = path0.string() + ".tmp";
+  {
+    std::ofstream out(path, std::ios::trunc);
+    out << tok << "\n";
+    if (!out) { err = "cannot write " + path.string(); return false; }
+  }
+  std::error_code ec;
+  fs::rename(path, path0, ec);
+  if (ec) { err = "cannot rename " + path.string(); return false; }
   return true;
 }
 
@@ -72,8 +100,15 @@ std::expected<void, std::string> EngineRunner::run_range_driver() {
   if (first && !config.cluster_boundary_in.empty())
     return std::unexpected("range driver: a range that starts at layer 0 takes no --cluster-boundary-in");
   std::vector<int> prompt, forced;
-  if (!read_ints(config.cluster_prompt_tokens, prompt, err) || !read_ints(config.cluster_decode_tokens, forced, err))
+  const int live = config.cluster_live_steps;
+  if (!read_ints(config.cluster_prompt_tokens, prompt, err)) return std::unexpected("range driver: " + err);
+  if (live > 0) {
+    if (first && !last && config.cluster_token_dir.empty())
+      return std::unexpected("range driver: live mode on the first node needs --cluster-token-dir (the head node's out dir)");
+    forced.assign(static_cast<size_t>(live), 0);  // filled as tokens are produced
+  } else if (!read_ints(config.cluster_decode_tokens, forced, err)) {
     return std::unexpected("range driver: " + err);
+  }
   if (prompt.size() < 2) return std::unexpected("range driver: the prompt needs at least 2 tokens (S > 1 prefill graph)");
   const fs::path in_dir = config.cluster_boundary_in, out_dir = config.cluster_boundary_out;
   std::error_code ec;
@@ -84,6 +119,8 @@ std::expected<void, std::string> EngineRunner::run_range_driver() {
            forced.size(), in_dir.empty() ? "-" : in_dir.c_str(), out_dir.c_str());
 
   std::vector<float> logits(static_cast<size_t>(V));
+  int head_argmax = -1;                // head node: greedy token of the step just computed
+  std::vector<int> generated;          // head node, live mode: every sampled token in order
   // Timing: compute = the layer range only (layers_forward_gguf incl. the host embed/expand and the output read-back of
   // the graph); io = boundary/logits file read+write. Files stand in for the network here, so io is not link time.
   struct StepTime { std::string tag; double compute_ms, io_ms; };
@@ -100,6 +137,7 @@ std::expected<void, std::string> EngineRunner::run_range_driver() {
     } else {
       std::vector<float> in;
       const auto t_io = Clock::now();
+      if (live > 0 && !wait_for_file(in_dir / ("b_" + tag + ".f32"), err)) return std::unexpected("range driver: " + err);
       if (!read_f32(in_dir / ("b_" + tag + ".f32"), stream_floats, in, err)) return std::unexpected("range driver: " + err);
       engine.hc_stream_buf = std::move(in);
       io_ms += ms_since(t_io);
@@ -122,7 +160,12 @@ std::expected<void, std::string> EngineRunner::run_range_driver() {
       if (!engine.qwen4exp_full_graph_logits_ready)
         return std::unexpected("range driver: the graph produced no logits at step " + tag);
       engine.qwen4exp_full_graph_logits_ready = false;
+      head_argmax = static_cast<int>(std::max_element(logits.begin(), logits.end()) - logits.begin());
       const auto t_io = Clock::now();
+      if (live > 0) {
+        generated.push_back(head_argmax);
+        if (!first && !write_token(out_dir / ("tok_" + tag + ".txt"), head_argmax, err)) return std::unexpected("range driver: " + err);
+      }
       if (!write_f32(out_dir / ("logits_" + tag + ".f32"), logits.data(), logits.size(), err))
         return std::unexpected("range driver: " + err);
       io_ms += ms_since(t_io);
@@ -143,6 +186,7 @@ std::expected<void, std::string> EngineRunner::run_range_driver() {
   const int n = static_cast<int>(prompt.size());
   const int chunk = engine.prefill_batch_tokens > 0 ? engine.prefill_batch_tokens : n;
   int chunk_index = 0;
+  if (live > 0 && chunk < n) return std::unexpected("range driver: live mode needs an unchunked prefill (prefill_batch_tokens >= prompt length)");
   for (int pos = 0; pos < n; pos += chunk, ++chunk_index) {
     const int S = std::min(chunk, n - pos);
     if (S < 2) return std::unexpected("range driver: a prefill chunk of " + std::to_string(S) + " token(s); pick a batch size that leaves 2 or more");
@@ -154,6 +198,22 @@ std::expected<void, std::string> EngineRunner::run_range_driver() {
   for (size_t i = 0; i < forced.size(); ++i) {
     char tag[32];
     std::snprintf(tag, sizeof(tag), "dec%04zu", i);
+    if (live > 0) {
+      // Token to feed: the head node's argmax of the previous step (prefill for i == 0).
+      if (last) forced[i] = head_argmax;
+      else if (first) {
+        char prev[40];
+        if (i == 0) std::snprintf(prev, sizeof(prev), "tok_prefill.txt");
+        else std::snprintf(prev, sizeof(prev), "tok_dec%04zu.txt", i - 1);
+        const fs::path tf = fs::path(config.cluster_token_dir) / prev;
+        std::vector<int> v;
+        if (!wait_for_file(tf, err) || !read_ints(tf.string(), v, err)) return std::unexpected("range driver: " + err);
+        forced[i] = v[0];
+        generated.push_back(v[0]);
+      } else {
+        forced[i] = 0;  // middle node: the token is unused (the boundary carries the state)
+      }
+    }
     if (auto r = step(tag, &forced[i], 1, n + static_cast<int>(i)); !r) return r;
   }
   {
@@ -177,6 +237,11 @@ std::expected<void, std::string> EngineRunner::run_range_driver() {
              "p50 %.2f p95 %.2f -> %.1f tok/s equivalent\n",
              lo, hi, n, pre_ms, pre_ms > 0 ? pre_tok * 1000.0 / pre_ms : 0.0, steady.size(), mean, p50, p95,
              mean > 0 ? 1000.0 / mean : 0.0);
+  }
+  if (live > 0 && (last || first)) {
+    std::ofstream g(out_dir / "generated.txt");
+    for (int t : generated) g << t << "\n";
+    LOG_INFO("[RANGE-LIVE] %zu tokens -> %s/generated.txt\n", generated.size(), out_dir.c_str());
   }
   LOG_INFO("[RANGE-DRIVER] done: %zu prefill chunk(s) and %zu decode step(s) written to %s\n", static_cast<size_t>(chunk_index),
            forced.size(), out_dir.c_str());

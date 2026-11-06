@@ -900,6 +900,8 @@ struct EngineConfig {
   std::string cluster_boundary_out;
   std::string cluster_prompt_tokens;   // whitespace-separated token ids
   std::string cluster_decode_tokens;   // teacher-forced decode input tokens
+  int cluster_live_steps = 0;          // >0: free-running decode of N tokens; the head node's argmax is fed back
+  std::string cluster_token_dir;       // live mode: directory the head node writes tok_<step>.txt into (read by the first node)
 
   // Hard ceiling on TOTAL extra RAM (across ALL layers combined) the
   // window above may claim beyond the normal per-layer caps. This is the
@@ -2546,6 +2548,8 @@ inline bool EngineConfig::load(const std::string &path) {
   cluster_boundary_out = doc.root.get_str("cluster_boundary_out", cluster_boundary_out);
   cluster_prompt_tokens = doc.root.get_str("cluster_prompt_tokens", cluster_prompt_tokens);
   cluster_decode_tokens = doc.root.get_str("cluster_decode_tokens", cluster_decode_tokens);
+  cluster_live_steps = static_cast<int>(doc.root.get_int("cluster_live_steps", cluster_live_steps));
+  cluster_token_dir = doc.root.get_str("cluster_token_dir", cluster_token_dir);
   prefill_window_extra_gb =
       doc.root.get_double("prefill_window_extra_gb", prefill_window_extra_gb);
   prefill_retention_weight =
