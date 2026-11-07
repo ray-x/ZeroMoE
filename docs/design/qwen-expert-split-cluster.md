@@ -30,3 +30,12 @@ serial layer pipeline (measured: 78% of one RTX 3090 at best, `qwen-two-gpu.md`)
 4. Real link (needs a >=10 GbE or RDMA path between two hosts; the current host pair has only loopback and 1 GbE).
 
 Decision rule: stop at milestone 2 if loopback is below ~90% of one 3090, since a real link only lowers it.
+
+## Status (2026-11-08)
+- Branch/worktree `qwen-expert-split` = `qwen-two-gpu` + `feature/cluster-pipeline` merged (conflicts only in
+  `ggml_qwen4exp_graph_internal.hpp` and `_settings.cpp`; both sides kept). Not yet built or run after the merge.
+- Wire: add `MsgType::ExpertStep` / `ExpertResult` (opaque payload: layer, topk ids+weights, input `[D]` F32 / partial `[D]` F32)
+  next to `DecodeStep`/`Result` in `net/cluster_protocol.*`; session/handshake reused.
+- Worker (not written): a process that loads only the routed-expert tensors for its set into one GPU arena (reusing
+  `bind_or_allocate_expert` / `init_gpu1_expert_arena`) and runs `moe_routed::expert_ffn` per request, with no dense layers.
+  This is the first big piece; the master side is the CPU custom node beside `qwen4exp_cold::build`.
