@@ -681,6 +681,7 @@ if(GGML_CUDA)
         core/engine_runner_preload.cpp
         core/engine_runner_session.cpp
         core/cluster_range_driver.cpp
+        core/cluster_range_net.cpp
         core/engine_runner_api.cpp
         core/perf_report_summary.cpp
         core/perf_report_dump_a.cpp
@@ -796,7 +797,7 @@ if(GGML_CUDA)
     if(OpenMP_CXX_FOUND)
         target_link_libraries(zeromoe PRIVATE OpenMP::OpenMP_CXX)
     endif()
-    target_link_libraries(zeromoe PRIVATE ggml)
+    target_link_libraries(zeromoe PRIVATE ggml zeromoe_net)
     if(ZEROMOE_USE_GGML_CUDA)
         target_link_libraries(zeromoe PRIVATE ggml-cuda)
         # Gates backends/ggml/ggml_moe_backend.hpp's real implementation. Without

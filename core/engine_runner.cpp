@@ -209,7 +209,11 @@ std::expected<void, std::string> EngineRunner::run() {
   if (auto result = start_workers(); !result)
     return result;
   const bool range_driver = !config.cluster_boundary_out.empty() || !config.cluster_boundary_in.empty();
-  auto serve_result = range_driver ? run_range_driver() : config.serve_api ? run_api() : run_repl();
+  auto serve_result = !config.cluster_serve.empty()     ? run_net_worker()
+                      : !config.cluster_connect.empty() ? run_net_master()
+                      : range_driver                    ? run_range_driver()
+                      : config.serve_api                ? run_api()
+                                                        : run_repl();
   if (!serve_result)
     request_failure = serve_result.error();
   if (auto result = shutdown_and_report(); !result)

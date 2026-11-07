@@ -458,7 +458,7 @@ int deepseek_trace_pos_cli = -1;
 int ubatch_size_cli = -1;
 int cluster_split_layer_cli = 0;
 int cluster_layer_lo_cli = -1, cluster_layer_hi_cli = -1;
-std::string cluster_boundary_in_cli, cluster_boundary_out_cli, cluster_prompt_tokens_cli, cluster_decode_tokens_cli, cluster_token_dir_cli;
+std::string cluster_boundary_in_cli, cluster_boundary_out_cli, cluster_prompt_tokens_cli, cluster_decode_tokens_cli, cluster_token_dir_cli, cluster_serve_cli, cluster_connect_cli;
 int cluster_live_steps_cli = 0;
   int gpu_id = 0;
   int threads_cli = -1;
@@ -604,6 +604,10 @@ int cluster_live_steps_cli = 0;
       cluster_prompt_tokens_cli = argv[++i];
     } else if (arg == "--cluster-live-steps" && i + 1 < argc) {
       cluster_live_steps_cli = std::stoi(argv[++i]);
+    } else if (arg == "--cluster-serve" && i + 1 < argc) {
+      cluster_serve_cli = argv[++i];
+    } else if (arg == "--cluster-connect" && i + 1 < argc) {
+      cluster_connect_cli = argv[++i];
     } else if (arg == "--cluster-token-dir" && i + 1 < argc) {
       cluster_token_dir_cli = argv[++i];
     } else if (arg == "--cluster-decode-tokens" && i + 1 < argc) {
@@ -899,6 +903,8 @@ int cluster_live_steps_cli = 0;
   if (!cluster_decode_tokens_cli.empty()) config.cluster_decode_tokens = cluster_decode_tokens_cli;
   if (cluster_live_steps_cli > 0) config.cluster_live_steps = cluster_live_steps_cli;
   if (!cluster_token_dir_cli.empty()) config.cluster_token_dir = cluster_token_dir_cli;
+  if (!cluster_serve_cli.empty()) config.cluster_serve = cluster_serve_cli;
+  if (!cluster_connect_cli.empty()) config.cluster_connect = cluster_connect_cli;
   if (cluster_layer_hi_cli > 0) {
     config.cluster_layer_lo = cluster_layer_lo_cli;
     config.cluster_layer_hi = cluster_layer_hi_cli;

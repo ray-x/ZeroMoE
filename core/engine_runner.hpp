@@ -78,6 +78,8 @@ private:
   std::expected<void, std::string> start_workers();
   std::expected<void, std::string> run_repl();
   std::expected<void, std::string> run_range_driver();   // cluster_range_driver.cpp
+  std::expected<void, std::string> run_net_master();     // cluster_range_net.cpp
+  std::expected<void, std::string> run_net_worker();     // cluster_range_net.cpp
   std::expected<void, std::string> run_api();
   std::expected<void, std::string> shutdown_and_report();
   std::vector<StreamingEngine::UsageEntry> sanitize_usage_entries(
