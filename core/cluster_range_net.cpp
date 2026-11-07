@@ -110,7 +110,9 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
     engine.qwen4exp_full_graph_logits_target = logits.data();
     engine.qwen4exp_full_graph_logits_target_size = V;
     engine.qwen4exp_full_graph_logits_ready = false;
+    const auto t_fwd = Clock::now();
     layers_forward_gguf(engine, ram_mgr, prefetcher, hidden.data(), S, static_cast<int>(sv.pos_base), ids.data());
+    const double fwd_ms = ms_since(t_fwd);
     engine.qwen4exp_full_graph_logits_target = nullptr;
     engine.qwen4exp_full_graph_logits_target_size = 0;
     engine.full_graph_output_ready = false;
@@ -123,6 +125,8 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
     r.k = 1;
     r.ids = {static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin())};
     r.us_compute = static_cast<std::uint32_t>(ms_since(t0) * 1000.0);
+    LOG_INFO("[NET-WORKER-TIME] pos=%u tokens=%d total_ms=%.3f layers_forward_ms=%.3f other_ms=%.3f\n", sv.pos_base, S,
+             ms_since(t0), fwd_ms, ms_since(t0) - fwd_ms);
     return StepOutcome::Ok;
   };
   WorkerSession ws(link, handler);
