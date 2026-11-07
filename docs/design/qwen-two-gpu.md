@@ -350,3 +350,7 @@ Same binary/ggml for both: whole model on the RTX 3090 = 21.54 ms/token (46.4 to
 A (3090, layers 0-29) 12.52 ms + B (5060 Ti, layers 30-47) 15.14 ms + link 0.16 ms = 27.81 ms/token = 36.0 tok/s (78% of whole).
 B costs 0.84 ms/layer vs A 0.42 ms/layer; a single-stream pipeline is serial, so the sum, not the max, sets the speed, and the
 network (0.16 ms) is not the loss: the slower 5060 Ti stage is. Logs: `_perf_runs/20261104/{whole_native,net_native}`.
+
+Split-point test (same setup): split 38:10 gives A 18.08 + B 12.03 + link 0.16 = 30.28 ms/token (33.0 tok/s), worse than 30:18
+(36.0). B's last layers cost ~1.2 ms/layer (smaller hot pool, more experts on the CPU lane), so moving layers does not
+close the gap; the layer split stays below one 3090 whatever the cut. Configs: `_perf_runs/20261104/hot_ud/{a,b}38.toml`.
