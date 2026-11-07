@@ -842,6 +842,8 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
 
   ggml_tensor *input3 = ggml_reshape_3d(ctx, cur, g.D, 1, g.S);
   ggml_tensor *experts = nullptr;
+  // Split path: the per-branch top-k reductions already added together (see the end of the split block).
+  ggml_tensor *split_out = nullptr;
 
   // Genuine per-expert split path: route IDs are remapped independently for
   // each backend, over the FULL topk width. See the S==1 note below for how
@@ -1045,8 +1047,6 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
       ggml_tensor *experts_gpu = hot_ffn.down;
 
       ggml_tensor *hot_weighted = ggml_mul(ctx, experts_gpu, weights_gpu);
-      if (hot1_weighted)
-        hot_weighted = ggml_add(ctx, hot1_weighted, hot_weighted);  // GPU 1 first: its split is issued first
       const auto stage = g.early_ready.find(layer);
       if (stage != g.early_ready.end() && stage->second->stage_target) {
         auto &early = *stage->second;
@@ -1093,7 +1093,23 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
           cold_weighted = ggml_mul(ctx, experts_cpu, weights_cpu);
         }
       }
-      experts = ggml_add(ctx, hot_weighted, cold_weighted);
+      const bool staged_active = stage != g.early_ready.end() && stage->second->stage_target;
+      if (!staged_active) {
+        // Reduce each branch over its top-k axis on its own and add the [D, S] results. The plain path's MUL -> expert views ->
+        // ADD chain is fused by ggml-cuda into one weighted-reduction kernel; adding the hot and cold branches BEFORE the
+        // reduction put an ADD between the MUL and the views, so that fusion never fired and every layer launched seven
+        // separate add kernels. Per route at most one branch is nonzero (the masks), so only the association of the sum changes.
+        ggml_tensor *sum_hot = moe_routed::sum_topk(ctx, hot_weighted, g.D, g.S, c.topk);
+        ggml_tensor *sum_cold = moe_routed::sum_topk(ctx, cold_weighted, g.D, g.S, c.topk);
+        split_out = ggml_add(ctx, sum_hot, sum_cold);
+        if (hot1_weighted)  // GPU 1 first operand: its split is issued first
+          split_out = ggml_add(ctx, moe_routed::sum_topk(ctx, hot1_weighted, g.D, g.S, c.topk), split_out);
+        experts = hot_weighted;  // non-null marker so the plain path below is skipped; split_out is the layer result
+      } else {
+        if (hot1_weighted)
+          hot_weighted = ggml_add(ctx, hot1_weighted, hot_weighted);
+        experts = ggml_add(ctx, hot_weighted, cold_weighted);
+      }
       if (!g.decode_mode && g.S > 1) {
         // Both branches read input3 = [D, 1, S] and per-token route ids, so
         // this layer's MoE output covers every token in the batch: the GPU
@@ -1170,7 +1186,7 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
     }
   }
 
-  ggml_tensor *out = moe_routed::sum_topk(ctx, experts, g.D, g.S, c.topk);
+  ggml_tensor *out = split_out ? split_out : moe_routed::sum_topk(ctx, experts, g.D, g.S, c.topk);
   (void)layer;
   return out;
 }
