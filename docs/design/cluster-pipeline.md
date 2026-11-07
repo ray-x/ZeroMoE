@@ -553,6 +553,12 @@ Implemented for the Qwen 3.8 (qwen4exp) graph; DeepSeek V4.1 is not run yet.
 * **Same pair through the link shim at 1 GbE settings** (`--cluster-sim-latency-us 60 --cluster-sim-mbps 940`, both ends; a
   shim run is not a result of the real link): link 0.69 ms/token (two 40 KiB hops), total **27.2 / 26.5 / 27.0 ms/token
   (37.0 tok/s mean)**, against 26.7 ms (37.5 tok/s) for the whole model on the 3090. About 99% of single-node speed.
+* **Same total resources, one process (llama.cpp / BeeLlama, `UD-Q2_0`, RTX 3090 + RTX 5060 Ti, `-ts 24/16`, tg128,
+  3 repeats, `-ncmoe` 20 / 22 / 24):** 25.74 / **26.65** / 25.48 tok/s (+-0.5). That is the best single-process result
+  with both cards and all the VRAM; the two-node ZeroMoE split 32 measured 37.0 tok/s through the 1 GbE shim, about 39%
+  faster. Not like for like in method (llama-bench decodes random tokens, the cluster run 32 greedy steps after 16
+  arbitrary prompt tokens), and ZeroMoE has no single-process two-GPU mode for the Qwen graph to compare against. Raw
+  results: `ref_llama/ncmoe{20,22,24}.json` in the run directory.
 * **FFN sharding across nodes was not built.** Per layer it adds one round trip (10 KiB each way) to each of the 48 layers:
   10 us on loopback, an estimated 0.3-0.5 ms on a 1 GbE cable (about 15-24 ms per token), while the per-step cost
   measured above was engine graph execution, not expert placement. Sharding only pays if the round trip is hidden behind
