@@ -511,6 +511,34 @@ No second host is available, so the whole feature is built and verified on one m
   use the same GPUs; the loopback cluster must equal single-node ZeroMoE on the same placement
   bitwise, which is the gate that matters before real hardware exists.
 
+## 11b. Qwen layer-range split: status and measurements (2026-11-07)
+
+Implemented for the Qwen 3.8 (qwen4exp) graph; DeepSeek V4.1 is not run yet.
+
+* **Range graph.** `--cluster-layer-range LO:HI` builds only those layers. A non-last range exports the hyper-connection
+  streams (`[D=2560, HC=4]` F32 = 40 KiB per decode token, S x 40 KiB for prefill); the last range computes the head. The
+  PLE n-gram window advances on every node that owns no PLE layer too. Range mode rejects MTP, decode window != 1, expert
+  promotion and usage tracking. Layers outside the range get no DDR arenas, dense weights or state (RSS 36 -> ~20 GB).
+* **Three drivers, one graph** (`core/cluster_range_driver.cpp`, `core/cluster_range_net.cpp`):
+  1. File transport, teacher-forced tokens: `scripts/check_split_qwen.sh` (whole, whole repeat, node A, node B; logits
+     compared with `cmp`).
+  2. File transport, live: `--cluster-live-steps N --cluster-token-dir DIR` (head node feeds its argmax back).
+  3. TCP over `net/`: worker `--cluster-serve H:P`, master `--cluster-connect H:P` (blocking sessions, one step in flight,
+     one session per worker process; no rollback, no MTP).
+* **Correctness.** Same GPU and same placement: split is bit-identical to whole (UD-Q2_0, split 30, 33 of 33 logits files;
+  old Q2_0 model 25 of 25). Cross GPU (3090 + 5060 Ti) or different placement is not bit-exact: top-1 agrees on most steps,
+  cosine 0.94-0.998, and a free-running run diverged from the whole model at token 7 (whole margin 1.88, cosine 0.944).
+  TCP and file transport produce identical token sequences, so the transport adds no error. Cross-GPU divergence is not yet
+  split into "GPU kernels" and "placement".
+* **Speed (UD-Q2_0, split 30, A on RTX 3090 layers 0-30, B on RTX 5060 Ti layers 30-48, loopback, 16 arbitrary prompt
+  tokens, steady decode = steps >= 3):** A 15.6 ms + B 16.3 ms + link 0.15 ms = 32.0 ms/token mean (p50 29.1), 31.2 tok/s
+  end to end. The whole model on the 3090 with its own hot set: 28.1 ms/token (35.6 tok/s). The split is not faster with
+  these hot sets: the two nodes run one after the other, so the gain has to come from more experts resident on GPU.
+  Earlier model (GSQ-RCO Q2_0, file chain, summed per-node times): single 3090 28.7 ms, split 30/18 with all experts
+  resident 19.1 ms (~52 tok/s). That model file is no longer on disk, so those numbers cannot be reproduced.
+* **Not done:** real-text prompts, MTP across the link, rollback, session reset, a second host (real 1 GbE), pipelined
+  window > 1, DeepSeek.
+
 ## 12. Changes from the first draft
 
 | First draft | This design | Why |
