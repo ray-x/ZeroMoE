@@ -24,13 +24,15 @@ const char *msg_type_name(MsgType t) {
     case MsgType::Ping: return "PING";
     case MsgType::Pong: return "PONG";
     case MsgType::Ack: return "ACK";
+    case MsgType::ExpertStep: return "EXPERT_STEP";
+    case MsgType::ExpertResult: return "EXPERT_RESULT";
   }
   return "?";
 }
 
 bool msg_type_valid(std::uint16_t raw) {
   return raw >= static_cast<std::uint16_t>(MsgType::Hello) &&
-         raw <= static_cast<std::uint16_t>(MsgType::Ack);
+         raw <= static_cast<std::uint16_t>(MsgType::ExpertResult);
 }
 
 const char *status_name(Status s) {
@@ -429,6 +431,64 @@ Status decode_rollback(const std::uint8_t *p, std::size_t n, std::uint32_t &pos)
   ByteReader r(p, n);
   pos = r.u32();
   return r.ok() && r.remaining() == 0 ? Status::Ok : Status::BadPayload;
+}
+
+namespace {
+inline void put32(std::uint8_t *d, std::uint32_t v) {
+  d[0] = std::uint8_t(v); d[1] = std::uint8_t(v >> 8); d[2] = std::uint8_t(v >> 16); d[3] = std::uint8_t(v >> 24);
+}
+inline std::uint32_t get32(const std::uint8_t *s) {
+  return std::uint32_t(s[0]) | std::uint32_t(s[1]) << 8 | std::uint32_t(s[2]) << 16 | std::uint32_t(s[3]) << 24;
+}
+inline void putf(std::uint8_t *d, float f) { std::uint32_t v; std::memcpy(&v, &f, 4); put32(d, v); }
+inline float getf(const std::uint8_t *s) { const std::uint32_t v = get32(s); float f; std::memcpy(&f, &v, 4); return f; }
+}  // namespace
+
+std::int32_t ExpertStepView::id(std::uint32_t i) const { return std::int32_t(get32(ids + 4ull * i)); }
+float ExpertStepView::weight(std::uint32_t i) const { return getf(weights + 4ull * i); }
+float ExpertStepView::in(std::uint32_t i) const { return getf(input + 4ull * i); }
+float ExpertResultView::value(std::uint32_t i) const { return getf(sum + 4ull * i); }
+
+std::size_t encode_expert_step_into(std::uint8_t *dst, std::size_t cap, std::uint32_t layer, std::uint32_t hidden,
+                                    std::uint32_t n_experts, const std::int32_t *ids, const float *weights,
+                                    const float *input) {
+  const std::size_t need = expert_step_size(hidden, n_experts);
+  if (cap < need) return 0;
+  put32(dst, layer); put32(dst + 4, hidden); put32(dst + 8, n_experts);
+  std::uint8_t *p = dst + 12;
+  for (std::uint32_t i = 0; i < n_experts; ++i, p += 4) put32(p, std::uint32_t(ids[i]));
+  for (std::uint32_t i = 0; i < n_experts; ++i, p += 4) putf(p, weights[i]);
+  for (std::uint32_t i = 0; i < hidden; ++i, p += 4) putf(p, input[i]);
+  return need;
+}
+
+Status decode_expert_step(const std::uint8_t *p, std::size_t n, ExpertStepView &out) {
+  if (n < 12) return Status::BadPayload;
+  out.layer = get32(p); out.hidden = get32(p + 4); out.n_experts = get32(p + 8);
+  if (out.hidden > (1u << 20) || out.n_experts > (1u << 16)) return Status::BadPayload;
+  if (n != expert_step_size(out.hidden, out.n_experts)) return Status::BadPayload;
+  out.ids = p + 12;
+  out.weights = out.ids + 4ull * out.n_experts;
+  out.input = out.weights + 4ull * out.n_experts;
+  return Status::Ok;
+}
+
+std::size_t encode_expert_result_into(std::uint8_t *dst, std::size_t cap, std::uint32_t layer, std::uint32_t hidden,
+                                      std::uint32_t us_compute, const float *sum) {
+  const std::size_t need = expert_result_size(hidden);
+  if (cap < need) return 0;
+  put32(dst, layer); put32(dst + 4, hidden); put32(dst + 8, us_compute);
+  std::uint8_t *q = dst + 12;
+  for (std::uint32_t i = 0; i < hidden; ++i, q += 4) putf(q, sum[i]);
+  return need;
+}
+
+Status decode_expert_result(const std::uint8_t *p, std::size_t n, ExpertResultView &out) {
+  if (n < 12) return Status::BadPayload;
+  out.layer = get32(p); out.hidden = get32(p + 4); out.us_compute = get32(p + 8);
+  if (out.hidden > (1u << 20) || n != expert_result_size(out.hidden)) return Status::BadPayload;
+  out.sum = p + 12;
+  return Status::Ok;
 }
 
 std::vector<std::uint8_t> encode_ack(const AckPayload &a) {

@@ -35,6 +35,8 @@ enum class MsgType : std::uint16_t {
   Ping = 11,
   Pong = 12,
   Ack = 13,  // reply to SESSION_BEGIN / SESSION_END / ROLLBACK / CANCEL
+  ExpertStep = 14,    // master -> worker: one layer's routed-expert request (docs/design/qwen-expert-split-cluster.md)
+  ExpertResult = 15,  // worker -> master: that layer's weighted partial sum
 };
 
 const char *msg_type_name(MsgType t);
@@ -254,6 +256,43 @@ struct ResultPayload {
 };
 std::vector<std::uint8_t> encode_result(const ResultPayload &r);
 Status decode_result(const std::uint8_t *p, std::size_t n, ResultPayload &r);
+
+// ---- EXPERT_STEP / EXPERT_RESULT (in-layer expert split) ------------------------------------------
+//
+// One request per MoE layer and token: the layer input row [hidden] (F32), and the routed experts the
+// worker owns for this token as (expert id, routing weight) pairs. The reply is the weighted sum of those
+// experts' FFN outputs [hidden] (F32), to be added to the master's own partial sums.
+struct ExpertStepView {
+  std::uint32_t layer = 0;
+  std::uint32_t hidden = 0;
+  std::uint32_t n_experts = 0;
+  const std::uint8_t *ids = nullptr;      // n_experts little-endian int32
+  const std::uint8_t *weights = nullptr;  // n_experts little-endian float32
+  const std::uint8_t *input = nullptr;    // hidden little-endian float32
+  std::int32_t id(std::uint32_t i) const;
+  float weight(std::uint32_t i) const;
+  float in(std::uint32_t i) const;
+};
+constexpr std::size_t expert_step_size(std::uint32_t hidden, std::uint32_t n_experts) {
+  return 12 + 8ull * n_experts + 4ull * hidden;
+}
+// Returns the size written, or 0 when `cap` is too small.
+std::size_t encode_expert_step_into(std::uint8_t *dst, std::size_t cap, std::uint32_t layer, std::uint32_t hidden,
+                                    std::uint32_t n_experts, const std::int32_t *ids, const float *weights,
+                                    const float *input);
+Status decode_expert_step(const std::uint8_t *p, std::size_t n, ExpertStepView &out);
+
+struct ExpertResultView {
+  std::uint32_t layer = 0;
+  std::uint32_t hidden = 0;
+  std::uint32_t us_compute = 0;          // worker-side time for the request
+  const std::uint8_t *sum = nullptr;     // hidden little-endian float32
+  float value(std::uint32_t i) const;
+};
+constexpr std::size_t expert_result_size(std::uint32_t hidden) { return 12 + 4ull * hidden; }
+std::size_t encode_expert_result_into(std::uint8_t *dst, std::size_t cap, std::uint32_t layer, std::uint32_t hidden,
+                                      std::uint32_t us_compute, const float *sum);
+Status decode_expert_result(const std::uint8_t *p, std::size_t n, ExpertResultView &out);
 
 // ---- ROLLBACK / ERROR --------------------------------------------------------------------
 
