@@ -184,6 +184,23 @@ bool has_ple_layer(const ArchitectureConfig &c) {
          c.ple_n_embd_per_layer > 0;
 }
 
+void qwen4exp_bind_second_gpu(FullGraph &g) {
+  g.gpu1 = nullptr;
+  g.gpu1_device = -1;
+  if (zeromoe::graphsettings::active_settings().tun.gpu1_hot_gib.value <= 0.0) return;
+  int n = 0;
+  if (cudaGetDeviceCount(&n) != cudaSuccess || n < 2) return;
+  const int second = g.device == 0 ? 1 : 0;
+  auto backend = static_cast<ggml_backend_t>(ggml_shared_backend(second));
+  if (!backend) {
+    LOG_WARN("[GGML-QWEN-FULL] second GPU %d requested (gpu1_hot_gib > 0) but has no backend; staying on one GPU\n", second);
+    return;
+  }
+  g.gpu1 = backend;
+  g.gpu1_device = second;
+  LOG_INFO("[GGML-QWEN-FULL] second GPU: device %d joins the scheduler as a backend\n", second);
+}
+
 bool type_ok(GGUFType type) {
   return static_cast<uint32_t>(type) < static_cast<uint32_t>(GGML_TYPE_COUNT);
 }

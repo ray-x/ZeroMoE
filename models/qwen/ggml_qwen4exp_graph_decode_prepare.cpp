@@ -457,18 +457,21 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
                          .count();
     setup_stage_started = std::chrono::steady_clock::now();
     ggml_backend_t sched_cuda = full_graph_cuda_scheduler_backend(*g);
-    ggml_backend_t backends[] = {sched_cuda, g->cpu};
-    ggml_backend_buffer_type_t sched_bufts[2] = {};
+    qwen4exp_bind_second_gpu(*g);
+    const int sched_n = g->gpu1 ? 3 : 2;  // {cuda, [gpu1,] cpu}
+    ggml_backend_t backends[3] = {sched_cuda, g->gpu1 ? g->gpu1 : g->cpu, g->gpu1 ? g->cpu : nullptr};
+    ggml_backend_buffer_type_t sched_bufts[3] = {};
     ggml_backend_buffer_type_t *sched_bufts_ptr = nullptr;
     if (graph_cuda_host_buffers()) {
       sched_bufts[0] = ggml_backend_get_default_buffer_type(g->cuda);
-      sched_bufts[1] = ggml_backend_dev_host_buffer_type(
+      if (g->gpu1) sched_bufts[1] = ggml_backend_get_default_buffer_type(g->gpu1);
+      sched_bufts[sched_n - 1] = ggml_backend_dev_host_buffer_type(
           ggml_backend_get_device(g->cuda));
-      if (sched_bufts[1]) {
+      if (sched_bufts[sched_n - 1]) {
         sched_bufts_ptr = sched_bufts;
         LOG_INFO("[GGML-QWEN-FULL-DECODE] scheduler CPU buffer=%s (CUDA "
                  "host buffer)\n",
-                 ggml_backend_buft_name(sched_bufts[1]));
+                 ggml_backend_buft_name(sched_bufts[sched_n - 1]));
       }
     }
     // Match the prefill scheduler mode above; event/four-copy mode is opt-in.
@@ -478,7 +481,7 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
     // way; kept false here purely for consistency with the shared scheduler
     // contract, not because decode itself is at risk.
     g->sched =
-        ggml_backend_sched_new(backends, sched_bufts_ptr, 2, kGraphSize,
+        ggml_backend_sched_new(backends, sched_bufts_ptr, sched_n, kGraphSize,
                                true, false);
     if (!g->sched)
       return nullptr;

@@ -138,6 +138,9 @@ bool graph_cuda_host_buffers();
 bool graph_match_llama_cpp_topology(const FullGraph &graph);
 bool graph_layout_debug();
 bool has_ple_layer(const ArchitectureConfig &c);
+// Looks up the second CUDA device's shared backend when graph_gpu1_hot_gib > 0 and two devices are visible; sets g.gpu1 and
+// g.gpu1_device (left unset otherwise). Never fails: a missing second device just leaves the graph on one GPU.
+void qwen4exp_bind_second_gpu(FullGraph &g);
 bool type_ok(GGUFType type);
 void verify_cuda_graphs_compiled_in(ggml_backend_t cuda_backend);
 int layer_timing_parse_layer(const char *name);
@@ -461,6 +464,10 @@ struct FullGraph : zeromoe::graph::GraphCore {
   int conv_dim = 0;
 
   ggml_backend_t cuda_raw = nullptr;
+  // Optional second CUDA device (docs/design/qwen-two-gpu.md). Null unless graph_gpu1_hot_gib > 0 and a second device is visible;
+  // when set the scheduler is built with {cuda, gpu1, cpu}. The hot/cold planner does not place experts on it yet.
+  ggml_backend_t gpu1 = nullptr;
+  int gpu1_device = -1;
   ggml_backend_t exl3_cuda_adapter = nullptr;
   bool exl3_bridge_failed = false;
   ggml_threadpool_t cpu_threadpool = nullptr;
