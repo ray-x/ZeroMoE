@@ -39,3 +39,13 @@ Decision rule: stop at milestone 2 if loopback is below ~90% of one 3090, since 
 - Worker (not written): a process that loads only the routed-expert tensors for its set into one GPU arena (reusing
   `bind_or_allocate_expert` / `init_gpu1_expert_arena`) and runs `moe_routed::expert_ffn` per request, with no dense layers.
   This is the first big piece; the master side is the CPU custom node beside `qwen4exp_cold::build`.
+
+## Progress (2026-11-08, later)
+- Done: `MsgType::ExpertStep`/`ExpertResult` + allocation-free codec in `net/cluster_protocol.*`, round-trip test
+  `tests/test_cluster_expert_wire.cpp`; merged branch builds against the native ggml (exit 0).
+- Worker spec (next): standalone `expert_worker` that opens the GGUF (`GGUFFile`, expert planes are contiguous with a fixed
+  per-expert stride, see `bind_device_expert_gather`), copies its expert set into compact per-layer gate/up/down GPU tensors
+  (set = the same `plan_expert_vram_split` GPU1 pool the master computes; the master sends it in the handshake so the two cannot
+  disagree), and serves `ExpertStep` with `moe_routed::expert_ffn` (mul_mat_id gate/up, `ggml_swiglu_split`, mul_mat_id down),
+  then multiplies by the routing weights and sums over the top-k axis in the engine's add order.
+- Master (next): CPU custom node beside `qwen4exp_cold::build` that sends the layer's GPU1 routes and receives the partial.
