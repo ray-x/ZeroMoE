@@ -536,6 +536,24 @@ Implemented for the Qwen 3.8 (qwen4exp) graph; DeepSeek V4.1 is not run yet.
   these hot sets: the two nodes run one after the other, so the gain has to come from more experts resident on GPU.
   Earlier model (GSQ-RCO Q2_0, file chain, summed per-node times): single 3090 28.7 ms, split 30/18 with all experts
   resident 19.1 ms (~52 tok/s). That model file is no longer on disk, so those numbers cannot be reproduced.
+* **Fully GPU-resident worker (2026-11-07, UD-Q2_0, split 32).** Giving node B more hot experts changed nothing
+  (7,500 / 8,500 / 8,704 hot experts: 32.0 / 32.8 / 31.9 ms/token). The cost was not residency but the graph shape: a layer
+  with any per-expert hot/cold split keeps a CPU branch, so node B's decode graph had 36 scheduler splits, about 19 graph
+  launches and 22 event syncs per step, even with `cold=0` on every layer. nsys on node B: GPU kernels busy ~8 ms of a
+  ~14 ms step. Fix: `graph_device_expert_layers` is now allowed on a range node when the block lies inside the range (a
+  trailing block on the last node, a leading block on the first). With `graph_device_expert_layers = 16`,
+  `graph_device_expert_trailing = true` and no option-B layers on node B (layers 32-47, 11.23 GiB of experts, 2 splits),
+  and node A on layers 0-31 with its usual hot set: **29.2 / 26.5 / 27.2 ms/token (36.2 tok/s mean)** over TCP loopback,
+  against **28.1 / 27.3 / 24.7 ms/token (37.5 tok/s mean)** for the whole model on the 3090 measured the same day. All 17
+  layers of split 31 do not fit: the 16-token prefill needs 1.72 GiB of workspace and 1.54 GiB is free, so 32 is the
+  smallest split that leaves the 5060 Ti without a CPU layer. Configs: `configs/cluster/qwen38_ud_q2_0_split32_{a32,b32}.toml`.
+  Caveats: not a like-for-like VRAM comparison (the cluster has 24 + 16 GiB, the single card 24 GiB, so more experts are
+  resident); arbitrary prompt tokens; loopback link; cross-GPU output is not bit-identical (section above); the run-to-run
+  spread of the whole-model baseline is ~10%.
+* **FFN sharding across nodes was not built.** Per layer it adds one round trip (10 KiB each way) to each of the 48 layers:
+  10 us on loopback, an estimated 0.3-0.5 ms on a 1 GbE cable (about 15-24 ms per token), while the per-step cost
+  measured above was engine graph execution, not expert placement. Sharding only pays if the round trip is hidden behind
+  local expert compute.
 * **Not done:** real-text prompts, MTP across the link, rollback, session reset, a second host (real 1 GbE), pipelined
   window > 1, DeepSeek.
 
