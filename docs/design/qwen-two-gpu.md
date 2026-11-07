@@ -2,13 +2,13 @@
 
 Status: scoping (2026-11-07). Branch `qwen-two-gpu`, off master `bc8a0b4`.
 
-Requirement (owner, 2026-11-07): **all models support multiple GPUs.** Qwen is first because it is the one the cluster work
-compares against; Ling follows. The rest of this note is written for Qwen and generalises in the audit below.
+Requirement (owner, 2026-11-07): **all models support multiple GPUs.** Qwen is the only full-graph family without it
+(audit below) and the one the cluster work compares against. The rest of this note is written for Qwen and generalises in the audit below.
 
 ## Goal
 
 Run the Qwen 3.8 Flash (qwen4exp) full graph with experts on both GPUs of one host (RTX 3090 24 GB + RTX 5060 Ti 16 GB),
-as GLM and DeepSeek V4.1 already do. Today the Qwen graph uses one CUDA device (`g.device`) plus the CPU.
+as GLM, Ling, MiMo and DeepSeek V4.1 already do. Today the Qwen graph uses one CUDA device (`g.device`) plus the CPU.
 
 ## Audit: second-GPU support per full-graph family (master `bc8a0b4`, grep for `gpu1` / `secondary_device`)
 
@@ -17,7 +17,7 @@ as GLM and DeepSeek V4.1 already do. Today the Qwen graph uses one CUDA device (
 | GLM-5.3 / 5.3 Flash | `models/glm/ggml_glm5next_graph_*` | yes | `g.gpu1`, `hot1` set, `expert1_buffer`, settings `use_gpu1`, `gpu1_hot_gib`, `gpu1_layers` |
 | MiMo V2.6 Flash | `models/mimo/ggml_mimo2_graph.cpp` | yes | `m.gpu1`, `AliasedPlacementOptions::secondary_device`, scheduler `{cuda, gpu1, cpu}` |
 | DeepSeek V4.1 Flash | `models/deepseek/ggml_deepseek_v41_graph*.cpp` | yes (cache-MoE graph) | `g.gpu1`, scheduler `{cuda, gpu1, cpu}`, pool over vault GPUs |
-| Ling 3.1 Flash | `models/glm/ggml_bailingmoe3_graph.cpp` | **no** (0 hits) | - |
+| Ling 3.1 Flash | shared GLM5Next graph (`ggml_bailingmoe3_graph.cpp` is retired, `ling` flag in `ggml_glm5next_graph_arena.cpp`) | yes (inherits GLM's `gpu1`; not separately measured) | same as GLM |
 | Qwen 3.8 Flash | `models/qwen/` | **no** (0 hits) | - |
 
 Shared piece already in the tree: `models/graph/aliased_expert_placement.hpp` ("family-independent", primary + secondary hot
@@ -66,3 +66,19 @@ either the aliased path or a second arena on GPU 1.
 | llama.cpp (BeeLlama), one process, both GPUs, `-ncmoe 22 -ts 24/16`, tg128 | 26.65 | same |
 
 Target: a single process with both GPUs at least matching the pipeline split without its second process or the 40 KiB hop.
+
+## Change list for Qwen (from reading the code, not yet built)
+
+| File | Change |
+|---|---|
+| `ggml_qwen4exp_graph.cpp:645`, `ggml_qwen4exp_graph_decode_prepare.cpp:485` | scheduler gets `{cuda, gpu1, cpu}` when a second device is configured (`ggml_shared_backend(second_gpu_device(g.device))`) |
+| `ggml_qwen4exp_graph_internal.hpp` (`FullGraph`) | `gpu1`, `expert1_buffer`, `split_gpu1_expert_ids`, bytes counters |
+| `ggml_qwen4exp_graph_arena.cpp` `init_device_expert_arena` (386), allocations at 641/670 | second per-expert split arena allocated with the GPU 1 buffer type, sized from `cudaMemGetInfo` on that device (with its own margin); `cudaSetDevice` around it |
+| `ggml_qwen4exp_graph_placement.cpp` `plan_expert_vram_split` | rank experts globally: GPU 0 hot set up to its budget, GPU 1 hot set up to `gpu1_hot_gib`, rest cold; or whole layers via `gpu1_layers` |
+| `ggml_qwen4exp_graph_build_moe.cpp` (~788-) | per-layer third branch: remap/mask tables for GPU 1, `mul_mat_id` on GPU 1 weights, `ggml_backend_sched_set_tensor_backend(..., gpu1)`, add partial sums |
+| `ggml_qwen4exp_graph_decode_prepare.cpp` | VRAM admission check per device (today one `cudaMemGetInfo`); retry/shrink logic must know both |
+| settings | reuse `use_gpu1`, `gpu1_hot_gib`, `gpu1_layers` from `models/graph/graph_settings.hpp` |
+
+Open questions to answer by experiment: CUDA-graph capture with two devices in one scheduler; the early-ready CPU lane and
+expert promotion with a second hot set; whether prefill should use GPU 1 (`prefill_gpu1`); the cross-device copy cost of the
+activations per layer over PCIe Gen3 x8 (the 5060 Ti slot).
