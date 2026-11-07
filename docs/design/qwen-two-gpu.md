@@ -286,3 +286,24 @@ It also changed the logits (teacher-forced vs the previous build: top-1 95.8%, m
 it was neither faster nor bit-exact. Reverted. The kernel-count analysis stands (2,806 kernels/token, ~3 us host per kernel node), but
 the add chains are not the lever; fusing them did not reduce token time. The first benchmark of this change was invalid because
 another session's job overlapped; the numbers above are the clean reruns.
+
+## Where the GPU idle time actually goes (control trace, 2026-11-08) -- supersedes the kernel-count explanation
+
+Control (3090 alone, 12,000-expert pool, early lane on), last ~20 decode steps of the nsys trace, GPU 0 only:
+
+* Summed GPU idle between kernels: **15.9 ms of a ~24.5 ms token**.
+* Gaps under 20 us (2,438 per token): only **0.37 ms**. So kernel *count* / per-kernel launch is NOT the problem (the fused-reduction
+  experiment confirmed this: no gain).
+* **33 long gaps per token (0.1-2 ms each) = 14.8 ms.** One per CPU-lane hand-off; the kernel that starts after the gap is the
+  `k_bin_bcast` add that joins the hot and cold branches.
+* Inside those gaps the host is in `cudaGraphLaunch` of the NEXT segment (~211 us each): **6.9 ms/token of the 14.8 ms is graph-launch
+  time on the critical path**. The rest (~7.9 ms) is the CPU lane's compute, copies and event waits.
+
+Mechanism: ggml's scheduler runs the segments in order on the host: wait for the GPU segment, run the CPU lane, copy its result back,
+and only then launch the next segment's CUDA graph. The launch (~0.2 ms for a ~70-node graph) is serial with the lane.
+
+**Lever:** enqueue the next segment's graph BEFORE the CPU result exists, with its first node waiting on a device-visible flag
+(`cuStreamWaitValue32` on pinned memory the lane writes, or a host-function-signalled event), so the launch overlaps the lane.
+Upper bound if the whole 6.9 ms is hidden: ~17.6 ms/token (~57 tok/s, +28%) on every Qwen run (single card, two-GPU, each cluster
+node). It changes the scheduler's early-CPU path (the hooks behind `ggml_backend_sched_early_cpu_supported`, in the host-node patch
+set, not in `patches/ggml`) and needs the full gate. Not attempted here.
