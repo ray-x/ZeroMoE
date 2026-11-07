@@ -882,7 +882,7 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
       }
       const bool early_all_split = zeromoe::graphsettings::active_settings().tun.early_ready_all_split.value != 0;
       const bool early_requested =
-          early_all_split && !have_gpu1 &&
+          early_all_split &&
           g.decode_mode && g.S >= 1 &&
           g.S == 1;
       std::unique_ptr<EarlyReadyLane> early;

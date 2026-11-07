@@ -1067,12 +1067,13 @@ struct SplitExpertWeight {
 // slots, so each backend skips the other backend's routes before the matmul.
 // mask_gpu/mask_cpu remain as a defensive numerical guard at the merge.
 struct ExpertSplitTables {
-  ggml_tensor *remap_gpu1 = nullptr;  // optional third branch (second GPU)
-  ggml_tensor *mask_gpu1 = nullptr;
   ggml_tensor *remap_gpu = nullptr;
   ggml_tensor *remap_cpu = nullptr;
   ggml_tensor *mask_gpu = nullptr;
   ggml_tensor *mask_cpu = nullptr;
+  // Optional third branch (second GPU). Keep these LAST: the early-ready lane brace-initializes the first four positionally.
+  ggml_tensor *remap_gpu1 = nullptr;
+  ggml_tensor *mask_gpu1 = nullptr;
 };
 
 
