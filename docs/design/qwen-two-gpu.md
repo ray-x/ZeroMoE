@@ -343,3 +343,10 @@ full patch series, native sm_86 + sm_120a (146 images each), UD-Q2_0, RTX 3090 (
 
 The current ggml is about 10% faster for both; the two-GPU path is still level with the single 3090 (within noise), so the
 conclusion (extra VRAM does not speed decode; host-bound) stands. Raw logs: `_perf_runs/20261104/q2g/native/`.
+
+### Cluster re-measure on native ggml (2026-11-08, real-text prompt, 32 live steps, UD-Q2_0)
+
+Same binary/ggml for both: whole model on the RTX 3090 = 21.54 ms/token (46.4 tok/s). Two-process TCP split 30:18,
+A (3090, layers 0-29) 12.52 ms + B (5060 Ti, layers 30-47) 15.14 ms + link 0.16 ms = 27.81 ms/token = 36.0 tok/s (78% of whole).
+B costs 0.84 ms/layer vs A 0.42 ms/layer; a single-stream pipeline is serial, so the sum, not the max, sets the speed, and the
+network (0.16 ms) is not the loss: the slower 5060 Ti stage is. Logs: `_perf_runs/20261104/{whole_native,net_native}`.
