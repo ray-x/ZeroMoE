@@ -150,3 +150,22 @@ Control: RTX 3090 alone, 12,000-expert global hot set (`hot_ud/base.toml`, 24 la
   the single-card control (cosine, top-1) are still to be done, and the `check_full_graph_moe_run.py` gate.
 * Not tuned: the 20 + 17 split, the CPU layers' position, and whether the 17 GPU 1 layers should sit next to the GPU 0 block to
   cut the number of PCIe crossings. A first-cut result only.
+
+## Placement sweep (2026-11-07, same build, same prompts, alternating runs on an idle host)
+
+Decode tok/s, mean of 3 repetitions per run (range in parentheses); `UD-Q2_0`, one process. RTX 3090 = leading block,
+RTX 5060 Ti = trailing block, remaining layers on the CPU. Control = RTX 3090 alone, 12,000-expert hot set (3 runs).
+
+| Layout (3090 + 5060 Ti layers) | CPU layers | short decode | mid decode | short prefill | mid prefill |
+|---|---|---|---|---|---|
+| control: 3090 alone | - | 40.85 / 40.70 / 41.21 | 39.16 / 38.82 / 39.49 | 28.4 | 202 |
+| 20 + 17 | 11 | 37.38 / 37.14 | 37.77 / 37.80 | 76-80 | 496-499 |
+| 22 + 18 | 8 | 40.16 / 40.16 | 38.84 / 39.37 | 96 | 341 |
+| 23 + 19 | 6 | 40.90 / 41.50 | 39.72 / 41.51 | 109 | 275 |
+
+* 23 + 19 is level with the single card on short prompts (+0.7%, inside the run-to-run spread) and +0.6% to +5% on the mid
+  prompt (2 runs). Each extra GPU-resident layer is worth ~0.5 ms/token of decode (37 -> 42 layers: 26.8 -> 24.4 ms).
+* Prefill is faster than the single card in every layout (1.4-4x) but falls as the 3090 arena grows (mid: 499 -> 341 -> 275
+  tok/s); the cause (less 3090 memory for prefill workspace) is not confirmed.
+* Whole-layer blocks leave the remaining layers fully on the CPU and keep cold experts on the GPUs. A per-expert hot set across
+  both cards (GLM `hot1` style) could keep ~99% of routed activations on GPU; not built.
