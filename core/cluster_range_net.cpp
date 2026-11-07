@@ -77,6 +77,15 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
     return std::unexpected("net worker: accept: " + err);
   sock.tune(SocketOptions{});
   ClusterLink link(std::move(sock));
+  {
+    LinkSim sim;
+    sim.latency_us = static_cast<std::uint32_t>(std::max(0, config.cluster_sim_latency_us));
+    sim.bandwidth_mbps = config.cluster_sim_mbps;
+    if (sim.active()) {
+      link.set_sim(sim);
+      LOG_WARN("[NET] link shim ON (%s): this run is not a performance result of the real link\n", sim.describe().c_str());
+    }
+  }
 
   HelloInfo mine;
   mine.role = NodeRole::Worker;
@@ -156,6 +165,15 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
     return std::unexpected("net master: connect: " + err);
   sock.tune(SocketOptions{});
   ClusterLink link(std::move(sock));
+  {
+    LinkSim sim;
+    sim.latency_us = static_cast<std::uint32_t>(std::max(0, config.cluster_sim_latency_us));
+    sim.bandwidth_mbps = config.cluster_sim_mbps;
+    if (sim.active()) {
+      link.set_sim(sim);
+      LOG_WARN("[NET] link shim ON (%s): this run is not a performance result of the real link\n", sim.describe().c_str());
+    }
+  }
   HelloInfo mine;
   mine.role = NodeRole::Master;
   mine.build_id = "range-net-1";

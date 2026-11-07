@@ -901,6 +901,8 @@ struct EngineConfig {
   std::string cluster_prompt_tokens;   // whitespace-separated token ids
   std::string cluster_decode_tokens;   // teacher-forced decode input tokens
   int cluster_live_steps = 0;          // >0: free-running decode of N tokens; the head node's argmax is fed back
+  int cluster_sim_latency_us = 0;      // test aid: one-way latency of the link shim (net/cluster_link.hpp LinkSim)
+  double cluster_sim_mbps = 0;         // test aid: link bandwidth; a run with the shim on is not a performance result
   std::string cluster_serve;           // worker: listen on host:port for the master (core/cluster_range_net.cpp)
   std::string cluster_connect;         // master: host:port of the worker
   std::string cluster_token_dir;       // live mode: directory the head node writes tok_<step>.txt into (read by the first node)
@@ -2553,6 +2555,8 @@ inline bool EngineConfig::load(const std::string &path) {
   cluster_live_steps = static_cast<int>(doc.root.get_int("cluster_live_steps", cluster_live_steps));
   cluster_token_dir = doc.root.get_str("cluster_token_dir", cluster_token_dir);
   cluster_serve = doc.root.get_str("cluster_serve", cluster_serve);
+  cluster_sim_latency_us = doc.root.get_int("cluster_sim_latency_us", cluster_sim_latency_us);
+  cluster_sim_mbps = doc.root.get_double("cluster_sim_mbps", cluster_sim_mbps);
   cluster_connect = doc.root.get_str("cluster_connect", cluster_connect);
   prefill_window_extra_gb =
       doc.root.get_double("prefill_window_extra_gb", prefill_window_extra_gb);
