@@ -230,3 +230,27 @@ gate required by CLAUDE.md for onboarding; that comparison has not been run.
 **Conclusion:** the second GPU works and is numerically sound for a placement change, but on this box decode is bound by per-token host
 synchronisation, not by expert residency, so the extra VRAM yields no speed-up. Prefill (block placement) does benefit (up to 2.5x).
 Next lever: fewer launches and syncs per token (applies to the single-card path too), then a profile of the control for comparison.
+
+## Control profile and what it rules out (2026-11-08)
+
+nsys of the 3090-alone control (same method as the two-GPU run, last ~20 decode steps, `UD-Q2_0`, 12,000-expert pool, early-ready
+lane on, 98 splits):
+
+| Host CUDA API per token | Control (3090 alone) | Two-GPU run with the early lane OFF (146-194 splits) |
+|---|---|---|
+| `cudaGraphLaunch` | 33 calls, 8.5 ms | 104 calls, 9.5 ms |
+| `cudaEventSynchronize` | 36 calls, 6.5 ms | 245 calls, 3.5 ms |
+| `cudaStreamSynchronize` | 6 calls, 1.1 ms | 387 calls, 8.1 ms |
+| GPU 0 kernels busy | 9.1 ms | 9.9 ms |
+
+Per token the 3090 computes ~9 ms of a ~24.5 ms token in both cases; the rest is graph-launch cost (~260 us per launch, one launch per
+scheduler split segment) and waiting on the CPU lane. The per-expert two-GPU path with the early lane on (the shipped configuration)
+shows the same speed as the control, so the second card neither adds nor removes that structural cost.
+
+**Ruled out:** dropping the CPU branch on layers with no cold experts. With the 3090's 12,000 and with 20,123 experts (both cards) no
+layer has all 512 experts hot (0 of 48; only the top 23,000 would give 13 layers of >=500), because each layer keeps a tail of rarely
+used experts. All experts do not fit in 40 GB (34.8 GiB needed, 28.5 GiB available after dense weights).
+
+**What is left (not attempted):** fewer, larger graph launches (a ggml-cuda scheduler change: one CUDA graph per run of GPU splits
+between CPU-lane syncs), or removing the CPU lane's sync points. Both are changes in the shared ggml scheduler/early-ready code that
+affect every Qwen run, so they need their own branch and the full gate (llama.cpp parity, matched benchmark).
