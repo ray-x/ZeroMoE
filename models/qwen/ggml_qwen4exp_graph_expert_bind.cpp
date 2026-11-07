@@ -142,7 +142,8 @@ bool bind_or_allocate_expert(FullGraph &g, ggml_tensor *t,
   size_t *arena_used = on_gpu1 ? &owner.expert1.used : &owner.expert.used;
   size_t arena_capacity = on_gpu1 ? owner.expert1.capacity : owner.expert.capacity;
   const auto soft_it = owner.expert_soft_of_layer.find(g.expert_alloc_layer);
-  if (soft_it != owner.expert_soft_of_layer.end()) {
+  // The soft tier belongs to the GPU 0 split arena; a GPU 1 tensor must never be redirected into one of its segments.
+  if (!on_gpu1 && soft_it != owner.expert_soft_of_layer.end()) {
     auto &seg = owner.expert_soft[static_cast<size_t>(soft_it->second)];
     if (!seg.buffer) {
       seg.buffer = ggml_backend_buft_alloc_buffer(buft, seg.capacity);
