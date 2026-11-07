@@ -49,3 +49,13 @@ Decision rule: stop at milestone 2 if loopback is below ~90% of one 3090, since 
   disagree), and serves `ExpertStep` with `moe_routed::expert_ffn` (mul_mat_id gate/up, `ggml_swiglu_split`, mul_mat_id down),
   then multiplies by the routing weights and sums over the top-k axis in the engine's add order.
 - Master (next): CPU custom node beside `qwen4exp_cold::build` that sends the layer's GPU1 routes and receives the partial.
+
+## Milestone 1 result: expert worker (2026-11-08)
+`tools/expert_worker.cpp` (pure ggml; `--selftest`, `--listen`, `--client`), UD-Q2_0, layer 5, 64 of 512 experts resident, D=2560.
+- Parity: compact per-expert GPU tensors vs the full expert tensors on the same GPU: relative RMS **0.0** (6 trials, 8 routes).
+  Against the CPU backend it is 1.4-1.6e-2, which is the known CPU Q8_K vs CUDA Q8_1 activation rounding, not a defect.
+- Loopback round trip to a worker on the RTX 5060 Ti (client and worker on one host, TCP 127.0.0.1): 4 routes p50 80 us (p95 86),
+  worker compute 57 us; 8 routes p50 98 us (p95 107), worker compute 77 us.
+- Serialised worst case: 40 expert layers x ~0.1 ms = ~4 ms/token; hidden behind the master's per-layer work (~0.4 ms) it is ~0.
+  So on loopback the lane is cheap enough to try; a real 1 GbE link adds ~0.3-0.4 ms per layer and is the open question.
+Next: the master-side CPU node (send routes at router time, join at the layer add) and the end-to-end teacher-forced run.

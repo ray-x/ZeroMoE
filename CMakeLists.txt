@@ -541,6 +541,8 @@ add_library(zeromoe_net STATIC
     net/uring.cpp)
 target_include_directories(zeromoe_net PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/net)
 target_link_libraries(zeromoe_net PUBLIC Threads::Threads)
+add_executable(expert_worker tools/expert_worker.cpp)
+target_link_libraries(expert_worker PRIVATE ggml ggml-cuda zeromoe_net)
 add_executable(cluster_link_test tools/cluster_link_test.cpp)
 target_link_libraries(cluster_link_test PRIVATE zeromoe_net)
 add_executable(cluster_net_test tests/test_cluster_net.cpp)
