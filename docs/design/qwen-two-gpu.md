@@ -169,3 +169,24 @@ RTX 5060 Ti = trailing block, remaining layers on the CPU. Control = RTX 3090 al
   tok/s); the cause (less 3090 memory for prefill workspace) is not confirmed.
 * Whole-layer blocks leave the remaining layers fully on the CPU and keep cold experts on the GPUs. A per-expert hot set across
   both cards (GLM `hot1` style) could keep ~99% of routed activations on GPU; not built.
+
+## Revised direction (owner feedback, 2026-11-07): per-expert hot sets on both GPUs, in-layer
+
+The block placement above (GPU 0 leading layers, GPU 1 trailing layers) runs the two cards one after the other on a token: it is
+a pipeline inside one process and cannot use both cards' compute on the same layer. GLM, MiMo and DeepSeek do it differently:
+per layer, hot experts on GPU 0, hot experts on GPU 1, cold on the CPU, all three branches built in the same layer and added
+(`ggml_glm5next_graph_build.cpp`: `partial_map_hot1`, `moe_partial::make_branch_inputs`, `run_branch(..., g.gpu1)`, `ggml_add`).
+The block placement stays as `gpu1_layers` (best for prefill: 2.5x), but the main two-GPU mode becomes per-expert.
+
+Qwen anchors for the port (all in `models/qwen/`):
+
+| Piece | Where | Change |
+|---|---|---|
+| Route remap/mask tables | `ggml_qwen4exp_graph_build_moe.cpp` `build_expert_split_tables` (541-598); `ExpertSplitTables` (`..._internal.hpp:1058`) | take a second id list; three index maps (gpu0, gpu1, cpu), add `remap_gpu1`, `mask_gpu1` |
+| Branch build | `..._build_moe.cpp` ~925-1030 (`hot_ffn = expert_ffn(ctx, hot_w, input3, ids_gpu)`, `hot_weighted = ggml_mul(..., weights_gpu)`, `experts = ggml_add(hot_weighted, cold_weighted)`) | a `hot1_ffn` with GPU 1 weights/ids, its three nodes pinned with `ggml_backend_sched_set_tensor_backend(g.sched, n, g.gpu1)`, `hot_weighted = ggml_add(hot_weighted, hot1_weighted)` |
+| Per-layer GPU 1 expert ids | `FullGraph::split_gpu_expert_ids` (`plan_expert_vram_split`, `..._placement.cpp`) | new `split_gpu1_expert_ids`; the planner ranks experts globally, fills GPU 0's budget, then GPU 1's, rest cold |
+| GPU 1 split tensors | `expert_weight_split` / `build_split_gpu_tensor` (`..._expert_bind.cpp`) | `SplitExpertWeight` gets `.gpu1`; its compact tensor is bound into `expert1` (already exists) |
+| Early-ready CPU lane, promotion, soft tier | `..._build_moe.cpp` early-ready block; `arena.cpp` soft segments | v1: disable them on layers with a GPU 1 set (fail closed), then revisit |
+
+Order of work: (1) planner + `expert1` sizing for per-expert sets, (2) tables + branch, (3) teacher-forced parity against the
+single-card control, (4) benchmark vs the block mode and the 3090 alone.
