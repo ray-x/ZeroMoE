@@ -1,0 +1,32 @@
+# Qwen in-layer expert split across nodes (design, not built)
+
+Goal: distribute each layer's routed-expert (FFN) work across two nodes so both GPUs compute in parallel, instead of the
+serial layer pipeline (measured: 78% of one RTX 3090 at best, `qwen-two-gpu.md`).
+
+## Shape
+- Master (RTX 3090 node) runs attention/GDN, router, shared expert, its hot experts, and its CPU lane.
+- Worker (RTX 5060 Ti node) holds the experts the master does not (the GPU-1 set of the in-process design,
+  `graph_gpu1_hot_gib`) and computes them for the same layer input.
+- Per layer, the master sends `{input3 [D], ids[topk], weights[topk]}` (about 10 KiB) right after the router and receives the
+  weighted partial sum `[D]` (10 KiB), summing it with its own hot + cold result. Same positions as the in-process GPU1 branch
+  (`build_moe.cpp`: `hot1_weighted`), and as the fused cold CPU node (`cold_ffn_fused`): the remote lane is a CPU custom
+  node (`ggml_map_custom` on `g.cpu`) that sends, then blocks on the reply; the early-ready scheduler hook already lets
+  other segments run while a CPU node is pending.
+- Transport: `net/` from `feature/cluster-pipeline` (`ClusterLink`, sessions); a new STEP kind `EXPERTS(layer)`.
+
+## Ceiling and cost
+- Upper bound = the in-process two-GPU path (zero link cost): 45.4/43.5 tok/s vs 45.6/43.0 for one 3090 (level).
+  A network lane can only add latency to that, so the best outcome of this build is "close to" single node, not faster,
+  unless the 5060 Ti time hides entirely under the master's own work.
+- Per-token cost = 40 expert layers x link round trip not hidden by master work. Loopback ~0.05 ms/layer (2 ms/token);
+  1 GbE ~0.45 ms/layer (~22 ms/token, a loss); 10 GbE / RDMA ~0.1 ms/layer.
+- Hidden when worker_time(layer) + RTT < master_time(layer) on the other lanes (about 0.4 ms/layer on the 3090).
+
+## Milestones (each gated)
+1. Parity: worker process computes `weights * expert_ffn(ids)` for one layer; compare bitwise with the in-process GPU1
+   branch on the same inputs (teacher-forced, `compare_decode_logits.py`).
+2. Remote lane node + worker serve loop on loopback; measure tok/s vs one 3090 and vs in-process two-GPU.
+3. Overlap: issue the send at router time, join at the layer's add; measure hidden fraction.
+4. Real link (needs a >=10 GbE or RDMA path between two hosts; the current host pair has only loopback and 1 GbE).
+
+Decision rule: stop at milestone 2 if loopback is below ~90% of one 3090, since a real link only lowers it.
