@@ -142,6 +142,25 @@ void plan_expert_vram_split(FullGraph &g) {
       }
     }
 
+    // Per-layer top-k mode (global_top_k == 0): GPU 1 takes the next n1 experts of each selected layer's own ranking, where n1
+    // spreads the graph_gpu1_hot_gib budget evenly over the selected layers. (Global mode derives its GPU 1 set above.)
+    int gpu1_per_layer = 0;
+    if (!global_mode) {
+      qwen4exp_bind_second_gpu(g);
+      const double gib = zeromoe::graphsettings::active_settings().tun.gpu1_hot_gib.value;
+      if (g.gpu1 && gib > 0.0) {
+        size_t slab_sum = 0, slab_n = 0;
+        for (int layer : option_layers) {
+          if (layer < 0 || layer >= c.n_layers || is_cpu_affinity_layer(layer) || device_expert_block_covers(g, layer))
+            continue;
+          const size_t s = g.engine->compute_expert_slab_bytes(layer);
+          if (s) { slab_sum += s; ++slab_n; }
+        }
+        if (slab_n)
+          gpu1_per_layer = static_cast<int>(gib * 1024.0 * 1024.0 * 1024.0 / static_cast<double>(slab_sum / slab_n) /
+                                            static_cast<double>(slab_n));
+      }
+    }
     int committed_layers = 0;
     for (int layer : option_layers) {
       if (layer < 0 || layer >= c.n_layers || c.n_experts <= 0) {
@@ -209,6 +228,15 @@ void plan_expert_vram_split(FullGraph &g) {
         hot_ids = it->second;
         hot_count = static_cast<int>(hot_ids.size());
       }
+      if (!global_mode && gpu1_per_layer > 0 && !g.engine->qwen4exp_option_b_fill_vram) {
+        const int lo = hot_count;
+        const int hi = std::min(c.n_experts, hot_count + gpu1_per_layer);
+        if (hi > lo) {
+          std::vector<int> second(ranked.begin() + lo, ranked.begin() + hi);
+          std::sort(second.begin(), second.end());
+          g.split_gpu1_expert_ids[layer] = std::move(second);
+        }
+      }
       uint64_t hot_route_count = 0;
       for (int expert : hot_ids)
         hot_route_count += counts[static_cast<size_t>(expert)];
@@ -226,6 +254,7 @@ void plan_expert_vram_split(FullGraph &g) {
                  "is below %.2f%%\n",
                  layer, hot_count, coverage * 100.0,
                  g.engine->qwen4exp_option_b_min_coverage * 100.0);
+        g.split_gpu1_expert_ids.erase(layer);  // a layer that stays on the CPU keeps nothing on GPU 1 either
         continue;
       }
 
