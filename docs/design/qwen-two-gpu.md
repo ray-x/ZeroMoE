@@ -1,11 +1,36 @@
-# Qwen 3.8 Flash on two GPUs in one process
+# Multi-GPU support for every full-graph model (first: Qwen 3.8 Flash)
 
 Status: scoping (2026-11-07). Branch `qwen-two-gpu`, off master `bc8a0b4`.
+
+Requirement (owner, 2026-11-07): **all models support multiple GPUs.** Qwen is first because it is the one the cluster work
+compares against; Ling follows. The rest of this note is written for Qwen and generalises in the audit below.
 
 ## Goal
 
 Run the Qwen 3.8 Flash (qwen4exp) full graph with experts on both GPUs of one host (RTX 3090 24 GB + RTX 5060 Ti 16 GB),
 as GLM and DeepSeek V4.1 already do. Today the Qwen graph uses one CUDA device (`g.device`) plus the CPU.
+
+## Audit: second-GPU support per full-graph family (master `bc8a0b4`, grep for `gpu1` / `secondary_device`)
+
+| Family | Graph | Second GPU in one process | How |
+|---|---|---|---|
+| GLM-5.3 / 5.3 Flash | `models/glm/ggml_glm5next_graph_*` | yes | `g.gpu1`, `hot1` set, `expert1_buffer`, settings `use_gpu1`, `gpu1_hot_gib`, `gpu1_layers` |
+| MiMo V2.6 Flash | `models/mimo/ggml_mimo2_graph.cpp` | yes | `m.gpu1`, `AliasedPlacementOptions::secondary_device`, scheduler `{cuda, gpu1, cpu}` |
+| DeepSeek V4.1 Flash | `models/deepseek/ggml_deepseek_v41_graph*.cpp` | yes (cache-MoE graph) | `g.gpu1`, scheduler `{cuda, gpu1, cpu}`, pool over vault GPUs |
+| Ling 3.1 Flash | `models/glm/ggml_bailingmoe3_graph.cpp` | **no** (0 hits) | - |
+| Qwen 3.8 Flash | `models/qwen/` | **no** (0 hits) | - |
+
+Shared piece already in the tree: `models/graph/aliased_expert_placement.hpp` ("family-independent", primary + secondary hot
+sets, `secondary_device`). GLM and MiMo use it; Qwen has its own graph-owned per-expert split arena instead, so Qwen needs
+either the aliased path or a second arena on GPU 1.
+
+## Cross-model rules
+
+* One setting surface for all families (`use_gpu1`, `gpu1_hot_gib`, `gpu1_layers`), not per-family copies.
+* A family declares multi-GPU support in its `FullGraphModel` adapter; `docs/design/full-graph-model-onboarding.md` gets a
+  gate "runs with 1 and with 2 GPUs": same GGUF, teacher-forced logits vs the 1-GPU control placement (cosine, top-1), and
+  a benchmark that names both GPUs (feedback: never write "dual GPU").
+* A graph that cannot place on GPU 1 must say so at startup and fail closed, never silently use one GPU.
 
 ## What exists
 
