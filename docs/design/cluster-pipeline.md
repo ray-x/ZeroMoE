@@ -559,6 +559,19 @@ Implemented for the Qwen 3.8 (qwen4exp) graph; DeepSeek V4.1 is not run yet.
   faster. Not like for like in method (llama-bench decodes random tokens, the cluster run 32 greedy steps after 16
   arbitrary prompt tokens), and ZeroMoE has no single-process two-GPU mode for the Qwen graph to compare against. Raw
   results: `ref_llama/ncmoe{20,22,24}.json` in the run directory.
+* **Real-text prompt (2026-11-07, UD-Q2_0, 26 prompt tokens from `llama-tokenize`, raw text without a chat template, 64
+  greedy steps).** This replaces the arbitrary-token comparison above, which flattered the cluster.
+  * Whole model on the 3090, warm caches: **20.9 / 20.8 ms/token (47.9 / 48.2 tok/s)**. (The first two whole runs, 758 and
+    884 ms/token, were cold/memory-bound and are not results.)
+  * Split 32 through the 1 GbE shim, warm: **29.1 / 27.3 ms/token (34.4 / 36.7 tok/s)**, A 13-15 ms, B 13.2-13.4 ms, link
+    0.7-0.9 ms (the first split run, 644 ms/token, was cold). So on real text the cluster is **about 72-77% of one 3090**,
+    not ~99%: the real-text routes hit the 3090's hot experts, which the arbitrary tokens did not.
+  * Correctness: same GPU, same placement, real prompt, split 30 vs whole: **bit-identical (17 of 17 logits files, control
+    repeat 0 different)**. With node B on the 5060 Ti and everything else identical, teacher-forced logits have cosine
+    0.995-0.9999 and the same top-1 on decode steps 0-5, but the first-token (prefill) top-1 flips: whole
+    248046 (13.043) / 9947 (12.946) / 15666 (12.923) becomes 9947 (12.906) / 248046 (12.813). A near-tie, so a
+    free-running split continues differently from the whole model (248046 ... vs 9947 ...). Compare free-running text only
+    after forcing the first token.
 * **FFN sharding across nodes was not built.** Per layer it adds one round trip (10 KiB each way) to each of the 48 layers:
   10 us on loopback, an estimated 0.3-0.5 ms on a 1 GbE cable (about 15-24 ms per token), while the per-step cost
   measured above was engine graph execution, not expert placement. Sharding only pays if the round trip is hidden behind
