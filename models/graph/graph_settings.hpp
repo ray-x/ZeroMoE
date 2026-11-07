@@ -360,7 +360,7 @@ inline const std::vector<Field<long>> &long_fields() {
       {"prefill_gpu1", ZEROMOE_SETTINGS_REF(tun.prefill_gpu1), 1, Parse::FlagUnlessOff,
        claims_for(F::Glm), {}, false},
       {"gpu1_min_layer", ZEROMOE_SETTINGS_REF(tun.gpu1_min_layer), 0, Parse::IntStrict,
-       claims_for(F::Glm), {}, false},
+       claims_for(F::Glm, F::Qwen), {}, false},
       {"dsa_cpu_lane", ZEROMOE_SETTINGS_REF(tun.dsa_cpu_lane), 0, Parse::FlagOn,
        claims_for(F::Glm), {}, false},
       {"sparse_decode_reserve", ZEROMOE_SETTINGS_REF(tun.sparse_decode_reserve), 1024, Parse::IntStrict,

@@ -104,41 +104,52 @@ void plan_expert_vram_split(FullGraph &g) {
                g.engine->qwen4exp_option_b_global_top_k, live_layers.size(),
                global_sel.total_hot, global_sel.hot.size(),
                global_sel.pool_coverage * 100.0);
-      // Second GPU: the next K1 experts of the same global ranking, where K1 is the gpu1_hot_gib budget in experts. The
-      // larger pool is a superset of the GPU 0 pool, so GPU 1's set per layer is the difference.
+      // Second GPU: the hottest experts NOT already on GPU 0, by the same survey counts, until graph_gpu1_hot_gib is spent in
+      // real bytes (each expert costs its own layer's slab). graph_gpu1_min_layer keeps GPU 1's experts in the later layers only,
+      // which bounds the number of per-layer cross-card hops (GLM's recipe does the same).
       qwen4exp_bind_second_gpu(g);
       const double gpu1_gib = zeromoe::graphsettings::active_settings().tun.gpu1_hot_gib.value;
+      const int min_layer = static_cast<int>(zeromoe::graphsettings::active_settings().tun.gpu1_min_layer.value);
       if (g.gpu1 && gpu1_gib > 0.0 && !live_layers.empty()) {
-        size_t slab_sum = 0, slab_n = 0;
-        for (int layer : live_layers) {
-          const size_t s = g.engine->compute_expert_slab_bytes(layer);
-          if (s) { slab_sum += s; ++slab_n; }
+        std::vector<char> live(static_cast<size_t>(c.n_layers), 0);
+        for (int layer : live_layers)
+          live[static_cast<size_t>(layer)] = 1;
+        std::unordered_map<int, std::vector<char>> on_gpu0;
+        for (const auto &[layer, ids] : global_sel.hot) {
+          auto &mask = on_gpu0[layer];
+          mask.assign(static_cast<size_t>(c.n_experts), 0);
+          for (int e : ids)
+            if (e >= 0 && e < c.n_experts)
+              mask[static_cast<size_t>(e)] = 1;
         }
-        const size_t avg_slab = slab_n ? slab_sum / slab_n : 0;
-        const long k1 = avg_slab ? static_cast<long>(gpu1_gib * 1024.0 * 1024.0 * 1024.0 / static_cast<double>(avg_slab)) : 0;
-        if (k1 > 0) {
-          const option_b_global::Result both = option_b_global::select(
-              entries, live_layers, c.n_layers, c.n_experts,
-              g.engine->qwen4exp_option_b_global_top_k + static_cast<int>(k1),
-              g.engine->qwen4exp_option_b_global_floor_per_layer, option_top_n);
-          size_t placed = 0;
-          for (const auto &[layer, ids] : both.hot) {
-            const auto first = global_sel.hot.find(layer);
-            if (first == global_sel.hot.end())
-              continue;  // GPU 0 has no set on this layer: it stays on the CPU (v1)
-            std::vector<int> second;
-            for (int e : ids)
-              if (std::find(first->second.begin(), first->second.end(), e) == first->second.end())
-                second.push_back(e);
-            std::sort(second.begin(), second.end());
-            if (!second.empty()) {
-              placed += second.size();
-              g.split_gpu1_expert_ids[layer] = std::move(second);
-            }
-          }
-          LOG_INFO("[OPTION-B] GPU 1 pool: next %ld experts of the ranking (%.2f GiB budget) -> %zu expert(s) in %zu layer(s)\n",
-                   k1, gpu1_gib, placed, g.split_gpu1_expert_ids.size());
+        std::vector<size_t> cand;
+        for (size_t i = 0; i < entries.size(); ++i) {
+          const auto &e = entries[i];
+          if (e.layer < std::max(0, min_layer) || e.layer >= c.n_layers || !live[static_cast<size_t>(e.layer)] ||
+              e.expert < 0 || e.expert >= c.n_experts)
+            continue;
+          const auto it = on_gpu0.find(e.layer);
+          if (it == on_gpu0.end() || it->second[static_cast<size_t>(e.expert)])
+            continue;  // GPU 0 has no set on this layer (it stays on the CPU), or already holds this expert
+          cand.push_back(i);
         }
+        std::stable_sort(cand.begin(), cand.end(), [&](size_t a, size_t b) { return entries[a].count > entries[b].count; });
+        size_t remaining = static_cast<size_t>(gpu1_gib * 1024.0 * 1024.0 * 1024.0), spent = 0, placed = 0;
+        for (size_t i : cand) {
+          const auto &e = entries[i];
+          const size_t cost = g.engine->compute_expert_slab_bytes(e.layer);
+          if (cost == 0 || cost > remaining)
+            continue;
+          g.split_gpu1_expert_ids[e.layer].push_back(e.expert);
+          remaining -= cost;
+          spent += cost;
+          ++placed;
+        }
+        for (auto &[layer, ids] : g.split_gpu1_expert_ids)
+          std::sort(ids.begin(), ids.end());
+        LOG_INFO("[OPTION-B] GPU 1 pool: %zu expert(s) in %zu layer(s) from layer %d up, %.2f of %.2f GiB spent\n", placed,
+                 g.split_gpu1_expert_ids.size(), std::max(0, min_layer), static_cast<double>(spent) / (1024.0 * 1024.0 * 1024.0),
+                 gpu1_gib);
       }
     }
 
