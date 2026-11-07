@@ -29,6 +29,7 @@ namespace qwen4exp_graph {
 // budget set during prefill (S>1) simply plans nothing here, no error.
 void plan_expert_vram_split(FullGraph &g) {
   g.split_gpu_expert_ids.clear();
+  g.split_gpu1_expert_ids.clear();
   if (g.engine && g.engine->family_ops.family == ModelFamily::Qwen &&
       g.engine->cuda_moe_full_graph_decode_required &&
       g.engine->qwen4exp_graph_expert_vram_budget_gb <= 0.0)
@@ -103,6 +104,42 @@ void plan_expert_vram_split(FullGraph &g) {
                g.engine->qwen4exp_option_b_global_top_k, live_layers.size(),
                global_sel.total_hot, global_sel.hot.size(),
                global_sel.pool_coverage * 100.0);
+      // Second GPU: the next K1 experts of the same global ranking, where K1 is the gpu1_hot_gib budget in experts. The
+      // larger pool is a superset of the GPU 0 pool, so GPU 1's set per layer is the difference.
+      qwen4exp_bind_second_gpu(g);
+      const double gpu1_gib = zeromoe::graphsettings::active_settings().tun.gpu1_hot_gib.value;
+      if (g.gpu1 && gpu1_gib > 0.0 && !live_layers.empty()) {
+        size_t slab_sum = 0, slab_n = 0;
+        for (int layer : live_layers) {
+          const size_t s = g.engine->compute_expert_slab_bytes(layer);
+          if (s) { slab_sum += s; ++slab_n; }
+        }
+        const size_t avg_slab = slab_n ? slab_sum / slab_n : 0;
+        const long k1 = avg_slab ? static_cast<long>(gpu1_gib * 1024.0 * 1024.0 * 1024.0 / static_cast<double>(avg_slab)) : 0;
+        if (k1 > 0) {
+          const option_b_global::Result both = option_b_global::select(
+              entries, live_layers, c.n_layers, c.n_experts,
+              g.engine->qwen4exp_option_b_global_top_k + static_cast<int>(k1),
+              g.engine->qwen4exp_option_b_global_floor_per_layer, option_top_n);
+          size_t placed = 0;
+          for (const auto &[layer, ids] : both.hot) {
+            const auto first = global_sel.hot.find(layer);
+            if (first == global_sel.hot.end())
+              continue;  // GPU 0 has no set on this layer: it stays on the CPU (v1)
+            std::vector<int> second;
+            for (int e : ids)
+              if (std::find(first->second.begin(), first->second.end(), e) == first->second.end())
+                second.push_back(e);
+            std::sort(second.begin(), second.end());
+            if (!second.empty()) {
+              placed += second.size();
+              g.split_gpu1_expert_ids[layer] = std::move(second);
+            }
+          }
+          LOG_INFO("[OPTION-B] GPU 1 pool: next %ld experts of the ranking (%.2f GiB budget) -> %zu expert(s) in %zu layer(s)\n",
+                   k1, gpu1_gib, placed, g.split_gpu1_expert_ids.size());
+        }
+      }
     }
 
     int committed_layers = 0;
@@ -586,7 +623,7 @@ int device_expert_resident_layer_count(const FullGraph &g) {
 }
 
 bool init_gpu1_expert_arena(FullGraph &g) {
-  if (g.gpu1_expert_layers <= 0)
+  if (g.gpu1_expert_layers <= 0 && g.split_gpu1_expert_ids.empty())
     return true;
   if (!g.gpu1 || g.gpu1_device < 0) {
     LOG_ERROR("[GGML-QWEN-FULL] gpu1_layers=%d requested but no second CUDA device is available; refusing to run on one GPU\n",
@@ -597,6 +634,8 @@ bool init_gpu1_expert_arena(FullGraph &g) {
   const auto &c = engine.model_file.architecture_config;
   const int first = c.n_layers - g.gpu1_expert_layers;
   size_t bytes = 0;
+  for (const auto &[layer, ids] : g.split_gpu1_expert_ids)
+    bytes += engine.compute_expert_slab_bytes(layer) * ids.size() + 3 * 512;
   for (int layer = first; layer < c.n_layers; ++layer) {
     if (is_cpu_affinity_layer(layer))
       continue;
@@ -610,6 +649,7 @@ bool init_gpu1_expert_arena(FullGraph &g) {
     }
   }
   const size_t capacity = bytes + static_cast<size_t>(g.gpu1_expert_layers) * 3 * 512 + (1ull << 20);
+  (void)first;
   size_t free_bytes = 0, total_bytes = 0;
   int previous = -1;
   cudaGetDevice(&previous);

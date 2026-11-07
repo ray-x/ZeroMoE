@@ -541,7 +541,7 @@ int build_gpu_stage_node(FullGraph &g, ggml_context *ctx, ggml_tensor *ids,
 ExpertSplitTables build_expert_split_tables(
     FullGraph &g, ggml_context *ctx, int n_experts,
     const std::vector<int> &gpu_ids, moe_partial::SentinelPolicy policy,
-    bool single_token_decode)  {
+    bool single_token_decode, const std::vector<int> &gpu1_ids)  {
   ExpertSplitTables r;
   if (n_experts <= 0)
     return r;
@@ -551,9 +551,17 @@ ExpertSplitTables build_expert_split_tables(
   // when the linked ggml advertises the negative-id skip, else the dummy id
   // + mask, so a build against a stock ggml degrades safely instead of faulting.
   const size_t n = static_cast<size_t>(n_experts);
-  std::vector<int32_t> gpu_index(n, -1), cpu_index(n, -1);
+  std::vector<int32_t> gpu_index(n, -1), cpu_index(n, -1), gpu1_index(n, -1);
   for (int e = 0; e < n_experts; ++e)
     cpu_index[static_cast<size_t>(e)] = e;
+  // Second GPU: its experts are neither GPU 0's nor the CPU's.
+  for (size_t k = 0; k < gpu1_ids.size(); ++k) {
+    const int e = gpu1_ids[k];
+    if (e < 0 || e >= n_experts)
+      continue;
+    gpu1_index[static_cast<size_t>(e)] = static_cast<int32_t>(k);
+    cpu_index[static_cast<size_t>(e)] = -1;
+  }
   for (size_t k = 0; k < gpu_ids.size(); ++k) {
     const int e = gpu_ids[k];
     if (e < 0 || e >= n_experts)
@@ -568,6 +576,10 @@ ExpertSplitTables build_expert_split_tables(
       moe_partial::ExpertBranchMap::build(cpu_index, 1, single_token_decode, {},
                                           policy);
   const std::vector<int32_t> &remap_gpu = gpu_map.route_ids();
+  std::unique_ptr<moe_partial::ExpertBranchMap> gpu1_map;
+  if (!gpu1_ids.empty())
+    gpu1_map = std::make_unique<moe_partial::ExpertBranchMap>(
+        moe_partial::ExpertBranchMap::build(gpu1_index, 1, single_token_decode, {}, policy));
   const std::vector<int32_t> &remap_cpu = cpu_map.route_ids();
   const std::vector<float> &mgpu = gpu_map.route_mask();
   const std::vector<float> &mcpu = cpu_map.route_mask();
@@ -584,6 +596,16 @@ ExpertSplitTables build_expert_split_tables(
                           mcpu.size() * sizeof(float), "split_mask_cpu");
   if (!r.remap_gpu || !r.remap_cpu || !r.mask_gpu || !r.mask_cpu)
     return {};
+  if (gpu1_map) {
+    const std::vector<int32_t> &remap_gpu1 = gpu1_map->route_ids();
+    const std::vector<float> &mgpu1 = gpu1_map->route_mask();
+    r.remap_gpu1 = host_input(g, ctx, GGML_TYPE_I32, shape, remap_gpu1.size() * sizeof(int32_t), "split_remap_gpu1");
+    r.mask_gpu1 = host_input(g, ctx, GGML_TYPE_F32, shape, mgpu1.size() * sizeof(float), "split_mask_gpu1");
+    if (!r.remap_gpu1 || !r.mask_gpu1)
+      return {};
+    std::memcpy(r.remap_gpu1->data, remap_gpu1.data(), remap_gpu1.size() * sizeof(int32_t));
+    std::memcpy(r.mask_gpu1->data, mgpu1.data(), mgpu1.size() * sizeof(float));
+  }
   // host_input() binds these to already-allocated host memory (->data is
   // live immediately, same idiom this file already uses for g.positions);
   // written once here since a split layer's expert->device assignment
@@ -844,9 +866,14 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
     const moe_partial::SentinelPolicy split_policy =
         batched_negative_skip ? moe_partial::SentinelPolicy::AutoBatched
                               : moe_partial::SentinelPolicy::Auto;
+    const auto gpu1_w = g.split_gpu1_weights.find(layer);
+    const bool have_gpu1 = g.gpu1 && g.decode_mode && !prefill_batch && gpu1_w != g.split_gpu1_weights.end() &&
+                           gpu1_w->second.gate && gpu1_w->second.up && gpu1_w->second.down &&
+                           g.split_gpu1_expert_ids.count(layer);
+    static const std::vector<int> no_gpu1_ids;
     ExpertSplitTables tab = build_expert_split_tables(
         g, ctx, c.n_experts, *split_gpu_ids, split_policy,
-        /*single_token_decode=*/!prefill_batch);
+        /*single_token_decode=*/!prefill_batch, have_gpu1 ? g.split_gpu1_expert_ids.at(layer) : no_gpu1_ids);
     if (tab.remap_gpu && tab.remap_cpu && tab.mask_gpu && tab.mask_cpu) {
       if (g.decode_mode) {
         auto &pl = g.promo_layers[layer];
@@ -855,7 +882,7 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
       }
       const bool early_all_split = zeromoe::graphsettings::active_settings().tun.early_ready_all_split.value != 0;
       const bool early_requested =
-          early_all_split &&
+          early_all_split && !have_gpu1 &&
           g.decode_mode && g.S >= 1 &&
           g.S == 1;
       std::unique_ptr<EarlyReadyLane> early;
@@ -998,6 +1025,22 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
       ggml_tensor *experts_gpu = hot_ffn.down;
 
       ggml_tensor *hot_weighted = ggml_mul(ctx, experts_gpu, weights_gpu);
+      if (have_gpu1 && tab.remap_gpu1 && tab.mask_gpu1) {
+        // Second GPU: its hot experts of this layer, computed on gpu1 at the same time as the GPU 0 branch; the partial sum
+        // crosses PCIe once and is added here (GLM's hot1 branch has the same shape).
+        ggml_tensor *ids_gpu1_raw = ggml_get_rows(ctx, tab.remap_gpu1, ids_flat);
+        ggml_tensor *ids_gpu1 = ggml_reshape_2d(ctx, ids_gpu1_raw, c.topk, g.S);
+        ggml_tensor *weights_gpu1 = ggml_mul(ctx, weights, lookup_like_weights(tab.mask_gpu1));
+        moe_routed::ExpertWeights hot1_w;
+        hot1_w.gate = gpu1_w->second.gate;
+        hot1_w.up = gpu1_w->second.up;
+        hot1_w.down = gpu1_w->second.down;
+        const moe_routed::FfnNodes hot1_ffn = moe_routed::expert_ffn(ctx, hot1_w, input3, ids_gpu1);
+        for (ggml_tensor *n : {hot1_ffn.gate, hot1_ffn.up, hot1_ffn.down})
+          if (n)
+            ggml_backend_sched_set_tensor_backend(g.sched, n, g.gpu1);
+        hot_weighted = ggml_add(ctx, hot_weighted, ggml_mul(ctx, hot1_ffn.down, weights_gpu1));
+      }
       const auto stage = g.early_ready.find(layer);
       if (stage != g.early_ready.end() && stage->second->stage_target) {
         auto &early = *stage->second;

@@ -143,6 +143,9 @@ bool has_ple_layer(const ArchitectureConfig &c);
 void qwen4exp_bind_second_gpu(FullGraph &g);
 // True for a layer in the GPU 1 trailing block (g.gpu1_expert_layers).
 bool gpu1_block_covers(const FullGraph &g, int layer);
+// Compact gate/up/down tensor for the layer's GPU 1 hot ids, bound into expert1 (no promotion/staging bookkeeping).
+ggml_tensor *build_split_gpu1_tensor(FullGraph &g, ggml_context *ctx, const std::string &name, const GGUFTensor &m,
+                                     const std::vector<int> &ids);
 // Allocates g.expert1 on gpu1 (size of the block's routed experts, with a free-VRAM floor). Fails closed.
 bool init_gpu1_expert_arena(FullGraph &g);
 bool type_ok(GGUFType type);
@@ -607,6 +610,14 @@ std::vector<std::tuple<int, ggml_tensor *>> layer_input_taps;
   // already claim. Empty/absent entry = no split for that layer (today's
   // behavior, unchanged). v1 scope: decode only (S==1) -- see build_moe.
   std::unordered_map<int, std::vector<int>> split_gpu_expert_ids;
+  // Per-expert hot set on the second GPU (docs/design/qwen-two-gpu.md): layer -> expert ids ranked just below the GPU 0 set.
+  // Filled by plan_expert_vram_split() in global-pool mode when gpu1 and graph_gpu1_hot_gib are set; disjoint from the GPU 0 ids.
+  std::unordered_map<int, std::vector<int>> split_gpu1_expert_ids;
+  // Compact [cols,rows,M1] gate/up/down tensors for those ids, bound into expert1 on gpu1 (filled by expert_weight_split).
+  struct Gpu1SplitWeights { ggml_tensor *gate = nullptr, *up = nullptr, *down = nullptr; };
+  std::unordered_map<int, Gpu1SplitWeights> split_gpu1_weights;
+  // While true, bind_or_allocate_expert() binds into expert1 instead of expert (set around build_split_gpu1_tensor).
+  bool expert_bind_gpu1 = false;
   // Phase 2 suffix graphs borrow the immutable VRAM expert arena from the
   // prefix owner.  Expert tensors are keyed by their source layout because
   // the same logical layer can be represented as a full, strided, gathered,
@@ -1056,6 +1067,8 @@ struct SplitExpertWeight {
 // slots, so each backend skips the other backend's routes before the matmul.
 // mask_gpu/mask_cpu remain as a defensive numerical guard at the merge.
 struct ExpertSplitTables {
+  ggml_tensor *remap_gpu1 = nullptr;  // optional third branch (second GPU)
+  ggml_tensor *mask_gpu1 = nullptr;
   ggml_tensor *remap_gpu = nullptr;
   ggml_tensor *remap_cpu = nullptr;
   ggml_tensor *mask_gpu = nullptr;

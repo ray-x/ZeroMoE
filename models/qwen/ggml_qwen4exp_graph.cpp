@@ -226,6 +226,7 @@ std::unique_ptr<FullGraph> extract_decode_arena_owner(
   g.expert_soft.clear();
   g.expert_soft_of_layer.clear();
   owner->split_gpu_expert_ids = g.split_gpu_expert_ids;
+  owner->split_gpu1_expert_ids = g.split_gpu1_expert_ids;
   owner->device_expert_layers = g.device_expert_layers;
   owner->device_expert_trailing = g.device_expert_trailing;
   owner->device_expert_partial_gate_up = g.device_expert_partial_gate_up;

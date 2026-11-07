@@ -406,6 +406,7 @@ bool init_device_expert_arena(FullGraph &g) {
     g.gpu1_expert_layers = source.gpu1_expert_layers;
     g.expert1 = source.expert1;  // borrowed view: the destructor frees it only when expert_source_graph is null
     g.split_gpu_expert_ids = source.split_gpu_expert_ids;
+    g.split_gpu1_expert_ids = source.split_gpu1_expert_ids;
     g.expert.buffer = source.expert.buffer;
     g.expert.base = source.expert.base;
     g.expert.capacity = source.expert.capacity;
