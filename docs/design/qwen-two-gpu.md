@@ -254,3 +254,19 @@ used experts. All experts do not fit in 40 GB (34.8 GiB needed, 28.5 GiB availab
 **What is left (not attempted):** fewer, larger graph launches (a ggml-cuda scheduler change: one CUDA graph per run of GPU splits
 between CPU-lane syncs), or removing the CPU lane's sync points. Both are changes in the shared ggml scheduler/early-ready code that
 affect every Qwen run, so they need their own branch and the full gate (llama.cpp parity, matched benchmark).
+
+## Correction: the host cost scales with kernel count, not launch count (2026-11-08)
+
+Earlier note said "fewer, larger graph launches". Reading the pinned ggml (`ggml-cuda.cu` ~4855-4925) and the control trace shows that is
+the wrong lever: each split's CUDA graph is captured once and replayed with a plain `cudaGraphLaunch` (no per-token node update when
+properties are unchanged). Host time per launch is roughly proportional to the kernel nodes in the graph:
+
+* Control (3090 alone) per decode token: ~2,806 kernels, 33 launches, 8.54 ms in `cudaGraphLaunch` = ~3.0 us per kernel node.
+* The kernel mix: 623 `k_bin_bcast<add>`, 368 `quantize_q8_1`, 368 `mul_mat_vec_q` (13 us avg, the real work), 262 `scale_f32`,
+  235 `k_bin_bcast<mul>`, 141 `rms_norm_f32`, 123 `sigmoid`, 115 `mul_mat_vec_f<bf16>`. Over 1,800 kernels run 1-2 us each.
+* So ~9 ms of 24.5 ms is GPU work, ~8.5 ms is the host issuing 2,800 tiny nodes, and the rest is waiting on the CPU lane.
+
+The effective fix is kernel fusion in the Qwen graph / ggml-cuda (residual add + scale, add + rms_norm, quantize fused into the
+matmul input, sigmoid*mul gates, router softmax/topk), each of which needs a same-input boundary A/B per CLAUDE.md. That is a
+ggml-cuda patch series with its own gate, not something to land in this branch. Rough ceiling: halving the kernel count would save
+~4 ms/token (~15% decode) on every Qwen run, single card, two-GPU and cluster alike.
