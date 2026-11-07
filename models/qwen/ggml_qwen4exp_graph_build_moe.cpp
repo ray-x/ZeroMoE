@@ -1016,18 +1016,11 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
         LOG_INFO("[OPTION-B-EARLY-READY] layer=%d private CPU graph enabled\n", layer);
       }
 
-      moe_routed::ExpertWeights hot_w;
-      hot_w.gate = gate_exps_gpu;
-      hot_w.up = up_exps_gpu;
-      hot_w.down = down_exps_gpu;
-      const moe_routed::FfnNodes hot_ffn =
-          moe_routed::expert_ffn(ctx, hot_w, input3, ids_gpu);
-      ggml_tensor *experts_gpu = hot_ffn.down;
-
-      ggml_tensor *hot_weighted = ggml_mul(ctx, experts_gpu, weights_gpu);
+      // Second GPU: its hot experts of this layer. Built (and expanded) BEFORE the GPU 0 branch so the scheduler issues the GPU 1
+      // split first and the two cards compute at the same time; the partial sum crosses PCIe once and is added below
+      // (GLM's hot1 branch has the same order for the same reason).
+      ggml_tensor *hot1_weighted = nullptr;
       if (have_gpu1 && tab.remap_gpu1 && tab.mask_gpu1) {
-        // Second GPU: its hot experts of this layer, computed on gpu1 at the same time as the GPU 0 branch; the partial sum
-        // crosses PCIe once and is added here (GLM's hot1 branch has the same shape).
         ggml_tensor *ids_gpu1_raw = ggml_get_rows(ctx, tab.remap_gpu1, ids_flat);
         ggml_tensor *ids_gpu1 = ggml_reshape_2d(ctx, ids_gpu1_raw, c.topk, g.S);
         ggml_tensor *weights_gpu1 = ggml_mul(ctx, weights, lookup_like_weights(tab.mask_gpu1));
@@ -1039,8 +1032,21 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
         for (ggml_tensor *n : {hot1_ffn.gate, hot1_ffn.up, hot1_ffn.down})
           if (n)
             ggml_backend_sched_set_tensor_backend(g.sched, n, g.gpu1);
-        hot_weighted = ggml_add(ctx, hot_weighted, ggml_mul(ctx, hot1_ffn.down, weights_gpu1));
+        hot1_weighted = ggml_mul(ctx, hot1_ffn.down, weights_gpu1);
+        ggml_build_forward_expand(g.graph, hot1_weighted);
       }
+
+      moe_routed::ExpertWeights hot_w;
+      hot_w.gate = gate_exps_gpu;
+      hot_w.up = up_exps_gpu;
+      hot_w.down = down_exps_gpu;
+      const moe_routed::FfnNodes hot_ffn =
+          moe_routed::expert_ffn(ctx, hot_w, input3, ids_gpu);
+      ggml_tensor *experts_gpu = hot_ffn.down;
+
+      ggml_tensor *hot_weighted = ggml_mul(ctx, experts_gpu, weights_gpu);
+      if (hot1_weighted)
+        hot_weighted = ggml_add(ctx, hot1_weighted, hot_weighted);  // GPU 1 first: its split is issued first
       const auto stage = g.early_ready.find(layer);
       if (stage != g.early_ready.end() && stage->second->stage_target) {
         auto &early = *stage->second;
