@@ -330,3 +330,16 @@ result writes (release fence), and a stale flag between tokens must be impossibl
 awaited value), (d) the two-GPU graph has the same pattern per GPU 1 split. Acceptance: bit-identical logits to the current scheduler
 (this changes ordering, not arithmetic), then the matched benchmark against the 3090 alone and the nsys gap histogram (target: the
 ~33 long gaps per token shrink from ~0.45 ms to ~0.25 ms).
+
+## Re-measure on the full current ggml series (2026-11-08)
+
+The earlier numbers used a stale shared ggml (no patches 0015/0016, sm_86 only, 5060 Ti on JIT PTX). Rebuilt with the
+full patch series, native sm_86 + sm_120a (146 images each), UD-Q2_0, RTX 3090 (+ RTX 5060 Ti), 2 runs each, decode tok/s:
+
+| config | short | mid |
+|---|---|---|
+| 3090 alone, 12,000-expert pool | 45.61 / 45.67 | 42.96 / 43.75 |
+| 3090 + 5060 Ti per-expert (layer-24 config) | 45.32 / 45.40 | 43.49 / 43.51 |
+
+The current ggml is about 10% faster for both; the two-GPU path is still level with the single 3090 (within noise), so the
+conclusion (extra VRAM does not speed decode; host-bound) stands. Raw logs: `_perf_runs/20261104/q2g/native/`.
