@@ -82,3 +82,23 @@ Target: a single process with both GPUs at least matching the pipeline split wit
 Open questions to answer by experiment: CUDA-graph capture with two devices in one scheduler; the early-ready CPU lane and
 expert promotion with a second hot set; whether prefill should use GPU 1 (`prefill_gpu1`); the cross-device copy cost of the
 activations per layer over PCIe Gen3 x8 (the 5060 Ti slot).
+
+## Design decision after reading `init_device_expert_arena` (2026-11-07)
+
+`init_device_expert_arena` (`ggml_qwen4exp_graph_arena.cpp:386-700`) is entangled with the soft-pin tiers, the whole-layer
+clamp/retry loop (`--g.device_expert_layers`), the Option-B hot-mask sync, the one-GiB free-VRAM floor and the borrowed-arena
+path (`expert_source_graph`). A second per-expert arena inside it would have to repeat all of that for a second device.
+
+So the first Qwen two-GPU placement is **whole layers on GPU 1**, with its own small allocator, not another per-expert hot set:
+
+1. `gpu1_layers` (existing setting) names a contiguous layer block whose three routed-expert tensors per layer are uploaded
+   once into one `ggml_backend_buft_alloc_buffer(gpu1 default buffer type, bytes)` (`g.expert1`), after `cudaSetDevice(gpu1_device)`.
+   Sized from `cudaMemGetInfo` of GPU 1 with its own floor; if it does not fit, fail closed (no silent single-GPU run).
+2. Those layers' `MUL_MAT_ID` nodes read GPU 1 tensors and are pinned to `g.gpu1` with `ggml_backend_sched_set_tensor_backend`; the
+   scheduler inserts the activation copy GPU 0 -> GPU 1 and the partial result copy back (2 x 10 KiB per layer over PCIe).
+3. Layers on GPU 0 keep today's paths untouched (device block, Option-B split, DDR/CPU), so single-GPU behaviour cannot change
+   when `gpu1_layers` is empty.
+4. A per-expert hot set on GPU 1 (the GLM `hot1` model) comes later, once whole-layer placement passes the gates.
+
+Whole layers fit the 5060 Ti's budget naturally (about 0.66-0.72 GiB per 512-expert layer on UD-Q2_0, so ~14 layers in 11 GiB) and
+are what the cluster split already measured as fast (node B: 16 resident layers, 2 scheduler splits).
