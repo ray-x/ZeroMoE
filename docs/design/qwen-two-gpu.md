@@ -307,3 +307,26 @@ and only then launch the next segment's CUDA graph. The launch (~0.2 ms for a ~7
 Upper bound if the whole 6.9 ms is hidden: ~17.6 ms/token (~57 tok/s, +28%) on every Qwen run (single card, two-GPU, each cluster
 node). It changes the scheduler's early-CPU path (the hooks behind `ggml_backend_sched_early_cpu_supported`, in the host-node patch
 set, not in `patches/ggml`) and needs the full gate. Not attempted here.
+
+### Design sketch for hiding the graph launch behind the CPU lane (not implemented)
+
+Where it lives: `ggml_backend_sched_compute_splits` (`ggml-backend.cpp` ~1925-2030 in the pinned ggml) plus the early-ready lane
+(`models/graph/early_ready_lane.hpp`, `patches/ggml-host-node/0003-ggml-scheduler-early-ready-private-cpu.patch`). Today, per layer:
+
+1. GPU split k: `cudaMemcpyAsync` inputs, `cudaGraphLaunch` (~0.2 ms host), record event.
+2. CPU-lane split (`zeromoe_ggml_sched_early_cpu`): host BLOCKS on the CUDA input event, then computes the cold experts inline.
+3. Host copies the cold result back (H2D), then launches GPU split k+1 (another ~0.2 ms in `cudaGraphLaunch`) while the GPU idles.
+
+Proposed order for a CPU-lane split followed by a GPU split:
+
+1. Enqueue GPU split k+1's graph first. Its first node is a stream-side wait on a 32-bit flag in pinned host memory
+   (`cuStreamWaitValue32`, supported on the 3090 and the 5060 Ti; the runtime-API equivalent is a tiny spin kernel on the flag).
+2. Run the lane inline as today, but write the cold result straight into a pinned, device-mapped buffer and then set the flag.
+3. The join `add` reads the cold result from that mapped buffer (about [D, topk] floats, tens of KB over PCIe) instead of from an async H2D copy.
+
+Costs and risks to gate: (a) a spin or wait node holds an SM while the lane runs, (b) CUDA-graph capture must treat the wait node as a
+fixed-address input (the flag address never changes, so it should capture), (c) correctness: the flag write must be ordered after the
+result writes (release fence), and a stale flag between tokens must be impossible (use a monotonically increasing token counter as the
+awaited value), (d) the two-GPU graph has the same pattern per GPU 1 split. Acceptance: bit-identical logits to the current scheduler
+(this changes ordering, not arithmetic), then the matched benchmark against the 3090 alone and the nsys gap histogram (target: the
+~33 long gaps per token shrink from ~0.45 ms to ~0.25 ms).
