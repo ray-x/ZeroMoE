@@ -126,3 +126,27 @@ Every place `expert.*` is used must handle `expert1` (grep `expert\.\(buffer\|ba
 | `ggml_qwen4exp_graph_placement.cpp` ~602 | VRAM planning must subtract the GPU 1 block from GPU 1's budget, not GPU 0's |
 
 Not written yet because none of it can be compiled until the host is free; the scheduler hook (`6027177`) is the only code so far.
+
+## First measurement (2026-11-07, branch `qwen-two-gpu`, commit `acee90f` + `e6c4a6d`)
+
+Model `UD-Q2_0` (3 shards, `/home/ray/vllm-workspace/qwen3.8-flash-next/UD-Q2_0`), one process, `zeromoe bench`, prompts
+`bench/prompts/short.txt` (28 tokens) and `mid.txt` (743 tokens), 128 new tokens, 3 repetitions + 1 warm-up, alternating runs,
+host otherwise idle. Config: `configs/bench/qwen38_ud_q2_0_two_gpu_3090_5060ti.toml` (RTX 3090: leading 20 layers' experts,
+14.75 GiB; RTX 5060 Ti: trailing 17 layers' experts, 11.95 GiB, `graph_gpu1_layers = "17"`; 11 layers on the CPU).
+Control: RTX 3090 alone, 12,000-expert global hot set (`hot_ud/base.toml`, 24 layers' worth of experts on the GPU).
+
+| Prompt | Metric | 3090 alone (2 runs) | 3090 + 5060 Ti, one process (2 runs) |
+|---|---|---|---|
+| short (28) | decode tok/s | 40.85 / 40.70 | 37.38 / 37.14 |
+| short (28) | prefill tok/s | 28.5 / 28.3 | 76.4 / 79.5 |
+| mid (743) | decode tok/s | 39.16 / 38.82 | 37.77 / 37.80 |
+| mid (743) | prefill tok/s | 202.5 / 202.0 | 499.1 / 496.1 |
+
+* Decode is 92-95% of the single card with 37 of 48 layers GPU-resident instead of ~24: the scheduler splits fell from 98 to 58
+  but every layer's activation now crosses PCIe (3090 <-> 5060 Ti x8) twice per step, and the 11 CPU layers remain.
+* Prefill is 2.5x faster (mid: 202 -> 499 tok/s) because more experts are on GPUs.
+* Output check (greedy, short prompt, 80 tokens): both configs give a coherent, equivalent answer that diverges after ~25
+  tokens ("simplified version of" vs "simplified model of"). This is a smoke check, not the parity gate: teacher-forced logits vs
+  the single-card control (cosine, top-1) are still to be done, and the `check_full_graph_moe_run.py` gate.
+* Not tuned: the 20 + 17 split, the CPU layers' position, and whether the 17 GPU 1 layers should sit next to the GPU 0 block to
+  cut the number of PCIe crossings. A first-cut result only.
