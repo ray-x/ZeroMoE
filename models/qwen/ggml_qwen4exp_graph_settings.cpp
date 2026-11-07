@@ -207,9 +207,16 @@ bool qwen4exp_apply_cluster_range(FullGraph &g, StreamingEngine &engine) {
   if (engine.qwen4exp_track_router_usage) return reject("router usage tracking assumes a whole-model graph");
   if (engine.qwen4exp_expert_promotion > 0) return reject("expert promotion assumes a whole-model graph");
   if (engine.qwen4exp_wide_export) return reject("the MTP wide-residual export is whole-model only");
-  if (g.device_expert_layers != 0)
-    return reject("graph_device_expert_layers must be 0 (use per-expert hot/cold placement, cpu_affinity_layers or "
-                  "option-B selected layers restricted to the range)");
+  if (g.device_expert_layers != 0) {
+    // The GPU-resident block must lie entirely inside this node's range: a leading block [0, N) on the first node, a
+    // trailing block [n_layers - N, n_layers) on the last one. A block that reaches into another node's layers would
+    // plan arena bytes for weights this node never loads.
+    const int block_lo = g.device_expert_trailing ? g.n_layers - g.device_expert_layers : 0;
+    const int block_hi = g.device_expert_trailing ? g.n_layers : g.device_expert_layers;
+    if (block_lo < lo || block_hi > hi)
+      return reject("graph_device_expert_layers selects layers outside the node's range (use a leading block on the first "
+                    "node and graph_device_expert_trailing = true on the last)");
+  }
   g.layer_lo = lo;
   g.layer_hi = hi;
   LOG_INFO("[QWEN-RANGE] graph covers layers [%d,%d) of %d (%s%s)\n", lo, hi, g.n_layers,
