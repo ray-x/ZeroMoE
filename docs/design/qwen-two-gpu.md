@@ -270,3 +270,19 @@ The effective fix is kernel fusion in the Qwen graph / ggml-cuda (residual add +
 matmul input, sigmoid*mul gates, router softmax/topk), each of which needs a same-input boundary A/B per CLAUDE.md. That is a
 ggml-cuda patch series with its own gate, not something to land in this branch. Rough ceiling: halving the kernel count would save
 ~4 ms/token (~15% decode) on every Qwen run, single card, two-GPU and cluster alike.
+
+## Negative result: separate top-k reductions per branch (commit `13cad47`, reverted)
+
+Idea: in the split MoE path reduce the hot, GPU 1 and cold branches over top-k separately (so ggml-cuda's MUL -> views -> ADD chain
+fusion fires per branch) and add the [D,S] sums, instead of adding the branches first and then reducing. Clean reruns (2 per config,
+no overlap, `UD-Q2_0`, short / mid decode tok/s):
+
+| Config | Before | With the change |
+|---|---|---|
+| 3090 alone | 40.7-41.6 / 38.8-39.7 | 40.40, 40.47 / 38.59, 38.55 (about -1%) |
+| Two-GPU, GPU 1 experts from layer 24 | 42.23 / 40.46 | 37.46, 37.56 / 35.86, 36.04 (about -11%) |
+
+It also changed the logits (teacher-forced vs the previous build: top-1 95.8%, mean KL 0.0008, max KL 0.013 on the single card), so
+it was neither faster nor bit-exact. Reverted. The kernel-count analysis stands (2,806 kernels/token, ~3 us host per kernel node), but
+the add chains are not the lever; fusing them did not reduce token time. The first benchmark of this change was invalid because
+another session's job overlapped; the numbers above are the clean reruns.
