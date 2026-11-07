@@ -102,3 +102,27 @@ So the first Qwen two-GPU placement is **whole layers on GPU 1**, with its own s
 
 Whole layers fit the 5060 Ti's budget naturally (about 0.66-0.72 GiB per 512-expert layer on UD-Q2_0, so ~14 layers in 11 GiB) and
 are what the cluster split already measured as fast (node B: 16 resident layers, 2 scheduler splits).
+
+## Refined first placement and the sites it touches (2026-11-07)
+
+Placement v1 = **a leading block of layers on GPU 0 (`device_expert_layers`, existing) plus a trailing block on GPU 1**
+(`gpu1_expert_layers`, new), the rest on the CPU. Same shape as the two-process cluster split, inside one process. The GPU 1
+block is a second bump arena (`expert1`) bound exactly like `g.expert`: `ggml_backend_tensor_alloc(expert1.buffer, t, addr)`
+makes the scheduler run that layer's `MUL_MAT_ID` on the GPU 1 backend, and `cudaMemcpy` into a device pointer of another
+device works under UVA.
+
+Every place `expert.*` is used must handle `expert1` (grep `expert\.\(buffer\|base\|capacity\|used\)`):
+
+| Site | What to do |
+|---|---|
+| `ggml_qwen4exp_graph_internal.hpp` ~673, 907-921 | `expert1` field (same struct as `expert`); free it in the destructor unless borrowed |
+| `ggml_qwen4exp_graph_arena.cpp` 386-404 (borrowed arena), 670-735 (alloc), 745 (log) | allocate `expert1` on GPU 1 (`cudaSetDevice`, its own floor), borrow it with the source graph |
+| `ggml_qwen4exp_graph_arena.cpp` 365-380 | `graph_expert_projection_resident()` also true for the GPU 1 block (`gpu1_block_covers`) |
+| `ggml_qwen4exp_graph_expert_bind.cpp` 19-22, 69-72, 101-136, 192, 231, 277 | `expert_buffer_for_addr` and `bind_or_allocate_expert` pick the arena by `g.expert_alloc_layer`; the early `!g.expert.buffer` guards must accept a GPU-1-only layer |
+| `ggml_qwen4exp_graph.cpp` 206-230, 246, 508-530, 741-774 | prefill-to-decode arena transfer: move/copy `expert1` too, reset it with `expert` |
+| `ggml_qwen4exp_graph_decode_prepare.cpp` 686-721, 808 | decode arena reuse check compares `expert1` capacity as well |
+| `ggml_qwen4exp_graph_build.cpp` 223-225, 1215, 1337 | residency predicate and log lines |
+| `ggml_qwen4exp_graph_build_moe.cpp` 1133-1135 | CPU-layer predicate must treat GPU 1 layers as resident |
+| `ggml_qwen4exp_graph_placement.cpp` ~602 | VRAM planning must subtract the GPU 1 block from GPU 1's budget, not GPU 0's |
+
+Not written yet because none of it can be compiled until the host is free; the scheduler hook (`6027177`) is the only code so far.
