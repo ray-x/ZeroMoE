@@ -20,6 +20,10 @@ ggml_backend_buffer_t expert_buffer_for_addr(FullGraph &owner, const void *addr)
       p >= static_cast<const uint8_t *>(owner.expert.base) &&
       p < static_cast<const uint8_t *>(owner.expert.base) + owner.expert.capacity)
     return owner.expert.buffer;
+  if (owner.expert1.buffer && owner.expert1.base &&
+      p >= static_cast<const uint8_t *>(owner.expert1.base) &&
+      p < static_cast<const uint8_t *>(owner.expert1.base) + owner.expert1.capacity)
+    return owner.expert1.buffer;
   for (auto &seg : owner.expert_soft) {
     if (seg.buffer && seg.base && p >= static_cast<const uint8_t *>(seg.base) &&
         p < static_cast<const uint8_t *>(seg.base) + seg.capacity)
@@ -126,14 +130,17 @@ bool bind_or_allocate_expert(FullGraph &g, ggml_tensor *t,
     return true;
   }
 
+  // A layer in the GPU 1 block binds into expert1 (a buffer on the second device); every other layer uses the GPU 0 arena.
+  const bool on_gpu1 = owner.expert1.buffer != nullptr && g.expert_alloc_layer >= 0 &&
+                       gpu1_block_covers(owner, g.expert_alloc_layer);
   const ggml_backend_buffer_type_t buft =
-      ggml_backend_buffer_get_type(owner.expert.buffer);
+      ggml_backend_buffer_get_type(on_gpu1 ? owner.expert1.buffer : owner.expert.buffer);
   // Which buffer takes this tensor: the hard arena, or the soft segment of the layer being bound (allocated again here
   // when a prefill released it).
-  ggml_backend_buffer_t arena_buffer = owner.expert.buffer;
-  void *arena_base = owner.expert.base;
-  size_t *arena_used = &owner.expert.used;
-  size_t arena_capacity = owner.expert.capacity;
+  ggml_backend_buffer_t arena_buffer = on_gpu1 ? owner.expert1.buffer : owner.expert.buffer;
+  void *arena_base = on_gpu1 ? owner.expert1.base : owner.expert.base;
+  size_t *arena_used = on_gpu1 ? &owner.expert1.used : &owner.expert.used;
+  size_t arena_capacity = on_gpu1 ? owner.expert1.capacity : owner.expert.capacity;
   const auto soft_it = owner.expert_soft_of_layer.find(g.expert_alloc_layer);
   if (soft_it != owner.expert_soft_of_layer.end()) {
     auto &seg = owner.expert_soft[static_cast<size_t>(soft_it->second)];

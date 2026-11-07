@@ -187,7 +187,11 @@ bool has_ple_layer(const ArchitectureConfig &c) {
 void qwen4exp_bind_second_gpu(FullGraph &g) {
   g.gpu1 = nullptr;
   g.gpu1_device = -1;
-  if (zeromoe::graphsettings::active_settings().tun.gpu1_hot_gib.value <= 0.0) return;
+  g.gpu1_expert_layers = 0;
+  const auto &tun = zeromoe::graphsettings::active_settings().tun;
+  // For Qwen `gpu1_layers` is a decimal count: the last N layers' routed experts go to GPU 1.
+  const long block = std::strtol(tun.gpu1_layers.value.c_str(), nullptr, 10);
+  if (tun.gpu1_hot_gib.value <= 0.0 && block <= 0) return;
   int n = 0;
   if (cudaGetDeviceCount(&n) != cudaSuccess || n < 2) return;
   const int second = g.device == 0 ? 1 : 0;
@@ -198,6 +202,9 @@ void qwen4exp_bind_second_gpu(FullGraph &g) {
   }
   g.gpu1 = backend;
   g.gpu1_device = second;
+  if (g.engine && block > 0)
+    g.gpu1_expert_layers = static_cast<int>(
+        std::min<long>(block, g.engine->model_file.architecture_config.n_layers));
   LOG_INFO("[GGML-QWEN-FULL] second GPU: device %d joins the scheduler as a backend\n", second);
 }
 

@@ -585,6 +585,65 @@ int device_expert_resident_layer_count(const FullGraph &g) {
   return count;
 }
 
+bool init_gpu1_expert_arena(FullGraph &g) {
+  if (g.gpu1_expert_layers <= 0)
+    return true;
+  if (!g.gpu1 || g.gpu1_device < 0) {
+    LOG_ERROR("[GGML-QWEN-FULL] gpu1_layers=%d requested but no second CUDA device is available; refusing to run on one GPU\n",
+              g.gpu1_expert_layers);
+    return false;
+  }
+  const auto &engine = *g.engine;
+  const auto &c = engine.model_file.architecture_config;
+  const int first = c.n_layers - g.gpu1_expert_layers;
+  size_t bytes = 0;
+  for (int layer = first; layer < c.n_layers; ++layer) {
+    if (is_cpu_affinity_layer(layer))
+      continue;
+    for (const char *stem : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"}) {
+      const GGUFTensor *m = model_tensor(engine, "blk." + std::to_string(layer) + "." + stem);
+      if (!m || m->size_bytes == 0 || bytes > SIZE_MAX - static_cast<size_t>(m->size_bytes)) {
+        LOG_ERROR("[GGML-QWEN-FULL] gpu1 block: no usable tensor blk.%d.%s\n", layer, stem);
+        return false;
+      }
+      bytes += static_cast<size_t>(m->size_bytes);
+    }
+  }
+  const size_t capacity = bytes + static_cast<size_t>(g.gpu1_expert_layers) * 3 * 512 + (1ull << 20);
+  size_t free_bytes = 0, total_bytes = 0;
+  int previous = -1;
+  cudaGetDevice(&previous);
+  cudaSetDevice(g.gpu1_device);
+  const cudaError_t info = cudaMemGetInfo(&free_bytes, &total_bytes);
+  if (previous >= 0)
+    cudaSetDevice(previous);
+  constexpr size_t kFloor = 1ull << 30;  // headroom for the GPU 1 scheduler workspace and activation copies
+  if (info != cudaSuccess || free_bytes < capacity + kFloor) {
+    LOG_ERROR("[GGML-QWEN-FULL] gpu1 block of %d layers needs %.2f GiB on device %d; %.2f GiB free (floor %.2f GiB)\n",
+              g.gpu1_expert_layers, static_cast<double>(capacity) / (1024.0 * 1024.0 * 1024.0), g.gpu1_device,
+              info == cudaSuccess ? static_cast<double>(free_bytes) / (1024.0 * 1024.0 * 1024.0) : -1.0,
+              static_cast<double>(kFloor) / (1024.0 * 1024.0 * 1024.0));
+    return false;
+  }
+  if (previous >= 0)
+    cudaSetDevice(g.gpu1_device);
+  g.expert1.buffer = ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(g.gpu1), capacity);
+  if (previous >= 0)
+    cudaSetDevice(previous);
+  if (!g.expert1.buffer) {
+    LOG_ERROR("[GGML-QWEN-FULL] gpu1 expert arena allocation of %.2f GiB failed\n",
+              static_cast<double>(capacity) / (1024.0 * 1024.0 * 1024.0));
+    return false;
+  }
+  ggml_backend_buffer_set_usage(g.expert1.buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+  g.expert1.base = ggml_backend_buffer_get_base(g.expert1.buffer);
+  g.expert1.capacity = ggml_backend_buffer_get_size(g.expert1.buffer);
+  g.expert1.used = 0;
+  LOG_INFO("[GGML-QWEN-FULL] gpu1 expert arena=%.2f GiB on device %d: layers [%d,%d) routed experts\n",
+           static_cast<double>(g.expert1.capacity) / (1024.0 * 1024.0 * 1024.0), g.gpu1_device, first, c.n_layers);
+  return true;
+}
+
 size_t device_expert_bytes(const FullGraph &g) {
   const auto &engine = *g.engine;
   const auto &c = engine.model_file.architecture_config;

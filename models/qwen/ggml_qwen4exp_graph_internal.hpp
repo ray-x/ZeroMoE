@@ -141,6 +141,10 @@ bool has_ple_layer(const ArchitectureConfig &c);
 // Looks up the second CUDA device's shared backend when graph_gpu1_hot_gib > 0 and two devices are visible; sets g.gpu1 and
 // g.gpu1_device (left unset otherwise). Never fails: a missing second device just leaves the graph on one GPU.
 void qwen4exp_bind_second_gpu(FullGraph &g);
+// True for a layer in the GPU 1 trailing block (g.gpu1_expert_layers).
+bool gpu1_block_covers(const FullGraph &g, int layer);
+// Allocates g.expert1 on gpu1 (size of the block's routed experts, with a free-VRAM floor). Fails closed.
+bool init_gpu1_expert_arena(FullGraph &g);
 bool type_ok(GGUFType type);
 void verify_cuda_graphs_compiled_in(ggml_backend_t cuda_backend);
 int layer_timing_parse_layer(const char *name);
@@ -468,6 +472,10 @@ struct FullGraph : zeromoe::graph::GraphCore {
   // when set the scheduler is built with {cuda, gpu1, cpu}. The hot/cold planner does not place experts on it yet.
   ggml_backend_t gpu1 = nullptr;
   int gpu1_device = -1;
+  // Trailing block [n_layers - N, n_layers) whose routed experts live in `expert1` on gpu1 (placement v1 in
+  // docs/design/qwen-two-gpu.md). Needs a leading device_expert_layers block on GPU 0; the rest stays on the CPU.
+  int gpu1_expert_layers = 0;
+  DeviceArena expert1;
   ggml_backend_t exl3_cuda_adapter = nullptr;
   bool exl3_bridge_failed = false;
   ggml_threadpool_t cpu_threadpool = nullptr;
@@ -919,6 +927,9 @@ struct CompletionPayloadBinding {
     expert.base = nullptr;
     expert.capacity = 0;
     expert.used = 0;
+    if (expert1.buffer && !expert_source_graph)
+      ggml_backend_buffer_free(expert1.buffer);
+    expert1.forget();
     if (dense.buffer && !dense_source_graph) {
       ggml_backend_buffer_free(dense.buffer);
     }

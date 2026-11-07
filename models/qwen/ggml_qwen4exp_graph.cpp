@@ -214,6 +214,11 @@ std::unique_ptr<FullGraph> extract_decode_arena_owner(
   owner->expert.base = g.expert.base;
   owner->expert.capacity = g.expert.capacity;
   owner->expert.used = g.expert.used;
+  owner->gpu1_expert_layers = g.gpu1_expert_layers;
+  owner->gpu1 = g.gpu1;
+  owner->gpu1_device = g.gpu1_device;
+  owner->expert1 = g.expert1;
+  g.expert1.forget();
   owner->expert_addrs = std::move(g.expert_addrs);
   owner->expert_soft = std::move(g.expert_soft);
   owner->expert_soft_of_layer = std::move(g.expert_soft_of_layer);
