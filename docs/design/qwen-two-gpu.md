@@ -190,3 +190,43 @@ Qwen anchors for the port (all in `models/qwen/`):
 
 Order of work: (1) planner + `expert1` sizing for per-expert sets, (2) tables + branch, (3) teacher-forced parity against the
 single-card control, (4) benchmark vs the block mode and the 3090 alone.
+
+## Per-expert two-GPU path: results (2026-11-07, commits up to `d837940`)
+
+Model `UD-Q2_0`, one process, RTX 3090 + RTX 5060 Ti. GPU 0 = 12,000-expert global pool (16.96 GiB: 10.92 GiB hard arena + 6.04 GiB
+soft tier); GPU 1 = `graph_gpu1_hot_gib = 11.5` of the next-hottest experts (`expert1`). Survey coverage of routed activations:
+12,000 experts 87.9%, 20,123 experts 99.1%.
+
+**Bugs found on the way (all fixed):** (1) GPU 1 tensors were redirected into a GPU 0 soft-tier segment (380 MB), so most of GPU 1's
+set fell to the CPU: 2 tok/s. (2) The early-ready CPU lane was switched off on layers with a GPU 1 set, so cold experts used the
+synchronous scheduler path: 34.7 / 34.3 tok/s (short / mid); with the lane on: 41.6 / 40.5. (3) `ExpertSplitTables` GPU 1 fields had to
+go last because the early lane brace-initialises the first four.
+
+**Decode tok/s (bench: short 28-token and mid 743-token prompts, 128 tokens, 3 reps + warm-up, alternating runs):**
+
+| Config | short | mid |
+|---|---|---|
+| 3090 alone (control, same session) | 41.55 | 39.67 |
+| GPU 1 experts from layer 0 (8,107 experts, 48 layers) | 41.93 | 40.29 |
+| GPU 1 experts from layer 24 (6,337 experts, 24 layers) | 42.23 | 40.46 |
+| GPU 1 experts from layer 31 (4,501 experts, 17 layers) | 42.62 | 39.02 |
+
+All variants are within about +-3% of the single card (single runs of 3 repetitions; the spread between repeated control runs was
+40.7-41.6 short, 38.8-39.7 mid). **More VRAM did not make decode faster.**
+
+**Why (nsys, last ~20 decode steps of the 8,123-expert run, early lane off):** the host thread spent ~25 of 29 ms per token inside CUDA
+calls: 104 `cudaGraphLaunch` (9.5 ms), 387 `cudaStreamSynchronize` (8.1 ms), 245 `cudaEventSynchronize` (3.5 ms), 207
+`cudaMemcpyPeerAsync` (2.2 ms). The 3090's kernels were busy 9.9 ms/token, the 5060 Ti's 0.98 ms; P2P copies themselves took only
+0.45 ms/token. `nvidia-smi topo -p2p r` reports "NS" (no peer-to-peer) between the cards, so each cross-card copy is host-staged.
+The single-card control was not profiled the same way, so how much of the host time it shares is unmeasured.
+
+**Parity (teacher-forced, 48 steps, short prompt, tokens from the 3090-alone run; `bench/compare_decode_logits.py`):**
+control repeat vs control: bit-identical (all deltas 0, top-1 100%). Two-GPU (layer-24 config) vs control: top-1 agreement 95.8%
+(46/48); the two disagreements are near-ties (steps 3 and 37, control margins 0.012 and 0.035 logits, control top-1 is the
+candidate's rank 2); mean KL 0.00072, max KL 0.0067, mean RMS logit delta 0.056 (max 0.15), mean teacher-NLL delta -0.0015. This is the
+size of change a CPU<->GPU placement move produces (docs/experiments/ggml-cpu-activation-rounding.md). It is NOT the llama.cpp parity
+gate required by CLAUDE.md for onboarding; that comparison has not been run.
+
+**Conclusion:** the second GPU works and is numerically sound for a placement change, but on this box decode is bound by per-token host
+synchronisation, not by expert residency, so the extra VRAM yields no speed-up. Prefill (block placement) does benefit (up to 2.5x).
+Next lever: fewer launches and syncs per token (applies to the single-card path too), then a profile of the control for comparison.
