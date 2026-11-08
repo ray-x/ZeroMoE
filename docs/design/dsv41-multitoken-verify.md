@@ -33,3 +33,32 @@ Both routes share the CPU-lane change and the exactness test; route A isolates r
 ## Risks
 
 State rollback for the compressed-KV accumulators and engram history; the draft's 4.9 GB competing with ~400 target pins; the memory guard on this host (run under `systemd-run --user --scope -p MemorySwapMax=0`); any change to the decode graph needs the v104 baseline re-measured.
+
+## Result: measured pass cost of a small multi-token chunk (v113, 2026-11-08)
+
+Patch used (reverted, kept for reuse): `docs/experiments/dsv41-small-s-quant-lane.patch`. It adds two temporary toggles to the prefill MoE site: `ZEROMOE_DSV41_PREFILL_NO_STAGE=1` (never stage a missing expert, so every non-resident expert goes to the CPU lane) and `ZEROMOE_DSV41_SMALL_S_QUANT_LANE=1` (for chunks of at most 16 tokens, run each token through the decode lane's `expert_ffn_cpu_grouped_ddr` quantised grouped dot on that token's own missed experts, so cost scales with (token, expert) pairs), plus a local relaxation of the bench's `N >= 8` prompt-length check. Run under `systemd-run --user --scope -p MemorySwapMax=0` (the host's `vm.swappiness` is 150 and the guard otherwise stopped model preload).
+
+`zeromoe bench --bench-random-pp 1/2/3/4/5/6/8 --bench-random-tg 64`, 3 reps (rep 1 = graph build, excluded), v104 config, RTX 3090 + RTX 5060 Ti, source f71530f + patch, prefill graph, random tokens:
+
+| tokens in the pass | 1 | 2 | 3 | 4 | 5 | 6 | 8 |
+|---|---|---|---|---|---|---|---|
+| `prefill_ms` (median of reps 2-3) | 273 | 327 | 468 | 569 | 765 | 860 | 1,158 |
+
+Linear fit: 222 ms fixed + **130 ms per extra token**, R^2 0.989. Random tokens route to cold experts (about 184 missed (token, expert) pairs per token with 3,566 of 15,360 experts resident) far more than natural text (10.9 pairs per token): the 64-token decode in the same run gave 5.3-5.4 tok/s (187 ms per token) against 13 tok/s (77 ms) on natural text. The cost per missed pair comes out the same two independent ways: 0.71 ms (prefill-graph slope divided by pairs) and 0.63 ms (decode gap of 110 ms over 173 extra pairs).
+
+Natural-text marginal cost of an extra verified token: CPU part 10.9 pairs x 0.63-0.71 ms = 7-8 ms, plus 0-14 ms of non-CPU work (the fit leaves a = 130 - 184c): **8-21 ms per extra token** (25 ms if the draft's pins displace target experts). So `T(5)/T(1)` is about 1.4-2.1 against 2.73-2.97 committed tokens per cycle, and T(1+k) = 77 ms + k x marginal.
+
+`tools/dspark_study/schedule_sim_marginal.py` (Lucebox draft, 200 steps, confidence-scheduled verify, rate in tok/s; plain 13.0; best threshold 0.5):
+
+| marginal per extra token | draft 25 ms | draft 40 ms | draft 60 ms |
+|---|---|---|---|
+| 8 ms | 22.1 | 19.6 | 17.1 |
+| 14 ms | 19.8 | 17.8 | 15.7 |
+| 21 ms | 17.6 | 16.0 | 14.3 |
+| 25 ms (draft pins lost) | 16.6 | 15.1 | 13.6 |
+
+Every cell is above plain decode: +5% to +70%, central about +37% (14 ms, 40 ms draft), consistent with the +20-40% reported for other DSpark deployments. Caveats: the S = 1 pass through the prefill graph costs 273 ms against 77 ms on the decode graph (the prefill graph's fixed cost), so the real S > 1 decode pass is assumed to add the same per-token marginal on top of the decode graph's 77 ms; random-to-natural scaling assumes the same per-pair cost; the draft round time and the draft's VRAM placement are still unmeasured.
+
+## Decision
+
+The measured marginal cost makes speculation a likely win, so milestones 2-4 are worth building: (2) an S = k+1 pass on the real decode graph with logits for every token, checked against sequential steps; (3) the same `T(S)` table measured on the decode graph; (4) the engine draft and the scheduling driver. Milestone 1 (decode-style lane over S tokens) is the patch above, still to be productised without env toggles.

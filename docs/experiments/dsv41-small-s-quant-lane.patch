@@ -1,0 +1,86 @@
+diff --git a/core/bench_mode.hpp b/core/bench_mode.hpp
+index a085c7a..8231d68 100644
+--- a/core/bench_mode.hpp
++++ b/core/bench_mode.hpp
+@@ -91,7 +91,7 @@ class Session {
+       };
+       std::vector<Item> tests;
+       for (int n : plan_.random_pp) {
+-        if (n < 8) return "--bench-random-pp N needs N >= 8";
++        if (n < 1) return "--bench-random-pp N needs N >= 1";  /* TEMPORARY: was 8 */
+         for (int r = 1; r <= plan_.reps; ++r) tests.push_back({"pp" + std::to_string(n), Kind::Test, r, "x", 2, draw(n), draw(2)});
+       }
+       for (int n : plan_.random_tg) {
+diff --git a/models/deepseek/ggml_deepseek_v41_graph.cpp b/models/deepseek/ggml_deepseek_v41_graph.cpp
+index 9b189fa..f8c6a05 100644
+--- a/models/deepseek/ggml_deepseek_v41_graph.cpp
++++ b/models/deepseek/ggml_deepseek_v41_graph.cpp
+@@ -936,8 +936,16 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
+         loc = topo->find_expert(site.layer, expert);
+         if (!loc || !loc->device_ptr) {
+           int target = preferred;
+-          auto *victim = topo->evict_lru(bytes, nullptr, nullptr, target, site.layer);
+-          if (!victim) {
++          // TEMPORARY experiment toggle (remove after the multi-token verify-cost A/B):
++          // ZEROMOE_DSV41_PREFILL_NO_STAGE=1 never stages a missing expert, so every
++          // non-resident expert goes to the CPU lane, i.e. decode placement.
++          static const bool no_stage = [] {
++            const char *v = std::getenv("ZEROMOE_DSV41_PREFILL_NO_STAGE");
++            return v && v[0] == '1';
++          }();
++          auto *victim = no_stage ? nullptr
++                                  : topo->evict_lru(bytes, nullptr, nullptr, target, site.layer);
++          if (!victim && !no_stage) {
+             target = -1;
+             victim = topo->evict_lru(bytes, nullptr, nullptr, target, site.layer);
+           }
+@@ -1514,6 +1522,49 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
+             !block->down_proj.host_ptr)
+           throw std::runtime_error("DeepSeek CPU cold lane could not resolve DDR expert");
+       }
++      // TEMPORARY experiment toggle (remove after the multi-token verify-cost A/B):
++      // ZEROMOE_DSV41_SMALL_S_QUANT_LANE=1 runs a small prefill chunk (S <= 16) through the decode
++      // lane's quantised grouped dot, once per token on that token's own missed experts, instead of
++      // dequantising each expert to float. Cost scales with (token, expert) pairs, like decode.
++      static const bool small_quant_lane = [] {
++        const char *v = std::getenv("ZEROMOE_DSV41_SMALL_S_QUANT_LANE");
++        return v && v[0] == '1';
++      }();
++      if (cpu_prefill && small_quant_lane && token_count <= 16) {
++        static const int lane_threads =
++            std::max(1, (int)std::thread::hardware_concurrency() / 2);
++        omp_set_num_threads(lane_threads);
++        std::vector<int> slot_of((size_t)cpu_expert_count, -1);
++        for (size_t i = 0; i < count; ++i)
++          slot_of[(size_t)worker_expert_ids[i]] = (int)i;
++        std::vector<MoEExpertBlock *> token_blocks;
++        std::vector<float> token_weights;
++        for (int token = 0; token < token_count; ++token) {
++          token_blocks.clear();
++          token_weights.clear();
++          for (int k = 0; k < topk; ++k) {
++            const size_t flat = (size_t)token * (size_t)topk + (size_t)k;
++            const int expert = route_ids[flat];
++            if (expert >= 0 && expert < cpu_expert_count &&
++                slot_of[(size_t)expert] >= 0) {
++              token_blocks.push_back(blocks[(size_t)slot_of[(size_t)expert]]);
++              token_weights.push_back(route_weights[flat]);
++            }
++          }
++          if (token_blocks.empty()) continue;
++          if (!expert_ffn_cpu_grouped_ddr(
++                  cpu_input_data + (size_t)token * (size_t)dim,
++                  cpu_output_data + (size_t)token * (size_t)dim, token_blocks,
++                  token_weights.data(), dim, inter, clamp, layer))
++            throw std::runtime_error(
++                "small-S quantised CPU lane does not support these expert types");
++        }
++        site.cpu_quant_grouped_experts = count;
++        site.cpu_scalar_experts = 0;
++        site.cpu_job_ms = std::chrono::duration<double, std::milli>(
++            std::chrono::steady_clock::now() - cpu_begin).count();
++        return;
++      }
+       if (cpu_prefill) {
+         struct Route {
+           int token;
