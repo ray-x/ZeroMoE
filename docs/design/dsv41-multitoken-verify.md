@@ -80,3 +80,24 @@ A separate `DecodeGraph` instance per batch size n (S = 1 stays byte-for-byte un
 | Engine entry | `deepseek41_decode_batch(engine, ids[n], pos0, logits[n])` plus save/restore of the stateful pieces (SWA ring write position is positional; compressed-KV accumulators, indexer keys, engram history and the HC pending pre-mix need a checkpoint) |
 
 Acceptance for milestone 2 (all teacher-forced, same tokens, same GGUF): logits of the n-token pass against n sequential decode steps (cosine, max abs error, routed expert IDs and weights equal, as `scripts/validate_vs_llama.sh` style per-frame checks); `check_full_graph_moe_run.py --full-fit`; and the S = 1 decode baseline re-measured at v104 levels after the change.
+
+## Step 2 result (v115, 2026-11-08): the n-token pass runs; the in-place replay test is not conclusive
+
+Implemented in `ggml_deepseek_v41_graph_batch.cpp` (opt-in via `ZEROMOE_DSV41_BATCH_DECODE=1`, graphs indexed by n up to 8): input/carry tensors with n columns, token loops inside the engram, SWA, qkv, compressed-context and grouped output-projection nodes, n-row logits head, and the layer scratch resized to n rows before an n > 1 pass; and in `ggml_deepseek_v41_graph.cpp` a `verify_mode` flag on the cache-MoE site (decode graph with S > 1: no staging, CPU lane = per-token quantised grouped dot). n = 1 is unchanged (v114 byte-identical).
+
+Self-test (`ZEROMOE_DSV41_BATCH_SELFTEST=4`, temporary): after every plain step it keeps the last 4 steps' logits; when 4 consecutive positions exist it replays those tokens from the first position through the 4-token graph and compares per-token logits with the sequential ones. 11 windows (44 comparisons) before the request failed on an unrelated corner (below):
+
+| token in window | mean cosine | argmax match |
+|---|---|---|
+| 0 | 0.973 | 6/11 |
+| 1 | 0.952 | 5/11 |
+| 2 | 0.985 | 8/11 |
+| 3 (latest) | 0.997 | 11/11 |
+
+The asymmetry says the in-place replay is the problem, not (only) the pass: the latest token sees the same state as in the sequential run, earlier tokens see state already advanced by later tokens. So some attention state is not purely positional (candidates: compressed-KV rows and indexer entries visible by global count instead of by position, running compression accumulators, engram history). This is the same state a speculative loop must checkpoint and roll back, so it has to be inventoried anyway.
+
+Open items:
+1. A clean exactness test: process A decodes teacher-forced tokens one at a time and dumps per-step logits; process B uses the batch unit in lookahead mode (the n-token graph on the next n tokens from the teacher-forced file, serving the cached logits for the following n-1 steps) and dumps the same; compare offline. No restore needed because both runs advance state in order.
+2. State inventory and checkpoint/restore for the non-positional pieces (needed for rollback regardless).
+3. Corner case: `DeepSeek cache graph cannot stage a same-layer dummy on GPU 0 at layer 25: no stageable pinned DDR dummy expert` (verify mode needs a real same-layer placeholder expert for masked routes when S > 1, since the negative-id skip only covers S = 1; with no staging and no spilled expert on that layer there is none to use).
+4. Performance of the n-token pass has not been measured yet (the self-test run is not a timing run).

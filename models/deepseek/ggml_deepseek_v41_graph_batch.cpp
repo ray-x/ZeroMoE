@@ -18,6 +18,9 @@
 #include "dense_dispatch.hpp"
 #include "moe_router.hpp"
 #include <stdexcept>
+#include <deque>
+#include <cmath>
+#include <cstdlib>
 
 #if defined(ZEROMOE_USE_GGML_CUDA)
 namespace {
@@ -45,6 +48,8 @@ struct DecodeGraph : FullGraph {
   LayerScratch *scratch = nullptr;
   int pos = 0;
   int token = 0;
+  int n = 1;                 // tokens per pass (speculative verification); n = 1 is plain decode
+  std::vector<int> ids;      // the n token ids of the current pass
   bool cache_moe_graph = false;
   std::vector<DecodeSite> sites;
   std::vector<DecodeHcSite> hc_sites;
@@ -66,7 +71,8 @@ struct DecodeGraph : FullGraph {
   std::vector<DsparkTap> dspark_taps;
   PerfCounters::Snapshot perf_at_first_run{};
 };
-std::unique_ptr<DecodeGraph> decode;
+constexpr int kMaxBatch = 8;
+std::array<std::unique_ptr<DecodeGraph>, kMaxBatch + 1> decodes;  // indexed by n
 StreamingEngine *cache_moe_graph_failed_engine = nullptr;
 StreamingEngine *runtime_engine = nullptr;
 RAMSafetyManager *runtime_ram = nullptr;
@@ -130,7 +136,7 @@ void engram_node(ggml_tensor *dst, const ggml_tensor *a, int ith, int,
   auto &g = *s.owner;
   auto &e = *g.engine;
   std::memcpy(e.hc_stream_buf.data(), a->data, ggml_nbytes(a));
-  e.family_ops.layer_input_fn(e, s.layer, 1, g.pos, &g.token);
+  e.family_ops.layer_input_fn(e, s.layer, g.n, g.pos, g.ids.data());
   std::memcpy(dst->data, e.hc_stream_buf.data(), ggml_nbytes(dst));
   dsv41_trace::save("post-input-hook", s.layer, g.pos,
                     static_cast<const float *>(dst->data), g.D);
@@ -298,11 +304,15 @@ void logits_node(ggml_tensor *dst, int ith, int, void *ud) {
   auto &g = *static_cast<DecodeGraph *>(ud);
   auto &e = *g.engine;
   const auto &c = e.model_file.architecture_config;
-  const auto *hidden = static_cast<const float *>(dst->src[0]->data);
-  rmsnorm_proj(e, "output_norm.weight", hidden, g.logits_normed.data(),
-               1, g.D, c.eps);
-  dense_proj(e, "output.weight", g.logits_normed.data(),
-             static_cast<float *>(dst->data), 1, g.D, c.vocab);
+  for (int t = 0; t < g.n; ++t) {
+    const auto *hidden = reinterpret_cast<const float *>(
+        static_cast<const char *>(dst->src[0]->data) + (size_t)t * dst->src[0]->nb[1]);
+    rmsnorm_proj(e, "output_norm.weight", hidden, g.logits_normed.data(),
+                 1, g.D, c.eps);
+    dense_proj(e, "output.weight", g.logits_normed.data(),
+               reinterpret_cast<float *>(static_cast<char *>(dst->data) + (size_t)t * dst->nb[1]),
+               1, g.D, c.vocab);
+  }
   g.node_ms_total[kLogitsHead] +=
       std::chrono::duration<double, std::milli>(
           std::chrono::steady_clock::now() - t0).count();
@@ -317,8 +327,19 @@ void swa_node(ggml_tensor *dst, const ggml_tensor *a, int ith, int,
                     static_cast<const float *>(a->data), g.D);
   const auto t0 = std::chrono::steady_clock::now();
   g.engine->family_ops.attention_fn(*g.engine, s.layer,
-      static_cast<const float *>(a->data), 1, g.pos,
+      static_cast<const float *>(a->data), g.n, g.pos,
       static_cast<float *>(dst->data));
+  const double ms = std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - t0).count();
+  g.node_ms_total[kAttentionHost] += ms;
+  g.layer_attention_ms[(size_t)s.layer][0] += ms;
+}
+
+void compressed_token(DecodeSite &s, const float *in, const float *query, const float *kv, float *out, int pos) {
+  auto &g = *s.owner;
+  const auto t0 = std::chrono::steady_clock::now();
+  deepseek41_attention_projected(*g.engine, s.layer, pos, in, in + g.D,
+      query, kv, out);
   const double ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - t0).count();
   g.node_ms_total[kAttentionHost] += ms;
@@ -330,38 +351,24 @@ void compressed_node(ggml_tensor *dst, int ith, int, void *ud) {
   const ggml_tensor *query = dst->src[0];
   const ggml_tensor *kv = dst->src[1];
   const ggml_tensor *norm_ql = dst->src[2];
-  if (!query || !kv || !norm_ql || !query->data || !kv->data ||
-      !norm_ql->data)
+  if (!query || !kv || !norm_ql || !query->data || !kv->data || !norm_ql->data)
     throw std::runtime_error("DeepSeek-V4.1 compressed attention inputs are missing");
   auto &s = *static_cast<DecodeSite *>(ud);
   auto &g = *s.owner;
-  auto *in = static_cast<const float *>(norm_ql->data);
-  const auto t0 = std::chrono::steady_clock::now();
-  deepseek41_attention_projected(*g.engine, s.layer, g.pos, in, in + g.D,
-      static_cast<const float *>(query->data),
-      static_cast<const float *>(kv->data), static_cast<float *>(dst->data));
-  const double ms = std::chrono::duration<double, std::milli>(
-      std::chrono::steady_clock::now() - t0).count();
-  g.node_ms_total[kAttentionHost] += ms;
-  g.layer_attention_ms[(size_t)s.layer][0] += ms;
+  for (int t = 0; t < g.n; ++t) {
+    const auto *in = reinterpret_cast<const float *>(static_cast<const char *>(norm_ql->data) + (size_t)t * norm_ql->nb[1]);
+    compressed_token(s, in,
+        reinterpret_cast<const float *>(static_cast<const char *>(query->data) + (size_t)t * query->nb[1]),
+        reinterpret_cast<const float *>(static_cast<const char *>(kv->data) + (size_t)t * kv->nb[1]),
+        reinterpret_cast<float *>(static_cast<char *>(dst->data) + (size_t)t * dst->nb[1]), g.pos + t);
+  }
 }
 
-void compressed_context_node(ggml_tensor *dst, int ith, int, void *ud) {
-  if (ith != 0) return;
-  const ggml_tensor *query = dst->src[0];
-  const ggml_tensor *kv = dst->src[1];
-  const ggml_tensor *norm_ql = dst->src[2];
-  if (!query || !kv || !norm_ql || !query->data || !kv->data ||
-      !norm_ql->data)
-    throw std::runtime_error("DeepSeek-V4.1 compressed attention inputs are missing");
-  auto &s = *static_cast<DecodeSite *>(ud);
+void compressed_context_token(DecodeSite &s, const float *in, const float *query, const float *kv, float *out, int pos) {
   auto &g = *s.owner;
-  auto *in = static_cast<const float *>(norm_ql->data);
   const auto t0 = std::chrono::steady_clock::now();
   deepseek41_attention_projected_context(
-      *g.engine, s.layer, g.pos, in, in + g.D,
-      static_cast<const float *>(query->data),
-      static_cast<const float *>(kv->data), static_cast<float *>(dst->data));
+      *g.engine, s.layer, pos, in, in + g.D, query, kv, out);
   const double ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - t0).count();
   g.node_ms_total[kAttentionHost] += ms;
@@ -369,9 +376,24 @@ void compressed_context_node(ggml_tensor *dst, int ith, int, void *ud) {
   g.layer_attention_ms[(size_t)s.layer][1] += ms;
 }
 
-void grouped_outproj_node(ggml_tensor *dst, int ith, int, void *ud) {
+void compressed_context_node(ggml_tensor *dst, int ith, int, void *ud) {
   if (ith != 0) return;
+  const ggml_tensor *query = dst->src[0];
+  const ggml_tensor *kv = dst->src[1];
+  const ggml_tensor *norm_ql = dst->src[2];
+  if (!query || !kv || !norm_ql || !query->data || !kv->data || !norm_ql->data)
+    throw std::runtime_error("DeepSeek-V4.1 compressed attention inputs are missing");
   auto &s = *static_cast<DecodeSite *>(ud);
+  auto &g = *s.owner;
+  for (int t = 0; t < g.n; ++t)
+    compressed_context_token(s,
+        reinterpret_cast<const float *>(static_cast<const char *>(norm_ql->data) + (size_t)t * norm_ql->nb[1]),
+        reinterpret_cast<const float *>(static_cast<const char *>(query->data) + (size_t)t * query->nb[1]),
+        reinterpret_cast<const float *>(static_cast<const char *>(kv->data) + (size_t)t * kv->nb[1]),
+        reinterpret_cast<float *>(static_cast<char *>(dst->data) + (size_t)t * dst->nb[1]), g.pos + t);
+}
+
+void grouped_outproj_token(DecodeSite &s, const float *context, float *out, int pos) {
   auto &g = *s.owner;
   auto &e = *g.engine;
   const auto t0 = std::chrono::steady_clock::now();
@@ -381,9 +403,7 @@ void grouped_outproj_node(ggml_tensor *dst, int ith, int, void *ud) {
   const int groups = std::max(1, c.o_group_count);
   const int rank = c.o_lora_rank;
   const int group_in = (g.H * qh) / groups;
-  if (!dst->src[0] || !dst->src[0]->data ||
-      ggml_nelements(dst->src[0]) != (size_t)g.H * qh || rank <= 0 ||
-      group_in * groups != g.H * qh)
+  if (rank <= 0 || group_in * groups != g.H * qh)
     throw std::runtime_error("DeepSeek-V4.1 grouped output projection shape is invalid");
 
   const std::string wa_name = p + "attn_output_a.weight";
@@ -397,7 +417,6 @@ void grouped_outproj_node(ggml_tensor *dst, int ith, int, void *ud) {
     throw std::runtime_error("DeepSeek-V4.1 output projection weights are missing");
 
   std::vector<float> grouped((size_t)groups * rank);
-  const auto *context = static_cast<const float *>(dst->src[0]->data);
   // Fast path: grouped A and B in one device pass when both are resident
   // non-Q2_K quantized weights (no host round trip of the intermediate).
   if (wa_it->second && wa_it->second->data && e.gpu &&
@@ -410,9 +429,9 @@ void grouped_outproj_node(ggml_tensor *dst, int ith, int, void *ud) {
           static_cast<GGUFType>(wa_it->second->type), wa_it->second->data,
           ggml_row_size(wa_it->second->type, group_in) * (size_t)rank, groups,
           rank, group_in, wb_meta->meta.type, wb_it->second->data, g.D, context,
-          static_cast<float *>(dst->data))) {
-    dsv41_trace::save("attn-out-projected", s.layer, g.pos,
-                      static_cast<const float *>(dst->data), g.D);
+          out)) {
+    dsv41_trace::save("attn-out-projected", s.layer, pos,
+                      out, g.D);
     const double ms_ab = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t0).count();
     g.node_ms_total[kAttentionHost] += ms_ab;
@@ -464,12 +483,12 @@ void grouped_outproj_node(ggml_tensor *dst, int ith, int, void *ud) {
   if (e.gpu && wb_it->second && wb_it->second->data)
     gpu_wob = e.gpu->dense_matmul_host(
         wb_meta->meta.type, wb_it->second->data, grouped.data(),
-        static_cast<float *>(dst->data), 1, groups * rank, g.D);
+        out, 1, groups * rank, g.D);
   if (!gpu_wob)
-    dense_proj(e, wb_name, grouped.data(), static_cast<float *>(dst->data), 1,
+    dense_proj(e, wb_name, grouped.data(), out, 1,
                groups * rank, g.D);
-  dsv41_trace::save("attn-out-projected", s.layer, g.pos,
-                    static_cast<const float *>(dst->data), g.D);
+  dsv41_trace::save("attn-out-projected", s.layer, pos,
+                    out, g.D);
   const double ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - t0).count();
   g.node_ms_total[kAttentionHost] += ms;
@@ -477,13 +496,25 @@ void grouped_outproj_node(ggml_tensor *dst, int ith, int, void *ud) {
   g.layer_attention_ms[(size_t)s.layer][2] += ms;
 }
 
+void grouped_outproj_node(ggml_tensor *dst, int ith, int, void *ud) {
+  if (ith != 0) return;
+  auto &s = *static_cast<DecodeSite *>(ud);
+  auto &g = *s.owner;
+  const int qh = g.qk_nope + g.qk_rope;
+  if (!dst->src[0] || !dst->src[0]->data ||
+      ggml_nelements(dst->src[0]) != (size_t)g.H * qh * g.n)
+    throw std::runtime_error("DeepSeek-V4.1 grouped output projection shape is invalid");
+  for (int t = 0; t < g.n; ++t)
+    grouped_outproj_token(s,
+        reinterpret_cast<const float *>(static_cast<const char *>(dst->src[0]->data) + (size_t)t * dst->src[0]->nb[1]),
+        reinterpret_cast<float *>(static_cast<char *>(dst->data) + (size_t)t * dst->nb[1]), g.pos + t);
+}
+
 // Preserve the legacy Q2_K F32-activation projection here. ggml-cuda
 // quantizes activations for Q2_K MUL_MAT; the accumulated Q/K drift changed
 // routes by layer 8. dense_proj reads the engine's resident DDR weight bytes.
 // This graph stores only the small projection outputs, never another weight.
-void qkv_source_node(ggml_tensor *dst, int ith, int, void *ud) {
-  if (ith != 0) return;
-  auto &s = *static_cast<DecodeSite *>(ud);
+void qkv_source_token(DecodeSite &s, const float *input, float *out, int pos) {
   auto &g = *s.owner;
   const auto t0 = std::chrono::steady_clock::now();
   auto &e = *g.engine;
@@ -499,13 +530,11 @@ void qkv_source_node(ggml_tensor *dst, int ith, int, void *ud) {
   const int ql = static_cast<int>(qa->meta.shape[1]);
   const int qh = c.qk_nope + c.qk_rope;
   const int query_n = g.H * qh;
-  const auto *input = static_cast<const float *>(dst->src[0]->data);
-  auto *out = static_cast<float *>(dst->data);
   auto *normed = out;
   auto *ql_out = normed + g.D;
   auto *query = ql_out + ql;
   auto *raw_kv = query + query_n;
-  dsv41_trace::save("attn-input", s.layer, g.pos, input, g.D);
+  dsv41_trace::save("attn-input", s.layer, pos, input, g.D);
   // One device pass for the whole Q/KV chain when every weight takes the plain
   // device path (same kernels and order as the host-staged calls below).
   const auto *kvw = resident(e, p + "attn_kv.weight");
@@ -518,33 +547,44 @@ void qkv_source_node(ggml_tensor *dst, int ith, int, void *ud) {
               resident(e, p + "attn_q_a_norm.weight")->device_ptr : nullptr,
           qb->meta.type, qb->device_ptr, query_n, kvw->meta.type,
           kvw->device_ptr, qh, kvn->device_ptr, out)) {
-    dsv41_trace::save("attn-norm", s.layer, g.pos, normed, g.D);
-    dsv41_trace::save("q-lora", s.layer, g.pos, ql_out, ql);
-    dsv41_trace::save("query", s.layer, g.pos, query, (size_t)g.H * qh);
-    dsv41_trace::save("raw-kv", s.layer, g.pos, raw_kv, qh);
+    dsv41_trace::save("attn-norm", s.layer, pos, normed, g.D);
+    dsv41_trace::save("q-lora", s.layer, pos, ql_out, ql);
+    dsv41_trace::save("query", s.layer, pos, query, (size_t)g.H * qh);
+    dsv41_trace::save("raw-kv", s.layer, pos, raw_kv, qh);
     g.node_ms_total[kNativeQkv] += std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t0).count();
     return;
   }
   rmsnorm_proj(e, p + "attn_norm.weight", input, normed, 1, g.D, c.eps);
-  dsv41_trace::save("attn-norm", s.layer, g.pos, normed, g.D);
+  dsv41_trace::save("attn-norm", s.layer, pos, normed, g.D);
   dense_proj(e, p + "attn_q_a.weight", normed, ql_out, 1, g.D, ql);
   rmsnorm_proj(e, p + "attn_q_a_norm.weight", ql_out, ql_out, 1, ql,
                c.eps);
-  dsv41_trace::save("q-lora", s.layer, g.pos, ql_out, ql);
+  dsv41_trace::save("q-lora", s.layer, pos, ql_out, ql);
   const auto qbit = g.weights.find(p + "attn_q_b.weight");
   if (!e.gpu || e.gpu->device_id != g.device || qbit == g.weights.end() ||
       !e.gpu->dense_matmul_host(qb->meta.type, qbit->second->data, ql_out,
                                 query, 1, ql, query_n))
     throw std::runtime_error("V4.1 Q projection failed in native kernel");
-  dsv41_trace::save("query", s.layer, g.pos, query, (size_t)g.H * qh);
+  dsv41_trace::save("query", s.layer, pos, query, (size_t)g.H * qh);
   dense_proj(e, p + "attn_kv.weight", normed, raw_kv, 1, g.D, qh);
   rmsnorm_proj(e, p + "attn_kv_a_norm.weight", raw_kv, raw_kv, 1, qh,
                c.eps);
-  dsv41_trace::save("raw-kv", s.layer, g.pos, raw_kv, qh);
+  dsv41_trace::save("raw-kv", s.layer, pos, raw_kv, qh);
   const double ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - t0).count();
   g.node_ms_total[kNativeQkv] += ms;
+}
+
+void qkv_source_node(ggml_tensor *dst, int ith, int, void *ud) {
+  if (ith != 0) return;
+  auto &s = *static_cast<DecodeSite *>(ud);
+  auto &g = *s.owner;
+  const auto *in = static_cast<const float *>(dst->src[0]->data);
+  auto *out = static_cast<float *>(dst->data);
+  const size_t qkv_n = (size_t)dst->ne[0];
+  for (int t = 0; t < g.n; ++t)
+    qkv_source_token(s, in + (size_t)t * g.D, out + (size_t)t * qkv_n, g.pos + t);
 }
 
 void moe_node(ggml_tensor *dst, const ggml_tensor *a, int ith, int,
@@ -633,14 +673,14 @@ ggml_tensor *attention(DecodeGraph &g, ggml_tensor *cur, int layer) {
   const int64_t qkv_n = (int64_t)g.D + ql + query_n + qh;
   if (!weight(g, p + "attn_q_b.weight")) return nullptr;
   ggml_tensor *qkv_src[] = {cur};
-  auto *qkv = ggml_custom_4d(g.ctx, GGML_TYPE_F32, qkv_n, 1, 1, 1,
+  auto *qkv = ggml_custom_4d(g.ctx, GGML_TYPE_F32, qkv_n, g.n, 1, 1,
                               qkv_src, 1, qkv_source_node, 1, site);
   if (!qkv) return nullptr;
   ggml_backend_sched_set_tensor_backend(g.sched, qkv, g.cpu);
-  auto *norm_ql = ggml_view_1d(g.ctx, qkv, (int64_t)g.D + ql, 0);
-  auto *query = ggml_view_1d(g.ctx, qkv, query_n,
+  auto *norm_ql = ggml_view_2d(g.ctx, qkv, (int64_t)g.D + ql, g.n, qkv->nb[1], 0);
+  auto *query = ggml_view_2d(g.ctx, qkv, query_n, g.n, qkv->nb[1],
                              ((size_t)g.D + ql) * sizeof(float));
-  auto *kv = ggml_view_1d(g.ctx, qkv, qh,
+  auto *kv = ggml_view_2d(g.ctx, qkv, qh, g.n, qkv->nb[1],
       ((size_t)g.D + ql + query_n) * sizeof(float));
   ggml_tensor *attn_args[] = {query, kv, norm_ql};
   ggml_tensor *out = nullptr;
@@ -649,15 +689,15 @@ ggml_tensor *attention(DecodeGraph &g, ggml_tensor *cur, int layer) {
         !weight(g, p + "attn_output_b.weight"))
       return nullptr;
     auto *context = ggml_custom_4d(
-        g.ctx, GGML_TYPE_F32, g.H * qh, 1, 1, 1, attn_args, 3,
+        g.ctx, GGML_TYPE_F32, g.H * qh, g.n, 1, 1, attn_args, 3,
         compressed_context_node, 1, site);
     if (!context) return nullptr;
     ggml_backend_sched_set_tensor_backend(g.sched, context, g.cpu);
     ggml_tensor *output_args[] = {context};
-    out = ggml_custom_4d(g.ctx, GGML_TYPE_F32, g.D, 1, 1, 1,
+    out = ggml_custom_4d(g.ctx, GGML_TYPE_F32, g.D, g.n, 1, 1,
                          output_args, 1, grouped_outproj_node, 1, site);
   } else {
-    out = ggml_custom_4d(g.ctx, GGML_TYPE_F32, g.D, 1, 1, 1,
+    out = ggml_custom_4d(g.ctx, GGML_TYPE_F32, g.D, g.n, 1, 1,
                          attn_args, 3, compressed_node, 1, site);
   }
   if (!out) return nullptr;
@@ -688,8 +728,8 @@ bool build(DecodeGraph &g) {
   g.sched = ggml_backend_sched_new(backends, nullptr, backend_count,
                                    kDecodeNodes, false, true);
   if (!g.sched) return false;
-  g.input = host_input(g, g.ctx, GGML_TYPE_F32, {g.D, g.HC, 1},
-                        g.D * g.HC * sizeof(float), "dsv41_decode_streams");
+  g.input = host_input(g, g.ctx, GGML_TYPE_F32, {g.D, g.HC, g.n},
+                        (size_t)g.D * g.HC * g.n * sizeof(float), "dsv41_decode_streams");
   if (!g.input) return false;
   g.hc_hidden_scratch.resize((size_t)g.D);
   g.logits_normed.resize((size_t)g.D);
@@ -705,8 +745,8 @@ bool build(DecodeGraph &g) {
       zeromoe::graphsettings::active_settings().tun.decode_gpu_hc.value != 0;
   ggml_tensor *carry = nullptr;
   if (gpu_hc_decode) {
-    g.hc_carry_in = host_input(g, g.ctx, GGML_TYPE_F32, {g.HC, 1},
-                               g.HC * sizeof(float), "dsv41_decode_hc_carry");
+    g.hc_carry_in = host_input(g, g.ctx, GGML_TYPE_F32, {g.HC, g.n},
+                               (size_t)g.HC * g.n * sizeof(float), "dsv41_decode_hc_carry");
     if (!g.hc_carry_in) return false;
     carry = g.hc_carry_in;
     LOG_INFO("[GGML-DSV41-DECODE] hyper-connections on GPU\n");
@@ -728,7 +768,7 @@ bool build(DecodeGraph &g) {
       mark_trace(g, "hc-ffn-pre", l, cur);
       ggml_tensor *ffn = nullptr;
       if (g.cache_moe_graph) {
-        ffn = v41_build_cache_moe(g, cur, l, &g.token, &g.pos);
+        ffn = v41_build_cache_moe(g, cur, l, g.ids.data(), &g.pos);
         if (!ffn) {
           LOG_ERROR("[GGML-DSV41-DECODE] cache-backed MoE graph build failed at layer %d\n", l);
           return nullptr;
@@ -757,9 +797,9 @@ bool build(DecodeGraph &g) {
       const auto &tl = g.engine->dspark_config.target_layers;
       if (std::find(tl.begin(), tl.end(), l) != tl.end()) {
         // Same reduction as llama.cpp's build_hc_mean: sum the HC streams, scale by 1/HC.
-        ggml_tensor *acc = ggml_view_2d(g.ctx, res, g.D, 1, res->nb[2], 0);
+        ggml_tensor *acc = ggml_view_2d(g.ctx, res, g.D, g.n, res->nb[2], 0);
         for (int hcs = 1; hcs < g.HC; ++hcs)
-          acc = ggml_add(g.ctx, acc, ggml_view_2d(g.ctx, res, g.D, 1, res->nb[2],
+          acc = ggml_add(g.ctx, acc, ggml_view_2d(g.ctx, res, g.D, g.n, res->nb[2],
                                                   (size_t)hcs * res->nb[1]));
         acc = ggml_scale(g.ctx, acc, 1.0f / (float)g.HC);
         ggml_set_output(acc);
@@ -768,7 +808,7 @@ bool build(DecodeGraph &g) {
       }
     }
     mark_trace(g, "input", l,
-               ggml_view_2d(g.ctx, res, g.D, 1, res->nb[2], 0));
+               ggml_view_2d(g.ctx, res, g.D, g.n, res->nb[2], 0));
     if (std::find(c.dsv41_engram_layer_ids.begin(),
                   c.dsv41_engram_layer_ids.end(), l) !=
         c.dsv41_engram_layer_ids.end()) {
@@ -776,7 +816,7 @@ bool build(DecodeGraph &g) {
       ggml_backend_sched_set_tensor_backend(g.sched, res, g.cpu);
     }
     mark_trace(g, "post-input-hook", l,
-               ggml_view_2d(g.ctx, res, g.D, 1, res->nb[2], 0));
+               ggml_view_2d(g.ctx, res, g.D, g.n, res->nb[2], 0));
     ggml_tensor *cur = nullptr, *attn_out = nullptr;
     ggml_tensor *gpu_post = nullptr, *gpu_comb = nullptr, *gpu_attn_pre = nullptr;
     // GPU hyper-connections (same ops as the prefill trunk): the host nodes
@@ -866,7 +906,7 @@ bool build(DecodeGraph &g) {
   if (!resident(*g.engine, "output_norm.weight") ||
       !resident(*g.engine, "output.weight")) return false;
   ggml_tensor *logits_args[] = {g.output};
-  g.logits = ggml_custom_4d(g.ctx, GGML_TYPE_F32, c.vocab, 1, 1, 1,
+  g.logits = ggml_custom_4d(g.ctx, GGML_TYPE_F32, c.vocab, g.n, 1, 1,
                             logits_args, 1, logits_node, 1, &g);
   if (!g.logits) return false;
   ggml_backend_sched_set_tensor_backend(g.sched, g.logits, g.cpu);
@@ -889,8 +929,10 @@ bool build(DecodeGraph &g) {
 }
 } // namespace
 
-bool deepseek_v41_batch_decode_prepare(StreamingEngine &e, int pos,
-                                            const int *token_ids) {
+bool deepseek_v41_batch_decode_prepare_n(StreamingEngine &e, int n, int pos,
+                                         const int *token_ids) {
+  if (n < 1 || n > kMaxBatch) return false;
+  auto &decode = decodes[(size_t)n];
   // This unit owns separate copies of the runtime pointers: fetch them from the production decode unit.
   if (runtime_engine != &e) {
     RAMSafetyManager *r = nullptr;
@@ -916,9 +958,11 @@ bool deepseek_v41_batch_decode_prepare(StreamingEngine &e, int pos,
     return false;
   decode.reset();
   auto g = std::make_unique<DecodeGraph>();
+  g->n = n;
+  g->ids.assign((size_t)n, 0);   // the cache MoE sites keep this pointer: it must not be reallocated
   g->engine = &e;
   g->device = e.gpu_device_id >= 0 ? e.gpu_device_id : 0;
-  g->S = 1; g->decode_mode = true;
+  g->S = n; g->decode_mode = true;
   g->D = c.hidden; g->HC = c.hc_mult;
   g->n_layers = c.n_layers;
   g->H = c.n_heads;
@@ -928,8 +972,17 @@ bool deepseek_v41_batch_decode_prepare(StreamingEngine &e, int pos,
   g->cpu = ggml_backend_cpu_init();
   if (!g->cuda || !g->cpu) return false;
   g->cache_moe_graph = cache_moe_requested;
+  if (n > 1 && (!g->cache_moe_graph ||
+                zeromoe::graphsettings::active_settings().tun.decode_gpu_hc.value == 0)) {
+    LOG_ERROR("[GGML-DSV41-DECODE] n-token pass needs the cache MoE graph and GPU hyper-connections\n");
+    return false;
+  }
+  const auto other_graph = [&] {
+    for (const auto &o : decodes) if (o && o.get() != g.get()) return true;
+    return false;
+  };
   if (g->cache_moe_graph) {
-    v41_cache_moe_sites_reset();
+    if (!other_graph()) v41_cache_moe_sites_reset();
     if (e.gpu) {
       for (int vi : e.gpu->topology.vault_gpus) {
         const auto &device = e.gpu->topology.devices[(size_t)vi];
@@ -949,7 +1002,7 @@ bool deepseek_v41_batch_decode_prepare(StreamingEngine &e, int pos,
   // nesting that work inside a second GGML worker team.
   ggml_backend_cpu_set_n_threads(g->cpu, 1);
   if (!build(*g)) {
-    if (g->cache_moe_graph) {
+    if (g->cache_moe_graph && !other_graph()) {
       v41_cache_moe_sites_reset();
       cache_moe_graph_failed_engine = &e;
     }
@@ -959,9 +1012,91 @@ bool deepseek_v41_batch_decode_prepare(StreamingEngine &e, int pos,
   return true;
 }
 
-bool deepseek_v41_batch_decode_run(StreamingEngine &e, float *hidden,
-                                        int pos, const int *ids,
-                                        float *logits, int vocab) {
+bool deepseek_v41_batch_decode_prepare(StreamingEngine &e, int pos, const int *token_ids) {
+  return deepseek_v41_batch_decode_prepare_n(e, 1, pos, token_ids);
+}
+
+
+// ---- TEMPORARY developer self-test (remove once the n-token pass is proven) ----
+// ZEROMOE_DSV41_BATCH_SELFTEST=n (2..8): after each plain n = 1 step keep the last n steps' logits; when n
+// consecutive positions are available, replay those tokens from the first position through the n-token
+// graph and compare per-token logits with what the sequential steps produced. The replay rewrites the same
+// positions with the same tokens, so the live state is unchanged if the n-token pass is exact.
+bool deepseek_v41_batch_decode_run_n(StreamingEngine &e, int n, float *hidden, int pos,
+                                     const int *ids, float *logits, int vocab);
+extern void hc_expand_embedding(StreamingEngine &engine, const float *hidden_states, int S, int D);
+namespace {
+struct SelftestStep { int pos; int token; std::vector<float> logits; };
+std::deque<SelftestStep> selftest_ring;
+bool selftest_active = false;
+int selftest_n() {
+  static const int n = [] {
+    const char *v = std::getenv("ZEROMOE_DSV41_BATCH_SELFTEST");
+    return v ? std::clamp(std::atoi(v), 0, kMaxBatch) : 0;
+  }();
+  return n;
+}
+void selftest_after_step(StreamingEngine &e, int pos, int token, const float *logits, int vocab) {
+  const int n = selftest_n();
+  if (n < 2 || selftest_active || !logits || vocab <= 0) return;
+  if (!selftest_ring.empty() && selftest_ring.back().pos + 1 != pos) selftest_ring.clear();
+  selftest_ring.push_back({pos, token, std::vector<float>(logits, logits + vocab)});
+  while ((int)selftest_ring.size() > n) selftest_ring.pop_front();
+  if ((int)selftest_ring.size() < n) return;
+  selftest_active = true;
+  const auto &c = e.model_file.architecture_config;
+  const int D = c.hidden;
+  std::vector<int> tokens; std::vector<float> emb((size_t)n * D), hid((size_t)n * D), out((size_t)n * vocab);
+  const auto emb_it = e.resident_layers.find("token_embd.weight");
+  bool ok = emb_it != e.resident_layers.end() && emb_it->second.host_ptr;
+  for (int i = 0; ok && i < n; ++i) {
+    tokens.push_back(selftest_ring[(size_t)i].token);
+    const int rb = row_bytes(emb_it->second.meta.type, D);
+    dequant_row(emb_it->second.meta.type, emb_it->second.host_ptr + (int64_t)tokens.back() * rb,
+                emb.data() + (size_t)i * D, D);
+  }
+  // keep the live engine HC buffers: the replay must not disturb the step that is in flight
+  const auto save_stream = e.hc_stream_buf;
+  const auto save_pending = e.hc_pending_pre_mix;
+  const auto save_final = e.hc_final_pre_mix;
+  const auto save_attn = e.hc_attn_pre_mix;
+  bool ran = false;
+  if (ok) {
+    hc_expand_embedding(e, emb.data(), n, D);
+    ran = deepseek_v41_batch_decode_prepare_n(e, n, selftest_ring.front().pos, tokens.data()) &&
+          deepseek_v41_batch_decode_run_n(e, n, hid.data(), selftest_ring.front().pos, tokens.data(),
+                                          out.data(), vocab);
+  }
+  e.hc_stream_buf = save_stream; e.hc_pending_pre_mix = save_pending;
+  e.hc_final_pre_mix = save_final; e.hc_attn_pre_mix = save_attn;
+  if (!ran) {
+    LOG_ERROR("[BATCH-SELFTEST] n=%d pos=%d replay did not run (embedding=%d)\n", n,
+              selftest_ring.front().pos, ok ? 1 : 0);
+  } else {
+    for (int i = 0; i < n; ++i) {
+      const float *a = selftest_ring[(size_t)i].logits.data(), *b = out.data() + (size_t)i * vocab;
+      double dot = 0, na = 0, nb = 0, maxd = 0; int am = 0, bm = 0;
+      for (int v = 0; v < vocab; ++v) {
+        dot += (double)a[v] * b[v]; na += (double)a[v] * a[v]; nb += (double)b[v] * b[v];
+        maxd = std::max(maxd, (double)std::fabs(a[v] - b[v]));
+        if (a[v] > a[am]) am = v;
+        if (b[v] > b[bm]) bm = v;
+      }
+      LOG_INFO("[BATCH-SELFTEST] n=%d token_index=%d pos=%d cosine=%.7f max_abs_err=%.5f argmax_seq=%d argmax_batch=%d %s\n",
+               n, i, selftest_ring[(size_t)i].pos, dot / std::sqrt(na * nb + 1e-30), maxd, am, bm,
+               am == bm ? "MATCH" : "MISMATCH");
+    }
+  }
+  selftest_ring.clear();
+  selftest_active = false;
+}
+
+}  // namespace
+
+bool deepseek_v41_batch_decode_run_n(StreamingEngine &e, int n, float *hidden,
+                                     int pos, const int *ids, float *logits, int vocab) {
+  if (n < 1 || n > kMaxBatch) return false;
+  auto &decode = decodes[(size_t)n];
   if (!decode || !decode->ready || decode->engine != &e || !hidden || !ids ||
       runtime_engine != &e || !runtime_ram || !runtime_prefetch ||
       !runtime_scratch || pos < 0 || pos >= e.max_t) return false;
@@ -969,15 +1104,27 @@ bool deepseek_v41_batch_decode_run(StreamingEngine &e, float *hidden,
   if (g.expert.buffer || g.expert.capacity || g.expert_source_base ||
       !g.expert_source_views.empty())
     throw std::logic_error("DeepSeek decode graph allocated duplicate MoE storage");
-  if (e.hc_stream_buf.size() != static_cast<size_t>(g.D * g.HC) ||
-      e.hc_pending_pre_mix.size() != static_cast<size_t>(g.HC)) return false;
+  if (e.hc_stream_buf.size() != static_cast<size_t>(g.D) * g.HC * n ||
+      e.hc_pending_pre_mix.size() != static_cast<size_t>(g.HC) * n) return false;
   g.pos = pos; g.token = *ids;
+  g.ids.assign(ids, ids + n);
+  if (n > 1) {
+    // The engine shrinks the layer scratch to one token for plain decode; the n-token routing needs n rows.
+    const auto &cfg = e.model_file.architecture_config;
+    if (runtime_scratch->moe_out.size() < (size_t)g.D * n ||
+        runtime_scratch->tok_topk_ids.size() < (size_t)n * cfg.topk) {
+      if (!runtime_scratch->resize(n, cfg.hidden, cfg.n_experts, cfg.moe_inter, cfg.topk,
+                                   cfg.n_expert_shared, cfg.dense_inter))
+        return false;
+      g.scratch = runtime_scratch;
+    }
+  }
   g.ram = runtime_ram; g.prefetch = runtime_prefetch; g.scratch = runtime_scratch;
   if (g.runs == 0) g.perf_at_first_run = perf().snapshot();
   const auto node_ms_before = g.node_ms_total;
-  std::memcpy(g.input->data, e.hc_stream_buf.data(), g.D * g.HC * sizeof(float));
+  std::memcpy(g.input->data, e.hc_stream_buf.data(), (size_t)g.D * g.HC * n * sizeof(float));
   if (g.hc_carry_in)
-    std::memcpy(g.hc_carry_in->data, e.hc_pending_pre_mix.data(), g.HC * sizeof(float));
+    std::memcpy(g.hc_carry_in->data, e.hc_pending_pre_mix.data(), (size_t)g.HC * n * sizeof(float));
   const auto start = std::chrono::steady_clock::now();
   const auto status = ggml_backend_sched_graph_compute(g.sched, g.graph);
   if (g.cache_moe_graph)
@@ -987,19 +1134,19 @@ bool deepseek_v41_batch_decode_run(StreamingEngine &e, float *hidden,
     // legacy forward would apply state transitions twice: fail the request.
     throw std::runtime_error("DeepSeek-V4.1 decode graph compute failed");
   }
-  ggml_backend_tensor_get(g.output, hidden, 0, g.D * sizeof(float));
+  ggml_backend_tensor_get(g.output, hidden, 0, (size_t)g.D * n * sizeof(float));
   ggml_backend_tensor_get(g.final_streams, e.hc_stream_buf.data(), 0,
-                           g.D * g.HC * sizeof(float));
+                           (size_t)g.D * g.HC * n * sizeof(float));
   if (g.hc_carry_in && g.dsv41_final_pre_mix) {
     // The last FFN pre-gate is both the next token's attention carry and the
     // final collapse mix, exactly as the host hc_pre_fn leaves them.
     e.hc_final_pre_mix.resize((size_t)g.HC);
-    ggml_backend_tensor_get(g.dsv41_final_pre_mix, e.hc_final_pre_mix.data(), 0,
-                            g.HC * sizeof(float));
+    ggml_backend_tensor_get(g.dsv41_final_pre_mix, e.hc_final_pre_mix.data(),
+                            (size_t)(n - 1) * g.HC * sizeof(float), g.HC * sizeof(float));
     std::memcpy(e.hc_pending_pre_mix.data(), e.hc_final_pre_mix.data(),
                 g.HC * sizeof(float));
   }
-  if (!g.dspark_taps.empty()) {
+  if (n == 1 && !g.dspark_taps.empty()) {
     auto &feat = e.dspark_features;
     feat.resize((size_t)g.D * g.dspark_taps.size());
     // Taps are appended in layer order, which is the draft's `target_layers` order.
@@ -1027,7 +1174,7 @@ bool deepseek_v41_batch_decode_run(StreamingEngine &e, float *hidden,
     }
   }
   for (const auto &trace : g.traces) {
-    if (!dsv41_trace::enabled(trace.layer, pos)) continue;
+    if (n != 1 || !dsv41_trace::enabled(trace.layer, pos)) continue;
     const size_t n = (size_t)ggml_nelements(trace.value);
     std::vector<float> values(n);
     ggml_backend_tensor_get(trace.value, values.data(), 0,
@@ -1061,12 +1208,20 @@ bool deepseek_v41_batch_decode_run(StreamingEngine &e, float *hidden,
              "router_pilot=%.3f ms logits_head=%.3f ms\n",
              static_cast<unsigned long long>(g.runs), node_ms[0], node_ms[1],
              node_ms[2], node_ms[3], node_ms[4], node_ms[5]);
+  if (n == 1 && selftest_n() >= 2) selftest_after_step(e, pos, ids[0], logits, vocab);
   return true;
+}
+
+bool deepseek_v41_batch_decode_run(StreamingEngine &e, float *hidden, int pos, const int *ids,
+                                   float *logits, int vocab) {
+  return deepseek_v41_batch_decode_run_n(e, 1, hidden, pos, ids, logits, vocab);
 }
 
 void deepseek_v41_batch_decode_shutdown() {
   v41_cache_moe_sites_reset();
-  v41_cache_moe_sites_reset();
+  for (int n = 1; n <= kMaxBatch; ++n) {
+  auto &decode = decodes[(size_t)n];
+  if (decode) LOG_INFO("[GGML-DSV41-DECODE] batch graph n=%d summary follows\n", n);
   if (decode && decode->runs > 0)
     LOG_INFO("[GGML-DSV41-DECODE] summary runs=%llu first=%.3f ms "
              "warm_mean=%.3f ms (%llu runs); graph-owned MoE bytes=0\n",
@@ -1133,11 +1288,15 @@ void deepseek_v41_batch_decode_shutdown() {
              hottest.size() > 4 ? hottest[4].second : -1,
              hottest.size() > 4 ? hottest[4].first : 0.0);
   }
-  decode.reset(); runtime_engine = nullptr; runtime_ram = nullptr;
+  }
+  for (auto &d : decodes) d.reset();
+  runtime_engine = nullptr; runtime_ram = nullptr;
   runtime_prefetch = nullptr; runtime_scratch = nullptr;
 }
 #else
 bool deepseek_v41_batch_decode_prepare(StreamingEngine &, int, const int *) { return false; }
+bool deepseek_v41_batch_decode_prepare_n(StreamingEngine &, int, int, const int *) { return false; }
+bool deepseek_v41_batch_decode_run_n(StreamingEngine &, int, float *, int, const int *, float *, int) { return false; }
 bool deepseek_v41_batch_decode_run(StreamingEngine &, float *, int, const int *, float *, int) { return false; }
 void deepseek_v41_batch_decode_shutdown() {}
 #endif

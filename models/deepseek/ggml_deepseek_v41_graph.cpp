@@ -697,6 +697,9 @@ struct V41CacheMoeSite {
   const int *decode_pos = nullptr;
   bool cpu_cold_graph = false;
   bool cpu_cold_prefill = false;
+  // n-token decode (speculative verification): prefill-style multi-token routing with decode placement:
+  // missing experts are never staged, they go to the CPU lane, which runs the quantised grouped dot per token.
+  bool verify_mode = false;
   std::vector<V41CachePool> pools;
   std::vector<V41CacheHold> holds;
   std::future<void> cpu_job;
@@ -936,8 +939,12 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
         loc = topo->find_expert(site.layer, expert);
         if (!loc || !loc->device_ptr) {
           int target = preferred;
-          auto *victim = topo->evict_lru(bytes, nullptr, nullptr, target, site.layer);
-          if (!victim) {
+          // Verify mode never stages a missing expert: every non-resident expert goes to the CPU lane
+          // (decode placement).
+          const bool no_stage = site.verify_mode;
+          auto *victim = no_stage ? nullptr
+                                  : topo->evict_lru(bytes, nullptr, nullptr, target, site.layer);
+          if (!victim && !no_stage) {
             target = -1;
             victim = topo->evict_lru(bytes, nullptr, nullptr, target, site.layer);
           }
@@ -1514,6 +1521,44 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
             !block->down_proj.host_ptr)
           throw std::runtime_error("DeepSeek CPU cold lane could not resolve DDR expert");
       }
+      // Verify mode runs the chunk through the decode lane's quantised grouped dot, once per token on that
+      // token's own missed experts, instead of dequantising each expert to float. Cost scales with
+      // (token, expert) pairs, like decode.
+      if (cpu_prefill && site.verify_mode) {
+        static const int lane_threads =
+            std::max(1, (int)std::thread::hardware_concurrency() / 2);
+        omp_set_num_threads(lane_threads);
+        std::vector<int> slot_of((size_t)cpu_expert_count, -1);
+        for (size_t i = 0; i < count; ++i)
+          slot_of[(size_t)worker_expert_ids[i]] = (int)i;
+        std::vector<MoEExpertBlock *> token_blocks;
+        std::vector<float> token_weights;
+        for (int token = 0; token < token_count; ++token) {
+          token_blocks.clear();
+          token_weights.clear();
+          for (int k = 0; k < topk; ++k) {
+            const size_t flat = (size_t)token * (size_t)topk + (size_t)k;
+            const int expert = route_ids[flat];
+            if (expert >= 0 && expert < cpu_expert_count &&
+                slot_of[(size_t)expert] >= 0) {
+              token_blocks.push_back(blocks[(size_t)slot_of[(size_t)expert]]);
+              token_weights.push_back(route_weights[flat]);
+            }
+          }
+          if (token_blocks.empty()) continue;
+          if (!expert_ffn_cpu_grouped_ddr(
+                  cpu_input_data + (size_t)token * (size_t)dim,
+                  cpu_output_data + (size_t)token * (size_t)dim, token_blocks,
+                  token_weights.data(), dim, inter, clamp, layer))
+            throw std::runtime_error(
+                "small-S quantised CPU lane does not support these expert types");
+        }
+        site.cpu_quant_grouped_experts = count;
+        site.cpu_scalar_experts = 0;
+        site.cpu_job_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - cpu_begin).count();
+        return;
+      }
       if (cpu_prefill) {
         struct Route {
           int token;
@@ -1762,8 +1807,9 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
       zeromoe::graphsettings::active_settings().tun.cache_moe_cpu_cold.value != 0;
   const bool cpu_cold_decode_enabled =
       zeromoe::graphsettings::active_settings().tun.cache_moe_cpu_cold_decode.value != 0;
-  site->cpu_cold_prefill = !g.decode_mode && g.S > 1 && cpu_cold_enabled;
-  site->cpu_cold_graph = zeromoe::deepseek_graph::use_cpu_cold_graph(
+  site->verify_mode = g.decode_mode && g.S > 1 && cpu_cold_enabled;
+  site->cpu_cold_prefill = (!g.decode_mode && g.S > 1 && cpu_cold_enabled) || site->verify_mode;
+  site->cpu_cold_graph = site->verify_mode || zeromoe::deepseek_graph::use_cpu_cold_graph(
       g.decode_mode, g.S, cpu_cold_enabled, cpu_cold_decode_enabled);
   for (int vi : topo.vault_gpus) {
     auto &dev = topo.devices[(size_t)vi];
