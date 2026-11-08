@@ -114,3 +114,17 @@ Setup: run A = sequential decode with `ZEROMOE_GENERATED_TOKEN_FILE` and logits 
 Per block slot: slots 2 and 3 average 0.9993-0.9995; slots 0 and 1 average 0.994-0.996. Only positions 976 (cos 0.885 / 0.916) and 988 (0.960 / 0.966) are far off, in both requests; the next worst step is 0.992. Top-1 margins at those steps are 3.4 and 10.6 logits, so the token is unchanged. Working hypothesis (unproven): a near-tied routed expert flips at those positions because the verify-mode CPU lane rounds differently from the GPU path. Next: route-ID logging at positions 976 and 988.
 
 Cost: the 4-token pass takes 235-314 ms (running mean 256 ms over 32 passes) against 77 ms for a single decode step, i.e. T(4)/T(1) ~ 3.3 in this lookahead configuration, which is too high for a speculation gain; the earlier simulation assumed far cheaper extra tokens (8-21 ms on natural text). The pass time has to come down (fewer CPU-lane misses, shared expert staging across tokens) before speculation pays. No engine speedup has been measured.
+
+## Step 4 result (v117, 2026-11-08): pass cost against token count
+
+Same prompt, config and binary (`dda27b9`), teacher-forced lookahead with L = 2 (64 passes, running mean) and L = 4 (32 passes, v116):
+
+| tokens per pass | pass time (mean) | per extra token vs. 1-token pass |
+|---|---|---|
+| 1 (production decode step) | 77 ms | - |
+| 2 | 149 ms (min 133, max 281) | 72 ms |
+| 4 | 256 ms (min 235, max 359) | 54 ms (slope 2 -> 4) |
+
+A linear fit gives about 42 ms fixed plus 54 ms per token. Every extra verified token costs roughly 70% of a whole single step: the pass is not amortising weight traffic, so the cost is per-token work (CPU cold lane per token, per-token SWA/engram/compressed loops), not fixed overhead. Speculation needs T(k+1)/T(1) well below k+1 for a gain; here T(2)/T(1) = 1.9 and T(4)/T(1) = 3.3, which is at or above the cost of running those steps plainly. With any acceptance below 100% batched decode is slower than the 13.1-13.2 tok/s baseline. The earlier simulation assumed 8-21 ms per extra token, a factor of 3-7 below the measured slope. Run decode rate in this lookahead run: 12.34 tok/s (the lookahead serves cached logits for n-1 of n steps, so it is not a speculation measurement).
+
+Next: break the per-token 54 ms down (CPU-lane share vs. per-token attention loops) before investing in the draft and rollback state.
