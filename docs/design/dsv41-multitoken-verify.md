@@ -195,3 +195,7 @@ What would actually cut the pass: batch the per-token attention work on the devi
 ## Step 10 (v122, 2026-11-08): ratio-0 attention as one n-token call: no gain, reverted
 
 `attention_fn` with S = 4 instead of four S = 1 calls on the ratio-0 layers (prefill-style path). Teacher-forced L = 4: swa node 25 -> 22 ms, pass mean 243.5 -> 248.2 ms (32 passes, within noise), but logits drifted (cosine mean 0.99702 vs 0.99719, min 0.8757, argmax 125/126: one token flipped), because the prefill-style path rounds differently from the decode path. Reverted. Only layers 0-1 are ratio 0, so there was little to gain; the cost sits in the compressed-layer nodes, which keep the per-token structure.
+
+## Step 11 (v123, 2026-11-08): compressed-layer attention as one S = 4 call: slower and inexact, reverted
+
+`deepseek41_attention_projected_context_n` (the existing attention implementation over S rows, behind `ZEROMOE_DSV41_BATCH_ATTN_N=1`), used by the compressed-context node. Teacher-forced L = 4: comp_ctx 50 -> 170 ms per pass, pass mean 243.5 -> 385 ms, logits far off (cosine mean 0.9648, min 0.597, argmax 88/126). The S > 1 branch of the implementation uses the CPU indexer-scoring and head-attention loops (the GPU kernels are gated on S == 1) and its numerics differ from the decode path. Reverted. Conclusion: the multi-token attention has to be new device kernels that keep the S = 1 kernels' arithmetic; reusing the prefill-style path is both slower and inexact.
