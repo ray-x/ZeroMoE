@@ -75,3 +75,19 @@ TCP 127.0.0.1) through the CPU custom node in `models/qwen/remote_expert_lane.cp
 13,818 remote calls, mean master wait 109.6 us per call. Level with a single 3090 while half of the second pool's compute and
 8.96 GiB of VRAM sit in another process. Not yet done: teacher-forced parity vs the in-process path, repeat run, real network.
 Logs: `_perf_runs/20261104/q2g/remote/`.
+
+## Parity and repeat (2026-11-08)
+- Teacher-forced (same 48 tokens, `ctl1.tokens`, current ggml), vs one RTX 3090: remote lane top-1 48/48, mean KL 0.0004, max KL 0.0022;
+  one-process two-GPU path 95.8%, mean KL 0.0007. Remote vs one-process two-GPU: 95.8%, mean KL 0.0007.
+- Repeat (loopback): short 43.84 (43.08-45.02), mid 43.42; mean master wait per call 118.6 us (first run 109.6 us).
+
+## Link-shim estimate (NOT a performance result: `ClusterLink::set_sim` shim on both directions; 96 tokens, 2 reps)
+| shim (one-way latency, bandwidth) | short | mid | mean wait per call |
+|---|---|---|---|
+| none (loopback) | 45.44 / 43.84 | 43.57 / 43.42 | 110-119 us |
+| 30 us, 10 Gbit/s (10 GbE-like) | 39.75 | 38.16 | 290 us |
+| 150 us, 1 Gbit/s (1 GbE-like) | 31.79 | 30.65 | 675 us |
+| 400 us, 1 Gbit/s (slow) | 24.90 | 24.42 | 1173 us |
+The node sends and waits inside one CPU node, so the round trip sits on the critical path (GPU idle during the wait). A 10 GbE-class
+link keeps ~87% of one 3090; 1 GbE ~70%. Next lever: send the routes at router time in an early node and join at the layer add
+(overlap with the master's CPU lane and the next GPU segment).
