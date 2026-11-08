@@ -149,3 +149,18 @@ Model: T(1) = 77 ms = 59 ms base + 18 ms miss share (the v63 profile put misses 
 Against 2.73 tokens committed per cycle (Lucebox, offline acceptance), and a draft round of about 40 ms (the torch study ran 0.04 s per step on a free 3090), a cycle costs 184-270 ms for 2.73 tokens: 10.1-14.8 tok/s against 13.0 plain, i.e. -22% to +14%, central estimate about 0%. Two things make it worse than this table: the draft needs about 4.9 GB (about 400 resident slots, which raises the miss rate from 4.5% to about 6.6% and the miss share by about 45%), and a rejection (about 85% of cycles at 1.73 mean accepted of 5) needs either per-token state snapshots or a replay pass of about T(2.7).
 
 Verdict: on this placement the verify pass is dominated by CPU-lane expert misses that do not deduplicate, the same shape as the Qwen4Exp CPU-resident recipe in `docs/design/mtp-graph-generic.md`. Do not build the S=5 decode graph and the speculation loop unless the miss rate falls first (more VRAM, or a hotter pin set) or the experts the draft needs fit without displacing pins. This is a model on recorded routes, not a measurement of an S=5 pass; the unknowns are b and c, and the open question of whether V4.1's cross-token HC carry (`hc_pending_pre_mix`, seeded e0 in prefill but carried between decode steps) allows a parallel S>1 decode pass to match sequential decode at all.
+
+## Confidence-scheduled verification, simulated (2026-11-08)
+
+The first estimate above verified a fixed block. DSpark's actual claim (paper, vllm "adaptive verification") is to verify only the leading drafts whose confidence clears a threshold. `tools/dspark_study/schedule_sim.py` combines `study.py --steps-out` (200 steps, stride 3, Lucebox draft: mean accepted prefix 1.97, 2.97 tokens per full cycle; per-position match 0.75/0.57/0.47/0.28/0.18; confidence >= 0.9 keeps 14% of slots at 96.5% match) with the route-replay miss ratios (1 / 1.96 / 2.88 / 3.81 / 4.75 / 5.68 for 1..6 tokens). A cycle verifies the anchor plus the leading drafts above the threshold and commits 1 + the accepted prefix within them; rollback is assumed free (per-token snapshots).
+
+Simulated decode rate (tok/s; plain decode 13.0; `th` = confidence threshold, th 0 = verify every draft):
+
+| scenario | th 0.0 | th 0.3 | th 0.5 | th 0.7 | th 0.9 |
+|---|---|---|---|---|---|
+| optimistic: base x1.0, per-expert cost x1.0, draft 25 ms, pins kept | 15.9 | 17.5 | **18.8** | 17.6 | 14.4 |
+| central: base x1.3, x1.0, draft 40 ms, pins kept | 13.5 | 14.6 | **15.4** | 14.5 | 12.0 |
+| central, pins lost (draft's 4.9 GB displaces ~400 slots: misses x1.45) | 11.2 | 12.3 | **13.4** | 12.9 | 11.0 |
+| pessimistic: base x1.6, x1.3, draft 60 ms, pins lost | 8.5 | 9.4 | **10.3** | 10.1 | 8.9 |
+
+So scheduling is worth +2 to +5 tok/s over verifying everything, and the best threshold is about 0.5. Against plain decode the range is -21% to +45%, central +18% if the draft's weights cost no pins and +3% if they do. The 57-85% production numbers (vs MTP-1, experts resident in HBM, shared across many users) correspond to a verify cost that is nearly flat in the block size; on this placement it is not, which is why the optimistic row is the only one near them. The three assumptions that decide the outcome and are not measured: the S=k+1 decode pass cost (b, c), the engine draft round time (the 40 ms is eager torch on a free 3090), and whether the draft can live somewhere that does not take target pins.

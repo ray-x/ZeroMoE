@@ -39,11 +39,13 @@ def main():
     ap.add_argument("--stride", type=int, default=6)
     ap.add_argument("--max-steps", type=int, default=0)
     ap.add_argument("--no-markov", action="store_true")
+    ap.add_argument("--cache-gb", type=float, default=10.0, help="GPU memory for dequantised draft experts")
+    ap.add_argument("--steps-out", default="", help="save per-step confidence and per-position match as .npz")
     a = ap.parse_args()
     pos, tok, feat = load_dump(a.dump)
     shards = sorted(glob.glob(a.target_dir + "/*IQ2_XXS-0000?-of-00006.gguf"))
     t0 = time.time()
-    dr = Draft(a.draft, shards)
+    dr = Draft(a.draft, shards, expert_cache_gb=a.cache_gb)
     print(f"draft loaded in {time.time() - t0:.1f}s  block={dr.block} swa={dr.swa} mask={dr.mask_id}", flush=True)
     breaks = np.where(np.diff(pos) != 1)[0] + 1
     starts = np.r_[0, breaks]
@@ -57,6 +59,7 @@ def main():
     per_pos_ok = np.zeros(B, dtype=np.int64)
     per_pos_n = np.zeros(B, dtype=np.int64)
     conf_ok, conf_all = [], []
+    step_conf, step_ok = [], []
     steps = 0
     t0 = time.time()
     for s, e in zip(starts, ends):
@@ -77,6 +80,7 @@ def main():
             while m < B and toks[m] == truth[m]:
                 m += 1
             acc_hist[m] += 1
+            step_conf.append(list(confs)); step_ok.append([int(toks[k] == truth[k]) for k in range(B)])
             for k in range(B):
                 per_pos_n[k] += 1
                 per_pos_ok[k] += int(toks[k] == truth[k])
@@ -90,6 +94,8 @@ def main():
                 break
         if a.max_steps and steps >= a.max_steps:
             break
+    if a.steps_out:
+        np.savez(a.steps_out, conf=np.array(step_conf), ok=np.array(step_ok))
     mean_acc = (acc_hist * np.arange(B + 1)).sum() / max(steps, 1)
     print("\n== result ==")
     print(f"steps {steps}  block {B}")
