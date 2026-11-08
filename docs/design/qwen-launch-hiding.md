@@ -114,3 +114,8 @@ send/recv CPU nodes sharing a split with the early-lane marker on layers whose G
 Bisect of the whole-layers + remote worker crash (64-token, 1-rep checks, loopback): the full list and the list without layer 0 abort; `34` alone, `1,2,5,6,7,8` and `18,21,22` run
 (about 44.3-44.8 short / 41.1-41.5 mid in these short 1-rep runs); `10,11,12,13` aborts. So the trigger is within layers 10-13, not layer 0. Next step: bisect those four layers
 and compare their expert-slab sizes and quantization types with the passing layers.
+
+Per-layer bisect of the whole-layers + remote worker abort (64-token, 1 rep, loopback, one whole layer at a time; raw logs were lost when `_perf_runs/20261104` disappeared at 14:13,
+this rerun's files are in the session scratchpad): layers 10 and 11 run (short 43.93 / 45.34, mid 39.62 / 41.88 tok/s); layers 12 and 13 each abort with the same
+non-finite lane input (layer=-1, call=0, position 743, the mid prompt's first decode step); the short prompt does not crash. Earlier: 34, 1-8, 18/21/22 run; so the abort is tied to layers 12 and
+13 (and the mid-prompt first decode), not to layer count. Open.
