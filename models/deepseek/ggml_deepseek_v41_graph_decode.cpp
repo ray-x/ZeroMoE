@@ -683,9 +683,17 @@ bool build(DecodeGraph &g) {
     backends[2] = g.cpu;
     backend_count = 3;
   }
+  // pipeline_parallel=true gives the scheduler per-backend CUDA events.  With
+  // parallel=false every CPU/GPU split boundary falls back to a blocking
+  // cudaStreamSynchronize before each cross-backend input copy (measured with
+  // tools/cuda_sync_shim: 525 of them per decoded token, ~6 ms/token on the
+  // 2026-11-08 production decode).  The Qwen decode graph uses the same
+  // setting for the same reason; S=1 keeps the four copy buffers tiny.
   g.sched = ggml_backend_sched_new(backends, nullptr, backend_count,
-                                   kDecodeNodes, false, true);
+                                   kDecodeNodes, true, true);
   if (!g.sched) return false;
+  LOG_INFO("[GGML-DSV41-DECODE] scheduler pipeline_parallel=true copies=%d\n",
+           ggml_backend_sched_get_n_copies(g.sched));
   g.input = host_input(g, g.ctx, GGML_TYPE_F32, {g.D, g.HC, 1},
                         g.D * g.HC * sizeof(float), "dsv41_decode_streams");
   if (!g.input) return false;
