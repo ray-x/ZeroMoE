@@ -5,6 +5,8 @@
 // declarations live in ggml_qwen4exp_graph_internal.hpp.
 
 #include "ggml_qwen4exp_graph_internal.hpp"
+#include "remote_expert_lane.hpp"
+#include <fstream>
 
 #include <map>
 #include <numeric>
@@ -110,7 +112,7 @@ void plan_expert_vram_split(FullGraph &g) {
       qwen4exp_bind_second_gpu(g);
       const double gpu1_gib = zeromoe::graphsettings::active_settings().tun.gpu1_hot_gib.value;
       const int min_layer = static_cast<int>(zeromoe::graphsettings::active_settings().tun.gpu1_min_layer.value);
-      if (g.gpu1 && gpu1_gib > 0.0 && !live_layers.empty()) {
+      if ((g.gpu1 || g.remote_gpu1) && gpu1_gib > 0.0 && !live_layers.empty()) {
         std::vector<char> live(static_cast<size_t>(c.n_layers), 0);
         for (int layer : live_layers)
           live[static_cast<size_t>(layer)] = 1;
@@ -150,6 +152,15 @@ void plan_expert_vram_split(FullGraph &g) {
         LOG_INFO("[OPTION-B] GPU 1 pool: %zu expert(s) in %zu layer(s) from layer %d up, %.2f of %.2f GiB spent\n", placed,
                  g.split_gpu1_expert_ids.size(), std::max(0, min_layer), static_cast<double>(spent) / (1024.0 * 1024.0 * 1024.0),
                  gpu1_gib);
+        if (g.remote_gpu1 && !qwen4exp_remote::set_file_path().empty()) {
+          std::ofstream sf(qwen4exp_remote::set_file_path());
+          for (const auto &[layer, ids] : g.split_gpu1_expert_ids) {
+            sf << layer << ":";
+            for (int e : ids) sf << ' ' << e;
+            sf << '\n';
+          }
+          LOG_INFO("[OPTION-B] remote expert set written to %s\n", qwen4exp_remote::set_file_path().c_str());
+        }
       }
     }
 
@@ -663,6 +674,8 @@ int device_expert_resident_layer_count(const FullGraph &g) {
 }
 
 bool init_gpu1_expert_arena(FullGraph &g) {
+  if (g.remote_gpu1)
+    return true;  // the pool lives in a worker process; nothing to allocate here
   if (g.gpu1_expert_layers <= 0 && g.split_gpu1_expert_ids.empty())
     return true;
   if (!g.gpu1 || g.gpu1_device < 0) {

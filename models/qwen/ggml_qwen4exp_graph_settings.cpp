@@ -5,6 +5,7 @@
 // declarations live in ggml_qwen4exp_graph_internal.hpp.
 
 #include "ggml_qwen4exp_graph_internal.hpp"
+#include "remote_expert_lane.hpp"
 #include "graph_settings_global.hpp"
 #include <sched.h>
 #include <vector>
@@ -191,6 +192,12 @@ void qwen4exp_bind_second_gpu(FullGraph &g) {
   const auto &tun = zeromoe::graphsettings::active_settings().tun;
   // For Qwen `gpu1_layers` is a decimal count: the last N layers' routed experts go to GPU 1.
   const long block = std::strtol(tun.gpu1_layers.value.c_str(), nullptr, 10);
+  g.remote_gpu1 = false;
+  if (qwen4exp_remote::enabled() && tun.gpu1_hot_gib.value > 0.0 && block <= 0) {
+    g.remote_gpu1 = true;
+    LOG_INFO("[GGML-QWEN-FULL] GPU 1 pool is served by a remote expert worker (%s)\n", std::getenv("ZEROMOE_REMOTE_EXPERTS"));
+    return;
+  }
   if (tun.gpu1_hot_gib.value <= 0.0 && block <= 0) return;
   int n = 0;
   if (cudaGetDeviceCount(&n) != cudaSuccess || n < 2) return;

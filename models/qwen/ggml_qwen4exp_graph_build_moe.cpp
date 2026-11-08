@@ -5,6 +5,7 @@
 // declarations live in ggml_qwen4exp_graph_internal.hpp.
 
 #include "ggml_qwen4exp_graph_internal.hpp"
+#include "remote_expert_lane.hpp"
 #include "aliased_expert_placement.hpp"
 #include "graph_settings_global.hpp"
 
@@ -867,9 +868,12 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
         batched_negative_skip ? moe_partial::SentinelPolicy::AutoBatched
                               : moe_partial::SentinelPolicy::Auto;
     const auto gpu1_w = g.split_gpu1_weights.find(layer);
-    const bool have_gpu1 = g.gpu1 && g.decode_mode && !prefill_batch && gpu1_w != g.split_gpu1_weights.end() &&
-                           gpu1_w->second.gate && gpu1_w->second.up && gpu1_w->second.down &&
-                           g.split_gpu1_expert_ids.count(layer);
+    const bool have_remote = g.remote_gpu1 && g.decode_mode && !prefill_batch && g.S == 1 &&
+                             g.split_gpu1_expert_ids.count(layer);
+    const bool have_gpu1 = have_remote ||
+                           (g.gpu1 && g.decode_mode && !prefill_batch && gpu1_w != g.split_gpu1_weights.end() &&
+                            gpu1_w->second.gate && gpu1_w->second.up && gpu1_w->second.down &&
+                            g.split_gpu1_expert_ids.count(layer));
     static const std::vector<int> no_gpu1_ids;
     ExpertSplitTables tab = build_expert_split_tables(
         g, ctx, c.n_experts, *split_gpu_ids, split_policy,
@@ -1024,6 +1028,11 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
         ggml_tensor *ids_gpu1_raw = ggml_get_rows(ctx, tab.remap_gpu1, ids_flat);
         ggml_tensor *ids_gpu1 = ggml_reshape_2d(ctx, ids_gpu1_raw, c.topk, g.S);
         ggml_tensor *weights_gpu1 = ggml_mul(ctx, weights, lookup_like_weights(tab.mask_gpu1));
+        if (have_remote) {
+          hot1_weighted = qwen4exp_remote::build(ctx, ggml_cont(ctx, input3), ggml_cont(ctx, ids), ggml_cont(ctx, weights), tab.mask_gpu1, layer);
+          ggml_backend_sched_set_tensor_backend(g.sched, hot1_weighted, g.cpu);
+          ggml_build_forward_expand(g.graph, hot1_weighted);
+        } else {
         moe_routed::ExpertWeights hot1_w;
         hot1_w.gate = gpu1_w->second.gate;
         hot1_w.up = gpu1_w->second.up;
@@ -1034,6 +1043,7 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
             ggml_backend_sched_set_tensor_backend(g.sched, n, g.gpu1);
         hot1_weighted = ggml_mul(ctx, hot1_ffn.down, weights_gpu1);
         ggml_build_forward_expand(g.graph, hot1_weighted);
+        }
       }
 
       moe_routed::ExpertWeights hot_w;

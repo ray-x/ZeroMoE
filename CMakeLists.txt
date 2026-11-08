@@ -748,6 +748,7 @@ if(GGML_CUDA)
         models/qwen/ggml_qwen4exp_graph_window.cpp
         models/qwen/ggml_qwen4exp_graph_promote.cpp
         models/qwen/cold_ffn_fused.cpp
+        models/qwen/remote_expert_lane.cpp
         models/qwen/ggml_qwen4exp_graph_settings.cpp
         models/glm/ggml_glm5next_graph.cpp
         models/glm/ggml_glm5next_graph_arena.cpp

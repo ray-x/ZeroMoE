@@ -488,6 +488,9 @@ struct FullGraph : zeromoe::graph::GraphCore {
   // Optional second CUDA device (docs/design/qwen-two-gpu.md). Null unless graph_gpu1_hot_gib > 0 and a second device is visible;
   // when set the scheduler is built with {cuda, gpu1, cpu}. The hot/cold planner does not place experts on it yet.
   ggml_backend_t gpu1 = nullptr;
+  // Experimental (ZEROMOE_REMOTE_EXPERTS): the GPU 1 pool is owned by a worker process reached over net/ instead of a local
+  // second device (docs/design/qwen-expert-split-cluster.md). Planning runs as for gpu1; the branch is a remote CPU node.
+  bool remote_gpu1 = false;
   int gpu1_device = -1;
   // Trailing block [n_layers - N, n_layers) whose routed experts live in `expert1` on gpu1 (placement v1 in
   // docs/design/qwen-two-gpu.md). Needs a leading device_expert_layers block on GPU 0; the rest stays on the CPU.
