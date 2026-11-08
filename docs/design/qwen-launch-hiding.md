@@ -193,3 +193,13 @@ Speedy's prompt path borrows 1.84 GiB for a ~3.9K-token chunk (~0.47 MiB/token),
 - omp_max_threads=8: prefill 805.9 tok/s, decode 32.55 tok/s
 - omp_max_threads=10: decode 32.7 and 33.3 tok/s (two earlier quiet runs of the same config; this sweep's own 10-thread run was cut short)
 Thread count is a minor lever: 6 -> 10 threads is about +8% decode, so the 1.9x plain-decode gap to Speedy (61.7 tok/s) is not a thread-count effect.
+
+### Adaptive expert promotion in plain decode (ABBA, 2026-11-09)
+UD-Q2_0, RTX 3090, 15,639-token Speedy-style prompt (repetitive synthetic Python), 64 generated tokens, 12,000-expert static hot set, load 3.2-3.9 during the runs (peer compile), `expert_promotion` off / on / on / off:
+| run | promotion | prefill tok/s | decode tok/s |
+|---|---|---:|---:|
+| 1 | off | 803 | 33.08 |
+| 2 | on | 801 | 32.09 |
+| 3 | on | 802 | 32.25 |
+| 4 | off | 802 | 33.20 |
+Promotion costs about 3% here (default `auto` leaves it off without MTP). This prompt is the worst case for it: repetitive filler routes into a narrow set the survey already covers, so swaps (cap 12/token, burst +20 for 40 tokens) buy nothing and cost PCIe copies. It says nothing about prompts the survey covers badly (earlier MTP matrix: +4% leetcode to +104% story). Hit rates were not measured; the pool size (12,000 vs Speedy's 12,355) is not the difference.
