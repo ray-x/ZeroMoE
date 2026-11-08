@@ -102,6 +102,40 @@ void plan_expert_vram_split(FullGraph &g) {
           entries, live_layers, c.n_layers, c.n_experts,
           g.engine->qwen4exp_option_b_global_top_k,
           g.engine->qwen4exp_option_b_global_floor_per_layer, option_top_n);
+      {
+        // Whole layers (graph_gpu1_whole_layers) are carried by GPU 1: GPU 0 keeps only its hottest expert there (so the layer stays
+        // in the split machinery) and the budget that freed is re-spent on the other layers.
+        std::vector<char> whole_layer(static_cast<size_t>(c.n_layers), 0);
+        std::istringstream wl(zeromoe::graphsettings::active_settings().tun.gpu1_whole_layers.value);
+        std::string wtok;
+        while (std::getline(wl, wtok, ',')) {
+          const int l = std::atoi(wtok.c_str());
+          if (!wtok.empty() && l >= 0 && l < c.n_layers) whole_layer[static_cast<size_t>(l)] = 1;
+        }
+        std::vector<int> live_rest;
+        size_t freed = 0, n_whole = 0;
+        for (int layer : live_layers) {
+          if (whole_layer[static_cast<size_t>(layer)] && global_sel.hot.count(layer) && !global_sel.hot[layer].empty()) {
+            freed += global_sel.hot[layer].size() - 1;
+            ++n_whole;
+          } else {
+            live_rest.push_back(layer);
+          }
+        }
+        if (n_whole > 0 && !live_rest.empty()) {
+          option_b_global::Result first = std::move(global_sel);
+          global_sel = option_b_global::select(
+              entries, live_rest, c.n_layers, c.n_experts,
+              g.engine->qwen4exp_option_b_global_top_k - static_cast<int>(n_whole),  // total stays K: whole layers keep 1 slot each
+              g.engine->qwen4exp_option_b_global_floor_per_layer, option_top_n);
+          for (int layer : live_layers) {
+            if (!whole_layer[static_cast<size_t>(layer)] || !first.hot.count(layer) || first.hot[layer].empty()) continue;
+            global_sel.hot[layer] = {first.hot[layer].front()};
+            ++global_sel.total_hot;
+          }
+          LOG_INFO("[OPTION-B] %zu whole layer(s) moved to GPU 1; %zu GPU 0 slot(s) re-spent on the other layers\n", n_whole, freed);
+        }
+      }
       LOG_INFO("[OPTION-B] global pool: top-%d over %zu layer(s) -> %zu "
                "expert(s) in %zu layer(s), pooled coverage=%.2f%%\n",
                g.engine->qwen4exp_option_b_global_top_k, live_layers.size(),

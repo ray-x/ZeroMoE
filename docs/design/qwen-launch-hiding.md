@@ -89,3 +89,18 @@ lane call is all-hot there, `cpu=4 us`, but `wait` stays ~130 us). Raw logs `_pe
 Decode is strongly CPU-thread-limited up to ~10 threads (6 -> 10 threads = +13% / +15%), flattening near the core count. The lane's cold-expert CPU compute
 is therefore a real, scalable part of the per-layer critical path (not only fixed overhead); cutting the cold work (more resident experts, `skip_all_hot`) or speeding the
 CPU kernels is the lever. It also means the second GPU's saving is bounded by how much cold CPU work it removes versus the cross-card hop it adds.
+
+## Full layers on the 5060 Ti, with the 3090's pool budget re-spent (2026-11-08) -- first two-GPU gain
+`graph_gpu1_whole_layers = "0,1,2,5,6,7,8,10,11,12,13,18,21,22,34"`: for these 15 (flattest) layers the 3090 keeps only its hottest expert and the 5060 Ti holds the other 511
+(10.76 of 11.5 GiB); the 3090's global pool total stays 12,000 and is re-spent on the other layers (K - n_whole slots). (The first version added the freed slots on top
+of K, overfilled the 3090 arena and failed graph build; fixed.) UD-Q2_0, RTX 3090 + RTX 5060 Ti, native ggml, 3 reps x 128 tokens, decode tok/s short / mid:
+
+| setup | short | mid |
+|---|---|---|
+| one 3090 (default skip_all_hot on) | 45.91, 45.85 | 42.99, 43.80 |
+| two-GPU base (hottest experts, layers >= 24) | 45.13, 45.01 | 43.45, 43.40 |
+| two-GPU, 15 flat layers whole on the 5060 Ti (this) | 45.88, 46.10, 46.02 | 44.75, 45.26, 45.15 |
+
+About +3.5-4% on mid vs one 3090, +2-3% vs the base two-GPU; short is level to +0.5%. Teacher-forced vs the single 3090: top-1 45/48 (93.75%), mean KL 0.00076 (the
+base two-GPU path: 95.8%, 0.0007). Config: `configs/bench/qwen38_ud_q2_0_two_gpu_whole_layers.toml`. `skip_all_hot` stays off for two GPUs (41-42 tok/s with it).
+Single-GPU Qwen now defaults `early_ready_skip_all_hot` on (bitwise identical logits; +1%); an explicit setting always wins.
