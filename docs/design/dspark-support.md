@@ -100,3 +100,24 @@ Consequences:
 - **Rope.** This draft declares YaRN scaling (factor 16, original context 65,536), unlike the BF16 draft's plain rope; the encoder's K rope (WP3) must use `rope_yarn_inplace` with the YaRN parameters and the DSV4 `attn_factor`/mscale convention of the target, not ext_factor 0. Confirm against llama.cpp `dflash.cpp` before WP3.
 - **Quality.** A Q2_K-expert / Q4_K-dense draft will be less accurate than the BF16 one; the acceptance study decides whether the smaller size costs more in acceptance length than it gains in speed.
 - **Performance so far.** There is no speculative loop yet, so neither draft has a speed number. The only measurable effect today is the load check and the target feature taps, which cost nothing (v107).
+
+## Offline acceptance study (2026-11-08) and the V4.1 reference
+
+Tool: `tools/dspark_study/` (torch port of the draft; `study.py` replays a recorded target feature dump from the engine's `--dspark-dump`, greedy; `variants.py` probes alignment variants). Reference for V4.1 drafts: **upstream llama.cpp (ggml-org master, `src/models/dflash.cpp` `graph_dsv41` and `src/models/deepseek41.cpp`)**. The pinned `8baabd53` predates V4.1 (it needs `output_hc_*` tensors the drafts lack and has no `hyper_connection.single_pass`), so do not use it for these drafts; fetch upstream with `GIT_SSL_CAINFO=/etc/ssl/certs/ca-certificates.crt git fetch https://github.com/ggml-org/llama.cpp master` (the environment points the CA variables at a macOS bundle). vllm has a second implementation: `/home/ray/vllm/vllm/models/deepseek_v4/nvidia/dspark.py` (non-causal block via top-k indices), heads in `vllm/model_executor/models/qwen3_dspark.py`, recipe `recipes/models/deepseek-ai/DeepSeek-V4.1-Flash.yaml` (5 tokens per round, probabilistic draft sampling, block rejection sampling, adaptive verification).
+
+Semantics of a V4.1 draft (selected by `dflash.hyper_connection.single_pass`; `dflash.dsv41_semantics` is informational):
+- single-pass mHC: each stage computes its mixes from the current streams; the attention input uses the previous stage's FFN pre-gate (stage 0: copy 0 of the streams), the FFN input uses the attention gate, the final collapse uses the last FFN gate; no `hc_head`.
+- **no per-head q RMS norm** (the V4 attention has one; applying it to a V4.1 draft was the bug behind the first, wrong "poor drafts" finding).
+- ratio-0 layers use plain rope at theta 10000 even though the Lucebox GGUF declares YaRN keys (YaRN applies only to compressed layers).
+- the whole block shares the sliding-window row of its first query (the anchor); block keys are all visible (non-causal).
+- the encoder is `fc` + norm, then per stage `wkv` + `kv_norm` + rope into the ring; taps are the layer *input* reduced by the mean over the 4 streams (`build_hc_mean`), matching ZeroMoE's taps.
+
+Measured (60 steps, record v108 dump, stride 6, ZeroMoE IQ1_M/IQ2_XXS V4.1 target features, greedy, block 5; `build_mtp_results/2026-11-08-dspark-record-v108/dspark_dump.bin`):
+
+| draft | mean accepted of 5 | tokens per verify step | per-position match | confidence >= 0.9 |
+|---|---|---|---|---|
+| before the fix (both) | 0.35-0.38 | 1.35-1.38 | 0.32/0.07/0.08/0.05/0.03 | none |
+| Lucebox Q2_K/Q4_K | 1.73 | 2.73 | 0.75/0.47/0.43/0.22/0.20 | 12% of steps at 94% |
+| BF16 | 1.82 | 2.82 | 0.75/0.48/0.47/0.28/0.25 | 14% of steps at 95% |
+
+The quantised Lucebox draft costs about 0.08 accepted tokens per step. One prompt, 60 steps: treat as indicative. These are draft-quality numbers, not engine speedups. Open decision for the speculation loop: the cost of a 5-token verify pass on the CPU-expert-bound target against 2.7 committed tokens per step, and whether to gate verification on the confidence head (vllm adaptive verification).
