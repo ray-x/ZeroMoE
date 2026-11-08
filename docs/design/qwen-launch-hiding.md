@@ -67,3 +67,18 @@ native sm_86+sm_120a ggml, 3 reps x 128 tokens, decode tok/s short / mid, two ru
 
 2-3% slower on short, ~1% on mid. Fully resident layers lose their cold CPU work, but each adds a cross-card hop and scheduler split that costs
 more than it saves: the fixed per-layer cost, not coverage, is what limits decode. Option kept (default empty).
+
+## Profile of the hand-off gap, and `graph_early_ready_skip_all_hot` (2026-11-08)
+nsys (`--trace=cuda --cuda-graph-trace=node`), RTX 3090 alone, 48 tokens, native ggml, last 40% of kernels: prelaunch off vs on have the same gap
+time (711.6 vs 711.0 ms); on has fewer gaps over 20 us (3,329 vs 3,507) but each is longer (214 vs 203 us). The lane's own duration, not the
+launch, sets the gap, which is why launch-ahead cannot help.
+
+`graph_early_ready_skip_all_hot = true` (skip the lane's CPU graph when every routed expert is on the GPU; default off), 3 reps x 128 tokens, short / mid:
+
+| | base (earlier runs) | skip_all_hot |
+|---|---|---|
+| 3090 alone | 44.94-45.46 / 43.21-43.50 | 45.13 and 45.99 / 44.13 and 44.03 |
+| 3090 + 5060 Ti | 45.01-45.13 / 43.40-43.45 | 42.11 and 41.88 / 40.44 and 39.70 |
+
+Single card: logits bitwise identical to the default (48 teacher-forced steps), about +1% short and +1.5% mid. Two cards: about 7% slower (cause not yet found; every
+lane call is all-hot there, `cpu=4 us`, but `wait` stays ~130 us). Raw logs `_perf_runs/20261104/q2g/{lh,skip}/`.
