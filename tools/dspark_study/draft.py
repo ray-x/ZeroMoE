@@ -94,7 +94,9 @@ class Draft:
         self.clamp = float(f("swiglu_clamp_exp")[0])
         self.clamp_sh = float(f("swiglu_clamp_shexp")[0])
         self.mask_id = int(kv["tokenizer.ggml.mask_token_id"].contents())
-        self.dsv41 = "dflash.dsv41_semantics" in kv and bool(kv["dflash.dsv41_semantics"].contents())
+        # upstream llama.cpp picks graph_dsv41 on hyper_connection.single_pass (dsv41_semantics is informational)
+        self.dsv41 = ("dflash.hyper_connection.single_pass" in kv and bool(kv["dflash.hyper_connection.single_pass"].contents())) or (
+            "dflash.dsv41_semantics" in kv and bool(kv["dflash.dsv41_semantics"].contents()))
         print("draft dsv41_semantics:", self.dsv41, flush=True)
         T = {t.name: t for t in r.tensors}
         self.T = T
