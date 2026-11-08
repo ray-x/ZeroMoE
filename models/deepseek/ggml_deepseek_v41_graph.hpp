@@ -35,6 +35,13 @@ bool deepseek_v41_full_graph_decode_run(StreamingEngine &engine,
                                         const int *token_ids,
                                         float *logits = nullptr, int vocab = 0);
 void deepseek_v41_full_graph_decode_shutdown();
+// n-token decode graph for speculative verification (ggml_deepseek_v41_graph_batch.cpp).
+bool deepseek_v41_batch_decode_prepare(StreamingEngine &engine, int pos,
+                                       const int *token_ids);
+bool deepseek_v41_batch_decode_run(StreamingEngine &engine, float *hidden,
+                                   int pos, const int *token_ids,
+                                   float *logits = nullptr, int vocab = 0);
+void deepseek_v41_batch_decode_shutdown();
 int deepseek_v41_full_graph_device_expert_layers();
 bool deepseek_v41_rebalance_prefill_dynamic_cache(
     StreamingEngine &engine, RAMSafetyManager &ram,

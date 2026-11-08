@@ -711,6 +711,7 @@ if(GGML_CUDA)
         models/graph/ggml_graph_vram_headroom.cpp
         models/deepseek/ggml_deepseek_v41_graph.cpp
         models/deepseek/ggml_deepseek_v41_graph_decode.cpp
+        models/deepseek/ggml_deepseek_v41_graph_batch.cpp
         backends/ggml/ggml_hc_backend.cpp
         backends/ggml/ggml_gdn_proj_backend.cpp
         models/glm/ggml_glm5next_proj_backend.cpp
@@ -853,6 +854,7 @@ if(GGML_CUDA)
         models/graph/ggml_graph_vram_headroom.cpp
         models/deepseek/ggml_deepseek_v41_graph.cpp
         models/deepseek/ggml_deepseek_v41_graph_decode.cpp
+        models/deepseek/ggml_deepseek_v41_graph_batch.cpp
         backends/ggml/ggml_hc_backend.cpp
         backends/ggml/ggml_gdn_proj_backend.cpp
         models/glm/ggml_glm5next_proj_backend.cpp

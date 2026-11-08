@@ -1061,10 +1061,21 @@ class DeepseekV41GraphModel final
     return deepseek_v41_full_graph_run(e, r.hidden_states, r.n_tokens,
                                        r.pos_base, r.token_ids);
   }
+  // TEMPORARY A/B toggle (remove once the batch unit replaces or is proven against the decode unit):
+  // ZEROMOE_DSV41_BATCH_DECODE=1 routes decode through ggml_deepseek_v41_graph_batch.cpp at n = 1.
+  static bool batch_route() {
+    static const bool on = [] { const char *v = std::getenv("ZEROMOE_DSV41_BATCH_DECODE"); return v && v[0] == '1'; }();
+    return on;
+  }
   bool decode_prepare(StreamingEngine &e, const ModelGraphRequest &r) const {
+    if (batch_route()) return deepseek_v41_batch_decode_prepare(e, r.pos_base, r.token_ids);
     return deepseek_v41_full_graph_decode_prepare(e, r.pos_base, r.token_ids);
   }
   bool decode_run(StreamingEngine &e, const ModelGraphRequest &r) const {
+    if (batch_route())
+      return deepseek_v41_batch_decode_run(e, r.hidden_states, r.pos_base,
+          r.token_ids, r.logits ? r.logits : e.qwen4exp_full_graph_logits_target,
+          r.vocab > 0 ? r.vocab : e.qwen4exp_full_graph_logits_target_size);
     return deepseek_v41_full_graph_decode_run(e, r.hidden_states, r.pos_base,
         r.token_ids, r.logits ? r.logits : e.qwen4exp_full_graph_logits_target,
         r.vocab > 0 ? r.vocab : e.qwen4exp_full_graph_logits_target_size);

@@ -1130,6 +1130,7 @@ bool deepseek_v41_full_graph_decode_run(StreamingEngine &e, float *hidden,
 }
 
 void deepseek_v41_full_graph_decode_shutdown() {
+  deepseek_v41_batch_decode_shutdown();
   v41_cache_moe_sites_reset();
   v41_cache_moe_sites_reset();
   if (decode && decode->runs > 0)
