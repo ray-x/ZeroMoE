@@ -18,6 +18,7 @@ struct MtpGraphState : GraphCore {
   ggml_tensor *hidden = nullptr;
   std::map<std::string, ggml_tensor *> diagnostics;
   std::function<std::string(int)> prepare_position;
+  int window_start = 0;  // attention mask hides draft rows below this position (skip_to)
   // Builders that can be admitted by allocating once set this: create() then allocates the scheduler
   // workspace on the first build and checks the real sizes, instead of measuring on a throwaway build.
   bool allocate_to_measure = false;
@@ -57,6 +58,8 @@ class MtpGraphRuntime {
   // Drops draft K/V rows at or after `position` (see MtpGraphCursor::rewind).
   // Invalidates diagnostics from the last replay.
   bool rewind(int position, std::string &error);
+  // Begin an empty session at `position`; rows below it stay masked out of the draft's attention.
+  bool skip_to(int position, std::string &error);
   bool read_diagnostic(const std::string &name, std::span<float> output,
                        std::string &error) const;
   bool read_ids(const std::string &name, std::span<int32_t> output,

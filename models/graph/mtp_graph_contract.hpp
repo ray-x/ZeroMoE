@@ -63,13 +63,24 @@ class MtpGraphCursor {
   // left K/V in an unknown partial state; only reset recovers that).
   std::string rewind(int position) {
     if (poisoned_) return "draft graph requires reset after execution failure";
-    if (position < 0 || position > next_position_)
+    if (position < window_start_ || position > next_position_)
       return "draft rewind target outside the committed prefix";
     next_position_ = position;
     return {};
   }
+  // Start the draft's K/V at `position` instead of 0 (only on an empty session): rows below it were never written, so the
+  // graph must mask them (window_start()). Rewinds below it are rejected.
+  std::string skip_to(int position) {
+    if (poisoned_) return "draft graph requires reset after execution failure";
+    if (next_position_ != 0 || position < 0 || position >= shape_.capacity)
+      return "draft skip target invalid or session not empty";
+    next_position_ = position;
+    window_start_ = position;
+    return {};
+  }
+  int window_start() const { return window_start_; }
   void poison() { poisoned_ = true; }
-  void reset() { next_position_ = 0; poisoned_ = false; }
+  void reset() { next_position_ = 0; window_start_ = 0; poisoned_ = false; }
   int next_position() const { return next_position_; }
   bool poisoned() const { return poisoned_; }
   const MtpGraphShape &shape() const { return shape_; }
@@ -77,6 +88,7 @@ class MtpGraphCursor {
  private:
   MtpGraphShape shape_;
   int next_position_ = 0;
+  int window_start_ = 0;
   bool poisoned_ = false;
 };
 

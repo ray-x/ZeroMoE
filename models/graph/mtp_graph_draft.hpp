@@ -42,6 +42,7 @@ class GraphMtpDraft final : public SpecDraft {
     return runtime_->rewind(position, error);
   }
   int next_position() const override { return runtime_->next_position(); }
+  bool skip_to(int position, std::string &error) override { return runtime_->skip_to(position, error); }
   const MtpGraphMemory &memory() const { return runtime_->memory(); }
 
  private:

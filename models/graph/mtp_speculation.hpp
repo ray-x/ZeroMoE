@@ -94,6 +94,8 @@ class SpecDraft {
   // Drop rows at or after `position`.
   virtual bool rewind(int position, std::string &error) = 0;
   virtual int next_position() const = 0;
+  // Start an empty draft at `position`, with earlier rows absent (masked). Optional: false means "catch up from 0".
+  virtual bool skip_to(int position, std::string &error) { (void)position; error.clear(); return false; }
 };
 
 // Turns logits plus the token context into a probability distribution
@@ -115,6 +117,7 @@ struct SpecConfig {
   int eos_id = -1;
   int max_position = 0;   // exclusive capacity of both target and draft
   bool batch_verify = true;  // use SpecTarget::step_batch when the target has it
+  int draft_prompt_window = 0;  // >0: the draft catches up on only the last N prompt tokens (needs SpecDraft::skip_to)
 };
 
 struct SpecPrompt {
@@ -295,7 +298,13 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
     return true;
   };
 
-  for (int p = 0; p < n; ++p) {
+  int first_prompt_row = 0;
+  if (cfg.draft_prompt_window > 0 && n > cfg.draft_prompt_window) {
+    std::string skip_error;
+    const int start = n - cfg.draft_prompt_window;
+    if (draft.skip_to(start, skip_error)) first_prompt_row = start;
+  }
+  for (int p = first_prompt_row; p < n; ++p) {
     const std::span<const float> hidden =
         p == 0 ? std::span<const float>(zeros)
                : std::span<const float>(prompt.wide.data() + size_t(p - 1) * W, W);

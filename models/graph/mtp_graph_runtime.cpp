@@ -271,6 +271,15 @@ bool MtpGraphRuntime::reset(std::string &error) {
   }
   if (g.state.buffer) ggml_backend_buffer_clear(g.state.buffer, 0);
   cursor_.reset();
+  g.window_start = 0;
+  has_output_ = false;
+  return true;
+}
+
+bool MtpGraphRuntime::skip_to(int position, std::string &error) {
+  error = cursor_.skip_to(position);
+  if (!error.empty()) return false;
+  state_->window_start = position;
   has_output_ = false;
   return true;
 }

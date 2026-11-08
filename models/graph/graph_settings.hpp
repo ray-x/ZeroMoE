@@ -164,6 +164,7 @@ struct GraphSettings {
   Resolved<long> promo_decay_every;  // halve all hit counts after this many hits
   // Qwen4Exp graph-native MTP: overlap the draft setup with prompt prefill.
   Resolved<long> mtp_prefill_overlap;
+  Resolved<long> mtp_prompt_window;  // draft catches up on only the last N prompt tokens (0 = all)
   // Graph allocator admission floor in MiB. 0 leaves the built-in default
   // (family-specific). Replaces the family-specific alloc-floor env knobs.
   Resolved<long> alloc_floor_mib;
@@ -391,6 +392,8 @@ inline const std::vector<Field<long>> &long_fields() {
       {"promo_decay_every", ZEROMOE_SETTINGS_REF(tun.promo_decay_every), 16000000, Parse::IntStrict,
        claims_for(Family::Qwen), {}, false},
       {"mtp_prefill_overlap", ZEROMOE_SETTINGS_REF(tun.mtp_prefill_overlap), 0, Parse::FlagOn,
+       claims_for(Family::Qwen), {}, false},
+      {"mtp_prompt_window", ZEROMOE_SETTINGS_REF(tun.mtp_prompt_window), 2048, Parse::IntStrict,
        claims_for(Family::Qwen), {}, false},
       {"alloc_floor_mib", ZEROMOE_SETTINGS_REF(tun.alloc_floor_mib), 1024, Parse::IntStrict,
        claims_for(F::Qwen, F::Glm), {}, false},
@@ -761,6 +764,7 @@ inline const char *meaning(const std::string &name) {
       {"promo_min_misses", "Qwen4Exp adaptive expert promotion: misses before an expert becomes a promotion candidate."},
       {"promo_freq_weight", "Qwen4Exp adaptive expert promotion: eviction-score weight for an expert's hit count; higher keeps frequently used experts longer."},
       {"promo_decay_every", "Qwen4Exp adaptive expert promotion: halve all hit counts after this many hits; the default effectively disables decay within a session."},
+      {"mtp_prompt_window", "Qwen4Exp graph-native MTP: the draft head catches up on only the last N prompt tokens after prefill (earlier positions are masked out of its attention; the target still verifies every token, so output is unchanged). 0 = every prompt token, one S=1 step each (about 1.6 ms)."},
       {"mtp_prefill_overlap", "Qwen4Exp graph-native MTP: overlap draft setup with prompt prefill when free VRAM allows. Off by default."},
       {"usage_record_file", "Diagnostic route-survey output path; empty disables recording. Excluded from default hashes."},
       {"diag_dump_dir", "Diagnostic CPU graph boundary snapshot directory; empty disables snapshots."},

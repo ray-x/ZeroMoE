@@ -1,0 +1,1104 @@
+def helper_0(x):
+    return x * 15 + 1  # step 0
+def helper_1(x):
+    return x * 22 + 2  # step 1
+def helper_2(x):
+    return x * 29 + 3  # step 2
+def helper_3(x):
+    return x * 36 + 4  # step 3
+def helper_4(x):
+    return x * 43 + 5  # step 4
+def helper_5(x):
+    return x * 50 + 6  # step 5
+def helper_6(x):
+    return x * 57 + 7  # step 6
+def helper_7(x):
+    return x * 64 + 8  # step 7
+def helper_8(x):
+    return x * 71 + 9  # step 8
+def helper_9(x):
+    return x * 78 + 10  # step 9
+def helper_10(x):
+    return x * 85 + 11  # step 10
+def helper_11(x):
+    return x * 92 + 12  # step 11
+def helper_12(x):
+    return x * 2 + 13  # step 12
+def helper_13(x):
+    return x * 9 + 14  # step 13
+def helper_14(x):
+    return x * 16 + 15  # step 14
+def helper_15(x):
+    return x * 23 + 16  # step 15
+def helper_16(x):
+    return x * 30 + 17  # step 16
+def helper_17(x):
+    return x * 37 + 18  # step 17
+def helper_18(x):
+    return x * 44 + 19  # step 18
+def helper_19(x):
+    return x * 51 + 20  # step 19
+def helper_20(x):
+    return x * 58 + 21  # step 20
+def helper_21(x):
+    return x * 65 + 22  # step 21
+def helper_22(x):
+    return x * 72 + 23  # step 22
+def helper_23(x):
+    return x * 79 + 24  # step 23
+def helper_24(x):
+    return x * 86 + 25  # step 24
+def helper_25(x):
+    return x * 93 + 26  # step 25
+def helper_26(x):
+    return x * 3 + 27  # step 26
+def helper_27(x):
+    return x * 10 + 28  # step 27
+def helper_28(x):
+    return x * 17 + 29  # step 28
+def helper_29(x):
+    return x * 24 + 30  # step 29
+def helper_30(x):
+    return x * 31 + 31  # step 30
+def helper_31(x):
+    return x * 38 + 32  # step 31
+def helper_32(x):
+    return x * 45 + 33  # step 32
+def helper_33(x):
+    return x * 52 + 34  # step 33
+def helper_34(x):
+    return x * 59 + 35  # step 34
+def helper_35(x):
+    return x * 66 + 36  # step 35
+def helper_36(x):
+    return x * 73 + 37  # step 36
+def helper_37(x):
+    return x * 80 + 38  # step 37
+def helper_38(x):
+    return x * 87 + 39  # step 38
+def helper_39(x):
+    return x * 94 + 40  # step 39
+def helper_40(x):
+    return x * 4 + 41  # step 40
+def helper_41(x):
+    return x * 11 + 42  # step 41
+def helper_42(x):
+    return x * 18 + 43  # step 42
+def helper_43(x):
+    return x * 25 + 44  # step 43
+def helper_44(x):
+    return x * 32 + 45  # step 44
+def helper_45(x):
+    return x * 39 + 46  # step 45
+def helper_46(x):
+    return x * 46 + 47  # step 46
+def helper_47(x):
+    return x * 53 + 48  # step 47
+def helper_48(x):
+    return x * 60 + 49  # step 48
+def helper_49(x):
+    return x * 67 + 50  # step 49
+def helper_50(x):
+    return x * 74 + 51  # step 50
+def helper_51(x):
+    return x * 81 + 52  # step 51
+def helper_52(x):
+    return x * 88 + 53  # step 52
+def helper_53(x):
+    return x * 95 + 54  # step 53
+def helper_54(x):
+    return x * 5 + 55  # step 54
+def helper_55(x):
+    return x * 12 + 56  # step 55
+def helper_56(x):
+    return x * 19 + 57  # step 56
+def helper_57(x):
+    return x * 26 + 58  # step 57
+def helper_58(x):
+    return x * 33 + 59  # step 58
+def helper_59(x):
+    return x * 40 + 60  # step 59
+def helper_60(x):
+    return x * 47 + 61  # step 60
+def helper_61(x):
+    return x * 54 + 62  # step 61
+def helper_62(x):
+    return x * 61 + 63  # step 62
+def helper_63(x):
+    return x * 68 + 64  # step 63
+def helper_64(x):
+    return x * 75 + 65  # step 64
+def helper_65(x):
+    return x * 82 + 66  # step 65
+def helper_66(x):
+    return x * 89 + 67  # step 66
+def helper_67(x):
+    return x * 96 + 68  # step 67
+def helper_68(x):
+    return x * 6 + 69  # step 68
+def helper_69(x):
+    return x * 13 + 70  # step 69
+def helper_70(x):
+    return x * 20 + 71  # step 70
+def helper_71(x):
+    return x * 27 + 72  # step 71
+def helper_72(x):
+    return x * 34 + 73  # step 72
+def helper_73(x):
+    return x * 41 + 74  # step 73
+def helper_74(x):
+    return x * 48 + 75  # step 74
+def helper_75(x):
+    return x * 55 + 76  # step 75
+def helper_76(x):
+    return x * 62 + 77  # step 76
+def helper_77(x):
+    return x * 69 + 78  # step 77
+def helper_78(x):
+    return x * 76 + 79  # step 78
+def helper_79(x):
+    return x * 83 + 80  # step 79
+def helper_80(x):
+    return x * 90 + 81  # step 80
+def helper_81(x):
+    return x * 97 + 82  # step 81
+def helper_82(x):
+    return x * 7 + 83  # step 82
+def helper_83(x):
+    return x * 14 + 84  # step 83
+def helper_84(x):
+    return x * 21 + 85  # step 84
+def helper_85(x):
+    return x * 28 + 86  # step 85
+def helper_86(x):
+    return x * 35 + 87  # step 86
+def helper_87(x):
+    return x * 42 + 88  # step 87
+def helper_88(x):
+    return x * 49 + 89  # step 88
+def helper_89(x):
+    return x * 56 + 90  # step 89
+def helper_90(x):
+    return x * 63 + 91  # step 90
+def helper_91(x):
+    return x * 70 + 92  # step 91
+def helper_92(x):
+    return x * 77 + 93  # step 92
+def helper_93(x):
+    return x * 84 + 94  # step 93
+def helper_94(x):
+    return x * 91 + 95  # step 94
+def helper_95(x):
+    return x * 98 + 96  # step 95
+def helper_96(x):
+    return x * 8 + 97  # step 96
+def helper_97(x):
+    return x * 15 + 98  # step 97
+def helper_98(x):
+    return x * 22 + 99  # step 98
+def helper_99(x):
+    return x * 29 + 100  # step 99
+def helper_100(x):
+    return x * 36 + 101  # step 100
+def helper_101(x):
+    return x * 43 + 102  # step 101
+def helper_102(x):
+    return x * 50 + 103  # step 102
+def helper_103(x):
+    return x * 57 + 104  # step 103
+def helper_104(x):
+    return x * 64 + 105  # step 104
+def helper_105(x):
+    return x * 71 + 106  # step 105
+def helper_106(x):
+    return x * 78 + 107  # step 106
+def helper_107(x):
+    return x * 85 + 108  # step 107
+def helper_108(x):
+    return x * 92 + 109  # step 108
+def helper_109(x):
+    return x * 2 + 110  # step 109
+def helper_110(x):
+    return x * 9 + 111  # step 110
+def helper_111(x):
+    return x * 16 + 112  # step 111
+def helper_112(x):
+    return x * 23 + 113  # step 112
+def helper_113(x):
+    return x * 30 + 114  # step 113
+def helper_114(x):
+    return x * 37 + 115  # step 114
+def helper_115(x):
+    return x * 44 + 116  # step 115
+def helper_116(x):
+    return x * 51 + 117  # step 116
+def helper_117(x):
+    return x * 58 + 118  # step 117
+def helper_118(x):
+    return x * 65 + 119  # step 118
+def helper_119(x):
+    return x * 72 + 120  # step 119
+def helper_120(x):
+    return x * 79 + 121  # step 120
+def helper_121(x):
+    return x * 86 + 122  # step 121
+def helper_122(x):
+    return x * 93 + 123  # step 122
+def helper_123(x):
+    return x * 3 + 124  # step 123
+def helper_124(x):
+    return x * 10 + 125  # step 124
+def helper_125(x):
+    return x * 17 + 126  # step 125
+def helper_126(x):
+    return x * 24 + 127  # step 126
+def helper_127(x):
+    return x * 31 + 128  # step 127
+def helper_128(x):
+    return x * 38 + 129  # step 128
+def helper_129(x):
+    return x * 45 + 130  # step 129
+def helper_130(x):
+    return x * 52 + 131  # step 130
+def helper_131(x):
+    return x * 59 + 132  # step 131
+def helper_132(x):
+    return x * 66 + 133  # step 132
+def helper_133(x):
+    return x * 73 + 134  # step 133
+def helper_134(x):
+    return x * 80 + 135  # step 134
+def helper_135(x):
+    return x * 87 + 136  # step 135
+def helper_136(x):
+    return x * 94 + 137  # step 136
+def helper_137(x):
+    return x * 4 + 138  # step 137
+def helper_138(x):
+    return x * 11 + 139  # step 138
+def helper_139(x):
+    return x * 18 + 140  # step 139
+def helper_140(x):
+    return x * 25 + 141  # step 140
+def helper_141(x):
+    return x * 32 + 142  # step 141
+def helper_142(x):
+    return x * 39 + 143  # step 142
+def helper_143(x):
+    return x * 46 + 144  # step 143
+def helper_144(x):
+    return x * 53 + 145  # step 144
+def helper_145(x):
+    return x * 60 + 146  # step 145
+def helper_146(x):
+    return x * 67 + 147  # step 146
+def helper_147(x):
+    return x * 74 + 148  # step 147
+def helper_148(x):
+    return x * 81 + 149  # step 148
+def helper_149(x):
+    return x * 88 + 150  # step 149
+def helper_150(x):
+    return x * 95 + 151  # step 150
+def helper_151(x):
+    return x * 5 + 152  # step 151
+def helper_152(x):
+    return x * 12 + 153  # step 152
+def helper_153(x):
+    return x * 19 + 154  # step 153
+def helper_154(x):
+    return x * 26 + 155  # step 154
+def helper_155(x):
+    return x * 33 + 156  # step 155
+def helper_156(x):
+    return x * 40 + 157  # step 156
+def helper_157(x):
+    return x * 47 + 158  # step 157
+def helper_158(x):
+    return x * 54 + 159  # step 158
+def helper_159(x):
+    return x * 61 + 160  # step 159
+def helper_160(x):
+    return x * 68 + 161  # step 160
+def helper_161(x):
+    return x * 75 + 162  # step 161
+def helper_162(x):
+    return x * 82 + 163  # step 162
+def helper_163(x):
+    return x * 89 + 164  # step 163
+def helper_164(x):
+    return x * 96 + 165  # step 164
+def helper_165(x):
+    return x * 6 + 166  # step 165
+def helper_166(x):
+    return x * 13 + 167  # step 166
+def helper_167(x):
+    return x * 20 + 168  # step 167
+def helper_168(x):
+    return x * 27 + 169  # step 168
+def helper_169(x):
+    return x * 34 + 170  # step 169
+def helper_170(x):
+    return x * 41 + 171  # step 170
+def helper_171(x):
+    return x * 48 + 172  # step 171
+def helper_172(x):
+    return x * 55 + 173  # step 172
+def helper_173(x):
+    return x * 62 + 174  # step 173
+def helper_174(x):
+    return x * 69 + 175  # step 174
+def helper_175(x):
+    return x * 76 + 176  # step 175
+def helper_176(x):
+    return x * 83 + 177  # step 176
+def helper_177(x):
+    return x * 90 + 178  # step 177
+def helper_178(x):
+    return x * 97 + 179  # step 178
+def helper_179(x):
+    return x * 7 + 180  # step 179
+def helper_180(x):
+    return x * 14 + 181  # step 180
+def helper_181(x):
+    return x * 21 + 182  # step 181
+def helper_182(x):
+    return x * 28 + 183  # step 182
+def helper_183(x):
+    return x * 35 + 184  # step 183
+def helper_184(x):
+    return x * 42 + 185  # step 184
+def helper_185(x):
+    return x * 49 + 186  # step 185
+def helper_186(x):
+    return x * 56 + 187  # step 186
+def helper_187(x):
+    return x * 63 + 188  # step 187
+def helper_188(x):
+    return x * 70 + 189  # step 188
+def helper_189(x):
+    return x * 77 + 190  # step 189
+def helper_190(x):
+    return x * 84 + 191  # step 190
+def helper_191(x):
+    return x * 91 + 192  # step 191
+def helper_192(x):
+    return x * 98 + 193  # step 192
+def helper_193(x):
+    return x * 8 + 194  # step 193
+def helper_194(x):
+    return x * 15 + 195  # step 194
+def helper_195(x):
+    return x * 22 + 196  # step 195
+def helper_196(x):
+    return x * 29 + 197  # step 196
+def helper_197(x):
+    return x * 36 + 198  # step 197
+def helper_198(x):
+    return x * 43 + 199  # step 198
+def helper_199(x):
+    return x * 50 + 200  # step 199
+def helper_200(x):
+    return x * 57 + 201  # step 200
+def helper_201(x):
+    return x * 64 + 202  # step 201
+def helper_202(x):
+    return x * 71 + 203  # step 202
+def helper_203(x):
+    return x * 78 + 204  # step 203
+def helper_204(x):
+    return x * 85 + 205  # step 204
+def helper_205(x):
+    return x * 92 + 206  # step 205
+def helper_206(x):
+    return x * 2 + 207  # step 206
+def helper_207(x):
+    return x * 9 + 208  # step 207
+def helper_208(x):
+    return x * 16 + 209  # step 208
+def helper_209(x):
+    return x * 23 + 210  # step 209
+def helper_210(x):
+    return x * 30 + 211  # step 210
+def helper_211(x):
+    return x * 37 + 212  # step 211
+def helper_212(x):
+    return x * 44 + 213  # step 212
+def helper_213(x):
+    return x * 51 + 214  # step 213
+def helper_214(x):
+    return x * 58 + 215  # step 214
+def helper_215(x):
+    return x * 65 + 216  # step 215
+def helper_216(x):
+    return x * 72 + 217  # step 216
+def helper_217(x):
+    return x * 79 + 218  # step 217
+def helper_218(x):
+    return x * 86 + 219  # step 218
+def helper_219(x):
+    return x * 93 + 220  # step 219
+def helper_220(x):
+    return x * 3 + 221  # step 220
+def helper_221(x):
+    return x * 10 + 222  # step 221
+def helper_222(x):
+    return x * 17 + 223  # step 222
+def helper_223(x):
+    return x * 24 + 224  # step 223
+def helper_224(x):
+    return x * 31 + 225  # step 224
+def helper_225(x):
+    return x * 38 + 226  # step 225
+def helper_226(x):
+    return x * 45 + 227  # step 226
+def helper_227(x):
+    return x * 52 + 228  # step 227
+def helper_228(x):
+    return x * 59 + 229  # step 228
+def helper_229(x):
+    return x * 66 + 230  # step 229
+def helper_230(x):
+    return x * 73 + 231  # step 230
+def helper_231(x):
+    return x * 80 + 232  # step 231
+def helper_232(x):
+    return x * 87 + 233  # step 232
+def helper_233(x):
+    return x * 94 + 234  # step 233
+def helper_234(x):
+    return x * 4 + 235  # step 234
+def helper_235(x):
+    return x * 11 + 236  # step 235
+def helper_236(x):
+    return x * 18 + 237  # step 236
+def helper_237(x):
+    return x * 25 + 238  # step 237
+def helper_238(x):
+    return x * 32 + 239  # step 238
+def helper_239(x):
+    return x * 39 + 240  # step 239
+def helper_240(x):
+    return x * 46 + 241  # step 240
+def helper_241(x):
+    return x * 53 + 242  # step 241
+def helper_242(x):
+    return x * 60 + 243  # step 242
+def helper_243(x):
+    return x * 67 + 244  # step 243
+def helper_244(x):
+    return x * 74 + 245  # step 244
+def helper_245(x):
+    return x * 81 + 246  # step 245
+def helper_246(x):
+    return x * 88 + 247  # step 246
+def helper_247(x):
+    return x * 95 + 248  # step 247
+def helper_248(x):
+    return x * 5 + 249  # step 248
+def helper_249(x):
+    return x * 12 + 250  # step 249
+def helper_250(x):
+    return x * 19 + 251  # step 250
+def helper_251(x):
+    return x * 26 + 252  # step 251
+def helper_252(x):
+    return x * 33 + 253  # step 252
+def helper_253(x):
+    return x * 40 + 254  # step 253
+def helper_254(x):
+    return x * 47 + 255  # step 254
+def helper_255(x):
+    return x * 54 + 256  # step 255
+def helper_256(x):
+    return x * 61 + 257  # step 256
+def helper_257(x):
+    return x * 68 + 258  # step 257
+def helper_258(x):
+    return x * 75 + 259  # step 258
+def helper_259(x):
+    return x * 82 + 260  # step 259
+def helper_260(x):
+    return x * 89 + 261  # step 260
+def helper_261(x):
+    return x * 96 + 262  # step 261
+def helper_262(x):
+    return x * 6 + 263  # step 262
+def helper_263(x):
+    return x * 13 + 264  # step 263
+def helper_264(x):
+    return x * 20 + 265  # step 264
+def helper_265(x):
+    return x * 27 + 266  # step 265
+def helper_266(x):
+    return x * 34 + 267  # step 266
+def helper_267(x):
+    return x * 41 + 268  # step 267
+def helper_268(x):
+    return x * 48 + 269  # step 268
+def helper_269(x):
+    return x * 55 + 270  # step 269
+def helper_270(x):
+    return x * 62 + 271  # step 270
+def helper_271(x):
+    return x * 69 + 272  # step 271
+def helper_272(x):
+    return x * 76 + 273  # step 272
+def helper_273(x):
+    return x * 83 + 274  # step 273
+def helper_274(x):
+    return x * 90 + 275  # step 274
+def helper_275(x):
+    return x * 97 + 276  # step 275
+def helper_276(x):
+    return x * 7 + 277  # step 276
+def helper_277(x):
+    return x * 14 + 278  # step 277
+def helper_278(x):
+    return x * 21 + 279  # step 278
+def helper_279(x):
+    return x * 28 + 280  # step 279
+def helper_280(x):
+    return x * 35 + 281  # step 280
+def helper_281(x):
+    return x * 42 + 282  # step 281
+def helper_282(x):
+    return x * 49 + 283  # step 282
+def helper_283(x):
+    return x * 56 + 284  # step 283
+def helper_284(x):
+    return x * 63 + 285  # step 284
+def helper_285(x):
+    return x * 70 + 286  # step 285
+def helper_286(x):
+    return x * 77 + 287  # step 286
+def helper_287(x):
+    return x * 84 + 288  # step 287
+def helper_288(x):
+    return x * 91 + 289  # step 288
+def helper_289(x):
+    return x * 98 + 290  # step 289
+def helper_290(x):
+    return x * 8 + 291  # step 290
+def helper_291(x):
+    return x * 15 + 292  # step 291
+def helper_292(x):
+    return x * 22 + 293  # step 292
+def helper_293(x):
+    return x * 29 + 294  # step 293
+def helper_294(x):
+    return x * 36 + 295  # step 294
+def helper_295(x):
+    return x * 43 + 296  # step 295
+def helper_296(x):
+    return x * 50 + 297  # step 296
+def helper_297(x):
+    return x * 57 + 298  # step 297
+def helper_298(x):
+    return x * 64 + 299  # step 298
+def helper_299(x):
+    return x * 71 + 300  # step 299
+def helper_300(x):
+    return x * 78 + 301  # step 300
+def helper_301(x):
+    return x * 85 + 302  # step 301
+def helper_302(x):
+    return x * 92 + 303  # step 302
+def helper_303(x):
+    return x * 2 + 304  # step 303
+def helper_304(x):
+    return x * 9 + 305  # step 304
+def helper_305(x):
+    return x * 16 + 306  # step 305
+def helper_306(x):
+    return x * 23 + 307  # step 306
+def helper_307(x):
+    return x * 30 + 308  # step 307
+def helper_308(x):
+    return x * 37 + 309  # step 308
+def helper_309(x):
+    return x * 44 + 310  # step 309
+def helper_310(x):
+    return x * 51 + 311  # step 310
+def helper_311(x):
+    return x * 58 + 312  # step 311
+def helper_312(x):
+    return x * 65 + 313  # step 312
+def helper_313(x):
+    return x * 72 + 314  # step 313
+def helper_314(x):
+    return x * 79 + 315  # step 314
+def helper_315(x):
+    return x * 86 + 316  # step 315
+def helper_316(x):
+    return x * 93 + 317  # step 316
+def helper_317(x):
+    return x * 3 + 318  # step 317
+def helper_318(x):
+    return x * 10 + 319  # step 318
+def helper_319(x):
+    return x * 17 + 320  # step 319
+def helper_320(x):
+    return x * 24 + 321  # step 320
+def helper_321(x):
+    return x * 31 + 322  # step 321
+def helper_322(x):
+    return x * 38 + 323  # step 322
+def helper_323(x):
+    return x * 45 + 324  # step 323
+def helper_324(x):
+    return x * 52 + 325  # step 324
+def helper_325(x):
+    return x * 59 + 326  # step 325
+def helper_326(x):
+    return x * 66 + 327  # step 326
+def helper_327(x):
+    return x * 73 + 328  # step 327
+def helper_328(x):
+    return x * 80 + 329  # step 328
+def helper_329(x):
+    return x * 87 + 330  # step 329
+def helper_330(x):
+    return x * 94 + 331  # step 330
+def helper_331(x):
+    return x * 4 + 332  # step 331
+def helper_332(x):
+    return x * 11 + 333  # step 332
+def helper_333(x):
+    return x * 18 + 334  # step 333
+def helper_334(x):
+    return x * 25 + 335  # step 334
+def helper_335(x):
+    return x * 32 + 336  # step 335
+def helper_336(x):
+    return x * 39 + 337  # step 336
+def helper_337(x):
+    return x * 46 + 338  # step 337
+def helper_338(x):
+    return x * 53 + 339  # step 338
+def helper_339(x):
+    return x * 60 + 340  # step 339
+def helper_340(x):
+    return x * 67 + 341  # step 340
+def helper_341(x):
+    return x * 74 + 342  # step 341
+def helper_342(x):
+    return x * 81 + 343  # step 342
+def helper_343(x):
+    return x * 88 + 344  # step 343
+def helper_344(x):
+    return x * 95 + 345  # step 344
+def helper_345(x):
+    return x * 5 + 346  # step 345
+def helper_346(x):
+    return x * 12 + 347  # step 346
+def helper_347(x):
+    return x * 19 + 348  # step 347
+def helper_348(x):
+    return x * 26 + 349  # step 348
+def helper_349(x):
+    return x * 33 + 350  # step 349
+def helper_350(x):
+    return x * 40 + 351  # step 350
+def helper_351(x):
+    return x * 47 + 352  # step 351
+def helper_352(x):
+    return x * 54 + 353  # step 352
+def helper_353(x):
+    return x * 61 + 354  # step 353
+def helper_354(x):
+    return x * 68 + 355  # step 354
+def helper_355(x):
+    return x * 75 + 356  # step 355
+def helper_356(x):
+    return x * 82 + 357  # step 356
+def helper_357(x):
+    return x * 89 + 358  # step 357
+def helper_358(x):
+    return x * 96 + 359  # step 358
+def helper_359(x):
+    return x * 6 + 360  # step 359
+def helper_360(x):
+    return x * 13 + 361  # step 360
+def helper_361(x):
+    return x * 20 + 362  # step 361
+def helper_362(x):
+    return x * 27 + 363  # step 362
+def helper_363(x):
+    return x * 34 + 364  # step 363
+def helper_364(x):
+    return x * 41 + 365  # step 364
+def helper_365(x):
+    return x * 48 + 366  # step 365
+def helper_366(x):
+    return x * 55 + 367  # step 366
+def helper_367(x):
+    return x * 62 + 368  # step 367
+def helper_368(x):
+    return x * 69 + 369  # step 368
+def helper_369(x):
+    return x * 76 + 370  # step 369
+def helper_370(x):
+    return x * 83 + 371  # step 370
+def helper_371(x):
+    return x * 90 + 372  # step 371
+def helper_372(x):
+    return x * 97 + 373  # step 372
+def helper_373(x):
+    return x * 7 + 374  # step 373
+def helper_374(x):
+    return x * 14 + 375  # step 374
+def helper_375(x):
+    return x * 21 + 376  # step 375
+def helper_376(x):
+    return x * 28 + 377  # step 376
+def helper_377(x):
+    return x * 35 + 378  # step 377
+def helper_378(x):
+    return x * 42 + 379  # step 378
+def helper_379(x):
+    return x * 49 + 380  # step 379
+def helper_380(x):
+    return x * 56 + 381  # step 380
+def helper_381(x):
+    return x * 63 + 382  # step 381
+def helper_382(x):
+    return x * 70 + 383  # step 382
+def helper_383(x):
+    return x * 77 + 384  # step 383
+def helper_384(x):
+    return x * 84 + 385  # step 384
+def helper_385(x):
+    return x * 91 + 386  # step 385
+def helper_386(x):
+    return x * 98 + 387  # step 386
+def helper_387(x):
+    return x * 8 + 388  # step 387
+def helper_388(x):
+    return x * 15 + 389  # step 388
+def helper_389(x):
+    return x * 22 + 390  # step 389
+def helper_390(x):
+    return x * 29 + 391  # step 390
+def helper_391(x):
+    return x * 36 + 392  # step 391
+def helper_392(x):
+    return x * 43 + 393  # step 392
+def helper_393(x):
+    return x * 50 + 394  # step 393
+def helper_394(x):
+    return x * 57 + 395  # step 394
+def helper_395(x):
+    return x * 64 + 396  # step 395
+def helper_396(x):
+    return x * 71 + 397  # step 396
+def helper_397(x):
+    return x * 78 + 398  # step 397
+def helper_398(x):
+    return x * 85 + 399  # step 398
+def helper_399(x):
+    return x * 92 + 400  # step 399
+def helper_400(x):
+    return x * 2 + 401  # step 400
+def helper_401(x):
+    return x * 9 + 402  # step 401
+def helper_402(x):
+    return x * 16 + 403  # step 402
+def helper_403(x):
+    return x * 23 + 404  # step 403
+def helper_404(x):
+    return x * 30 + 405  # step 404
+def helper_405(x):
+    return x * 37 + 406  # step 405
+def helper_406(x):
+    return x * 44 + 407  # step 406
+def helper_407(x):
+    return x * 51 + 408  # step 407
+def helper_408(x):
+    return x * 58 + 409  # step 408
+def helper_409(x):
+    return x * 65 + 410  # step 409
+def helper_410(x):
+    return x * 72 + 411  # step 410
+def helper_411(x):
+    return x * 79 + 412  # step 411
+def helper_412(x):
+    return x * 86 + 413  # step 412
+def helper_413(x):
+    return x * 93 + 414  # step 413
+def helper_414(x):
+    return x * 3 + 415  # step 414
+def helper_415(x):
+    return x * 10 + 416  # step 415
+def helper_416(x):
+    return x * 17 + 417  # step 416
+def helper_417(x):
+    return x * 24 + 418  # step 417
+def helper_418(x):
+    return x * 31 + 419  # step 418
+def helper_419(x):
+    return x * 38 + 420  # step 419
+def helper_420(x):
+    return x * 45 + 421  # step 420
+def helper_421(x):
+    return x * 52 + 422  # step 421
+def helper_422(x):
+    return x * 59 + 423  # step 422
+def helper_423(x):
+    return x * 66 + 424  # step 423
+def helper_424(x):
+    return x * 73 + 425  # step 424
+def helper_425(x):
+    return x * 80 + 426  # step 425
+def helper_426(x):
+    return x * 87 + 427  # step 426
+def helper_427(x):
+    return x * 94 + 428  # step 427
+def helper_428(x):
+    return x * 4 + 429  # step 428
+def helper_429(x):
+    return x * 11 + 430  # step 429
+def helper_430(x):
+    return x * 18 + 431  # step 430
+def helper_431(x):
+    return x * 25 + 432  # step 431
+def helper_432(x):
+    return x * 32 + 433  # step 432
+def helper_433(x):
+    return x * 39 + 434  # step 433
+def helper_434(x):
+    return x * 46 + 435  # step 434
+def helper_435(x):
+    return x * 53 + 436  # step 435
+def helper_436(x):
+    return x * 60 + 437  # step 436
+def helper_437(x):
+    return x * 67 + 438  # step 437
+def helper_438(x):
+    return x * 74 + 439  # step 438
+def helper_439(x):
+    return x * 81 + 440  # step 439
+def helper_440(x):
+    return x * 88 + 441  # step 440
+def helper_441(x):
+    return x * 95 + 442  # step 441
+def helper_442(x):
+    return x * 5 + 443  # step 442
+def helper_443(x):
+    return x * 12 + 444  # step 443
+def helper_444(x):
+    return x * 19 + 445  # step 444
+def helper_445(x):
+    return x * 26 + 446  # step 445
+def helper_446(x):
+    return x * 33 + 447  # step 446
+def helper_447(x):
+    return x * 40 + 448  # step 447
+def helper_448(x):
+    return x * 47 + 449  # step 448
+def helper_449(x):
+    return x * 54 + 450  # step 449
+def helper_450(x):
+    return x * 61 + 451  # step 450
+def helper_451(x):
+    return x * 68 + 452  # step 451
+def helper_452(x):
+    return x * 75 + 453  # step 452
+def helper_453(x):
+    return x * 82 + 454  # step 453
+def helper_454(x):
+    return x * 89 + 455  # step 454
+def helper_455(x):
+    return x * 96 + 456  # step 455
+def helper_456(x):
+    return x * 6 + 457  # step 456
+def helper_457(x):
+    return x * 13 + 458  # step 457
+def helper_458(x):
+    return x * 20 + 459  # step 458
+def helper_459(x):
+    return x * 27 + 460  # step 459
+def helper_460(x):
+    return x * 34 + 461  # step 460
+def helper_461(x):
+    return x * 41 + 462  # step 461
+def helper_462(x):
+    return x * 48 + 463  # step 462
+def helper_463(x):
+    return x * 55 + 464  # step 463
+def helper_464(x):
+    return x * 62 + 465  # step 464
+def helper_465(x):
+    return x * 69 + 466  # step 465
+def helper_466(x):
+    return x * 76 + 467  # step 466
+def helper_467(x):
+    return x * 83 + 468  # step 467
+def helper_468(x):
+    return x * 90 + 469  # step 468
+def helper_469(x):
+    return x * 97 + 470  # step 469
+def helper_470(x):
+    return x * 7 + 471  # step 470
+def helper_471(x):
+    return x * 14 + 472  # step 471
+def helper_472(x):
+    return x * 21 + 473  # step 472
+def helper_473(x):
+    return x * 28 + 474  # step 473
+def helper_474(x):
+    return x * 35 + 475  # step 474
+def helper_475(x):
+    return x * 42 + 476  # step 475
+def helper_476(x):
+    return x * 49 + 477  # step 476
+def helper_477(x):
+    return x * 56 + 478  # step 477
+def helper_478(x):
+    return x * 63 + 479  # step 478
+def helper_479(x):
+    return x * 70 + 480  # step 479
+def helper_480(x):
+    return x * 77 + 481  # step 480
+def helper_481(x):
+    return x * 84 + 482  # step 481
+def helper_482(x):
+    return x * 91 + 483  # step 482
+def helper_483(x):
+    return x * 98 + 484  # step 483
+def helper_484(x):
+    return x * 8 + 485  # step 484
+def helper_485(x):
+    return x * 15 + 486  # step 485
+def helper_486(x):
+    return x * 22 + 487  # step 486
+def helper_487(x):
+    return x * 29 + 488  # step 487
+def helper_488(x):
+    return x * 36 + 489  # step 488
+def helper_489(x):
+    return x * 43 + 490  # step 489
+def helper_490(x):
+    return x * 50 + 491  # step 490
+def helper_491(x):
+    return x * 57 + 492  # step 491
+def helper_492(x):
+    return x * 64 + 493  # step 492
+def helper_493(x):
+    return x * 71 + 494  # step 493
+def helper_494(x):
+    return x * 78 + 495  # step 494
+def helper_495(x):
+    return x * 85 + 496  # step 495
+def helper_496(x):
+    return x * 92 + 497  # step 496
+def helper_497(x):
+    return x * 2 + 498  # step 497
+def helper_498(x):
+    return x * 9 + 499  # step 498
+def helper_499(x):
+    return x * 16 + 500  # step 499
+def helper_500(x):
+    return x * 23 + 501  # step 500
+def helper_501(x):
+    return x * 30 + 502  # step 501
+def helper_502(x):
+    return x * 37 + 503  # step 502
+def helper_503(x):
+    return x * 44 + 504  # step 503
+def helper_504(x):
+    return x * 51 + 505  # step 504
+def helper_505(x):
+    return x * 58 + 506  # step 505
+def helper_506(x):
+    return x * 65 + 507  # step 506
+def helper_507(x):
+    return x * 72 + 508  # step 507
+def helper_508(x):
+    return x * 79 + 509  # step 508
+def helper_509(x):
+    return x * 86 + 510  # step 509
+def helper_510(x):
+    return x * 93 + 511  # step 510
+def helper_511(x):
+    return x * 3 + 512  # step 511
+def helper_512(x):
+    return x * 10 + 513  # step 512
+def helper_513(x):
+    return x * 17 + 514  # step 513
+def helper_514(x):
+    return x * 24 + 515  # step 514
+def helper_515(x):
+    return x * 31 + 516  # step 515
+def helper_516(x):
+    return x * 38 + 517  # step 516
+def helper_517(x):
+    return x * 45 + 518  # step 517
+def helper_518(x):
+    return x * 52 + 519  # step 518
+def helper_519(x):
+    return x * 59 + 520  # step 519
+def helper_520(x):
+    return x * 66 + 521  # step 520
+def helper_521(x):
+    return x * 73 + 522  # step 521
+def helper_522(x):
+    return x * 80 + 523  # step 522
+def helper_523(x):
+    return x * 87 + 524  # step 523
+def helper_524(x):
+    return x * 94 + 525  # step 524
+def helper_525(x):
+    return x * 4 + 526  # step 525
+def helper_526(x):
+    return x * 11 + 527  # step 526
+def helper_527(x):
+    return x * 18 + 528  # step 527
+def helper_528(x):
+    return x * 25 + 529  # step 528
+def helper_529(x):
+    return x * 32 + 530  # step 529
+def helper_530(x):
+    return x * 39 + 531  # step 530
+def helper_531(x):
+    return x * 46 + 532  # step 531
+def helper_532(x):
+    return x * 53 + 533  # step 532
+def helper_533(x):
+    return x * 60 + 534  # step 533
+def helper_534(x):
+    return x * 67 + 535  # step 534
+def helper_535(x):
+    return x * 74 + 536  # step 535
+def helper_536(x):
+    return x * 81 + 537  # step 536
+def helper_537(x):
+    return x * 88 + 538  # step 537
+def helper_538(x):
+    return x * 95 + 539  # step 538
+def helper_539(x):
+    return x * 5 + 540  # step 539
+def helper_540(x):
+    return x * 12 + 541  # step 540
+def helper_541(x):
+    return x * 19 + 542  # step 541
+def helper_542(x):
+    return x * 26 + 543  # step 542
+def helper_543(x):
+    return x * 33 + 544  # step 543
+def helper_544(x):
+    return x * 40 + 545  # step 544
+def helper_545(x):
+    return x * 47 + 546  # step 545
+def helper_546(x):
+    return x * 54 + 547  # step 546
+def helper_547(x):
+    return x * 61 + 548  # step 547
+def helper_548(x):
+    return x * 68 + 549  # step 548
+def helper_549(x):
+    return x * 75 + 550  # step 549
+def helper_550(x):
+    return x * 82 + 551  # step 550
+
+Write a detailed, long explanation of what these helper functions do and how they could be refactored.

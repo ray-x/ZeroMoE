@@ -151,6 +151,7 @@ class TimedDraft final : public SpecDraft {
   }
   bool rewind(int position, std::string &error) override { return inner_.rewind(position, error); }
   int next_position() const override { return inner_.next_position(); }
+  bool skip_to(int position, std::string &error) override { return inner_.skip_to(position, error); }
  private:
   SpecDraft &inner_;
 };
@@ -431,7 +432,8 @@ bool qwen4exp_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
   prompt.wide = engine.qwen4exp_wide_prompt;
   prompt.last_logits = last_logits;
 
-  const SpecConfig config{V, W, max_draft, max_new_tokens, eos_id, max_position};
+  SpecConfig config{V, W, max_draft, max_new_tokens, eos_id, max_position};
+  config.draft_prompt_window = static_cast<int>(std::max(0L, zeromoe::graphsettings::active_settings().tun.mtp_prompt_window.value));
   SpecStats stats;
   TimedDraft timed_draft(draft);
   const auto speculate_begin = std::chrono::steady_clock::now();

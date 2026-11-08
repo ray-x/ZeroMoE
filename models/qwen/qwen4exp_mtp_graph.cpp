@@ -428,7 +428,7 @@ std::shared_ptr<MtpGraphState> build(
     *p = position;
     for (int h = 0; h < heads; ++h) rows[h] = h * raw->kv_capacity + position;
     for (int i = 0; i < raw->kv_capacity; ++i)
-      mask[i] = ggml_fp32_to_fp16(i <= position ? 0.0f : -INFINITY);
+      mask[i] = ggml_fp32_to_fp16(i >= raw->window_start && i <= position ? 0.0f : -INFINITY);
     return {};
   };
   const double build_ms = std::chrono::duration<double, std::milli>(
