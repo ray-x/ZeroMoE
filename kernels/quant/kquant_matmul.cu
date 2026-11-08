@@ -603,6 +603,53 @@ extern "C" void launch_q4_K_matmul(float* y, const float* x, const void* w, int 
     else
         q4_K_kquant_matmul_kernel<<<dim3(O, S), 256>>>(y, x, (const block_q4_K_cu*)w, S, I, O);
 }
+// Multi-token (2 <= S <= 8) form of q5_K_kquant_matmul_kernel_lane8: one block per output row, each weight block is
+// dequantised once and applied to all S activation rows. Per token the products, the accumulation order and the
+// reduction tree are exactly those of the S = 1 kernel (blockIdx.y = token there), so results are bit-identical to S
+// separate calls while the weight stream and the dequantisation run once.
+__global__ void q5_K_kquant_matmul_kernel_lane8_mt(
+    float* __restrict__ y, const float* __restrict__ x, const block_q5_K_cu* __restrict__ W,
+    int S, int I, int O)
+{
+    int o = blockIdx.x, tid = threadIdx.x;
+    if (o >= O) return;
+    int bpr = I / 256;
+    const block_q5_K_cu* w_row = W + (size_t)o * bpr;
+    int warp_id = tid >> 5, lane = tid & 31;
+    float acc[8];
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
+    for (int b = warp_id; b < bpr; b += 8) {
+        float wv[8];
+        dequant_q5_K_lane8(&w_row[b], lane, wv);
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            if (t < S) {
+                const float* xp = x + (size_t)t * I + (size_t)b * 256 + lane * 8;
+                float4 x0 = *reinterpret_cast<const float4*>(xp);
+                float4 x1 = *reinterpret_cast<const float4*>(xp + 4);
+                acc[t] += wv[0]*x0.x + wv[1]*x0.y + wv[2]*x0.z + wv[3]*x0.w
+                        + wv[4]*x1.x + wv[5]*x1.y + wv[6]*x1.z + wv[7]*x1.w;
+            }
+        }
+    }
+    __shared__ float s_warp[8][8];
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        float a = acc[t];
+        #pragma unroll
+        for (int off = 16; off > 0; off /= 2) a += __shfl_down_sync(0xffffffff, a, off);
+        if (lane == 0) s_warp[t][warp_id] = a;
+    }
+    __syncthreads();
+    if (warp_id < S) {
+        float v = (lane < 8) ? s_warp[warp_id][lane] : 0.0f;
+        #pragma unroll
+        for (int off = 16; off > 0; off /= 2) v += __shfl_down_sync(0xffffffff, v, off);
+        if (lane == 0) y[(size_t)warp_id * O + o] = v;
+    }
+}
+
 // Returns false when the shape does not take the lane8 kernel (caller loops per group).
 extern "C" bool launch_q5_K_matmul_grouped(float* y, const float* x, const void* w,
                                            int groups, size_t group_stride_bytes, int I, int O) {
@@ -616,7 +663,9 @@ extern "C" void launch_q5_K_matmul(float* y, const float* x, const void* w, int 
     // Q5_K also takes the lane8 kernel for 4-7 blocks per row (DeepSeek attn_q_b,
     // I=1024: the per-element kernel ran 250 us/call at ~10% of memory bandwidth,
     // nsys 2026-11-07). Different reduction tree than the per-element kernel.
-    if (kquant_lane8_ok(I) || ((I / 256) >= 4 && (I % 4) == 0))
+    if (S > 1 && S <= 8 && (kquant_lane8_ok(I) || ((I / 256) >= 4 && (I % 4) == 0)))
+        q5_K_kquant_matmul_kernel_lane8_mt<<<O, 256>>>(y, x, (const block_q5_K_cu*)w, S, I, O);
+    else if (kquant_lane8_ok(I) || ((I / 256) >= 4 && (I % 4) == 0))
         q5_K_kquant_matmul_kernel_lane8<<<dim3(O, S), 256>>>(y, x, (const block_q5_K_cu*)w, S, I, O);
     else
         q5_K_kquant_matmul_kernel<<<dim3(O, S), 256>>>(y, x, (const block_q5_K_cu*)w, S, I, O);

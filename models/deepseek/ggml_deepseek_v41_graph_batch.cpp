@@ -552,6 +552,45 @@ void grouped_outproj_token(DecodeSite &s, const float *context, float *out, int 
   g.layer_attention_ms[(size_t)s.layer][2] += ms;
 }
 
+// Multi-token grouped output projection (A over groups, then B) in one device pass when the weights take the same
+// resident quantized path as the single-token fast path. Returns false to fall back to the per-token loop.
+bool grouped_outproj_batched(DecodeSite &s, const float *context, float *out) {
+  auto &g = *s.owner;
+  auto &e = *g.engine;
+  const auto &c = e.model_file.architecture_config;
+  const std::string p = "blk." + std::to_string(s.layer) + ".";
+  const int qh = g.qk_nope + g.qk_rope;
+  const int groups = std::max(1, c.o_group_count);
+  const int rank = c.o_lora_rank;
+  const int group_in = (g.H * qh) / groups;
+  if (rank <= 0 || group_in * groups != g.H * qh) return false;
+  const std::string wa_name = p + "attn_output_a.weight";
+  const std::string wb_name = p + "attn_output_b.weight";
+  auto wa_it = g.weights.find(wa_name);
+  auto wb_it = g.weights.find(wb_name);
+  const auto *wa_meta = resident(e, wa_name);
+  const auto *wb_meta = resident(e, wb_name);
+  if (wa_it == g.weights.end() || wb_it == g.weights.end() || !wa_meta || !wb_meta || !wa_meta->host_ptr) return false;
+  if (!(wa_it->second && wa_it->second->data && e.gpu && wa_meta->device_ptr == wa_it->second->data &&
+        (wa_it->second->type == GGML_TYPE_Q5_K || wa_it->second->type == GGML_TYPE_Q4_K ||
+         wa_it->second->type == GGML_TYPE_Q6_K) &&
+        wb_it->second && wb_it->second->data))
+    return false;
+  const auto t0 = std::chrono::steady_clock::now();
+  if (!e.gpu->grouped_output_proj_ab_host_n(
+          g.n, static_cast<GGUFType>(wa_it->second->type), wa_it->second->data,
+          ggml_row_size(wa_it->second->type, group_in) * (size_t)rank, groups, rank, group_in,
+          wb_meta->meta.type, wb_it->second->data, g.D, context, out))
+    return false;
+  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  for (int t = 0; t < g.n; ++t)
+    dsv41_trace::save("attn-out-projected", s.layer, g.pos + t, out + (size_t)t * g.D, g.D);
+  g.node_ms_total[kAttentionHost] += ms;
+  g.layer_attention_ms[(size_t)s.layer][0] += ms;
+  g.layer_attention_ms[(size_t)s.layer][2] += ms;
+  return true;
+}
+
 void grouped_outproj_node(ggml_tensor *dst, int ith, int, void *ud) {
   if (ith != 0) return;
   NodeTimer node_timer_(8);
@@ -561,6 +600,9 @@ void grouped_outproj_node(ggml_tensor *dst, int ith, int, void *ud) {
   if (!dst->src[0] || !dst->src[0]->data ||
       ggml_nelements(dst->src[0]) != (size_t)g.H * qh * g.n)
     throw std::runtime_error("DeepSeek-V4.1 grouped output projection shape is invalid");
+  if (g.n > 1 && dst->src[0]->nb[1] == (size_t)g.H * qh * sizeof(float) && dst->nb[1] == (size_t)g.D * sizeof(float) &&
+      grouped_outproj_batched(s, static_cast<const float *>(dst->src[0]->data), static_cast<float *>(dst->data)))
+    return;
   for (int t = 0; t < g.n; ++t)
     grouped_outproj_token(s,
         reinterpret_cast<const float *>(static_cast<const char *>(dst->src[0]->data) + (size_t)t * dst->src[0]->nb[1]),
