@@ -502,13 +502,14 @@ Every block is slower than plain decode even with a free draft (11.7 / 9.3 / 8.1
 
 **Change.** The compressed-layer attention chain no longer round-trips its context through the host. `models/base/rope.hpp` gained `rope_yarn_table` (the host rotation's cos/sin values, shared by the forward/inverse functions); `kernels/models/dsv41_head_attention.cu` gained `dsv41_rope_apply_kernel`; `CudaManager` gained `dsv41_head_attention_device` (head attention writes the context to `d_ha_out`, the inverse RoPE runs on the device with the host table, no D2H and no stream sync) and `grouped_output_proj_ab_device` (reads that device context, only the final output is copied back). `dsv41_attention_impl` has a device-context mode; the decode graph routes `compressed_context_node` through it and `grouped_outproj_node` through the device projection, gated on the exact out-projection fast-path conditions (Q5_K/Q4_K/Q6_K A, non-BF16 B, resident binding) so an unsupported layer falls back to the host path. A per-call invalidation prevents a stale device context after a skipped/failed layer. The device path is the default; `ZEROMOE_DSV41_DEVICE_CTX=0` restores the host path (A/B switch).
 
-**A/B (same 959-token prompt, 64 greedy tokens, 2 requests per run, 2 pairs, `build_mtp_results/2026-11-08-devctx-ab-v127/`).** Generated tokens 0/64 mismatches in both pairs; both response texts identical; `check_full_graph_moe_run.py --full-fit` PASS for off and on.
+**A/B (same 959-token prompt, 64 greedy tokens, 2 requests per run, 3 pairs, `build_mtp_results/2026-11-08-devctx-ab-v127/`).** Generated tokens 0/64 mismatches in every pair (and the default-on run also matches pair 1's baseline 0/64); all response texts identical; `check_full_graph_moe_run.py --full-fit` PASS for off and on.
 
 | pair | off decode tok/s (req1 / req2) | on decode tok/s (req1 / req2) | req2 gain |
 |---|---|---|---|
 | 1 | 12.69 / 13.33 | 13.33 / 14.11 | +5.9% |
 | 2 | 13.00 / 13.28 | 12.97 / 14.11 | +6.3% |
+| 3 (default-on, no env) | 11.40 / 12.87 | 13.42 / 13.99 | +8.7% |
 
-Request 1 includes one-time decode-graph setup (same noise pattern as v124); request 2 is the steady-state signal. The gain is consistent with removing the context D2H + H2D and one stream sync (~5-6 ms of the 76 ms token). Under host contention the A/B runs used `mem_guard_poll_ms=3000` (a transient PSI spike at 118.6 GB allocation otherwise blocked the load); the production profile keeps 500.
+Mean request-2 decode is 13.16 off vs 14.07 on (+6.9%). Request 1 includes one-time decode-graph setup (same noise pattern as v124); request 2 is the steady-state signal. The gain is consistent with removing the context D2H + H2D and one stream sync (~5-6 ms of the 76 ms token). Under host contention the A/B runs used `mem_guard_poll_ms=3000` (a transient PSI spike at 118.6 GB allocation otherwise blocked the load); the production profile keeps 500.
 
 **Provenance.** The A/B binary was the dirty snapshot of `27ffa46` plus this diff (manifest PASS, `dirty=True`, SHA-256 `002a73c2...`); the commit makes the tree clean and a clean rebuild follows. The measured on-path code is unchanged by the commit (only the env default flips).
