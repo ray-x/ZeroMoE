@@ -896,6 +896,7 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
                     ggml_backend_sched_early_cpu_supported() == 1);
         GGML_ASSERT(!g.layer_timing_enabled && g.early_ready.count(layer) == 0);
         early = std::make_unique<EarlyReadyLane>();
+        early->trace_layer = layer;
         GGML_ASSERT(early->prepare(g.cpu, g.device, g.D, c.topk,
                     gate_exps, up_exps, down_exps, tab.remap_cpu, tab.mask_cpu, g.S));
         if (early->resident_tables) {
