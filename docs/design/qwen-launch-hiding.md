@@ -110,3 +110,7 @@ Single-GPU Qwen now defaults `early_ready_skip_all_hot` on (bitwise identical lo
 `EarlyReadyLane::report_nonfinite_weights`: layer=-1 call=0, router weights and the whole input row non-finite (-inf), position 743. The plain remote lane (no whole layers, same binary,
 same worker) runs fine (45.90 short on a 1-rep 64-token check). The in-process whole-layers run is fine (45.9-46.1 / 44.8-45.3). Not diagnosed; suspects: the remote
 send/recv CPU nodes sharing a split with the early-lane marker on layers whose GPU 0 branch is nearly empty, or the first-layer lane inputs not being filled. Logs `_perf_runs/20261104/q2g/remote_full/`.
+
+Bisect of the whole-layers + remote worker crash (64-token, 1-rep checks, loopback): the full list and the list without layer 0 abort; `34` alone, `1,2,5,6,7,8` and `18,21,22` run
+(about 44.3-44.8 short / 41.1-41.5 mid in these short 1-rep runs); `10,11,12,13` aborts. So the trigger is within layers 10-13, not layer 0. Next step: bisect those four layers
+and compare their expert-slab sizes and quantization types with the passing layers.
