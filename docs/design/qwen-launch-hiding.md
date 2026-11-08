@@ -210,3 +210,5 @@ Same ABBA on prompts the survey covers badly (`bench/prompts/mtp_suite/p_story.t
 | story | 25.10, 26.69 | 41.95, 43.77 | +66% |
 | math | 30.52, 32.03 | 42.73, 44.93 | +40% |
 With the repetitive 16K filler prompt promotion cost about 3%. The `expert_promotion = auto` default (on only with graph-native MTP) therefore leaves 40-66% on the table for plain decode on ordinary prompts; the worst case seen for enabling it is about -3%. Changing the default is the config owner's call; not changed here.
+
+The other four suite prompts, same ABBA (plain decode, 128 tokens, load 3-6 from a peer compile; two runs per arm, run-to-run spread up to 8%), average decode tok/s off -> on: leetcode 47.3 -> 46.3 (-2%), code review 53.4 -> 52.2 (-2%), B-tree 47.9 -> 49.6 (+4%), palindrome 51.4 -> 51.3 (0%). All inside the noise. Across all six suite prompts plus the 16K filler: story +66%, math +40%, the four code prompts about 0 (+-4%), repetitive 16K filler -3%.
