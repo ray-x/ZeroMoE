@@ -203,3 +203,10 @@ UD-Q2_0, RTX 3090, 15,639-token Speedy-style prompt (repetitive synthetic Python
 | 3 | on | 802 | 32.25 |
 | 4 | off | 802 | 33.20 |
 Promotion costs about 3% here (default `auto` leaves it off without MTP). This prompt is the worst case for it: repetitive filler routes into a narrow set the survey already covers, so swaps (cap 12/token, burst +20 for 40 tokens) buy nothing and cost PCIe copies. It says nothing about prompts the survey covers badly (earlier MTP matrix: +4% leetcode to +104% story). Hit rates were not measured; the pool size (12,000 vs Speedy's 12,355) is not the difference.
+
+Same ABBA on prompts the survey covers badly (`bench/prompts/mtp_suite/p_story.txt`, `p_math.txt`; plain decode, 128 generated tokens, 2048 context, 12,000-expert static set, warmup request first, load 4-5 from a peer compile), promotion off / on / on / off:
+| prompt | off | on | change |
+|---|---:|---:|---:|
+| story | 25.10, 26.69 | 41.95, 43.77 | +66% |
+| math | 30.52, 32.03 | 42.73, 44.93 | +40% |
+With the repetitive 16K filler prompt promotion cost about 3%. The `expert_promotion = auto` default (on only with graph-native MTP) therefore leaves 40-66% on the table for plain decode on ordinary prompts; the worst case seen for enabling it is about -3%. Changing the default is the config owner's call; not changed here.
