@@ -107,7 +107,10 @@ bool env_adaptive_completion_policy_enabled() {
 int env_decode_kv_capacity(int max_t, int required) {
   const long requested = zeromoe::graphsettings::active_settings().tun.decode_kv_capacity.value;
   const int clamped = requested > 0 ? static_cast<int>(std::min<long>(requested, max_t)) : 2048;
-  return std::min(max_t, std::max(required, clamped));
+  // Headroom when the prompt already exceeds the floor: sizing to exactly `required` rebuilt the whole decode graph (~2.4 s) on
+  // every generated token after a long prefill (15.6K-token prompt: 0.29 tok/s).
+  constexpr int kGrowthHeadroom = 1024;
+  return std::min(max_t, std::max(required + kGrowthHeadroom, clamped));
 }
 
 // Host-node mode runs the CPU MoE inside a CUDA host callback, so a CUDA driver thread
