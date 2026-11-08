@@ -149,3 +149,14 @@ Open: (1) shrink the hot set automatically when KV + workspace do not fit; (2) l
 
 Plain decode on the same prompts: 33.3 and 25.4 tok/s. MTP is far slower here because the draft catch-up in `models/graph/mtp_speculation.hpp` (the loop "Catch the draft up on the prompt") runs one S=1 draft step per prompt token after prefill: `draft_steps` = 15,782 and 32,053, about 1.6 ms each, 25 s and 52 s of the 28.9 s and 61.8 s decode wall. The bench harness also marks both requests `invalid` (prompt_tokens 0) although they complete, so its table shows no rate; the numbers above come from the engine's REQUEST-DECODE-WALL and MTP-GRAPH lines.
 Fix direction: prefill the draft block in one batched pass over the prompt (same builder as the target's prefill graph for layer 48, input = the target's per-token pre-head residuals already in `prompt.wide`), or run it chunked alongside the target prefill (`graph_mtp_prefill_overlap`, currently off). Cursor contract (`mtp_graph_contract.hpp`) requires contiguous positions from 0, so skipping the prompt prefix is not a one-line change.
+
+### Long-context fixes and MTP results (2026-11-09)
+Commits on `qwen-launch-hiding`: KV headroom (no per-token graph rebuild after a long prefill), `graph_mtp_prompt_window` (draft catches up on the last 2,048 prompt tokens only; acceptance 72.5% vs 71.7%, draft steps 2,190 vs 15,782 at 16K), decode admission shrinks the hot set instead of declining (drops the lowest-ranked experts from the largest layers; keeps the scheduler floor + 0.5 GiB, plus 3 GiB for the MTP draft head when MTP is on), MTP records per-token step times and TTFT so the bench table counts those requests as valid.
+
+Qwen3.8-Flash-Next UD-Q2_0, RTX 3090 only, MTP config (3 draft tokens, `expert_promotion` on), configured hot set 12,000 experts, 128 generated tokens, Speedy-style cold prompts (`bench/make_speedy_prompt.py`), one process, three requests in a row, quiet host:
+| prompt tokens | prefill tok/s | MTP decode tok/s (peak) | plain decode (earlier, 10,000 hot) | hot set dropped |
+|---:|---:|---:|---:|---:|
+| 31,911 | 739 | 35.2 (45.0) | 25.4 | 3,030 |
+| 15,639 | 806 | 39.0 (50.7) | 33.3 | 2,528 |
+| 15,641 (second 16K) | 805 | 34.7 (42.8) | 33.3 | 2,528 |
+MTP is 1.4x plain at 32K and 1.0-1.2x at 16K; the 16K gain is small because trimming 2.5K experts (3 GiB for the draft head) moves work to the CPU lane. Speedy (one 3080, 32C/8ch): prefill 2,050-2,280, decode ~150 with MTP. Open: the draft-head reserve is applied even when the draft is already resident; prefill workspace per token (2.7 MiB) caps chunks near 5.7K tokens; full batched draft catch-up not built (the window already removes most of the cost).
