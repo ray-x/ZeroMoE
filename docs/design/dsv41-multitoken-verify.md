@@ -101,3 +101,16 @@ Open items:
 2. State inventory and checkpoint/restore for the non-positional pieces (needed for rollback regardless).
 3. Corner case: `DeepSeek cache graph cannot stage a same-layer dummy on GPU 0 at layer 25: no stageable pinned DDR dummy expert` (verify mode needs a real same-layer placeholder expert for masked routes when S > 1, since the negative-id skip only covers S = 1; with no staging and no spilled expert on that layer there is none to use).
 4. Performance of the n-token pass has not been measured yet (the self-test run is not a timing run).
+
+## Step 3 result (v116, 2026-11-08): teacher-forced 4-token lookahead vs sequential decode
+
+Setup: run A = sequential decode with `ZEROMOE_GENERATED_TOKEN_FILE` and logits dump; run B = 4-token lookahead (`ZEROMOE_TEACHER_FORCE_TOKEN_FILE`, `ZEROMOE_DSV41_BATCH_LOOKAHEAD=4`), same prompt, two requests, 126 compared steps. Fixes since v115: per-token SWA and engram calls, and one indexer top-k selection per token (the engine's shared `dsv41_candidate_positions` slot was overwritten between tokens; commit `b3d41fd`).
+
+| run | argmax match | cosine mean | cosine min |
+|---|---|---|---|
+| B (before the indexer fix) | 112/126 | 0.991 | - |
+| B7 (after) | 126/126 | 0.9972 | 0.885 |
+
+Per block slot: slots 2 and 3 average 0.9993-0.9995; slots 0 and 1 average 0.994-0.996. Only positions 976 (cos 0.885 / 0.916) and 988 (0.960 / 0.966) are far off, in both requests; the next worst step is 0.992. Top-1 margins at those steps are 3.4 and 10.6 logits, so the token is unchanged. Working hypothesis (unproven): a near-tied routed expert flips at those positions because the verify-mode CPU lane rounds differently from the GPU path. Next: route-ID logging at positions 976 and 988.
+
+Cost: the 4-token pass takes 235-314 ms (running mean 256 ms over 32 passes) against 77 ms for a single decode step, i.e. T(4)/T(1) ~ 3.3 in this lookahead configuration, which is too high for a speculation gain; the earlier simulation assumed far cheaper extra tokens (8-21 ms on natural text). The pass time has to come down (fewer CPU-lane misses, shared expert staging across tokens) before speculation pays. No engine speedup has been measured.
