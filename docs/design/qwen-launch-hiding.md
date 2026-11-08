@@ -119,3 +119,8 @@ Per-layer bisect of the whole-layers + remote worker abort (64-token, 1 rep, loo
 this rerun's files are in the session scratchpad): layers 10 and 11 run (short 43.93 / 45.34, mid 39.62 / 41.88 tok/s); layers 12 and 13 each abort with the same
 non-finite lane input (layer=-1, call=0, position 743, the mid prompt's first decode step); the short prompt does not crash. Earlier: 34, 1-8, 18/21/22 run; so the abort is tied to layers 12 and
 13 (and the mid-prompt first decode), not to layer count. Open.
+
+### Layer 12/13 abort: narrowed (2026-11-08, RTX 3090 + RTX 5060 Ti, UD-Q2_0)
+- In-process whole layer 12 on the 5060 Ti (no remote worker) runs clean: short 44.22, mid 38.83 tok/s.
+- `expert_worker --selftest` passes for layers 11, 12, 13 (rel RMS 0), so the worker's expert math is not the cause.
+- The abort needs the remote lane plus a whole layer 12 or 13: the lane input at the mid prompt's first decode step is entirely non-finite (all 2560 values, finite range [0,0]), which looks like a tensor read before it is written (send/recv node ordering against the whole-layer GPU1 split), not a numerical overflow. Next step: dump the send node's input and its scheduler split order for layer 12.
