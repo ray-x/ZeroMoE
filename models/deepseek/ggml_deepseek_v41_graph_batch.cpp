@@ -99,6 +99,18 @@ bool v41_grouped_outproj_gpu_enabled() {
   return enabled;
 }
 
+// Temporary developer profiling (remove with the other batch-unit tooling): host time spent inside each
+// custom node, summed per pass and printed by the lookahead driver.
+struct NodeTimer {
+  static inline double ms[11] = {};
+  int idx;
+  std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+  explicit NodeTimer(int i) : idx(i) {}
+  ~NodeTimer() {
+    ms[idx] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  }
+};
+
 void mark_trace(DecodeGraph &g, const char *label, int layer,
                 ggml_tensor *value) {
   if (!value) return;
@@ -145,6 +157,7 @@ ggml_tensor *weight(DecodeGraph &g, const std::string &name) {
 void engram_node(ggml_tensor *dst, const ggml_tensor *a, int ith, int,
                   void *ud) {
   if (ith != 0) return;
+  NodeTimer node_timer_(0);
   const auto t0 = std::chrono::steady_clock::now();
   auto &s = *static_cast<DecodeSite *>(ud);
   auto &g = *s.owner;
@@ -164,6 +177,7 @@ void engram_node(ggml_tensor *dst, const ggml_tensor *a, int ith, int,
 
 void hc_pre_node(ggml_tensor *dst, int ith, int, void *ud) {
   if (ith != 0) return;
+  NodeTimer node_timer_(1);
   const auto t0 = std::chrono::steady_clock::now();
   auto &s = *static_cast<DecodeHcSite *>(ud);
   auto &g = *s.owner;
@@ -250,6 +264,7 @@ void prefetch_next_layer(DecodeGraph &g, int layer, const float *hidden) {
 
 void hc_post_node(ggml_tensor *dst, int ith, int, void *ud) {
   if (ith != 0) return;
+  NodeTimer node_timer_(2);
   const auto t0 = std::chrono::steady_clock::now();
   auto &s = *static_cast<DecodeHcSite *>(ud);
   auto &g = *s.owner;
@@ -291,6 +306,7 @@ void hc_post_node(ggml_tensor *dst, int ith, int, void *ud) {
 
 void final_collapse_node(ggml_tensor *dst, int ith, int, void *ud) {
   if (ith != 0) return;
+  NodeTimer node_timer_(3);
   const auto t0 = std::chrono::steady_clock::now();
   auto &g = *static_cast<DecodeGraph *>(ud);
   auto &e = *g.engine;
@@ -317,6 +333,7 @@ void final_collapse_node(ggml_tensor *dst, int ith, int, void *ud) {
 // node in the scheduler graph and borrow the same persistent dense weights.
 void logits_node(ggml_tensor *dst, int ith, int, void *ud) {
   if (ith != 0) return;
+  NodeTimer node_timer_(4);
   const auto t0 = std::chrono::steady_clock::now();
   auto &g = *static_cast<DecodeGraph *>(ud);
   auto &e = *g.engine;
@@ -338,6 +355,7 @@ void logits_node(ggml_tensor *dst, int ith, int, void *ud) {
 void swa_node(ggml_tensor *dst, const ggml_tensor *a, int ith, int,
                void *ud) {
   if (ith != 0) return;
+  NodeTimer node_timer_(5);
   auto &s = *static_cast<DecodeSite *>(ud);
   auto &g = *s.owner;
   dsv41_trace::save("attn-input", s.layer, g.pos,
@@ -384,6 +402,7 @@ void compressed_token(DecodeSite &s, const float *in, const float *query, const 
 
 void compressed_node(ggml_tensor *dst, int ith, int, void *ud) {
   if (ith != 0) return;
+  NodeTimer node_timer_(6);
   const ggml_tensor *query = dst->src[0];
   const ggml_tensor *kv = dst->src[1];
   const ggml_tensor *norm_ql = dst->src[2];
@@ -414,6 +433,7 @@ void compressed_context_token(DecodeSite &s, const float *in, const float *query
 
 void compressed_context_node(ggml_tensor *dst, int ith, int, void *ud) {
   if (ith != 0) return;
+  NodeTimer node_timer_(7);
   const ggml_tensor *query = dst->src[0];
   const ggml_tensor *kv = dst->src[1];
   const ggml_tensor *norm_ql = dst->src[2];
@@ -534,6 +554,7 @@ void grouped_outproj_token(DecodeSite &s, const float *context, float *out, int 
 
 void grouped_outproj_node(ggml_tensor *dst, int ith, int, void *ud) {
   if (ith != 0) return;
+  NodeTimer node_timer_(8);
   auto &s = *static_cast<DecodeSite *>(ud);
   auto &g = *s.owner;
   const int qh = g.qk_nope + g.qk_rope;
@@ -614,6 +635,7 @@ void qkv_source_token(DecodeSite &s, const float *input, float *out, int pos) {
 
 void qkv_source_node(ggml_tensor *dst, int ith, int, void *ud) {
   if (ith != 0) return;
+  NodeTimer node_timer_(9);
   auto &s = *static_cast<DecodeSite *>(ud);
   auto &g = *s.owner;
   const auto *in = static_cast<const float *>(dst->src[0]->data);
@@ -626,6 +648,7 @@ void qkv_source_node(ggml_tensor *dst, int ith, int, void *ud) {
 void moe_node(ggml_tensor *dst, const ggml_tensor *a, int ith, int,
                void *ud) {
   if (ith != 0) return;
+  NodeTimer node_timer_(10);
   auto &s = *static_cast<DecodeSite *>(ud);
   auto &g = *s.owner;
   // No model_tensor(), mmap(), expert_source(), malloc(), or weight copy
@@ -1205,10 +1228,16 @@ bool lookahead_step(StreamingEngine &e, float *hidden, int pos, const int *ids, 
   }
   hc_expand_embedding(e, emb.data(), L, D);
   if (!deepseek_v41_batch_decode_prepare_n(e, L, pos, tokens.data())) return false;
+  std::fill(std::begin(NodeTimer::ms), std::end(NodeTimer::ms), 0.0);
   const auto t0 = std::chrono::steady_clock::now();
   if (!deepseek_v41_batch_decode_run_n(e, L, hid.data(), pos, tokens.data(), out.data(), vocab)) return false;
   const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   look_batch_ms += ms; ++look_batches;
+  if (look_batches <= 3 || look_batches % 8 == 0)
+    LOG_INFO("[BATCH-NODES] L=%d engram=%.1f hc_pre=%.1f hc_post=%.1f final=%.1f logits=%.1f swa=%.1f comp=%.1f "
+             "comp_ctx=%.1f outproj=%.1f qkv=%.1f moe=%.1f total_pass=%.1f\n", L, NodeTimer::ms[0], NodeTimer::ms[1],
+             NodeTimer::ms[2], NodeTimer::ms[3], NodeTimer::ms[4], NodeTimer::ms[5], NodeTimer::ms[6],
+             NodeTimer::ms[7], NodeTimer::ms[8], NodeTimer::ms[9], NodeTimer::ms[10], ms);
   if (look_batches <= 3 || look_batches % 8 == 0)
     LOG_INFO("[BATCH-LOOKAHEAD] L=%d pos=%d pass_ms=%.2f (running mean %.2f over %d passes)\n", L, pos, ms,
              look_batch_ms / look_batches, look_batches);
