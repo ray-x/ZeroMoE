@@ -59,3 +59,19 @@ Decision rule: stop at milestone 2 if loopback is below ~90% of one 3090, since 
 - Serialised worst case: 40 expert layers x ~0.1 ms = ~4 ms/token; hidden behind the master's per-layer work (~0.4 ms) it is ~0.
   So on loopback the lane is cheap enough to try; a real 1 GbE link adds ~0.3-0.4 ms per layer and is the open question.
 Next: the master-side CPU node (send routes at router time, join at the layer add) and the end-to-end teacher-forced run.
+
+## Milestone 2 result: end-to-end remote expert lane on loopback (2026-11-08)
+Master = zeromoe (RTX 3090 only visible, `CUDA_VISIBLE_DEVICES=0`), UD-Q2_0, global pool 12,000 + `graph_gpu1_hot_gib = 11.5`, min layer 24;
+the 6,337 experts of that second pool (layers 24-47, 8.96 GiB) are served by `expert_worker` on the RTX 5060 Ti (separate process,
+TCP 127.0.0.1) through the CPU custom node in `models/qwen/remote_expert_lane.cpp` (env `ZEROMOE_REMOTE_EXPERTS`,
+`ZEROMOE_REMOTE_EXPERT_SET`; experimental). Native sm_86+sm_120a ggml. Decode tok/s, 3 reps, 128 tokens:
+
+| config | short | mid |
+|---|---|---|
+| one RTX 3090 | 45.61 / 45.67 | 42.96 / 43.75 |
+| in-process two-GPU (per-expert) | 45.32 / 45.40 | 43.49 / 43.51 |
+| two processes, remote expert lane (loopback) | **45.44** | **43.57** |
+
+13,818 remote calls, mean master wait 109.6 us per call. Level with a single 3090 while half of the second pool's compute and
+8.96 GiB of VRAM sit in another process. Not yet done: teacher-forced parity vs the in-process path, repeat run, real network.
+Logs: `_perf_runs/20261104/q2g/remote/`.
