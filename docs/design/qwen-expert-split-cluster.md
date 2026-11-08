@@ -104,3 +104,11 @@ Overlap hides only the local GPU branch (~0.1 ms) behind the round trip; the nex
 rest of the round trip stays on the critical path and throughput does not move. The loss on a slow link is a per-layer latency
 (2 x one-way + worker compute) x ~24 remote layers, which only a lower latency link, fewer remote layers (`graph_gpu1_min_layer`),
 or batching across layers (speculative / MTP windows) can reduce. Kept as the default because it never lost more than noise.
+
+## Config keys (2026-11-08)
+`graph_remote_experts = "host:port"` (worker endpoint) and `graph_remote_expert_set = "<path>"` (written at planning; pass to
+`expert_worker --set-file`) replace the experimental env switches; the overlapped send/recv is the only form. Run through the
+keys, loopback, 3 reps x 128 tokens: 45.35 short (44.96-45.40), 43.19 mid (42.94-43.23), 13,789 calls, mean recv wait 39 us.
+`ZEROMOE_REMOTE_SIM` stays as a test shim (never a performance result). Setup for two hosts: start the master with the keys set,
+copy `set.txt` to the worker host, run `expert_worker --model <dir> --device 0 --layers 0:48 --set-file set.txt --listen 0.0.0.0:PORT`,
+set `graph_remote_experts` to that address. The real two-host measurement has not been made (no second GPU host available here).

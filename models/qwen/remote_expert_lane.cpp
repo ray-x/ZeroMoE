@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 
+#include "graph_settings_global.hpp"
 #include "cluster_link.hpp"
 #include "cluster_protocol.hpp"
 #include "tcp_socket.hpp"
@@ -28,11 +29,11 @@ struct Client {
   bool connect() {
     std::string host, err;
     std::uint16_t port = 0;
-    const char *ep = std::getenv("ZEROMOE_REMOTE_EXPERTS");
-    if (!ep || !parse_endpoint(ep, host, port)) return false;
+    const std::string ep = zeromoe::graphsettings::active_settings().tun.remote_experts.value;
+    if (ep.empty() || !parse_endpoint(ep, host, port)) return false;
     TcpSocket sock;
     if (tcp_connect(host, port, sock, Clock::now() + std::chrono::seconds(900), &err) != Status::Ok) {
-      std::fprintf(stderr, "[REMOTE-EXPERTS] connect %s failed: %s\n", ep, err.c_str());
+      std::fprintf(stderr, "[REMOTE-EXPERTS] connect %s failed: %s\n", ep.c_str(), err.c_str());
       return false;
     }
     link = std::make_unique<ClusterLink>(std::move(sock));
@@ -171,7 +172,7 @@ void run_recv(ggml_tensor *dst, int ith, int, void *user) {
 
 }  // namespace
 
-bool overlap() { const char *e = std::getenv("ZEROMOE_REMOTE_OVERLAP"); return !(e && e[0] == '0'); }
+bool overlap() { return true; }
 
 ggml_tensor *build_send(ggml_context *ctx, ggml_tensor *x, ggml_tensor *ids, ggml_tensor *w, ggml_tensor *mask, int layer) {
   static std::vector<std::unique_ptr<Layer>> owners;
@@ -187,10 +188,9 @@ ggml_tensor *build_recv(ggml_context *ctx, ggml_tensor *x, ggml_tensor *ticket, 
   return ggml_custom_4d(ctx, GGML_TYPE_F32, x->ne[0], topk, 1, 1, args, 2, run_recv, 1, owners.back().get());
 }
 
-bool enabled() { return std::getenv("ZEROMOE_REMOTE_EXPERTS") != nullptr; }
+bool enabled() { return !zeromoe::graphsettings::active_settings().tun.remote_experts.value.empty(); }
 std::string set_file_path() {
-  const char *p = std::getenv("ZEROMOE_REMOTE_EXPERT_SET");
-  return p ? p : "";
+  return zeromoe::graphsettings::active_settings().tun.remote_expert_set.value;
 }
 
 ggml_tensor *build(ggml_context *ctx, ggml_tensor *x, ggml_tensor *ids, ggml_tensor *w, ggml_tensor *mask, int layer) {

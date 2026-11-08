@@ -195,7 +195,7 @@ void qwen4exp_bind_second_gpu(FullGraph &g) {
   g.remote_gpu1 = false;
   if (qwen4exp_remote::enabled() && tun.gpu1_hot_gib.value > 0.0 && block <= 0) {
     g.remote_gpu1 = true;
-    LOG_INFO("[GGML-QWEN-FULL] GPU 1 pool is served by a remote expert worker (%s)\n", std::getenv("ZEROMOE_REMOTE_EXPERTS"));
+    LOG_INFO("[GGML-QWEN-FULL] GPU 1 pool is served by a remote expert worker (%s)\n", tun.remote_experts.value.c_str());
     return;
   }
   if (tun.gpu1_hot_gib.value <= 0.0 && block <= 0) return;

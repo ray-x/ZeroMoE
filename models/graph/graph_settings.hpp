@@ -134,6 +134,8 @@ struct GraphSettings {
   Resolved<double> prefill_split;
   Resolved<long> prefill_ahead;
   Resolved<double> gpu1_hot_gib;
+  Resolved<std::string> remote_experts;     // Qwen: host:port of an expert_worker serving the gpu1 pool (empty = off)
+  Resolved<std::string> remote_expert_set;  // Qwen: file the planned remote expert set is written to for the worker
   Resolved<double> graph_pin_gb;
   Resolved<double> graph_resident_gb;
   Resolved<long> gpu_assist2_slots;
@@ -534,6 +536,10 @@ inline const std::vector<Field<std::string>> &text_fields() {
        kClaimAll, {}, true},
       {"hc_compare_dump", ZEROMOE_SETTINGS_REF(diag.hc_compare_dump), std::string(), Parse::Text,
        kClaimAll, {}, true},
+      {"remote_experts", ZEROMOE_SETTINGS_REF(tun.remote_experts), std::string(), Parse::Text,
+       claims_for(Family::Qwen), {}, false},
+      {"remote_expert_set", ZEROMOE_SETTINGS_REF(tun.remote_expert_set), std::string(), Parse::Text,
+       claims_for(Family::Qwen), {}, false},
       {"early_ready_stage_layer", ZEROMOE_SETTINGS_REF(tun.early_ready_stage_layer), std::string(), Parse::Text,
        claims_for(Family::Qwen), {}, false},
       {"early_ready_ridge", ZEROMOE_SETTINGS_REF(tun.early_ready_ridge), std::string(), Parse::Text,
@@ -661,6 +667,8 @@ inline const char *meaning(const std::string &name) {
       {"early_ready_all_split", "Qwen early-ready all-split (default on)."},
       {"early_ready_predict", "Qwen early-ready predict (default off)."},
       {"early_ready_predict_layer", "Qwen early-ready predict layer (-1 = all)."},
+      {"remote_experts", "Qwen: host:port of an expert_worker that serves the graph_gpu1_hot_gib pool (empty = local)."},
+      {"remote_expert_set", "Qwen: path the planned remote expert set is written to (pass it to expert_worker --set-file)."},
       {"early_ready_stage_layer", "Qwen early-ready stage layer (empty disables; 'all' or layer number)."},
       {"early_ready_ridge", "Qwen early-ready ridge table path (empty disables)."},
       {"early_ready_ridge", "Qwen early-ready ridge table path (empty disables)."},
