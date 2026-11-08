@@ -104,3 +104,9 @@ of K, overfilled the 3090 arena and failed graph build; fixed.) UD-Q2_0, RTX 309
 About +3.5-4% on mid vs one 3090, +2-3% vs the base two-GPU; short is level to +0.5%. Teacher-forced vs the single 3090: top-1 45/48 (93.75%), mean KL 0.00076 (the
 base two-GPU path: 95.8%, 0.0007). Config: `configs/bench/qwen38_ud_q2_0_two_gpu_whole_layers.toml`. `skip_all_hot` stays off for two GPUs (41-42 tok/s with it).
 Single-GPU Qwen now defaults `early_ready_skip_all_hot` on (bitwise identical logits; +1%); an explicit setting always wins.
+
+## Whole layers served by the remote expert worker (2026-11-08): crashes, open bug
+`graph_gpu1_whole_layers` (15 flat layers) combined with `graph_remote_experts` (worker on the 5060 Ti, loopback) aborts on the first decode step:
+`EarlyReadyLane::report_nonfinite_weights`: layer=-1 call=0, router weights and the whole input row non-finite (-inf), position 743. The plain remote lane (no whole layers, same binary,
+same worker) runs fine (45.90 short on a 1-rep 64-token check). The in-process whole-layers run is fine (45.9-46.1 / 44.8-45.3). Not diagnosed; suspects: the remote
+send/recv CPU nodes sharing a split with the early-lane marker on layers whose GPU 0 branch is nearly empty, or the first-layer lane inputs not being filled. Logs `_perf_runs/20261104/q2g/remote_full/`.
