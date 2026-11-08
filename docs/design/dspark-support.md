@@ -129,3 +129,23 @@ Run `build_mtp_results/2026-11-08-verify-cost-v112` (binary source 47ca981, conf
 Consequence: a 5-token verify through the prefill graph costs about 0.8-1.0 s, roughly 10-13 plain decode steps, against 2.7 tokens committed per step. Speculation through that path would be several times slower than plain decode. The verifier has to be a decode-graph pass with S = 5 (resident pins and the CPU lane for misses), not the prefill path.
 
 Back-of-envelope for that pass (not measured): decode routes miss about 4.8% of the time (22% of layer-steps see a miss, about 30 ms per token in the v63 profile). A 5-token block touches up to 30 routes per layer, so about 1.4 expected misses per layer instead of 0.3; at about 2.2 ms per CPU-lane expert that adds roughly 100 ms per step, putting an S = 5 step near 180 ms. At 2.73 committed tokens per step that is 1.17x plain decode before the draft's own cost (about 40 ms per round on a free GPU in the offline study at 0.04 s per step is not representative; the engine draft would need the pins it displaces). With confidence-gated verification (vllm adaptive verification; confidence >= 0.7 keeps about a third of the slots at 80% match) the verified block shrinks and the miss cost with it, but fewer tokens commit. Expected best case is therefore in the 10-25% range, not the 2.7x the acceptance table suggests, and it depends on a batched decode pass with state rollback that does not exist yet.
+
+## T(5)/T(1) from recorded routes (2026-11-08): speculation breaks even at best
+
+Method (`tools/dspark_study/verify_cost_model.py`): replay the 126 recorded decode steps of the v76 route log against a resident set of the 3,566 hottest (layer, expert) pairs of the decode usage file. That set reproduces the measured miss behaviour (4.5% of routes and 23% of layer-steps miss, against the measured 4.8% and 22%). CPU-lane work scales with distinct missed experts, so count them for a 5-token block against one token.
+
+Result: 10.9 missed experts per token (9.0 layers with a miss). Consecutive tokens miss different experts: deduplication inside a block saves only 1-2%, so a block of 2/3/4/5/6 tokens has 1.96/2.88/3.81/4.75/5.68 times the misses of one token (27 of 40 layers see a miss at block 5, against 9 at one token).
+
+Model: T(1) = 77 ms = 59 ms base + 18 ms miss share (the v63 profile put misses at about 24% of a token). T(5) = 59 b + 18 r c, with r = 4.75, b the growth of the non-miss base for five tokens, c the per-expert multi-token cost:
+
+| b | c | T(5) | T(5)/T(1) |
+|---|---|---|---|
+| 1.0 | 1.0 | 144 ms | 1.88 |
+| 1.3 | 1.0 | 162 ms | 2.11 |
+| 1.3 | 1.3 | 188 ms | 2.44 |
+| 1.6 | 1.3 | 205 ms | 2.67 |
+| 2.0 | 1.3 | 229 ms | 2.97 |
+
+Against 2.73 tokens committed per cycle (Lucebox, offline acceptance), and a draft round of about 40 ms (the torch study ran 0.04 s per step on a free 3090), a cycle costs 184-270 ms for 2.73 tokens: 10.1-14.8 tok/s against 13.0 plain, i.e. -22% to +14%, central estimate about 0%. Two things make it worse than this table: the draft needs about 4.9 GB (about 400 resident slots, which raises the miss rate from 4.5% to about 6.6% and the miss share by about 45%), and a rejection (about 85% of cycles at 1.73 mean accepted of 5) needs either per-token state snapshots or a replay pass of about T(2.7).
+
+Verdict: on this placement the verify pass is dominated by CPU-lane expert misses that do not deduplicate, the same shape as the Qwen4Exp CPU-resident recipe in `docs/design/mtp-graph-generic.md`. Do not build the S=5 decode graph and the speculation loop unless the miss rate falls first (more VRAM, or a hotter pin set) or the experts the draft needs fit without displacing pins. This is a model on recorded routes, not a measurement of an S=5 pass; the unknowns are b and c, and the open question of whether V4.1's cross-token HC carry (`hc_pending_pre_mix`, seeded e0 in prefill but carried between decode steps) allows a parallel S>1 decode pass to match sequential decode at all.
