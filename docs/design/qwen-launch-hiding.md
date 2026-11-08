@@ -140,3 +140,12 @@ Method aligned with Speedy's `bench/speedbench.py`: cold, unique synthetic-Pytho
 
 Speedy (one RTX 3080 10 GB, MTP on, Threadripper PRO 32C/8ch): Q2_0 prefill 2,047 (16K) / 2,283 (32K), decode ~150. Gaps: prefill 2.5-3x (a one-pass 15.6K batch needs ~45 GiB of workspace, so the engine falls back to chunks of 4-6K tokens after releasing the hot arena; Speedy uses up to 8K), decode 4.5x here only because this run is plain decode, not MTP.
 Open: (1) shrink the hot set automatically when KV + workspace do not fit; (2) larger prefill chunks / expert streaming overlap; (3) the same long-prompt matrix with the MTP config.
+
+### MTP at long context (same prompts, `configs/bench/qwen38-flash-q2_0-mtp.toml` with UD-Q2_0, 3 draft tokens, hot set 10,000, 128 generated)
+| prompt tokens | prefill tok/s | decode wall tok/s (includes draft catch-up) | draft acceptance |
+|---:|---:|---:|---:|
+| 15,639 | 794 | 4.43 | 71.7% (86/120) |
+| 31,911 | 742 | 2.07 | 71.7% |
+
+Plain decode on the same prompts: 33.3 and 25.4 tok/s. MTP is far slower here because the draft catch-up in `models/graph/mtp_speculation.hpp` (the loop "Catch the draft up on the prompt") runs one S=1 draft step per prompt token after prefill: `draft_steps` = 15,782 and 32,053, about 1.6 ms each, 25 s and 52 s of the 28.9 s and 61.8 s decode wall. The bench harness also marks both requests `invalid` (prompt_tokens 0) although they complete, so its table shows no rate; the numbers above come from the engine's REQUEST-DECODE-WALL and MTP-GRAPH lines.
+Fix direction: prefill the draft block in one batched pass over the prompt (same builder as the target's prefill graph for layer 48, input = the target's per-token pre-head residuals already in `prompt.wide`), or run it chunked alongside the target prefill (`graph_mtp_prefill_overlap`, currently off). Cursor contract (`mtp_graph_contract.hpp`) requires contiguous positions from 0, so skipping the prompt prefix is not a one-line change.
