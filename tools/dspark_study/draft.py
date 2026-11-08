@@ -94,6 +94,8 @@ class Draft:
         self.clamp = float(f("swiglu_clamp_exp")[0])
         self.clamp_sh = float(f("swiglu_clamp_shexp")[0])
         self.mask_id = int(kv["tokenizer.ggml.mask_token_id"].contents())
+        self.dsv41 = "dflash.dsv41_semantics" in kv and bool(kv["dflash.dsv41_semantics"].contents())
+        print("draft dsv41_semantics:", self.dsv41, flush=True)
         T = {t.name: t for t in r.tensors}
         self.T = T
         g = lambda n: load_tensor(T[n], device)  # noqa: E731
@@ -188,14 +190,17 @@ class Draft:
         T = cur.shape[0]
         qr = rms(cur @ L["attn_q_a"].T, None, self.eps) * L["attn_q_a_norm"]
         q = (qr @ L["attn_q_b"].T).reshape(T, self.H, self.hd)
-        q = rope(rms(q, None, self.eps), pos, self.base, self.rot)
+        # V4.1 draft graph (llama.cpp dflash.cpp graph_dsv41): "single-pass mHC, no per-head q norm".
+        q = rope(q if self.dsv41 else rms(q, None, self.eps), pos, self.base, self.rot)
         kv = rope(rms(cur @ L["attn_kv"].T, None, self.eps) * L["attn_kv_a_norm"], pos, self.base, self.rot)
         keys = torch.cat([ik, kv], dim=0)                    # [N+T, 512]
         kpos = torch.cat([ipos, pos], dim=0)
         sc = torch.einsum("thd,nd->thn", q, keys) / math.sqrt(self.hd)
         # DFlash drafts the noise block with NON-causal attention (llama.cpp sets causal_attn=false unless
         # dflash.attention.causal): the block sees all its own tokens; the sliding window only limits how far back.
-        ok = (pos[:, None] - kpos[None, :]) < self.swa
+        # graph_dsv41: "the whole block shares the mask row of its first query (the anchor)".
+        qpos = pos[:1].expand_as(pos) if self.dsv41 else pos
+        ok = (qpos[:, None] - kpos[None, :]) < self.swa
         sc = sc.masked_fill(~ok[:, None, :], float("-inf"))
         sink = L["attn_sinks"][None, :, None].expand(T, self.H, 1)
         pr = torch.softmax(torch.cat([sc, sink], dim=-1), dim=-1)[..., :-1]
