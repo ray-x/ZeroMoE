@@ -160,3 +160,10 @@ Qwen3.8-Flash-Next UD-Q2_0, RTX 3090 only, MTP config (3 draft tokens, `expert_p
 | 15,639 | 806 | 39.0 (50.7) | 33.3 | 2,528 |
 | 15,641 (second 16K) | 805 | 34.7 (42.8) | 33.3 | 2,528 |
 MTP is 1.4x plain at 32K and 1.0-1.2x at 16K; the 16K gain is small because trimming 2.5K experts (3 GiB for the draft head) moves work to the CPU lane. Speedy (one 3080, 32C/8ch): prefill 2,050-2,280, decode ~150 with MTP. Open: the draft-head reserve is applied even when the draft is already resident; prefill workspace per token (2.7 MiB) caps chunks near 5.7K tokens; full batched draft catch-up not built (the window already removes most of the cost).
+
+### Why prefill is ~800 tok/s here (nsys, one 4,885-token chunk, 2026-11-09)
+UD-Q2_0 (70 GB), RTX 3090 only, `nsys profile --trace=cuda`, window = first `mul_mat_q` to last prefill `flash_attn_ext`:
+- GPU kernels busy 2.29 s of an 8.0 s window; host-to-device copies busy 4.65 s moving **56 GB** (every expert is streamed once per chunk) in 36,584 copies of ~1.5 MB, all from **pinned** memory, at **~12 GB/s**.
+- `nvidia-smi`: the 3090 runs PCIe **3.0 x16** (Xeon W-2235 platform; the 5060 Ti is x8). 12 GB/s is the practical ceiling of that link, so streaming 56 GB costs ~4.7 s of the 5.85 s chunk. Kernel time is not the limit.
+- Speedy's reference machine has PCIe 4.0 x16 (~25 GB/s) and a 37.6 GB model, i.e. about half the bytes at twice the bandwidth: ~4x less streaming per chunk. That explains most of the 2.5-3x prefill gap without any engine difference.
+Levers that remain: stream fewer bytes (a smaller quant such as Speedy's 37.6 GB Q2_0; keep part of the hot arena resident during prefill at the price of a smaller chunk), larger chunks (workspace-limited to ~5.7K tokens), or a PCIe 4.0 host.
