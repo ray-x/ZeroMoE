@@ -323,6 +323,10 @@ int main(int argc, char **argv) {
   TcpSocket sock;
   if (ln.accept(sock, Clock::now() + std::chrono::minutes(10), &err) != Status::Ok) { std::fprintf(stderr, "accept: %s\n", err.c_str()); return 2; }
   ClusterLink link(std::move(sock));
+  if (const char *sim = std::getenv("ZEROMOE_REMOTE_SIM")) {  // same shim on the reply direction
+    LinkSim ls; unsigned lat = 0; double mbps = 0;
+    if (std::sscanf(sim, "%u,%lf", &lat, &mbps) >= 1) { ls.latency_us = lat; ls.bandwidth_mbps = mbps; link.set_sim(ls); }
+  }
   std::map<std::pair<int, int>, std::unique_ptr<Ffn>> graphs;
   std::vector<int32_t> lid; std::vector<float> wt, x, res;
   Frame fr;

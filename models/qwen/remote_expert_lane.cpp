@@ -36,6 +36,11 @@ struct Client {
       return false;
     }
     link = std::make_unique<ClusterLink>(std::move(sock));
+    if (const char *sim = std::getenv("ZEROMOE_REMOTE_SIM")) {  // "latency_us,mbps": test shim, never a performance result
+      LinkSim ls;
+      unsigned lat = 0; double mbps = 0;
+      if (std::sscanf(sim, "%u,%lf", &lat, &mbps) >= 1) { ls.latency_us = lat; ls.bandwidth_mbps = mbps; link->set_sim(ls); }
+    }
     return true;
   }
   ~Client() {
