@@ -135,6 +135,7 @@ struct GraphSettings {
   Resolved<double> prefill_split;
   Resolved<long> prefill_ahead;
   Resolved<double> gpu1_hot_gib;
+  Resolved<std::string> gpu1_whole_layers;  // Qwen: comma list of layers whose every expert not on GPU 0 goes to GPU 1 (first claim on graph_gpu1_hot_gib)
   Resolved<std::string> remote_experts;     // Qwen: host:port of an expert_worker serving the gpu1 pool (empty = off)
   Resolved<std::string> remote_expert_set;  // Qwen: file the planned remote expert set is written to for the worker
   Resolved<double> graph_pin_gb;
@@ -539,6 +540,8 @@ inline const std::vector<Field<std::string>> &text_fields() {
        kClaimAll, {}, true},
       {"hc_compare_dump", ZEROMOE_SETTINGS_REF(diag.hc_compare_dump), std::string(), Parse::Text,
        kClaimAll, {}, true},
+      {"gpu1_whole_layers", ZEROMOE_SETTINGS_REF(tun.gpu1_whole_layers), std::string(), Parse::Text,
+       claims_for(Family::Qwen), {}, false},
       {"remote_experts", ZEROMOE_SETTINGS_REF(tun.remote_experts), std::string(), Parse::Text,
        claims_for(Family::Qwen), {}, false},
       {"remote_expert_set", ZEROMOE_SETTINGS_REF(tun.remote_expert_set), std::string(), Parse::Text,
@@ -668,6 +671,7 @@ inline const char *meaning(const std::string &name) {
       {"early_ready_resident_tables", "Qwen early-ready resident tables (default on)."},
       {"early_ready_stage_verify", "Qwen early-ready stage verification (default off)."},
       {"early_ready_all_split", "Qwen early-ready all-split (default on)."},
+      {"gpu1_whole_layers", "Qwen: comma list of layers fully resident via GPU 1 (all experts GPU 0 does not hold); charged to graph_gpu1_hot_gib first."},
       {"early_ready_prelaunch", "Qwen: launch the GPU split after the early lane before the lane runs (needs ggml patch 0004; default off)."},
       {"early_ready_predict", "Qwen early-ready predict (default off)."},
       {"early_ready_predict_layer", "Qwen early-ready predict layer (-1 = all)."},

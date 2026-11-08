@@ -7,6 +7,7 @@
 #include "ggml_qwen4exp_graph_internal.hpp"
 #include "remote_expert_lane.hpp"
 #include <fstream>
+#include <sstream>
 
 #include <map>
 #include <numeric>
@@ -124,9 +125,34 @@ void plan_expert_vram_split(FullGraph &g) {
             if (e >= 0 && e < c.n_experts)
               mask[static_cast<size_t>(e)] = 1;
         }
+        // Whole layers first: every expert GPU 0 does not hold goes to GPU 1, so those layers have no cold experts.
+        std::vector<char> whole(static_cast<size_t>(c.n_layers), 0);
+        size_t remaining = static_cast<size_t>(gpu1_gib * 1024.0 * 1024.0 * 1024.0), spent = 0, placed = 0;
+        {
+          std::istringstream ws(zeromoe::graphsettings::active_settings().tun.gpu1_whole_layers.value);
+          std::string tok;
+          while (std::getline(ws, tok, ',')) {
+            if (tok.empty()) continue;
+            const int layer = std::atoi(tok.c_str());
+            if (layer < 0 || layer >= c.n_layers || !live[static_cast<size_t>(layer)]) continue;
+            const auto it = on_gpu0.find(layer);
+            if (it == on_gpu0.end()) continue;  // GPU 0 has no set on this layer (stays on the CPU)
+            const size_t cost = g.engine->compute_expert_slab_bytes(layer);
+            std::vector<int> rest;
+            for (int e = 0; e < c.n_experts; ++e)
+              if (!it->second[static_cast<size_t>(e)]) rest.push_back(e);
+            if (cost == 0 || cost * rest.size() > remaining) continue;
+            remaining -= cost * rest.size();
+            spent += cost * rest.size();
+            placed += rest.size();
+            whole[static_cast<size_t>(layer)] = 1;
+            g.split_gpu1_expert_ids[layer] = std::move(rest);
+          }
+        }
         std::vector<size_t> cand;
         for (size_t i = 0; i < entries.size(); ++i) {
           const auto &e = entries[i];
+          if (e.layer >= 0 && e.layer < c.n_layers && whole[static_cast<size_t>(e.layer)]) continue;
           if (e.layer < std::max(0, min_layer) || e.layer >= c.n_layers || !live[static_cast<size_t>(e.layer)] ||
               e.expert < 0 || e.expert >= c.n_experts)
             continue;
@@ -136,7 +162,6 @@ void plan_expert_vram_split(FullGraph &g) {
           cand.push_back(i);
         }
         std::stable_sort(cand.begin(), cand.end(), [&](size_t a, size_t b) { return entries[a].count > entries[b].count; });
-        size_t remaining = static_cast<size_t>(gpu1_gib * 1024.0 * 1024.0 * 1024.0), spent = 0, placed = 0;
         for (size_t i : cand) {
           const auto &e = entries[i];
           const size_t cost = g.engine->compute_expert_slab_bytes(e.layer);

@@ -54,3 +54,16 @@ No gain (within noise, on trending 0 to -1%). Likely reason: the launch moves ah
 the launch time. The lane then finishes later and the GPU waits at the gate for as long as it used to wait for the launch. A gain would need the launch
 to sit inside the lane's idle wait for the `ready` event, or to be issued from a different host thread. Kept off by default; not a performance feature.
 Raw logs: `_perf_runs/20261104/q2g/lh/`.
+
+## Whole flat layers on the second GPU (2026-11-08)
+`graph_gpu1_whole_layers = "0,1,2,5,6,7,8,10,11,12,13,18,21,22,34"` (the 15 layers with the flattest routing: lowest top-250 coverage in the survey, 0.82 vs 0.87
+average) on top of the base two-GPU setting (12,000 pool, `graph_gpu1_hot_gib = 11.5`, min layer 24), UD-Q2_0, RTX 3090 + RTX 5060 Ti,
+native sm_86+sm_120a ggml, 3 reps x 128 tokens, decode tok/s short / mid, two runs each:
+
+| | run 1 | run 2 |
+|---|---|---|
+| base two-GPU | 45.13 / 43.45 | 45.01 / 43.40 |
+| + 15 flat layers whole on the 5060 Ti | 44.09 / 42.85 | 43.74 / 43.11 |
+
+2-3% slower on short, ~1% on mid. Fully resident layers lose their cold CPU work, but each adds a cross-card hop and scheduler split that costs
+more than it saves: the fixed per-layer cost, not coverage, is what limits decode. Option kept (default empty).
