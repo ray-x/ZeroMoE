@@ -14,3 +14,10 @@ void deepseek41_attention_projected_context(
     StreamingEngine &engine, int layer, int pos, const float *normed,
     const float *q_lora, const float *query, const float *raw_kv,
     float *contexts);
+// Multi-token (S rows) forms of the two projected variants above, for the n-token verify experiment. The inputs are
+// S consecutive rows; outputs are S rows. The engine caches advance through the S positions in order.
+void deepseek41_attention_projected_n(StreamingEngine &engine, int layer, int pos, int S, const float *normed,
+                                      const float *q_lora, const float *query, const float *raw_kv, float *output);
+void deepseek41_attention_projected_context_n(StreamingEngine &engine, int layer, int pos, int S,
+                                              const float *normed, const float *q_lora, const float *query,
+                                              const float *raw_kv, float *contexts);

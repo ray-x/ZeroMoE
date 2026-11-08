@@ -4360,6 +4360,17 @@ void deepseek41_attention_projected_context(
                        normed, q_lora, query, raw_kv, true);
 }
 
+void deepseek41_attention_projected_n(StreamingEngine &engine, int layer, int pos, int S, const float *normed,
+                                      const float *q_lora, const float *query, const float *raw_kv, float *output) {
+  dsv41_attention_impl(engine, layer, nullptr, S, pos, output, normed, q_lora, query, raw_kv, false);
+}
+
+void deepseek41_attention_projected_context_n(StreamingEngine &engine, int layer, int pos, int S,
+                                              const float *normed, const float *q_lora, const float *query,
+                                              const float *raw_kv, float *contexts) {
+  dsv41_attention_impl(engine, layer, nullptr, S, pos, contexts, normed, q_lora, query, raw_kv, true);
+}
+
 // ============================================================
 // Standard GQA causal attention with a real dense KV cache (Kc/Vc), for
 // non-MLA architectures (Hunyuan/Hy-V3/Llama-style). Structured like
