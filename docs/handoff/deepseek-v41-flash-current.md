@@ -379,3 +379,11 @@ What the GPU timeline of one prefill (about 10.2 s) shows:
 - Decode window for reference: 5.3 s for 64 tokens, GPU 3090 about 21% busy.
 
 Candidate lever (not implemented): issue a layer's staging uploads back-to-back (the `upload_expert_async` path with per-slot events) and synchronize once, in the cpu-cold prefill path, which currently forces `async_upload = false`. It moves the same bytes into the same slots in the same order, so routes should stay identical; it needs no extra VRAM. Upper bound from this profile is 0.45-1.2 s of the 10.2 s prefill, i.e. roughly 98-106 tok/s. Not yet measured.
+
+## v110: batched staging uploads in the cpu-cold prefill (2026-11-08): measured, reverted
+
+Change tried (uncommitted, reverted): `GpuTopology::upload_expert` got an optional `deferred_sync_stream`; when the source slab was already page-locked it issued `cudaMemcpyAsync` on `copy_stream` without the per-call `cudaStreamSynchronize`, and the cpu-cold prefill staging loop (`ggml_deepseek_v41_graph.cpp`, `load_ids` loop) synchronized each copy stream once after the loop and released the DDR pins only then (temporary env toggle `ZEROMOE_DSV41_COLD_BATCH_UPLOAD=1`). Same bytes, same slots, same order, no extra VRAM.
+
+Result (run dir `build_mtp_results/2026-11-08-cold-batch-upload-v110`, binary source e3de7ba + the change, config = v104, 2 requests, host quiet): prefill 93.43 / 95.07 tok/s (v104 91.56 / 94.24-94.66; v109 request 2 94.26), decode 13.13 / 13.28, engine `upload_ms` 4,290 / 4,303 versus 4,399 (-2%), `route_ms` 945 / 900. The 64 generated tokens were byte-identical to the toggle-off run (v109). The gain (+1-2%) is inside v104's own run-to-run spread, so the per-expert synchronize was not the bottleneck: the 0.7-1.2 s gap between `upload_ms` and the GPU copy span is mostly host work inside `upload_expert` (victim search under the cache lock, the VRAM-evict salvage hook, the `cudaHostRegister` call, bookkeeping), not stream round trips. Reverted; do not retry batching the syncs alone.
+
+Next candidates from the v109 profile (none implemented): measure the host cost inside `upload_expert` per call (lock wait, `evict_lru`, `on_vram_evict`, `cudaHostRegister`) with `PERF_*` counters or a CPU sampling trace; the prefill spends 4.4 s in uploads for 41 GB that the copy engine moves in 3.2 s.
