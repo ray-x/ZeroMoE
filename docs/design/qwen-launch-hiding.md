@@ -38,3 +38,19 @@ an event wait enqueued earlier than the event's record is a no-op, so the segmen
   fall back to the current order when absent.
 - Acceptance: bit-identical decode logits to the current scheduler (ordering only), `scripts/build_ggml.sh` private build, matched
   benchmark vs the current build and vs the single 3090, nsys gap histogram (long gaps ~0.45 ms -> ~0.25 ms; expected ceiling ~57 tok/s).
+
+## Result (2026-11-08): implemented, correct, no speedup
+Implemented as ggml patch `0004` (scheduler look-ahead), lane gate/release (`cuStreamWaitValue32` / `cuStreamWriteValue32`, mapped pinned
+counter) and the `graph_early_ready_prelaunch` setting (default off). Private native sm_86+sm_120a ggml with 0004; RTX 3090 alone (12,000-expert
+pool, UD-Q2_0), teacher-forced 48 tokens: logits with prelaunch on vs off **bitwise identical**. The gate engaged on every lane call
+(`gated` counter = `calls`). Matched A/B, decode tok/s, short / mid, two runs each (reps 3, 128 tokens):
+
+| | run 1 | run 2 |
+|---|---|---|
+| prelaunch off | 44.94 / 43.21 | 45.46 / 43.50 |
+| prelaunch on  | 44.94 / 43.19 | 44.93 / 42.99 |
+
+No gain (within noise, on trending 0 to -1%). Likely reason: the launch moves ahead of `lane.run()` on the same host thread, so it delays the lane's start by about
+the launch time. The lane then finishes later and the GPU waits at the gate for as long as it used to wait for the launch. A gain would need the launch
+to sit inside the lane's idle wait for the `ready` event, or to be issued from a different host thread. Kept off by default; not a performance feature.
+Raw logs: `_perf_runs/20261104/q2g/lh/`.

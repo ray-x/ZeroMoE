@@ -180,7 +180,7 @@ bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
       return false;
     }
     if (early.calls % 32 == 0)
-      LOG_INFO("[OPTION-B-EARLY-READY] calls=%llu early=%llu gpu_pending=%llu wait=%.2fus cpu=%.2fus layer=%d all_hot=%llu skipped=%llu uploads=%llu staged=%llu\n",
+      LOG_INFO("[OPTION-B-EARLY-READY] calls=%llu early=%llu gpu_pending=%llu wait=%.2fus cpu=%.2fus layer=%d all_hot=%llu skipped=%llu uploads=%llu staged=%llu gated=%u\n",
                (unsigned long long)early.calls,
                (unsigned long long)early.early_calls,
                (unsigned long long)early.gpu_pending,
@@ -189,7 +189,7 @@ bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
                (unsigned long long)early.all_hot_visits,
                (unsigned long long)early.all_hot_skips,
                (unsigned long long)early.output_uploads,
-               (unsigned long long)early.staged_routes);
+               (unsigned long long)early.staged_routes, early.gate_token);
     if (early.calls % 32 == 0 && early.stage_target) {
       const auto &pool = *early.stage_target;
       const auto pt = pool.timing();
