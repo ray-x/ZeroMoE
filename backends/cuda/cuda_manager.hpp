@@ -3641,6 +3641,67 @@ public:
                           cudaMemcpyDeviceToHost) == cudaSuccess;
     }
 
+    // Multi-token form of dsv41_qkv_chain_host: the same kernels (rmsnorm, per-type dense matmul, rmsnorm) run once
+    // over S rows, so each weight is read once for the whole batch instead of once per token. Output layout per
+    // token matches the single-token call: [normed D | q-lora ql | query query_n | raw kv qh], row stride out_n.
+    bool dsv41_qkv_chain_host_n(int S, const float* x_host, int D, float eps,
+                                const void* d_an,
+                                GGUFType qa_t, const void* d_qa, int ql,
+                                const void* d_qan,
+                                GGUFType qb_t, const void* d_qb, int query_n,
+                                GGUFType kv_t, const void* d_kv, int qh,
+                                const void* d_kvn, float* out_host) {
+        if (S <= 0 || !x_host || !out_host || !d_an || !d_qa || !d_qan || !d_qb ||
+            !d_kv || !d_kvn || D <= 0 || ql <= 0 || query_n <= 0 || qh <= 0)
+            return false;
+        auto plain = [](GGUFType t) { return t != GGUFType::BF16; };
+        if (!plain(qa_t) || !plain(qb_t) || !plain(kv_t)) return false;
+        const size_t out_n = (size_t)D + ql + query_n + qh;
+        const size_t floats = (size_t)S * (out_n + (size_t)ql + qh);
+        const size_t want = floats * sizeof(float);
+        cudaSetDevice(device_id);
+        if (want > d_qkv_chain_cap) {
+            if (d_qkv_chain) { cudaFree(d_qkv_chain); d_qkv_chain = nullptr; }
+            d_qkv_chain_cap = 0;
+            if (cudaMalloc((void**)&d_qkv_chain, want) != cudaSuccess) {
+                cudaGetLastError();
+                d_qkv_chain = nullptr;
+                return false;
+            }
+            d_qkv_chain_cap = want;
+        }
+        if (!ensure_buffers((size_t)S * D * sizeof(float), 0)) return false;
+        float* d_normed = d_qkv_chain;
+        float* d_ql = d_normed + (size_t)S * D;
+        float* d_query = d_ql + (size_t)S * ql;
+        float* d_rawkv = d_query + (size_t)S * query_n;
+        float* d_qa_raw = d_rawkv + (size_t)S * qh;
+        float* d_kv_raw = d_qa_raw + (size_t)S * ql;
+        if (cudaMemcpy(d_x, x_host, (size_t)S * D * sizeof(float),
+                       cudaMemcpyHostToDevice) != cudaSuccess) return false;
+        launch_rmsnorm(d_normed, d_x, (const float*)d_an, S, D, eps);
+        if (!dense_matmul_device(qa_t, d_qa, d_normed, d_qa_raw, S, D, ql)) return false;
+        launch_rmsnorm(d_ql, d_qa_raw, (const float*)d_qan, S, ql, eps);
+        if (!dense_matmul_device(qb_t, d_qb, d_ql, d_query, S, ql, query_n)) return false;
+        if (!dense_matmul_device(kv_t, d_kv, d_normed, d_kv_raw, S, D, qh)) return false;
+        launch_rmsnorm(d_rawkv, d_kv_raw, (const float*)d_kvn, S, qh, eps);
+        // Scatter the four component blocks into the per-token host rows.
+        const size_t pitch = out_n * sizeof(float);
+        float* base = out_host;
+        struct Part { const float* src; size_t width; size_t offset; };
+        const Part parts[4] = {{d_normed, (size_t)D, 0},
+                               {d_ql, (size_t)ql, (size_t)D},
+                               {d_query, (size_t)query_n, (size_t)D + ql},
+                               {d_rawkv, (size_t)qh, (size_t)D + ql + query_n}};
+        for (const auto& part : parts) {
+            if (cudaMemcpy2D(base + part.offset, pitch, part.src,
+                             part.width * sizeof(float), part.width * sizeof(float),
+                             (size_t)S, cudaMemcpyDeviceToHost) != cudaSuccess)
+                return false;
+        }
+        return true;
+    }
+
     // Transfer a small vector between GPUs (expert output → core for residual add)
     // Uses P2P if available, otherwise bounces through pinned host buffer
     void cross_device_transfer(float* dst, int dst_dev,
