@@ -132,3 +132,22 @@ Next: break the per-token 54 ms down (CPU-lane share vs. per-token attention loo
 ## Decision (2026-11-08): park the engine-side DSpark verifier
 
 Measured CPU-lane share of one decode step is ~11 ms (schedule_sim default), i.e. at most ~4x11 = 44 ms for four tokens, but the measured slope is 54 ms per token. The cold lane therefore cannot be the main per-token cost; the likely owner is the per-token attention-side custom nodes (SWA, compressed context, grouped out-projection, engram), which run once per token per layer with no cross-token sharing. Fixing that means rewriting those nodes as true multi-token kernels, a large change, and even a perfect result needs T(4)/T(1) below ~2 to give a gain, before paying for the draft (encoder, 3 stages, Markov/confidence heads) and rollback state. Expected value is low against the effort, so the verifier work is parked at commit `f022719`; the loader/draft-study tooling stays. Revisit only if a profile shows the per-token nodes are cheap to batch. Remaining lever list for the 100 tok/s prefill target is in `docs/handoff/deepseek-v41-flash-current.md` (smaller cold-expert quantization, faster IQ1_M kernel <=3%, more VRAM).
+
+## Step 5 result (v118, 2026-11-08): where the n-token pass time goes (L = 4)
+
+Host time inside each custom node of one 4-token pass (`[BATCH-NODES]`, binary from the commit that added the timers; passes at pos 987 and 1019 shown, pass totals 238-318 ms, running mean 258 ms over 32 passes):
+
+| node group | ms per 4-token pass | ms per token | note |
+|---|---|---|---|
+| compressed context (`comp_ctx`) | 50 | 12.5 | per-token attention over compressed KV with that token's indexer selection |
+| qkv source | 25.7 | 6.4 | per-token call of the single-token engine function: weights re-read for every token |
+| grouped out-projection | 23.5 | 5.9 | same |
+| SWA | 24-44 | 6-11 | per token |
+| engram | 2.6-5 | ~1 | |
+| logits | 4.3 | - | |
+| sum of these nodes | ~130 | ~32 | |
+| rest of the pass (GPU graph, MoE site, syncs) | ~108-190 | | `moe_node` and the HC nodes measure 0.0 here, they are not on these custom-node paths |
+
+So about 32 ms of the 54 ms per-token slope is the attention-side nodes running once per token. qkv and out-projection are weight-bandwidth bound: at S = 1 they cost about 6.4 and 5.9 ms, and at 4 tokens they cost almost exactly 4x that, so the weights are read again for each token. A multi-token (batched-GEMM) version of these two should cost close to one token's time, saving about 36 ms per pass. `comp_ctx` (50 ms) is per-token by nature (each token has its own selection) but its tokens are independent and could run in parallel.
+
+Best case with those two fixes: pass ~200 ms (T(4)/T(1) ~2.6); with `comp_ctx` parallelised and SWA tightened ~170 ms (~2.2). A speculative step that accepts 3 tokens per pass (bonus included) would then give roughly 3 / 2.2 = 1.36x before the draft cost, so a real gain exists only if both batching fixes and a high acceptance hold. Not yet implemented.
