@@ -1,0 +1,3 @@
+# cuda_sync_shim
+
+LD_PRELOAD shim that counts host-blocking CUDA calls (`cudaStreamSynchronize`, `cudaDeviceSynchronize`, `cudaMemcpy`, `cudaEventSynchronize`) by call stack. Build: `gcc -O2 -shared -fPIC -o libsyncshim.so syncshim.c -ldl -lpthread`. Run the server with `SYNCSHIM_ON=1 LD_PRELOAD=/path/libsyncshim.so`; SIGUSR1 resets and starts counting, SIGUSR2 stops and writes `/tmp/syncshim.out` (one line per stack: kind 1=stream 2=device 3=memcpy 4=event, count, total ms, up to six module-relative return addresses). Resolve addresses with `nm -C -n build_dsv41_retry16/zeromoe` (the binary has symbols; frames in shared libraries carry offsets relative to that library). Only works because cudart is linked dynamically.
