@@ -82,3 +82,10 @@ launch, sets the gap, which is why launch-ahead cannot help.
 
 Single card: logits bitwise identical to the default (48 teacher-forced steps), about +1% short and +1.5% mid. Two cards: about 7% slower (cause not yet found; every
 lane call is all-hot there, `cpu=4 us`, but `wait` stays ~130 us). Raw logs `_perf_runs/20261104/q2g/{lh,skip}/`.
+
+## CPU thread sensitivity of single-3090 decode (2026-11-08)
+`omp_max_threads` (the lane's cold-expert CPU team) on the 12-core host, RTX 3090 alone, 3 reps x 128 tokens, short / mid tok/s:
+6: 39.97 / 37.70; 8: 42.48 / 40.53; 10 (default; earlier runs): ~45.0 / ~43.3; 12: 45.27 / 44.01.
+Decode is strongly CPU-thread-limited up to ~10 threads (6 -> 10 threads = +13% / +15%), flattening near the core count. The lane's cold-expert CPU compute
+is therefore a real, scalable part of the per-layer critical path (not only fixed overhead); cutting the cold work (more resident experts, `skip_all_hot`) or speeding the
+CPU kernels is the lever. It also means the second GPU's saving is bounded by how much cold CPU work it removes versus the cross-card hop it adds.
