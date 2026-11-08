@@ -361,10 +361,10 @@ void swa_node(ggml_tensor *dst, const ggml_tensor *a, int ith, int,
   dsv41_trace::save("attn-input", s.layer, g.pos,
                     static_cast<const float *>(a->data), g.D);
   const auto t0 = std::chrono::steady_clock::now();
-  // Ratio-0 layers have no compressed state, so one S = n call (the prefill-style path: projections over n rows, then
-  // sliding-window attention per token) is equivalent to n single-token calls and costs one host round trip.
-  g.engine->family_ops.attention_fn(*g.engine, s.layer, static_cast<const float *>(a->data), g.n, g.pos,
-                                    static_cast<float *>(dst->data));
+  for (int t = 0; t < g.n; ++t)
+    g.engine->family_ops.attention_fn(*g.engine, s.layer,
+        static_cast<const float *>(a->data) + (size_t)t * g.D, 1, g.pos + t,
+        static_cast<float *>(dst->data) + (size_t)t * g.D);
   const double ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - t0).count();
   g.node_ms_total[kAttentionHost] += ms;
