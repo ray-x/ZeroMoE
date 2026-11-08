@@ -3799,7 +3799,7 @@ static void dsv41_attention_impl(StreamingEngine &engine, int layer_idx,
                           float *out_context, const float *projected_normed,
                           const float *projected_ql, const float *projected_q,
                           const float *projected_kv,
-                          bool context_only) {
+                          bool context_only, bool device_context) {
   const auto &c = engine.model_file.architecture_config;
   const int D = c.hidden;
   const int ratio =
@@ -3835,6 +3835,7 @@ static void dsv41_attention_impl(StreamingEngine &engine, int layer_idx,
   // for the REAL performance fix (OMP parallelization) found alongside it.
   PERF_SCOPE(t_attn);
   g_diag_dsv41_calls += 1.0;
+  if (engine.gpu) engine.gpu->dsv41_context_invalidate();
 
   const int H = c.n_heads;
   const int nope = c.qk_nope;
@@ -4158,6 +4159,7 @@ static void dsv41_attention_impl(StreamingEngine &engine, int layer_idx,
   // parallel for h`) rather than per-thread, since this is a single-
   // writer wall-clock accumulator.
   const auto _dsv41_t6 = std::chrono::high_resolution_clock::now();
+  bool ctx_on_device = false;
   for (int s = 0; s < S; ++s) {
     const int pos = pos_base + s;
     const int past = std::min(pos + 1, window);
@@ -4195,6 +4197,22 @@ static void dsv41_attention_impl(StreamingEngine &engine, int layer_idx,
           max_block = std::max(max_block, b);
         }
         if (valid && engine.KVc[(size_t)layer_idx]) {
+          if (device_context) {
+            // Host-computed table, device rotation: the context stays in the
+            // layer's d_ha_out for the grouped output projection.
+            float cos_t[kRopeTableMaxDim / 2];
+            float sin_t[kRopeTableMaxDim / 2];
+            rope_yarn_table(cos_t, sin_t, rope, pos, rope_theta_v41,
+                            c.rope_ext_factor, c.rope_freq_scale,
+                            c.rope_attn_factor, c.rope_yarn_log_mul,
+                            c.rope_n_ctx_orig, true);
+            gpu_done = engine.gpu->dsv41_head_attention_device(
+                layer_idx, Q.data(), H, qh, engine.KVc[(size_t)layer_idx],
+                window, pos, past, state.keys.data(), max_block + 1,
+                selected.data(), (int)selected.size(), sinks, attn_scale,
+                cos_t, sin_t, nope, rope);
+            ctx_on_device = gpu_done;
+          } else {
           gpu_done = engine.gpu->dsv41_head_attention_host(
               layer_idx, Q.data(), H, qh, engine.KVc[(size_t)layer_idx], window, pos, past,
               state.keys.data(), max_block + 1, selected.data(),
@@ -4208,6 +4226,7 @@ static void dsv41_attention_impl(StreamingEngine &engine, int layer_idx,
                                         c.rope_attn_factor, c.rope_yarn_log_mul,
                                         c.rope_n_ctx_orig, true);
             }
+          }
           }
         }
       }
@@ -4257,7 +4276,8 @@ static void dsv41_attention_impl(StreamingEngine &engine, int layer_idx,
                     contexts.data() + (size_t)(S - 1) * H * qh,
                     (size_t)H * qh);
   if (context_only) {
-    std::memcpy(out_context, contexts.data(), contexts.size() * sizeof(float));
+    if (!ctx_on_device)
+      std::memcpy(out_context, contexts.data(), contexts.size() * sizeof(float));
     return;
   }
 
@@ -4341,7 +4361,7 @@ void dsv41_attention_gguf(StreamingEngine &engine, int layer_idx,
                          float *out_context) {
   dsv41_attention_impl(engine, layer_idx, hidden_states, S, pos_base,
                        out_context, nullptr, nullptr, nullptr, nullptr,
-                       false);
+                       false, false);
 }
 
 void deepseek41_attention_projected(StreamingEngine &engine, int layer,
@@ -4349,7 +4369,7 @@ void deepseek41_attention_projected(StreamingEngine &engine, int layer,
                                     const float *q_lora, const float *query,
                                     const float *raw_kv, float *output) {
   dsv41_attention_impl(engine, layer, nullptr, 1, pos, output,
-                       normed, q_lora, query, raw_kv, false);
+                       normed, q_lora, query, raw_kv, false, false);
 }
 
 void deepseek41_attention_projected_context(
@@ -4357,7 +4377,17 @@ void deepseek41_attention_projected_context(
     const float *q_lora, const float *query, const float *raw_kv,
     float *contexts) {
   dsv41_attention_impl(engine, layer, nullptr, 1, pos, contexts,
-                       normed, q_lora, query, raw_kv, true);
+                       normed, q_lora, query, raw_kv, true, false);
+}
+
+// Device-context variant: the post-RoPE context is left in the layer's
+// d_ha_out (gpu->dsv41_context_device(layer)); `contexts` is not written.
+void deepseek41_attention_projected_context_device(
+    StreamingEngine &engine, int layer, int pos, const float *normed,
+    const float *q_lora, const float *query, const float *raw_kv,
+    float *contexts) {
+  dsv41_attention_impl(engine, layer, nullptr, 1, pos, contexts,
+                       normed, q_lora, query, raw_kv, true, true);
 }
 
 // ============================================================

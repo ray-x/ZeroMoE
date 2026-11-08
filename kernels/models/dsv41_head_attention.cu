@@ -166,3 +166,38 @@ extern "C" void launch_dsv41_head_attention(
     dsv41_head_attn_kernel<<<H, 256, shared, stream>>>(
         q, win, comp, sel, nsel, sinks, pos, past, window, qh, scale, out);
 }
+
+// Apply the forward or inverse interleaved RoPE to the rope slice of every
+// head row. cos_t/sin_t are the host-computed per-position table
+// (rope_yarn_table), so this matches the host rotation's values exactly.
+__global__ void dsv41_rope_apply_kernel(
+    float* __restrict__ v, const float* __restrict__ cos_t,
+    const float* __restrict__ sin_t, int n, int qh, int nope, int half,
+    int inverse)
+{
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    const int h = idx / half;
+    const int j = idx - h * half;
+    float* p = v + (size_t)h * qh + nope + 2 * j;
+    const float a = p[0], b = p[1];
+    const float c = cos_t[j], s = sin_t[j];
+    if (inverse) {
+        p[0] = a * c + b * s;
+        p[1] = -a * s + b * c;
+    } else {
+        p[0] = a * c - b * s;
+        p[1] = a * s + b * c;
+    }
+}
+
+extern "C" void launch_dsv41_rope_apply(
+    float* v, const float* cos_t, const float* sin_t, int H, int qh, int nope,
+    int rope, int inverse, cudaStream_t stream)
+{
+    const int half = rope / 2;
+    const int n = H * half;
+    if (n <= 0) return;
+    dsv41_rope_apply_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
+        v, cos_t, sin_t, n, qh, nope, half, inverse);
+}

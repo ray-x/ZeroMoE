@@ -306,6 +306,17 @@ void logits_node(ggml_tensor *dst, int ith, int, void *ud) {
           std::chrono::steady_clock::now() - t0).count();
 }
 
+// Device-resident attention context is the default; ZEROMOE_DSV41_DEVICE_CTX=0
+// restores the host round trip (kept as an A/B switch until the next
+// production profile rebuild).
+static bool device_ctx_enabled() {
+  static const bool on = [] {
+    const char *v = std::getenv("ZEROMOE_DSV41_DEVICE_CTX");
+    return !(v && v[0] == '0');
+  }();
+  return on;
+}
+
 void swa_node(ggml_tensor *dst, const ggml_tensor *a, int ith, int,
                void *ud) {
   if (ith != 0) return;
@@ -354,12 +365,35 @@ void compressed_context_node(ggml_tensor *dst, int ith, int, void *ud) {
     throw std::runtime_error("DeepSeek-V4.1 compressed attention inputs are missing");
   auto &s = *static_cast<DecodeSite *>(ud);
   auto &g = *s.owner;
+  auto &e = *g.engine;
   auto *in = static_cast<const float *>(norm_ql->data);
   const auto t0 = std::chrono::steady_clock::now();
-  deepseek41_attention_projected_context(
-      *g.engine, s.layer, g.pos, in, in + g.D,
-      static_cast<const float *>(query->data),
-      static_cast<const float *>(kv->data), static_cast<float *>(dst->data));
+  bool device_outproj_ok = false;
+  if (device_ctx_enabled() && e.gpu && !dsv41_trace::enabled(s.layer, g.pos)) {
+    const std::string op = "blk." + std::to_string(s.layer) + ".";
+    auto wa_it = g.weights.find(op + "attn_output_a.weight");
+    auto wb_it = g.weights.find(op + "attn_output_b.weight");
+    const auto *wa = resident(e, op + "attn_output_a.weight");
+    const auto *wb = resident(e, op + "attn_output_b.weight");
+    device_outproj_ok = wa && wb && wa_it != g.weights.end() &&
+        wb_it != g.weights.end() && wa_it->second && wa_it->second->data &&
+        wa->device_ptr == wa_it->second->data &&
+        (wa_it->second->type == GGML_TYPE_Q5_K ||
+         wa_it->second->type == GGML_TYPE_Q4_K ||
+         wa_it->second->type == GGML_TYPE_Q6_K) &&
+        wb_it->second && wb_it->second->data &&
+        wb->meta.type != GGUFType::BF16;
+  }
+  if (device_outproj_ok)
+    deepseek41_attention_projected_context_device(
+        *g.engine, s.layer, g.pos, in, in + g.D,
+        static_cast<const float *>(query->data),
+        static_cast<const float *>(kv->data), static_cast<float *>(dst->data));
+  else
+    deepseek41_attention_projected_context(
+        *g.engine, s.layer, g.pos, in, in + g.D,
+        static_cast<const float *>(query->data),
+        static_cast<const float *>(kv->data), static_cast<float *>(dst->data));
   const double ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - t0).count();
   g.node_ms_total[kAttentionHost] += ms;
@@ -396,6 +430,31 @@ void grouped_outproj_node(ggml_tensor *dst, int ith, int, void *ud) {
 
   std::vector<float> grouped((size_t)groups * rank);
   const auto *context = static_cast<const float *>(dst->src[0]->data);
+  // Device-context path: the compressed-context node left the post-RoPE
+  // context in this layer's d_ha_out, so skip the host round trip entirely.
+  if (device_ctx_enabled() && e.gpu &&
+      e.gpu->dsv41_context_layer() == s.layer &&
+      wa_it->second && wa_it->second->data &&
+      wa_meta->device_ptr == wa_it->second->data &&
+      (wa_it->second->type == GGML_TYPE_Q5_K ||
+       wa_it->second->type == GGML_TYPE_Q4_K ||
+       wa_it->second->type == GGML_TYPE_Q6_K) &&
+      wb_it->second && wb_it->second->data &&
+      e.gpu->grouped_output_proj_ab_device(
+          static_cast<GGUFType>(wa_it->second->type), wa_it->second->data,
+          ggml_row_size(wa_it->second->type, group_in) * (size_t)rank, groups,
+          rank, group_in, wb_meta->meta.type, wb_it->second->data, g.D,
+          e.gpu->dsv41_context_device(s.layer),
+          static_cast<float *>(dst->data))) {
+    dsv41_trace::save("attn-out-projected", s.layer, g.pos,
+                      static_cast<const float *>(dst->data), g.D);
+    const double ms_ab = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+    g.node_ms_total[kAttentionHost] += ms_ab;
+    g.layer_attention_ms[(size_t)s.layer][0] += ms_ab;
+    g.layer_attention_ms[(size_t)s.layer][2] += ms_ab;
+    return;
+  }
   // Fast path: grouped A and B in one device pass when both are resident
   // non-Q2_K quantized weights (no host round trip of the intermediate).
   if (wa_it->second && wa_it->second->data && e.gpu &&

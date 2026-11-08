@@ -115,6 +115,10 @@ extern "C" void launch_dsv41_head_attention(
     int nsel, const float* sinks, int pos, int past, int window, int qh,
     int H, float scale, float* out, cudaStream_t stream);
 
+extern "C" void launch_dsv41_rope_apply(
+    float* v, const float* cos_t, const float* sin_t, int H, int qh, int nope,
+    int rope, int inverse, cudaStream_t stream);
+
 class CudaManager {
 public:
     GpuTopology topology;
@@ -3385,6 +3389,45 @@ public:
         return true;
     }
 
+    // Device-context form of grouped_output_proj_ab_host: x is already on the
+    // device (the head-attention context in d_ha_out), so only the final
+    // output is copied back. Same A/B kernels and arithmetic.
+    bool grouped_output_proj_ab_device(
+            GGUFType wtype_a, const void* d_WOA, size_t group_stride_bytes,
+            int o_groups, int o_rank, int group_in,
+            GGUFType wtype_b, const void* d_WOB, int out_dim,
+            const float* d_x, float* y_host) {
+        if (!d_WOA || !d_WOB || !d_x || !y_host || o_groups <= 0 || o_rank <= 0 ||
+            group_in <= 0 || out_dim <= 0 || group_stride_bytes == 0 ||
+            wtype_b == GGUFType::BF16)
+            return false;
+        const size_t mid_bytes = (size_t)o_groups * o_rank * sizeof(float);
+        const size_t z_bytes = (size_t)out_dim * sizeof(float);
+        if (!ensure_outproj_buffers(0, mid_bytes + z_bytes)) return false;
+        cudaSetDevice(device_id);
+        float* d_mid = d_outproj_y;
+        float* d_z = reinterpret_cast<float*>(reinterpret_cast<char*>(d_outproj_y) + mid_bytes);
+        bool batched = false;
+        if (wtype_a == GGUFType::Q5_K)
+            batched = launch_q5_K_matmul_grouped(d_mid, d_x, d_WOA, o_groups,
+                                                 group_stride_bytes, group_in, o_rank);
+        for (int g = 0; !batched && g < o_groups; ++g) {
+            if (!dense_matmul_device(
+                    wtype_a,
+                    static_cast<const uint8_t*>(d_WOA) + (size_t)g * group_stride_bytes,
+                    d_x + (size_t)g * group_in,
+                    d_mid + (size_t)g * o_rank, 1, group_in, o_rank))
+                return false;
+        }
+        if (!dense_matmul_device(wtype_b, d_WOB, d_mid, d_z, 1, o_groups * o_rank, out_dim))
+            return false;
+        if (cudaGetLastError() != cudaSuccess) return false;
+        if (cudaMemcpy(y_host, d_z, z_bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
+            return false;
+        perf().n_dense_gpu_calls.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
     // Multi-token form of grouped_output_proj_ab_host: A runs per group over S token rows, the group outputs are
     // re-laid-out to [token][group*rank] on the device, and B runs once over S rows. x_host is
     // [S][o_groups*group_in]; y_host is [S][out_dim].
@@ -3452,6 +3495,9 @@ public:
     // the last upload are copied; the mirror resets with the head-attention one.
     float* d_is_in = nullptr; float* h_is_in = nullptr; size_t d_is_in_cap = 0;
     float* d_is_out = nullptr; float* h_is_out = nullptr; size_t d_is_out_cap = 0;
+    // Per-call cos/sin table for the device RoPE epilogue (rope/2 floats each).
+    float* d_rope_tab = nullptr; size_t d_rope_tab_cap = 0;
+    int dsv41_context_layer_ = -1;
     bool dsv41_indexer_score_host(int layer, const float* iq_host, const float* iw_host,
                                   const float* keys_host, int visible, int heads,
                                   int klen, float scale, float* scores_host) {
@@ -3611,6 +3657,128 @@ public:
         std::memcpy(out_host, h_ha_out, q_bytes);
         return true;
     }
+
+    // Device-resident variant of dsv41_head_attention_host: the context stays
+    // in this layer's d_ha_out and the inverse RoPE is applied there by a
+    // kernel using the host-computed cos/sin table. No D2H and no stream sync;
+    // the caller's next device pass (the grouped output projection) runs on
+    // the default stream and its synchronous output copy orders after it.
+    bool dsv41_head_attention_device(
+            int layer, const float* q_host, int H, int qh, const float* win_host,
+            int window, int pos, int past, const float* comp_host,
+            int comp_blocks, const int* sel_host, int nsel,
+            const float* sinks_host, float scale, const float* cos_host,
+            const float* sin_host, int nope, int rope) {
+        if (layer < 0 || layer > 1024 || !q_host || !win_host || !cos_host ||
+            !sin_host || H <= 0 || qh <= 0 || qh % 4 != 0 || window <= 0 ||
+            past <= 0 || nsel < 0 || rope <= 0 || nope < 0 || nope + rope > qh ||
+            (nsel > 0 && (!sel_host || !comp_host || comp_blocks <= 0)))
+            return false;
+        if ((size_t)layer >= dsv41_ha_layers.size())
+            dsv41_ha_layers.resize((size_t)layer + 1);
+        Dsv41HaLayer& L = dsv41_ha_layers[(size_t)layer];
+        cudaSetDevice(device_id);
+        cudaStream_t st = nullptr;
+        const size_t row_bytes = (size_t)qh * sizeof(float);
+        auto fail = [&]() { L.synced_pos = -1; L.synced_blocks = 0; dsv41_context_layer_ = -1; cudaGetLastError(); return false; };
+
+        if (!L.d_win || L.win_rows != window) {
+            if (L.d_win) cudaFree(L.d_win);
+            L.d_win = nullptr;
+            if (cudaMalloc((void**)&L.d_win, (size_t)window * row_bytes) != cudaSuccess) return fail();
+            L.win_rows = window; L.synced_pos = -1;
+        }
+        if (nsel > 0 && comp_blocks > L.comp_cap) {
+            if (L.d_comp) cudaFree(L.d_comp);
+            L.d_comp = nullptr;
+            const int cap = std::max(comp_blocks, std::max(64, L.comp_cap * 2));
+            if (cudaMalloc((void**)&L.d_comp, (size_t)cap * row_bytes) != cudaSuccess) {
+                L.comp_cap = 0; return fail();
+            }
+            L.comp_cap = cap; L.synced_blocks = 0;
+        }
+        auto align16 = [](size_t v) { return (v + 15) & ~(size_t)15; };
+        const size_t q_bytes = (size_t)H * row_bytes;
+        const size_t sink_off = q_bytes;
+        const size_t sel_off = sink_off + align16((size_t)H * sizeof(float));
+        const size_t in_bytes = sel_off + align16((size_t)std::max(nsel, 1) * sizeof(int));
+        if (in_bytes > d_ha_in_cap) {
+            if (d_ha_in) { cudaFree(d_ha_in); d_ha_in = nullptr; }
+            if (h_ha_in) { cudaFreeHost(h_ha_in); h_ha_in = nullptr; }
+            d_ha_in_cap = 0;
+            const size_t want = std::max(in_bytes, (size_t)(1u << 20));
+            if (cudaMalloc((void**)&d_ha_in, want) != cudaSuccess ||
+                cudaMallocHost((void**)&h_ha_in, want) != cudaSuccess) {
+                if (d_ha_in) { cudaFree(d_ha_in); d_ha_in = nullptr; }
+                return fail();
+            }
+            d_ha_in_cap = want;
+        }
+        if (q_bytes > d_ha_out_cap) {
+            if (d_ha_out) { cudaFree(d_ha_out); d_ha_out = nullptr; }
+            if (h_ha_out) { cudaFreeHost(h_ha_out); h_ha_out = nullptr; }
+            d_ha_out_cap = 0;
+            if (cudaMalloc((void**)&d_ha_out, q_bytes) != cudaSuccess ||
+                cudaMallocHost((void**)&h_ha_out, q_bytes) != cudaSuccess) return fail();
+            d_ha_out_cap = q_bytes;
+        }
+        const int half = rope / 2;
+        const size_t tab_bytes = (size_t)half * sizeof(float);
+        if (2 * tab_bytes > d_rope_tab_cap) {
+            if (d_rope_tab) { cudaFree(d_rope_tab); d_rope_tab = nullptr; }
+            d_rope_tab_cap = 0;
+            if (cudaMalloc((void**)&d_rope_tab, 2 * tab_bytes) != cudaSuccess) return fail();
+            d_rope_tab_cap = 2 * tab_bytes;
+        }
+        char* h = static_cast<char*>(h_ha_in);
+        std::memcpy(h, q_host, q_bytes);
+        if (sinks_host) std::memcpy(h + sink_off, sinks_host, (size_t)H * sizeof(float));
+        if (nsel > 0) std::memcpy(h + sel_off, sel_host, (size_t)nsel * sizeof(int));
+
+        bool ok = cudaMemcpyAsync(d_ha_in, h_ha_in, in_bytes, cudaMemcpyHostToDevice, st) == cudaSuccess;
+        if (L.synced_pos == (long long)pos - 1) {
+            const size_t row = (size_t)(pos % window);
+            ok = ok && cudaMemcpyAsync(L.d_win + row * qh, win_host + row * qh, row_bytes,
+                                       cudaMemcpyHostToDevice, st) == cudaSuccess;
+        } else {
+            ok = ok && cudaMemcpyAsync(L.d_win, win_host, (size_t)window * row_bytes,
+                                       cudaMemcpyHostToDevice, st) == cudaSuccess;
+        }
+        if (nsel > 0 && comp_blocks > L.synced_blocks) {
+            ok = ok && cudaMemcpyAsync(L.d_comp + (size_t)L.synced_blocks * qh,
+                                       comp_host + (size_t)L.synced_blocks * qh,
+                                       (size_t)(comp_blocks - L.synced_blocks) * row_bytes,
+                                       cudaMemcpyHostToDevice, st) == cudaSuccess;
+        }
+        ok = ok && cudaMemcpyAsync(d_rope_tab, cos_host, tab_bytes,
+                                   cudaMemcpyHostToDevice, st) == cudaSuccess;
+        ok = ok && cudaMemcpyAsync(d_rope_tab + half, sin_host, tab_bytes,
+                                   cudaMemcpyHostToDevice, st) == cudaSuccess;
+        if (!ok) { cudaStreamSynchronize(st); return fail(); }
+        const char* d = static_cast<const char*>(d_ha_in);
+        launch_dsv41_head_attention(
+            reinterpret_cast<const float*>(d), L.d_win, L.d_comp,
+            reinterpret_cast<const int*>(d + sel_off), nsel,
+            sinks_host ? reinterpret_cast<const float*>(d + sink_off) : nullptr,
+            pos, past, window, qh, H, scale, d_ha_out, st);
+        launch_dsv41_rope_apply(d_ha_out, d_rope_tab, d_rope_tab + half, H, qh,
+                                nope, rope, 1, st);
+        if (cudaGetLastError() != cudaSuccess) { cudaStreamSynchronize(st); return fail(); }
+        L.synced_pos = pos;
+        if (nsel > 0) L.synced_blocks = std::max(L.synced_blocks, comp_blocks);
+        dsv41_context_layer_ = layer;
+        return true;
+    }
+
+    // Device pointer to the layer's post-RoPE attention context (d_ha_out),
+    // valid after a successful dsv41_head_attention_device call for that layer.
+    float* dsv41_context_device(int layer) {
+        return (layer == dsv41_context_layer_) ? d_ha_out : nullptr;
+    }
+
+    // Layer whose d_ha_out currently holds a fresh post-RoPE context, or -1.
+    int dsv41_context_layer() const { return dsv41_context_layer_; }
+    void dsv41_context_invalidate() { dsv41_context_layer_ = -1; }
 
     // Host-staged F32 RMSNorm on GPU: y[S,D] = rmsnorm(x[S,D], w[D]).
     // w must be device-resident (F32 norm weights are offloaded to VRAM).
