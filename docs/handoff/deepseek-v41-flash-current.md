@@ -358,3 +358,11 @@ IQ1_S: `dequantize_row_iq1_s_avx512` (same grid table and per-value arithmetic a
 ## v106: 192 dynamic slots (2026-11-08, no gain)
 
 Prefill cold-expert lane at v104: 386 experts per prefill spilled to the CPU on 16 of 40 layers (CPU worker ~1.4 s total, exposed merge wait only 0.2-0.44 s). Config test `full_moe_vram_dynamic_slots = 192`, `full_moe_host_headroom_gb = 4.0` (DDR budget), otherwise v104 (2 requests): spills fell to 76 on 4 layers, but staging upload rose from ~4.4 s to ~4.64 s and prefill was unchanged within noise: 91.56 / 94.66 tok/s (v104 91.56 / 94.24 / 94.30), decode 12.95 / 13.11 tok/s. The CPU lane was already mostly hidden behind GPU work, and the extra staged experts cost as much as they saved. Keep 160 slots / 5 GB headroom. Prefill is now limited by DDR-to-VRAM staging (~4.4 s of ~10 s) and GPU expert compute (~120 ms per layer); remaining headroom needs a cache restructure (see the reverted prefetch experiments).
+
+## Prefill staging overlap: split scheme ruled out by analysis (2026-11-08)
+
+The "split" variant listed under the v96 notes (stage half of layer l+1 into slots freed during layer l's merge, no extra VRAM) cannot overlap anything. A staged expert's slot is held (`hold_for_compute`) until layer l's MoE kernels have read it, and the shared dynamic region (160 slots) is filled by one layer's staged set (138-161 experts), so there is no free slot to receive layer l+1's experts before layer l's kernels end; the copy would serialize exactly like the current synchronous `upload_expert` path (`ggml_deepseek_v41_graph.cpp` ~lines 925-990). Real overlap needs a second slot region, which is the v101 design already measured and reverted (fewer decode pins, changed decode routes, prefill 81.5/85.7 vs 87.1/89.7 tok/s).
+
+Consequence: at the current 3090 + 5060 Ti residency plan the prefill ceiling is the v104 level (91.6-94.3 tok/s). Levers that remain, none tried: stage fewer bytes per layer (a smaller expert quantization for the cold set), raise GPU expert compute efficiency (~120 ms/layer on the IQ1_M kernel), or more VRAM. No code was changed; baseline v104 unchanged.
+
+Also this session: DSpark offline study (tools/dspark_study, commit df7f826) gave 0.35 accepted tokens per step, so speculation is parked (docs/design/dspark-support.md).
