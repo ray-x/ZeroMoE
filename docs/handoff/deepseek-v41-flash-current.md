@@ -401,8 +401,52 @@ From the v109 nsys trace (second prefill, 10.5 s window, 6,762 `cudaMemcpyAsync`
 **Results.** Exactness: 4-token lookahead vs sequential decode, 126 steps, argmax 126/126, cosine mean 0.99719, min 0.8854 (positions 976 and 988; cause unconfirmed, likely a near-tied route and the CPU-lane rounding). Cost: single step 77 ms; T(2) = 149 ms; T(4) = 256 ms, 243.5 ms after the Q5_K kernel. Per 4-token pass: attention-side custom nodes ~113 ms (compressed context 50, SWA 25, qkv 20, out-projection 18), exposed CPU lane 24 ms (worker 58 ms), route + staging 11 ms, ~95 ms GPU graph and stream syncs. nsys: the RTX 3090 is busy 8% of the window, ~525 stream syncs and ~130 scatter copies per pass. Tried and reverted: batching qkv through the existing S-row kernels (-9% on that node), ratio-0 attention as one n-token call (no gain, argmax 125/126), compressed attention as one S=4 call through the prefill-style path (pass 385 ms, argmax 88/126). Break-even needs the pass at about 2x a single step (~150 ms); the realistic floor with new multi-token indexer-score and head-attention kernels is ~205 ms (~1.1x speedup before draft cost), so DSpark on this memory plan is break-even at best; larger-VRAM or cluster configurations (no CPU lane or staging) are more favourable and the kernel work carries over.
 
 **Open / next, in order of value.**
-1. Single-token decode round trips (helps plain decode, no speculation risk). `tools/cuda_sync_shim` counted blocking CUDA calls by call stack on a production decode run; the raw output is `build_mtp_results/2026-11-08-lookahead-v116/syncshim-production-decode.out` and is **not yet analysed**: resolve the addresses with `nm`, rank sites per decode token, remove the avoidable syncs, measure tok/s. Earlier trace (v83): ~40 syncs, ~10 synchronous copies and 4 graph launches per layer per token, GPU ~27% busy.
+1. Single-token decode round trips (helps plain decode, no speculation risk). Resolved and measured in the v124 section below: the raw shim output is `build_mtp_results/2026-11-08-lookahead-v116/syncshim-production-decode.out`. The scheduler's 525 NULL-event stream syncs per token cost only 12 us each (6.4 ms/token) and become event waits, so `parallel=true` is a +2.6% request-2 win, not the ~6 ms/token the raw total suggested. The remaining round trips are the per-layer D2H/H2D staging in the custom QKV/attention/out-projection nodes (qkv 6.2 ms, out-projection 5.0 ms, head attention 5.2 ms per token) and the 126/token D2H input sync (9.6 ms/token), not the scheduler.
 2. Only if DSpark is pursued further: multi-token indexer-score + head-attention device kernels with the S=1 kernels' arithmetic (the S>1 path of `dsv41_attention_impl` is CPU-only and inexact, step 11), then draft (encoder ring, 3 stages, Markov/confidence heads), rollback state (compressed-KV accumulators, indexer keys, engram history, HC pre-mix) and a confidence-scheduled speculation loop (`models/graph/mtp_speculation.hpp`).
 3. Prefill ideas that remain (parked): smaller cold-expert quantization (needs requantized shards over 10 GiB each, permission, quality check), faster IQ1_M kernel (<= 3%), more VRAM.
 
 **Host and process notes.** Run DeepSeek only on a quiet host: check `nvidia-smi`, `pgrep -x zeromoe`, MemAvailable >= ~127 GB, run under `systemd-run --user --scope -p MemorySwapMax=0`, stop servers by recorded PID (never pkill by name), re-run `cmake build_dsv41_retry16` after any commit before building (provenance stamp). The peer session `zeromoe-9b` exited during this work; its "finished" message never arrived and the user authorised the runs. Run scripts (`n4run.sh`, `nsysrun.sh`, `shimrun.sh`) were in the session scratchpad; the reusable pieces are `guarded_start.sh`, `guarded_nsys.sh`, `guarded_prod_shim.sh` in `build_mtp_results/2026-11-08-lookahead-v116/` (gitignored). Commit rules: no Co-Authored-By trailer; detailed messages.
+
+## v124: decode scheduler pipeline parallelism and the CUDA sync audit (commit 0832bcc), 2026-11-08
+
+**Change (committed).** `models/deepseek/ggml_deepseek_v41_graph_decode.cpp`: create the decode scheduler with `parallel=true` (4 copies) instead of `false`, and log `[GGML-DSV41-DECODE] scheduler pipeline_parallel=true copies=4`. Commit `0832bcc8d23b1e38e09b8f8bd13e1915951e2d87`; clean rebuild binary SHA-256 `a0eb17378942a47078c93f8b868cd33b94a03cae8c314593d24115aa645de1fe`; GGML base `8baabd53b77d1c48c6ef8d3b620436292f3f6231`; manifest PASS with `dirty=False`. The follow-up handoff-only commit changes just this document; the measured binary and run remain `0832bcc` plus that hash.
+
+**Shim audit (resolves the open item).** The v116 shim output (126 decode tokens) resolved with `nm` plus PT_LOAD extents (`/tmp/opencode/resolve_syncshim2.py`):
+
+| site | calls/token | ms/token | us/call |
+|---|---:|---:|---:|
+| `ggml_backend_sched_copy_input`, events==NULL `ggml_backend_synchronize(split_backend)` | 525 | 6.39 | 12.2 |
+| `ggml_backend_sched_copy_input`, D2H fallback `ggml_backend_synchronize(input_backend)` | 126 | 9.64 | 76.5 |
+| `cpu_quant_matmul` stream sync | 366 | 1.42 | 3.9 |
+| another decode-graph stream sync | 366 | 0.18 | 0.5 |
+| `dsv41_qkv_chain_host` memcpy | 38 | 6.16 | 162 |
+| `grouped_output_proj_ab_host` memcpy | 38 | 5.03 | 132 |
+| `dsv41_head_attention_host` stream sync | 38 | 5.16 | 136 |
+| `dsv41_indexer_score_host` stream sync | 8 | 2.66 | 333 |
+
+The 525 NULL-event syncs were cheap no-ops (12 us): with `parallel=true` they become CUDA-event waits on the same GPU work, so the wait itself does not disappear. The 126/token D2H sync is the real exposed wait (76 us each) and is inherent to CPU-backend splits: the CUDA async-copy path only supports CUDA-to-CUDA, so a GPU-to-CPU input copy synchronizes the producer stream and memcpys on the host.
+
+**A/B.** Same 959-prompt + 64-token workload, route log on, alternating baseline/candidate, three paired runs each. Baseline binary from `06eb251` (`a5fa9711...`, runtime-identical to HEAD minus this line); candidate from `761a07a` plus the change (`cd42163c...`). Run dir `build_mtp_results/2026-11-08-decode-sched-parallel-v124/` (`baseline/`, `runs/candidate1..3`, `runs/final/`).
+
+| run | request-1 tok/s | request-2 tok/s | request-2 warm ms | gate steady tok/s |
+|---|---:|---:|---:|---:|
+| baseline 1 | 12.97 | 13.14 | 76.26 | 12.80 |
+| candidate 1 | 12.49 | 13.47 | 74.35 | 12.72 |
+| baseline 2 | 12.74 | 12.90 | 77.66 | 12.60 |
+| candidate 2 | 12.82 | 13.30 | 75.35 | 12.78 |
+| baseline 3 | 12.62 | 12.95 | 77.40 | 12.55 |
+| candidate 3 | 12.67 | 13.24 | 75.62 | 12.88 |
+| **mean baseline** | 12.78 | 13.00 | 77.11 | 12.65 |
+| **mean candidate** | 12.66 | **13.34** | **75.11** | **12.79** |
+| final clean 0832bcc | 13.18 | 13.38 | 74.86 | 13.03 |
+
+Request-2 steady decode is 2.6% faster in every pair (-1.91, -2.31, -1.78 ms); the all-runs gate is +1.1% because request 1 includes one-time decode-graph setup and is noisy. Decode routes are identical in every compared request (0/2,520 lines differ, all pairs and the final run). `check_full_graph_moe_run.py --full-fit --require-full-graph-prefill` PASS on `runs/final/server.log`. The final run's third request was skipped by the swap gate (swap-out since admission), so it has two requests.
+
+**Where the 76 ms/token still goes (baseline request 2).** attention_host 26.3 ms (GPU head attention + host RoPE + out-projection), native_qkv 6.6, CPU cold-expert merge 11.6 exposed (worker 15.4 ms; 11.7 cold experts in 9.1 layers), route 3.3, upload 1.0, Engram+logits 1.8, unattributed ~26 (GPU resident-expert/dense compute and scheduler copies). GPU utilization during decode is only ~40% on the 3090 and ~8% on the 5060 Ti (`gpu-util-dmon.log`), so the token is host-serialized, not GPU-bound.
+
+**Next levers (in order).**
+1. Make the per-layer attention chain device-resident: keep contexts on the device, apply RoPE with a kernel matching `rope_yarn_inplace_inverse`, and feed the existing grouped out-projection from device memory. This removes the contexts D2H+H2D (~5 ms/token) and the host-staging latency; the same treatment for the QKV chain (~6 ms/token of memcpy) is the largest remaining round-trip bucket. Any rounding change needs the teacher-forced llama.cpp check.
+2. Hide the CPU cold-expert lane: 11.6 ms/token exposed merge wait against 15.4 ms of worker time; launch earlier or pin more of the hot set (the v99/v101 prefetch designs traded decode pins and lost).
+3. The 126/token D2H input sync (9.6 ms/token) needs the CPU-split inputs to be produced on the CPU or copied asynchronously into pinned host memory; it is not a scheduler setting.
+
+**Do not retry.** `parallel=false` for the decode scheduler (this section); batching the prefill staging syncs alone (v110); the v99/v101 prefetch designs (pins/routes regress).
