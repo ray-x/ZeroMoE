@@ -431,11 +431,6 @@ void compressed_context_token(DecodeSite &s, const float *in, const float *query
   g.layer_attention_ms[(size_t)s.layer][1] += ms;
 }
 
-bool multi_token_attention_enabled() {
-  static const bool on = [] { const char *v = std::getenv("ZEROMOE_DSV41_BATCH_ATTN_N"); return v && *v == '1'; }();
-  return on;
-}
-
 void compressed_context_node(ggml_tensor *dst, int ith, int, void *ud) {
   if (ith != 0) return;
   NodeTimer node_timer_(7);
@@ -446,26 +441,6 @@ void compressed_context_node(ggml_tensor *dst, int ith, int, void *ud) {
     throw std::runtime_error("DeepSeek-V4.1 compressed attention inputs are missing");
   auto &s = *static_cast<DecodeSite *>(ud);
   auto &g = *s.owner;
-  if (g.n > 1 && multi_token_attention_enabled()) {
-    // One S = n call: the engine's cache and indexer-selection bookkeeping advance through the n positions in order,
-    // so the per-token selection slot juggling is not needed.
-    const int D = g.D;
-    const int ql = (int)(norm_ql->ne[0]) - D;
-    const int qn = (int)query->ne[0], kn = (int)kv->ne[0];
-    std::vector<float> nrm((size_t)g.n * D), qlv((size_t)g.n * ql), qv((size_t)g.n * qn), kvv((size_t)g.n * kn);
-    for (int t = 0; t < g.n; ++t) {
-      const float *row = reinterpret_cast<const float *>(static_cast<const char *>(norm_ql->data) + (size_t)t * norm_ql->nb[1]);
-      std::memcpy(nrm.data() + (size_t)t * D, row, (size_t)D * sizeof(float));
-      std::memcpy(qlv.data() + (size_t)t * ql, row + D, (size_t)ql * sizeof(float));
-      std::memcpy(qv.data() + (size_t)t * qn, static_cast<const char *>(query->data) + (size_t)t * query->nb[1], (size_t)qn * sizeof(float));
-      std::memcpy(kvv.data() + (size_t)t * kn, static_cast<const char *>(kv->data) + (size_t)t * kv->nb[1], (size_t)kn * sizeof(float));
-    }
-    std::vector<float> ctx((size_t)g.n * dst->ne[0]);
-    deepseek41_attention_projected_context_n(*g.engine, s.layer, g.pos, g.n, nrm.data(), qlv.data(), qv.data(), kvv.data(), ctx.data());
-    for (int t = 0; t < g.n; ++t)
-      std::memcpy(static_cast<char *>(dst->data) + (size_t)t * dst->nb[1], ctx.data() + (size_t)t * dst->ne[0], (size_t)dst->ne[0] * sizeof(float));
-    return;
-  }
   for (int t = 0; t < g.n; ++t)
     compressed_context_token(s,
         reinterpret_cast<const float *>(static_cast<const char *>(norm_ql->data) + (size_t)t * norm_ql->nb[1]),
