@@ -5,7 +5,9 @@ confidence >= theta (vllm adaptive verification, simplified); it commits 1 + acc
 import sys, numpy as np
 d = np.load(sys.argv[1]); conf, ok = d["conf"], d["ok"]
 R = {1: 1.0, 2: 1.96, 3: 2.88, 4: 3.81, 5: 4.75, 6: 5.68}          # distinct missed experts vs one token (replay)
-T1, BASE, MISS = 77.0, 59.0, 18.0                                      # ms; v63 miss share 24%
+T1 = 77.0
+MISS = float(sys.argv[2]) if len(sys.argv) > 2 else 11.1                  # ms exposed CPU-lane wait per token (v109 decode log: 11.1 ms mean)
+BASE = T1 - MISS
 def cycle(theta, b, c, draft_ms, miss_mult):
     toks = 0.0; ms = 0.0
     for cf, o in zip(conf, ok):

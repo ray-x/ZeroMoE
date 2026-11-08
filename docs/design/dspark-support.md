@@ -172,3 +172,18 @@ Experiment (temporary `ZEROMOE_DSV41_PREFILL_NO_STAGE=1`, reverted): run `zeromo
 Result: pp8 passes took 6,029 ms (first, graph build), 2,569, 2,976 and 2,785 ms for 8 tokens, against about 0.8 s for the same size with normal staging (v112) and 77 ms for a plain decode step. The pp16 request then crashed with `GGML_ASSERT(ids_to_sorted_host.size() == size_t(ne_get_rows))` in `ggml-cuda.cu:2183` (the masked-route `MUL_MAT_ID` path under heavy CPU-lane masking); the memory-guard stop that followed was the crash's aftermath.
 
 Conclusion: the "prefill-batched" CPU lane dequantises whole experts to float before a dense dot, which costs far more per expert than the decode lane's grouped quantised dot, so this path says nothing about how a decode-style S = k+1 pass scales. T(k+1)/T(1) can only be measured on a real S>1 decode pass (decode-mode CPU lane extended to several tokens, with the per-(token, expert) dot cost scaling with token count whether or not experts repeat). The route-replay model (`verify_cost_model.py`, `schedule_sim.py`) therefore remains the only estimate: simulated decode change -21% to +45%, central +3% to +18%. Building the measurement means building most of the verifier; decide on that cost/benefit before starting it.
+
+## Correction: measured CPU-lane share of a decode step (v109 decode log, 2026-11-08)
+
+Summing the `[DSV41-CACHE-MOE-CPU] mode=decode` lines of the 63 decoded tokens of request 2 (v109, 83.6 ms warm mean under nsys): the exposed CPU-lane merge wait is **11.1 ms per token** (p50 9.4, max 43), the CPU worker time 15.8 ms, `route_ms` 3.5 ms, `upload_ms` 1.0 ms; 11.7 cold experts per token (the route replay predicts 10.9, within 7%) on 9.1 layers per token. The earlier cost model assumed an 18 ms miss share from the old v63 profile; the measured share is 11.1 ms (14% of a step). The rest of a step (about 66 ms) is the GPU graph, which is latency-bound (3090 kernels busy about 21% in decode; 281 splits per token), so its growth for a 5-token pass (`b`) is probably near 1.0-1.3, not 1.6-2.0.
+
+Rerun of `schedule_sim.py` with the measured share (tok/s, plain 13.0, Lucebox draft, 200 steps; threshold 0.5 column is the best):
+
+| scenario | th 0.0 | th 0.3 | th 0.5 | th 0.7 | th 0.9 |
+|---|---|---|---|---|---|
+| optimistic (b 1.0, c 1.0, draft 25 ms, pins kept) | 19.3 | 20.5 | **21.1** | 19.0 | 15.0 |
+| central (b 1.3, c 1.0, draft 40 ms, pins kept) | 15.7 | 16.5 | **16.7** | 15.3 | 12.3 |
+| central, pins lost (misses x1.45) | 13.7 | 14.6 | **15.2** | 14.1 | 11.6 |
+| pessimistic (b 1.6, c 1.3, draft 60 ms, pins lost) | 10.4 | 11.2 | **11.6** | 11.1 | 9.4 |
+
+So the central estimate is now +17% (pins lost) to +28% (pins kept) over plain decode, the range -11% to +62%. The earlier "central about 0% to +18%" used the stale miss share. The result still depends on three unmeasured inputs (the S = k+1 pass cost on the GPU graph, the engine draft round time, and where the draft's 4.9 GB lives); the new information is that the CPU lane is a smaller part of the step than assumed, which favours speculation.
