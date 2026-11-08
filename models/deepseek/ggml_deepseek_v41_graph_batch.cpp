@@ -633,42 +633,6 @@ void qkv_source_token(DecodeSite &s, const float *input, float *out, int pos) {
   g.node_ms_total[kNativeQkv] += ms;
 }
 
-// One device pass over all n tokens when every weight takes the plain device path (same kernels as the single-token
-// chain, S = n rows). Returns false to fall back to the per-token loop.
-bool qkv_source_batched(DecodeSite &s, const float *in, float *out) {
-  auto &g = *s.owner;
-  auto &e = *g.engine;
-  const auto &c = e.model_file.architecture_config;
-  const std::string p = "blk." + std::to_string(s.layer) + ".";
-  const auto *an = resident(e, p + "attn_norm.weight");
-  const auto *qa = resident(e, p + "attn_q_a.weight");
-  const auto *qb = resident(e, p + "attn_q_b.weight");
-  const auto *kvn = resident(e, p + "attn_kv_a_norm.weight");
-  const auto *kvw = resident(e, p + "attn_kv.weight");
-  const auto *qan = resident(e, p + "attn_q_a_norm.weight");
-  if (!an || !qa || !qb || !kvn || !kvw || !qan || qa->meta.shape.size() < 2) return false;
-  if (!(e.gpu && e.gpu->device_id == g.device && !cpu_only_mode() && an->device_ptr && qa->device_ptr &&
-        qb->device_ptr && kvn->device_ptr && !qa->gpu_fast_ptr && kvw->device_ptr && !kvw->gpu_fast_ptr &&
-        qan->device_ptr))
-    return false;
-  const int ql = static_cast<int>(qa->meta.shape[1]);
-  const int qh = c.qk_nope + c.qk_rope;
-  const int query_n = g.H * qh;
-  const auto t0 = std::chrono::steady_clock::now();
-  if (!e.gpu->dsv41_qkv_chain_host_n(g.n, in, g.D, c.eps, an->device_ptr, qa->meta.type, qa->device_ptr, ql,
-                                     qan->device_ptr, qb->meta.type, qb->device_ptr, query_n, kvw->meta.type,
-                                     kvw->device_ptr, qh, kvn->device_ptr, out))
-    return false;
-  const size_t qkv_n = (size_t)g.D + ql + query_n + qh;
-  for (int t = 0; t < g.n; ++t) {
-    const float *row = out + (size_t)t * qkv_n;
-    dsv41_trace::save("attn-norm", s.layer, g.pos + t, row, g.D);
-  }
-  g.node_ms_total[kNativeQkv] += std::chrono::duration<double, std::milli>(
-      std::chrono::steady_clock::now() - t0).count();
-  return true;
-}
-
 void qkv_source_node(ggml_tensor *dst, int ith, int, void *ud) {
   if (ith != 0) return;
   NodeTimer node_timer_(9);
@@ -677,7 +641,6 @@ void qkv_source_node(ggml_tensor *dst, int ith, int, void *ud) {
   const auto *in = static_cast<const float *>(dst->src[0]->data);
   auto *out = static_cast<float *>(dst->data);
   const size_t qkv_n = (size_t)dst->ne[0];
-  if (g.n > 1 && qkv_source_batched(s, in, out)) return;
   for (int t = 0; t < g.n; ++t)
     qkv_source_token(s, in + (size_t)t * g.D, out + (size_t)t * qkv_n, g.pos + t);
 }
