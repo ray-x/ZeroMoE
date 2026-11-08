@@ -366,3 +366,16 @@ The "split" variant listed under the v96 notes (stage half of layer l+1 into slo
 Consequence: at the current 3090 + 5060 Ti residency plan the prefill ceiling is the v104 level (91.6-94.3 tok/s). Levers that remain, none tried: stage fewer bytes per layer (a smaller expert quantization for the cold set), raise GPU expert compute efficiency (~120 ms/layer on the IQ1_M kernel), or more VRAM. No code was changed; baseline v104 unchanged.
 
 Also this session: DSpark offline study (tools/dspark_study, commit df7f826) gave 0.35 accepted tokens per step, so speculation is parked (docs/design/dspark-support.md).
+
+## v109: nsys profile of the 959-token prefill (2026-11-08, binary source 46842a2, config = v104)
+
+Run dir `build_mtp_results/2026-11-08-prefill-nsys-v109/` (`prefill.nsys-rep`, `prefill.sqlite`; nsys `--delay=70 --duration=170 --kill=none`; the default `--kill=sigterm` kills the server when the duration ends and gives HTTP 408). Engine stats under nsys: request 2 `prefill_ms` 10,173 (94.26 tok/s), decode 12.0 tok/s, i.e. no measurable profiling overhead and the same rate as v104 on a fresh post-reboot boot. Engine per-layer totals for that prefill: `upload_ms` 4,399, `route_ms` 890, CPU-lane exposed `merge_wait_ms` 418 (worker 1,361, 16 layers), `payload_ms` 101.
+
+What the GPU timeline of one prefill (about 10.2 s) shows:
+- GPU kernels are not the limit. RTX 3090 kernels are busy 5-19% of each second (about 1.7 s in total); the 5060 Ti 3-8%. IQ1_M experts have no mmq path in ggml-cuda: they run `dequantize_block_iq1_m` (44 us x 15,090 over two requests) plus a cuBLAS GEMM, about 0.34 s per request, so a faster IQ1_M kernel can gain at most ~3%.
+- Copies run at link rate: pinned-to-3090 copies of at least 1 MiB move 35 GB at 12.3 GB/s (41 GB, 4,442 copies in the window; copy engine busy 3.23 s, burst span 3.68 s). Pageable-source copies (3.9 GB on the 3090, 3.1 GB on the 5060 Ti) run at 10.5 and 6.9 GB/s.
+- The host is one thread doing everything serially: in the prefill window `cudaStreamSynchronize` takes 5.7 s (7,682 calls, avg 742 us; 4.2 s of it overlaps a running H2D or peer copy, 1.1 s a running kernel) and `cudaMemcpyAsync` 2.0 s (6,776 calls, avg 293 us; pageable sources block the host).
+- `GpuTopology::upload_expert` (`core/gpu_topology.hpp` ~2897-3060) is fully synchronous per expert: `cudaHostRegister` (already registered, benign), `cudaMemcpyAsync` on `copy_stream`, then an immediate `cudaStreamSynchronize`. Bubbles between consecutive big copies inside staging bursts total only 449 ms (4,298 gaps, avg 104 us), but the engine's `upload_ms` (4.40 s) exceeds the GPU copy burst span (3.68 s) and copy-busy time (3.23 s) by 0.7-1.2 s of host overhead.
+- Decode window for reference: 5.3 s for 64 tokens, GPU 3090 about 21% busy.
+
+Candidate lever (not implemented): issue a layer's staging uploads back-to-back (the `upload_expert_async` path with per-slot events) and synchronize once, in the cpu-cold prefill path, which currently forces `async_upload = false`. It moves the same bytes into the same slots in the same order, so routes should stay identical; it needs no extra VRAM. Upper bound from this profile is 0.45-1.2 s of the 10.2 s prefill, i.e. roughly 98-106 tok/s. Not yet measured.
