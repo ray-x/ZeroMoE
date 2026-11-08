@@ -163,3 +163,18 @@ Upper bound for that kernel work: qkv + out-projection are about 49 ms of the 25
 New `q5_K_kquant_matmul_kernel_lane8_mt` (each weight block dequantised once, applied to S rows, per-token arithmetic identical to the S = 1 lane8 kernel) used by `launch_q5_K_matmul` for 2 <= S <= 8, plus the multi-token qkv chain and a multi-token grouped out-projection in the batch unit. Same teacher-forced L = 4 run: logits **identical** to v116/v119 (cosine mean 0.99719, min 0.8854, argmax 126/126), confirming bit-identical numerics. Node times per 4-token pass: qkv 23.4 -> 20.3 ms, out-projection 23.7 -> 18.3 ms, pass mean 258 -> 243.5 ms (32 passes). Only ~15 ms of the 54 ms/token slope moved, so weight dequantisation was not the dominant cost of these nodes: they are still ~3x their S = 1 time (qkv 0.5 ms per layer per pass vs 0.16 ms), pointing at per-call overhead (host packing, synchronous H2D/D2H copies, stream syncs) rather than math.
 
 Timed custom nodes now sum to ~113 ms of the 243 ms pass (comp_ctx 50, SWA 25-27, qkv 20, out-proj 18, engram 3, logits 4). The remaining ~130 ms is outside those nodes; at S = 1 the same remainder is ~49 ms (77 ms step minus ~28 ms of nodes), so the MoE site (GPU experts over S rows, verify-mode CPU lane per token, syncs) grows by ~80 ms for 4 tokens: ~27 ms per extra token, more than the 11 ms/step CPU-lane share assumed earlier. `moe_node` reports 0.0 because the cache-MoE site runs through a different callback; it has no timer yet.
+
+## Step 8 (v120 log analysis, 2026-11-08): where the MoE site's time goes in a 4-token pass
+
+From the per-layer `[DSV41-CACHE-MOE]` and `[DSV41-CACHE-MOE-CPU]` lines of the v120 run (32 passes, 1,280 layer-calls, parsed per pass):
+
+| per 4-token pass (40 layers) | ms |
+|---|---|
+| route node (host) | 7 |
+| expert upload / staging | 4 |
+| CPU cold lane worker time | 57.7 (cold experts 47.9 per pass over 22.8 layers) |
+| CPU lane wait exposed on the critical path (`merge_wait_ms`) | 24.0 |
+
+So host-side routing and staging are negligible (11 ms) and the CPU lane exposes 24 ms of a 243 ms pass. The remaining ~95 ms of the pass outside the timed custom nodes and these sites is GPU graph work and stream synchronisation (the GPU is busy only ~27% of the S = 1 decode window per the v83 nsys trace), which has no per-node timer here. Accounting for a pass of ~243 ms: attention-side custom nodes ~113 ms, exposed CPU lane 24 ms, route + staging 11 ms, GPU graph + syncs ~95 ms.
+
+Remaining reducible pieces and their ceilings: exposed CPU lane (24 ms, partly by grouping tokens per expert), `comp_ctx` (50 ms, parallel over tokens), SWA (25 ms). Even if all three went to zero the pass would be ~145 ms (T(4)/T(1) ~1.9); a realistic half of that gives ~195 ms (2.5x). The GPU-graph/sync remainder is the largest block and is the same host/GPU serialisation that caps S = 1 decode at 13 tok/s.
