@@ -91,3 +91,16 @@ Logs: `_perf_runs/20261104/q2g/remote/`.
 The node sends and waits inside one CPU node, so the round trip sits on the critical path (GPU idle during the wait). A 10 GbE-class
 link keeps ~87% of one 3090; 1 GbE ~70%. Next lever: send the routes at router time in an early node and join at the layer add
 (overlap with the master's CPU lane and the next GPU segment).
+
+## Overlapped send/recv (2026-11-08; shim rows are estimates, not performance results)
+`build_send` right after the router, `build_recv` after the layer's local branches (`ZEROMOE_REMOTE_OVERLAP=0` selects the old single node).
+96 tokens, 2 reps, short / mid tok/s, blocked time in recv per call:
+| link | single node (before) | overlapped |
+|---|---|---|
+| loopback | 45.44 / 43.57 (wait 110 us) | 45.41 / 42.75 (wait 42 us) |
+| 30 us, 10 Gbit/s shim | 39.75 / 38.16 (290 us) | 40.00 / 37.92 (223 us) |
+| 150 us, 1 Gbit/s shim | 31.79 / 30.65 (675 us) | 31.55 / 30.39 (615 us) |
+Overlap hides only the local GPU branch (~0.1 ms) behind the round trip; the next layer's router needs this layer's sum, so the
+rest of the round trip stays on the critical path and throughput does not move. The loss on a slow link is a per-layer latency
+(2 x one-way + worker compute) x ~24 remote layers, which only a lower latency link, fewer remote layers (`graph_gpu1_min_layer`),
+or batching across layers (speculative / MTP windows) can reduce. Kept as the default because it never lost more than noise.

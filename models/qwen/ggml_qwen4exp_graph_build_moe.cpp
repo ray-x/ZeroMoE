@@ -1024,11 +1024,19 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
       // split first and the two cards compute at the same time; the partial sum crosses PCIe once and is added below
       // (GLM's hot1 branch has the same order for the same reason).
       ggml_tensor *hot1_weighted = nullptr;
+      ggml_tensor *remote_ticket = nullptr;
+      ggml_tensor *remote_x = nullptr;
       if (have_gpu1 && tab.remap_gpu1 && tab.mask_gpu1) {
         ggml_tensor *ids_gpu1_raw = ggml_get_rows(ctx, tab.remap_gpu1, ids_flat);
         ggml_tensor *ids_gpu1 = ggml_reshape_2d(ctx, ids_gpu1_raw, c.topk, g.S);
         ggml_tensor *weights_gpu1 = ggml_mul(ctx, weights, lookup_like_weights(tab.mask_gpu1));
-        if (have_remote) {
+        if (have_remote && qwen4exp_remote::overlap()) {
+          remote_x = ggml_cont(ctx, input3);
+          remote_ticket = qwen4exp_remote::build_send(ctx, remote_x, ggml_cont(ctx, ids), ggml_cont(ctx, weights), tab.mask_gpu1, layer);
+          ggml_backend_sched_set_tensor_backend(g.sched, remote_x, g.cpu);
+          ggml_backend_sched_set_tensor_backend(g.sched, remote_ticket, g.cpu);
+          ggml_build_forward_expand(g.graph, remote_ticket);
+        } else if (have_remote) {
           hot1_weighted = qwen4exp_remote::build(ctx, ggml_cont(ctx, input3), ggml_cont(ctx, ids), ggml_cont(ctx, weights), tab.mask_gpu1, layer);
           ggml_backend_sched_set_tensor_backend(g.sched, hot1_weighted, g.cpu);
           ggml_build_forward_expand(g.graph, hot1_weighted);
@@ -1104,6 +1112,13 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
         }
       }
       experts = ggml_add(ctx, hot_weighted, cold_weighted);
+      if (remote_ticket) {
+        ggml_build_forward_expand(g.graph, experts);  // everything local first, then wait for the worker's reply
+        ggml_tensor *rr = qwen4exp_remote::build_recv(ctx, remote_x, remote_ticket, layer, static_cast<int>(c.topk));
+        ggml_backend_sched_set_tensor_backend(g.sched, rr, g.cpu);
+        ggml_build_forward_expand(g.graph, rr);
+        experts = ggml_add(ctx, experts, rr);
+      }
       if (!g.decode_mode && g.S > 1) {
         // Both branches read input3 = [D, 1, S] and per-token route ids, so
         // this layer's MoE output covers every token in the batch: the GPU

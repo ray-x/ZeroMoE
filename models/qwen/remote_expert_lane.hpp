@@ -20,4 +20,11 @@ std::string set_file_path();         // ZEROMOE_REMOTE_EXPERT_SET (may be empty)
 // x [D,1,1] f32, ids [topk,1] i32, w [1,topk,1] f32, mask [1,E,1] f32 (1 = the worker owns the expert).
 ggml_tensor *build(ggml_context *ctx, ggml_tensor *x, ggml_tensor *ids, ggml_tensor *w, ggml_tensor *mask, int layer);
 
+// Overlapped form: build_send posts the request (output is a 1-element ticket), build_recv waits for the reply and returns the
+// [D, topk, 1] partial. Placing build_send right after the router and build_recv after the layer's GPU branch lets the round
+// trip hide behind that work. overlap() is false when ZEROMOE_REMOTE_OVERLAP=0 (use the single-node build() above).
+bool overlap();
+ggml_tensor *build_send(ggml_context *ctx, ggml_tensor *x, ggml_tensor *ids, ggml_tensor *w, ggml_tensor *mask, int layer);
+ggml_tensor *build_recv(ggml_context *ctx, ggml_tensor *x, ggml_tensor *ticket, int layer, int topk);
+
 }  // namespace qwen4exp_remote
