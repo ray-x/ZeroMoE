@@ -432,10 +432,44 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
       const cudaError_t mem_status = cudaMemGetInfo(&free_bytes, &total_bytes);
       constexpr size_t kPhase2ArenaMargin = 768ull * 1024ull * 1024ull;
       const size_t expert_need = device_expert_bytes(*g);
-      const bool insufficient =
+      bool insufficient =
           mem_status != cudaSuccess ||
           expert_need > SIZE_MAX - kPhase2ArenaMargin ||
           free_bytes < expert_need + kPhase2ArenaMargin;
+      // A long context's KV/state arena takes VRAM the hot set was planned without (32K tokens: 1.6 GiB). Rather than decline
+      // the whole decode graph, drop the lowest-ranked experts (the tail of each layer's ranked list, from the largest layers
+      // first) until the arena fits; those experts simply run on the CPU lane.
+      if (insufficient && mem_status == cudaSuccess && free_bytes > kPhase2ArenaMargin &&
+          !g->split_gpu_expert_ids.empty()) {
+        // Leave what the scheduler's own allocation needs afterwards: its admission floor (alloc_floor_mib, 1 GiB by default)
+        // plus the decode workspace (~0.12 GiB) and some slack.
+        const long floor_mib = zeromoe::graphsettings::active_settings().tun.alloc_floor_mib.value;
+        const size_t keep_free = std::max<size_t>(
+            kPhase2ArenaMargin, (floor_mib > 0 ? static_cast<size_t>(floor_mib) : 1024ull) * 1024ull * 1024ull + (512ull << 20));
+        const size_t budget = free_bytes > keep_free ? free_bytes - keep_free : 0;
+        size_t bytes = expert_need;
+        size_t dropped = 0;
+        while (bytes > budget) {
+          int shrink_layer = -1;
+          size_t largest = 1;
+          for (const auto &[layer, ids] : g->split_gpu_expert_ids)
+            if (ids.size() > largest) { largest = ids.size(); shrink_layer = layer; }
+          if (shrink_layer < 0)
+            break;
+          g->split_gpu_expert_ids[shrink_layer].pop_back();
+          ++dropped;
+          bytes = device_expert_bytes(*g);
+        }
+        if (bytes <= budget) {
+          LOG_WARN("[GGML-QWEN-FULL] hot set shrunk by %zu experts to fit the decode arena: %.3f -> %.3f GiB (free %.3f GiB, "
+                   "margin %.3f GiB)\n",
+                   dropped, static_cast<double>(expert_need) / (1024.0 * 1024.0 * 1024.0),
+                   static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0),
+                   static_cast<double>(free_bytes) / (1024.0 * 1024.0 * 1024.0),
+                   static_cast<double>(keep_free) / (1024.0 * 1024.0 * 1024.0));
+          insufficient = false;
+        }
+      }
       if (insufficient) {
         qwen4exp_memory_snapshot("decode.vram_admission.declined", g->device,
                                  "compact_expert_arena");

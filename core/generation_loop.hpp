@@ -1167,8 +1167,22 @@ const bool token_loop_diag_enabled =
         engine.mtp_enabled && pc_reuse == 0 && pc_n_new == prompt_ids.size() &&
         !prompt_ids.empty();
     if (mtp_context_ready) {
+        // Per-token timing for the request stats (bench validity, decode rates): the time since the previous emitted token, so
+        // a speculation cycle that commits several tokens shows as one long step followed by near-zero ones; sums and rates
+        // stay right. The first step includes draft catch-up and graph setup and falls inside kSkipSteps.
+        auto mtp_prev_emit = std::chrono::steady_clock::now();
+        size_t mtp_emitted = 0;
         auto emit_mtp = [&](int next_token) {
             if (cancelled()) return false;
+            {
+                const auto now = std::chrono::steady_clock::now();
+                stats_scope.s.step_ms.push_back(static_cast<float>(
+                    std::chrono::duration<double, std::milli>(now - mtp_prev_emit).count()));
+                mtp_prev_emit = now;
+                if (mtp_emitted++ == 0)
+                    stats_scope.s.ttft_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::high_resolution_clock::now() - request_wall_start).count();
+            }
             perf().n_tokens_generated.fetch_add(1, std::memory_order_relaxed);
             // Same ordering fix as the main decode loop above: check for a
             // stop token before printing its decoded text, so a correctly-
