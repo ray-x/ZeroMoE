@@ -939,9 +939,16 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
     ggml_tensor *out_weight = resident_tensor(g, g.ctx, "output.weight");
     if (!out_norm || !out_weight)
       return false;
+    // A prefill batch only ever reads the logits of its last token (decode windows read every column), so project just that
+    // one: the 248,320-wide head for all S tokens cost ~1 MiB of logits per token of workspace (forcing the hot expert arena
+    // out of VRAM for long prompts) and ~1.3 GFLOP per token.
+    ggml_tensor *lm_src = g.output;
+    if (!g.decode_mode && g.S > 1 && g.output->ne[1] == g.S && g.output->ne[2] == 1 && g.output->ne[3] == 1)
+      lm_src = ggml_view_2d(g.ctx, g.output, g.output->ne[0], 1, g.output->nb[1],
+                            static_cast<size_t>(g.S - 1) * g.output->nb[1]);
     ggml_tensor *lm_in = ggml_mul(
         g.ctx,
-        ggml_rms_norm(g.ctx, g.output,
+        ggml_rms_norm(g.ctx, lm_src,
                       g.engine->model_file.architecture_config.eps),
         out_norm);
     g.logits = ggml_mul_mat(g.ctx, out_weight, lm_in);
