@@ -62,3 +62,21 @@ Every cell is above plain decode: +5% to +70%, central about +37% (14 ms, 40 ms 
 ## Decision
 
 The measured marginal cost makes speculation a likely win, so milestones 2-4 are worth building: (2) an S = k+1 pass on the real decode graph with logits for every token, checked against sequential steps; (3) the same `T(S)` table measured on the decode graph; (4) the engine draft and the scheduling driver. Milestone 1 (decode-style lane over S tokens) is the patch above, still to be productised without env toggles.
+
+## Milestone 2 plan: the batched decode pass, node by node (route A)
+
+A separate `DecodeGraph` instance per batch size n (S = 1 stays byte-for-byte untouched), with `g.pos` -> `pos0` and `g.token` -> `ids[n]`. Layer-by-layer batch order is the same causal order prefill uses (layer l for tokens 0..n-1 before layer l+1), so stateful nodes loop over tokens inside the node, in order.
+
+| Piece (`ggml_deepseek_v41_graph_decode.cpp`) | Change |
+|---|---|
+| `g.input` `{D,HC,1}`, `hc_carry_in` `{HC,1}` | `{D,HC,n}`, `{HC,n}`; token 0 takes the pending pre-mix, tokens 1..n-1 the e0 seed (the layer-0 attention input is RMS-normalised, which removes the scale the carry would apply, so this matches sequential decode up to rounding) |
+| GPU HC ops (`hc()`, `ggml_dsv4_hc_pre/comb`) | already take a token dimension; reshape from `1` to `n` |
+| `engram_node` | `layer_input_fn(e, layer, n, pos0, ids)`; the family op already takes S |
+| `qkv_source_node` | output `{qkv_n, n}`; loop tokens, per-token device chain call |
+| `swa_node` | `attention_fn(e, layer, in, n, pos0, out)`; the family op already takes S |
+| `compressed_context_node`, `compressed_node`, `grouped_outproj_node` | output `{.., n}`; loop tokens with `pos0 + t`, state updates in token order |
+| MoE site (`v41_build_cache_moe`) | verify mode: no staging, CPU lane = per-token quantised grouped dot (patch `docs/experiments/dsv41-small-s-quant-lane.patch`, productised as a site flag, no env toggles) |
+| `logits_node`, final collapse, DSpark taps | n rows; the head runs once for all rows |
+| Engine entry | `deepseek41_decode_batch(engine, ids[n], pos0, logits[n])` plus save/restore of the stateful pieces (SWA ring write position is positional; compressed-KV accumulators, indexer keys, engram history and the HC pending pre-mix need a checkpoint) |
+
+Acceptance for milestone 2 (all teacher-forced, same tokens, same GGUF): logits of the n-token pass against n sequential decode steps (cosine, max abs error, routed expert IDs and weights equal, as `scripts/validate_vs_llama.sh` style per-frame checks); `check_full_graph_moe_run.py --full-fit`; and the S = 1 decode baseline re-measured at v104 levels after the change.
