@@ -432,10 +432,16 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
       const cudaError_t mem_status = cudaMemGetInfo(&free_bytes, &total_bytes);
       constexpr size_t kPhase2ArenaMargin = 768ull * 1024ull * 1024ull;
       const size_t expert_need = device_expert_bytes(*g);
+      // After the arena the scheduler still needs its admission floor (alloc_floor_mib, 1 GiB by default) plus the decode
+      // workspace, so the arena margin is the larger of the fixed margin and floor + 0.5 GiB.
+      const long admit_floor_mib = zeromoe::graphsettings::active_settings().tun.alloc_floor_mib.value;
+      const size_t admit_margin = std::max<size_t>(
+          kPhase2ArenaMargin,
+          (admit_floor_mib > 0 ? static_cast<size_t>(admit_floor_mib) : 1024ull) * 1024ull * 1024ull + (512ull << 20));
       bool insufficient =
           mem_status != cudaSuccess ||
-          expert_need > SIZE_MAX - kPhase2ArenaMargin ||
-          free_bytes < expert_need + kPhase2ArenaMargin;
+          expert_need > SIZE_MAX - admit_margin ||
+          free_bytes < expert_need + admit_margin;
       // A long context's KV/state arena takes VRAM the hot set was planned without (32K tokens: 1.6 GiB). Rather than decline
       // the whole decode graph, drop the lowest-ranked experts (the tail of each layer's ranked list, from the largest layers
       // first) until the arena fits; those experts simply run on the CPU lane.
@@ -444,8 +450,12 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
         // Leave what the scheduler's own allocation needs afterwards: its admission floor (alloc_floor_mib, 1 GiB by default)
         // plus the decode workspace (~0.12 GiB) and some slack.
         const long floor_mib = zeromoe::graphsettings::active_settings().tun.alloc_floor_mib.value;
+        // With graph-native MTP the draft head is built right after this graph: ~2.4 GB of weights plus its KV and workspace
+        // (MTP-GRAPH-BUILD: weights=2414401280 state=65011712), which must still fit.
+        const size_t mtp_reserve = engine.mtp_enabled ? (3ull << 30) : 0;
         const size_t keep_free = std::max<size_t>(
-            kPhase2ArenaMargin, (floor_mib > 0 ? static_cast<size_t>(floor_mib) : 1024ull) * 1024ull * 1024ull + (512ull << 20));
+            kPhase2ArenaMargin, (floor_mib > 0 ? static_cast<size_t>(floor_mib) : 1024ull) * 1024ull * 1024ull + (512ull << 20)) +
+            mtp_reserve;
         const size_t budget = free_bytes > keep_free ? free_bytes - keep_free : 0;
         size_t bytes = expert_need;
         size_t dropped = 0;
