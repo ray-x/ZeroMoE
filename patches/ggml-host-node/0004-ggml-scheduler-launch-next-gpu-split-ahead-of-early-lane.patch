@@ -1,0 +1,111 @@
+--- a/src/ggml-backend.cpp
++++ b/src/ggml-backend.cpp
+@@ -26,6 +26,10 @@
+ #if defined(__GNUC__) && !defined(_WIN32)
+ extern "C" int zeromoe_ggml_sched_early_cpu(
+     ggml_backend_t, ggml_cgraph *, int64_t *, int64_t *) __attribute__((weak));
++// Optional: asked before the early lane runs, whether the GPU split that follows it may be launched first. Returning 1 means the
++// engine enqueued a stream-side wait that the lane releases after its result copy; the lane then MUST run (early_cpu returns 1).
++extern "C" int zeromoe_ggml_sched_early_cpu_pregate(
++    ggml_backend_t, ggml_cgraph *, ggml_backend_t) __attribute__((weak));
+ extern "C" {
+ GGML_API int ggml_backend_sched_early_cpu_supported();
+ int ggml_backend_sched_early_cpu_supported() {
+@@ -1971,13 +1975,48 @@
+     }
+ }
+ 
++// Body of an ordinary (non early-CPU, no callback_eval) split, used to launch a GPU split ahead of the lane that feeds it.
++static enum ggml_status ggml_backend_sched_run_plain_split(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, int prev_backend_id) {
++    const int split_backend_id = split->backend_id;
++    ggml_backend_t split_backend = sched->backends[split_backend_id];
++    if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
++        if (sched->events[prev_backend_id][sched->cur_copy] != NULL) {
++            ggml_backend_event_synchronize(sched->events[prev_backend_id][sched->cur_copy]);
++        } else {
++            ggml_backend_synchronize(sched->backends[prev_backend_id]);
++        }
++    }
++    for (int input_id = 0; input_id < split->n_inputs; input_id++) {
++        if (!ggml_backend_sched_is_host_weight(split->inputs[input_id])) {
++            ggml_backend_sched_copy_input(sched, split, split->inputs[input_id]);
++        }
++    }
++    for (int input_id = 0; input_id < split->n_inputs; input_id++) {
++        if (ggml_backend_sched_is_host_weight(split->inputs[input_id])) {
++            ggml_backend_sched_copy_input(sched, split, split->inputs[input_id]);
++        }
++    }
++    enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
++    if (ec != GGML_STATUS_SUCCESS) {
++        return ec;
++    }
++    if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
++        ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
++    }
++    return GGML_STATUS_SUCCESS;
++}
++
+ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
+     GGML_ASSERT(sched);
+     struct ggml_backend_sched_split * splits = sched->splits;
+ 
+     int prev_backend_id = -1;
++    int launched_ahead = -1;
+ 
+     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
++        if (split_id == launched_ahead) {
++            continue;  // already launched before the lane that feeds it
++        }
+         struct ggml_backend_sched_split * split = &splits[split_id];
+         int split_backend_id = split->backend_id;
+         ggml_backend_t split_backend = sched->backends[split_backend_id];
+@@ -1988,6 +2027,27 @@
+         int64_t early_wait_us = 0;
+         int64_t early_compute_us = 0;
+ #if defined(__GNUC__) && !defined(_WIN32)
++        if (!sched->callback_eval && split->n_inputs == 0 && zeromoe_ggml_sched_early_cpu_pregate != nullptr &&
++            split_id + 1 < sched->n_splits &&
++            ggml_backend_dev_type(ggml_backend_get_device(split_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU) {
++            struct ggml_backend_sched_split * next = &splits[split_id + 1];
++            ggml_backend_t next_backend = sched->backends[next->backend_id];
++            bool next_ok = ggml_backend_dev_type(ggml_backend_get_device(next_backend)) != GGML_BACKEND_DEVICE_TYPE_CPU;
++            for (int i = 0; next_ok && i < next->n_inputs; i++) {
++                // an input produced by this CPU split cannot be copied before the lane has run
++                if (ggml_backend_sched_get_tensor_backend(sched, next->inputs[i]) == split_backend) {
++                    next_ok = false;
++                }
++            }
++            if (next_ok && zeromoe_ggml_sched_early_cpu_pregate(split_backend, &split->graph, next_backend) == 1) {
++                enum ggml_status ec = ggml_backend_sched_run_plain_split(sched, next, split_backend_id);
++                if (ec != GGML_STATUS_SUCCESS) {
++                    return ec;
++                }
++                launched_ahead = split_id + 1;
++                prev_backend_id = next->backend_id;
++            }
++        }
+         if (!sched->callback_eval && split->n_inputs == 0 &&
+             ggml_backend_dev_type(ggml_backend_get_device(split_backend)) ==
+                 GGML_BACKEND_DEVICE_TYPE_CPU &&
+@@ -1996,6 +2056,9 @@
+                 split_backend, &split->graph, &early_wait_us,
+                 &early_compute_us) == 1;
+         }
++        if (launched_ahead == split_id + 1 && !early_cpu) {
++            GGML_ABORT("early-CPU pregate accepted but the lane did not run");
++        }
+ #endif
+ 
+         // ensure the previous split's async work has completed before we start
+@@ -2066,7 +2129,9 @@
+             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
+         }
+ 
+-        prev_backend_id = split_backend_id;
++        if (launched_ahead != split_id + 1) {
++            prev_backend_id = split_backend_id;
++        }
+     }
+ 
+     return GGML_STATUS_SUCCESS;

@@ -128,6 +128,13 @@ struct EarlyReadyLane {
                                  // distinct from `completed`, which marks run() finished (§3.8)
   bool skip_all_hot = false;
   bool async_output_copy = false;
+  // Launch-ahead gate (docs/design/qwen-launch-hiding.md): a 32-bit counter in mapped pinned memory. gate_next() makes the producer
+  // stream wait for counter >= token before the following GPU split's graph runs; run() releases it with a stream-ordered write
+  // after the cold result copy, so that split can be launched before the lane runs.
+  uint32_t *gate_host = nullptr;
+  unsigned long long gate_dev = 0;
+  uint32_t gate_token = 0, gate_pending = 0;
+  bool gate_failed = false;
   bool resident_tables = false;
   std::vector<uint8_t> cold_mask;
   // Buffers owned on behalf of the builder (e.g. host copies of routing tables).
@@ -564,6 +571,44 @@ struct EarlyReadyLane {
                static_cast<unsigned long long>(calls));
   }
 
+  using StreamValueFn = int (*)(cudaStream_t, unsigned long long, unsigned int, unsigned int);
+  static StreamValueFn stream_value_fn(const char *name) {
+    void *fn = nullptr;
+    cudaDriverEntryPointQueryResult q{};
+    if (cudaGetDriverEntryPoint(name, &fn, cudaEnableDefault, &q) != cudaSuccess || q != cudaDriverEntryPointSuccess)
+      return nullptr;
+    return reinterpret_cast<StreamValueFn>(fn);
+  }
+
+  // Enqueues the wait on the producer stream. Returns false (and leaves everything unchanged) when the gate cannot be used.
+  bool gate_next() {
+    if (gate_failed || !async_output_copy || !producer_stream) return false;
+    static const StreamValueFn wait_fn = stream_value_fn("cuStreamWaitValue32");
+    static const StreamValueFn write_fn = stream_value_fn("cuStreamWriteValue32");
+    if (!wait_fn || !write_fn) { gate_failed = true; return false; }
+    if (!gate_host) {
+      if (cudaHostAlloc(reinterpret_cast<void **>(&gate_host), sizeof(uint32_t), cudaHostAllocMapped) != cudaSuccess) {
+        gate_failed = true; return false;
+      }
+      *gate_host = 0;
+      void *dp = nullptr;
+      if (cudaHostGetDevicePointer(&dp, gate_host, 0) != cudaSuccess) { gate_failed = true; return false; }
+      gate_dev = reinterpret_cast<unsigned long long>(dp);
+    }
+    const uint32_t token = gate_token + 1;
+    if (wait_fn(producer_stream, gate_dev, token, 0 /* CU_STREAM_WAIT_VALUE_GEQ */) != 0) { gate_failed = true; return false; }
+    gate_token = token;
+    gate_pending = token;
+    return true;
+  }
+
+  void gate_release() {
+    if (!gate_pending) return;
+    static const StreamValueFn write_fn = stream_value_fn("cuStreamWriteValue32");
+    GGML_ASSERT(write_fn && write_fn(output_stream, gate_dev, gate_pending, 0) == 0);
+    gate_pending = 0;
+  }
+
   void run() {
     GGML_ASSERT(!completed);
     ZE_NVTX("lane.run");
@@ -772,6 +817,7 @@ struct EarlyReadyLane {
           cudaMemcpyHostToDevice, output_stream) == cudaSuccess);
       GGML_ASSERT(cudaEventRecord(output_done, output_stream) == cudaSuccess);
       GGML_ASSERT(cudaStreamWaitEvent(producer_stream, output_done, 0) == cudaSuccess);
+      gate_release();  // after the copy in stream order: the pre-launched split may now run
       ++output_uploads;
     }
     wait_us += copied - start; compute_us += done - copied;

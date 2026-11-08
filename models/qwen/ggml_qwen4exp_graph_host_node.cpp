@@ -600,6 +600,29 @@ extern "C" int zeromoe_ggml_sched_early_cpu(
   return 1;
 }
 
+// Asked by the patched scheduler (patch 0004) before the lane runs: may the GPU split after it be launched first? 1 = yes, the
+// producer stream now waits on the lane's gate, and the scheduler will run the lane next (this must mirror the checks above).
+extern "C" int zeromoe_ggml_sched_early_cpu_pregate(
+    ggml_backend_t backend, ggml_cgraph *graph, ggml_backend_t next_backend) {
+  if (zeromoe::graphsettings::active_settings().tun.early_ready_prelaunch.value == 0) return 0;
+  EarlyReadyLane *context = nullptr;
+  for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+    auto *node = ggml_graph_node(graph, i);
+    if (node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE ||
+        node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE)
+      continue;
+    if (node->op != GGML_OP_MAP_CUSTOM1 || !node->extra || context) return 0;
+    auto *candidate = static_cast<EarlyReadyLane *>(node->extra);
+    if (candidate->magic != EarlyReadyLane::kMagic) return 0;
+    context = candidate;
+  }
+  if (!context || context->cpu != backend || context->device < 0) return 0;
+  // Only the CUDA backend that owns the lane's producer stream can be gated.
+  const std::string want = "CUDA" + std::to_string(context->device);
+  if (want != ggml_backend_dev_name(ggml_backend_get_device(next_backend))) return 0;
+  return context->gate_next() ? 1 : 0;
+}
+
 extern "C" bool zeromoe_qwen4exp_cuda_host_node_enqueue(
     const ggml_tensor *node, cudaStream_t stream) {
   if (!node || node->op != GGML_OP_CPY || !node->extra || !stream)

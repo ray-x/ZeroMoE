@@ -112,6 +112,7 @@ struct GraphSettings {
   Resolved<long> early_ready;              // -1 = on when the layer has overlap work, 0 off, 1 forced
   Resolved<long> early_ready_skip_all_hot;
   Resolved<long> early_ready_async_output;
+  Resolved<long> early_ready_prelaunch;  // launch the GPU split after the lane before the lane runs (patch 0004); default off
   Resolved<long> early_ready_resident_tables;
   Resolved<long> early_ready_stage_verify;
   Resolved<long> early_ready_all_split;
@@ -338,6 +339,8 @@ inline const std::vector<Field<long>> &long_fields() {
       {"early_ready_stage_verify", ZEROMOE_SETTINGS_REF(tun.early_ready_stage_verify), 0, Parse::FlagOn,
        claims_for(Family::Qwen), {}, false},
       {"early_ready_all_split", ZEROMOE_SETTINGS_REF(tun.early_ready_all_split), 1, Parse::FlagUnlessOff,
+       claims_for(Family::Qwen), {}, false},
+      {"early_ready_prelaunch", ZEROMOE_SETTINGS_REF(tun.early_ready_prelaunch), 0, Parse::FlagOn,
        claims_for(Family::Qwen), {}, false},
       {"early_ready_predict", ZEROMOE_SETTINGS_REF(tun.early_ready_predict), 0, Parse::FlagOn,
        claims_for(Family::Qwen), {}, false},
@@ -665,6 +668,7 @@ inline const char *meaning(const std::string &name) {
       {"early_ready_resident_tables", "Qwen early-ready resident tables (default on)."},
       {"early_ready_stage_verify", "Qwen early-ready stage verification (default off)."},
       {"early_ready_all_split", "Qwen early-ready all-split (default on)."},
+      {"early_ready_prelaunch", "Qwen: launch the GPU split after the early lane before the lane runs (needs ggml patch 0004; default off)."},
       {"early_ready_predict", "Qwen early-ready predict (default off)."},
       {"early_ready_predict_layer", "Qwen early-ready predict layer (-1 = all)."},
       {"remote_experts", "Qwen: host:port of an expert_worker that serves the graph_gpu1_hot_gib pool (empty = local)."},
