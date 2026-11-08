@@ -199,3 +199,30 @@ What would actually cut the pass: batch the per-token attention work on the devi
 ## Step 11 (v123, 2026-11-08): compressed-layer attention as one S = 4 call: slower and inexact, reverted
 
 `deepseek41_attention_projected_context_n` (the existing attention implementation over S rows, behind `ZEROMOE_DSV41_BATCH_ATTN_N=1`), used by the compressed-context node. Teacher-forced L = 4: comp_ctx 50 -> 170 ms per pass, pass mean 243.5 -> 385 ms, logits far off (cosine mean 0.9648, min 0.597, argmax 88/126). The S > 1 branch of the implementation uses the CPU indexer-scoring and head-attention loops (the GPU kernels are gated on S == 1) and its numerics differ from the decode path. Reverted. Conclusion: the multi-token attention has to be new device kernels that keep the S = 1 kernels' arithmetic; reusing the prefill-style path is both slower and inexact.
+
+## Step 12 (v125, 2026-11-08): the missing T(6) point and the final go/no-go table
+
+Same prompt, config and harness as v116-v120 (teacher-forced lookahead, 64 generated tokens, two requests), binary `d0af196` plus a temporary per-pass log line (the only source delta; the run's manifest is labelled dirty and the diff is saved with the artifacts). `T(1) = 77 ms` is the v124 production decode step (13.18-13.38 tok/s = 74.7-75.9 ms/token; 77 ms is the established pass reference).
+
+| tokens per pass (L) | passes | steady median | steady mean (drop first 2) | min | marginal per extra token |
+|---|---|---|---|---|---|
+| 4 (v120/v125) | 32 | 242.5 ms | 245.3 ms | 223.6 | (242.5 - 77) / 3 = 55.2 ms |
+| 6 (v125) | 20 | 336.6 ms | 339.8 ms | 313.6 | (336.6 - 77) / 5 = 51.9 ms |
+
+The v125 L = 4 point reproduces v120's 243.5 ms, so the two measurements agree. The marginal cost is flat at ~52-55 ms per verified token, i.e. **each extra verified token costs 68-72% of a whole decode step**; the pass does not amortise weight traffic.
+
+Break-even against the v124 plain decode (13.0-13.4 tok/s) with the offline Lucebox acceptance (block 3 = 2.25 tokens/step, block 5 = 2.73 tokens/step), and the pass budget left for the draft round:
+
+| verify block | tokens per step | pass time today | break-even pass time at 13.0 tok/s | headroom for the draft | measured gap |
+|---|---|---|---|---|---|
+| 1 (L = 2, v117) | 1.75 | 149 ms | 134.6 ms | -14 ms | pass is 11% too slow |
+| 3 (L = 4) | 2.25 | 242.5 ms | 173.1 ms | -70 ms | pass is 40% too slow |
+| 5 (L = 6) | 2.73 | 336.6 ms | 210.0 ms | -127 ms | pass is 60% too slow |
+
+Even with a zero-cost draft, every block is slower than plain decode: 11.7, 9.3 and 8.1 tok/s. The pass must get **1.3-1.7x faster** before the draft cost is even considered. A realistic optimised floor is 145-205 ms for L = 4 (v120 step 8 bounds: even zeroing the attention nodes, the exposed CPU lane and route/staging leaves ~145 ms; the handoff's more conservative kernel-only estimate is ~205 ms), so the optimistic end is break-even only if the draft is free; with a 10-40 ms draft it is 0.8-1.0x.
+
+Artifacts: `build_mtp_results/2026-11-08-lookahead-t6-v125/` (L4/ and L6/ server logs, logit and layer dumps, request results, binary manifest, temporary-instrumentation diff, drive.sh).
+
+## Decision update (v125): the DSpark verifier stays parked
+
+The missing T(6) point confirms the v120 conclusion. Speculation on this graph is a net loss at every block size with the current per-token pass, and the kernel work needed to reach break-even (device-resident multi-token indexer score + head attention, true multi-vector QKV/out-projection, per-expert token grouping in the verify CPU lane) is large and only reaches break-even before the draft. Do not build WP3-WP7 on this cost model. Revisit only if a device-resident attention rewrite lands for its own sake (it would also cut the S = 1 host round trips that cap plain decode).

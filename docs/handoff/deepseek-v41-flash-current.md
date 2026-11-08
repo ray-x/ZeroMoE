@@ -450,3 +450,28 @@ Request-2 steady decode is 2.6% faster in every pair (-1.91, -2.31, -1.78 ms); t
 3. The 126/token D2H input sync (9.6 ms/token) needs the CPU-split inputs to be produced on the CPU or copied asynchronously into pinned host memory; it is not a scheduler setting.
 
 **Do not retry.** `parallel=false` for the decode scheduler (this section); batching the prefill staging syncs alone (v110); the v99/v101 prefetch designs (pins/routes regress).
+
+## v125: T(6) measured; the DSpark verifier is a net loss at every block size (2026-11-08)
+
+**Measurement.** Same 959-token prompt, 64 generated teacher-forced tokens, two requests, same TOML and `guarded_start.sh` harness as v116-v120. Binary from HEAD `d0af196` plus a temporary per-pass `[BATCH-LOOKAHEAD]` log line (the only source delta; manifest `dirty=True`, the diff is saved in the run directory). Run dir `build_mtp_results/2026-11-08-lookahead-t6-v125/` with `L4/` and `L6/` (server logs, `logits_B.bin`, `layers_B.bin`, request results, gate and admission files), `drive.sh`, `binary-manifest.json`, `temporary-instrumentation.diff`, `source-commit.txt`.
+
+| tokens per pass | passes | steady median | steady mean | min | marginal per extra token |
+|---|---:|---:|---:|---:|---:|
+| 4 | 32 | 242.5 ms | 245.3 ms | 223.6 | 55.2 ms |
+| 6 | 20 | 336.6 ms | 339.8 ms | 313.6 | 51.9 ms |
+
+The L = 4 point reproduces v120's 243.5 ms, so the harness is stable. The marginal cost is flat at ~52-55 ms per verified token: 68-72% of the 77 ms single step.
+
+**Go/no-go (offline Lucebox acceptance: block 3 = 2.25 tokens/step, block 5 = 2.73; plain decode 13.0-13.4 tok/s).**
+
+| block | tokens/step | pass today | break-even at 13.0 tok/s | draft headroom |
+|---|---|---:|---:|---:|
+| 1 (L=2) | 1.75 | 149 ms | 134.6 ms | -14 ms |
+| 3 (L=4) | 2.25 | 242.5 ms | 173.1 ms | -70 ms |
+| 5 (L=6) | 2.73 | 336.6 ms | 210.0 ms | -127 ms |
+
+Every block is slower than plain decode even with a free draft (11.7 / 9.3 / 8.1 tok/s). The pass needs 1.3-1.7x before the draft cost is considered; the realistic floor is 145-205 ms for L = 4, i.e. break-even at best before the draft. **Decision: WP3-WP7 (engine draft, rollback state, speculation loop) stay unbuilt on this cost model.** Details and the reverted experiments are in `docs/design/dsv41-multitoken-verify.md` steps 1-12.
+
+**State of the tree.** The temporary per-pass log line in `models/deepseek/ggml_deepseek_v41_graph_batch.cpp` is uncommitted on purpose (it is the instrument for the next verifier run if the decision is reversed); the rest of the batch unit and its env toggles are the developer-only pieces described in the 2026-11-08 handoff above and remain to be removed once the DSpark question is closed.
+
+**What is left that is worth doing.** The same per-layer host round trips that make the verifier expensive also cap plain decode at 13 tok/s (v124: qkv 6.2 ms, out-projection 5.0, head attention 5.2, D2H input sync 9.6 per token; GPU ~40% busy). Making the S = 1 attention chain device-resident is the highest-value decode lever and is a prerequisite for any future multi-token kernel work.
