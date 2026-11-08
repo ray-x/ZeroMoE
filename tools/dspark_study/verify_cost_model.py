@@ -34,6 +34,6 @@ res = {k for k, _ in use.most_common(resident_n)}
 miss = lambda t, l: {e for e in t[l] if (l, e) not in res}  # noqa: E731
 m1 = statistics.mean(sum(len(miss(t, l)) for l in range(40)) for t in toks)
 print(f"decode tokens {len(toks)}, resident {resident_n}: missed experts per token {m1:.2f}")
-for B in (2, 3, 4, 5, 6):
+for B in (2, 3, 4, 5, 6, 8, 16, 32):
     mb = [sum(len(set().union(*[miss(t, l) for t in toks[i:i + B]])) for l in range(40)) for i in range(len(toks) - B + 1)]
     print(f"block {B}: distinct missed experts {statistics.mean(mb):.1f} (x{statistics.mean(mb) / m1:.2f} of one token)")
