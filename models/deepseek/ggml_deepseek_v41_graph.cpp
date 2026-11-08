@@ -1287,6 +1287,22 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
                 topo->find_expert(site.layer, expert) == nullptr});
           }
         }
+        // Verify mode (S > 1, no staging, no spill on this layer): the masked-route placeholder still needs one
+        // same-layer expert in a GPU slot. Borrow an unrouted DDR expert of this layer for it.
+        if (site.verify_mode && stage_candidates.empty() && dummy[b].empty()) {
+          for (int x = 0; x < c.n_experts; ++x) {
+            if (owner[(size_t)x] >= 0 || cpu_spill_pins.blocks[(size_t)x]) continue;
+            if (topo->find_expert(site.layer, x)) continue;
+            MoEExpertBlock *blk = nullptr;
+            ram->get_experts_batch(e, site.layer, &x, 1, &blk);
+            if (!blk || !blk->slab_buffer) continue;
+            ram->ram_pin(*blk);
+            cpu_spill_pins.blocks[(size_t)x] = blk;   // the guard unpins it
+            ++ddr_dummy_candidates;
+            stage_candidates.push_back({x, blk->expert_id, true, true, true, true});
+            break;
+          }
+        }
         const auto stage_plan =
             zeromoe::memory::plan_deepseek_prefill_dummy_stage(
                 site.cpu_cold_prefill, dummy[b].size(), local_dynamic_slots,

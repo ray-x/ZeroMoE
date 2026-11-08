@@ -19,6 +19,8 @@
 #include "moe_router.hpp"
 #include <stdexcept>
 #include <deque>
+#include <fstream>
+#include <map>
 #include <cmath>
 #include <cstdlib>
 
@@ -50,6 +52,8 @@ struct DecodeGraph : FullGraph {
   int token = 0;
   int n = 1;                 // tokens per pass (speculative verification); n = 1 is plain decode
   std::vector<int> ids;      // the n token ids of the current pass
+  std::vector<std::vector<int>> cand;     // per-token indexer selection shared by the layers after an index-source layer
+  std::vector<ggml_tensor *> layer_res;  // TEMPORARY: per-layer output streams (ZEROMOE_DSV41_LAYER_DUMP)
   bool cache_moe_graph = false;
   std::vector<DecodeSite> sites;
   std::vector<DecodeHcSite> hc_sites;
@@ -72,6 +76,14 @@ struct DecodeGraph : FullGraph {
   PerfCounters::Snapshot perf_at_first_run{};
 };
 constexpr int kMaxBatch = 8;
+int subdump_layer() {   // TEMPORARY: ZEROMOE_DSV41_SUBDUMP=<layer>, file ZEROMOE_DSV41_SUBDUMP_FILE
+  static const int l = [] { const char *v = std::getenv("ZEROMOE_DSV41_SUBDUMP"); return v ? std::atoi(v) : -1; }();
+  return l;
+}
+bool layer_dump_on() {
+  static const bool on = [] { const char *v = std::getenv("ZEROMOE_DSV41_LAYER_DUMP"); return v && v[0]; }();
+  return on;
+}
 std::array<std::unique_ptr<DecodeGraph>, kMaxBatch + 1> decodes;  // indexed by n
 StreamingEngine *cache_moe_graph_failed_engine = nullptr;
 StreamingEngine *runtime_engine = nullptr;
@@ -89,9 +101,11 @@ bool v41_grouped_outproj_gpu_enabled() {
 
 void mark_trace(DecodeGraph &g, const char *label, int layer,
                 ggml_tensor *value) {
-  if (!value || !dsv41_trace::directory() ||
+  if (!value) return;
+  const bool sub = subdump_layer() >= 0 && subdump_layer() == layer;
+  if (!sub && (!dsv41_trace::directory() ||
       (dsv41_trace::selected_layer() >= 0 &&
-       dsv41_trace::selected_layer() != layer))
+       dsv41_trace::selected_layer() != layer)))
     return;
   g.traces.push_back({layer, label, value});
   ggml_set_output(value);
@@ -135,9 +149,12 @@ void engram_node(ggml_tensor *dst, const ggml_tensor *a, int ith, int,
   auto &s = *static_cast<DecodeSite *>(ud);
   auto &g = *s.owner;
   auto &e = *g.engine;
-  std::memcpy(e.hc_stream_buf.data(), a->data, ggml_nbytes(a));
-  e.family_ops.layer_input_fn(e, s.layer, g.n, g.pos, g.ids.data());
-  std::memcpy(dst->data, e.hc_stream_buf.data(), ggml_nbytes(dst));
+  const size_t slice = (size_t)g.D * g.HC * sizeof(float);
+  for (int t = 0; t < g.n; ++t) {
+    std::memcpy(e.hc_stream_buf.data(), static_cast<const char *>(a->data) + (size_t)t * slice, slice);
+    e.family_ops.layer_input_fn(e, s.layer, 1, g.pos + t, &g.ids[(size_t)t]);
+    std::memcpy(static_cast<char *>(dst->data) + (size_t)t * slice, e.hc_stream_buf.data(), slice);
+  }
   dsv41_trace::save("post-input-hook", s.layer, g.pos,
                     static_cast<const float *>(dst->data), g.D);
   g.node_ms_total[kHcAndEngram] +=
@@ -326,20 +343,39 @@ void swa_node(ggml_tensor *dst, const ggml_tensor *a, int ith, int,
   dsv41_trace::save("attn-input", s.layer, g.pos,
                     static_cast<const float *>(a->data), g.D);
   const auto t0 = std::chrono::steady_clock::now();
-  g.engine->family_ops.attention_fn(*g.engine, s.layer,
-      static_cast<const float *>(a->data), g.n, g.pos,
-      static_cast<float *>(dst->data));
+  for (int t = 0; t < g.n; ++t)
+    g.engine->family_ops.attention_fn(*g.engine, s.layer,
+        static_cast<const float *>(a->data) + (size_t)t * g.D, 1, g.pos + t,
+        static_cast<float *>(dst->data) + (size_t)t * g.D);
   const double ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - t0).count();
   g.node_ms_total[kAttentionHost] += ms;
   g.layer_attention_ms[(size_t)s.layer][0] += ms;
 }
 
-void compressed_token(DecodeSite &s, const float *in, const float *query, const float *kv, float *out, int pos) {
+
+// The indexer's top-k is shared between layers through ONE engine slot (engine.dsv41_candidate_positions, one entry per
+// token of the current call). A layer-by-layer n-token pass calls the attention one token at a time, so that slot would
+// hold only the last token's selection by the time the next layer runs. Keep one selection per token instead.
+template <class Fn>
+void with_token_selection(DecodeSite &s, int token_index, Fn &&call) {
+  auto &g = *s.owner;
+  auto &e = *g.engine;
+  const bool owns_index = s.layer < (int)e.dsv41_index_source_for_layer.size() &&
+                          e.dsv41_index_source_for_layer[(size_t)s.layer] == s.layer;
+  if (g.n > 1 && !owns_index) {
+    e.dsv41_candidate_positions.assign(1, g.cand[(size_t)token_index]);
+  }
+  call();
+  if (g.n > 1 && owns_index && !e.dsv41_candidate_positions.empty())
+    g.cand[(size_t)token_index] = e.dsv41_candidate_positions[0];
+}
+
+void compressed_token(DecodeSite &s, const float *in, const float *query, const float *kv, float *out, int pos, int ti) {
   auto &g = *s.owner;
   const auto t0 = std::chrono::steady_clock::now();
-  deepseek41_attention_projected(*g.engine, s.layer, pos, in, in + g.D,
-      query, kv, out);
+  with_token_selection(s, ti, [&] { deepseek41_attention_projected(*g.engine, s.layer, pos, in, in + g.D,
+      query, kv, out); });
   const double ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - t0).count();
   g.node_ms_total[kAttentionHost] += ms;
@@ -360,15 +396,15 @@ void compressed_node(ggml_tensor *dst, int ith, int, void *ud) {
     compressed_token(s, in,
         reinterpret_cast<const float *>(static_cast<const char *>(query->data) + (size_t)t * query->nb[1]),
         reinterpret_cast<const float *>(static_cast<const char *>(kv->data) + (size_t)t * kv->nb[1]),
-        reinterpret_cast<float *>(static_cast<char *>(dst->data) + (size_t)t * dst->nb[1]), g.pos + t);
+        reinterpret_cast<float *>(static_cast<char *>(dst->data) + (size_t)t * dst->nb[1]), g.pos + t, t);
   }
 }
 
-void compressed_context_token(DecodeSite &s, const float *in, const float *query, const float *kv, float *out, int pos) {
+void compressed_context_token(DecodeSite &s, const float *in, const float *query, const float *kv, float *out, int pos, int ti) {
   auto &g = *s.owner;
   const auto t0 = std::chrono::steady_clock::now();
-  deepseek41_attention_projected_context(
-      *g.engine, s.layer, pos, in, in + g.D, query, kv, out);
+  with_token_selection(s, ti, [&] { deepseek41_attention_projected_context(
+      *g.engine, s.layer, pos, in, in + g.D, query, kv, out); });
   const double ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - t0).count();
   g.node_ms_total[kAttentionHost] += ms;
@@ -390,7 +426,7 @@ void compressed_context_node(ggml_tensor *dst, int ith, int, void *ud) {
         reinterpret_cast<const float *>(static_cast<const char *>(norm_ql->data) + (size_t)t * norm_ql->nb[1]),
         reinterpret_cast<const float *>(static_cast<const char *>(query->data) + (size_t)t * query->nb[1]),
         reinterpret_cast<const float *>(static_cast<const char *>(kv->data) + (size_t)t * kv->nb[1]),
-        reinterpret_cast<float *>(static_cast<char *>(dst->data) + (size_t)t * dst->nb[1]), g.pos + t);
+        reinterpret_cast<float *>(static_cast<char *>(dst->data) + (size_t)t * dst->nb[1]), g.pos + t, t);
 }
 
 void grouped_outproj_token(DecodeSite &s, const float *context, float *out, int pos) {
@@ -807,16 +843,14 @@ bool build(DecodeGraph &g) {
         g.dspark_taps.push_back({l, acc});
       }
     }
-    mark_trace(g, "input", l,
-               ggml_view_2d(g.ctx, res, g.D, g.n, res->nb[2], 0));
+    mark_trace(g, "streams-in", l, ggml_cont(g.ctx, res));
     if (std::find(c.dsv41_engram_layer_ids.begin(),
                   c.dsv41_engram_layer_ids.end(), l) !=
         c.dsv41_engram_layer_ids.end()) {
       res = ggml_map_custom1(g.ctx, res, engram_node, 1, &g.sites[l]);
       ggml_backend_sched_set_tensor_backend(g.sched, res, g.cpu);
     }
-    mark_trace(g, "post-input-hook", l,
-               ggml_view_2d(g.ctx, res, g.D, g.n, res->nb[2], 0));
+    mark_trace(g, "streams-post-engram", l, ggml_cont(g.ctx, res));
     ggml_tensor *cur = nullptr, *attn_out = nullptr;
     ggml_tensor *gpu_post = nullptr, *gpu_comb = nullptr, *gpu_attn_pre = nullptr;
     // GPU hyper-connections (same ops as the prefill trunk): the host nodes
@@ -842,6 +876,7 @@ bool build(DecodeGraph &g) {
       if (!cur) return nullptr;
       ggml_backend_sched_set_tensor_backend(g.sched, cur, g.cpu);
     }
+    mark_trace(g, "attn-in", l, ggml_cont(g.ctx, cur));
     attn_out = attn.build(cur, l);
     if (!attn_out) return nullptr;
     if (gpu_hc_decode) {
@@ -887,6 +922,11 @@ bool build(DecodeGraph &g) {
   for (int l = 0; l < g.n_layers; ++l) {
     res = plan.build_layer(res, l);
     if (!res) return false;
+    if (layer_dump_on()) {
+      ggml_set_output(res);
+      ggml_build_forward_expand(g.graph, res);
+      g.layer_res.push_back(res);
+    }
   }
   carry = plan.carry;
   g.final_streams = res;
@@ -959,7 +999,8 @@ bool deepseek_v41_batch_decode_prepare_n(StreamingEngine &e, int n, int pos,
   decode.reset();
   auto g = std::make_unique<DecodeGraph>();
   g->n = n;
-  g->ids.assign((size_t)n, 0);   // the cache MoE sites keep this pointer: it must not be reallocated
+  g->ids.assign((size_t)n, 0);
+  g->cand.assign((size_t)n, {});   // the cache MoE sites keep this pointer: it must not be reallocated
   g->engine = &e;
   g->device = e.gpu_device_id >= 0 ? e.gpu_device_id : 0;
   g->S = n; g->decode_mode = true;
@@ -1091,6 +1132,96 @@ void selftest_after_step(StreamingEngine &e, int pos, int token, const float *lo
   selftest_active = false;
 }
 
+
+// ---- TEMPORARY developer lookahead test (remove once the n-token pass is proven) ----
+// ZEROMOE_DSV41_BATCH_LOOKAHEAD=L (2..8) with ZEROMOE_TEACHER_FORCE_TOKEN_FILE: at a plain step, run the L-token graph on the
+// next L teacher-forced tokens instead, return token 0's results, and serve the following L-1 steps from the cache. State
+// advances in order, so the result is directly comparable with plain decode (ZEROMOE_DSV41_LOGIT_DUMP=<file> dumps pos+logits).
+struct LookStep { std::vector<float> hidden, logits, streams; };
+std::vector<int> look_tokens; bool look_loaded = false;
+std::map<int, LookStep> look_cache;
+int look_first_pos = -1, look_last_pos = -2;
+double look_batch_ms = 0; int look_batches = 0;
+int lookahead_n() {
+  static const int n = [] {
+    const char *v = std::getenv("ZEROMOE_DSV41_BATCH_LOOKAHEAD");
+    return v ? std::clamp(std::atoi(v), 0, kMaxBatch) : 0;
+  }();
+  return n;
+}
+const std::vector<int> &look_file() {
+  if (!look_loaded) {
+    look_loaded = true;
+    if (const char *path = std::getenv("ZEROMOE_TEACHER_FORCE_TOKEN_FILE")) {
+      std::ifstream in(path); int t = 0;
+      while (in >> t) look_tokens.push_back(t);
+    }
+  }
+  return look_tokens;
+}
+FILE *logit_dump_file() {
+  static FILE *f = [] {
+    const char *path = std::getenv("ZEROMOE_DSV41_LOGIT_DUMP");
+    return path && path[0] ? std::fopen(path, "ab") : nullptr;
+  }();
+  return f;
+}
+void logit_dump(int pos, const float *logits, int vocab) {
+  if (FILE *f = logit_dump_file(); f && logits) {
+    const int32_t p = pos, v = vocab;
+    std::fwrite(&p, sizeof p, 1, f); std::fwrite(&v, sizeof v, 1, f);
+    std::fwrite(logits, sizeof(float), (size_t)vocab, f); std::fflush(f);
+  }
+}
+// returns false on a hard failure; sets done when this step was served from the lookahead
+bool lookahead_step(StreamingEngine &e, float *hidden, int pos, const int *ids, float *logits, int vocab, bool &done) {
+  done = false;
+  const int L = lookahead_n();
+  const auto &G = look_file();
+  if (L < 2 || G.empty() || !logits) return true;
+  if (pos != look_last_pos + 1) { look_first_pos = pos; look_cache.clear(); }
+  look_last_pos = pos;
+  const int idx = pos - look_first_pos;
+  if (idx >= (int)G.size() || G[(size_t)idx] != ids[0]) return true;
+  const auto &c = e.model_file.architecture_config;
+  const int D = c.hidden, HC = c.hc_mult;
+  auto serve = [&](const LookStep &st) {
+    std::memcpy(hidden, st.hidden.data(), (size_t)D * sizeof(float));
+    std::memcpy(logits, st.logits.data(), (size_t)vocab * sizeof(float));
+    e.hc_stream_buf = st.streams;
+    e.hc_pending_pre_mix.assign((size_t)HC, 0.0f); e.hc_pending_pre_mix[0] = 1.0f;
+    e.qwen4exp_full_graph_logits_ready = true; e.deepseek_v4_full_graph_output_ready = true;
+  };
+  if (auto it = look_cache.find(pos); it != look_cache.end()) { serve(it->second); look_cache.erase(it); done = true; return true; }
+  if (idx + L > (int)G.size()) return true;
+  std::vector<int> tokens(G.begin() + idx, G.begin() + idx + L);
+  std::vector<float> emb((size_t)L * D), hid((size_t)L * D), out((size_t)L * vocab);
+  const auto emb_it = e.resident_layers.find("token_embd.weight");
+  if (emb_it == e.resident_layers.end() || !emb_it->second.host_ptr) return true;
+  for (int i = 0; i < L; ++i) {
+    const int rb = row_bytes(emb_it->second.meta.type, D);
+    dequant_row(emb_it->second.meta.type, emb_it->second.host_ptr + (int64_t)tokens[(size_t)i] * rb,
+                emb.data() + (size_t)i * D, D);
+  }
+  hc_expand_embedding(e, emb.data(), L, D);
+  if (!deepseek_v41_batch_decode_prepare_n(e, L, pos, tokens.data())) return false;
+  const auto t0 = std::chrono::steady_clock::now();
+  if (!deepseek_v41_batch_decode_run_n(e, L, hid.data(), pos, tokens.data(), out.data(), vocab)) return false;
+  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  look_batch_ms += ms; ++look_batches;
+  if (look_batches <= 3 || look_batches % 8 == 0)
+    LOG_INFO("[BATCH-LOOKAHEAD] L=%d pos=%d pass_ms=%.2f (running mean %.2f over %d passes)\n", L, pos, ms,
+             look_batch_ms / look_batches, look_batches);
+  for (int i = 0; i < L; ++i) {
+    LookStep st;
+    st.hidden.assign(hid.begin() + (size_t)i * D, hid.begin() + (size_t)(i + 1) * D);
+    st.logits.assign(out.begin() + (size_t)i * vocab, out.begin() + (size_t)(i + 1) * vocab);
+    st.streams.assign(e.hc_stream_buf.begin() + (size_t)i * HC * D, e.hc_stream_buf.begin() + (size_t)(i + 1) * HC * D);
+    if (i == 0) serve(st); else look_cache[pos + i] = std::move(st);
+  }
+  done = true;
+  return true;
+}
 }  // namespace
 
 bool deepseek_v41_batch_decode_run_n(StreamingEngine &e, int n, float *hidden,
@@ -1100,6 +1231,11 @@ bool deepseek_v41_batch_decode_run_n(StreamingEngine &e, int n, float *hidden,
   if (!decode || !decode->ready || decode->engine != &e || !hidden || !ids ||
       runtime_engine != &e || !runtime_ram || !runtime_prefetch ||
       !runtime_scratch || pos < 0 || pos >= e.max_t) return false;
+  if (n == 1 && lookahead_n() >= 2) {
+    bool served = false;
+    if (!lookahead_step(e, hidden, pos, ids, logits, vocab, served)) return false;
+    if (served) { logit_dump(pos, logits, vocab); return true; }
+  }
   auto &g = *decode;
   if (g.expert.buffer || g.expert.capacity || g.expert_source_base ||
       !g.expert_source_views.empty())
@@ -1133,6 +1269,19 @@ bool deepseek_v41_batch_decode_run_n(StreamingEngine &e, int n, float *hidden,
     // Host cache nodes may already have published this token. Replaying a
     // legacy forward would apply state transitions twice: fail the request.
     throw std::runtime_error("DeepSeek-V4.1 decode graph compute failed");
+  }
+  if (layer_dump_on() && !g.layer_res.empty()) {
+    static FILE *f = [] { const char *path = std::getenv("ZEROMOE_DSV41_LAYER_DUMP"); return std::fopen(path, "ab"); }();
+    if (f) {
+      const int32_t hdr[3] = {pos, n, (int32_t)g.layer_res.size()};
+      std::fwrite(hdr, sizeof(int32_t), 3, f);
+      std::vector<float> buf((size_t)g.D * g.HC * n);
+      for (auto *t : g.layer_res) {
+        ggml_backend_tensor_get(t, buf.data(), 0, buf.size() * sizeof(float));
+        std::fwrite(buf.data(), sizeof(float), buf.size(), f);
+      }
+      std::fflush(f);
+    }
   }
   ggml_backend_tensor_get(g.output, hidden, 0, (size_t)g.D * n * sizeof(float));
   ggml_backend_tensor_get(g.final_streams, e.hc_stream_buf.data(), 0,
@@ -1173,6 +1322,19 @@ bool deepseek_v41_batch_decode_run_n(StreamingEngine &e, int n, float *hidden,
       }
     }
   }
+  if (subdump_layer() >= 0) {
+    static FILE *sf = [] { const char *path = std::getenv("ZEROMOE_DSV41_SUBDUMP_FILE"); return path ? std::fopen(path, "ab") : nullptr; }();
+    if (sf) for (const auto &trace : g.traces) {
+      if (trace.layer != subdump_layer()) continue;
+      const int32_t hdr[4] = {pos, n, (int32_t)std::strlen(trace.label), (int32_t)ggml_nelements(trace.value)};
+      std::fwrite(hdr, sizeof(int32_t), 4, sf);
+      std::fwrite(trace.label, 1, (size_t)hdr[2], sf);
+      std::vector<float> vals((size_t)hdr[3]);
+      ggml_backend_tensor_get(trace.value, vals.data(), 0, vals.size() * sizeof(float));
+      std::fwrite(vals.data(), sizeof(float), vals.size(), sf);
+    }
+    if (sf) std::fflush(sf);
+  }
   for (const auto &trace : g.traces) {
     if (n != 1 || !dsv41_trace::enabled(trace.layer, pos)) continue;
     const size_t n = (size_t)ggml_nelements(trace.value);
@@ -1208,6 +1370,7 @@ bool deepseek_v41_batch_decode_run_n(StreamingEngine &e, int n, float *hidden,
              "router_pilot=%.3f ms logits_head=%.3f ms\n",
              static_cast<unsigned long long>(g.runs), node_ms[0], node_ms[1],
              node_ms[2], node_ms[3], node_ms[4], node_ms[5]);
+  if (n == 1) logit_dump(pos, logits, vocab);
   if (n == 1 && selftest_n() >= 2) selftest_after_step(e, pos, ids[0], logits, vocab);
   return true;
 }
