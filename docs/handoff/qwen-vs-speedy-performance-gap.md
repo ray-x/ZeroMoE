@@ -216,3 +216,9 @@ The decode plan is no longer `Unknown`. Qwen4Exp now validates the exact GGUF ar
 At 65,536 context the requested K=12,000 is clamped to 10,356 (14.64 GiB selected; 22.77 of 23.33 GiB required), and the full-fit gate passes. This is the same 15,639-token workload and K knob, so it preserves the benchmark shape; it does not change the 9 s prefill or 50 tok/s decode targets. The earlier `memory_plan=unknown` rows are therefore historical, not a statement about the current binary.
 
 Full-fit validation is single-rep, no-warmup evidence only: prefill 14.21 s / 1,100.45 tok/s and decode 32.95 tok/s at 64K context; 14.28 s / 1,095.44 tok/s and 40.89 tok/s in a 16K-context run. Do not compare either to the matched 14.41 s / 33.47 tok/s run. Source is committed on `qwen-launch-hiding`; each artifact's `zeromoe.build-info.json` and `provenance-check.txt` record the exact tree and binary. Artifacts: `build_mtp_results/2026-11-10-qwen38-memory-plan-hotset/`, `2026-11-10-qwen38-fullfit-16k-context/`, `2026-11-10-qwen38-auto-k/`.
+
+## 10. Speedy same-box re-test (2026-11-10)
+
+Re-ran Speedy on the same RTX 3090, pack and prompt to confirm the earlier reference. Speedy `1c7a0b62`, binary `1001d703...`, `--prefill 4096 --spec 2 --kv int8 --max-context 20000 --max-new 64`: prefill 15,627 tokens in 7.295 s (**2,142.28 tok/s**), decode 64 tokens at **61.39 tok/s**, TTFT 8,220 ms. The earlier run was 2,125 tok/s and 61.7 tok/s, so the reference reproduces within about 1%.
+
+Against the latest matched ZeroMoE run (1,085.39 tok/s prefill, 33.47 tok/s plain decode), the gap is **1.97x prefill and 1.83x decode** on this hardware. The Speedy run is single-shot; the ZeroMoE figure is a three-rep median after one warmup. Evidence: `build_mtp_results/2026-11-10-speedy-samebox-recheck/`.
