@@ -835,3 +835,26 @@ The cause is in `ggml_cuda_get_best_fattn_kernel`: `gqa_opt_applies` requires `K
 For the model this is worth ~0.86 s of the 2.04 s attention (2.04 -> ~1.18 s, prefill ~1,424 -> ~1,530 tok/s) **if** it can be applied output-preservingly. Padding the *whole* prefill batch is not safe (the padded rows would advance the GDN recurrent state used by decode). The safe form is to pad only the attention operands: extend K/V with zero rows to a multiple of 256 and extend the mask with `-inf` for those columns, so every padded term contributes exactly `exp(-inf) = 0` to the softmax sum and the output is unchanged bit-for-bit, while the rest of the layer still sees S=15,639.
 
 That is a contained change in `build_full_attention` (pad K/V along the sequence axis, grow the shared causal mask to the padded width) and needs the standard parity + 3-rep verification.
+
+## Attention 256-alignment padding landed: prefill 1,423.61 -> 1,632.80 tok/s (2026-11-11)
+
+Fixed the alignment cliff measured above by padding **only the attention operands**: for prefill, K/V are extended along the sequence axis to a multiple of 256 and the shared causal mask is grown to the same width with `-inf` on the padded columns. The token batch is untouched, so the GDN recurrent state and every other layer still see S = prompt length.
+
+Because `exp(-inf) = 0` contributes exactly nothing to the softmax, the change is bit-exact — verified against the pre-padding reference:
+
+```
+pre-padding vs padded: identical_hashes = 64/64   (step0 29fa2818f67dee5b both)
+```
+
+Measured on the clean tree (`dirty=False`, provenance PASS), with the ring also enabled:
+
+| workload | baseline | ring only | ring + pad |
+|---|---:|---:|---:|
+| 16K prefill | 1,211.92 | 1,423.61 | **1,632.80** (+34.7% total) |
+| 16K decode | 46.12 | 46.11 | 45.88 (flat) |
+| 64K prefill | 1,218.91 | 1,416.47 | **1,621.85** |
+| 64K decode | 36.43 | 36.58 | 36.63 (flat) |
+
+Against Speedy: prefill 2,142.28 / 1,632.80 = **1.31x** (was 1.77x at session start), decode 1.34x.
+
+Commit `466b9bd`; the change is `attn_kv_pad` in `FullGraph`, set from the mask builder and applied in `build_full_attention` with `ggml_pad` on dim 2.
