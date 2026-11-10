@@ -1366,3 +1366,22 @@ Built llama.cpp from the same source revision `8baabd53` with CUDA (arch 86, mat
 Layer 0 is bit-identical at all 13 checked stages: hidden, QKV, z, alpha/beta/decay, convolution, q/k norm, core/gated output and output projection all report `max_abs=0`, `rel_rms=0`. The first divergence is layer 1: hidden rel_rms 0.000648, route IDs 640/640, weight rel_rms 0.000440. By layer 9 hidden rel_rms is 0.0429 and route IDs are 532/640.
 
 The earlier 51.796938% route agreement was a CUDA-vs-CPU comparison, so it is not same-backend parity evidence. It remains a real drift number, but layer 0 is not a suspect and the first boundary to trace is now layer 1 (PLE). Artifacts: `build_mtp_results/2026-11-10-qwen38-cuda-reference-boundary/`.
+
+### F16 decode KV cache (2026-11-10)
+
+Source owner `/home/ray/Projects/ZeroMoE/.worktrees/qwen-launch-hiding`, branch `qwen-launch-hiding`, commit `1aaa802`; GGML base `8baabd53b77d1c48c6ef8d3b620436292f3f6231`. Each run directory holds its own `zeromoe.build-info.json`.
+
+The decode graph stored K/V in F32 and cast the whole capacity to F16 on every token (flash-attention consumes F16). It now allocates the two planes as F16 (`650d195`) and drops the cast; host readback and the chunked-prefill upload convert at the boundary. `ZEROMOE_QWEN4EXP_DECODE_KV_F32=1` restores the F32 cache for A/B runs.
+
+Locally measured, 3 reps + warmup, clean tree, `--full-fit` gate and `build_provenance.py check` PASS:
+
+| workload | prefill tok/s | decode tok/s | p50 decode | before (F32 KV) |
+|---|---:|---:|---:|---:|
+| 16K, 15,639-token prompt | 1,209.33 | **46.31** | 20.72 ms | 41.53 |
+| 64K context, same prompt | 1,205.05 | **36.66** | 26.34 ms | 33.67 |
+
+State arena 0.86 -> 0.49 GiB at 16K, so the live grow admits more hot experts (64K: 11,047 -> 11,598). Teacher-forced A/B on the full 16K prompt with the hot set pinned (`ZEROMOE_QWEN4EXP_HOTSET_GROW_OFF=1`, identical experts, 64 greedy steps, `ZEROMOE_LOG_DECODE_LOGITS`): all **64/64 raw-logits hashes identical** between the F32 and F16 caches.
+
+MTP with F16 KV is slower for this workload (44.48 vs 46.31): the draft head's 3 GiB reserve cuts the expert budget to 10.45 GiB. GLM 5.3 Flash already stores its decode KV as F16 and DeepSeek V4.1 has no persistent decode KV cache, so the change does not apply to them.
+
+Artifacts: `build_mtp_results/2026-11-10-qwen38-f16-kv/`, `2026-11-10-qwen38-f16-kv-ab/`, `2026-11-10-qwen38-memory-plan-hotset/`, `2026-11-10-qwen38-mtp-f16kv/`.
