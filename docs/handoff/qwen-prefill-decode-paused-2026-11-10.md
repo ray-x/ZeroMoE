@@ -797,3 +797,25 @@ Concrete patch plan inside the scheduler (no engine-side cpy node, no callback):
 4. reverse hazard: keep an event per slot recorded after the *next* split's compute and wait on it before overwriting the slot.
 
 That is ~150 lines in `ggml-backend.cpp` with no engine changes, and it is the only remaining prefill lever with measured headroom (5.2 s of copy serialisation). I did not implement it this turn because it is a scheduler patch whose failure mode is silent data corruption, and it needs a validation cycle that does not fit the remaining budget alongside the mandatory 3-rep bench, gate, provenance and teacher-forced A/B.
+
+## Prefill expert ring landed: 1,211.92 -> 1,423.61 tok/s (+17.5%), decode unchanged, logits identical (2026-11-11)
+
+The ring is now implemented inside the scheduler (`patches/ggml/0021-ggml-sched-prefill-expert-ring.patch`, commit `37acf73`) and enabled with `GGML_SCHED_RING_COPIES=1`.
+
+How it works: in `ggml_backend_sched_copy_input`, a host expert weight (`ne[2] > 1`, contiguous) is staged into a two-slot per-type device ring at slot `k%2` on a dedicated backend stream; the split's graph nodes that read the scheduler's copy buffer are repointed at the slot; the split backend waits on the copy event; and the reverse hazard waits on the event recorded at the previous copy, which marks completion of the compute that last read that slot. A `ggml_backend_sched_ring_release` hook (exported) frees the ring after prefill so the decode admission keeps its full expert budget, and the engine disables CUDA graphs for the prefill graph only (the rewrite is per execution; decode keeps capture).
+
+Measured on the clean tree (`source=37acf73`, `dirty=False`, `PASS` provenance):
+
+| workload | before | ring | delta |
+|---|---:|---:|---:|
+| 16K prefill | 1,211.92 | **1,423.61** | **+17.5%** |
+| 16K decode | 46.12 | 46.11 | flat |
+| 64K prefill | 1,218.91 | **1,416.47** | +16.2% |
+| 64K decode | 36.43 | 36.58 | flat |
+| --full-fit gate | PASS | PASS | |
+
+Teacher-forced A/B on the full 16K prompt (`ZEROMOE_LOG_DECODE_LOGITS`, same forced tokens): **64/64 identical raw-logits hashes** with the ring on vs off, so the change is bit-exact.
+
+Two bugs were fixed during landing, both worth recording: (1) the ring must be *released* before the decode admission (leaving ~2 GB resident shrank the hot set, evicted 556 -> 2096, decode 46.2 -> 41.7); (2) the reverse-hazard wait must use the event recorded at the *previous* copy, not two copies back — the earlier version let a slot be overwritten while its reader was still running, which showed up as logits diverging at step 0.
+
+Artifacts: `build_mtp_results/2026-11-11-qwen38-prefill-ring-scoped/` (`bench-final.json`, `engine-*.log` parity pair, `tokens.txt`), `2026-11-10-qwen38-memory-plan-hotset/bench-ring.json`.
