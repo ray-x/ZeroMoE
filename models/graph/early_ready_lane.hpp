@@ -715,7 +715,9 @@ struct EarlyReadyLane {
     gpu_pending += tail == cudaErrorNotReady;
     int32_t owned[64];
     int n_owned = 0;
-    if ((before_compute || begin_load) && cold_count > 0) {
+    // The per-expert list feeds both the residency adapter and the GPU assist.
+    // Qwen has no offload adapter; expert_planes is enough to split colds.
+    if ((before_compute || begin_load || expert_planes) && cold_count > 0) {
       for (int i = 0; i < n_rows && n_owned < 64; ++i) {
         if (cpu_mask[ids[i]] == 0.0f) continue;
         bool seen = false;

@@ -382,6 +382,7 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
   engine.qwen4exp_cpu_offload_ring_slots =
       config.qwen4exp_cpu_offload_ring_slots;
   engine.qwen4exp_gpu_stage_enabled = config.qwen4exp_gpu_stage_enabled;
+  engine.qwen4exp_cold_gpu_assist_slots = config.qwen4exp_cold_gpu_assist_slots;
   engine.qwen4exp_gpu_stage_layers = config.qwen4exp_gpu_stage_layers;
   std::sort(engine.qwen4exp_gpu_stage_layers.begin(),
             engine.qwen4exp_gpu_stage_layers.end());

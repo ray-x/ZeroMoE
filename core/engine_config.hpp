@@ -479,6 +479,9 @@ struct EngineConfig {
   // of qwen4exp_cpu_offload: a layer should be listed in at most one of the
   // two lists (build_moe checks staging first).
   bool qwen4exp_gpu_stage_enabled = false;
+  // Qwen-only cold-expert GPU assist slots (0 = off). Keeps the fused cold
+  // node; the assist takes the experts it can stage concurrently.
+  int qwen4exp_cold_gpu_assist_slots = 0;
   std::vector<int> qwen4exp_gpu_stage_layers;
 
   // Decode-only router-usage tap -- see StreamingEngine::
@@ -2800,6 +2803,8 @@ inline bool EngineConfig::load(const std::string &path) {
       doc.root.get_int_array("qwen4exp_cpu_offload_layers");
   qwen4exp_gpu_stage_enabled = doc.root.get_bool(
       "qwen4exp_gpu_stage_enabled", qwen4exp_gpu_stage_enabled);
+  qwen4exp_cold_gpu_assist_slots = (int)doc.root.get_int(
+      "qwen4exp_cold_gpu_assist_slots", qwen4exp_cold_gpu_assist_slots);
   qwen4exp_gpu_stage_layers =
       doc.root.get_int_array("qwen4exp_gpu_stage_layers");
   qwen4exp_track_router_usage = doc.root.get_bool(

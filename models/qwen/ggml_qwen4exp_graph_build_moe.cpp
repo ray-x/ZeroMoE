@@ -17,6 +17,49 @@ using namespace qwen4exp_graph;
 
 namespace qwen4exp_graph {
 
+namespace {
+// Qwen-only GPU-assist ring: a small VRAM ring per projection, sized for the
+// largest expert plane of the model. The lane's private GPU graph stages a
+// subset of the cold experts into it and computes them concurrently with the
+// fused CPU cold node. No GLM or shared-lane state is touched.
+std::shared_ptr<GpuAssistShared> qwen_cold_assist_ring(
+    const StreamingEngine &engine, int device, int slots) {
+  static std::shared_ptr<GpuAssistShared> shared;
+  static int shared_device = -1;
+  if (shared && shared_device == device) return shared;
+  shared.reset();
+  const auto &c = engine.model_file.architecture_config;
+  if (c.n_experts <= 0 || slots <= 0) return nullptr;
+  auto s = std::make_shared<GpuAssistShared>();
+  s->be = ggml_backend_cuda_init(device);
+  if (!s->be) return nullptr;
+  s->slots = slots;
+  const char *stems[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight",
+                          "ffn_down_exps.weight"};
+  for (int p = 0; p < 3; ++p) {
+    const std::string suffix = stems[p];
+    for (const auto &[name, t] : engine.model_file.tensors) {
+      if (name.size() < suffix.size() ||
+          name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0)
+        continue;
+      if (t.shape.size() < 3 || t.shape[0] <= 0 || t.shape[1] <= 0)
+        continue;
+      const size_t plane = static_cast<size_t>(
+          ggml_row_size(static_cast<ggml_type>(t.type), t.shape[0])) *
+          static_cast<size_t>(t.shape[1]);
+      s->plane_cap[p] = std::max(s->plane_cap[p], plane);
+    }
+    if (s->plane_cap[p] == 0) return nullptr;
+    s->ring[p] = ggml_backend_alloc_buffer(
+        s->be, s->plane_cap[p] * static_cast<size_t>(slots) + 4096);
+    if (!s->ring[p]) return nullptr;
+  }
+  shared = std::move(s);
+  shared_device = device;
+  return shared;
+}
+} // namespace
+
 // Replace one complete routed MoE FFN with a CUDA-captured host marker. The
 // marker carries route tensors as hidden GGML dependencies, while the bridge
 // uses fixed pinned buffers and an immutable DDR arena. Both the legacy
@@ -977,6 +1020,36 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
         GGML_ASSERT(early->prepare(g.cpu, g.device, g.D, c.topk,
                     gate_exps, up_exps, down_exps, tab.remap_cpu,
                     tab.mask_cpu, g.S, std::move(cold_builder)));
+        const int assist_slots = g.engine->qwen4exp_cold_gpu_assist_slots;
+        if (assist_slots > 0 && g.engine) {
+          auto ring = qwen_cold_assist_ring(*g.engine, g.device, assist_slots);
+          if (ring) {
+            moe_routed::ExpertWeights cold_assist;
+            cold_assist.gate = gate_exps;
+            cold_assist.up = up_exps;
+            cold_assist.down = down_exps;
+            if (early->prepare_gpu_assist(cold_assist, ring, 0)) {
+              early->expert_planes = [gate_exps, up_exps, down_exps](
+                                         int expert,
+                                         const void *planes[3]) {
+                if (expert < 0)
+                  return false;
+                planes[0] = static_cast<const char *>(gate_exps->data) +
+                            static_cast<size_t>(expert) * gate_exps->nb[2];
+                planes[1] = static_cast<const char *>(up_exps->data) +
+                            static_cast<size_t>(expert) * up_exps->nb[2];
+                planes[2] = static_cast<const char *>(down_exps->data) +
+                            static_cast<size_t>(expert) * down_exps->nb[2];
+                return true;
+              };
+              LOG_INFO("[QWEN4EXP-COLD-ASSIST] layer=%d slots=%d\n", layer,
+                       assist_slots);
+            } else {
+              LOG_WARN("[QWEN4EXP-COLD-ASSIST] layer=%d private graph declined; "
+                       "using the CPU lane only\n", layer);
+            }
+          }
+        }
         if (early->resident_tables) {
           GGML_ASSERT(early->prepare_gpu_tables(g.cuda, ctx,
                       tab.remap_gpu, tab.remap_cpu, tab.mask_gpu, tab.mask_cpu));

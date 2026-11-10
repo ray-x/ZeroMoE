@@ -520,6 +520,7 @@ public:
     // at startup, same convention as qwen4exp_cpu_offload_layers) so the
     // binary_search below is valid.
     bool qwen4exp_gpu_stage_enabled = false;
+    int qwen4exp_cold_gpu_assist_slots = 0;
     std::vector<int> qwen4exp_gpu_stage_layers;
 
     // Decode-only router-usage tap: batches every layer's real routed
