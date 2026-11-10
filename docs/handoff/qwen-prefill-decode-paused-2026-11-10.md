@@ -678,3 +678,27 @@ For reference: the current F16 attention achieves 17.6 TFLOPS effective (36 TFLO
 2. skip key tiles beyond the causal diagonal (halves the work, matching the reference);
 3. 4-8 warps per CTA over multiple query tiles to fill the SMs;
 4. then online softmax, int8 P re-quantization and the PV mma, and finally the graph op.
+
+## INT8 QK^T: shared memory, causal skip, 4 warps/CTA (2026-11-11)
+
+Second increment of the standalone kernel (`build_mtp_results/2026-11-11-int8-attn-kernel/qk8smem.cu`): Q tile (64 rows) and K block (32 keys) staged in shared memory with 128-bit loads, key blocks past the causal diagonal skipped, four warps per CTA (four 16-row query tiles).
+
+Validated against the CPU reference, including hd=256:
+
+```
+S=64  hd=64   max_abs_err=1.23e-08
+S=512 hd=256  max_abs_err=2.68e-08
+```
+
+Throughput at the real shape (causal, so half the QK^T work):
+
+```
+v1 global loads, non-causal:  4.44 ms/head  28.20 TFLOPS
+v2 smem + causal + 4 warps:   2.79 ms/head  22.44 TFLOPS (causal work)
+```
+
+The v2 number is a **lower bound**, not the kernel's ceiling: this probe still writes the full S x S score tile to global memory (489 MB per head), which a real flash-attention kernel never does — scores are consumed by the online softmax in registers. Per unit of *causal* work, v2 is ~1.6x faster than v1 (2.79 ms causal vs 4.44 ms non-causal), and both already exceed the 17.6 TFLOPS the shipping F16 attention achieves with PV and softmax included.
+
+Remaining for a usable kernel: online softmax + int8 P re-quantization + PV mma in registers (removing the S x S global writes), then the graph op. The 283 TOPS peak and the ~98 TFLOPS Speedy rate remain the targets.
+
+Artifacts: `build_mtp_results/2026-11-11-int8-attn-kernel/{qk8smem.cu, smem.txt}`.
