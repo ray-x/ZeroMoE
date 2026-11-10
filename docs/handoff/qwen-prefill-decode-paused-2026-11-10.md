@@ -180,3 +180,42 @@ Verified state remains `7490596` (docs HEAD `19fefb2`): 16K prefill 1,212.00 tok
 nsys of the 16K decode (8 tokens, steady 280 ms window): GPU kernels 104.1 ms (**37.2% duty**), 23,585 kernels, **383 gaps >30 us** (~48 layers x 8 tokens = 384), 156.1 ms idle. Top gaps are 1.9-5.5 ms; steady H2D is only 139 MB/14 ms, D2H 10.5 MB, D2D 1.66 GB/7.5 ms. Per-layer gap ~0.3 ms; the cold CPU lane accounts for ~0.14 ms of it.
 
 So the decode gap is the synchronous per-layer host callback: each layer's lane/merge blocks submission of the next GPU split, leaving the GPU idle ~0.3 ms x 48 per token. The cold-lane CPU relief (assist) cannot help because the merge/dispatch dominates. The next change is to move the lane off the scheduler's synchronous host callback (worker thread + CUDA-event wait) so the GPU can run the post-fork and next pre-fork work while the lane computes. That is a shared scheduler/lane change, not another residency or join tweak. Artifact: `build_mtp_results/2026-11-10-qwen38-decode-timeline/timeline-analysis.txt`.
+
+## F16 decode KV cache: 16K decode 41.53 -> 46.21 (2026-11-10)
+
+The decode graph stored K/V in F32 and then cast the **whole capacity** to F16 on every token, because flash-attention only consumes F16. That cast moved ~1.2 GB/token of state traffic (12 full-attention layers x 2 planes x 16,384 positions x 2 KV heads x 256 dim) and pinned 0.75 GiB of the 0.86 GiB state arena at 16K.
+
+Change (`650d195`): allocate the two decode KV planes as F16 and drop the per-token cast. Each value is rounded once at write with the same F32->F16 conversion, so attention sees the same inputs; host readback (`sync_state_to_host`) and the chunked-prefill upload convert at the boundary.
+
+Verification on clean HEAD `dcbfb6a`, binary `c72cb823`, GGML `8baabd53`, `dirty=False`; full-fit gate and provenance PASS for both runs.
+
+| Workload | Before | After | Delta |
+|---|---:|---:|---:|
+| 16K prefill | 1,208.44 | 1,206.90 | flat (noise) |
+| 16K decode | 41.53 (p50 23.29 ms) | **46.21** (p50 20.77 ms) | **+11.3%** |
+| 64K decode | 33.67 (p50 28.79 ms) | **36.48** (p50 26.49 ms) | **+8.3%** |
+| 16K state arena | 0.86 GiB | **0.49 GiB** | -0.37 GiB |
+| 16K decode evictions | 804 | **556** | -248 |
+| 64K decode hot set | 11,047 (grown) | **11,598** (grown) | +551 |
+
+The freed state budget immediately admits more hot experts through the live grow, which is why the net gain is larger than the cast alone.
+
+### Output parity (teacher-forced A/B)
+
+`ZEROMOE_QWEN4EXP_DECODE_KV_F32=1` restores the old F32 cache in the same binary (`6eb9e7b`); `ZEROMOE_QWEN4EXP_HOTSET_GROW_OFF=1` (`dcbfb6a`) holds the hot set fixed so both runs route through identical experts. Full 15,639-token prompt, 64 greedy steps, F32 baseline token sequence replayed into the F16 run through `ZEROMOE_TEACHER_FORCE_TOKEN_FILE`, per-step logits hash via `ZEROMOE_LOG_DECODE_LOGITS` (`e1eadfd`, needed because DEBUG verbosity enables layer timing and disables the early-ready lane):
+
+```
+steps f16 64 f32 64
+matching logits hashes: 64 / 64
+ step 0 fnv64=29fa2818f67dee5b (both), step 3 fnv64=6cbdb75f6f7a94eb (both)
+```
+
+All 64 raw-logits hashes are identical, so the F16 cache is bit-exact for this workload, not merely coherent. Artifacts: `2026-11-10-qwen38-f16-kv-ab/` (`engine-ab-f16.log`, `engine-ab-f32.log`, `tokens-f16.txt`, `config-ab.toml`).
+
+### Applicability to other families
+
+- **GLM 5.3 Flash**: already stores its decode DSA/MLA KV cache as `GGML_TYPE_F16` (`models/glm/ggml_glm5next_graph_build.cpp:758`) and has no per-token full-capacity cast. Nothing to apply.
+- **DeepSeek V4.1**: the full graph has no persistent decode KV cache (no `kv_capacity` state); its `ggml_cast` is over the current S rows only. Nothing to apply.
+- **Qwen4Exp MTP draft head**: keeps its own separate F32 KV inside the 3 GiB draft budget; left unchanged (MTP was off in these runs).
+
+So the lever is specific to the Qwen4Exp trunk decode builder. The recommendation for any new full-graph adapter is to store the decode KV in the dtype flash-attention consumes (F16) instead of a wider cache that is cast per token.
