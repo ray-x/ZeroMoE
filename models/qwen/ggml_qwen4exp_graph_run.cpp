@@ -83,12 +83,14 @@ bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
     entry.second->completed = false;
   }
   const auto start = std::chrono::steady_clock::now();
+  const auto submit_start = start;
   {
     ZE_NVTX("dec.submit");
     if (ggml_backend_sched_graph_compute_async(g.sched, g.graph) !=
         GGML_STATUS_SUCCESS)
       return false;
   }
+  const auto submit_end = std::chrono::steady_clock::now();
   if (g.stage_enabled && g.stage_compute_end_event) {
     cudaStream_t graph_stream =
         zeromoe_ggml_backend_cuda_get_stream(g.cuda_raw);
@@ -100,6 +102,28 @@ bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
   {
     ZE_NVTX("dec.sync");
     ggml_backend_sched_synchronize(g.sched);
+  }
+  const auto sync_end = std::chrono::steady_clock::now();
+  // Profiler-free split of the decode forward: submit (host) against sync
+  // (device drain). Logged as medians every 32 tokens.
+  {
+    static std::vector<double> submit_samples, sync_samples;
+    const auto to_ms = [](const auto &a, const auto &b) {
+      return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    if (submit_samples.size() < 4096) {
+      submit_samples.push_back(to_ms(submit_start, submit_end));
+      sync_samples.push_back(to_ms(submit_end, sync_end));
+    }
+    if (submit_samples.size() % 32 == 0 && !submit_samples.empty()) {
+      auto med = [](std::vector<double> v) {
+        const size_t mid = v.size() / 2;
+        std::nth_element(v.begin(), v.begin() + mid, v.end());
+        return v[mid];
+      };
+      LOG_INFO("[QWEN4EXP-DECODE-TIME] n=%zu submit_med=%.2fms sync_med=%.2fms\n",
+               submit_samples.size(), med(submit_samples), med(sync_samples));
+    }
   }
   if (g.engine && g.engine->exl3_gpu_executor)
     (void)g.engine->exl3_gpu_executor->stats();
