@@ -858,3 +858,16 @@ Measured on the clean tree (`dirty=False`, provenance PASS), with the ring also 
 Against Speedy: prefill 2,142.28 / 1,632.80 = **1.31x** (was 1.77x at session start), decode 1.34x.
 
 Commit `466b9bd`; the change is `attn_kv_pad` in `FullGraph`, set from the mask builder and applied in `build_full_attention` with `ggml_pad` on dim 2.
+
+## Correction: the fused top-k reduction is already running (2026-11-11)
+
+Checked the prefill trace for the fused kernels before writing a replacement:
+
+```
+moe_weighted_reduction_f32   97.7 ms   48 calls    (== Speedy's moe_combine4 at 108 ms)
+topk_moe_cuda                11.1 ms   48 calls
+```
+
+So ggml's `ggml_cuda_match_moe_weighted_reduction` pattern **does** match our graph (`MUL(down, weights)` -> expert views -> ADD chain in `sum_topk`), and the fused reduction runs once per layer at essentially Speedy's cost. The earlier plan item "fuse the top-k weighted reduction, ~0.65 s recoverable" is therefore **void**: the 755 ms previously attributed to `k_bin_bcast` is *not* the top-k reduction. 6,587 `k_bin_bcast` calls (~88 per layer) are other broadcast elementwise work (hyper-connection mixing, router/weight application, GDN elementwise), and attributing them needs the same kind of node-level check that just refuted the top-k theory.
+
+This is the second mis-attribution caught by checking the trace instead of the kernel-name total (the first was "MoE GEMM 1.9x slower", which became "we are 9% faster" once Speedy's `Kernel2` was included).
