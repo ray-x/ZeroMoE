@@ -243,9 +243,9 @@ bool init_device_state_arena(FullGraph &g) {
   };
   for (int l = g.layer_lo; l < g.range_end(); ++l) {   // a cluster range node holds state for its own layers only
     if (!qwen4exp_is_gdn_layer(c, l) && g.decode_mode) {
-      // F16 KV planes (see the decode graph's KV allocation).
+      // Decode KV planes (F16 by default; see qwen4exp_decode_kv_type()).
       const size_t kv = static_cast<size_t>(g.kv_capacity) * g.Hkv * g.hd *
-                        sizeof(ggml_fp16_t);
+                        ggml_type_size(qwen4exp_decode_kv_type());
       if (!add(kv) || !add(kv))
         return false;
     } else if (qwen4exp_is_gdn_layer(c, l)) {

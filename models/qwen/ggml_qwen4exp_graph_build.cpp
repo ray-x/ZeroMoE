@@ -138,10 +138,10 @@ static ggml_tensor *build_qwen35moe_graph_layer(FullGraph &g,
       // identical inputs, while the cache halves in size and the per-token
       // full-capacity cast disappears.
       ggml_tensor *k_cache = new_device_state_tensor(
-          g, GGML_TYPE_F16, {g.hd, g.kv_capacity * g.Hkv},
+          g, qwen4exp_decode_kv_type(), {g.hd, g.kv_capacity * g.Hkv},
           "qwen35_decode_kv_k");
       ggml_tensor *v_cache = new_device_state_tensor(
-          g, GGML_TYPE_F16, {g.hd, g.kv_capacity * g.Hkv},
+          g, qwen4exp_decode_kv_type(), {g.hd, g.kv_capacity * g.Hkv},
           "qwen35_decode_kv_v");
       if (!k_cache || !v_cache)
         return nullptr;
@@ -712,10 +712,10 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
       return false;
     if (g.decode_mode) {
       ggml_tensor *k_cache = new_device_state_tensor(
-          g, GGML_TYPE_F16, {g.hd, g.kv_capacity * g.Hkv},
+          g, qwen4exp_decode_kv_type(), {g.hd, g.kv_capacity * g.Hkv},
           "qwen_full_decode_kv_k");
       ggml_tensor *v_cache = new_device_state_tensor(
-          g, GGML_TYPE_F16, {g.hd, g.kv_capacity * g.Hkv},
+          g, qwen4exp_decode_kv_type(), {g.hd, g.kv_capacity * g.Hkv},
           "qwen_full_decode_kv_v");
       if (!k_cache || !v_cache)
         return false;
