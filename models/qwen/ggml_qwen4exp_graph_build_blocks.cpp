@@ -7,6 +7,8 @@
 #include "ggml_qwen4exp_graph_internal.hpp"
 #include "full_graph_boundary_probe.hpp"
 
+#include <cstdlib>
+
 #if defined(ZEROMOE_USE_GGML_CUDA)
 #include "qwen4exp_graph_ops.hpp"
 
@@ -67,7 +69,48 @@ ggml_tensor *build_gdn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
                        ggml_tensor *w_norm, ggml_tensor *w_out,
                        ggml_tensor *hist_in, ggml_tensor *state_in,
                        ggml_tensor **state_out, ggml_tensor **hist_out) {
-  ggml_tensor *qkv = ggml_mul_mat(ctx, w_qkv, cur);
+  const bool qkv_cast_f32 =
+      !g.decode_mode &&
+      zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_GDN_QKV_CAST_F32");
+  ggml_tensor *qkv_weight = w_qkv;
+  if (qkv_cast_f32) {
+    ggml_tensor *row_ids_f32 =
+        ggml_arange(ctx, 0.0f, static_cast<float>(w_qkv->ne[1]), 1.0f);
+    ggml_tensor *row_ids = row_ids_f32
+                               ? ggml_cast(ctx, row_ids_f32, GGML_TYPE_I32)
+                               : nullptr;
+    if (!row_ids)
+      return nullptr;
+    qkv_weight = ggml_get_rows(ctx, w_qkv, row_ids);
+  }
+  if (!qkv_weight)
+    return nullptr;
+  ggml_tensor *qkv = ggml_mul_mat(ctx, qkv_weight, cur);
+  if (qkv_cast_f32 && !ggml_prec_set_acc(qkv, GGML_PREC_F32))
+    return nullptr;
+  // The Qwen4Exp CUDA MMQ Q5_K path quantizes prefill activations to Q8.
+  // An opt-in F32 precision request routes this one projection through the
+  // CUDA backend's F32 cuBLAS path; keep the default fast MMQ path unchanged.
+  const char *qkv_cpu_prefill =
+      zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_GDN_QKV_CPU_PREFILL");
+  const char *qkv_cpu_max_layer =
+      zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_GDN_QKV_CPU_PREFILL_MAX_LAYER");
+  const bool qkv_cpu_selected =
+      !qkv_cast_f32 && !g.decode_mode && qkv_cpu_prefill && g.sched &&
+      g.cpu &&
+      (!qkv_cpu_max_layer || layer <= std::atoi(qkv_cpu_max_layer));
+  if (qkv_cpu_selected) {
+    ggml_backend_sched_set_tensor_backend(g.sched, qkv, g.cpu);
+  } else {
+    const char *qkv_cublas_f32 =
+        zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_GDN_QKV_CUBLAS_F32");
+    const char *qkv_cublas_max_layer =
+        zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_GDN_QKV_CUBLAS_F32_MAX_LAYER");
+    if (!qkv_cast_f32 && qkv_cublas_f32 &&
+        (!qkv_cublas_max_layer || layer <= std::atoi(qkv_cublas_max_layer))) {
+      ggml_mul_mat_set_prec(qkv, GGML_PREC_F32);
+    }
+  }
   auto diag = [&](const char *label, ggml_tensor *value) {
     if (!value || !g.graph || !qwen_probe_dump_enabled_for_layer(layer))
       return;
@@ -194,7 +237,12 @@ ggml_tensor *build_gdn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
   // the GDN kernel. Wrapping it in CONT forces an extra full-state D2D copy
   // and prevents that fusion. Keep the historical materialization for the
   // Qwen4Exp/HC path, which also exposes this state to host consumers.
-  *state_out = g.engine->family_ops.family == ModelFamily::Qwen
+  // Qwen decode feeds this view directly into the persistent cache copy so
+  // GGML can fuse GDN -> VIEW -> CPY. Prefill must own only the small final
+  // state snapshot: keeping this view as a graph output retains the full
+  // sequence-sized GDN result until the late output roots are expanded.
+  *state_out = g.engine->family_ops.family == ModelFamily::Qwen &&
+                       g.decode_mode
                    ? state_raw
                    : ggml_cont(ctx, state_raw);
   diag("gdn_state_out", *state_out);
@@ -229,6 +277,19 @@ ggml_tensor *build_gdn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
                       g.decode_mode
                   ? history_view
                   : ggml_cont(ctx, history_view);
+  // Prefill exports one short recurrent snapshot per layer. Expand its copies
+  // now, while this layer is being built, instead of appending all snapshots
+  // after the final logits root. In particular, hist_out is a small CONT of a
+  // tail view into conv_in; delaying that CONT keeps every layer's full prompt
+  // QKV/conv concatenation live until graph end.
+  if (!g.decode_mode && g.graph) {
+    for (ggml_tensor *snapshot : {*hist_out, *state_out}) {
+      if (!snapshot)
+        return nullptr;
+      ggml_set_output(snapshot);
+      ggml_build_forward_expand(g.graph, snapshot);
+    }
+  }
   zeromoe::graph::capture_full_graph_boundary(g, layer, "gdn_hist_out",
                                               *hist_out);
   (void)layer;

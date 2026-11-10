@@ -762,22 +762,44 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
     // what it hands over).
     const double decode_expert_budget_gb =
         engine.qwen4exp_graph_expert_vram_budget_gb;
+    const bool option_b_auto = engine.qwen4exp_option_b_concentrated_only &&
+                               engine.qwen4exp_option_b_layer < 0;
+    const bool option_b_configured =
+        engine.qwen4exp_option_b_top_n > 0 &&
+        (engine.qwen4exp_option_b_layer >= 0 || option_b_auto ||
+         !engine.qwen4exp_option_b_layers.empty());
+    const bool prefill_ranked_option_b_arena =
+        option_b_configured && engine.qwen4exp_option_b_global_top_k > 0 &&
+        expert_source && expert_source == prefill_arena_source &&
+        !expert_source->split_gpu_expert_ids.empty();
     if (expert_source && !prefill_state_handoff &&
-        decode_expert_budget_gb > 0.0) {
+        (decode_expert_budget_gb > 0.0 || prefill_ranked_option_b_arena)) {
       const size_t want_bytes = static_cast<size_t>(
           decode_expert_budget_gb * 1024.0 * 1024.0 * 1024.0);
       const size_t have_bytes = expert_source->expert.capacity;
       constexpr size_t kBudgetSlackBytes = 256ull << 20;
-      if (have_bytes + kBudgetSlackBytes < want_bytes) {
+      if (prefill_ranked_option_b_arena ||
+          have_bytes + kBudgetSlackBytes < want_bytes) {
         if (prefill_state_source &&
             prefill_state_source->prefill_host_state_deferred &&
             !sync_prefill_recurrent_state_to_host(*prefill_state_source))
           return false;
-        LOG_INFO("[GGML-QWEN-FULL-DECODE] releasing the prefill-sized expert "
-                 "arena (%.2f GiB) so decode can build its planned %.2f GiB "
-                 "hotset; the prefill graph's VRAM returns to decode here\n",
-                 static_cast<double>(have_bytes) / (1024.0 * 1024.0 * 1024.0),
-                 decode_expert_budget_gb);
+        if (prefill_ranked_option_b_arena) {
+          LOG_INFO("[GGML-QWEN-FULL-DECODE] releasing the prefill-ranked "
+                   "Option-B expert arena (%.2f GiB) so decode can replan "
+                   "from its decode profile instead of retaining a separate "
+                   "phase-specific hotset\n",
+                   static_cast<double>(have_bytes) /
+                       (1024.0 * 1024.0 * 1024.0));
+        } else {
+          LOG_INFO("[GGML-QWEN-FULL-DECODE] releasing the prefill-sized "
+                   "expert arena (%.2f GiB) so decode can build its planned "
+                   "%.2f GiB hotset; the prefill graph's VRAM returns to "
+                   "decode here\n",
+                   static_cast<double>(have_bytes) /
+                       (1024.0 * 1024.0 * 1024.0),
+                   decode_expert_budget_gb);
+        }
         g_graph_prefill_state_owner.reset();
         g_graph_prefill_arena_owner.reset();
         g_graph_decode_arena_owner.reset();

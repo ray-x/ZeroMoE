@@ -222,15 +222,17 @@ bool prepare_prefill_state_handoff(FullGraph &source);
 ggml_backend_t full_graph_cuda_scheduler_backend(FullGraph &g);
 bool engine_plans_decode_expert_split(const StreamingEngine &engine);
 std::unique_ptr<FullGraph> extract_decode_arena_owner( FullGraph &g, StreamingEngine &engine);
-// Device bytes a prefill batch of S tokens needs beyond the resident arenas, as the allocator's admission check
-// (build_graph) measures it: a fixed part (0.6 GiB with GPU op-offload, 0.3 GiB without, plus the 1 GiB admission floor)
-// and a per-token part (2.7 MiB with op-offload, 8 MiB without), 5% margin. Measured with op-offload: 0.80 / 1.57 / 2.60 /
-// 4.67 GiB at 96 / 400 / 800 / 1611 tokens. manage_decode_arena_for_prefill uses the same numbers to decide whether the
-// decode arena can stay resident, so the two cannot disagree.
+// Conservative prefill admission estimate beyond resident arenas. After
+// materializing each GDN state/history snapshot beside its layer, measured
+// scheduler reserves with op-offload are 0.55 / 0.73 / 1.02 GiB at S=64 / 512 /
+// 1088. Keep fixed headroom (including the 1 GiB post-prefill floor) and use a
+// padded per-token estimate for the pre-allocation check, Option-B admission,
+// and arena retention. The no-op-offload path remains at its older
+// conservative slope until it has a matched sizing trace.
 inline double prefill_fixed_bytes(bool op_offload) {
   return ((op_offload ? 0.6 : 0.3) + 1.0) * 1024.0 * 1024.0 * 1024.0;
 }
-inline double prefill_per_token_bytes(bool op_offload) { return (op_offload ? 2.7 : 8.0) * 1024.0 * 1024.0; }
+inline double prefill_per_token_bytes(bool op_offload) { return (op_offload ? 0.55 : 8.0) * 1024.0 * 1024.0; }
 inline size_t estimate_prefill_workspace_bytes(int S, bool op_offload) {
   return static_cast<size_t>((prefill_fixed_bytes(op_offload) + prefill_per_token_bytes(op_offload) * S) * 1.05);
 }
@@ -559,6 +561,9 @@ struct FullGraph : zeromoe::graph::GraphCore {
   // same semantic boundary.
   // ZEROMOE_QWEN4EXP_PROBE_DUMP: per-layer (FFN input, router probs) taps for offline next-layer predictor studies.
   std::vector<std::tuple<int, ggml_tensor *, ggml_tensor *>> probe_taps;
+  // Teacher-forced routed IDs/normalized weights, same [topk, tokens] order
+  // as llama.cpp's ffn_moe_topk/ffn_moe_weights_norm callbacks.
+  std::vector<std::tuple<int, ggml_tensor *, ggml_tensor *>> route_probe_taps;
   std::vector<std::pair<int, ggml_tensor *>> router_logits_taps;
 std::vector<std::tuple<int, std::string, ggml_tensor *>> gdn_probe_taps;
 // Optional input hidden state at each layer boundary, emitted alongside the

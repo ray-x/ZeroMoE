@@ -546,8 +546,8 @@ ExpertSplitTables build_expert_split_tables(
   ExpertSplitTables r;
   if (n_experts <= 0)
     return r;
-  // Decode-only builder (S == 1).  The inactive-route id, the 0/1 masks and the
-  // table layout come from moe_partial::ExpertBranchMap
+  // The inactive-route id, the 0/1 masks and the table layout come from
+  // moe_partial::ExpertBranchMap
   // (include/moe_partial_route.hpp), the same code every graph uses: -1 only
   // when the linked ggml advertises the negative-id skip, else the dummy id
   // + mask, so a build against a stock ggml degrades safely instead of faulting.
@@ -715,6 +715,24 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
     return nullptr;
   if (route_weights_out)
     *route_weights_out = weights;
+  if (!g.decode_mode && g.S > 1 &&
+      (zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_DUMP") ||
+       zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_ROUTES_DIR"))) {
+    ggml_tensor *probe_ids = ggml_cont(ctx, ids);
+    ggml_tensor *probe_weights = ggml_cont(ctx, weights);
+    if (probe_ids && probe_weights) {
+      ggml_set_name(probe_ids,
+                    ("qwen4exp_route_ids_" + std::to_string(layer)).c_str());
+      ggml_set_name(probe_weights,
+                    ("qwen4exp_route_weights_" + std::to_string(layer))
+                        .c_str());
+      ggml_set_output(probe_ids);
+      ggml_set_output(probe_weights);
+      ggml_build_forward_expand(g.graph, probe_ids);
+      ggml_build_forward_expand(g.graph, probe_weights);
+      g.route_probe_taps.emplace_back(layer, probe_ids, probe_weights);
+    }
+  }
   ggml_build_forward_expand(g.graph, weights);
 
   std::string exl3_bridge_path;
@@ -860,13 +878,27 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
     // 0/1 mask, which makes every branch compute all top-k routes -- the
     // reason enabling the hotset for prefill used to be a net loss.
     const bool prefill_batch = g.S > 1 && !g.decode_mode;
-    const bool batched_negative_skip =
-        prefill_batch && g.engine &&
-        zeromoe::graph::layer_experts_take_mmq(*g.engine, layer) &&
-        mmid_negative_skip_batched_available();
-    const moe_partial::SentinelPolicy split_policy =
-        batched_negative_skip ? moe_partial::SentinelPolicy::AutoBatched
-                              : moe_partial::SentinelPolicy::Auto;
+    // A split layer may mix projection quantizations. Use negative batched
+    // skips only for each projection whose kernel advertises support; a
+    // repeated dummy ID is unsafe for MMQ's per-expert row compaction when
+    // another projection requires a valid dummy route.
+    const auto takes_batched_mmq = [&](ggml_tensor *weights) {
+      return weights &&
+             zeromoe::quant::takes_mmq(static_cast<uint32_t>(weights->type));
+    };
+    const bool can_skip_batched =
+        prefill_batch && g.engine && mmid_negative_skip_batched_available();
+    const auto policy_for_projection = [&](ggml_tensor *weights) {
+      return can_skip_batched && takes_batched_mmq(weights)
+                 ? moe_partial::SentinelPolicy::AutoBatched
+                 : moe_partial::SentinelPolicy::Auto;
+    };
+    const moe_partial::SentinelPolicy gate_split_policy =
+        policy_for_projection(gate_exps);
+    const moe_partial::SentinelPolicy up_split_policy =
+        policy_for_projection(up_exps);
+    const moe_partial::SentinelPolicy down_split_policy =
+        policy_for_projection(down_exps);
     const auto gpu1_w = g.split_gpu1_weights.find(layer);
     const bool have_remote = g.remote_gpu1 && g.decode_mode && !prefill_batch && g.S == 1 &&
                              g.split_gpu1_expert_ids.count(layer);
@@ -876,9 +908,29 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
                             g.split_gpu1_expert_ids.count(layer));
     static const std::vector<int> no_gpu1_ids;
     ExpertSplitTables tab = build_expert_split_tables(
-        g, ctx, c.n_experts, *split_gpu_ids, split_policy,
+        g, ctx, c.n_experts, *split_gpu_ids, gate_split_policy,
         /*single_token_decode=*/!prefill_batch, have_gpu1 ? g.split_gpu1_expert_ids.at(layer) : no_gpu1_ids);
-    if (tab.remap_gpu && tab.remap_cpu && tab.mask_gpu && tab.mask_cpu) {
+    ExpertSplitTables tab_up;
+    const bool separate_up_routes = up_split_policy != gate_split_policy;
+    if (separate_up_routes) {
+      tab_up = build_expert_split_tables(
+          g, ctx, c.n_experts, *split_gpu_ids, up_split_policy,
+          /*single_token_decode=*/!prefill_batch,
+          have_gpu1 ? g.split_gpu1_expert_ids.at(layer) : no_gpu1_ids);
+    }
+    const ExpertSplitTables &up_tab = separate_up_routes ? tab_up : tab;
+    ExpertSplitTables tab_down;
+    const bool separate_down_routes = down_split_policy != gate_split_policy;
+    if (separate_down_routes) {
+      tab_down = build_expert_split_tables(
+          g, ctx, c.n_experts, *split_gpu_ids, down_split_policy,
+          /*single_token_decode=*/!prefill_batch,
+          have_gpu1 ? g.split_gpu1_expert_ids.at(layer) : no_gpu1_ids);
+    }
+    const ExpertSplitTables &down_tab = separate_down_routes ? tab_down : tab;
+    if (tab.remap_gpu && tab.remap_cpu && tab.mask_gpu && tab.mask_cpu &&
+        up_tab.remap_gpu && up_tab.remap_cpu && down_tab.remap_gpu &&
+        down_tab.remap_cpu) {
       if (g.decode_mode) {
         auto &pl = g.promo_layers[layer];
         pl.remap_gpu = tab.remap_gpu; pl.remap_cpu = tab.remap_cpu;
@@ -897,8 +949,34 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
         GGML_ASSERT(!g.layer_timing_enabled && g.early_ready.count(layer) == 0);
         early = std::make_unique<EarlyReadyLane>();
         early->trace_layer = layer;
+        EarlyReadyLane::CpuColdGraphBuilder cold_builder =
+            [layer, cpu_threads = g.cpu_threads, topk = c.topk,
+             tokens = g.S, allow_fused = g.stage_route_ids == nullptr](
+                ggml_context *private_ctx, ggml_tensor *private_input,
+                ggml_tensor *private_ids, ggml_tensor *private_weights,
+                ggml_tensor *private_remap, ggml_tensor *private_mask,
+                const moe_routed::ExpertWeights &private_experts,
+                std::shared_ptr<void> &owner) -> ggml_tensor * {
+          if (!allow_fused || private_experts.gate_up ||
+              !private_experts.gate ||
+              !private_experts.up || !private_experts.down ||
+              !qwen4exp_cold::supported(private_experts.gate,
+                                         private_experts.up,
+                                         private_experts.down, topk, tokens))
+            return nullptr;
+          std::shared_ptr<qwen4exp_cold::Context> fused_owner;
+          ggml_tensor *fused = qwen4exp_cold::build(
+              private_ctx, fused_owner, private_input, private_ids,
+              private_weights, private_remap, private_mask,
+              private_experts.gate, private_experts.up, private_experts.down,
+              cpu_threads, layer);
+          if (fused)
+            owner = std::move(fused_owner);
+          return fused;
+        };
         GGML_ASSERT(early->prepare(g.cpu, g.device, g.D, c.topk,
-                    gate_exps, up_exps, down_exps, tab.remap_cpu, tab.mask_cpu, g.S));
+                    gate_exps, up_exps, down_exps, tab.remap_cpu,
+                    tab.mask_cpu, g.S, std::move(cold_builder)));
         if (early->resident_tables) {
           GGML_ASSERT(early->prepare_gpu_tables(g.cuda, ctx,
                       tab.remap_gpu, tab.remap_cpu, tab.mask_gpu, tab.mask_cpu));
@@ -952,12 +1030,39 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
       };
       ggml_tensor *ids_gpu_raw = ggml_get_rows(ctx, route_tab.remap_gpu, ids_flat);
       ggml_tensor *ids_gpu = ggml_reshape_2d(ctx, ids_gpu_raw, c.topk, g.S);
+      ggml_tensor *ids_gpu_up = ids_gpu;
+      if (separate_up_routes) {
+        ggml_tensor *ids_gpu_up_raw =
+            ggml_get_rows(ctx, up_tab.remap_gpu, ids_flat);
+        ids_gpu_up = ggml_reshape_2d(ctx, ids_gpu_up_raw, c.topk, g.S);
+      }
+      ggml_tensor *ids_gpu_down = ids_gpu;
+      if (separate_down_routes) {
+        ggml_tensor *ids_gpu_down_raw =
+            ggml_get_rows(ctx, down_tab.remap_gpu, ids_flat);
+        ids_gpu_down = ggml_reshape_2d(ctx, ids_gpu_down_raw, c.topk, g.S);
+      }
       ggml_tensor *ids_cpu_raw = ggml_get_rows(ctx, route_tab.remap_cpu, ids_flat);
       ggml_tensor *ids_cpu = ggml_reshape_2d(ctx, ids_cpu_raw, c.topk, g.S);
+      ggml_tensor *ids_cpu_up = ids_cpu;
+      if (separate_up_routes) {
+        ggml_tensor *ids_cpu_up_raw =
+            ggml_get_rows(ctx, up_tab.remap_cpu, ids_flat);
+        ids_cpu_up = ggml_reshape_2d(ctx, ids_cpu_up_raw, c.topk, g.S);
+      }
+      ggml_tensor *ids_cpu_down = ids_cpu;
+      if (separate_down_routes) {
+        ggml_tensor *ids_cpu_down_raw =
+            ggml_get_rows(ctx, down_tab.remap_cpu, ids_flat);
+        ids_cpu_down = ggml_reshape_2d(ctx, ids_cpu_down_raw, c.topk, g.S);
+      }
       ggml_tensor *weights_gpu =
           ggml_mul(ctx, weights, lookup_like_weights(route_tab.mask_gpu));
       ggml_tensor *weights_cpu =
           ggml_mul(ctx, weights, lookup_like_weights(route_tab.mask_cpu));
+      if (!ids_gpu || !ids_gpu_up || !ids_gpu_down || !ids_cpu ||
+          !ids_cpu_up || !ids_cpu_down || !weights_gpu || !weights_cpu)
+        return nullptr;
 
       ggml_tensor *cold_weighted = nullptr;
       if (early) {
@@ -1060,7 +1165,8 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
       hot_w.up = up_exps_gpu;
       hot_w.down = down_exps_gpu;
       const moe_routed::FfnNodes hot_ffn =
-          moe_routed::expert_ffn(ctx, hot_w, input3, ids_gpu);
+          moe_routed::expert_ffn_with_projection_ids(
+              ctx, hot_w, input3, ids_gpu, ids_gpu_up, ids_gpu_down);
       ggml_tensor *experts_gpu = hot_ffn.down;
 
       ggml_tensor *hot_weighted = ggml_mul(ctx, experts_gpu, weights_gpu);
@@ -1107,7 +1213,8 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
           cold_w.up = up_exps;
           cold_w.down = down_exps;
           const moe_routed::FfnNodes cold_ffn =
-              moe_routed::expert_ffn(ctx, cold_w, input3, ids_cpu);
+              moe_routed::expert_ffn_with_projection_ids(
+                  ctx, cold_w, input3, ids_cpu, ids_cpu_up, ids_cpu_down);
           ggml_tensor *experts_cpu = cold_ffn.down;
           cold_weighted = ggml_mul(ctx, experts_cpu, weights_cpu);
         }

@@ -409,9 +409,12 @@ void qwen_probe_dump(FullGraph &g) {
   const char *dir = zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_DUMP");
   if (!dir || !dir[0])
     dir = zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_ROUTED_ONLY_DIR");
+  if (!dir || !dir[0])
+    dir = zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_ROUTES_DIR");
   if (!dir || !dir[0] ||
-    (g.probe_taps.empty() && g.layer_input_taps.empty() &&
-      g.router_logits_taps.empty() && g.gdn_probe_taps.empty()))
+      (g.probe_taps.empty() && g.route_probe_taps.empty() &&
+       g.layer_input_taps.empty() && g.router_logits_taps.empty() &&
+       g.gdn_probe_taps.empty()))
     return;
   for (auto &[l, x, p] : g.probe_taps) {
     std::vector<float> a((size_t)ggml_nelements(x)), b((size_t)ggml_nelements(p));
@@ -432,6 +435,29 @@ void qwen_probe_dump(FullGraph &g) {
     std::ofstream out(path, std::ios::binary | std::ios::app);
     out.write(reinterpret_cast<const char *>(values.data()),
               static_cast<std::streamsize>(values.size() * sizeof(float)));
+  }
+  for (auto &[l, ids, weights] : g.route_probe_taps) {
+    if (!ids || !weights || ids->type != GGML_TYPE_I32 ||
+        weights->type != GGML_TYPE_F32)
+      continue;
+    std::vector<int32_t> route_ids(
+        static_cast<size_t>(ggml_nelements(ids)));
+    std::vector<float> route_weights(
+        static_cast<size_t>(ggml_nelements(weights)));
+    ggml_backend_tensor_get(ids, route_ids.data(), 0,
+                            route_ids.size() * sizeof(int32_t));
+    ggml_backend_tensor_get(weights, route_weights.data(), 0,
+                            route_weights.size() * sizeof(float));
+    const std::string base = std::string(dir) + "/L" + std::to_string(l);
+    std::ofstream id_out(base + ".ids.bin", std::ios::binary | std::ios::app);
+    id_out.write(reinterpret_cast<const char *>(route_ids.data()),
+                 static_cast<std::streamsize>(route_ids.size() *
+                                              sizeof(int32_t)));
+    std::ofstream weight_out(base + ".weights.bin",
+                             std::ios::binary | std::ios::app);
+    weight_out.write(reinterpret_cast<const char *>(route_weights.data()),
+                     static_cast<std::streamsize>(route_weights.size() *
+                                                  sizeof(float)));
   }
   for (auto &[l, label, tensor] : g.gdn_probe_taps) {
     if (!tensor || tensor->type != GGML_TYPE_F32)

@@ -160,7 +160,8 @@ static ggml_tensor *build_qwen35moe_graph_layer(FullGraph &g,
   }
   probe("attn_output", attn_out);
 
-  if (zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_DUMP")) {
+  if (zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_DUMP") ||
+        zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_ROUTES_DIR")) {
     ggml_tensor *tap_attn = ggml_cont(g.ctx, attn_out);
     if (!tap_attn)
       return nullptr;
@@ -182,7 +183,8 @@ static ggml_tensor *build_qwen35moe_graph_layer(FullGraph &g,
   if (!ffn_in || !router)
     return nullptr;
 
-  if (zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_DUMP")) {
+  if (zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_DUMP") ||
+        zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_ROUTES_DIR")) {
     ggml_tensor *tap_x = ggml_cont(g.ctx, ffn_in);
     ggml_tensor *tap_logits = ggml_mul_mat(g.ctx, router, ffn_in);
     ggml_tensor *tap_probs = tap_logits ? ggml_soft_max(g.ctx, tap_logits)
@@ -236,7 +238,8 @@ static ggml_tensor *build_qwen35moe_graph_layer(FullGraph &g,
       split_ids = &ids->second;
   }
   const bool probe_moe =
-      zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_DUMP") != nullptr;
+      zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_DUMP") != nullptr ||
+      zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_ROUTES_DIR") != nullptr;
   ggml_tensor *route_ids = nullptr;
   ggml_tensor *route_weights = nullptr;
   ggml_tensor *usage_ids = nullptr;
@@ -747,7 +750,8 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
     ggml_tensor *bias = resident_tensor(g, g.ctx, p + "exp_probs_b.bias");
     if (!router)
       return false;
-    if (zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_DUMP")) {
+    if (zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_DUMP") ||
+        zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_ROUTES_DIR")) {
       ggml_tensor *tap_x = ggml_cont(g.ctx, ffn_in);
       ggml_tensor *tap_p = ggml_soft_max(g.ctx, ggml_mul_mat(g.ctx, router, ffn_in));
       ggml_set_output(tap_x);
@@ -1177,19 +1181,25 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
     size_t kMinGraphAllocHeadroomBytes =
         floor_mib > 0 ? static_cast<size_t>(floor_mib) * 1024ull * 1024ull
                       : 1ull * 1024ull * 1024ull * 1024ull;
-    // Size check against the batch: the workspace is requested in one piece and scales with the prompt (no-allocation
-    // sizing pass: 0.13 GiB at S=1, 12.38 GiB at S=1611, i.e. ~7.8 MiB per token; pinned host buffer ~1.1 MiB per token).
-    // A request the device cannot satisfy must never reach cudaMalloc (an allocator failure here has crashed the box
-    // before, see above), so it is refused with the batch size that would fit, which the caller retries with.
+    // Size check against the batch: scheduler workspace is reserved in one
+    // piece and scales with the prompt. With the GDN snapshots expanded in
+    // layer order, measured no-probe reserves are 0.55 / 0.73 / 1.02 GiB at
+    // S=64 / 512 / 1088. The padded estimate below refuses an oversized batch
+    // before cudaMalloc and suggests a smaller retry.
     if (!g.decode_mode && g.S > 1 && err == cudaSuccess) {
       constexpr double kGiB = 1024.0 * 1024.0 * 1024.0, kMiB = 1024.0 * 1024.0;
       // The decode graph is built right after prefill; its workspace is ~0.12 GiB, and the allocator admission floor
       // above is 1 GiB, so that much stays out of what the prefill batch may use. (6 GiB here refused even a 16-token
       // batch on configs that keep many expert layers resident.)
-      // Device workspace: see estimate_prefill_workspace_bytes (shared with manage_decode_arena_for_prefill).
+      // The graph's recurrent snapshots are now copied beside each GDN layer,
+      // so the old per-token estimate substantially overstated its buffer.
+      // This padded estimate gates the allocation; the scheduler's no-allocation
+      // sizing API is not safe to call before reserve on this GGML revision.
       const bool oo = g_qwen4exp_prefill_op_offload;
-      const double fixed = prefill_fixed_bytes(oo), per_token = prefill_per_token_bytes(oo);
-      const double need = (double)estimate_prefill_workspace_bytes(g.S, oo);
+      const double fixed = prefill_fixed_bytes(oo),
+                   per_token = prefill_per_token_bytes(oo);
+      const double need =
+          static_cast<double>(estimate_prefill_workspace_bytes(g.S, oo));
       const double host_avail =
           std::max(0.0, (double)MemoryGuard::read_available_mb() * kMiB);
       const double host_need = 20.0 * kGiB + 1.2 * kMiB * g.S;
