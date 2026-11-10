@@ -103,6 +103,7 @@ EngineRunner::resolve_cuda_moe_graph_policy(bool final_placement) {
   if (!cuda_moe)
     return {};
 
+  model->adjust_decode_plan_inputs(engine);
   const GraphMemoryPlan plan = model->plan_decode_memory(engine);
   switch (plan.fit) {
   case GraphMemoryFit::Fits:
@@ -265,6 +266,8 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
       config.qwen4exp_option_b_right_size_top_n;
   engine.qwen4exp_option_b_global_top_k =
       config.qwen4exp_option_b_global_top_k;
+  engine.qwen4exp_option_b_global_top_k_auto =
+      config.qwen4exp_option_b_global_top_k_auto;
   engine.prefill_batch_tokens = config.prefill_batch_tokens;
   engine.cluster_split_layer = config.cluster_split_layer;
   engine.cluster_layer_lo = config.cluster_layer_lo;
@@ -284,6 +287,9 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
   }
   engine.qwen4exp_option_b_global_floor_per_layer =
       config.qwen4exp_option_b_global_floor_per_layer;
+  engine.qwen4exp_option_b_config_layer = config.qwen4exp_option_b_layer;
+  engine.qwen4exp_option_b_config_layers =
+      config.qwen4exp_option_b_selected_layers;
   engine.qwen4exp_option_b_max_layers = config.qwen4exp_option_b_max_layers;
   engine.qwen4exp_option_b_fill_vram = config.qwen4exp_option_b_fill_vram;
   engine.qwen4exp_option_b_concentrated_only =

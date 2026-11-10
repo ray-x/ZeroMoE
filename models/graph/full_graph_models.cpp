@@ -15,6 +15,7 @@
 #include "ggml_mimo2_graph.hpp"
 #include "graph_config.hpp"
 #include "graph_settings_global.hpp"
+#include "option_b_global_hot.hpp"
 #include "quant_table.hpp"
 #include <map>
 #include <string>
@@ -38,7 +39,10 @@ class Qwen4ExpGraphModel final : public FullGraphModelBase<Qwen4ExpGraphModel> {
   ModelFamily family() const override { return ModelFamily::Qwen4Exp; }
   const char *name() const override { return "qwen4exp"; }
 
-  bool enabled(const StreamingEngine &, ModelGraphPhase phase) const override {
+  bool enabled(const StreamingEngine &engine,
+               ModelGraphPhase phase) const override {
+    if (!supports_architecture(engine))
+      return false;
     return phase == ModelGraphPhase::Decode ? qwen4exp_full_graph_decode_enabled()
                                             : qwen4exp_full_graph_enabled();
   }
@@ -57,6 +61,410 @@ class Qwen4ExpGraphModel final : public FullGraphModelBase<Qwen4ExpGraphModel> {
   bool supports_cpu_lane() const override { return true; }
   bool device_expert_trailing() const override {
     return qwen4exp_full_graph_device_expert_trailing();
+  }
+  // With full-graph decode enabled there is no layered Qwen4Exp decode path
+  // whose caches are set up (engine_runner_cache disables the legacy VRAM
+  // expert cache and active-layer area). An insufficient plan must therefore
+  // fail startup instead of authorizing a fallback that would OOM.
+  bool graph_only() const override { return qwen4exp_full_graph_decode_enabled(); }
+
+  // Fit the usage-ranked decode expert budget to the current context, decode
+  // batch and free device memory before the plan and the graph read it.
+  void adjust_decode_plan_inputs(StreamingEngine &engine) const override {
+    qwen4exp_full_graph_fit_global_hot_set(engine);
+  }
+
+  // Qwen4Exp is a specific GGUF architecture, not a Qwen-family label. Keep
+  // the whitelist next to the adapter so a heuristic-only match can never run
+  // the qwen4exp graph. Capability rejection is reported through the planner
+  // as Unsupported, which fails startup before large graph allocation.
+  bool supports_architecture(const StreamingEngine &engine) const {
+    const auto it = engine.model_file.kv_string.find("general.architecture");
+    return it != engine.model_file.kv_string.end() && it->second == "qwen4exp";
+  }
+
+  bool tensor_shape(const StreamingEngine &engine, const std::string &name,
+                    std::initializer_list<uint64_t> expected) const {
+    const auto it = engine.model_file.tensors.find(name);
+    if (it == engine.model_file.tensors.end()) {
+      LOG_ERROR("[QWEN4EXP-TOPOLOGY] required tensor is missing: %s\n",
+                name.c_str());
+      return false;
+    }
+    if (!zeromoe::quant::find(static_cast<uint32_t>(it->second.type))) {
+      LOG_ERROR("[QWEN4EXP-TOPOLOGY] tensor %s has unsupported GGML type=%u\n",
+                name.c_str(), static_cast<unsigned>(it->second.type));
+      return false;
+    }
+    // GGML pads omitted trailing extents with 1. Accept that encoding while
+    // still rejecting any non-singleton topology difference.
+    const size_t rank = std::max(it->second.shape.size(), expected.size());
+    for (size_t axis = 0; axis < rank; ++axis) {
+      const uint64_t dim = axis < it->second.shape.size()
+                               ? it->second.shape[axis]
+                               : 1;
+      const uint64_t expected_dim = axis < expected.size()
+                                        ? *(expected.begin() + axis)
+                                        : 1;
+      if (dim != expected_dim) {
+        LOG_ERROR("[QWEN4EXP-TOPOLOGY] tensor %s shape mismatch axis=%zu "
+                  "got=%llu expected=%llu\n",
+                  name.c_str(), axis, static_cast<unsigned long long>(dim),
+                  static_cast<unsigned long long>(expected_dim));
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool supports_graph_topology(const StreamingEngine &engine) const {
+    const auto &c = engine.model_file.architecture_config;
+    if (!supports_architecture(engine) || c.n_layers <= 0 || c.hidden <= 0 ||
+        c.n_heads <= 0 || c.head_dim <= 0 || c.n_head_kv <= 0 ||
+        c.n_experts <= 0 || c.topk <= 0 || c.moe_inter <= 0 ||
+        c.n_expert_shared <= 0 || c.hc_mult <= 0 || c.hc_low_rank <= 0 ||
+        c.ssm_group_count <= 0 || c.ssm_state_size <= 0 ||
+        c.ssm_inner_size <= 0 || c.ssm_conv_kernel <= 0 ||
+        c.ssm_time_step_rank <= 0) {
+      LOG_ERROR("[QWEN4EXP-TOPOLOGY] invalid architecture dimensions: "
+                "arch=%s layers=%d hidden=%d heads=%d head_dim=%d kv_heads=%d "
+                "experts=%d topk=%d inter=%d shared=%d hc=%d/%d ssm={groups=%d "
+                "state=%d inner=%d conv=%d rank=%d}\n",
+                "qwen4exp", c.n_layers, c.hidden, c.n_heads, c.head_dim,
+                c.n_head_kv, c.n_experts, c.topk, c.moe_inter,
+                c.n_expert_shared, c.hc_mult, c.hc_low_rank,
+                c.ssm_group_count, c.ssm_state_size, c.ssm_inner_size,
+                c.ssm_conv_kernel, c.ssm_time_step_rank);
+      return false;
+    }
+    if (c.qwen4exp_recurrent_layers.empty() &&
+        c.qwen4exp_full_attention_interval <= 0) {
+      LOG_ERROR("[QWEN4EXP-TOPOLOGY] the GGUF has no recurrent-layer map "
+                "(attention.recurrent_layers and full_attention_interval are "
+                "both absent)\n");
+      return false;
+    }
+    if (!c.ple_layers.empty() &&
+        (c.ple_conv_kernel <= 0 || c.ple_ngram_size <= 0 ||
+         c.ple_n_heads <= 0)) {
+      LOG_ERROR("[QWEN4EXP-TOPOLOGY] PLE layers are declared but the PLE "
+                "kernel/ngram/head dimensions are incomplete\n");
+      return false;
+    }
+
+    const uint64_t D = static_cast<uint64_t>(c.hidden);
+    const uint64_t H = static_cast<uint64_t>(c.n_heads);
+    const uint64_t Hkv = static_cast<uint64_t>(c.n_head_kv);
+    const uint64_t hd = static_cast<uint64_t>(c.head_dim);
+    const uint64_t E = static_cast<uint64_t>(c.n_experts);
+    const uint64_t F = static_cast<uint64_t>(c.moe_inter);
+    const uint64_t HC = static_cast<uint64_t>(c.hc_mult);
+    const uint64_t hc_dim = D * HC;
+    const uint64_t hc_lr = static_cast<uint64_t>(c.hc_low_rank);
+    const uint64_t shared_width =
+        F * static_cast<uint64_t>(c.n_expert_shared);
+    const uint64_t conv =
+        2ull * static_cast<uint64_t>(c.ssm_group_count) *
+            static_cast<uint64_t>(c.ssm_state_size) +
+        static_cast<uint64_t>(c.ssm_inner_size);
+    const auto has = [&](int layer, const char *stem,
+                         std::initializer_list<uint64_t> shape) {
+      return tensor_shape(engine,
+                          "blk." + std::to_string(layer) + "." + stem, shape);
+    };
+
+    for (int layer = 0; layer < c.n_layers; ++layer) {
+      if (!has(layer, "hc_attn_norm.weight", {hc_dim}) ||
+          !has(layer, "hc_attn_down.weight", {hc_dim, hc_lr}) ||
+          !has(layer, "hc_attn_up.weight", {hc_lr, hc_dim}) ||
+          !has(layer, "hc_attn_inject.weight", {hc_dim, HC}) ||
+          !has(layer, "hc_ffn_norm.weight", {hc_dim}) ||
+          !has(layer, "hc_ffn_down.weight", {hc_dim, hc_lr}) ||
+          !has(layer, "hc_ffn_up.weight", {hc_lr, hc_dim}) ||
+          !has(layer, "hc_ffn_inject.weight", {hc_dim, HC}) ||
+          !has(layer, "ffn_gate_inp.weight", {D, E}) ||
+          !has(layer, "ffn_gate_exps.weight", {D, F, E}) ||
+          !has(layer, "ffn_up_exps.weight", {D, F, E}) ||
+          !has(layer, "ffn_down_exps.weight", {F, D, E}) ||
+          !has(layer, "ffn_gate_shexp.weight", {D, shared_width}) ||
+          !has(layer, "ffn_up_shexp.weight", {D, shared_width}) ||
+          !has(layer, "ffn_down_shexp.weight", {shared_width, D}) ||
+          !has(layer, "ffn_gate_inp_shexp.weight", {D}))
+        return false;
+
+      if (qwen4exp_is_gdn_layer(c, layer)) {
+        if (!has(layer, "attn_qkv.weight", {D, conv}) ||
+            !has(layer, "attn_gate.weight",
+                 {D, static_cast<uint64_t>(c.ssm_inner_size)}) ||
+            !has(layer, "ssm_alpha.weight",
+                 {D, static_cast<uint64_t>(c.ssm_time_step_rank)}) ||
+            !has(layer, "ssm_beta.weight",
+                 {D, static_cast<uint64_t>(c.ssm_time_step_rank)}) ||
+            !has(layer, "ssm_dt.bias",
+                 {static_cast<uint64_t>(c.ssm_time_step_rank)}) ||
+            !has(layer, "ssm_a",
+                 {static_cast<uint64_t>(c.ssm_time_step_rank)}) ||
+            !has(layer, "ssm_conv1d.weight",
+                 {static_cast<uint64_t>(c.ssm_conv_kernel), conv}) ||
+            !has(layer, "ssm_norm.weight",
+                 {static_cast<uint64_t>(c.ssm_state_size)}) ||
+            !has(layer, "ssm_out.weight",
+                 {static_cast<uint64_t>(c.ssm_inner_size), D}))
+          return false;
+      } else {
+        if (!has(layer, "attn_q.weight", {D, 2 * H * hd}) ||
+            !has(layer, "attn_k.weight", {D, Hkv * hd}) ||
+            !has(layer, "attn_v.weight", {D, Hkv * hd}) ||
+            !has(layer, "attn_q_norm.weight", {hd}) ||
+            !has(layer, "attn_k_norm.weight", {hd}) ||
+            !has(layer, "attn_output.weight", {H * hd, D}))
+          return false;
+      }
+
+      if (qwen4exp_is_ple_layer(c, layer) &&
+          (!has(layer, "ple_key.weight", {D, hc_dim}) ||
+           !has(layer, "ple_value.weight", {D, D}) ||
+           !has(layer, "ple_norm_key.weight", {hc_dim}) ||
+           !has(layer, "ple_norm_query.weight", {hc_dim}) ||
+           !has(layer, "ple_norm_conv.weight", {hc_dim}) ||
+           !has(layer, "ple_conv1d.weight",
+                {static_cast<uint64_t>(c.ple_conv_kernel), hc_dim})))
+        return false;
+    }
+
+    // Qwen4Exp has no output_norm: the model-level hyper-connection head is
+    // the final mixer.
+    return tensor_shape(engine, "output_hc_norm.weight", {hc_dim}) &&
+           tensor_shape(engine, "output_hc_down.weight", {hc_dim, hc_lr}) &&
+           tensor_shape(engine, "output_hc_up.weight", {hc_lr, hc_dim}) &&
+           tensor_shape(engine, "output.weight",
+                         {D, static_cast<uint64_t>(c.vocab)});
+  }
+
+  GraphMemoryPlan plan_decode_memory(const StreamingEngine &engine) const override {
+    GraphMemoryPlan plan;
+    const auto &c = engine.model_file.architecture_config;
+    if (!supports_graph_topology(engine)) {
+      plan.fit = GraphMemoryFit::Unsupported;
+      plan.reason =
+          "qwen4exp architecture or required tensor topology is unsupported";
+      return plan;
+    }
+    if (engine.max_t <= 0) {
+      plan.reason = "qwen4exp full-graph planner cannot size decode state "
+                    "without a positive context limit";
+      return plan;
+    }
+
+    auto add_sat = [](size_t a, size_t b) {
+      return b > std::numeric_limits<size_t>::max() - a
+                 ? std::numeric_limits<size_t>::max()
+                 : a + b;
+    };
+    auto mul_sat = [](size_t a, size_t b) {
+      return a != 0 && b > std::numeric_limits<size_t>::max() / a
+                 ? std::numeric_limits<size_t>::max()
+                 : a * b;
+    };
+
+    // Dense arena: exactly the resident manifest init_device_dense_arena()
+    // uploads. Its per-tensor slack and arena slack are folded in as a small
+    // percentage so the estimate cannot understate the allocation.
+    const size_t dense_bytes =
+        qwen35moe_full_graph_dense_weight_bytes(engine);
+    if (dense_bytes == 0) {
+      plan.fit = GraphMemoryFit::Unsupported;
+      plan.reason = "qwen4exp dense graph-weight manifest is empty";
+      return plan;
+    }
+    const size_t dense_with_slack =
+        add_sat(dense_bytes, add_sat(dense_bytes / 100, 1ull << 20));
+
+    // F32 KV/GDN/PLE state for the largest decode the configured context can
+    // request. The builder sizes the live arena to the actual prompt, so this
+    // is the conservative upper bound for the run profile.
+    const size_t state_bytes =
+        qwen4exp_full_graph_decode_state_bytes(engine, engine.max_t);
+    if (state_bytes == 0) {
+      plan.fit = GraphMemoryFit::Unsupported;
+      plan.reason =
+          "qwen4exp decode-state inventory is incomplete for this topology";
+      return plan;
+    }
+
+    // Complete expert layers requested by the profile. The Option-B hot set
+    // beyond its guaranteed per-layer floor is admitted from whatever VRAM
+    // remains, so only the floor is a mandatory reservation here.
+    const int device_layers = std::clamp(
+        qwen4exp_full_graph_device_expert_layers(), 0, c.n_layers);
+    const bool trailing = qwen4exp_full_graph_device_expert_trailing();
+    const int first_device =
+        trailing ? c.n_layers - device_layers : 0;
+    const size_t slab = static_cast<size_t>(c.n_experts);
+    size_t device_expert_bytes = 0;
+    for (int layer = first_device; layer < first_device + device_layers;
+         ++layer) {
+      device_expert_bytes = add_sat(
+          device_expert_bytes,
+          mul_sat(engine.compute_expert_slab_bytes(layer), slab));
+    }
+
+    // Decode hot set: the graph selects it from the decode pin file and keeps
+    // all of it on the device. The decode split has no VRAM-trim pass (only
+    // the prefill phase evicts), so the selected experts' slab bytes are the
+    // actual device residency, not a best-effort ceiling.
+    size_t hot_expert_bytes = 0;
+    size_t hot_expert_count = 0;
+    std::vector<int> hot_layers;
+    if (engine.qwen4exp_option_b_config_layer >= 0)
+      hot_layers.push_back(engine.qwen4exp_option_b_config_layer);
+    else if (!engine.qwen4exp_option_b_config_layers.empty())
+      hot_layers = engine.qwen4exp_option_b_config_layers;
+    else if (!engine.qwen4exp_option_b_layers.empty())
+      hot_layers = engine.qwen4exp_option_b_layers;
+    else if (engine.qwen4exp_option_b_concentrated_only)
+      for (int layer = 0; layer < c.n_layers; ++layer)
+        hot_layers.push_back(layer);
+
+    std::vector<int> live_hot_layers;
+    for (int layer : hot_layers) {
+      if (layer < 0 || layer >= c.n_layers)
+        continue;
+      if (device_layers > 0 &&
+          layer >= first_device && layer < first_device + device_layers)
+        continue;
+      live_hot_layers.push_back(layer);
+    }
+
+    if (engine.qwen4exp_option_b_top_n > 0 && !live_hot_layers.empty()) {
+      if (engine.qwen4exp_option_b_global_top_k > 0) {
+        const std::string usage_path = engine.qwen4exp_graph_pin_file.empty()
+                                           ? std::string(".zeromoe_usage")
+                                           : engine.qwen4exp_graph_pin_file;
+        auto [entries, max_count] = StreamingEngine::load_usage(usage_path);
+        (void)max_count;
+        if (!entries.empty()) {
+          const auto sel = option_b_global::select(
+              entries, live_hot_layers, c.n_layers, c.n_experts,
+              engine.qwen4exp_option_b_global_top_k,
+              engine.qwen4exp_option_b_global_floor_per_layer,
+              engine.qwen4exp_option_b_top_n);
+          for (const auto &[layer, ids] : sel.hot) {
+            hot_expert_bytes = add_sat(
+                hot_expert_bytes,
+                mul_sat(engine.compute_expert_slab_bytes(layer), ids.size()));
+            hot_expert_count += ids.size();
+          }
+        }
+      } else {
+        // Per-layer mode: charge the configured ceiling. qwen4exp_option_b_
+        // fill_vram may admit fewer at build time, so this is conservative.
+        for (int layer : live_hot_layers) {
+          const size_t ceiling = static_cast<size_t>(
+              std::min(engine.qwen4exp_option_b_top_n, c.n_experts));
+          hot_expert_bytes = add_sat(
+              hot_expert_bytes,
+              mul_sat(engine.compute_expert_slab_bytes(layer), ceiling));
+          hot_expert_count += ceiling;
+        }
+      }
+    }
+
+    // Decode scheduler/scratch plus the graph-construction headroom the
+    // capture path needs after the retained arenas are rebound.
+    constexpr size_t kDecodeWorkspaceBytes = 256ull * 1024ull * 1024ull;
+    constexpr size_t kConstructionReserveBytes = 1ull * 1024ull * 1024ull * 1024ull;
+
+    plan.required_device_bytes = add_sat(
+        add_sat(add_sat(dense_with_slack, state_bytes), device_expert_bytes),
+        add_sat(add_sat(hot_expert_bytes, kDecodeWorkspaceBytes),
+                kConstructionReserveBytes));
+
+#if defined(ZEROMOE_USE_GGML_CUDA)
+    int active_device = -1;
+    if (cudaGetDevice(&active_device) != cudaSuccess)
+      active_device = -1;
+    size_t min_free_bytes = std::numeric_limits<size_t>::max();
+    int checked_devices = 0;
+    if (engine.gpu) {
+      for (const auto &device : engine.gpu->topology.devices) {
+        if (device.role == GpuRole::Unused)
+          continue;
+        if (cudaSetDevice(device.id) != cudaSuccess) {
+          if (active_device >= 0)
+            cudaSetDevice(active_device);
+          plan.required_device_bytes = 0;
+          plan.reason =
+              "CUDA could not select every participating qwen4exp graph device";
+          return plan;
+        }
+        size_t free_bytes = 0, total_bytes = 0;
+        const cudaError_t status = cudaMemGetInfo(&free_bytes, &total_bytes);
+        (void)total_bytes;
+        if (status != cudaSuccess || free_bytes == 0) {
+          if (active_device >= 0)
+            cudaSetDevice(active_device);
+          plan.required_device_bytes = 0;
+          plan.reason =
+              "CUDA could not report free VRAM for qwen4exp graph planning";
+          return plan;
+        }
+        min_free_bytes = std::min(min_free_bytes, free_bytes);
+        ++checked_devices;
+      }
+    }
+    if (active_device >= 0)
+      cudaSetDevice(active_device);
+    if (checked_devices == 0 ||
+        min_free_bytes == std::numeric_limits<size_t>::max()) {
+      plan.required_device_bytes = 0;
+      plan.reason = "qwen4exp graph has no active CUDA device for memory planning";
+      return plan;
+    }
+    plan.available_device_bytes = min_free_bytes;
+    plan.device_expert_layers = -1; // leave the profile's own placement alone
+    const double kib = 1024.0;
+    LOG_INFO("[QWEN4EXP-PLAN] decode fixed_bytes=%.2fGiB dense=%.2f "
+             "state@kv=%d=%.2f experts_block=%.2f hot=%.2f (%zu experts) "
+             "workspace+reserve=%.2f required=%.2f available=%.2f\n",
+             static_cast<double>(plan.required_device_bytes) / (kib * kib * kib),
+             static_cast<double>(dense_with_slack) / (kib * kib * kib),
+             engine.max_t,
+             static_cast<double>(state_bytes) / (kib * kib * kib),
+             static_cast<double>(device_expert_bytes) / (kib * kib * kib),
+             static_cast<double>(hot_expert_bytes) / (kib * kib * kib),
+             hot_expert_count,
+             static_cast<double>(kDecodeWorkspaceBytes +
+                                 kConstructionReserveBytes) /
+                 (kib * kib * kib),
+             static_cast<double>(plan.required_device_bytes) /
+                 (kib * kib * kib),
+             static_cast<double>(plan.available_device_bytes) /
+                 (kib * kib * kib));
+    if (plan.required_device_bytes <= plan.available_device_bytes) {
+      plan.fit = GraphMemoryFit::Fits;
+      plan.reason =
+          "qwen4exp dense arena, F32 KV/GDN/PLE decode state, complete expert "
+          "layers, the decode hot set the graph selects, scheduler workspace "
+          "and construction reserve fit in free VRAM";
+    } else {
+      plan.fit = GraphMemoryFit::Insufficient;
+      plan.reason =
+          "qwen4exp dense arena, F32 decode state, decode hot set, scheduler "
+          "workspace and construction reserve exceed free VRAM";
+      LOG_WARN("[QWEN4EXP-PLAN] memory_plan=insufficient required_gib=%.2f "
+               "available_gib=%.2f\n",
+               static_cast<double>(plan.required_device_bytes) /
+                   (kib * kib * kib),
+               static_cast<double>(plan.available_device_bytes) /
+                   (kib * kib * kib));
+    }
+#else
+    plan.required_device_bytes = 0;
+    plan.reason =
+        "qwen4exp CUDA graph memory planning is unavailable in this build";
+#endif
+    return plan;
   }
 
   // Tokens per prefill graph batch use llama.cpp's -ub/--ubatch-size (through

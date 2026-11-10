@@ -40,6 +40,22 @@ bool qwen4exp_full_graph_device_expert_trailing();
 // graph. The Qwen35MoE memory planner uses the same predicate as its arena.
 size_t qwen35moe_full_graph_dense_weight_bytes(const StreamingEngine &engine);
 
+// Clamp (or auto-size, when qwen4exp_option_b_global_top_k is negative) the
+// global Option-B expert count so the decode hot set fits beside the graph's
+// dense arena, F32 state, workspace and construction reserve for the current
+// context, decode batch and free device memory. Idempotent; the plan and every
+// decode graph then select the same set.
+void qwen4exp_full_graph_fit_global_hot_set(StreamingEngine &engine);
+
+// Device bytes the one-token decode graph's state arena will allocate for
+// `kv_capacity` attention rows: F32 KV for the full-attention layers, the GDN
+// recurrent state and convolution history for the recurrent layers, and the
+// PLE convolution history on PLE layers. Mirrors init_device_state_arena()
+// (including its per-allocation slack) so the planner and the arena cannot
+// disagree. Returns 0 when the architecture dimensions are unusable.
+size_t qwen4exp_full_graph_decode_state_bytes(const StreamingEngine &engine,
+                                              int kv_capacity);
+
 // Build/rebuild the graph for a prompt shape.  This is intended to run before
 // the measured prefill window, just as llama.cpp builds its graph before execution.
 bool qwen4exp_full_graph_prepare(StreamingEngine &engine, int S,

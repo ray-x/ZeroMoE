@@ -504,7 +504,7 @@ std::expected<void, std::string> EngineRunner::setup_vram_expert_cache() {
         size_t option_b_bytes = 0;
         // Global pool mode: estimate from the same selection the planner will
         // commit (option_b_global::select), not from a per-layer top_n.
-        const bool est_global = config.qwen4exp_option_b_global_top_k > 0;
+        const bool est_global = engine.qwen4exp_option_b_global_top_k > 0;
         if (est_global) {
           std::vector<int> live_layers;
           for (int layer : option_b_layers) {
@@ -523,7 +523,7 @@ std::expected<void, std::string> EngineRunner::setup_vram_expert_cache() {
           }
           const auto sel = option_b_global::select(
               usage_entries, live_layers, cfg.n_layers, cfg.n_experts,
-              config.qwen4exp_option_b_global_top_k,
+              engine.qwen4exp_option_b_global_top_k,
               config.qwen4exp_option_b_global_floor_per_layer,
               config.qwen4exp_option_b_top_n);
           for (const auto &[layer, ids] : sel.hot) {

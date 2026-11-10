@@ -477,6 +477,7 @@ public:
     float qwen4exp_option_b_min_coverage = 0.80f;
     bool qwen4exp_option_b_right_size_top_n = false;
     int qwen4exp_option_b_global_top_k = 0;
+    bool qwen4exp_option_b_global_top_k_auto = false;
     int prefill_batch_tokens = 0; // EngineConfig::prefill_batch_tokens (0 = family default)
     int cluster_split_layer = 0;  // EngineConfig::cluster_split_layer (0 = unsplit decode graph)
     int cluster_layer_lo = 0;     // EngineConfig::cluster_layer_lo / _hi (hi 0 = whole model)
@@ -496,6 +497,11 @@ public:
     int qwen4exp_option_b_stage_count = 1;
     std::vector<uint8_t> qwen4exp_option_b_hot_mask;
     std::vector<int> qwen4exp_option_b_layers;
+    // Config allow-list before startup usage-file filtering. The planner runs
+    // before the preload pass finalizes qwen4exp_option_b_layers, so it reads
+    // this copy to price the decode hot set the graph will select.
+    int qwen4exp_option_b_config_layer = -1;
+    std::vector<int> qwen4exp_option_b_config_layers;
     std::unordered_map<int, double> qwen4exp_option_b_layer_coverage;
     std::unordered_map<int, std::vector<uint8_t>>
         qwen4exp_option_b_hot_masks;

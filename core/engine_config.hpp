@@ -690,6 +690,10 @@ struct EngineConfig {
   // floor, clamped to the ceiling and available K/layer budget. Listing all
   // layers with floor >= 1 and K >= the eligible layer count gives 0/N/0.
   int qwen4exp_option_b_global_top_k = 0;
+  // Size the global top-K from the current context, decode batch and free
+  // device memory (global_top_k is then only an upper bound; 0 means no
+  // user cap). Logged as [OPTION-B] auto K.
+  bool qwen4exp_option_b_global_top_k_auto = false;
   int qwen4exp_option_b_global_floor_per_layer = 1;
   // Optional explicit layer allow-list for the multi-layer Option B test.
   // When non-empty, only these CPU-side layers receive the static hot set;
@@ -2507,6 +2511,9 @@ inline bool EngineConfig::load(const std::string &path) {
       qwen4exp_option_b_right_size_top_n);
   qwen4exp_option_b_global_top_k = doc.root.get_int(
       "qwen4exp_option_b_global_top_k", qwen4exp_option_b_global_top_k);
+  qwen4exp_option_b_global_top_k_auto = doc.root.get_bool(
+      "qwen4exp_option_b_global_top_k_auto",
+      qwen4exp_option_b_global_top_k_auto);
   qwen4exp_option_b_global_floor_per_layer = doc.root.get_int(
       "qwen4exp_option_b_global_floor_per_layer",
       qwen4exp_option_b_global_floor_per_layer);
