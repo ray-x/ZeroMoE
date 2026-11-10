@@ -119,3 +119,18 @@ nsys node-level trace of a 64-token decode (short 43-token prompt, 16,384 contex
 This matches the earlier CPU-lane estimate: the cold-expert lane and its per-layer join are the critical path, not GPU math. Speedy's per-round split is 10.1 ms GPU + 4.9 ms CPU + 0.5 ms host of 16.2 ms; Zero's is 12.3 ms GPU of ~36.8 ms. The next decode experiment is to time the lane per layer and reduce the cold work or the join latency without changing the join order (a deferred join stays opt-in and needs teacher-forced A/B).
 
 Artifact: `build_mtp_results/2026-11-10-qwen38-decode-nsys/`.
+
+## Current performance snapshot (2026-11-10, source f3d62a5)
+
+Three measured reps after one warmup, 15,639-token prompt, 64 generated tokens, one RTX 3090. Binary `03fcc5f1...`, dirty=False, GGML `8baabd53`; both gates PASS.
+
+| profile | prefill | decode | p50 | K |
+|---|---:|---:|---:|---:|
+| 16,384 context | 1,211.88 tok/s | 41.32 tok/s | 23.31 ms | 11,952 |
+| 65,536 context | 1,205.55 tok/s | 32.86 tok/s | 29.75 ms | 10,356 |
+
+Speedy same box, same prompt/pack (15,627 tokens, `--max-context 20000`): prefill **2,142.28 tok/s** (7.295 s), decode **61.39 tok/s** (16.29 ms/token).
+
+- 16K context is the matched comparison to Speedy's 20K max context: prefill gap **1.77x**, decode gap **1.49x**.
+- 64K context: prefill **1.78x**, decode **1.87x**; this is not a matched decode comparison because Speedy ran a 20K context. The lower 64K decode comes from the honest plan's smaller hot set (K=10,356 vs the historical 12,000).
+- Against the earlier matched ZeroMoE run (1,085.39 tok/s prefill, 33.47 tok/s at 64K context), prefill is +11.1% and the gap has narrowed from 1.97x; 16K decode is +0.9% over the post-prefill-fix 40.95 tok/s.
