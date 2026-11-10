@@ -174,3 +174,9 @@ Implemented an opt-in one-layer deferred CPU join (`qwen4exp_deferred_cpu_join`)
 Together with the assist result (cold CPU -34%, decode flat) and pinned-source copies (flat), this shows the cold lane and the join order are not the critical path. The token is bound by the GPU kernel time plus the per-token graph/host submission gaps (GPU duty ~31%), not by the lane. The next diagnosis must be a per-token nsys timeline of the decode graph replay and host submissions, not another cold-lane change.
 
 Verified state remains `7490596` (docs HEAD `19fefb2`): 16K prefill 1,212.00 tok/s, decode 41.65; 64K decode 33.22; gate and provenance PASS.
+
+## Decode timeline: 48 synchronous per-layer callbacks (2026-11-10)
+
+nsys of the 16K decode (8 tokens, steady 280 ms window): GPU kernels 104.1 ms (**37.2% duty**), 23,585 kernels, **383 gaps >30 us** (~48 layers x 8 tokens = 384), 156.1 ms idle. Top gaps are 1.9-5.5 ms; steady H2D is only 139 MB/14 ms, D2H 10.5 MB, D2D 1.66 GB/7.5 ms. Per-layer gap ~0.3 ms; the cold CPU lane accounts for ~0.14 ms of it.
+
+So the decode gap is the synchronous per-layer host callback: each layer's lane/merge blocks submission of the next GPU split, leaving the GPU idle ~0.3 ms x 48 per token. The cold-lane CPU relief (assist) cannot help because the merge/dispatch dominates. The next change is to move the lane off the scheduler's synchronous host callback (worker thread + CUDA-event wait) so the GPU can run the post-fork and next pre-fork work while the lane computes. That is a shared scheduler/lane change, not another residency or join tweak. Artifact: `build_mtp_results/2026-11-10-qwen38-decode-timeline/timeline-analysis.txt`.
