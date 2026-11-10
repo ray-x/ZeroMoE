@@ -983,7 +983,11 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
       const bool early_requested =
           early_all_split &&
           g.decode_mode && g.S >= 1 &&
-          g.S == 1;
+          g.S == 1 &&
+          // Layer timing (DEBUG verbosity) instruments every node and cannot
+          // coexist with the lane's private CPU graph; drop the lane so a
+          // timing run can attribute ops.
+          !g.layer_timing_enabled;
       std::unique_ptr<EarlyReadyLane> early;
       ExpertSplitTables route_tab = tab;
       if (early_requested) {
