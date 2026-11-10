@@ -1,8 +1,8 @@
 # Qwen3.8 Flash: Zero vs Speedy performance gap (handoff)
 
-Written 2026-11-09 at branch `qwen-launch-hiding`, commit `e0e6316` (worktree `.worktrees/qwen-launch-hiding`, build tree
-`.worktrees/_build_launch_hiding`). Detailed numbers and every experiment are in `docs/design/qwen-launch-hiding.md`; this file is
-the summary for a new session. The multi-node cluster work is a separate thread (end of this file).
+Originally written 2026-11-09 at branch `qwen-launch-hiding`, commit `e0e6316`; updated 2026-11-10 from the dirty worktree at
+`86d5d219`. The latest matched run artifacts and GDN snapshot fix are linked below. Detailed numbers and every experiment are in
+`docs/design/qwen-launch-hiding.md`; the multi-node cluster work is a separate thread (end of this file).
 
 ## 1. What we are comparing
 
@@ -21,44 +21,55 @@ the summary for a new session. The multi-node cluster work is a separate thread 
 
 | | Speedy | Zero | gap |
 |---|---:|---:|---:|
-| prefill, 15.6K tokens | 7.35 s = **2,125 tok/s** | ~19.4 s = **~800 tok/s** | 2.6x |
-| plain decode at 16K context | **61.7 tok/s** (16.2 ms/round) | **33 tok/s** (~30 ms/token) | 1.9x |
+| prefill, 15.6K tokens | 7.35 s = **2,125 tok/s** | 20.46 s pre-fix; **14.40 s** latest (1,085 tok/s) | 1.96x latest |
+| plain decode at 16K context | **61.7 tok/s** (16.2 ms/round) | **33.47 tok/s** (29.9 ms/token) latest | 1.84x |
 | plain decode, short context | not measured | 41-52 tok/s (promotion on) | |
 | MTP decode at 16K / 32K | not run (no MTP pack built) | 35-39 / 35 tok/s | |
 
 ## 2. Where the gap is
 
-### 2a. Prefill (biggest ratio, understood)
+### 2a. Prefill (largest gap; main scratch cause partly fixed)
 
-Both engines are PCIe-bound in prefill (same 12.3 GB/s link). Speedy simply moves far fewer bytes:
+The table below records the pre-snapshot Zero baseline. Both engines were PCIe-bound on the same 12.3 GB/s link:
 
-| | Speedy | Zero |
-|---|---|---|
+| | Speedy | Zero before GDN snapshot fix |
+|---|---:|---:|
 | chunks | 4 x ~3.9K tokens | 3 x ~5.2K tokens |
 | experts streamed over PCIe | 54,100 (~76 GB total) | every expert, every chunk (~56 GB/chunk, ~168 GB) |
 | expert uses served from the VRAM cache | 33,900 | 0 |
 | VRAM borrowed for prefill activations | 1.84 GiB (1,304 cache slots) | ~13 GiB for a 4.9K chunk |
 
-Why: Zero's prefill scratch memory is **~2.78 MiB per token plus ~1.6 GiB fixed** (allocator workspace 13.27 GiB at S=4,885). That
-does not fit next to the ~17 GiB hot-expert set, so before a long prefill Zero releases the soft tier (6 GiB, in segments) and then
-the whole decode arena, and streams every expert in every chunk, then rebuilds the arena for decode.
+The older **~2.78 MiB per token plus ~1.6 GiB fixed** estimate (13.27 GiB at S=4,885) included a GDN lifetime problem. Each of
+the model's 36 GDN layers exported its final convolution history as a small `CONT` of a view into the full prompt-sized
+`conv_in`. The graph added these snapshot copies after the final logits root, keeping all 36 large concatenations live until
+the end of the graph.
 
-Tensor dump of one 4,885-token chunk (`ZEROMOE_PREFILL_TENSOR_DUMP`-style, since removed): the largest tensors are the routed-MoE
+The older tensor dump of one 4,885-token chunk (`ZEROMOE_PREFILL_TENSOR_DUMP`-style, since removed) also showed large routed-MoE
 intermediates, f32 `[2560,10,S]` = 477 MiB each (`MUL_MAT_ID` down output and the weights `MUL`), plus gate/up/GLU `[~703,10,S]` = 131 MiB
 each, per layer. In split layers the hot branch and the cold (op-offloaded) branch **each build these for all S x 10 route slots**
-(inactive slots are masked, not dropped). One layer's live MoE set is ~2.7 GB = 0.55 MiB/token. Per-op totals over the graph:
-MUL 19 MiB/token, ADD 11.5, MUL_MAT 8.1, MUL_MAT_ID 7.0, UNARY 6.5, RMS_NORM 5.6 (allocator reuse brings the live peak to 2.78).
+(inactive slots are masked, not dropped). This remains the next scratch target after the GDN lifetime fix.
+
+Fix: make the small recurrent state/history snapshots explicit graph outputs while each GDN layer is built. This preserves the
+operation values and teacher-forced trace, while allowing the full `conv_in` buffer to die after `SSM_CONV`. Measured no-probe
+scheduler workspace fell from 1.70 to 0.73 GiB at S=512; the full S=15,639 graph now reserves 7.83 GiB. A same-input run produced
+192/192 byte-identical hidden, router-probability, route-ID, and route-weight traces versus the previous ZeroMoE run. That ZeroMoE
+baseline still matches llama.cpp at only 51.796938% of routed IDs (worst hidden relative RMS 0.346866); this change preserved the
+existing numerical behavior, but did not resolve the pre-existing teacher mismatch.
+
+Latest matched 15.6K run: 14.40 s / 1,085 tok/s, with one prefill graph and 4,561 prefill-ranked experts (6.33 GiB) resident on
+the measured repetitions. It is about 30% faster than the 20.46 s pre-fix run, but still about 1.96x slower than Speedy's 7.35 s.
+The latest run did not measure complete PCIe bytes, so keep the old 76/168 GB transfer figures labeled as pre-fix results. Exact
+TOML, prompt, logs, repeated timings, and build provenance: [matched 16K run](../../build_mtp_results/2026-11-10-qwen38-gdn-snapshot-prefill-16k-benchmark/).
 
 Design intent already exists: `plan_expert_vram_split()` plans per phase (prefill ranks `prefill_pin_file`, decode ranks `pin_file`;
 `ggml_qwen4exp_graph_expert_bind.cpp:800`, `ggml_qwen4exp_graph_placement.cpp:414`). In a long prompt the prefill set shrinks to
-"whatever VRAM the scratch leaves", which is close to nothing. Break-even arithmetic (our numbers, not yet run): each GiB kept
-resident shrinks the chunk by ~370 tokens, adds chunks, and each extra chunk re-streams ~50+ GB. **Keeping experts resident only pays
-after the scratch drops.** Target: <= ~0.5 MiB/token and a small fixed part (the fixed 1.6 GiB is the staging buffer for one layer's
-offloaded experts), which would let ~11-12K hot experts stay resident (Speedy's situation).
+"whatever VRAM the scratch leaves" when its estimate is too high. The new conservative admission estimate is 0.55 MiB/token plus
+the fixed headroom; the graph allocation check still rejects a batch before reserve if its estimate exceeds available VRAM. The
+remaining work is to shrink the routed hot/cold `[D, topk, S]` intermediates and reduce PCIe traffic. The <=9 s target is still open.
 
 ### 2b. Plain decode (1.9x at 16K, partly understood)
 
-Same hot-set size (12,000 vs Speedy's 12,355 experts) and Speedy still needs 16.2 ms/round against our ~30 ms/token.
+Speedy needs 16.2 ms/round against Zero's current 29.9 ms/token (33.47 tok/s on the latest 16K matched run).
 
 * Speedy per round: 10.1 ms waiting on GPU rings, 4.9 ms CPU pool, 0.5 ms host; **1.0 distinct CPU experts per layer** per round.
 * Zero: GPU kernels ~9 ms/token; the CPU cold-expert lane costs ~150-200 us per layer x 48 serial, in small jobs of 1-3 experts, about
@@ -77,7 +88,7 @@ single-token step, because each of the 4 tokens routes to its own experts and th
 planner trims 2.5-3K experts from the hot set to fit the KV state and a 3 GiB reserve for the MTP draft head. Draft acceptance is fine
 (~70%).
 
-## 3. Resolved so far (all committed on `qwen-launch-hiding`)
+## 3. Resolved so far (source state recorded per item)
 
 | item | result |
 |---|---|
@@ -87,6 +98,8 @@ planner trims 2.5-3K experts from the hot set to fit the KV state and a 3 GiB re
 | bench marked MTP requests invalid | MTP emit path records per-token step times and TTFT (924e11b) |
 | `expert_promotion = auto` left promotion off without MTP | now on: story +66%, math +40%, code prompts ~0 (+-4%), repetitive 16K filler -3% (6f06e7e) |
 | prefill projected the 248K-wide vocab head for every token | only the last token now; no speed gain, workspace -0.2 MiB/token (b3f7d5a) |
+| Q2_0 hot-down MMQ split used unsafe dummy routes | capability table now selects the negative-ID skip path; 1,088-token no-reserve repro stays finite (dirty, uncommitted worktree; `build_mtp_results/2026-11-09-qwen38-optionb-prefill-teacher-forced/`) |
+| Qwen4Exp prefill retained every full GDN `conv_in` for late history snapshots | snapshots now expand beside their layer; S=512 workspace 1.70 -> 0.73 GiB, S=15,639 graph 7.83 GiB; 192/192 saved teacher-forced Zero traces unchanged (dirty, uncommitted worktree) |
 | "PCIe 3.0 explains prefill" | wrong; Speedy has the same link. Bytes streamed explain it |
 | "slow plain decode after prefill" | was CPU contention from another session's compile (load 15); the preflight checks GPU and RAM, not CPU load |
 | decode thread count | 6 -> 8 -> 10 threads: 30.7 / 32.6 / ~33 tok/s; minor |
@@ -94,15 +107,14 @@ planner trims 2.5-3K experts from the hot set to fit the KV state and a 3 GiB re
 
 ## 4. What to explore next (priority order)
 
-1. **Prefill scratch memory (target ~5x less per token).** Restructure the prefill MoE: one branch per route slot instead of hot + cold
-   each covering all S x 10 slots; grouped per-expert compute over sorted token lists; no f32 `[2560,10,S]` intermediates (fused or
-   narrower); shrink the fixed staging buffer. Then let the prefill hot set (from `prefill_pin_file`) stay resident and re-measure
-   chunk size and bytes streamed. Success: 15.6K prefill <= ~9 s on this machine. Needs a teacher-forced parity check (see CLAUDE.md
-   validation rules) because the MoE path changes. Smaller first step worth trying: stop building the masked duplicate for the empty
-   branch.
-2. **Decode CPU-lane hand-off.** Measure cold-expert throughput per core (kernel vs the 63 GB/s ceiling); try a deferred CPU join as an
-   opt-in (changes output slightly: needs the owner's approval, A/B against llama.cpp-style teacher-forced logits); review whether the
-   48 serial per-layer hand-offs can overlap. Success: plain 16K decode >= ~50 tok/s.
+1. **Prefill routed-MoE compute and transfers.** The GDN snapshot lifetime fix enables one S=15,639 graph and 6.33 GiB of
+   prefill-ranked experts, but matched prefill is still 14.40 s. Next reduce hot/cold `[D,topk,S]` intermediates or group routed
+   expert rows, and measure complete PCIe bytes. Preserve the current operation order and compare teacher-forced hidden states,
+   routes, and weights. Success: 15.6K prefill <= ~9 s.
+2. **Decode CPU-lane hand-off.** The latest matched run is 33.47 tok/s after adding a mixed-quant fused cold FFN to EarlyReadyLane
+   (up from 32.39 tok/s, about 3.3%). Measure cold-expert throughput per core (kernel vs the
+   63 GB/s ceiling); evaluate a deferred CPU join only as an opt-in, with teacher-forced A/B against llama.cpp before accepting any
+   output difference; review whether the 48 serial per-layer hand-offs can overlap. Success: plain 16K decode >= ~50 tok/s.
 3. **MTP at long context.** Reduce the draft-head reserve (3 GiB is applied even when the draft is already resident), check that
    fewer trimmed experts raise tok/s, and look at the verify cycle cost (union of 4 tokens' cold experts).
 4. **Adaptive promotion tuning vs Speedy's tier**: try an `adapt-min-gain`-style threshold and a shipped starting profile; the
@@ -149,7 +161,46 @@ MTP: `configs/bench/qwen38-flash-q2_0-mtp.toml` with the model and draft paths s
 * nsys works (`--trace=cuda`), set `--delay` so the window covers the phase you want (prefill starts ~20 s after launch).
 * CLAUDE.md rules apply: benchmark native-kernel binaries only, teacher-forced comparisons, no Co-Authored-By trailers.
 
-## 7. Separate thread: multi-node cluster
+## 7. Latest completed work and pause point (2026-11-10)
+
+The mixed-activation CPU cold FFN is now connected to Qwen's `EarlyReadyLane`: gate/up IQ2_S projections use Q8_K activations,
+while the Q2_0 down projection uses Q8_0. Six focused synthetic cases, including the Qwen3.8 shape, were bit-identical. The
+matched no-instrumentation 16K run measured 33.47 tok/s decode (p50 29.145 ms, p95 38.800 ms), versus 32.39 tok/s before this
+change. Prefill remained 14.40 s / 1,085 tok/s. Exact run artifacts and provenance are in
+[`2026-11-10-qwen38-coldfused-mixed-decode-16k-benchmark`](../../build_mtp_results/2026-11-10-qwen38-coldfused-mixed-decode-16k-benchmark/).
+
+The latest log reports `memory_plan=unknown`, 252 successful decode-graph runs, zero layered one-token forwards and zero legacy
+single-token expert dispatches. It is not full-fit onboarding evidence. The last system-level teacher-forced comparison still
+shows only 51.796938% routed-ID agreement with llama.cpp, worst hidden relative RMS 0.346866, and route-weight relative RMS
+0.233243. The GDN snapshot change is byte-identical to the pre-change ZeroMoE trace; neither that nor the six synthetic cold-FFN
+cases fixes the existing llama.cpp mismatch.
+
+One input to the current prefill ranking needs cleanup: the configured `prefill_pin_file` contains 19,133 records, of which
+7,648 are rejected because their layer IDs exceed this model's range; 11,485 compatible rows remain. Option B reports 87.944%
+pooled historical coverage on its selected valid rows and admits 4,561 experts (6.33 GiB) on each measured repetition. Confirm
+the survey provenance and regenerate/split it for this exact 48-layer GGUF before using its coverage as a future tuning result.
+
+**Paused at the user's request.** No benchmark process remains active. The source remains dirty in
+`/home/ray/Projects/ZeroMoE/.worktrees/qwen-launch-hiding` at `86d5d219`; no commit was made for this work. The build binary was
+validated with `tools/build_provenance.py`: SHA-256 `b1183447a9da128ccdb3e80a775f4b51bf31cb064ced70eb783d53447bdb55ce`,
+GGML base `8baabd53b77d1c48c6ef8d3b620436292f3f6231`, patch manifest SHA-256
+`f25302cd61439c296db63d56e238e2583321a6eed71f3eb36a95650af05d453d`.
+
+Next work, in order:
+
+1. Fix the pre-existing teacher-forced mismatch against llama.cpp. Start from the saved per-layer traces and compare the first
+   differing pre-layer hidden state, routed IDs, and weights using the exact llama.cpp operation sequence.
+2. Reduce routed-MoE prefill scratch and traffic while preserving the operation sequence. Focus on grouped expert rows or fused
+   weighted output; the earlier hot/cold top-k reduction changed accumulation order for only about 60 MiB saved, and graph
+   microbatching increased scratch and regressed speed. Target <=9 s at 15.6K; collect complete PCIe transfer bytes.
+3. Continue decode work on serial cold-expert handoff and job size; current 33.47 tok/s remains below the user's 50 tok/s target.
+   Any deferred CPU join stays opt-in until teacher-forced A/B demonstrates correctness.
+4. Run the required matched llama.cpp performance comparison on the same GGUF, RTX 3090, 15,639-token active prompt, 64-token
+   generation, context and thread count; the relative performance gate has not been run for this snapshot.
+5. After any resumed implementation/measurement, update this file and `qwen4exp-mtp-current.md`. Preserve all current dirty
+   source and the persistent benchmark artifacts; the 1.7 GB Speedy artifacts are still needed by the reproduction steps above.
+
+## 8. Separate thread: multi-node cluster
 
 The expert-split-across-processes work (`net/`, `tools/expert_worker.cpp`, `models/qwen/remote_expert_lane.*`, design
 `docs/design/qwen-expert-split-cluster.md`) works on one host (loopback, parity checked) at best ~36 tok/s, about 78% of one node;
@@ -157,3 +208,11 @@ no second GPU host exists, so there is no real two-host measurement. Whole layer
 134). Established facts are in `docs/design/qwen-launch-hiding.md` ("what is established"): the layer input is already entirely
 non-finite at the lane's snapshot (`qwen_early_ready_fork_l13`, 2,560 of 2,560); it is not the expert weights/arena, the CUDA
 kernels, the inactive-route sentinel, stale workspace or the remote worker's replies. Next probe has to run inside the lane. Parked.
+
+## 9. Resumed: positive memory plan and auto-K (2026-11-10)
+
+The decode plan is no longer `Unknown`. Qwen4Exp now validates the exact GGUF architecture and tensor topology, prices the dense arena, F32 KV/GDN/PLE state, selected decode hot set, workspace and construction reserve, and reports `fits`/`insufficient` with positive byte counts. It also auto-sizes the global Option-B K from the context, decode batch and free VRAM, and re-admits the hot set against live free VRAM when a fresh split arena is built.
+
+At 65,536 context the requested K=12,000 is clamped to 10,356 (14.64 GiB selected; 22.77 of 23.33 GiB required), and the full-fit gate passes. This is the same 15,639-token workload and K knob, so it preserves the benchmark shape; it does not change the 9 s prefill or 50 tok/s decode targets. The earlier `memory_plan=unknown` rows are therefore historical, not a statement about the current binary.
+
+Full-fit validation is single-rep, no-warmup evidence only: prefill 14.25 s / 1,097.63 tok/s and decode 32.85 tok/s at 64K context; 14.28 s / 1,095.49 tok/s and 41.05 tok/s in a 16K-context run. Do not compare either to the matched 14.41 s / 33.47 tok/s run. Artifacts: `build_mtp_results/2026-11-10-qwen38-memory-plan-hotset/`, `2026-11-10-qwen38-fullfit-16k-context/`, `2026-11-10-qwen38-auto-k/`.

@@ -1,0 +1,65 @@
+# Qwen prefill/decode handoff (paused 2026-11-10)
+
+The user asked to pause further tasks after the pending benchmark finished. The matched benchmark is terminal, and no `zeromoe` process or GPU compute process remains active. Resume the same worktree and preserve its existing dirty files.
+
+## Current source and build
+
+- Source: `/home/ray/Projects/ZeroMoE/.worktrees/qwen-launch-hiding`
+- Branch/HEAD: `qwen-launch-hiding`, `86d5d219b5a8610d0fa5310bf8bf03c70f77e961` (dirty; no new commit)
+- Benchmark binary: `/home/ray/Projects/ZeroMoE/.worktrees/_build_qkv_precision/zeromoe`
+- Provenance check passed; binary SHA-256: `b1183447a9da128ccdb3e80a775f4b51bf31cb064ced70eb783d53447bdb55ce`
+- GGML base: `8baabd53b77d1c48c6ef8d3b620436292f3f6231`
+- GGML patch manifest SHA-256: `f25302cd61439c296db63d56e238e2583321a6eed71f3eb36a95650af05d453d`
+- Toolchain: CUDA 13.4.92, driver 615.78.08, GCC 16.2.1; tested GPU RTX 3090 (CC 8.6), native target 86.
+
+The dirty source contains the Q2_0 MMQ split fix, GDN prefill snapshot lifetime fix, recalibrated prefill workspace estimate and Option B hotset admission, and mixed-activation CPU cold FFN integration into `EarlyReadyLane`. It also includes unrelated prior edits in this branch; inspect `git status --short --branch` before any build and keep other worktrees' changes untouched.
+
+## Latest completed benchmark
+
+Artifacts: [`2026-11-10-qwen38-coldfused-mixed-decode-16k-benchmark`](../../build_mtp_results/2026-11-10-qwen38-coldfused-mixed-decode-16k-benchmark/), including exact TOML, prompt, command/environment, stdout, engine log, binary manifest and raw JSON.
+
+- Qwen3.8-Flash-Next UD-Q2_0, RTX 3090, active prompt 15,639 tokens, context 65,536, Option B K=12,000, 64 plain decode tokens, one warmup and three measured repetitions.
+- Prefill median: **14.41 s / 1,085.39 tok/s**, range 1,083.70-1,088.79 tok/s.
+- Decode median: **33.47 tok/s**, range 33.42-33.48; p50 29.145 ms, p95 38.800 ms; decode setup 2.743 s.
+- All measured requests valid. Four prefill graph runs including warmup; 252 decode graph runs; zero layered one-token forwards and zero legacy single-token expert dispatches. `memory_plan=unknown`, so this is not full-fit onboarding evidence.
+- Before the cold FFN change, matched decode was 32.39 tok/s; this change adds about 3.3%. Prefill is unchanged from the prior 14.40 s result. Same-machine Speedy remains 7.35 s prefill / 2,125 tok/s and 61.7 tok/s plain decode.
+- Targets remain unmet: prefill <=9 s and plain 16K decode >=50 tok/s.
+
+## What is fixed and what is still wrong
+
+- **Prefill overwrite:** Q2_0 (type 42) was dispatched through CUDA MMQ while the quant capability table incorrectly excluded it. The split path then used repeated dummy routes and overwrote a later layer's `hc_ffn_up.weight`. Q2_0 is now marked MMQ-capable and the targeted assertion was added. The 1,088-token no-reserve repro stays finite.
+- **Prefill scratch:** every GDN layer exported a short history `CONT` from a view into prompt-sized `conv_in`; late output roots kept all 36 full concatenations live. Snapshot outputs now materialize beside the GDN layer. Scheduler reserve fell 1.70 -> 0.73 GiB at S=512; it is 7.83 GiB for S=15,639. Saved 192 ZeroMoE traces are byte-identical before/after this graph lifetime change.
+- **Option B admission:** the prefill graph now chooses from `prefill_pin_file`, budgets workspace plus other reserves, and releases the decode arena if it prevents a >=4 GiB prefill hotset. At 15.6K, measured reps held 4,561 prefill-ranked experts (6.33 GiB). Complete PCIe byte accounting was not captured.
+- **Cold FFN decode:** mixed quant activations now work in the fused CPU cold FFN and EarlyReadyLane uses it. Six focused synthetic cases were bit-identical. End-to-end gain is only ~3.3%, so handoff/job-size remains open.
+- **Correctness is unresolved:** teacher-forced comparison against llama.cpp remains at 51.796938% route-ID agreement, worst hidden relative RMS 0.346866, worst route-weight relative RMS 0.233243. The GDN change preserves the old ZeroMoE trace; it does not fix this mismatch. The synthetic cold-FFN tests are not a system-level correctness check.
+- **Survey hygiene:** `tests/moe_usage_survey/zeromoe_usage_survey_prefill` has 19,133 records; 7,648 are rejected for out-of-range layer IDs, leaving 11,485. The planner reports 87.944% pooled historical coverage on selected valid rows. Confirm model provenance and regenerate a Qwen3.8-specific survey before using this statistic for tuning.
+- **Reference performance gate:** no matched llama.cpp bench JSON exists for this workload/snapshot, so the relative graph MoE performance checker has not been run. The existing log reports `memory_plan=unknown`.
+
+## Next actions after resume
+
+1. Use the saved layer traces to locate the first teacher-forced divergence from llama.cpp. Follow the exact llama.cpp operation order and compare pre-layer hidden states, router values, route IDs and weights; do not accept coherent text as correctness.
+2. Continue prefill work on the multi-GiB routed-MoE `[D,topk,S]` intermediates. Group routed expert rows or fuse weighted output while preserving the reference accumulation order. Earlier hot/cold top-k reduction saved only ~60 MiB and changed accumulation order; graph-level microbatching raised workspace and regressed speed. Target <=9 s at 15.6K, and measure complete PCIe traffic.
+3. Continue decode work on CPU cold-expert job size and serial lane handoff. Keep any deferred CPU join opt-in pending teacher-forced proof. Target >=50 tok/s at 16K.
+4. Run the matched llama.cpp performance check on the same GGUF, RTX 3090, active prompt length, generation count, context and thread count; include the 50 tok/s `--minimum-tps` target and report differences in GGML patches/toolchain/native target.
+5. Update this handoff and `qwen4exp-mtp-current.md` after resumed changes or measurements. Do not discard the dirty worktree, benchmark artifacts, or Speedy artifacts needed by the existing reproduction steps.
+
+Detailed comparison and prior experiments: [qwen-vs-speedy-performance-gap.md](qwen-vs-speedy-performance-gap.md). Shared benchmark handoff: [qwen4exp-mtp-current.md](qwen4exp-mtp-current.md).
+
+## Resumed 2026-11-10: positive decode memory plan
+
+Qwen4Exp now has an exact `general.architecture == "qwen4exp"` and tensor-topology whitelist, a positive decode plan, auto-sized global Option-B K, and a live decode hot-set admission. Source remains the same dirty worktree at `86d5d219`; binary `90fdbb988067f104458a9c5f9581df47c931cab0a833a62776029243f7275a71` passes `tools/build_provenance.py`.
+
+The plan charges the dense arena, F32 KV/GDN/PLE state for the configured context, the decode hot set the graph selects, scheduler workspace and construction reserve. `qwen4exp_option_b_global_top_k_auto = true` (with K as an optional upper bound) sizes K from context, decode batch and free VRAM:
+
+```
+batch = max(decode_window, MTP ? 4 : 1)
+fixed = dense + state(kv_capacity) + (256 MiB + 64 MiB*batch) + 1.5 GiB
+expert_budget = free_vram - fixed
+K_effective = largest K whose selected expert slabs fit expert_budget
+```
+
+At 65,536 context, batch 1, K requested 12,000: effective K=10,356, selected 14.64 GiB, plan required 22.77 GiB of 23.33 GiB available. `memory_plan=fits`, 1 prefill graph run, 63 decode graph runs, zero layered/expert fallbacks. Prefill 14.25 s / 1,097.63 tok/s; decode 32.85 tok/s (single rep, no warmup; not the matched 3-rep figure). A 16,384-context run with K=12,000 reports 22.83/23.33 GiB and also passes. Auto mode (`K=0`, `auto=true`) selects the same 10,356.
+
+The decode builder also re-admits the selection against live free VRAM before allocating a fresh split arena, so a lower free figure trims the tail instead of failing the build. Qwen4Exp reports `graph_only` while full-graph decode is enabled: an insufficient plan now fails startup with a reason instead of authorizing a layered path whose caches are not set up (that path previously aborted with a CUDA OOM).
+
+Artifacts: `build_mtp_results/2026-11-10-qwen38-memory-plan-hotset/` (64K, gate PASS), `2026-11-10-qwen38-fullfit-16k-context/` (16K, gate PASS), `2026-11-10-qwen38-auto-k/` (auto K). The earlier `2026-11-10-qwen38-memory-plan-fits/` used a floor-only hot-set reservation and is superseded. Correctness against llama.cpp remains unresolved; the next comparison should use a matched CUDA llama.cpp reference before chasing the CPU-reference divergence.
