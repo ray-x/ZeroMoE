@@ -111,3 +111,11 @@ Checked the two changes against the other registered adapters:
 The transferable design rule is: do not add a prefill residency tier unless the measured H2D byte count drops; op-offload already moves the routed planes, and a second pinned copy only adds traffic.
 
 Clean-build evidence for the prefill change: source `c3b6b614`, binary `47cf1859...`, dirty=False. The 16K profile measures 1,209.02 tok/s prefill (range 1,206.71-1,213.14) and 40.95 tok/s decode over three reps, TTFT 15,917 ms; `check_full_graph_moe_run.py --full-fit --require-full-graph-prefill` and `build_provenance.py` both pass. Against Speedy's same-box 2,142.28 tok/s, the prefill gap is now 1.77x (was 1.97x).
+
+## Decode profile: GPU is idle most of the step (2026-11-10)
+
+nsys node-level trace of a 64-token decode (short 43-token prompt, 16,384 context, current binary): the decode window is 2.527 s at 27.32 tok/s. GPU kernel time is **785.7 ms (31.1%)** across 212,436 kernels, or 12.3 ms/token. The rest is host/CPU and synchronization. H2D is 2.77 GB in 14,763 copies (266 ms), D2H 100 MB, D2D 14.9 GB (67 ms, not on the critical path).
+
+This matches the earlier CPU-lane estimate: the cold-expert lane and its per-layer join are the critical path, not GPU math. Speedy's per-round split is 10.1 ms GPU + 4.9 ms CPU + 0.5 ms host of 16.2 ms; Zero's is 12.3 ms GPU of ~36.8 ms. The next decode experiment is to time the lane per layer and reduce the cold work or the join latency without changing the join order (a deferred join stays opt-in and needs teacher-forced A/B).
+
+Artifact: `build_mtp_results/2026-11-10-qwen38-decode-nsys/`.
