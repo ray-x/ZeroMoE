@@ -5,6 +5,11 @@
 // declarations live in ggml_qwen4exp_graph_internal.hpp.
 
 #include "ggml_qwen4exp_graph_internal.hpp"
+#include "ggml_expert_copy.hpp"
+#include <cstdlib>
+#include <cstring>
+#include <tuple>
+#include <map>
 #include "graph_settings_global.hpp"
 #include "request_stats.hpp"
 
@@ -13,6 +18,80 @@
 using namespace qwen4exp_graph;
 
 namespace qwen4exp_graph {
+namespace {
+// Prefill expert ring through the scheduler's copy callback: stage each host
+// expert tensor into a two-slot per-type device ring on a second CUDA backend
+// (its own stream) and repoint the consuming MUL_MAT_ID nodes at the slot, so
+// layer L+1's copy overlaps layer L's compute.
+struct QwenPrefillRing {
+  ggml_backend_t ring = nullptr;
+  ggml_backend_t cuda = nullptr;
+  ggml_context *ctx = nullptr;
+  std::map<std::tuple<int, int64_t, int64_t, int64_t, int>, ggml_tensor *> slots;
+  ggml_backend_event_t copy_done = nullptr;
+  ggml_backend_event_t prev_compute = nullptr;
+  bool active = false;
+
+  static int layer_of(const char *name) {
+    if (!name || std::strncmp(name, "blk.", 4) != 0) return -1;
+    return std::atoi(name + 4);
+  }
+
+  static bool copy(ggml_backend_t backend, const ggml_tensor *src,
+                   ggml_tensor *dst, ggml_cgraph *graph, void *opaque) {
+    auto &s = *static_cast<QwenPrefillRing *>(opaque);
+    if (!s.active || !s.ring || src->ne[2] <= 1 || !src->data) return false;
+    const int layer = layer_of(src->name);
+    if (layer < 0) return false;
+    // Only handle splits that really consume this tensor as an expert weight.
+    bool consumed = false;
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+      const ggml_tensor *n = ggml_graph_node(graph, i);
+      if (n->op == GGML_OP_MUL_MAT_ID && n->src[0] == dst) { consumed = true; break; }
+    }
+    if (!consumed) return false;
+
+    const int parity = layer & 1;
+    auto key = std::make_tuple((int)src->type, src->ne[0], src->ne[1], src->ne[2], parity);
+    ggml_tensor *slot = nullptr;
+    auto it = s.slots.find(key);
+    if (it != s.slots.end()) {
+      slot = it->second;
+    } else {
+      if (!s.ctx) {
+        ggml_init_params ip = { 8u << 20, nullptr, true };
+        s.ctx = ggml_init(ip);
+        if (!s.ctx) return false;
+      }
+      slot = ggml_new_tensor_3d(s.ctx, src->type, src->ne[0], src->ne[1], src->ne[2]);
+      if (!slot) return false;
+      ggml_backend_buffer_t buf = ggml_backend_alloc_buffer(s.ring, ggml_nbytes(slot) + 4096);
+      if (!buf) return false;
+      if (ggml_backend_tensor_alloc(buf, slot, ggml_backend_buffer_get_base(buf)) != GGML_STATUS_SUCCESS)
+        return false;
+      s.slots.emplace(key, slot);
+    }
+
+    // Reverse hazard: this slot was last read by the compute two layers back.
+    if (s.prev_compute) ggml_backend_event_wait(s.ring, s.prev_compute);
+    ggml_backend_tensor_set_async(s.ring, slot, src->data, 0, ggml_nbytes(src));
+    if (!s.copy_done) s.copy_done = ggml_backend_event_new(ggml_backend_get_device(s.ring));
+    if (!s.copy_done) return false;
+    ggml_backend_event_record(s.copy_done, s.ring);
+    ggml_backend_event_wait(backend, s.copy_done);
+    if (!s.prev_compute) s.prev_compute = ggml_backend_event_new(ggml_backend_get_device(s.cuda));
+    if (s.prev_compute) ggml_backend_event_record(s.prev_compute, s.cuda);
+
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+      ggml_tensor *n = ggml_graph_node(graph, i);
+      if (n->op == GGML_OP_MUL_MAT_ID && n->src[0] == dst) n->src[0] = slot;
+    }
+    return true;
+  }
+};
+QwenPrefillRing g_prefill_ring;
+} // namespace
+
 
 // The CUDA host callback and the ordinary GGML CPU scheduler otherwise use
 // independent execution contexts.  During the callback's CPU critical
@@ -739,6 +818,24 @@ bool qwen4exp_full_graph_prepare(StreamingEngine &engine, int S, int pos_base,
                              prefill_op_offload);
   if (!g->sched)
     return false;
+  // Prefill expert ring through the scheduler copy callback.
+  if (!g->decode_mode &&
+      zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PREFILL_RING_CB") != nullptr) {
+#if defined(__GNUC__) && !defined(_WIN32)
+    if (ggml_backend_sched_set_copy_callback) {
+      if (!g_prefill_ring.ring)
+        g_prefill_ring.ring = ggml_backend_cuda_init(g->device);
+      if (g_prefill_ring.ring) {
+        g_prefill_ring.cuda = sched_cuda;
+        g_prefill_ring.active = true;
+        ggml_backend_sched_set_copy_callback(g->sched, QwenPrefillRing::copy,
+                                             &g_prefill_ring);
+        LOG_INFO("[GGML-QWEN-FULL] prefill expert ring callback attached "
+                 "(2-slot per type)\n");
+      }
+    }
+#endif
+  }
   LOG_INFO("[GGML-QWEN-FULL] scheduler pipeline_parallel=%s copies=%d\n",
            prefill_op_offload ? "false" : "true",
            ggml_backend_sched_get_n_copies(g->sched));
