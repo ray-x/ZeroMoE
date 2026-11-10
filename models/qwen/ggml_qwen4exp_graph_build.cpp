@@ -389,9 +389,17 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
         "qwen_full_decode_kv_indices");
   } else {
     const int64_t kv_len = (int64_t)g.pos_base + g.S;
+    // ggml's flash-attention enables its GQA batch optimisation only when
+    // K->ne[1] % 256 == 0 (ggml_cuda_get_best_fattn_kernel). Padding the
+    // attention operands (never the token batch, which would advance the GDN
+    // state) to a 256 multiple is output-preserving: every padded column is
+    // -inf in the mask, so exp(-inf) = 0 contributes exactly nothing.
+    int64_t kv_pad = (kv_len + 255) / 256 * 256;
+    if (kv_pad < kv_len) kv_pad = kv_len;
+    g.attn_kv_pad = kv_pad;
     g.attn_mask = host_input(
-        g, g.ctx, GGML_TYPE_F16, {kv_len, g.S},
-        static_cast<size_t>(kv_len) * g.S * sizeof(ggml_fp16_t),
+        g, g.ctx, GGML_TYPE_F16, {kv_pad, g.S},
+        static_cast<size_t>(kv_pad) * g.S * sizeof(ggml_fp16_t),
         "qwen_full_causal_mask");
   }
   if (!g.input || !g.positions || !g.attn_mask ||
@@ -426,9 +434,10 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
         indices[t * g.Hkv + h] = h * g.kv_capacity + t;
   } else {
     const int kv_len = g.pos_base + g.S;
+    const int kv_pad = static_cast<int>(g.attn_kv_pad);
     for (int q = 0; q < g.S; ++q)
-      for (int k = 0; k < kv_len; ++k)
-        mask[static_cast<size_t>(q) * kv_len + k] =
+      for (int k = 0; k < kv_pad; ++k)
+        mask[static_cast<size_t>(q) * kv_pad + k] =
             ggml_fp32_to_fp16(k <= g.pos_base + q ? 0.0f : -INFINITY);
   }
 
