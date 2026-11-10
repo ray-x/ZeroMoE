@@ -47,7 +47,7 @@ Detailed comparison and prior experiments: [qwen-vs-speedy-performance-gap.md](q
 
 ## Resumed 2026-11-10: positive decode memory plan
 
-Qwen4Exp now has an exact `general.architecture == "qwen4exp"` and tensor-topology whitelist, a positive decode plan, auto-sized global Option-B K, and a live decode hot-set admission. Source remains the same dirty worktree at `86d5d219`; binary `90fdbb988067f104458a9c5f9581df47c931cab0a833a62776029243f7275a71` passes `tools/build_provenance.py`.
+Qwen4Exp now has an exact `general.architecture == "qwen4exp"` and tensor-topology whitelist, a positive decode plan, auto-sized global Option-B K, and a live decode hot-set admission. Source is committed on `qwen-launch-hiding`; each artifact's `zeromoe.build-info.json` and `provenance-check.txt` record the exact source tree and binary hash. GGML base `8baabd53b77d1c48c6ef8d3b620436292f3f6231`.
 
 The plan charges the dense arena, F32 KV/GDN/PLE state for the configured context, the decode hot set the graph selects, scheduler workspace and construction reserve. `qwen4exp_option_b_global_top_k_auto = true` (with K as an optional upper bound) sizes K from context, decode batch and free VRAM:
 
@@ -58,7 +58,9 @@ expert_budget = free_vram - fixed
 K_effective = largest K whose selected expert slabs fit expert_budget
 ```
 
-At 65,536 context, batch 1, K requested 12,000: effective K=10,356, selected 14.64 GiB, plan required 22.77 GiB of 23.33 GiB available. `memory_plan=fits`, 1 prefill graph run, 63 decode graph runs, zero layered/expert fallbacks. Prefill 14.25 s / 1,097.63 tok/s; decode 32.85 tok/s (single rep, no warmup; not the matched 3-rep figure). A 16,384-context run with K=12,000 reports 22.83/23.33 GiB and also passes. Auto mode (`K=0`, `auto=true`) selects the same 10,356.
+At 65,536 context, batch 1, K requested 12,000: effective K=10,356, selected 14.64 GiB, plan required 22.77 GiB of 23.33 GiB available. `memory_plan=fits`, 1 prefill graph run, 63 decode graph runs, zero layered/expert fallbacks. Prefill 14.21 s / 1,100.45 tok/s; decode 32.95 tok/s (single rep, no warmup; not the matched 3-rep figure). At 16,384 context the K=12,000 request admits 11,952 experts (16.89 GiB), reports 22.77/23.33 GiB, and also passes (prefill 14.28 s, decode 40.89 tok/s). Auto mode (`K=0`, `auto=true`) selects the same 10,356.
+
+Commits: `ab48d89` (Q2_0 MMQ capability), `7b46117` (GDN snapshot lifetime and route probes), `b3dfec8` (mixed-quant cold FFN), `3012438` (positive memory plan and auto-K), `19066b2` (GGML CUDA precision/copy patches), `cce4a7f` (handoff/design docs).
 
 The decode builder also re-admits the selection against live free VRAM before allocating a fresh split arena, so a lower free figure trims the tail instead of failing the build. Qwen4Exp reports `graph_only` while full-graph decode is enabled: an insufficient plan now fails startup with a reason instead of authorizing a layered path whose caches are not set up (that path previously aborted with a CUDA OOM).
 
