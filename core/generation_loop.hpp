@@ -1300,6 +1300,7 @@ const bool token_loop_diag_enabled =
         engine.qwen4exp_full_graph_failure = "MTP failed after emitting output";
         return;
     }
+    std::vector<float> diag_decode_core_ms;  // per-token forward (graph submit+sync)
     if (!mtp_started) for (int step = 0; step < max_new_tokens; ++step) {
         auto diag_loop_iter_start = std::chrono::high_resolution_clock::now();
         // Cooperative shutdown checkpoint: a decode step can take many
@@ -1596,6 +1597,7 @@ const bool token_loop_diag_enabled =
             hc_collapse_output(engine, decode_hidden.data(), 1, D);
         double token_wall_ms = std::chrono::duration<double, std::milli>(
             std::chrono::high_resolution_clock::now() - token_wall_start).count();
+        diag_decode_core_ms.push_back(static_cast<float>(token_wall_ms));
         auto token_snap_after = perf().snapshot();
         char token_label[32];
         snprintf(token_label, sizeof(token_label), "TOKEN %5d", step);
@@ -1640,6 +1642,24 @@ const bool token_loop_diag_enabled =
     
     // prefetcher is caller-owned (started once for the whole session by
     // main.cpp) -- not stopped here.
+    // Profiler-free split of a decode step: the forward call (graph submit plus
+    // the sync that returns the logits) against the rest of the loop
+    // (sampling, tokenizer, emit). nsys inflates this workload by ~25%, so
+    // these host medians are the numbers a change has to move.
+    if (!diag_decode_core_ms.empty()) {
+        std::vector<float> iter_ms = stats_scope.s.step_ms;
+        auto med = [](std::vector<float> &v) {
+            if (v.empty()) return 0.0;
+            const size_t mid = v.size() / 2;
+            std::nth_element(v.begin(), v.begin() + mid, v.end());
+            return double(v[mid]);
+        };
+        const double core = med(diag_decode_core_ms);
+        const double iter = med(iter_ms);
+        LOG_INFO("[DECODE-BREAKDOWN] tokens=%zu step_median=%.2fms forward_median=%.2fms rest_median=%.2fms\n",
+                 diag_decode_core_ms.size(), iter, core,
+                 std::max(0.0, iter - core));
+    }
     if (!bench_silent && reasoning.think_tokens > 0) {
         std::cout << "\n[Reasoning: " << reasoning.think_tokens << " tokens | Output: "
                   << reasoning.output_tokens << " tokens]\n";
