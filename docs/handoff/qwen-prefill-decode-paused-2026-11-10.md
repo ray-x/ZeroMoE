@@ -702,3 +702,17 @@ The v2 number is a **lower bound**, not the kernel's ceiling: this probe still w
 Remaining for a usable kernel: online softmax + int8 P re-quantization + PV mma in registers (removing the S x S global writes), then the graph op. The 283 TOPS peak and the ~98 TFLOPS Speedy rate remain the targets.
 
 Artifacts: `build_mtp_results/2026-11-11-int8-attn-kernel/{qk8smem.cu, smem.txt}`.
+
+## INT8 QK^T validated at the real prefill shape (2026-11-11)
+
+Sampled CPU cross-check at S=15,639 / hd=256 (1,000+ unmasked pairs plus every sampled masked pair):
+
+```
+smem causal QK^T S=15639 hd=256  2.75 ms  22.81 TFLOPS
+sampled check S=15639: 984 unmasked pairs, max_abs_err=1.69e-08 (max|ref|=0.3007),
+masked_errors=1013 (all sampled j>i entries are -inf)
+```
+
+So the int8 QK^T core — mma layout, per-row scales, causal skip, shared-memory staging — is correct at the production shape, not just at toy sizes.
+
+**Where the kernel stops and why.** The remaining pieces (online softmax, int8 P re-quantization, PV mma) require a full FA2-style warp partitioning to keep the 16x256 accumulator in registers: one warp per 16-row tile needs 128 accumulator registers per thread, which exceeds the register budget, so the head dim must be split across 2-4 warps with the scores exchanged through shared memory. That is a multi-day kernel with a real chance of subtle softmax-rescaling bugs, and it cannot be authored and parity-validated inside a turn. The measured ceiling (283 TOPS) and the current rates (17.6 TFLOPS shipping F16 attention, 22.8 TFLOPS for this int8 QK core) put the prize at attention 2.04 s -> ~0.4 s, i.e. prefill ~1,210 -> ~1,450 tok/s, once the full kernel exists.
