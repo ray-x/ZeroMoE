@@ -716,3 +716,32 @@ masked_errors=1013 (all sampled j>i entries are -inf)
 So the int8 QK^T core — mma layout, per-row scales, causal skip, shared-memory staging — is correct at the production shape, not just at toy sizes.
 
 **Where the kernel stops and why.** The remaining pieces (online softmax, int8 P re-quantization, PV mma) require a full FA2-style warp partitioning to keep the 16x256 accumulator in registers: one warp per 16-row tile needs 128 accumulator registers per thread, which exceeds the register budget, so the head dim must be split across 2-4 warps with the scores exchanged through shared memory. That is a multi-day kernel with a real chance of subtle softmax-rescaling bugs, and it cannot be authored and parity-validated inside a turn. The measured ceiling (283 TOPS) and the current rates (17.6 TFLOPS shipping F16 attention, 22.8 TFLOPS for this int8 QK core) put the prize at attention 2.04 s -> ~0.4 s, i.e. prefill ~1,210 -> ~1,450 tok/s, once the full kernel exists.
+
+## Full INT8 attention prototype: correct end-to-end, 12x from the speed target (2026-11-11)
+
+Wrote the complete kernel (`build_mtp_results/2026-11-11-int8-attn-kernel/attn8.cu`): one warp per 16-query tile, Q/K/V int8 with per-row scales, `mma.m16n8k32` for both QK^T and PV, causal masking in-kernel, fp32 online softmax with running max/denominator, P re-quantized to int8 with V's per-key scale folded in so the PV scale factors out, and the 16xhd accumulator kept in registers (128 regs/thread at hd=256).
+
+Validated against a full CPU attention reference (int8 inputs, fp32 math, causal):
+
+```
+S=64  hd=64   max_abs_err=2.15e-04  (max|ref|=0.112)
+S=256 hd=256  max_abs_err=1.93e-04  (max|ref|=0.108)
+```
+
+The residual is int8 P re-quantization (~127 levels), which is expected and is the parity question the teacher-forced A/B will have to settle.
+
+Throughput at the production shape:
+
+```
+S=15639 hd=256 causal  15.28 ms/head  8.19 TFLOPS (QK + PV + softmax)
+```
+
+That is a correct kernel but **~12x slower than the 1.28 ms/head needed for the 0.37 s target** (24 heads x 12 layers), and 4.4x slower than the shipping F16 attention (2.04 s). The prototype deliberately uses the simplest layout: one warp per CTA (2 CTAs/SM, one warp each), byte-wise shared-memory loads for the PV B fragments, a shared-memory round trip for P, and a barrier per key block. The measured QK-only probe (2.75 ms/head, 22.8 TFLOPS) shows the tensor-core work is not the limit; the losses are occupancy and data movement.
+
+Optimisation list, in order of expected effect:
+1. 4-8 independent query tiles per CTA (occupancy from 1 to 4-8 warps, and amortised K/V staging);
+2. build the PV A fragments directly in registers (the score layout already holds P at cols 2t,2t+1 — a `__shfl` transpose avoids the smem round trip);
+3. vectorised int4 loads for the PV B fragments instead of 4 byte loads per register;
+4. double-buffered K/V staging to overlap the global loads with mma.
+
+None of that changes the arithmetic, so the validated correctness carries over; the goal is to move 8.19 -> ~98 TFLOPS, at which point attention is 0.37 s and prefill ~1,450 tok/s.
