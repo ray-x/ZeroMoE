@@ -685,7 +685,10 @@ bool qwen4exp_full_graph_prepare(StreamingEngine &engine, int S, int pos_base,
   ggml_backend_buffer_type_t *sched_bufts_ptr = nullptr;
   if (graph_cuda_host_buffers()) {
     sched_bufts[0] = ggml_backend_get_default_buffer_type(g->cuda);
-    if (g->gpu1) sched_bufts[1] = ggml_backend_get_default_buffer_type(g->gpu1);
+    if (prefill_ring && g->ring)
+      sched_bufts[1] = ggml_backend_get_default_buffer_type(g->ring);
+    else if (g->gpu1)
+      sched_bufts[1] = ggml_backend_get_default_buffer_type(g->gpu1);
     sched_bufts[sched_n - 1] = ggml_backend_dev_host_buffer_type(
         ggml_backend_get_device(g->cuda));
     if (sched_bufts[sched_n - 1]) {
