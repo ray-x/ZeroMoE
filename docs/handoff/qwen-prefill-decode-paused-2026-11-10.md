@@ -871,3 +871,21 @@ topk_moe_cuda                11.1 ms   48 calls
 So ggml's `ggml_cuda_match_moe_weighted_reduction` pattern **does** match our graph (`MUL(down, weights)` -> expert views -> ADD chain in `sum_topk`), and the fused reduction runs once per layer at essentially Speedy's cost. The earlier plan item "fuse the top-k weighted reduction, ~0.65 s recoverable" is therefore **void**: the 755 ms previously attributed to `k_bin_bcast` is *not* the top-k reduction. 6,587 `k_bin_bcast` calls (~88 per layer) are other broadcast elementwise work (hyper-connection mixing, router/weight application, GDN elementwise), and attributing them needs the same kind of node-level check that just refuted the top-k theory.
 
 This is the second mis-attribution caught by checking the trace instead of the kernel-name total (the first was "MoE GEMM 1.9x slower", which became "we are 9% faster" once Speedy's `Kernel2` was included).
+
+## k_bin_bcast attributed by shape; GLM attention path identified (2026-11-11)
+
+Node-level attribution was not available from the trace (no per-node names), so the kernels were grouped by launch geometry, which maps directly onto tensor shapes:
+
+```
+grid=(  10,  4,15639) bx=128  n=194  246.1 ms  elems/call=80,071,680   [topk=10, HC=4, S]
+grid=(625560,1,1)     bx=128  n=102  230.4 ms  elems/call=80,071,680   [5120, S] flat
+grid=(  10,15639,1)   bx=128  n=339  183.3 ms  elems/call=20,017,920   [1280, S]
+grid=(  40,15639,1)   bx=128  n=104  157.2 ms  elems/call=80,071,680   [5120, S]
+grid=(156390,1,1)     bx=128  n= 48   27.3 ms  elems/call=20,017,920
+```
+
+Every group is shaped by `topk = 10` and/or the hyper-connection width (`D x HC = 10240`, i.e. 1280/5120 slices), so the 755-843 ms is **hyper-connection / route-weight elementwise work**, not the top-k reduction (which the fused kernel already handles at 97.7 ms). The largest single group (246 ms, `[10, 4, S]`) is the expert contribution in HC space multiplied through the HC mixing matrix.
+
+That makes the HC elementwise chain the next candidate, and unlike the earlier guesses it is now supported by geometry rather than by a kernel-total. It would need a per-node check to separate the HC mix from the route-weight application before changing anything.
+
+**GLM applicability:** GLM's attention uses the same op (`ggml_flash_attn_ext`, lines 582/672/802 of `ggml_glm5next_graph_build_blocks.cpp`) with `g.attn_mask`, so the 256-padding trick applies in principle. It is *not* implemented there: the padding lives in the Qwen builder (`attn_kv_pad` + `ggml_pad` on K/V). Applying it to GLM needs the equivalent two edits in GLM's attention build plus a GLM prefill bench and logits parity, which is a separate change and a separate model run.
