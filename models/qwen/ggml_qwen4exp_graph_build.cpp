@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include "ggml_qwen4exp_graph_internal.hpp"
+#include <map>
+#include <tuple>
 #include "graph_settings_global.hpp"
 #include "zm_hc.hpp"
 
@@ -13,6 +15,55 @@
 using namespace qwen4exp_graph;
 
 namespace qwen4exp_graph {
+namespace {
+// Prefill expert ring: a two-slot device buffer per (projection type, shape),
+// filled by a cpy node on the second CUDA backend (its own stream) so layer
+// L+1's expert copy overlaps layer L's compute. Values are unchanged; only the
+// stream that performs the host->device copy differs.
+struct PrefillRingSlot {
+  ggml_backend_buffer_t buffer = nullptr;
+  void *data = nullptr;
+};
+PrefillRingSlot *prefill_ring_slot(FullGraph &g, ggml_tensor *src, int layer) {
+  if (!g.ring || !src || src->type == GGML_TYPE_F32)
+    return nullptr;
+  static std::map<std::tuple<int, int64_t, int64_t, int64_t, int>, PrefillRingSlot>
+      cache;
+  const int parity = layer & 1;
+  auto key = std::make_tuple(static_cast<int>(src->type), src->ne[0],
+                             src->ne[1], src->ne[2], parity);
+  auto it = cache.find(key);
+  if (it != cache.end())
+    return it->second.data ? &it->second : nullptr;
+  PrefillRingSlot slot;
+  slot.buffer = ggml_backend_alloc_buffer(g.ring, ggml_nbytes(src) + 4096);
+  if (!slot.buffer)
+    return nullptr;
+  slot.data = ggml_backend_buffer_get_base(slot.buffer);
+  auto ins = cache.emplace(key, slot);
+  return &ins.first->second;
+}
+
+ggml_tensor *prefill_ring_weight(FullGraph &g, ggml_tensor *src, int layer) {
+  auto *slot = prefill_ring_slot(g, src, layer);
+  if (!slot)
+    return nullptr;
+  ggml_tensor *storage =
+      ggml_new_tensor_3d(g.ctx, src->type, src->ne[0], src->ne[1], src->ne[2]);
+  if (!storage ||
+      ggml_backend_tensor_alloc(slot->buffer, storage, slot->data) !=
+          GGML_STATUS_SUCCESS)
+    return nullptr;
+  ggml_backend_sched_set_tensor_backend(g.sched, storage, g.ring);
+  ggml_tensor *cpy = ggml_cpy(g.ctx, src, storage);
+  if (!cpy)
+    return nullptr;
+  ggml_backend_sched_set_tensor_backend(g.sched, cpy, g.ring);
+  ggml_build_forward_expand(g.graph, cpy);
+  return cpy;
+}
+} // namespace
+
 
 // Qwen3.5/Qwen3.6 MoE uses the same GDN/full-attention and routed expert
 // operators as Qwen4Exp, but has the standard transformer residual layout:
@@ -807,8 +858,14 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
       const bool split_ok = ge.gpu && ue.gpu && de.gpu;
       const std::vector<int> *split_ids =
           split_ok ? &g.split_gpu_expert_ids.at(l) : nullptr;
-      moe = build_moe(g, g.ctx, ffn_in, l, router, bias, ge.cpu, ue.cpu,
-                  de.cpu, split_ok ? ge.gpu : nullptr,
+      ggml_tensor *ring_gate = ge.cpu, *ring_up = ue.cpu, *ring_down = de.cpu;
+      if (g.ring && g.S > 1 && !g.decode_mode) {
+        if (ggml_tensor *rg = prefill_ring_weight(g, ge.cpu, l)) ring_gate = rg;
+        if (ggml_tensor *ru = prefill_ring_weight(g, ue.cpu, l)) ring_up = ru;
+        if (ggml_tensor *rd = prefill_ring_weight(g, de.cpu, l)) ring_down = rd;
+      }
+      moe = build_moe(g, g.ctx, ffn_in, l, router, bias, ring_gate, ring_up,
+                  ring_down, split_ok ? ge.gpu : nullptr,
                   split_ok ? ue.gpu : nullptr,
                   split_ok ? de.gpu : nullptr, split_ids, nullptr,
                   ids_out_param, nullptr);
