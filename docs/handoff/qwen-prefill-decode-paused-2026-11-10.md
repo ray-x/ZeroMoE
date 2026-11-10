@@ -88,3 +88,13 @@ Three-rep MTP sweep at 16K/64 tokens (one warmup), same prompt and binary:
 | window 512, 4 drafts | 36.29 | 20,507 ms | 51.9% |
 
 A 512-token draft catch-up window removes 2.36 s of TTFT (draft steps 2,121 -> 584) with no acceptance or steady-decode loss. Four drafts is worse. The prefill-overlap path stays off because it is skipped at 3.88 GiB free (needs 4.00 GiB). Artifacts: `build_mtp_results/2026-11-10-qwen38-mtp-sweep/` and `2026-11-10-qwen38-mtp-16k-baseline/`.
+
+## Prefill: remove the duplicated hot-set transfer (2026-11-10)
+
+An nsys profile of the 15.6K prefill (16,384 context) shows the bottleneck: **91.4 GB of Host-to-Device copies in 82,233 calls**, at 11.6 GB/s, taking 7.86 s of the 14.4 s pass. The copies are already at PCIe line rate; the problem is their volume and partial overlap. Removing `prefill_pin_file` drops H2D to 79.3 GB and improves prefill from **1,081.84 to 1,205.50 tok/s** (three reps, one warmup), with decode unchanged.
+
+The Option-B prefill hot set was the duplicate: op-offload already copies the routed expert planes the batch uses to the device, so the pinned arena only added H2D traffic (12.1 GB) and took VRAM from the graph. `plan_expert_vram_split()` now skips the prefill hot set whenever `qwen4exp_prefill_op_offload_enabled()` is the expert path. The unchanged with-hotset profile now measures **1,209.29 tok/s** prefill (range 1,204.72-1,211.73) and 40.93 tok/s decode, matching the no-hotset run.
+
+Enabling `qwen4exp_prefill_state_handoff` was rejected: it reached 1,218.68 tok/s prefill but dropped decode to 30.44 tok/s, and the device-state path is disabled for cached prompts anyway.
+
+Remaining prefill budget: 79.3 GB H2D is still 2.3x the 34.8 GB expert set; the large copies are 73 x >=256 MB (22.7 GB) plus 76 x 64-256 MB (17.2 GB), so the next target is the large activation/state round trips, not the per-expert planes. Artifacts: `build_mtp_results/2026-11-10-qwen38-prefill-nsys/`, `2026-11-10-qwen38-prefill-nohotset/`, `2026-11-10-qwen38-fullfit-16k-context/`.

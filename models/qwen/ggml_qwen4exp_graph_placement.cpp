@@ -365,6 +365,20 @@ void plan_expert_vram_split(FullGraph &g) {
       zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_GDN_QKV_CAST_F32") != nullptr;
   const bool stable_prefill_hotset =
       option_b_prefill_phase && qkv_cast_f32;
+  // Prefill op-offload already copies the routed expert planes the batch uses
+  // to the device through the scheduler's weight copy. A pinned prefill hot
+  // arena then duplicates that H2D traffic and takes VRAM from the graph:
+  // measured 91.4 -> 79.3 GiB H2D and 1,081.8 -> 1,205.5 tok/s at 15.6K when
+  // the hot set was disabled. Skip it whenever op-offload is the expert path.
+  const bool prefill_op_offload =
+      qwen4exp_prefill_op_offload_enabled() &&
+      g.engine->qwen4exp_gpu_stage_layers.empty() &&
+      !g.engine->qwen4exp_cpu_offload;
+  if (option_b_prefill_phase && prefill_op_offload) {
+    LOG_INFO("[OPTION-B] prefill hot set skipped: op-offload already copies "
+             "the routed experts to the device\n");
+    return;
+  }
   if (option_b_configured) {
     // Batched Option B prefill currently uses the global pool selector only.
     // Its per-layer staging proof and optional second-GPU placement remain
