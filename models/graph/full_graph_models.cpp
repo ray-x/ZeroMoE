@@ -336,25 +336,28 @@ class Qwen4ExpGraphModel final : public FullGraphModelBase<Qwen4ExpGraphModel> {
       live_hot_layers.push_back(layer);
     }
 
-    if (engine.qwen4exp_option_b_top_n > 0 && !live_hot_layers.empty()) {
+    // Option B is active only when a usage snapshot exists for the decode
+    // phase; an empty file leaves every expert in the DDR source.
+    const std::string usage_path = engine.qwen4exp_graph_pin_file.empty()
+                                       ? std::string(".zeromoe_usage")
+                                       : engine.qwen4exp_graph_pin_file;
+    auto [usage_entries, usage_max_count] =
+        StreamingEngine::load_usage(usage_path);
+    (void)usage_max_count;
+
+    if (!usage_entries.empty() && engine.qwen4exp_option_b_top_n > 0 &&
+        !live_hot_layers.empty()) {
       if (engine.qwen4exp_option_b_global_top_k > 0) {
-        const std::string usage_path = engine.qwen4exp_graph_pin_file.empty()
-                                           ? std::string(".zeromoe_usage")
-                                           : engine.qwen4exp_graph_pin_file;
-        auto [entries, max_count] = StreamingEngine::load_usage(usage_path);
-        (void)max_count;
-        if (!entries.empty()) {
-          const auto sel = option_b_global::select(
-              entries, live_hot_layers, c.n_layers, c.n_experts,
-              engine.qwen4exp_option_b_global_top_k,
-              engine.qwen4exp_option_b_global_floor_per_layer,
-              engine.qwen4exp_option_b_top_n);
-          for (const auto &[layer, ids] : sel.hot) {
-            hot_expert_bytes = add_sat(
-                hot_expert_bytes,
-                mul_sat(engine.compute_expert_slab_bytes(layer), ids.size()));
-            hot_expert_count += ids.size();
-          }
+        const auto sel = option_b_global::select(
+            usage_entries, live_hot_layers, c.n_layers, c.n_experts,
+            engine.qwen4exp_option_b_global_top_k,
+            engine.qwen4exp_option_b_global_floor_per_layer,
+            engine.qwen4exp_option_b_top_n);
+        for (const auto &[layer, ids] : sel.hot) {
+          hot_expert_bytes = add_sat(
+              hot_expert_bytes,
+              mul_sat(engine.compute_expert_slab_bytes(layer), ids.size()));
+          hot_expert_count += ids.size();
         }
       } else {
         // Per-layer mode: charge the configured ceiling. qwen4exp_option_b_
