@@ -536,3 +536,31 @@ Result with `ZEROMOE_QWEN4EXP_PREFILL_RING=1`:
 Still all-NaN, so the producer-event wait is not the missing piece. The remaining suspect is the **host-weight staging path**: a `ggml_cpy` whose source is a host weight gets its input copied into a scheduler staging buffer before the split runs, and that staging copy plus the slot binding does not line up with the ring stream — the slot is either read before its staging copy lands or the node reads the wrong buffer. Diagnosing it needs a slot-content dump (compare the ring slot against the host tensor after one layer), not another blind event patch.
 
 Both ggml edits and the ring commits are reverted again; `build_provenance.py check` passes at `3cc3cc8` and the default path is unchanged.
+
+## Ring NaN: the scheduler does stage the host weight, and in-place waits do not fix it (2026-11-11)
+
+Ran the requested diagnostic instead of another blind patch. Instrumented `ggml_backend_sched_copy_input` (`GGML_SCHED_TRACE_COPY=1`) and re-applied the ring.
+
+What the trace shows for a 48-layer prefill:
+
+```
+[SCHED-COPY] dst_backend=CUDA0 input=blk.0.ffn_gate_exps.weight type=iq2_xxs host_weight=1
+[SCHED-COPY] dst_backend=CUDA0 input=blk.0.ffn_up_exps.weight   type=iq2_xxs host_weight=1
+[SCHED-COPY] dst_backend=CUDA0 input=blk.0.ffn_down_exps.weight type=iq4_nl  host_weight=1
+...
+144 host_weight=1 copies total  (= 48 layers x 3 projections, exactly once each)
+```
+
+So the scheduler **does** stage each host expert weight for the split that consumes it — once per layer/projection, no duplication. And there is no second copy of the ring slot into the compute backend, i.e. the slot is consumed **in place**.
+
+That explains why the earlier `copy_input` producer-event patch never fired: for an in-place cross-backend input, `copy_input` is not called at all. Adding an explicit producer-event wait in both split paths (`run_plain_split` and `compute_splits`, iterating `split->inputs` and waiting on the producing backend's event) **still produces NaN**:
+
+```
+[HIDDEN] after prefill: hidden_states corrupted -- 122880/122880 NaN
+```
+
+So ordering is not the (only) defect: the slot does not receive the expert bytes through this path. The remaining explanation is that the staged copy and the `ggml_cpy` destination are not the same memory the consumer reads — the CPY node's destination binding (`ggml_backend_tensor_alloc` into a hand-allocated buffer, with the node assigned to the second backend) is not honoured the way a scheduler-allocated input copy would be.
+
+Next diagnostic (not yet run) is the byte dump the plan called for: after one prefill, read the ring slot with `ggml_backend_tensor_get` and compare with the host expert tensor. If the slot is zeros/garbage, the CPY wrote elsewhere; the fix is then to bind the slot as the scheduler's *input-copy destination* (so `copy_input` stages straight into the slot) rather than using a `ggml_cpy` node.
+
+All ring commits and local ggml edits are reverted; `build_provenance.py check` passes at `43cb47c`.
