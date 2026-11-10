@@ -518,3 +518,21 @@ Two failures found, both fatal, so the change is reverted (provenance-valid defa
 The remaining fix is a ggml scheduler change: record and wait on an event for every cross-backend producer→consumer edge, and insert a write-after-read event when a ring slot is rewritten — i.e. express the ring as an explicit dependency the scheduler tracks, not as a bare `cpy` node whose destination it considers copy-free. That is a scheduler patch, not an engine change, and it must be validated with the teacher-forced A/B because operand ordering is unchanged but the data flow is new.
 
 Artifacts: `build_mtp_results/2026-11-11-qwen38-prefill-ring/` (`engine.log` shows the 194-split graph and the NaN), reverted commits `3b1aee0`, `4f8ce03`.
+
+## Ring retry with a scheduler event patch: still NaN (2026-11-11)
+
+Re-applied the ring (`f32baea` + `68ab67c`) and patched ggml twice in the local tree:
+
+1. `ggml_backend_sched_copy_input`: wait on the **producer's** event (found by matching the input's backend against the scheduler backend list) before reading a cross-backend input, in addition to the existing destination-backend wait.
+2. `ggml_cuda_cpy`: same-type contiguous copies use `cudaMemcpyDefault` instead of `cudaMemcpyDeviceToDevice`, because the ring's source is a host-resident expert tensor.
+
+Result with `ZEROMOE_QWEN4EXP_PREFILL_RING=1`:
+
+```
+[GGML-QWEN-FULL] graph built layers=48 nodes=6561 splits=194 workspace=7.84 GiB
+[HIDDEN] after prefill: hidden_states corrupted -- 40035840/40035840 NaN
+```
+
+Still all-NaN, so the producer-event wait is not the missing piece. The remaining suspect is the **host-weight staging path**: a `ggml_cpy` whose source is a host weight gets its input copied into a scheduler staging buffer before the split runs, and that staging copy plus the slot binding does not line up with the ring stream — the slot is either read before its staging copy lands or the node reads the wrong buffer. Diagnosing it needs a slot-content dump (compare the ring slot against the host tensor after one layer), not another blind event patch.
+
+Both ggml edits and the ring commits are reverted again; `build_provenance.py check` passes at `3cc3cc8` and the default path is unchanged.
