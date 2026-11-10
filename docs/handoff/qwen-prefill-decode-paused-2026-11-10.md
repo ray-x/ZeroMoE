@@ -335,3 +335,30 @@ The H2D sizes are expert planes (0.525 / 0.461 / 0.422 MB × 14.7k / 9.9k / 9.8k
 ### Dense S=1 pre-fork inspection (decode)
 
 Each layer already issues one matvec per projection (`qkv`, `z`, `alpha`, `beta`, `out` for GDN layers; `q`, `k`, `v`, `o` for full-attention layers), so fusing them only removes launch overhead (~5 us x ~70 launches = ~0.35 ms/token) while the bytes read stay the same. The 9.93 ms dense pre-fork is a byte-volume problem (3.74 GiB of BF16 dense weights); reducing it means a narrower dense weight format, not fewer launches.
+
+## Prefill overlap: why the scheduler cannot double-buffer it (2026-11-11)
+
+Follow-up on the prefill profile, checking the three ways to overlap the 5.2 s of H2D with the 8.9 s of kernels.
+
+Copy decomposition (H2D by size, 12.5 s window):
+
+```
+640.6 MB x2 | 521.5 MB x1 | 489.2 MB x1 (the causal mask, copied once)
+471.9 MB x9 | 268.7 MB x60 | 235.9 MB x39 | 216.3 MB x36 | ...
+```
+
+The ~200-270 MB copies are whole expert tensors (512 experts x ~0.52 MB), roughly one copy per expert tensor per layer: the copies are already exactly one pass of the expert set, and the 489 MB causal mask is transferred once, so there is no duplicate-copy win left.
+
+- **Scheduler multi-copy pipelining (copies=4) is infeasible.** Each host weight gets its own device copy buffer per copy index, so four copies multiply the whole expert set: patch `0005` documents 90.6 GB requested on a 24 GB card for 26 expert tensors x 4 copies, and 44 GiB of reserve at only 1,611 tokens. The prefill scheduler therefore runs `copies=1`, which serialises the copy with the compute on the backend stream.
+- **`moe_prefill_stream` (the existing double-buffered, mmap-backed prefill expert stream in `memory/prefill_expert_stream.hpp`) is bypassed by the full-graph prefill.** It is wired into the layered `moe_forward_gguf`/batched dispatch path (`core/batched_dispatch_pipeline.cpp`, `core/execution_layer.cpp`); the full-graph path copies host weights through the ggml scheduler instead.
+- **A separate copy stream with a small ring** is the remaining mechanism, and it requires an engine-managed per-layer expert ring for the full graph (the graph currently consumes the whole expert tensor as one split input), i.e. a graph/pipeline redesign rather than a scheduler flag.
+
+So prefill cannot be moved by configuration; it needs either an engine-managed double-buffered expert ring for the full-graph path, or a narrower dense/expert weight format to cut the 33 GB that must cross PCIe per prefill.
+
+### Bounded options for the next session
+
+| option | target | expected | cost |
+|---|---|---|---|
+| full-graph prefill expert ring (double-buffered, separate copy stream) | prefill 12.3 s -> ~9 s | +25-35% prefill | graph/pipeline redesign, multi-session |
+| narrower dense weights for decode (BF16 -> Q8) | dense pre-fork 9.9 -> ~6 ms/token | +15-20% decode | dual-format dense arena, parity A/B |
+| MTP with a draft that does not cost 3 GiB of hot set | decode 21.0 -> ~17 ms/token | +20% decode | draft budget rework |
