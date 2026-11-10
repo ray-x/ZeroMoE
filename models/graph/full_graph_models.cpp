@@ -374,14 +374,19 @@ class Qwen4ExpGraphModel final : public FullGraphModelBase<Qwen4ExpGraphModel> {
     }
 
     // Decode scheduler/scratch plus the graph-construction headroom the
-    // capture path needs after the retained arenas are rebound.
+    // capture path needs after the retained arenas are rebound. Graph-native
+    // MTP builds its draft head after the trunk graph, so its 3 GiB budget is
+    // a mandatory reservation too.
     constexpr size_t kDecodeWorkspaceBytes = 256ull * 1024ull * 1024ull;
     constexpr size_t kConstructionReserveBytes = 1ull * 1024ull * 1024ull * 1024ull;
+    const size_t mtp_reserve_bytes =
+        engine.mtp_enabled ? qwen4exp_mtp_draft_budget_bytes : 0;
 
     plan.required_device_bytes = add_sat(
         add_sat(add_sat(dense_with_slack, state_bytes), device_expert_bytes),
-        add_sat(add_sat(hot_expert_bytes, kDecodeWorkspaceBytes),
-                kConstructionReserveBytes));
+        add_sat(add_sat(add_sat(hot_expert_bytes, kDecodeWorkspaceBytes),
+                        kConstructionReserveBytes),
+                mtp_reserve_bytes));
 
 #if defined(ZEROMOE_USE_GGML_CUDA)
     int active_device = -1;
@@ -429,7 +434,7 @@ class Qwen4ExpGraphModel final : public FullGraphModelBase<Qwen4ExpGraphModel> {
     const double kib = 1024.0;
     LOG_INFO("[QWEN4EXP-PLAN] decode fixed_bytes=%.2fGiB dense=%.2f "
              "state@kv=%d=%.2f experts_block=%.2f hot=%.2f (%zu experts) "
-             "workspace+reserve=%.2f required=%.2f available=%.2f\n",
+             "workspace+reserve=%.2f mtp=%.2f required=%.2f available=%.2f\n",
              static_cast<double>(plan.required_device_bytes) / (kib * kib * kib),
              static_cast<double>(dense_with_slack) / (kib * kib * kib),
              engine.max_t,
@@ -440,6 +445,7 @@ class Qwen4ExpGraphModel final : public FullGraphModelBase<Qwen4ExpGraphModel> {
              static_cast<double>(kDecodeWorkspaceBytes +
                                  kConstructionReserveBytes) /
                  (kib * kib * kib),
+             static_cast<double>(mtp_reserve_bytes) / (kib * kib * kib),
              static_cast<double>(plan.required_device_bytes) /
                  (kib * kib * kib),
              static_cast<double>(plan.available_device_bytes) /

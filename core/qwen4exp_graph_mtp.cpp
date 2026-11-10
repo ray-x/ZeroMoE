@@ -32,7 +32,8 @@ namespace {
 
 using namespace zeromoe::graph;
 
-constexpr size_t kDraftBudgetBytes = size_t{3} << 30;  // NextN weights + K/V + workspace
+// qwen4exp_mtp_draft_budget_bytes (ggml_qwen4exp_graph.hpp) is the single
+// source of truth for NextN weights + K/V + workspace.
 
 struct MtpGraphPrefetchResult {
   std::unique_ptr<MtpGraphRuntime> runtime;
@@ -281,7 +282,7 @@ void qwen4exp_graph_mtp_prefill_begin(StreamingEngine &engine) {
   qwen4exp_mtp::Options options;
   options.device = engine.gpu_device_id >= 0 ? engine.gpu_device_id : 0;
   options.capacity = engine.max_t;
-  options.device_budget = kDraftBudgetBytes;
+  options.device_budget = qwen4exp_mtp_draft_budget_bytes;
   constexpr size_t kDecodeAdmissionHeadroom = size_t{1} << 30;
   size_t free_bytes = 0, total_bytes = 0;
   if (cudaSetDevice(options.device) != cudaSuccess ||
@@ -394,7 +395,7 @@ bool qwen4exp_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
     qwen4exp_mtp::Options options;
     options.device = engine.gpu_device_id >= 0 ? engine.gpu_device_id : 0;
     options.capacity = max_position;
-    options.device_budget = kDraftBudgetBytes;
+    options.device_budget = qwen4exp_mtp_draft_budget_bytes;
     // The engine outlives this call; the draft only borrows it.
     std::shared_ptr<StreamingEngine> borrowed(std::shared_ptr<void>(), &engine);
     const auto draft_setup_started = std::chrono::steady_clock::now();

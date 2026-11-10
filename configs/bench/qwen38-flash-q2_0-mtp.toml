@@ -114,6 +114,10 @@ spec_draft_n_max = 3
 spec_draft_model = "/path/to/mtp-Qwen3.8-Flash-Next-shared-Q4_K_M.gguf"
 expert_promotion = "on"
 
+# MTP prompt catch-up: 512 tokens covers the draft window at 16K with identical
+# acceptance (67.7%) and 2.36 s less TTFT than 2048 in the 2026-11-10 sweep.
+# A 4-draft window dropped acceptance to 51.9% and was slower.
+graph_mtp_prompt_window = 512
 [[gpus]]
 device_id = 0
 name = "RTX 3090"

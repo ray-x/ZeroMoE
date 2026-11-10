@@ -82,6 +82,12 @@ bool decode_hot_budget(const StreamingEngine &engine, int kv_capacity,
   constexpr size_t kConstruction = 1ull << 30;
   constexpr size_t kSafety = 512ull << 20;
   out.reserve_bytes = kConstruction + kSafety;
+  // Graph-native MTP builds its draft head after the trunk decode graph. Its
+  // weights, KV and workspace are a hard 3 GiB budget, so the expert set must
+  // leave that much free or the draft build fails after prefill.
+  if (engine.mtp_enabled)
+    out.reserve_bytes = sat_add(out.reserve_bytes,
+                                qwen4exp_mtp_draft_budget_bytes);
 
   int active_device = -1;
   if (cudaGetDevice(&active_device) != cudaSuccess)

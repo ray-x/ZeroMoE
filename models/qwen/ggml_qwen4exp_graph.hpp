@@ -40,6 +40,12 @@ bool qwen4exp_full_graph_device_expert_trailing();
 // graph. The Qwen35MoE memory planner uses the same predicate as its arena.
 size_t qwen35moe_full_graph_dense_weight_bytes(const StreamingEngine &engine);
 
+// Device budget for the graph-native MTP draft head (NextN weights + KV +
+// workspace). The decode planner and auto-K reserve it when MTP is enabled so
+// the trunk hot set cannot starve the draft build.
+inline constexpr size_t qwen4exp_mtp_draft_budget_bytes =
+    static_cast<size_t>(3) << 30;
+
 // Clamp (or auto-size, when qwen4exp_option_b_global_top_k is negative) the
 // global Option-B expert count so the decode hot set fits beside the graph's
 // dense arena, F32 state, workspace and construction reserve for the current

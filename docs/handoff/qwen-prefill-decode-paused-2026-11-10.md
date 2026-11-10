@@ -73,3 +73,18 @@ Built llama.cpp at the same GGML base `8baabd53` with CUDA (arch 86, same MMQ/cu
 Layer 0 is **bit-identical** at all 13 checked stages (GDN input, QKV, z, alpha/beta/decay, conv, q/k norm, core/gated output, output projection): `max_abs=0`, `rel_rms=0`. The first divergence is at **layer 1** (the PLE layer): hidden rel_rms 0.000648, route IDs 640/640, weight rel_rms 0.000440. Drift then grows through layer 9 (hidden 0.0429, route IDs 532/640).
 
 This re-frames the earlier 51.8% route agreement: it compared CUDA against a CPU reference, not the same backend. It does not prove whole-model correctness, but it removes layer 0 as a suspect and moves the first boundary to layer 1. Artifacts: `build_mtp_results/2026-11-10-qwen38-cuda-reference-boundary/`.
+
+## MTP decode: draft reserve and prompt window (2026-11-10)
+
+The decode plan and auto-K now reserve the graph-native MTP draft budget (3 GiB, one shared constant). Before this, the 16K MTP profile selected K=11,790 without the draft reserve and the draft build failed with "draft weights and KV do not fit admitted/free device memory". With the reserve, auto-K selects 9,667 experts (13.66 GiB) and the draft builds successfully: weights 2.414 GB, state 65 MB, workspace 33 MB.
+
+Three-rep MTP sweep at 16K/64 tokens (one warmup), same prompt and binary:
+
+| profile | decode tok/s | TTFT | acceptance |
+|---|---:|---:|---:|
+| window 2048, overlap off | 41.60 | 22,828 ms | 67.7% |
+| window 512, overlap off | 41.67 | 20,466 ms | 67.7% |
+| window 512, overlap on | 42.06 | 20,456 ms | 67.7% |
+| window 512, 4 drafts | 36.29 | 20,507 ms | 51.9% |
+
+A 512-token draft catch-up window removes 2.36 s of TTFT (draft steps 2,121 -> 584) with no acceptance or steady-decode loss. Four drafts is worse. The prefill-overlap path stays off because it is skipped at 3.88 GiB free (needs 4.00 GiB). Artifacts: `build_mtp_results/2026-11-10-qwen38-mtp-sweep/` and `2026-11-10-qwen38-mtp-16k-baseline/`.
