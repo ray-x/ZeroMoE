@@ -969,3 +969,17 @@ Measured with ring + padding also enabled (clean tree, gate PASS):
 | --full-fit gate | PASS | PASS | |
 
 Session total for prefill: **1,211.92 -> 1,726.60 tok/s (+42.5%)**, gap to Speedy 1.77x -> **1.24x**. Decode is unchanged at 46.1 (1.33x).
+
+## Decode token boundary attributed: it is submit/sync, not the logits path (2026-11-11)
+
+Attributed the ~3.8 ms token boundary from the existing decode trace (the decode graph is unchanged by this session's prefill-only work):
+
+```
+logits D2H            0.22 ms/token   (1138 copies, 8.92 MB, 8 tokens)
+LM-head matvec        0.44 ms/token   (mul_mat_vec_q gridX=248320, 3.55 ms / 8)
+remainder            ~3.1  ms/token   per-token submit / sync / setup
+```
+
+So the boundary is dominated by host-side per-token submission and synchronisation, not by the logits readback. The proposed device-argmax would remove at most 0.22 ms + ~0.2 ms of host scan — about 1.4% of a 21 ms token, and it would change sampling semantics. The measured target is the ~3.1 ms of per-token submit/sync, which needs CUDA events inside the token loop (the eval-callback path is unusable at 16K: every node becomes its own submission).
+
+This mirrors the prefill lesson: the attractive-sounding kernel change was bounded by ~1%, and the real cost is submission-side.
