@@ -277,3 +277,32 @@ The planned next lever was to batch a layer's hot experts into one grouped matve
 Wall-clock scheduler test (`c29a939`, `ZEROMOE_QWEN4EXP_SCHED_SERIAL=1`): serial mode builds the decode graph at 98 splits and 0.12 GiB workspace instead of 146 splits and 0.32 GiB, and decode is **46.22** tok/s versus 46.31 — host split submission is not the limiter, and the smaller workspace is not worth a behaviour change on its own.
 
 Conclusion: neither the grouped hot-expert kernel (bounded by dense kernels) nor split-count tuning explains the remaining 21.6 -> 16.3 ms gap to Speedy. The next step must be a wall-clock experiment that identifies where GPU idle time goes without nsys instrumentation, for example a per-layer GPU-event timing harness in the engine, or comparing decode with the dense path switched to a cheaper kernel set.
+
+## Profiler-free decode breakdown: the host submits for 17.4 ms of a 21.0 ms token (2026-11-11)
+
+Added a host-timestamp harness (no nsys, which inflates this workload by ~25%): per-layer lane medians (`med_wait` = time to the pre-fork ready event, `med_cpu` = cold compute, `med_gap` = merge plus the next layer's submission), a per-token sum, a forward-vs-rest split, and a submit-vs-sync split around `ggml_backend_sched_graph_compute_async`. Source `8155ded`; artifacts in `build_mtp_results/2026-11-10-qwen38-breakdown/`.
+
+Measured at 16K, 3 reps + warmup (decode 46.03 tok/s, p50 20.87 ms; `--full-fit` PASS):
+
+```
+[DECODE-BREAKDOWN]   step_median=20.97ms  forward_median=20.63ms  rest_median=0.34ms
+[DECODE-TIME]        submit_med=17.43ms   sync_med=1.64ms
+[LAYER-BREAKDOWN]    per_token wait=9.93ms  cpu=3.82ms  gap=5.02ms  total=18.77ms
+```
+
+So a token decomposes as:
+
+| stage | ms/token | share | what it is |
+|---|---:|---:|---|
+| submit | 17.43 | 83% | host inside the scheduler call, which runs the lane callbacks inline |
+| ├ pre-fork wait | 9.93 | 47% | host blocks on the GPU finishing attention/GDN/router for each layer |
+| ├ cold lane CPU | 3.82 | 18% | cold-expert MoE on the CPU lane (partly overlapped with hot GPU work) |
+| └ gaps | 5.02 | 24% | 47 inter-layer gaps of 26 us each plus the 3.8 ms token boundary (LM head, logits, sampling, next submit) |
+| device sync | 1.64 | 8% | the GPU tail drained after the last submission |
+| sampling/emit | 0.34 | 2% | host remainder |
+
+The inter-layer gap is only 26 us, so the earlier nsys-derived "~200 us per layer of host overhead" was profiling artifact. The real structure is: each layer's pre-fork blocks the host (0.207 ms/layer) because the cold lane must read the router's ids/weights; the GPU is busy during that wait, so it is GPU time, not idle.
+
+The two actionable components are therefore (a) the dense pre-fork itself — 9.93 ms/token, where the dense arena is 3.74 GiB of BF16 weights, i.e. ~4.0 ms/token of unavoidable reads at 936 GB/s, so the S=1 matvec kernels run at roughly half the bandwidth floor — and (b) the 3.8 ms token boundary (LM head matvec plus logits transfer).
+
+Diagnostic overhead: 46.03 vs 46.29 tok/s baseline (2 clock reads per layer, ~0.6%, inside run noise).
