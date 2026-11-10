@@ -692,6 +692,41 @@ void plan_expert_vram_split(FullGraph &g) {
                      static_cast<double>(budget.available_bytes) / kGiB,
                      static_cast<double>(budget.dense_bytes) / kGiB,
                      static_cast<double>(budget.state_bytes) / kGiB);
+          } else if (global_mode && budget.expert_bytes > requested_bytes &&
+                     g.engine->qwen4exp_option_b_global_top_k > 0) {
+            // The startup plan sizes the state from the configured context; the
+            // live decode graph may use a much smaller prompt+headroom KV
+            // capacity (64K context, 15.6K prompt: 3.11 -> 0.87 GiB). Spend the
+            // freed VRAM on more hot experts instead of leaving it idle.
+            const int base_k = g.engine->qwen4exp_option_b_global_top_k;
+            int grown_k = base_k;
+            option_b_global::Result grown = global_sel;
+            for (;;) {
+              const int next_k = grown_k + 256;
+              auto candidate = option_b_global::select(
+                  entries, live_layers, c.n_layers, c.n_experts, next_k,
+                  g.engine->qwen4exp_option_b_global_floor_per_layer,
+                  option_top_n);
+              if (candidate.total_hot <= grown.total_hot)
+                break;
+              if (selected_hot_bytes(*g.engine, candidate) >
+                  budget.expert_bytes)
+                break;
+              grown = std::move(candidate);
+              grown_k = next_k;
+            }
+            if (grown_k > base_k) {
+              global_sel = std::move(grown);
+              LOG_INFO("[OPTION-B] decode hotset grown: %d -> %d experts "
+                       "resident=%.2f GiB budget=%.2f GiB available=%.2f GiB "
+                       "state=%.2f GiB\n",
+                       base_k, grown_k,
+                       static_cast<double>(
+                           selected_hot_bytes(*g.engine, global_sel)) / kGiB,
+                       static_cast<double>(budget.expert_bytes) / kGiB,
+                       static_cast<double>(budget.available_bytes) / kGiB,
+                       static_cast<double>(budget.state_bytes) / kGiB);
+            }
           }
         }
       }
