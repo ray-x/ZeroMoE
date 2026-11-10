@@ -80,7 +80,9 @@ bool decode_hot_budget(const StreamingEngine &engine, int kv_capacity,
   out.workspace_bytes = kBaseWorkspace + static_cast<size_t>(batch) *
                                              kPerTokenWorkspace;
   constexpr size_t kConstruction = 1ull << 30;
-  constexpr size_t kSafety = 512ull << 20;
+  // Match the planner's construction reserve (1 GiB + 256 MiB). The live
+  // admission used an extra 256 MiB, which only trimmed more hot experts.
+  constexpr size_t kSafety = 256ull << 20;
   out.reserve_bytes = kConstruction + kSafety;
   // Graph-native MTP builds its draft head after the trunk decode graph. Its
   // weights, KV and workspace are a hard 3 GiB budget, so the expert set must
