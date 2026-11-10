@@ -652,3 +652,29 @@ So the int8 tensor-core headroom on this card is ~16x over what the current F16 
 That is a multi-session kernel (tiling, softmax rescaling, head-shared KV, parity), but the payoff is now measured rather than assumed: attention 2.04 s -> ~0.4 s, the largest single prefill item after copy serialisation.
 
 Artifacts: `build_mtp_results/2026-11-11-int8-attn-probe/` (`peak.cu`, `peak.txt`, `qk_cublas2.cu`).
+
+## INT8 QK^T mma primitive: correct and already faster per unit work (2026-11-11)
+
+Wrote the first piece of the prefill attention kernel standalone (`build_mtp_results/2026-11-11-int8-attn-kernel/qk8.cu`): one warp computes a 16-query x 32-key tile of QK^T with `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32` (int32 accumulate), applying per-row int8 scales on store.
+
+Validated against a CPU reference:
+
+```
+S=64 hd=64   max_abs_err=9.56e-09  (max|ref|=0.161)
+```
+
+So the fragment layout (A rows g/g+8, cols 4t/4t+16; B rows 4t/4t+16, col g; accumulators 2t,2t+1 rows g/g+8) is right for int8 m16n8k32.
+
+Throughput at the real shape, one warp per CTA, no shared memory, byte-wise loads vs 32-bit loads:
+
+```
+byte loads:  10.18 ms  -> 12.30 TFLOPS
+32-bit loads: 4.45 ms  -> 28.15 TFLOPS   (QK^T only, per head, non-causal)
+```
+
+For reference: the current F16 attention achieves 17.6 TFLOPS effective (36 TFLOP in 2.04 s, causal), and the measured int8 MMA peak is 283 TOPS. So even this un-tiled prototype is already faster per unit work than the shipping path, and the next step is the standard tiling work that should reach Speedy's ~98 TFLOPS (35% of peak):
+
+1. stage the 16x256 Q tile and the 32x256 K block in shared memory once per tile, then feed mma from registers loaded by `ldmatrix`-style 128-bit loads;
+2. skip key tiles beyond the causal diagonal (halves the work, matching the reference);
+3. 4-8 warps per CTA over multiple query tiles to fill the SMs;
+4. then online softmax, int8 P re-quantization and the PV mma, and finally the graph op.
