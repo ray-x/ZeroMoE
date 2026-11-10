@@ -166,3 +166,11 @@ Rebased onto master `6c372d1`; clean at `7490596`, binary `0eea0b08` (16K) / `60
 The shared lane now populates its per-expert list whenever `expert_planes` is set (not only for a GLM adapter), so the Qwen assist ring engages behind the fused cold node: CPU cold **2.04 -> 1.36** experts/layer and the cold FFN **8.34 -> 5.99 ms/token**. Decode is unchanged (41.54-41.60). Sourcing the copies from the pinned preloaded RAM arena (`preloaded_ram_expert_source`) is also flat (41.60, 6.72 ms).
 
 Conclusion: the cold lane already overlaps the GPU; reducing its CPU work or its H2D does not move the token. The token is bound by the per-layer serialization of the GPU pre-fork (~194 us), the host lane callback (~140 us) and the merge, with only ~63 us of post-fork GPU work. The predicted-prefetch path cannot close the gap; the next lever is an opt-in deferred/overlapped join, or removing the per-layer host split, both of which change execution order and need a teacher-forced A/B. Artifacts: `2026-11-10-qwen38-fullfit-16k-context/bench-after-rebase.json`, `2026-11-10-qwen38-memory-plan-hotset/bench-after-rebase.json`.
+
+## Deferred CPU join tested (2026-11-10)
+
+Implemented an opt-in one-layer deferred CPU join (`qwen4exp_deferred_cpu_join`): layer L's cold output is added at layer L+1's MoE, so L+1's GPU pre-fork can run while L's lane computes. It builds and runs, but decode is **41.24** tok/s (vs 41.65) and the residual stream changes by one layer. Reverted.
+
+Together with the assist result (cold CPU -34%, decode flat) and pinned-source copies (flat), this shows the cold lane and the join order are not the critical path. The token is bound by the GPU kernel time plus the per-token graph/host submission gaps (GPU duty ~31%), not by the lane. The next diagnosis must be a per-token nsys timeline of the decode graph replay and host submissions, not another cold-lane change.
+
+Verified state remains `7490596` (docs HEAD `19fefb2`): 16K prefill 1,212.00 tok/s, decode 41.65; 64K decode 33.22; gate and provenance PASS.
