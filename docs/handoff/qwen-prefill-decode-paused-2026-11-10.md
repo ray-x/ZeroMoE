@@ -819,3 +819,19 @@ Teacher-forced A/B on the full 16K prompt (`ZEROMOE_LOG_DECODE_LOGITS`, same for
 Two bugs were fixed during landing, both worth recording: (1) the ring must be *released* before the decode admission (leaving ~2 GB resident shrank the hot set, evicted 556 -> 2096, decode 46.2 -> 41.7); (2) the reverse-hazard wait must use the event recorded at the *previous* copy, not two copies back — the earlier version let a slot be overwritten while its reader was still running, which showed up as logits diverging at step 0.
 
 Artifacts: `build_mtp_results/2026-11-11-qwen38-prefill-ring-scoped/` (`bench-final.json`, `engine-*.log` parity pair, `tokens.txt`), `2026-11-10-qwen38-memory-plan-hotset/bench-ring.json`.
+
+## Alignment cliff in ggml's flash attention: S % 256 costs 1.73x (2026-11-11)
+
+Isolated ggml's `flash_attn_ext` at the Qwen3.8 prefill shape (hd=256, H=24, Hkv=2, F16 K/V, F16 causal mask, Q F32), directly on the CUDA backend:
+
+```
+S=15639 (S%256= 23)  161.55 ms   9.30 TFLOPS
+S=15872 (S%256=  0)   93.43 ms  16.57 TFLOPS     <- 1.73x faster
+S=15871 (S%256=255)  166.32 ms   9.30 TFLOPS
+```
+
+The cause is in `ggml_cuda_get_best_fattn_kernel`: `gqa_opt_applies` requires `K->ne[1] % FATTN_KQ_STRIDE == 0` (256). Our 15,639-token prompt misses it by 23, so the GQA batch amplification (ratio 12) is disabled and the kernel runs at 9.3 instead of 16.6 TFLOPS. The cliff is entirely about the modulus, not the size.
+
+For the model this is worth ~0.86 s of the 2.04 s attention (2.04 -> ~1.18 s, prefill ~1,424 -> ~1,530 tok/s) **if** it can be applied output-preservingly. Padding the *whole* prefill batch is not safe (the padded rows would advance the GDN recurrent state used by decode). The safe form is to pad only the attention operands: extend K/V with zero rows to a multiple of 256 and extend the mask with `-inf` for those columns, so every padded term contributes exactly `exp(-inf) = 0` to the softmax sum and the output is unchanged bit-for-bit, while the rest of the layer still sees S=15,639.
+
+That is a contained change in `build_full_attention` (pad K/V along the sequence axis, grow the shared causal mask to the padded width) and needs the standard parity + 3-rep verification.
