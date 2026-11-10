@@ -379,3 +379,35 @@ The decode expert arena is already released **whole** before prefill (`arena_rel
 So on this 24 GB card the scheduler cannot overlap prefill copies with compute at any copy count. The remaining mechanism is the engine-managed per-layer ring (2 x one layer's expert tensors, ~1.6 GiB) with copies issued on a side stream, which requires submitting the prefill as per-layer/per-chunk graphs (the layer-range facility exists for this) — a graph-pipeline redesign, not a scheduler setting.
 
 Artifacts: `2026-11-11-qwen38-prefill-parallel/`, `2026-11-11-qwen38-prefill-parallel2/`; diagnostic retained in `9decbf0` (logs free VRAM when `sched_alloc_graph` fails).
+
+## Prefill ring design: layout, memory math and integration points (2026-11-11)
+
+Chosen direction: two-slot device ring per expert tensor type, copies issued on a separate CUDA stream, layer L's compute waiting on slot L%2.
+
+Expert tensor types in this GGUF (parsed from the tensor table; shapes are identical across layers, only the type differs):
+
+```
+gate/up: IQ2_XXS (18 layers) or IQ2_S (30 layers)
+down:    type 42 (39 layers) or IQ4_NL (9 layers)
+```
+
+That is 4 distinct (projection, type) groups, so a two-slot ring needs 8 slots:
+
+| slot group | per slot | x2 |
+|---|---:|---:|
+| gate/up IQ2_XXS (512 experts) | ~235 MB | 0.47 GB |
+| gate/up IQ2_S | ~277 MB | 0.55 GB |
+| down type 42 | ~285 MB | 0.57 GB |
+| down IQ4_NL | ~470 MB | 0.94 GB |
+| **total ring** | | **~2.5-3.5 GB** |
+
+Prefill headroom is 19.34 GiB (measured, with the decode arena already released whole), and the current 8 GiB prefill workspace is mostly the per-layer expert input copies that the ring replaces, so ring (3.5 GB) + compute workspace (~2 GB) fits comfortably. **No hot-set reduction is needed** -- the decode arena is already released before prefill, which is why the earlier "reclaim 2 GiB" premise does not apply.
+
+Integration points:
+
+1. Add a second CUDA backend on the same device (`ggml_backend_cuda_init(device)` returns a fresh context/stream) and include it in `ggml_backend_sched_new`'s backend array, so the scheduler can order copy splits on stream B against compute splits on stream A with its existing event machinery.
+2. Allocate the 8 ring slots once (per type group) as device tensors in the prefill state arena.
+3. Bind each layer's expert tensor to the slot for its type and `layer % 2`, and add one `ggml_cpy(host_expert, slot)` node per layer assigned to the ring backend; the MoE nodes stay on the main CUDA backend.
+4. The scheduler then submits copy(L+1) on B right after compute(L) on A, which overlaps the ~0.23 s copy with the ~0.19 s compute per layer.
+
+This replaces the failed scheduler pipeline path (copies=2 needs the whole expert set duplicated, >19.34 GiB) with a fixed 2.5-3.5 GB footprint.
