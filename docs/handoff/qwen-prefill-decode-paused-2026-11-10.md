@@ -930,3 +930,14 @@ GLU               9.1 ms  n=576
 ```
 
 Caveat that matters: the eval callback makes every node its own submission, so these are launch-latency dominated (4,566 `MUL_MAT` at ~45 us each) and are **not** comparable to the nsys prefill profile. The mechanism is now available for a real 15.6K prefill timing run, which is what the 843 ms `k_bin_bcast` attribution needs; the short-prompt numbers above only prove the plumbing.
+
+## k_bin_bcast attributed: the HC chain is unfused in prefill (2026-11-11)
+
+Two measurements settle it:
+
+1. **The fused HC op never runs in prefill.** The prefill trace contains **no** `zm_hc_*` kernels, while the decode trace has `zm_hc_mix_kernel` (679 calls) and `zm_hc_combine_kernel`. `qwen4exp_graph_ops.hpp` builds `zm_hc_node(ctx, 1, ne, D, HC, ...)` — the leading `1` is the token count, i.e. the fused node is a **single-token** op — and falls back to the unfused chain (`ggml_mul` + `ggml_view_2d` per HC slice + `ggml_add` + `ggml_scale`) whenever that shape predicate fails, which it does for S = 15,639.
+2. **The eval-callback timing on the full prompt agrees**, with totals inflated by per-node submission but proportionally consistent with nsys: `MUL_MAT_ID` 2.9 s, `MUL_MAT` 1.9 s, `MUL` 0.9 s (2,515), `ADD` 0.7 s (4,718), `FLASH_ATTN_EXT` 0.6 s, `GATED_DELTA_NET` 0.4 s, `UNARY` 0.3 s.
+
+So the ~843 ms of `k_bin_bcast` in prefill is the **unfused HC mix/combine fallback**, not the top-k reduction (fused, 97.7 ms) and not routing arithmetic. Closing it means extending `zm_hc_node`/`zm_hc_mix_kernel` to S > 1 — the fused kernel already exists and is exercised every decode token, so this is a kernel-shape extension rather than a new algorithm.
+
+Artifacts: `2026-11-11-qwen38-prefill-profile/profile.sqlite` (no `zm_hc_*`), plus the timing log at `/tmp/opencode/optime15k/engine.log`.
