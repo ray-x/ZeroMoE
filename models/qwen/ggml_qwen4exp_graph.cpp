@@ -669,8 +669,18 @@ bool qwen4exp_full_graph_prepare(StreamingEngine &engine, int S, int pos_base,
     return false;
   ggml_backend_t sched_cuda = full_graph_cuda_scheduler_backend(*g);
   qwen4exp_bind_second_gpu(*g);
-  const int sched_n = g->gpu1 ? 3 : 2;  // {cuda, [gpu1,] cpu}
-  ggml_backend_t backends[3] = {sched_cuda, g->gpu1 ? g->gpu1 : g->cpu, g->gpu1 ? g->cpu : nullptr};
+  // Prefill expert ring: a second CUDA backend on the same device gives the
+  // expert copies their own stream so copy(L+1) overlaps compute(L).
+  const bool prefill_ring =
+      !g->decode_mode && zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PREFILL_RING") != nullptr;
+  if (prefill_ring && !g->ring)
+    g->ring = ggml_backend_cuda_init(g->device);
+  const int sched_n = prefill_ring && g->ring ? 3 : (g->gpu1 ? 3 : 2);  // {cuda, [ring|gpu1,] cpu}
+  ggml_backend_t backends[3] = {sched_cuda,
+                                (prefill_ring && g->ring) ? g->ring
+                                                          : (g->gpu1 ? g->gpu1 : g->cpu),
+                                (prefill_ring && g->ring) ? g->cpu
+                                                          : (g->gpu1 ? g->cpu : nullptr)};
   ggml_backend_buffer_type_t sched_bufts[3] = {};
   ggml_backend_buffer_type_t *sched_bufts_ptr = nullptr;
   if (graph_cuda_host_buffers()) {
