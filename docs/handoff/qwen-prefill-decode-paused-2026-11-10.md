@@ -149,3 +149,9 @@ Tested and rejected:
 Kept: `kRows2=64` in the fused cold down projection (bit-identical test passes; lane 8.65 -> 8.34 ms, decode 40.90 -> 41.18). The structural blocker remains: with the join order unchanged the ~139 us CPU tail per layer cannot hide behind ~63 us of GPU work. The next options are the shared GPU-assist cold lane (currently GLM-only; changing it would affect GLM) or a Qwen-only copy of it, or an opt-in deferred join, which changes the output and needs a teacher-forced A/B.
 
 A Qwen-only software prefetch of the next cold task's gate/up/down rows was also neutral (cold lane 8.3435 vs 8.3423 ms/token; reverted). The cold kernel is not latency-bound at the row level; the remaining cost is the quantized dot throughput plus the structural ~139 us exposure.
+
+## Qwen-only cold GPU assist: wired, not a win (2026-11-10)
+
+Wired a Qwen-only assist ring (`qwen4exp_cold_gpu_assist_slots`) through the lane's existing `prepare_gpu_assist`/`expert_planes` API without editing GLM or the shared lane. It prepared on all 48 layers. With the fused cold node active it did not engage (the fused node hides the per-expert list; CPU cold stayed 2.04 and decode 41.44). Disabling the fused cold node so the lane sees individual experts made it engage, but decode fell to **39.64** tok/s: the non-fused lane plus the per-expert H2D costs more than the fused CPU lane saves. Reverted.
+
+Current verified design at `e5f2e0e`, binary `5e18f90d`, dirty=False: prefill **1,213.07 tok/s**, decode **41.32 tok/s** (p50 23.36 ms); full-fit gate and provenance PASS. 64K profile remains 32.86 tok/s. Speedy same-box 2,142.28 / 61.39 -> **1.77x prefill, 1.49x decode**.
