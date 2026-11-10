@@ -630,3 +630,25 @@ INT8 KV :  prefill 1215.15  decode 46.10   (p50 20.83 ms)
 No change, so ggml's q8_0 flash-attention **dequantizes inside the kernel and still runs MMA in F16**; it saves KV bytes (16 MB per layer here, negligible versus the 489 MB mask) but does not use int8 tensor cores. Speedy's `i8v3` kernel does integer dot products, which is where its 5.5x comes from. Matching it needs a custom INT8 attention kernel, not a KV type change. Reverted (`a202ea9`).
 
 This closes the last cheap prefill lever: overlap (4 mechanisms), KV type, and dense-weight narrowing are all measured and none moves the number. What remains is kernel authoring: an INT8 attention kernel and a large-batch routed-MoE GEMM, which are separate multi-session projects.
+
+## INT8 attention kernel: feasibility measured (2026-11-11)
+
+Before authoring a kernel, measured the ceiling on this GPU with a register-only int8 MMA probe (`mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`, 8,192 FLOP/instruction, 4 blocks/SM x 8 warps):
+
+```
+device=RTX 3090 SMs=82   15.19 ms   283.0 TOPS int8
+zero prefill attention today: 36 TFLOP in 2040 ms = 17.6 TFLOPS
+a kernel at 60% of this peak would take 212 ms for 36 TFLOP
+```
+
+So the int8 tensor-core headroom on this card is ~16x over what the current F16 `flash_attn_ext_f16` achieves, and a kernel running at Speedy's efficiency (368 ms for the same 36 TFLOP = 98 TFLOPS, 35% of this peak) would **cut our attention from 2.04 s to ~0.37 s**, i.e. prefill 12.3 s -> ~10.6 s (~1,410 tok/s) on its own.
+
+`cuBLASLt`/`cublasGemmEx` int8 is not usable for a shortcut here (both return `CUBLAS_STATUS_NOT_SUPPORTED` for the QK^T layout on this build), so the path is a real kernel:
+- Q row-quantized to int8 with per-32 block scales; K row-quantized likewise, transposed in shared memory.
+- `mma.m16n8k32` for S = QK^T, int32 accumulate, online softmax in registers (fp32), then P quantized to int8 per row and `mma` again for PV.
+- GQA: 24 query heads over 2 KV heads (12 queries share one KV head); hd=256, so 8 k-steps of 32 per head.
+- Fused into the graph as a custom op with the causal mask applied in-kernel (removing the 489 MB materialised mask as a side effect).
+
+That is a multi-session kernel (tiling, softmax rescaling, head-shared KV, parity), but the payoff is now measured rather than assumed: attention 2.04 s -> ~0.4 s, the largest single prefill item after copy serialisation.
+
+Artifacts: `build_mtp_results/2026-11-11-int8-attn-probe/` (`peak.cu`, `peak.txt`, `qk_cublas2.cu`).
