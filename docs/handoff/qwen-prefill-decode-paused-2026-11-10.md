@@ -564,3 +564,28 @@ So ordering is not the (only) defect: the slot does not receive the expert bytes
 Next diagnostic (not yet run) is the byte dump the plan called for: after one prefill, read the ring slot with `ggml_backend_tensor_get` and compare with the host expert tensor. If the slot is zeros/garbage, the CPY wrote elsewhere; the fix is then to bind the slot as the scheduler's *input-copy destination* (so `copy_input` stages straight into the slot) rather than using a `ggml_cpy` node.
 
 All ring commits and local ggml edits are reverted; `build_provenance.py check` passes at `43cb47c`.
+
+## Speedy vs Zero prefill: kernel-level comparison (2026-11-11)
+
+Both prefill traces, top kernels by total device time:
+
+| Speedy (5.78 s kernels) | ms | calls | Zero (8.92 s kernels) | ms | calls |
+|---|---:|---:|---|---:|---:|
+| mul_mat_q | 1743 | 9,868 | mul_mat_q | **3321** | 638 |
+| Kernel2 (MoE GEMM) | 1713 | 2,408 | flash_attn_ext_f16 | **2036** | 12 |
+| prompt_attn_i8v3_kernel | **368** | 48 | k_bin_bcast | 845 | 860 |
+| gr_write_norm_rs | 327 | 376 | mm_ids_helper | 656 | 144 |
+| gdn_rec_kh | 325 | 144 | gdn_single | 398 | 36 |
+| copy16_group | 304 | 12,059 | unary_gated_op | 358 | 241 |
+| ampere_s16816gemm_bf16 | 196 | 384 | quantize_mmq_q8_1 | 290 | 638 |
+| gr_mix_r | 179 | 384 | concat_non_cont | 236 | 37 |
+| moe_combine4 | 108 | 192 | | | |
+
+Two kernel-level gaps dominate:
+
+1. **Attention: 2,036 ms vs 368 ms (5.5x).** Speedy runs `prompt_attn_i8v3_kernel` — an INT8-KV attention kernel (its `--kv int8` flag) — over 48 chunk-calls; Zero runs ggml `flash_attn_ext_f16` over 12 calls with an F16 mask. Per unit of attention work ours is also slower (≈8.8 TFLOPS effective vs ≈12+ for the INT8 path), and the materialised 489 MB F16 causal mask is read per layer. This is the single largest kernel gap, worth ~1.7 s of prefill.
+2. **MoE GEMM: 3,321 ms vs 1,743 ms (1.9x).** Zero's `mul_mat_id` over the whole 512-expert tensor with a 15.6K-token batch reaches ≈0.46 TFLOPS effective; Speedy's `Kernel2` ≈0.88 TFLOPS. Both are far from peak, but ours is half as efficient.
+
+Together with the copy overlap gap (5.2 s, measured earlier), the prefill deficit decomposes as ≈5.2 s copy serialisation + ≈1.7 s attention + ≈1.6 s MoE GEMM ≈ the 8.4 s between our 12.3 s and Speedy's 7.2 s (some overlap in the accounting).
+
+So the prefill gap is not one problem: the ring addresses the copy serialisation, but even a perfect ring leaves a kernel deficit that needs an INT8-KV prefill attention path (Speedy's `prompt_attn_i8v3` equivalent) and a better routed-MoE GEMM for large batches.
