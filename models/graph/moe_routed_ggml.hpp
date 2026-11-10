@@ -163,13 +163,14 @@ struct FfnNodes {
 // `input3` is [D, 1, n_tokens]. `clamp` > 1e-6 applies the model's SwiGLU
 // clamp: `clamp_fused` clamps gate/up before the activation, otherwise the
 // activation output is clamped.
-inline FfnNodes expert_ffn(ggml_context *ctx, const ExpertWeights &w,
-                           ggml_tensor *input3, ggml_tensor *ids,
-                           float clamp = 0.0f, bool clamp_fused = false) {
+inline FfnNodes expert_ffn_with_projection_ids(
+    ggml_context *ctx, const ExpertWeights &w, ggml_tensor *input3,
+    ggml_tensor *gate_ids, ggml_tensor *up_ids, ggml_tensor *down_ids,
+    float clamp = 0.0f, bool clamp_fused = false) {
   FfnNodes n;
   if (w.gate_up) {
     // One routed matmul for the adjacent gate+up planes, then zero-copy views.
-    n.gate_up = ggml_mul_mat_id(ctx, w.gate_up, input3, ids);
+    n.gate_up = ggml_mul_mat_id(ctx, w.gate_up, input3, gate_ids);
     const int64_t half = n.gate_up->ne[0] / 2;
     n.gate = ggml_view_3d(ctx, n.gate_up, half, n.gate_up->ne[1],
                           n.gate_up->ne[2], n.gate_up->nb[1], n.gate_up->nb[2],
@@ -178,8 +179,9 @@ inline FfnNodes expert_ffn(ggml_context *ctx, const ExpertWeights &w,
                         n.gate_up->ne[2], n.gate_up->nb[1], n.gate_up->nb[2],
                         static_cast<size_t>(half) * n.gate_up->nb[0]);
   } else {
-    n.up = ggml_mul_mat_id(ctx, w.up, input3, ids);
-    n.gate = ggml_mul_mat_id(ctx, w.gate, input3, ids);
+    n.up = ggml_mul_mat_id(ctx, w.up, input3,
+                           up_ids ? up_ids : gate_ids);
+    n.gate = ggml_mul_mat_id(ctx, w.gate, input3, gate_ids);
   }
   if (clamp > 1e-6f && clamp_fused) {
     ggml_tensor *up_c = ggml_clamp(ctx, n.up, -clamp, clamp);
@@ -190,8 +192,24 @@ inline FfnNodes expert_ffn(ggml_context *ctx, const ExpertWeights &w,
     if (clamp > 1e-6f)
       n.act = ggml_clamp(ctx, n.act, -clamp, clamp);
   }
-  n.down = ggml_mul_mat_id(ctx, w.down, n.act, ids);
+  n.down = ggml_mul_mat_id(ctx, w.down, n.act,
+                           down_ids ? down_ids : gate_ids);
   return n;
+}
+
+inline FfnNodes expert_ffn_with_down_ids(
+    ggml_context *ctx, const ExpertWeights &w, ggml_tensor *input3,
+    ggml_tensor *ids, ggml_tensor *down_ids, float clamp = 0.0f,
+    bool clamp_fused = false) {
+  return expert_ffn_with_projection_ids(ctx, w, input3, ids, ids, down_ids,
+                                        clamp, clamp_fused);
+}
+
+inline FfnNodes expert_ffn(ggml_context *ctx, const ExpertWeights &w,
+                           ggml_tensor *input3, ggml_tensor *ids,
+                           float clamp = 0.0f, bool clamp_fused = false) {
+  return expert_ffn_with_projection_ids(ctx, w, input3, ids, ids, ids, clamp,
+                                        clamp_fused);
 }
 
 // Sum over the top-k axis of `experts` ([D, topk, n_tokens]) -> [D, n_tokens].

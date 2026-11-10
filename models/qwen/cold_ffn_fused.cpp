@@ -38,7 +38,8 @@ int dot_rows(ggml_type type) {
 
 struct Context {
   int D = 0, FF = 0, topk = 0, S = 0;
-  ggml_type atype = GGML_TYPE_Q8_0;
+  ggml_type gu_atype = GGML_TYPE_Q8_0;
+  ggml_type down_atype = GGML_TYPE_Q8_0;
   int rows1 = 32;
   int gate_rows = 1, up_rows = 1, down_rows = 1;
   size_t xq_row = 0, aq_row = 0;
@@ -53,7 +54,7 @@ struct Context {
   uint64_t timing_cold_experts = 0;
   int timing_max_nth = 0;
   ggml_vec_dot_t gate_dot = nullptr, up_dot = nullptr, down_dot = nullptr;
-  ggml_from_float_t quant = nullptr;
+  ggml_from_float_t quant_gu = nullptr, quant_down = nullptr;
   std::vector<uint8_t> xq;   // [thread][S][xq_row] private copies of the quantized layer input
   std::vector<uint8_t> aq;   // [slot][aq_row] quantized activation per routed slot (shared between phases)
   alignas(64) std::atomic<int> arrived{0};
@@ -120,28 +121,36 @@ bool supported(const ggml_tensor *gate, const ggml_tensor *up,
       !down_traits->vec_dot)
     return false;
 
-  // This fused node quantizes each input row once. Require all three
-  // projection kernels to consume the same activation representation.
-  const ggml_type activation_type = gate_traits->vec_dot_type;
-  if (up_traits->vec_dot_type != activation_type ||
-      down_traits->vec_dot_type != activation_type)
+  // Gate/up both consume x, so they must share its quantization. Down consumes
+  // the SwiGLU output and may use a different activation type; Qwen Q2_0
+  // models use IQ2_S/Q8_K for gate/up and Q2_0/Q8_0 for down.
+  const ggml_type gu_atype = gate_traits->vec_dot_type;
+  const ggml_type down_atype = down_traits->vec_dot_type;
+  if (up_traits->vec_dot_type != gu_atype)
     return false;
-  const auto *activation_traits = ggml_get_type_traits_cpu(activation_type);
-  if (!activation_traits || !activation_traits->from_float)
+  const auto *gu_activation_traits = ggml_get_type_traits_cpu(gu_atype);
+  const auto *down_activation_traits = ggml_get_type_traits_cpu(down_atype);
+  if (!gu_activation_traits || !gu_activation_traits->from_float ||
+      !down_activation_traits || !down_activation_traits->from_float)
     return false;
 
-  const int activation_block = ggml_blck_size(activation_type);
-  if (activation_block <= 0 || D % activation_block != 0 ||
-      FF % activation_block != 0 || D % ggml_blck_size(gate->type) != 0 ||
+  const int gu_activation_block = ggml_blck_size(gu_atype);
+  const int down_activation_block = ggml_blck_size(down_atype);
+  if (gu_activation_block <= 0 || down_activation_block <= 0 ||
+      D % gu_activation_block != 0 || FF % down_activation_block != 0 ||
+      D % ggml_blck_size(gate->type) != 0 ||
       D % ggml_blck_size(up->type) != 0 ||
       FF % ggml_blck_size(down->type) != 0)
     return false;
 
-  const int rows1 = std::max(32, activation_block);
+  // Gate/up output rows are chunked by the down-input quantizer's block size.
+  // The GGML types in this path use 1- or 4-row dot kernels, which divide 32.
+  const int rows1 = std::max(32, down_activation_block);
   const int gate_rows = dot_rows(gate->type);
   const int up_rows = dot_rows(up->type);
   const int down_rows = dot_rows(down->type);
   return rows1 <= kMaxRows1 && FF % rows1 == 0 &&
+         rows1 % down_activation_block == 0 &&
          rows1 % gate_rows == 0 && rows1 % up_rows == 0 &&
          kRows2 % down_rows == 0;
 }
@@ -204,8 +213,8 @@ void run(ggml_tensor *dst, int ith, int nth, void *userdata) {
       if (slot_expert[j] >= 0) token_cold[j / topk] = true;
     for (int t = 0; t < S; ++t)
       if (token_cold[t])
-        c.quant(reinterpret_cast<const float *>(static_cast<const char *>(x->data) + t * x->nb[2]),
-                xq + static_cast<size_t>(t) * c.xq_row, D);
+        c.quant_gu(reinterpret_cast<const float *>(static_cast<const char *>(x->data) + t * x->nb[2]),
+                   xq + static_cast<size_t>(t) * c.xq_row, D);
 
     // ---- phase 1: gate/up -> SwiGLU -> quantized activation blocks ----
     const int chunks1 = FF / c.rows1;
@@ -228,7 +237,10 @@ void run(ggml_tensor *dst, int ith, int nth, void *userdata) {
                    c.up_rows);
         }
         ggml_vec_swiglu_f32(c.rows1, act, g, uu);
-        c.quant(act, c.aq.data() + static_cast<size_t>(j) * c.aq_row + (r0 / c.rows1) * ggml_type_size(c.atype), c.rows1);
+        c.quant_down(act,
+                     c.aq.data() + static_cast<size_t>(j) * c.aq_row +
+                         (r0 / c.rows1) * ggml_type_size(c.down_atype),
+                     c.rows1);
       }
     }
   }
@@ -281,18 +293,20 @@ ggml_tensor *build(ggml_context *ctx, std::shared_ptr<Context> &owner, ggml_tens
   const auto *gate_traits = ggml_get_type_traits_cpu(gate->type);
   const auto *up_traits = ggml_get_type_traits_cpu(up->type);
   const auto *down_traits = ggml_get_type_traits_cpu(down->type);
-  c->atype = gate_traits->vec_dot_type;
-  c->rows1 = std::max(32, static_cast<int>(ggml_blck_size(c->atype)));
+  c->gu_atype = gate_traits->vec_dot_type;
+  c->down_atype = down_traits->vec_dot_type;
+  c->rows1 = std::max(32, static_cast<int>(ggml_blck_size(c->down_atype)));
   c->gate_rows = dot_rows(gate->type);
   c->up_rows = dot_rows(up->type);
   c->down_rows = dot_rows(down->type);
   c->gate_dot = gate_traits->vec_dot;
   c->up_dot = up_traits->vec_dot;
   c->down_dot = down_traits->vec_dot;
-  c->quant = ggml_get_type_traits_cpu(c->atype)->from_float;
-  if (!c->quant || c->rows1 > kMaxRows1) return nullptr;
-  c->xq_row = ggml_row_size(c->atype, D);
-  c->aq_row = ggml_row_size(c->atype, FF);
+  c->quant_gu = ggml_get_type_traits_cpu(c->gu_atype)->from_float;
+  c->quant_down = ggml_get_type_traits_cpu(c->down_atype)->from_float;
+  if (!c->quant_gu || !c->quant_down || c->rows1 > kMaxRows1) return nullptr;
+  c->xq_row = ggml_row_size(c->gu_atype, D);
+  c->aq_row = ggml_row_size(c->down_atype, FF);
   const int threads = std::clamp(max_threads, 1, kMaxThreads);
   c->threads = threads;
   c->xq.assign(static_cast<size_t>(threads) * S * c->xq_row, 0);

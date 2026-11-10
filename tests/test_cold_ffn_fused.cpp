@@ -288,6 +288,8 @@ int main(int argc, char **argv) {
        GGML_TYPE_IQ4_XS, 512, 256, false},
       {"iq2_s-iq2_s-iq2_s", GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_S,
        GGML_TYPE_IQ2_S, 512, 256, false},
+      {"qwen38-iq2_s-iq2_s-q2_0", GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_S,
+       GGML_TYPE_Q2_0, 2560, 640, false, 24, 10},
   };
   int failures = 0;
   bool selected = false;

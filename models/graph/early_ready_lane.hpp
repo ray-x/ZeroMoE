@@ -35,6 +35,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 extern "C" int ggml_backend_sched_early_cpu_supported() __attribute__((weak));
@@ -73,6 +74,11 @@ inline void log_moe_route_trace_record(int layer, const int32_t *ids, int count)
 }
 
 struct EarlyReadyLane {
+  using CpuColdGraphBuilder = std::function<ggml_tensor *(
+      ggml_context *, ggml_tensor *, ggml_tensor *, ggml_tensor *,
+      ggml_tensor *, ggml_tensor *, const moe_routed::ExpertWeights &,
+      std::shared_ptr<void> &)>;
+
   static constexpr uint64_t kMagic = 0x514541524c593133ull;
   uint64_t magic = kMagic;
   ggml_context *ctx = nullptr;
@@ -128,6 +134,8 @@ struct EarlyReadyLane {
                                  // distinct from `completed`, which marks run() finished (§3.8)
   bool skip_all_hot = false;
   bool async_output_copy = false;
+  // Optional adapter-owned fused CPU operator and its scratch lifetime.
+  std::shared_ptr<void> cpu_cold_graph_owner;
   // Launch-ahead gate (docs/design/qwen-launch-hiding.md): a 32-bit counter in mapped pinned memory. gate_next() makes the producer
   // stream wait for counter >= token before the following GPU split's graph runs; run() releases it with a stream-ordered write
   // after the cold result copy, so that split can be launched before the lane runs.
@@ -173,12 +181,14 @@ struct EarlyReadyLane {
   // Separate gate/up/down expert tensors (Qwen4Exp).
   bool prepare(ggml_backend_t backend, int dev, int dim, int topk,
                ggml_tensor *gate, ggml_tensor *up, ggml_tensor *down,
-               ggml_tensor *remap, ggml_tensor *mask, int ntok = 1) {
+               ggml_tensor *remap, ggml_tensor *mask, int ntok = 1,
+               CpuColdGraphBuilder cold_builder = {}) {
     moe_routed::ExpertWeights w;
     w.gate = gate;
     w.up = up;
     w.down = down;
-    return prepare(backend, dev, dim, topk, w, remap, mask, ntok);
+    return prepare(backend, dev, dim, topk, w, remap, mask, ntok,
+                   std::move(cold_builder));
   }
 
   // The host route tables (cpu_remap/cpu_mask, shared with the owner) changed between graph runs
@@ -238,7 +248,10 @@ struct EarlyReadyLane {
 
   bool prepare(ggml_backend_t backend, int dev, int dim, int topk,
                const moe_routed::ExpertWeights &w,
-               ggml_tensor *remap, ggml_tensor *mask, int ntok = 1) {
+               ggml_tensor *remap, ggml_tensor *mask, int ntok = 1,
+               CpuColdGraphBuilder cold_builder = {}) {
+    const bool fused_builder_requested = static_cast<bool>(cold_builder);
+    bool fused_builder_used = false;
     n_tok = ntok < 1 ? 1 : ntok;
     ggml_tensor *gate = w.gate_up ? w.gate_up : w.gate;
     ggml_tensor *up = w.gate_up ? nullptr : w.up;
@@ -273,12 +286,22 @@ struct EarlyReadyLane {
       cold_mask[e] = static_cast<const float *>(mask->data)[e] != 0.0f;
     // Conservative admission for metadata, pins and small FFN intermediates.
     const size_t reserve = 2 * 1024 * 1024;
-    if (!MemoryGuard::try_reserve_host_bytes(reserve)) return false;
+    if (!MemoryGuard::try_reserve_host_bytes(reserve)) {
+      LOG_ERROR("[EARLY-READY-PREPARE] layer=%d failed host reservation; "
+                "fused_builder=%d\n", trace_layer,
+                fused_builder_requested ? 1 : 0);
+      return false;
+    }
     reservation = reserve;
     const size_t meta = 256 * ggml_tensor_overhead() +
                         ggml_graph_overhead_custom(256, false);
     ctx = ggml_init({meta, nullptr, true});
-    if (!ctx) return false;
+    if (!ctx) {
+      LOG_ERROR("[EARLY-READY-PREPARE] layer=%d failed private context; "
+                "fused_builder=%d\n", trace_layer,
+                fused_builder_requested ? 1 : 0);
+      return false;
+    }
     const auto align = [](size_t n) { return (n + 63) & ~size_t(63); };
     const size_t rows = static_cast<size_t>(k) * n_tok;
     const size_t id_off = align(static_cast<size_t>(d) * n_tok * sizeof(float));
@@ -290,7 +313,12 @@ struct EarlyReadyLane {
     if (pinned.allocate(pin_bytes, device) != cudaSuccess ||
         ready.create(cudaEventDisableTiming | cudaEventBlockingSync, device) !=
             cudaSuccess)
-      return false;
+      {
+        LOG_ERROR("[EARLY-READY-PREPARE] layer=%d failed pinned buffers; "
+                  "fused_builder=%d\n", trace_layer,
+                  fused_builder_requested ? 1 : 0);
+        return false;
+      }
     std::memset(pinned.get(), 0, pin_bytes);
     auto *base = pinned.get();
     input = reinterpret_cast<float *>(base);
@@ -305,14 +333,6 @@ struct EarlyReadyLane {
     x->data = input; x->buffer = pinned_buffer;
     route->data = ids; route->buffer = pinned_buffer;
     prob->data = weights; prob->buffer = pinned_buffer;
-    // The route tables are [1, n_experts, 1]: ggml_get_rows wants one index per
-    // element, so look up the flattened ids and restore the [k, n_tok] layout.
-    auto *route_flat = n_tok == 1 ? route : ggml_reshape_1d(ctx, route, static_cast<int64_t>(k) * n_tok);
-    auto *cold_ids = ggml_reshape_2d(ctx,
-        ggml_get_rows(ctx, alias(ctx, remap), route_flat), k, n_tok);
-    auto *cold_mask_rows = ggml_get_rows(ctx, alias(ctx, mask), route_flat);
-    auto *cold_weights = ggml_mul(ctx, prob,
-        n_tok == 1 ? cold_mask_rows : ggml_reshape_3d(ctx, cold_mask_rows, 1, k, n_tok));
     moe_routed::ExpertWeights private_w;
     if (w.gate_up) {
       private_w.gate_up = alias(ctx, w.gate_up);
@@ -321,16 +341,46 @@ struct EarlyReadyLane {
       private_w.up = alias(ctx, w.up);
     }
     private_w.down = alias(ctx, down);
-    const moe_routed::FfnNodes ffn =
-        moe_routed::expert_ffn(ctx, private_w, x, cold_ids, swiglu_clamp,
-                                swiglu_clamp_fused);
-    output = ggml_mul(ctx, ffn.down, cold_weights);
+    if (cold_builder) {
+      std::shared_ptr<void> owner;
+      output = cold_builder(ctx, x, route, prob, alias(ctx, remap),
+                            alias(ctx, mask), private_w, owner);
+      fused_builder_used = output != nullptr;
+      if (output)
+        cpu_cold_graph_owner = std::move(owner);
+    }
+    if (!output) {
+      // The route tables are [1, n_experts, 1]: ggml_get_rows wants one index
+      // per element, so look up flattened ids and restore [k, n_tok].
+      auto *route_flat = n_tok == 1 ? route : ggml_reshape_1d(ctx, route, static_cast<int64_t>(k) * n_tok);
+      auto *cold_ids = ggml_reshape_2d(
+          ctx, ggml_get_rows(ctx, alias(ctx, remap), route_flat), k, n_tok);
+      auto *cold_mask_rows = ggml_get_rows(ctx, alias(ctx, mask), route_flat);
+      auto *cold_weights = ggml_mul(
+          ctx, prob, n_tok == 1 ? cold_mask_rows
+                                : ggml_reshape_3d(ctx, cold_mask_rows, 1, k, n_tok));
+      const moe_routed::FfnNodes ffn =
+          moe_routed::expert_ffn(ctx, private_w, x, cold_ids, swiglu_clamp,
+                                 swiglu_clamp_fused);
+      output = ggml_mul(ctx, ffn.down, cold_weights);
+    }
     output->data = base + out_off; output->buffer = pinned_buffer;
     graph = ggml_new_graph_custom(ctx, 256, false);
     ggml_build_forward_expand(graph, output);
     scratch = ggml_backend_alloc_ctx_tensors(ctx, cpu);
-    return scratch && meta + pin_bytes + ggml_backend_buffer_get_size(scratch)
-                                     <= reservation;
+    const size_t scratch_bytes =
+        scratch ? ggml_backend_buffer_get_size(scratch) : 0;
+    const bool prepared =
+        (scratch || fused_builder_used) &&
+        meta + pin_bytes + scratch_bytes <= reservation;
+    if (!prepared)
+      LOG_ERROR("[EARLY-READY-PREPARE] layer=%d fused_requested=%d "
+                "fused_used=%d scratch=%zu metadata=%zu pinned=%zu "
+                "reserved=%zu\n",
+                trace_layer, fused_builder_requested ? 1 : 0,
+                fused_builder_used ? 1 : 0, scratch_bytes, meta, pin_bytes,
+                reservation);
+    return prepared;
   }
 
   // Builds the private GPU graph for up to shared->slots cold experts. Separate gate/up/down tensors only.
