@@ -589,3 +589,31 @@ Two kernel-level gaps dominate:
 Together with the copy overlap gap (5.2 s, measured earlier), the prefill deficit decomposes as ≈5.2 s copy serialisation + ≈1.7 s attention + ≈1.6 s MoE GEMM ≈ the 8.4 s between our 12.3 s and Speedy's 7.2 s (some overlap in the accounting).
 
 So the prefill gap is not one problem: the ring addresses the copy serialisation, but even a perfect ring leaves a kernel deficit that needs an INT8-KV prefill attention path (Speedy's `prompt_attn_i8v3` equivalent) and a better routed-MoE GEMM for large batches.
+
+## Ring via the copy callback: runs, but collapses prefill and breaks decode VRAM (2026-11-11)
+
+Fourth mechanism attempted, per the plan: attach `ggml_backend_sched_set_copy_callback` for the Qwen prefill, stage each host expert into a two-slot per-type device ring on a second CUDA backend, repoint the consuming `MUL_MAT_ID` nodes at the slot, make the compute stream wait on the copy event, and make the ring stream wait on the compute event recorded at the previous callback (reverse-hazard guard). Because a prefill graph runs once per prompt, CUDA graphs were disabled (`GGML_CUDA_DISABLE_GRAPHS=1`, local experiment patch) so the callback re-issues the copy per layer at execution time.
+
+It attaches and runs:
+
+```
+[GGML-QWEN-FULL] prefill expert ring callback attached (2-slot per type)
+```
+
+but the result is not usable:
+
+```
+prefill 14.29 tok/s          (baseline ~1210)
+[ERROR] refusing graph allocator reserve: device 0 free=0.47 GiB < 1.00 GiB safety floor
+        (device expert arena + dense arena already committed 14.91 GiB) -- falling back
+[ERROR] [GGML-QWEN-FULL-DECODE] graph construction failed
+```
+
+Two independent problems:
+
+1. **Prefill collapses by ~85x** (14.29 tok/s). With graphs disabled the whole 6,500-node graph is launched node-by-node, and every layer now also crosses the callback with two event waits, so host submission dominates. Whatever the exact split between "graphs off" and "callback overhead", the mechanism as written is far slower than the 5.2 s it was meant to hide.
+2. **The ring consumes the decode budget.** The scheduler still allocates the copy buffers the callback bypasses, and the 12 ring slots (~3.5 GB) are added on top, leaving 0.47 GiB free when the decode graph is built — so the request cannot continue.
+
+Reverted (`46f3e27`); `build_provenance.py check` passes and the default path measures 1216.94 tok/s prefill / 46.14 decode / p50 20.84 ms with the full-fit gate.
+
+This is the fourth distinct prefill-overlap mechanism to fail, each for a different reason: scheduler copy counts (VRAM), layer-range chunking (logits change), cpy-node ring (NaN), callback ring (throughput collapse + VRAM). The common cause is that ggml's scheduler owns the copy buffer allocation and the stream assignment, and every bypass either gives up the pipeline, adds memory, or loses the copy.
