@@ -147,3 +147,5 @@ Tested and rejected:
 - **Thread sweep 6/8/10/12**: 34.60 / 35.56 / 38.68 / 38.95 tok/s; 10-12 best.
 
 Kept: `kRows2=64` in the fused cold down projection (bit-identical test passes; lane 8.65 -> 8.34 ms, decode 40.90 -> 41.18). The structural blocker remains: with the join order unchanged the ~139 us CPU tail per layer cannot hide behind ~63 us of GPU work. The next options are the shared GPU-assist cold lane (currently GLM-only; changing it would affect GLM) or a Qwen-only copy of it, or an opt-in deferred join, which changes the output and needs a teacher-forced A/B.
+
+A Qwen-only software prefetch of the next cold task's gate/up/down rows was also neutral (cold lane 8.3435 vs 8.3423 ms/token; reverted). The cold kernel is not latency-bound at the row level; the remaining cost is the quantized dot throughput plus the structural ~139 us exposure.
