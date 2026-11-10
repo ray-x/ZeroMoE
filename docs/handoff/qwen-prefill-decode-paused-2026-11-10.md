@@ -306,3 +306,32 @@ The inter-layer gap is only 26 us, so the earlier nsys-derived "~200 us per laye
 The two actionable components are therefore (a) the dense pre-fork itself — 9.93 ms/token, where the dense arena is 3.74 GiB of BF16 weights, i.e. ~4.0 ms/token of unavoidable reads at 936 GB/s, so the S=1 matvec kernels run at roughly half the bandwidth floor — and (b) the 3.8 ms token boundary (LM head matvec plus logits transfer).
 
 Diagnostic overhead: 46.03 vs 46.29 tok/s baseline (2 clock reads per layer, ~0.6%, inside run noise).
+
+## Prefill profile: 5.2 s of expert upload against 8.9 s of kernels (2026-11-11)
+
+First prefill-side profile of the session (`2026-11-11-qwen38-prefill-profile/`, nsys, 8 decode tokens but a 12.5 s prefill window; prefill 1190.92 tok/s under profiling).
+
+```
+prefill window: kernels=4159  busy=8917 ms  span=12318 ms  duty=72.4%
+H2D  38381 copies   62.25 GB   5238 ms
+D2H     86 copies    0.66 GB     61 ms
+D2D    174 copies   15.65 GB     37 ms
+```
+
+Top kernels by time:
+
+| kernel | time | instances | note |
+|---|---:|---:|---|
+| flash_attn_ext_f16 | 2.04 s | 12 | 169 ms per full-attention layer |
+| mul_mat_q (Q2_0/Q4/Q6/Q8 groups) | ~3.0 s | ~470 | MoE + dense MMQ |
+| mm_ids_helper<10> | 0.66 s | 144 | MoE expert-id sort, 4.55 ms per layer |
+| k_bin_bcast add/mul | 0.75 s | 6,587 | routing weight application |
+| gdn_single | 0.40 s | 36 | GDN scan |
+| concat_non_cont | 0.24 s | 37 | 6.4 ms each |
+| quantize_mmq_q8_1 | 0.20 s | 506 | |
+
+The H2D sizes are expert planes (0.525 / 0.461 / 0.422 MB × 14.7k / 9.9k / 9.8k copies); 62 GB is roughly one full pass of the 48-layer expert set (~41 GB at Q2_0) plus dense weights and activations, so the upload is near the PCIe floor and cannot be reduced by copying the same bytes better. Prefill is upload-bound: 5.2 s of copy against 8.9 s of kernels at 72 % duty means roughly 3.4 s of the 12.3 s is idle. Speedy's 7.3 s for the same work implies its uploads run concurrently with compute, so the prefill lever is overlap (double-buffered expert staging), not fewer bytes.
+
+### Dense S=1 pre-fork inspection (decode)
+
+Each layer already issues one matvec per projection (`qkv`, `z`, `alpha`, `beta`, `out` for GDN layers; `q`, `k`, `v`, `o` for full-attention layers), so fusing them only removes launch overhead (~5 us x ~70 launches = ~0.35 ms/token) while the bytes read stay the same. The 9.93 ms dense pre-fork is a byte-volume problem (3.74 GiB of BF16 dense weights); reducing it means a narrower dense weight format, not fewer launches.
