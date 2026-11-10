@@ -617,3 +617,16 @@ Two independent problems:
 Reverted (`46f3e27`); `build_provenance.py check` passes and the default path measures 1216.94 tok/s prefill / 46.14 decode / p50 20.84 ms with the full-fit gate.
 
 This is the fourth distinct prefill-overlap mechanism to fail, each for a different reason: scheduler copy counts (VRAM), layer-range chunking (logits change), cpy-node ring (NaN), callback ring (throughput collapse + VRAM). The common cause is that ggml's scheduler owns the copy buffer allocation and the stream assignment, and every bypass either gives up the pipeline, adds memory, or loses the copy.
+
+## INT8-KV prefill attention via ggml's q8_0 template: neutral (2026-11-11)
+
+Speedy's attention (368 ms) is `prompt_attn_i8v3_kernel` with `--kv int8`. This ggml build already has `GGML_CUDA_FA_QUANTS=q4_0-q4_0;q8_0-q8_0;f16-f16;bf16-bf16`, so the INT8-KV template exists. Tested it by casting the prefill K/V to `GGML_TYPE_Q8_0` instead of F16 (`ZEROMOE_QWEN4EXP_INT8_KV_PREFILL`), which selects the q8_0-q8_0 flash-attention kernel with Q left F32.
+
+```
+baseline:  prefill 1216.94  decode 46.14
+INT8 KV :  prefill 1215.15  decode 46.10   (p50 20.83 ms)
+```
+
+No change, so ggml's q8_0 flash-attention **dequantizes inside the kernel and still runs MMA in F16**; it saves KV bytes (16 MB per layer here, negligible versus the 489 MB mask) but does not use int8 tensor cores. Speedy's `i8v3` kernel does integer dot products, which is where its 5.5x comes from. Matching it needs a custom INT8 attention kernel, not a KV type change. Reverted (`a202ea9`).
+
+This closes the last cheap prefill lever: overlap (4 mechanisms), KV type, and dense-weight narrowing are all measured and none moves the number. What remains is kernel authoring: an INT8 attention kernel and a large-batch routed-MoE GEMM, which are separate multi-session projects.
