@@ -1358,3 +1358,11 @@ At 65,536 context, K requested 12,000 becomes 10,356 (14.64 GiB selected): requi
 Qwen4Exp reports `graph_only` while full-graph decode is enabled. An insufficient plan now fails startup with a concrete reason instead of authorizing a layered fallback whose caches are not configured; that fallback previously aborted with a CUDA OOM. The teacher-forced mismatch against llama.cpp remains unresolved (51.796938% routed-ID agreement in the last full comparison). The next correctness step is a matched CUDA llama.cpp reference on the same GGML base and GPU, to separate kernel rounding from graph-order differences.
 
 Artifacts: `build_mtp_results/2026-11-10-qwen38-memory-plan-hotset/`, `2026-11-10-qwen38-fullfit-16k-context/`, `2026-11-10-qwen38-auto-k/`.
+
+### Matched CUDA llama.cpp boundary check (2026-11-10)
+
+Built llama.cpp from the same source revision `8baabd53` with CUDA (arch 86, matching MMQ/cuBLAS options) and compared it with ZeroMoE CUDA on the 64-token teacher-forced prompt. A tensor-placement override plus `GGML_SCHED_DEBUG=2` confirmed layers 0-9 ran on CUDA0 and layers 10+ on CPU.
+
+Layer 0 is bit-identical at all 13 checked stages: hidden, QKV, z, alpha/beta/decay, convolution, q/k norm, core/gated output and output projection all report `max_abs=0`, `rel_rms=0`. The first divergence is layer 1: hidden rel_rms 0.000648, route IDs 640/640, weight rel_rms 0.000440. By layer 9 hidden rel_rms is 0.0429 and route IDs are 532/640.
+
+The earlier 51.796938% route agreement was a CUDA-vs-CPU comparison, so it is not same-backend parity evidence. It remains a real drift number, but layer 0 is not a suspect and the first boundary to trace is now layer 1 (PLE). Artifacts: `build_mtp_results/2026-11-10-qwen38-cuda-reference-boundary/`.

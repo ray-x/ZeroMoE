@@ -65,3 +65,11 @@ Commits: `ab48d89` (Q2_0 MMQ capability), `7b46117` (GDN snapshot lifetime and r
 The decode builder also re-admits the selection against live free VRAM before allocating a fresh split arena, so a lower free figure trims the tail instead of failing the build. Qwen4Exp reports `graph_only` while full-graph decode is enabled: an insufficient plan now fails startup with a reason instead of authorizing a layered path whose caches are not set up (that path previously aborted with a CUDA OOM).
 
 Artifacts: `build_mtp_results/2026-11-10-qwen38-memory-plan-hotset/` (64K, gate PASS), `2026-11-10-qwen38-fullfit-16k-context/` (16K, gate PASS), `2026-11-10-qwen38-auto-k/` (auto K). The earlier `2026-11-10-qwen38-memory-plan-fits/` used a floor-only hot-set reservation and is superseded. Correctness against llama.cpp remains unresolved; the next comparison should use a matched CUDA llama.cpp reference before chasing the CPU-reference divergence.
+
+## Matched CUDA reference (2026-11-10)
+
+Built llama.cpp at the same GGML base `8baabd53` with CUDA (arch 86, same MMQ/cuBLAS options) and compared ZeroMoE CUDA against it on the 64-token teacher-forced prompt. Layers 0-9 were placed on CUDA in the reference and verified by the scheduler; layers 10+ stayed CPU.
+
+Layer 0 is **bit-identical** at all 13 checked stages (GDN input, QKV, z, alpha/beta/decay, conv, q/k norm, core/gated output, output projection): `max_abs=0`, `rel_rms=0`. The first divergence is at **layer 1** (the PLE layer): hidden rel_rms 0.000648, route IDs 640/640, weight rel_rms 0.000440. Drift then grows through layer 9 (hidden 0.0429, route IDs 532/640).
+
+This re-frames the earlier 51.8% route agreement: it compared CUDA against a CPU reference, not the same backend. It does not prove whole-model correctness, but it removes layer 0 as a suspect and moves the first boundary to layer 1. Artifacts: `build_mtp_results/2026-11-10-qwen38-cuda-reference-boundary/`.
