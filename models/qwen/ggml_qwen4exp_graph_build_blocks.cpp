@@ -8,6 +8,7 @@
 #include "full_graph_boundary_probe.hpp"
 
 #include <cstdlib>
+#include <map>
 
 #if defined(ZEROMOE_USE_GGML_CUDA)
 #include "qwen4exp_graph_ops.hpp"
@@ -429,6 +430,59 @@ ggml_tensor *build_full_attention(FullGraph &g, ggml_context *ctx,
 // device-resident cache with one set_rows node.  The graph therefore carries
 // the cache update, attention, and output projection in the same scheduler
 // submission; no host K/V readback is needed between tokens.
+namespace {
+// One device tensor holding the [q|k|v] weight rows back to back, so the decode
+// layer issues a single matvec instead of three. Cached per layer: the graph is
+// rebuilt per prompt shape and the copy must not repeat.
+struct FusedQkv {
+  ggml_backend_buffer_t buffer = nullptr;
+  ggml_tensor *host_tensor = nullptr;  // metadata only (bound on use)
+  void *data = nullptr;
+  int64_t rows_q = 0, rows_k = 0, cols = 0;
+};
+FusedQkv *fused_qkv_get(FullGraph &g, int layer, ggml_tensor *w_q,
+                        ggml_tensor *w_k, ggml_tensor *w_v) {
+  static std::map<int, FusedQkv> cache;
+  auto it = cache.find(layer);
+  if (it != cache.end())
+    return it->second.data ? &it->second : nullptr;
+  FusedQkv f;
+  if (!w_q || !w_k || !w_v || !w_q->data || !w_k->data || !w_v->data)
+    return nullptr;
+  if (w_q->type != w_k->type || w_q->type != w_v->type)
+    return nullptr;
+  if (w_q->ne[1] < 1 || w_k->ne[1] != w_v->ne[1] || w_k->ne[0] != w_q->ne[0])
+    return nullptr;
+  const size_t bytes_q = ggml_nbytes(w_q), bytes_k = ggml_nbytes(w_k),
+               bytes_v = ggml_nbytes(w_v);
+  const size_t total = bytes_q + bytes_k + bytes_v;
+  f.buffer = ggml_backend_alloc_buffer(g.cuda, total + 4096);
+  if (!f.buffer)
+    return nullptr;
+  auto *base = static_cast<uint8_t *>(ggml_backend_buffer_get_base(f.buffer));
+  cudaError_t err = cudaMemcpyAsync(base, w_q->data, bytes_q,
+                                    cudaMemcpyDeviceToDevice, nullptr);
+  if (err == cudaSuccess)
+    err = cudaMemcpyAsync(base + bytes_q, w_k->data, bytes_k,
+                          cudaMemcpyDeviceToDevice, nullptr);
+  if (err == cudaSuccess)
+    err = cudaMemcpyAsync(base + bytes_q + bytes_k, w_v->data, bytes_v,
+                          cudaMemcpyDeviceToDevice, nullptr);
+  if (err == cudaSuccess)
+    err = cudaDeviceSynchronize();
+  if (err != cudaSuccess) {
+    ggml_backend_buffer_free(f.buffer);
+    return nullptr;
+  }
+  f.data = base;
+  f.rows_q = w_q->ne[1];
+  f.rows_k = w_k->ne[1];
+  f.cols = w_q->ne[0];
+  cache.emplace(layer, f);
+  return &cache[layer];
+}
+} // namespace
+
 ggml_tensor *build_full_attention_decode(
     FullGraph &g, ggml_context *ctx, ggml_tensor *cur, int layer,
     ggml_tensor *w_q, ggml_tensor *w_k, ggml_tensor *w_v, ggml_tensor *w_qn,
@@ -465,10 +519,27 @@ ggml_tensor *build_full_attention_decode(
     ggml_build_forward_expand(g.graph, value);
     g.gdn_probe_taps.emplace_back(layer, label, value);
   };
+  ggml_tensor *w_qkv = nullptr;
+  int qkv_q_rows = 0, qkv_k_rows = 0;
+  if (zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_FUSE_QKV") != nullptr) {
+    if (auto *f = fused_qkv_get(g, layer, w_q, w_k, w_v)) {
+      w_qkv = ggml_new_tensor_2d(ctx, w_q->type, f->cols,
+                                 f->rows_q + 2 * f->rows_k);
+      if (w_qkv &&
+          ggml_backend_tensor_alloc(f->buffer, w_qkv, f->data) ==
+              GGML_STATUS_SUCCESS) {
+        ggml_set_name(w_qkv, ("qwen_fused_qkv_l" + std::to_string(layer)).c_str());
+        qkv_q_rows = static_cast<int>(f->rows_q);
+        qkv_k_rows = static_cast<int>(f->rows_k);
+      } else {
+        w_qkv = nullptr;
+      }
+    }
+  }
   return qwen4exp_ops::attention_decode(
       attention, ctx, cur, w_q, w_k, w_v, w_qn, w_kn, w_o, k_storage,
       v_storage, g.positions, g.decode_indices, g.attn_mask, nullptr, diag,
-      g.S);
+      g.S, w_qkv, qkv_q_rows, qkv_k_rows);
 }
 
 bool prepare_ple_embedding(FullGraph &g, std::vector<float> &embedding, int S,
