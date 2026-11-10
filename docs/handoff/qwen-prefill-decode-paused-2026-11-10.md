@@ -362,3 +362,20 @@ So prefill cannot be moved by configuration; it needs either an engine-managed d
 | full-graph prefill expert ring (double-buffered, separate copy stream) | prefill 12.3 s -> ~9 s | +25-35% prefill | graph/pipeline redesign, multi-session |
 | narrower dense weights for decode (BF16 -> Q8) | dense pre-fork 9.9 -> ~6 ms/token | +15-20% decode | dual-format dense arena, parity A/B |
 | MTP with a draft that does not cost 3 GiB of hot set | decode 21.0 -> ~17 ms/token | +20% decode | draft budget rework |
+
+## Prefill copy/compute overlap: scheduler double-buffering does not fit (2026-11-11)
+
+Tested the scheduler's own overlap path with an explicit copy count (`GGML_SCHED_N_COPIES` in the local ggml tree, `ZEROMOE_QWEN4EXP_PREFILL_PARALLEL` in the engine, commit `d74aefe`):
+
+```
+copies=4: graph construction declined at S=15639/7816/3904/1952
+copies=2: sched_alloc_graph failed: S=15639 copies=2 free=19.34/23.61 GiB
+          sched_alloc_graph failed: S=7816  copies=2 free=19.34/23.61 GiB
+          sched_alloc_graph failed: S=1952  copies=2 free=19.34/23.61 GiB
+```
+
+The decode expert arena is already released **whole** before prefill (`arena_released_whole:1` in the request stats), so the "free the hot set" premise is not the constraint: 19.34 GiB is free at prefill time and the two-copy graph still needs more, and the shortfall is S-independent (it fails even at 1,952 tokens), i.e. it is the duplicated expert input set, not activation buffers.
+
+So on this 24 GB card the scheduler cannot overlap prefill copies with compute at any copy count. The remaining mechanism is the engine-managed per-layer ring (2 x one layer's expert tensors, ~1.6 GiB) with copies issued on a side stream, which requires submitting the prefill as per-layer/per-chunk graphs (the layer-range facility exists for this) — a graph-pipeline redesign, not a scheduler setting.
+
+Artifacts: `2026-11-11-qwen38-prefill-parallel/`, `2026-11-11-qwen38-prefill-parallel2/`; diagnostic retained in `9decbf0` (logs free VRAM when `sched_alloc_graph` fails).
