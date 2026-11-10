@@ -219,3 +219,33 @@ All 64 raw-logits hashes are identical, so the F16 cache is bit-exact for this w
 - **Qwen4Exp MTP draft head**: keeps its own separate F32 KV inside the 3 GiB draft budget; left unchanged (MTP was off in these runs).
 
 So the lever is specific to the Qwen4Exp trunk decode builder. The recommendation for any new full-graph adapter is to store the decode KV in the dtype flash-attention consumes (F16) instead of a wider cache that is cast per token.
+
+### Follow-ups after the F16 KV change
+
+Two experiments were run on the same clean HEAD `dcbfb6a`:
+
+- **MTP with F16 KV** (`2026-11-10-qwen38-mtp-f16kv/`): the draft head's 3 GiB reserve leaves only 10.45 GiB for experts (10,107 selected, 2,569 evicted), so decode is **44.48** tok/s vs 46.21 without MTP. The per-layer cost is amortised over the verify window, but the smaller hot set costs more than it saves. Keep MTP off for this workload.
+- **Oversubscribed hot request** (`2026-11-10-qwen38-hotset-14000/`, `global_top_k = 14500`): admission trims to the exact budget (12,393 resident vs 12,000), decode **46.32** tok/s — inside run-to-run noise of 46.21. The hot set already fills the budget at `top_k = 12000`, so there is no free coverage left.
+
+### Why the per-layer serialization is structural
+
+The cold node costs 6.07 ms/token (0.135 ms x 45 layers) and the GPU is busy only ~11.4 ms/token, yet the token takes ~21.6 ms. The two cannot overlap in the current executor:
+
+- The lane is a `GGML_OP_MAP_CUSTOM1` CPU node, computed inline by the scheduler on the host thread, and it waits on a CUDA event recorded where the marker sits in the stream.
+- `build_moe` already emits the hot branch before the marker, so the ready event lands after the hot work and the lane waits for it: `hot -> lane -> merge`, each step serial.
+- `early_ready_prelaunch` (ggml patch 0004) launches the split *after* the lane before the lane runs, but that split is the merge, which depends on the lane's output, so the gate makes it wait. Measured earlier as neutral for the same reason.
+- Moving the marker before the hot branch does not help either: the host still computes the lane inline, so the two orders both cost `lane + hot`.
+
+Overlapping them needs hot work on a different CUDA stream from the merge, so the host can submit hot while a worker runs the lane and the merge alone waits on the lane's gate. That is a scheduler/stream redesign, not a marker reorder, and it must keep the same-layer join and the same arithmetic. It is the next decode lever; everything short of it (cold assist, pinned copies, deferred join, prelaunch, hot-set size) has now been measured as neutral or negative.
+
+
+### Final verification set (docs HEAD, rebuilt binary)
+
+Re-measured after the docs commits so the binary, gate and provenance all refer to the same HEAD:
+
+- 16K: prefill **1,211.73** tok/s, decode **46.15** tok/s (p50 20.88 ms), 3 reps + warmup.
+- 64K: prefill **1,206.72** tok/s, decode **36.68** tok/s (p50 26.33 ms), 3 reps + warmup.
+- `check_full_graph_moe_run.py --full-fit --require-full-graph-prefill` PASS on both.
+- `build_provenance.py check` PASS (`dirty=False`).
+
+Against Speedy on the same box: prefill 2,142.28 (1.77x), 16K decode 61.39 (1.33x); 64K decode has no matched reference. Artifacts: `2026-11-10-qwen38-f16-kv/bench-final.json`, `2026-11-10-qwen38-memory-plan-hotset/bench-f16kv-final.json`.
