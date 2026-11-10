@@ -155,3 +155,14 @@ A Qwen-only software prefetch of the next cold task's gate/up/down rows was also
 Wired a Qwen-only assist ring (`qwen4exp_cold_gpu_assist_slots`) through the lane's existing `prepare_gpu_assist`/`expert_planes` API without editing GLM or the shared lane. It prepared on all 48 layers. With the fused cold node active it did not engage (the fused node hides the per-expert list; CPU cold stayed 2.04 and decode 41.44). Disabling the fused cold node so the lane sees individual experts made it engage, but decode fell to **39.64** tok/s: the non-fused lane plus the per-expert H2D costs more than the fused CPU lane saves. Reverted.
 
 Current verified design at `e5f2e0e`, binary `5e18f90d`, dirty=False: prefill **1,213.07 tok/s**, decode **41.32 tok/s** (p50 23.36 ms); full-fit gate and provenance PASS. 64K profile remains 32.86 tok/s. Speedy same-box 2,142.28 / 61.39 -> **1.77x prefill, 1.49x decode**.
+
+## Cold assist engages but decode is flat (2026-11-10, after master rebase)
+
+Rebased onto master `6c372d1`; clean at `7490596`, binary `0eea0b08` (16K) / `6000a041` (64K), GGML `8baabd53`, both gates and provenance PASS.
+
+- 16K: prefill 1,212.00 tok/s, decode 41.65 tok/s (p50 23.21 ms).
+- 64K after the rebase: prefill 1,209.81 tok/s, decode **33.22** tok/s (was 32.86).
+
+The shared lane now populates its per-expert list whenever `expert_planes` is set (not only for a GLM adapter), so the Qwen assist ring engages behind the fused cold node: CPU cold **2.04 -> 1.36** experts/layer and the cold FFN **8.34 -> 5.99 ms/token**. Decode is unchanged (41.54-41.60). Sourcing the copies from the pinned preloaded RAM arena (`preloaded_ram_expert_source`) is also flat (41.60, 6.72 ms).
+
+Conclusion: the cold lane already overlaps the GPU; reducing its CPU work or its H2D does not move the token. The token is bound by the per-layer serialization of the GPU pre-fork (~194 us), the host lane callback (~140 us) and the merge, with only ~63 us of post-fork GPU work. The predicted-prefetch path cannot close the gap; the next lever is an opt-in deferred/overlapped join, or removing the per-layer host split, both of which change execution order and need a teacher-forced A/B. Artifacts: `2026-11-10-qwen38-fullfit-16k-context/bench-after-rebase.json`, `2026-11-10-qwen38-memory-plan-hotset/bench-after-rebase.json`.
