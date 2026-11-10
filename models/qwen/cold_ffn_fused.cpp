@@ -26,7 +26,7 @@ namespace {
 constexpr int kMaxSlots = 64;       // topk * S upper bound handled on the stack
 constexpr int kMaxExperts = 64;     // distinct cold experts per call
 constexpr int kMaxRows1 = 256; // largest supported activation quant block (Q8_K)
-constexpr int kRows2 = 16;          // down rows per phase-2 unit (ggml's blck_0)
+constexpr int kRows2 = 64;          // down rows per phase-2 unit; larger blocks cut task overhead for 1-3 cold experts
 constexpr int kMaxThreads = 64;
 
 int dot_rows(ggml_type type) {
