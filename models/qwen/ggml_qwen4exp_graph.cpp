@@ -716,11 +716,18 @@ bool qwen4exp_full_graph_prepare(StreamingEngine &engine, int S, int pos_base,
       qwen4exp_prefill_op_offload_enabled() &&
       engine.qwen4exp_gpu_stage_layers.empty() && !engine.qwen4exp_cpu_offload;
   g_qwen4exp_prefill_op_offload = prefill_op_offload;
+  // Diagnostic: the event/four-copy scheduler mode creates ~3 splits per layer
+  // in decode. Serial mode submits one split per backend transition, which
+  // trades pipeline copies for fewer host submissions.
+  const bool sched_serial =
+      !prefill_op_offload &&
+      zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_SCHED_SERIAL") != nullptr;
   g->sched =
       ggml_backend_sched_new(backends, sched_bufts_ptr, sched_n, kGraphSize,
                              // one copy with op-offload: the four pipeline copies multiplied the expert input buffers
                              // (measured reserve at 1611 tokens: 44 GiB with four copies, 4.7 GiB with one)
-                             !prefill_op_offload, prefill_op_offload);
+                             !prefill_op_offload && !sched_serial,
+                             prefill_op_offload);
   if (!g->sched)
     return false;
   LOG_INFO("[GGML-QWEN-FULL] scheduler pipeline_parallel=%s copies=%d\n",
