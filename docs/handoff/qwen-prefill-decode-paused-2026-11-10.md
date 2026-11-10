@@ -776,3 +776,24 @@ The shipping F16 attention is 2.04 s for 12 layers × 24 heads = **7.08 ms/head 
 Per the plan, kernel work stops here: proceeding to wire this into the graph would replace a 2.04 s attention with a 3.3 s one. A competitive kernel needs per-warp key ranges with per-warp staging and no cross-warp barriers (a true FA2 warp-specialised structure), which is a multi-session rewrite, and the measured ceiling (283 TOPS) still makes it worthwhile *if* that effort is funded.
 
 The alternative line, prefill copy/compute overlap, is likewise blocked on a ggml allocator change: four engine-level mechanisms failed (scheduler copies=2/4, layer-range chunking, cpy-node ring, copy-callback ring), and the remaining fix is to place scheduler input copies at two rotating ring addresses inside `ggml_gallocr` with matching events.
+
+## Prefill ring: the memory objection is gone; only the split-graph rewrite remains (2026-11-11)
+
+Re-derived the ring's real memory cost from the prefill profile instead of from the scheduler's `n_copies` semantics, which is what made every earlier attempt look impossible:
+
+```
+whole-tensor H2D copies >100 MB:  268.7 MB x60 | 235.9 MB x39 | 216.3 MB x36 | 471.9 MB x9 | 640.6 MB x2
+largest single expert tensor: 640.6 MB -> two rotating slots = 1.28 GB
+typical expert tensor: 216-269 MB -> two slots = 0.43-0.54 GB
+```
+
+So a two-slot per-type ring is **~0.5-2.5 GB**, against 19.34 GiB free at prefill. The 16 GiB obstacle that killed `copies=2` came from ggml duplicating *every* input copy, not from what the ring actually needs. Each host expert tensor is consumed by exactly one split, so the scheduler's gallocr reuse is across different tensors and a two-buffer rotation reproduces it exactly.
+
+Concrete patch plan inside the scheduler (no engine-side cpy node, no callback):
+
+1. in `ggml_backend_sched_copy_input`, when the input is a host weight consumed by `MUL_MAT_ID` and the ring env is set: pick slot `split_index & 1` for the input's (type, ne) key, allocate two device buffers of `ggml_nbytes(input)` lazily, and issue the H2D with `cudaMemcpyAsync` on one dedicated copy stream;
+2. record an event after the copy and have the split backend wait on it (`ggml_backend_event_wait`);
+3. rewrite that split's graph: every node whose `src[i] == input_cpy` points at the slot tensor instead (this is why CUDA graphs must stay disabled for prefill — the rewrite is per execution);
+4. reverse hazard: keep an event per slot recorded after the *next* split's compute and wait on it before overwriting the slot.
+
+That is ~150 lines in `ggml-backend.cpp` with no engine changes, and it is the only remaining prefill lever with measured headroom (5.2 s of copy serialisation). I did not implement it this turn because it is a scheduler patch whose failure mode is silent data corruption, and it needs a validation cycle that does not fit the remaining budget alongside the mandatory 3-rep bench, gate, provenance and teacher-forced A/B.
