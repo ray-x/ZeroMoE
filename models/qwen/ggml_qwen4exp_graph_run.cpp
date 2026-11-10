@@ -4,6 +4,9 @@
 // declarations live in ggml_qwen4exp_graph_internal.hpp.
 
 #include "ggml_qwen4exp_graph_internal.hpp"
+#if defined(__GNUC__) && !defined(_WIN32)
+extern "C" void zeromoe_ggml_cuda_set_graphs_disabled(int) __attribute__((weak));
+#endif
 #include "full_graph_boundary_probe.hpp"
 #include "tensor_trace.hpp"
 #include "nvtx_range.hpp"
@@ -677,6 +680,13 @@ bool qwen4exp_full_graph_run(StreamingEngine &engine, float *hidden_states,
     }
   }
 
+#if defined(__GNUC__) && !defined(_WIN32)
+  // The prefill graph is executed once per prompt and its host->device expert
+  // copies are rewritten to ring slots per execution, which a captured CUDA
+  // graph cannot express; the decode graph keeps using capture.
+  if (zeromoe_ggml_cuda_set_graphs_disabled)
+    zeromoe_ggml_cuda_set_graphs_disabled(g.decode_mode ? 0 : 1);
+#endif
   const auto t_compute_start = std::chrono::steady_clock::now();
   ggml_status st = ggml_backend_sched_graph_compute_async(g.sched, g.graph);
   const auto t_submit_end = std::chrono::steady_clock::now();
