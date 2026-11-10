@@ -889,3 +889,23 @@ Every group is shaped by `topk = 10` and/or the hyper-connection width (`D x HC 
 That makes the HC elementwise chain the next candidate, and unlike the earlier guesses it is now supported by geometry rather than by a kernel-total. It would need a per-node check to separate the HC mix from the route-weight application before changing anything.
 
 **GLM applicability:** GLM's attention uses the same op (`ggml_flash_attn_ext`, lines 582/672/802 of `ggml_glm5next_graph_build_blocks.cpp`) with `g.attn_mask`, so the 256-padding trick applies in principle. It is *not* implemented there: the padding lives in the Qwen builder (`attn_kv_pad` + `ggml_pad` on K/V). Applying it to GLM needs the equivalent two edits in GLM's attention build plus a GLM prefill bench and logits parity, which is a separate change and a separate model run.
+
+## Applicability: GLM and DeepSeek already pad attention KV to 256 (2026-11-11)
+
+Checked the other families' attention builders before porting the padding. Both already do it, and have for longer than Qwen:
+
+- **GLM 5.3** (`ggml_glm5next_graph_build_blocks.cpp:494`):
+  ```cpp
+  const int64_t kv_tokens = g.decode_mode ? g.kv_capacity
+      : ((total_kv + 255) & ~((int64_t)255));
+  ```
+  and the K tensor is padded to `kv_tokens` with the comment *"FATTN needs a multiple of 256; padding is masked"*; the mask is built at `{kv_tokens, g.S, 1, 1}` in `ggml_glm5next_graph_build.cpp:993`.
+- **DeepSeek V4.1** (`ggml_deepseek_v41_graph.cpp:521`):
+  ```cpp
+  const int padded = ((key_count + 255) / 256) * 256;
+  ```
+  with the extra keys appended as zeros (`dsv41_graph_attention_padding`) and masked.
+
+So the 256-alignment padding is not a Qwen discovery that might transfer — it is an existing optimisation in GLM and DeepSeek that **Qwen was missing**. The change inside this session (`attn_kv_pad`, commit `466b9bd`) brings Qwen into line with the other two families, and is bit-exact for the same reason their implementations are: the padded columns are `-inf`/zero and contribute nothing.
+
+That resolves the applicability question for this optimisation without a GLM/DeepSeek run: there is nothing to port. What remains unmeasured for the clause is the *ring*, which is a scheduler host->device copy optimisation — GLM's prefill uses its own offload pool rather than scheduler host-weight copies, and DeepSeek has no persistent decode copy path, so the ring genuinely does not apply there.
