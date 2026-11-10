@@ -98,3 +98,16 @@ The Option-B prefill hot set was the duplicate: op-offload already copies the ro
 Enabling `qwen4exp_prefill_state_handoff` was rejected: it reached 1,218.68 tok/s prefill but dropped decode to 30.44 tok/s, and the device-state path is disabled for cached prompts anyway.
 
 Remaining prefill budget: 79.3 GB H2D is still 2.3x the 34.8 GB expert set; the large copies are 73 x >=256 MB (22.7 GB) plus 76 x 64-256 MB (17.2 GB), so the next target is the large activation/state round trips, not the per-expert planes. Artifacts: `build_mtp_results/2026-11-10-qwen38-prefill-nsys/`, `2026-11-10-qwen38-prefill-nohotset/`, `2026-11-10-qwen38-fullfit-16k-context/`.
+
+## Speedy-lever applicability to other families (2026-11-10)
+
+Checked the two changes against the other registered adapters:
+
+- **Skip the prefill hot set on op-offload.** Only Qwen4Exp has the Option-B prefill arena; `prefill_graph_pin_file`/`option_b_prefill_phase` and `prefill_op_offload_enabled` appear only under `models/qwen/`. DeepSeek-V4.1, GLM, Ling and MiMo use the engine-owned native/VRAM expert cache and shared `build_moe_ingraph`, so there is no pinned prefill arena to duplicate their expert copies. No change is applicable today.
+- **Reserve the graph-native MTP draft budget.** DeepSeek-V4.1 graph decode explicitly rejects `e.mtp_enabled` (`ggml_deepseek_v41_graph_decode.cpp:948`), so the reserve does not apply. If that adapter or another family gains graph-native MTP, the same 3 GiB reserve must be added to its planner before the draft is built.
+- **Auto-sized usage hot set.** DeepSeek sizes its native expert cache from free VRAM in the engine cache planner, not from an adapter K; the auto-fit concept is already embodied there.
+- **Positive plan / fail-closed policy.** DeepSeek already plans after placement with a positive workspace + 1 GiB reserve. The reusable part is the shared contract, not a family-specific formula.
+
+The transferable design rule is: do not add a prefill residency tier unless the measured H2D byte count drops; op-offload already moves the routed planes, and a second pinned copy only adds traffic.
+
+Clean-build evidence for the prefill change: source `c3b6b614`, binary `47cf1859...`, dirty=False. The 16K profile measures 1,209.02 tok/s prefill (range 1,206.71-1,213.14) and 40.95 tok/s decode over three reps, TTFT 15,917 ms; `check_full_graph_moe_run.py --full-fit --require-full-graph-prefill` and `build_provenance.py` both pass. Against Speedy's same-box 2,142.28 tok/s, the prefill gap is now 1.77x (was 1.97x).
