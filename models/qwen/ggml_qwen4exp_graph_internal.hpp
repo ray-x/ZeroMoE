@@ -466,6 +466,9 @@ using zeromoe::graph::resident;
 struct FullGraph : zeromoe::graph::GraphCore {
   // Layer range this graph covers (two-node pipeline). layer_hi == 0 means the whole model; n_layers stays the model's
   // global layer count so everything indexed by global layer keeps working.
+  // Padded KV length for prefill attention (multiple of 256 so ggml enables
+  // its GQA batch optimisation); padded columns are -inf in the mask.
+  int64_t attn_kv_pad = 0;
   int layer_lo = 0;
   int layer_hi = 0;
   int range_end() const { return layer_hi > 0 ? layer_hi : n_layers; }

@@ -395,6 +395,11 @@ ggml_tensor *build_full_attention(FullGraph &g, ggml_context *ctx,
     k = ggml_concat(ctx, pk, k, 2);
     v = ggml_concat(ctx, pv, v, 2);
   }
+  if (!g.decode_mode && g.attn_kv_pad > k->ne[2]) {
+    const int64_t pad = g.attn_kv_pad - k->ne[2];
+    k = ggml_pad(ctx, k, 0, 0, pad, 0);
+    v = ggml_pad(ctx, v, 0, 0, pad, 0);
+  }
   q = ggml_permute(ctx, q, 0, 2, 1, 3);
   k = ggml_permute(ctx, k, 0, 2, 1, 3);
   v = ggml_permute(ctx, v, 0, 2, 1, 3);
