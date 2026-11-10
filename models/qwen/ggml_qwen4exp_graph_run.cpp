@@ -180,7 +180,8 @@ bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
       return false;
     }
     if (early.calls % 32 == 0)
-      LOG_INFO("[OPTION-B-EARLY-READY] calls=%llu early=%llu gpu_pending=%llu wait=%.2fus cpu=%.2fus layer=%d all_hot=%llu skipped=%llu uploads=%llu staged=%llu gated=%u\n",
+      LOG_INFO("[OPTION-B-EARLY-READY] calls=%llu early=%llu gpu_pending=%llu wait=%.2fus cpu=%.2fus layer=%d all_hot=%llu skipped=%llu uploads=%llu staged=%llu gated=%u "
+               "med_wait=%.2fus med_cpu=%.2fus med_gap=%.2fus gap_max=%.2fus\n",
                (unsigned long long)early.calls,
                (unsigned long long)early.early_calls,
                (unsigned long long)early.gpu_pending,
@@ -189,7 +190,11 @@ bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
                (unsigned long long)early.all_hot_visits,
                (unsigned long long)early.all_hot_skips,
                (unsigned long long)early.output_uploads,
-               (unsigned long long)early.staged_routes, early.gate_token);
+               (unsigned long long)early.staged_routes, early.gate_token,
+               double(early.median_wait_us()),
+               double(early.median_cpu_us()),
+               double(early.median_gap_us()),
+               double(early.gap_max_us));
     if (early.calls % 32 == 0 && early.stage_target) {
       const auto &pool = *early.stage_target;
       const auto pt = pool.timing();
@@ -211,6 +216,25 @@ bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
                wt.completed ? wt.queue_ms_total / wt.completed : 0.0,
                wt.completed ? wt.run_ms_total / wt.completed : 0.0);
     }
+  }
+  // Per-token attribution from the per-layer medians: pre-fork wait, cold lane
+  // CPU, and the host gap (merge + next submission + the token boundary).
+  // These are plain host timestamps, so they are not distorted by nsys.
+  {
+    double sum_wait = 0.0, sum_cpu = 0.0, sum_gap = 0.0;
+    int layers = 0;
+    for (const auto &entry : g.early_ready) {
+      const auto &early = *entry.second;
+      if (early.calls == 0) continue;
+      sum_wait += double(early.median_wait_us());
+      sum_cpu += double(early.median_cpu_us());
+      sum_gap += double(early.median_gap_us());
+      ++layers;
+    }
+    if (layers > 0)
+      LOG_INFO("[QWEN4EXP-LAYER-BREAKDOWN] layers=%d per_token wait=%.2fms cpu=%.2fms gap=%.2fms total=%.2fms\n",
+               layers, sum_wait / 1000.0, sum_cpu / 1000.0, sum_gap / 1000.0,
+               (sum_wait + sum_cpu + sum_gap) / 1000.0);
   }
   double host_node_callback_span_ms = 0.0;
   double host_node_callback_total_ms = 0.0;

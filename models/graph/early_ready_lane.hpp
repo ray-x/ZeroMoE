@@ -152,6 +152,12 @@ struct EarlyReadyLane {
   uint64_t all_hot_visits = 0, all_hot_skips = 0;
   uint64_t output_uploads = 0;
   int64_t wait_us = 0, compute_us = 0;
+  // Profiler-free per-layer attribution: the host gap between this lane's
+  // exit and the next lane's entry covers the merge plus the next layer's
+  // graph submission (and the token boundary once per token). nsys distorts
+  // this workload by ~25%, so these host timings are the acceptance numbers.
+  int64_t gap_us = 0, gap_max_us = 0;
+  std::vector<int64_t> gap_samples, wait_samples, cpu_samples;
   int64_t begin_us = 0, p1_us = 0, p2_us = 0, plain_us = 0; // lane breakdown: begin_load, phase-1 graph, phase-2 graph, unsplit graph
 
   ~EarlyReadyLane() {
@@ -674,6 +680,19 @@ struct EarlyReadyLane {
     GGML_ASSERT(!completed);
     ZE_NVTX("lane.run");
     const int64_t start = ggml_time_us();
+    // Host gap since the previous lane call, across ALL layers: the merge plus
+    // the next layer's graph submission. One gap per token (layer 0's) also
+    // covers the token boundary (sampling, logits).
+    const int64_t previous_exit = shared_last_exit();
+    if (previous_exit > 0) {
+      const int64_t gap = start - previous_exit;
+      if (gap >= 0) {
+        gap_us += gap;
+        gap_max_us = std::max(gap_max_us, gap);
+        if (gap_samples.size() < 4096)
+          gap_samples.push_back(gap);
+      }
+    }
     cudaError_t status;
     {
       ZE_NVTX("lane.wait_ready");
@@ -884,8 +903,33 @@ struct EarlyReadyLane {
       ++output_uploads;
     }
     wait_us += copied - start; compute_us += done - copied;
+    if (wait_samples.size() < 4096)
+      wait_samples.push_back(copied - start);
+    if (cpu_samples.size() < 4096)
+      cpu_samples.push_back(done - copied);
+    shared_last_exit() = ggml_time_us();
     ++calls; completed = true;
   }
+
+  // Process-wide timestamp of the previous lane call (layer N -> N+1, and the
+  // wrapping call into the next token).
+  static int64_t & shared_last_exit() {
+    static int64_t value = 0;
+    return value;
+  }
+
+  // Median of the retained samples (0 when nothing was recorded).
+  static int64_t median_us(const std::vector<int64_t> &samples) {
+    if (samples.empty())
+      return 0;
+    std::vector<int64_t> sorted = samples;
+    const size_t mid = sorted.size() / 2;
+    std::nth_element(sorted.begin(), sorted.begin() + mid, sorted.end());
+    return sorted[mid];
+  }
+  int64_t median_gap_us() const { return median_us(gap_samples); }
+  int64_t median_wait_us() const { return median_us(wait_samples); }
+  int64_t median_cpu_us() const { return median_us(cpu_samples); }
 
   static void fallback(ggml_tensor *node, const ggml_tensor *, int ith, int,
                        void *userdata) {
