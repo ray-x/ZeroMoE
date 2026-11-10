@@ -1266,8 +1266,21 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
                 producer->second->prediction_layer == entry.first);
     producer->second->stage_source = entry.second->stage_target;
   }
-  if (!ggml_backend_sched_alloc_graph(g.sched, g.graph))
+  if (!ggml_backend_sched_alloc_graph(g.sched, g.graph)) {
+    size_t free_b = 0, total_b = 0;
+    int prev_device = -1;
+    cudaGetDevice(&prev_device);
+    cudaSetDevice(g.device);
+    const cudaError_t mem_err = cudaMemGetInfo(&free_b, &total_b);
+    if (prev_device >= 0)
+      cudaSetDevice(prev_device);
+    LOG_ERROR("[GGML-QWEN-FULL] sched_alloc_graph failed: S=%d copies=%d "
+              "free=%.2f/%.2f GiB\n",
+              g.S, ggml_backend_sched_get_n_copies(g.sched),
+              mem_err == cudaSuccess ? (double)free_b / (1 << 30) : -1.0,
+              (double)total_b / (1 << 30));
     return false;
+  }
   const double t_alloc_ms = std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() -
                                 t_alloc_start)
