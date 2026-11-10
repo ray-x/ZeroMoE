@@ -266,3 +266,14 @@ Per-layer in the 3-rep 16K run the token is ~450 us: ~237 us of GPU work, ~281 u
 The GPU is the critical path and it is dominated by per-expert matvec launches: `mul_mat_vec_q` is 50.5 ms of the 90.9 ms of GPU kernel time in the decode window (3,801 launches, ~13 us each, ~31 GB/s effective on a 0.4 MB expert plane — latency/occupancy bound, not bandwidth bound). `mul_mat_id` currently dispatches one matvec per routed expert; batching a layer's hot experts into one grouped launch per projection is the change that attacks the critical path. The other component is the 36.5% outside-lane idle (per-split submission), which a split-fusion pass would address.
 
 No performance change was landed in this step; it replaces the planned second-stream work with measured evidence about where the time actually goes.
+
+## Grouped hot-expert kernel: measured ceiling and scheduler test (2026-11-10)
+
+The planned next lever was to batch a layer's hot experts into one grouped matvec launch. Node-level attribution of the decode trace shows the ceiling is small, and the profiler distorts the host side:
+
+- Kernels with `gridY=10` (one block per routed expert) are the hot-expert matvecs: `gridX=160` 7.43 ms + `gridX=640` 3.66 ms = **11.1 ms of the 50.5 ms** of `mul_mat_vec_q` in the window. The other 39.4 ms is dense work: attention/GDN projections (`gridX=2560` 9.19 ms, `gridX=6144` 4.28 ms, `gridX=12288` 2.23 ms), HC mix (`gridX=10240` 4.95 ms), the router/shared expert (`gridX=320` 3.38 ms, `gridX=640` 2.84 ms) and the LM head (`gridX=248320` 3.55 ms). Grouping the hot experts can therefore address at most ~22% of GPU kernel time, not the 55% the earlier `mul_mat_vec_q` total suggested.
+- **nsys distorts this workload**: the 8-token profiled run measures 34.72 tok/s against 46.31 unprofiled (−25%), so per-launch host times from `--cuda-graph-trace=node` (89 `cudaGraphLaunch` at ~216 us) are directional only and must not be used as a budget. Wall-clock A/B remains the acceptance test.
+
+Wall-clock scheduler test (`c29a939`, `ZEROMOE_QWEN4EXP_SCHED_SERIAL=1`): serial mode builds the decode graph at 98 splits and 0.12 GiB workspace instead of 146 splits and 0.32 GiB, and decode is **46.22** tok/s versus 46.31 — host split submission is not the limiter, and the smaller workspace is not worth a behaviour change on its own.
+
+Conclusion: neither the grouped hot-expert kernel (bounded by dense kernels) nor split-count tuning explains the remaining 21.6 -> 16.3 ms gap to Speedy. The next step must be a wall-clock experiment that identifies where GPU idle time goes without nsys instrumentation, for example a per-layer GPU-event timing harness in the engine, or comparing decode with the dense path switched to a cheaper kernel set.
