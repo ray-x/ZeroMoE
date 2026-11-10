@@ -693,7 +693,9 @@ void plan_expert_vram_split(FullGraph &g) {
                      static_cast<double>(budget.dense_bytes) / kGiB,
                      static_cast<double>(budget.state_bytes) / kGiB);
           } else if (global_mode && budget.expert_bytes > requested_bytes &&
-                     g.engine->qwen4exp_option_b_global_top_k > 0) {
+                     g.engine->qwen4exp_option_b_global_top_k > 0 &&
+                     !zeromoe::graphcfg::env(
+                         "ZEROMOE_QWEN4EXP_HOTSET_GROW_OFF")) {
             // The startup plan sizes the state from the configured context; the
             // live decode graph may use a much smaller prompt+headroom KV
             // capacity (64K context, 15.6K prompt: 3.11 -> 0.87 GiB). Spend the
