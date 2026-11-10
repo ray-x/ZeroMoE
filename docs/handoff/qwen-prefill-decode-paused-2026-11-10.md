@@ -449,3 +449,45 @@ Nothing moved, and the reason is visible in the startup line the engine already 
 That closes the last configuration-level decode lever. The remaining decode work is CUDA kernel engineering: batching a layer's dense projections into fewer, wider launches so the S=1 matvecs can saturate memory bandwidth (the same class of change as the grouped hot-expert kernel, but on the path that actually dominates).
 
 Artifacts: `2026-11-11-qwen38-dense-native/`.
+
+## How Speedy runs prefill, measured on the same box (2026-11-11)
+
+Ran Speedy (`~/github/Speedy`, commit `1c7a0b6`, binary `1001d703...`) under nsys with the same p16k token file and the documented flags (`--prefill 4096 --expert-cache auto --spec 2 --kv int8 --max-context 20000 --max-new 8`). Its own summary: `prefill 15627 tokens in 4 chunks, 7222.1 ms (2163.8 tok/s); experts streamed 54176 (54176 by DMA, host 290.4 ms), resident 33855, on the CPU 0`.
+
+nsys, first 7.4 s (the prefill window):
+
+```
+kernels 42694  busy 5.78 s  duty 78.1%   (all on stream 13)
+H2D     68927  109.23 GB    device 9156 ms
+  stream 14: 54176 copies  82.52 GB   <- expert DMA
+  stream 7 : 14739 copies  26.55 GB
+  stream 13:    12 copies   0.16 GB   <- compute stream
+overlap: 61% of the 9.16 s of copy device time runs while kernels execute
+```
+
+So Speedy's copies are issued on **dedicated streams** (14 and 7) while the graph computes on stream 13, and the whole prefill is split into 4 chunks of ~3.9K tokens. Its device work is 9.16 s of copy + 5.78 s of kernels = 14.9 s inside a 7.2 s window, i.e. **~2.0x device concurrency**.
+
+Zero, same prompt, same card (from the earlier profile):
+
+```
+kernels 4159  busy 8.92 s  duty 72.4%   (compute stream)
+H2D     38381  62.25 GB     device 5238 ms  (same stream as compute)
+device work 5.24 + 8.92 = 14.2 s inside a 12.3 s window -> ~1.15x concurrency
+```
+
+| | Speedy | Zero |
+|---|---:|---:|
+| prefill | 7.22 s (2,164 tok/s) | 12.32 s (1,210 tok/s) |
+| H2D bytes | **109 GB** | 62 GB |
+| H2D streams | 2 dedicated + compute | compute stream only |
+| copy/compute concurrency | **~2.0x** (61% overlap) | 1.15x |
+| GPU kernel time | 5.78 s | 8.92 s |
+| expert cache hits during prefill | 33,855 resident (38%) | 0 |
+| chunks | 4 x ~3.9K | 1 x 15.6K |
+
+Two independent gaps, in order of size:
+
+1. **Overlap (≈5.2 s).** Speedy moves nearly twice our bytes but hides them behind compute by using separate copy streams; we serialize 5.24 s of copy with 8.92 s of kernels. This is exactly the ring/side-stream work, and Speedy is proof it is worth ~40% of prefill.
+2. **Kernel time (≈3.1 s).** Even with perfect overlap our kernels take 8.92 s against Speedy's 5.78 s on the same GPU, so overlap alone reaches ~1,750 tok/s, not 2,164. Speedy also serves 38% of expert uses from a VRAM cache during prefill (we serve 0), which removes compute and copy work, not just bytes.
+
+Artifacts: `/tmp/opencode/speedy-prof/` (nsys profile + `profile.sqlite`), Speedy stdout captured there.
