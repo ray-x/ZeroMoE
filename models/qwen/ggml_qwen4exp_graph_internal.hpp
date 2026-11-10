@@ -93,6 +93,7 @@ inline bool full_graph_decode_enabled_for_engine(const StreamingEngine &engine) 
 struct Qwen4ExpCudaHostNodeContext;
 struct Qwen4ExpGpuStageContext;
 struct Qwen4ExpUsageTrackContext;
+struct Qwen4ExpMarkerContext;
 struct Qwen4ExpHostNodeCpuExecutionGuard;
 struct Qwen4ExpHostNodeCpuActivityGuard;
 struct FullGraph;
@@ -427,6 +428,23 @@ struct Qwen4ExpUsageTrackContext {
   // Per-layer hot-set membership (empty = layer has no static split).
   std::vector<std::vector<uint8_t>> hot_mask;
   uint64_t token_count = 0;
+};
+
+// Diagnostic-only token-boundary markers (env:
+// ZEROMOE_QWEN4EXP_DECODE_MARKERS=1). Each marker is a one-element CPY node
+// placed at a semantic boundary of the decode graph (LM-head input, logits
+// output); the ggml-cuda host-node weak hook replaces the copy itself with a
+// cudaEventRecord, so the event lands at that node's exact position on the
+// compute stream without copying or changing any value. Reading the two
+// events after the per-token synchronize splits the device side of the token
+// boundary (LM head vs. everything before it vs. the drain that follows) from
+// the host-side setup the host timestamps already cover.
+struct Qwen4ExpMarkerContext {
+  static constexpr uint64_t kMagic = 0x514d41524b455231ull; // "QMARKER1"
+  uint64_t magic = kMagic;
+  const char *name = "";
+  int slot = -1;
+  cudaEvent_t event = nullptr;
 };
 
 struct Qwen4ExpHostNodeCpuExecutionGuard {
@@ -774,6 +792,17 @@ std::vector<std::tuple<int, ggml_tensor *>> layer_input_taps;
   cudaEvent_t stage_compute_start_event = nullptr;
   cudaEvent_t stage_compute_end_event = nullptr;
   ggml_tensor *stage_route_ids = nullptr;
+
+  // Diagnostic decode token-boundary markers -- see Qwen4ExpMarkerContext.
+  // All null/false and zero-cost when ZEROMOE_QWEN4EXP_DECODE_MARKERS is unset.
+  bool decode_markers_enabled = false;
+  std::vector<std::unique_ptr<struct Qwen4ExpMarkerContext>> decode_markers;
+  // Host-recorded positions on the graph stream: immediately before the graph
+  // replay is submitted, and immediately after the scheduler synchronize
+  // returns. Together with the marker events they give the device span of the
+  // replay and the drain that the host waits through after submitting.
+  cudaEvent_t decode_submit_event = nullptr;
+  cudaEvent_t decode_sync_event = nullptr;
 
   // Decode graphs reuse state buffers from a source graph while keeping
   // each ggml tensor handle local to its own context.

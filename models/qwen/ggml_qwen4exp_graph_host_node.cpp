@@ -651,6 +651,25 @@ extern "C" bool zeromoe_qwen4exp_cuda_host_node_enqueue(
     if (maybe_usage->magic == Qwen4ExpUsageTrackContext::kMagic)
       return qwen4exp_cuda_usage_track_node_enqueue(node, stream);
   }
+  {
+    // Diagnostic token-boundary marker (see Qwen4ExpMarkerContext): the copy
+    // is consumed and replaced by an event record at this node's position on
+    // the stream. Nothing is read or written, so numerics are unaffected.
+    const auto *maybe_marker =
+        static_cast<const Qwen4ExpMarkerContext *>(node->extra);
+    if (maybe_marker->magic == Qwen4ExpMarkerContext::kMagic) {
+      if (!maybe_marker->event || !node->src[0] || !node->src[0]->data)
+        return false;
+      cudaStreamCaptureStatus capture;
+      if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess)
+        return false;
+      return (capture == cudaStreamCaptureStatusNone
+                  ? cudaEventRecord(maybe_marker->event, stream)
+                  : cudaEventRecordWithFlags(maybe_marker->event, stream,
+                                             cudaEventRecordExternal)) ==
+             cudaSuccess;
+    }
+  }
   auto *ctx = static_cast<Qwen4ExpCudaHostNodeContext *>(node->extra);
   const bool needs_host_weights = !ctx->gpu_reduce;
   ggml_tensor *activation = node->src[0];

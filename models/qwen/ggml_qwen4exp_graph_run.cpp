@@ -45,6 +45,12 @@ bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
   if (g.ranged() && !g.range_last() && logits)
     return false;   // a range that ends before the head has no logits
 
+  // Token-boundary attribution (diagnostic): host positions split the work the
+  // layer-breakdown calls "gap" into input prep, pre-submit bookkeeping,
+  // replay submission, the synchronize, and the two post-sync readbacks.
+  const bool boundary_diag = g.decode_markers_enabled;
+  const auto t_entry = std::chrono::steady_clock::now();
+
   const float *graph_input = standard_qwen
                                  ? hidden_states
                                  : engine.hc_stream_buf.data();
@@ -67,6 +73,7 @@ bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
   // h * kv_capacity + pos_base, not pos_base * Hkv + h.
   for (int h = 0; h < g.Hkv; ++h)
     indices[h] = h * g.kv_capacity + pos_base;
+  const auto t_prep = std::chrono::steady_clock::now();
 
   if (g.layer_timing_enabled) {
     std::fill(g.layer_timing_cpu_ms.begin(), g.layer_timing_cpu_ms.end(), 0.0);
@@ -86,8 +93,17 @@ bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
     entry.second->residency_ready = false;
     entry.second->completed = false;
   }
+  const auto t_pre = std::chrono::steady_clock::now();
   const auto start = std::chrono::steady_clock::now();
   const auto submit_start = start;
+  // Device position of the replay start, for the marker-based split below.
+  cudaStream_t marker_stream = nullptr;
+  if (boundary_diag && g.decode_submit_event) {
+    marker_stream = zeromoe_ggml_backend_cuda_get_stream(g.cuda_raw);
+    if (!marker_stream ||
+        cudaEventRecord(g.decode_submit_event, marker_stream) != cudaSuccess)
+      marker_stream = nullptr;
+  }
   {
     ZE_NVTX("dec.submit");
     if (ggml_backend_sched_graph_compute_async(g.sched, g.graph) !=
@@ -108,6 +124,33 @@ bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
     ggml_backend_sched_synchronize(g.sched);
   }
   const auto sync_end = std::chrono::steady_clock::now();
+  // Device-side positions from the token-boundary markers (see
+  // Qwen4ExpMarkerContext): the span the device was actually busy between the
+  // replay launch and the LM-head input, and the LM head itself. The rest of
+  // the host-measured synchronize is then drain/API overhead, not compute.
+  float dev_submit_to_lm_ms = -1.0f;
+  float dev_lm_head_ms = -1.0f;
+  float dev_graph_end_ms = -1.0f;
+  if (marker_stream && g.decode_sync_event) {
+    cudaEvent_t lm_event = nullptr, logits_event = nullptr, end_event = nullptr;
+    for (const auto &marker : g.decode_markers) {
+      if (marker->slot == 0) lm_event = marker->event;
+      if (marker->slot == 1) logits_event = marker->event;
+      if (marker->slot == 2) end_event = marker->event;
+    }
+    if (lm_event && logits_event) {
+      if (cudaEventElapsedTime(&dev_submit_to_lm_ms, g.decode_submit_event,
+                               lm_event) != cudaSuccess)
+        dev_submit_to_lm_ms = -1.0f;
+      if (cudaEventElapsedTime(&dev_lm_head_ms, lm_event, logits_event) !=
+          cudaSuccess)
+        dev_lm_head_ms = -1.0f;
+    }
+    if (end_event &&
+        cudaEventElapsedTime(&dev_graph_end_ms, g.decode_submit_event,
+                             end_event) != cudaSuccess)
+      dev_graph_end_ms = -1.0f;
+  }
   // Profiler-free split of the decode forward: submit (host) against sync
   // (device drain). Logged as medians every 32 tokens.
   {
@@ -461,9 +504,11 @@ bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
       !standard_qwen || !logits || engine.mtp_enabled ||
       trace_gate("HIDDEN") ||
       zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_DUMP");
+  const auto t_hidden_start = std::chrono::steady_clock::now();
   if (need_host_hidden)
     ggml_backend_tensor_get(g.output, hidden_states, 0,
                             static_cast<size_t>(g.D) * sizeof(float));
+  const auto t_after_hidden = std::chrono::steady_clock::now();
   if (g.stage_enabled) {
     double l1 = 0.0;
     bool finite = true;
@@ -476,10 +521,12 @@ bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
     if (!finite)
       return false;
   }
+  const auto t_logits_start = std::chrono::steady_clock::now();
   if (logits) {
     ggml_backend_tensor_get(g.logits, logits, 0,
                             static_cast<size_t>(vocab) * sizeof(float));
   }
+  const auto t_after_logits = std::chrono::steady_clock::now();
   if (engine.qwen4exp_wide_export && !standard_qwen) {
     const size_t wide_n = static_cast<size_t>(g.D) * g.HC;
     if (!g.final_streams || !ggml_is_contiguous(g.final_streams) ||
@@ -507,7 +554,9 @@ bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
       hist.erase(hist.begin(), hist.end() - keep);
     engine.qwen4exp_ple_next_pos = pos_base + 1;
   }
+  const auto t_before_promo = std::chrono::steady_clock::now();
   qwen4exp_promotion_step(g, 1);
+  const auto t_after_promo = std::chrono::steady_clock::now();
   engine.qwen4exp_full_graph_output_ready = true;
   engine.qwen4exp_full_graph_logits_ready = logits != nullptr;
   const double ms = std::chrono::duration<double, std::milli>(
@@ -545,6 +594,50 @@ bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
     for (const auto &[stem, oms] : g.layer_timing_op_ms) {
       LOG_DEBUG("[GGML-QWEN-FULL-LAYER-TIMING]   op=%s cpu=%.3fms\n",
                stem.c_str(), oms);
+    }
+  }
+  // Token-boundary attribution (diagnostic, env-gated): hosts positions on the
+  // left, device marker spans on the right. "prep" is the per-token input/mask/
+  // index setup, "pre" the Layer-13 staging proof plus early-ready reset,
+  // "submit" the replay submission, "sync" the scheduler synchronize, and the
+  // two D2H readbacks after it. "tail" is the remaining bookkeeping.
+  if (boundary_diag) {
+    static std::vector<double> prep_s, pre_s, submit_h_s, dev_to_lm_s,
+        lm_head_s, sync_s, hidden_s, logits_s, promo_s, tail_s, dev_end_s;
+    const auto to_ms = [](const auto &a, const auto &b) {
+      return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const auto t_end = std::chrono::steady_clock::now();
+    if (prep_s.size() < 4096) {
+      prep_s.push_back(to_ms(t_entry, t_prep));
+      pre_s.push_back(to_ms(t_prep, t_pre));
+      submit_h_s.push_back(to_ms(submit_start, submit_end));
+      dev_to_lm_s.push_back(dev_submit_to_lm_ms);
+      lm_head_s.push_back(dev_lm_head_ms);
+      sync_s.push_back(to_ms(submit_end, sync_end));
+      hidden_s.push_back(to_ms(t_hidden_start, t_after_hidden));
+      logits_s.push_back(to_ms(t_logits_start, t_after_logits));
+      promo_s.push_back(to_ms(t_before_promo, t_after_promo));
+      tail_s.push_back(to_ms(t_after_promo, t_end));
+      dev_end_s.push_back(dev_graph_end_ms);
+    }
+    if (prep_s.size() % 32 == 0 && !prep_s.empty()) {
+      auto med = [](std::vector<double> v) {
+        if (v.empty())
+          return -1.0;
+        const size_t mid = v.size() / 2;
+        std::nth_element(v.begin(), v.begin() + mid, v.end());
+        return v[mid];
+      };
+      LOG_INFO("[QWEN4EXP-TOKEN-BOUNDARY] n=%zu prep=%.3fms pre=%.3fms "
+               "submit_host=%.3fms sync=%.3fms hidden_d2h=%.3fms "
+               "logits_d2h=%.3fms promo=%.3fms tail=%.3fms "
+               "dev_submit_to_lm=%.3fms dev_lm_head=%.3fms "
+               "dev_graph_end=%.3fms drain_minus_lm=%.3fms\n",
+               prep_s.size(), med(prep_s), med(pre_s), med(submit_h_s),
+               med(sync_s), med(hidden_s), med(logits_s), med(promo_s),
+               med(tail_s), med(dev_to_lm_s), med(lm_head_s), med(dev_end_s),
+               med(sync_s) - med(lm_head_s));
     }
   }
   return true;

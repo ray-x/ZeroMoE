@@ -301,11 +301,60 @@ static ggml_tensor *build_qwen35moe_graph_layer(FullGraph &g,
   return post_moe;
 }
 
+// Diagnostic token-boundary marker (env: ZEROMOE_QWEN4EXP_DECODE_MARKERS=1).
+// A one-element CPY node whose only purpose is to position a cudaEventRecord
+// inside the decode graph's CUDA split: the ggml-cuda host-node weak hook
+// consumes it instead of copying (see Qwen4ExpMarkerContext). Expanding it at
+// the point of interest (before the LM head, after the logits matmul) keeps it
+// in graph order at that boundary. No value is copied, so numerics are
+// unchanged; unset env makes this a no-op.
+static bool build_decode_timing_marker(FullGraph &g, ggml_tensor *src,
+                                       const char *name, int slot) {
+  if (!g.decode_markers_enabled)
+    return true;
+  if (!g.ctx || !src)
+    return false;
+  auto marker_ctx = std::make_unique<Qwen4ExpMarkerContext>();
+  marker_ctx->name = name;
+  marker_ctx->slot = slot;
+  if (cudaEventCreate(&marker_ctx->event) != cudaSuccess) {
+    LOG_WARN("[QWEN4EXP-TOKEN-MARKER] cudaEventCreate failed for %s\n", name);
+    return false;
+  }
+  ggml_tensor *one = ggml_view_1d(g.ctx, src, 1, 0);
+  ggml_tensor *dst = one ? ggml_new_tensor_1d(g.ctx, one->type, 1) : nullptr;
+  ggml_tensor *marker = dst ? ggml_cpy(g.ctx, one, dst) : nullptr;
+  if (!marker) {
+    LOG_WARN("[QWEN4EXP-TOKEN-MARKER] node construction failed for %s\n", name);
+    return false;
+  }
+  marker->extra = marker_ctx.get();
+  ggml_set_name(marker, name);
+  if (g.sched) {
+    ggml_backend_sched_set_tensor_backend(g.sched, one, g.cuda);
+    ggml_backend_sched_set_tensor_backend(g.sched, dst, g.cuda);
+    ggml_backend_sched_set_tensor_backend(g.sched, marker, g.cuda);
+  }
+  ggml_set_output(marker);
+  ggml_build_forward_expand(g.graph, marker);
+  g.decode_markers.push_back(std::move(marker_ctx));
+  return true;
+}
+
 bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
   g_qwen4exp_build_graph_retry_smaller_expert_layers = false;
-  // Decode graphs run the hyper-connection chain on the GPU. The fused kernel
-  // is shape-general (grid-stride over nelements, token = i / D), so prefill can
-  // use it too; opt-in because it assumes every HC tensor is CUDA-resident.
+  // Decode token-boundary markers are diagnostic-only and opt-in.
+  g.decode_markers_enabled =
+      g.decode_mode &&
+      zeromoe::graphcfg::flag_on("ZEROMOE_QWEN4EXP_DECODE_MARKERS");
+  if (g.decode_markers_enabled && !g.decode_submit_event) {
+    if (cudaEventCreate(&g.decode_submit_event) != cudaSuccess ||
+        cudaEventCreate(&g.decode_sync_event) != cudaSuccess) {
+      LOG_WARN("[QWEN4EXP-TOKEN-MARKER] host event creation failed; markers "
+               "disabled for this graph\n");
+      g.decode_markers_enabled = false;
+    }
+  }
   const bool hc_fused_prefill =
       !g.decode_mode &&
       zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_HC_FUSED_PREFILL") != nullptr;
@@ -958,6 +1007,8 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
     g.output = res;
     ggml_set_output(g.output);
     ggml_build_forward_expand(g.graph, g.output);
+    if (!build_decode_timing_marker(g, g.output, "qwen_lm_head_in", 0))
+      return false;
     ggml_tensor *out_norm =
         resident_tensor(g, g.ctx, "output_norm.weight");
     ggml_tensor *out_weight = resident_tensor(g, g.ctx, "output.weight");
@@ -978,6 +1029,8 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
     g.logits = ggml_mul_mat(g.ctx, out_weight, lm_in);
     ggml_set_output(g.logits);
     ggml_build_forward_expand(g.graph, g.logits);
+    if (!build_decode_timing_marker(g, g.logits, "qwen_logits_ready", 1))
+      return false;
   } else if (!g.range_last()) {
     // A range that stops before the last layer ends here: its streams are the next node's input. No head, no collapse.
     g.final_streams = res;
@@ -997,6 +1050,9 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
     }
     ggml_set_output(g.output);
     ggml_build_forward_expand(g.graph, g.output);
+    if (g.decode_mode &&
+        !build_decode_timing_marker(g, g.output, "qwen_lm_head_in", 0))
+      return false;
     if (g.decode_mode || qwen4exp_full_graph_decode_enabled()) {
       ggml_tensor *lm_in = g.decode_mode
                                ? g.output
@@ -1019,6 +1075,9 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
       g.logits = ggml_mul_mat(g.ctx, out_weight, lm_in);
       ggml_set_output(g.logits);
       ggml_build_forward_expand(g.graph, g.logits);
+      if (g.decode_mode &&
+          !build_decode_timing_marker(g, g.logits, "qwen_logits_ready", 1))
+        return false;
     }
   }
   if (!g.decode_mode) {
@@ -1059,6 +1118,20 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
     }
     if (g.ple_hist_update)
       ggml_build_forward_expand(g.graph, g.ple_hist_update);
+    // Last node of the decode graph: the marker's event is the device-side end
+    // of the token (see Qwen4ExpMarkerContext / the token-boundary log). Anchor
+    // it on the last state update so it is ordered after every real node.
+    ggml_tensor *end_anchor = g.output;
+    for (ggml_tensor *t : g.gdn_state_updates)
+      if (t)
+        end_anchor = t;
+    for (ggml_tensor *t : g.gdn_hist_updates)
+      if (t)
+        end_anchor = t;
+    if (g.ple_hist_update)
+      end_anchor = g.ple_hist_update;
+    if (!build_decode_timing_marker(g, end_anchor, "qwen_graph_end", 2))
+      return false;
   }
   // Real, measured incident (2026-09-09): ggml_backend_sched_alloc_graph's
   // internal ggml_gallocr_reserve_n_impl did not fail gracefully on a real
