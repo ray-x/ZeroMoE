@@ -745,3 +745,18 @@ Optimisation list, in order of expected effect:
 4. double-buffered K/V staging to overlap the global loads with mma.
 
 None of that changes the arithmetic, so the validated correctness carries over; the goal is to move 8.19 -> ~98 TFLOPS, at which point attention is 0.37 s and prefill ~1,450 tok/s.
+
+## INT8 attention optimisation attempt 1: 4 warps/CTA + transposed V regressed (2026-11-11)
+
+Applied two of the four planned optimisations to the validated kernel (`attn8b.cu`): four query tiles per CTA (4 warps, 64 rows) and a transposed V staging buffer so PV's B fragments load as 32-bit words instead of 8 byte loads.
+
+```
+attn8  (1 warp/CTA, byte B loads):       15.28 ms/head   8.19 TFLOPS
+attn8b (4 warps/CTA, int32 B loads):     26.17 ms/head   4.78 TFLOPS  (1.7x slower)
+```
+
+Correctness stayed within the int8-P tolerance (4.9e-04 at S=64/hd=64, 4.7e-04 at S=256/hd=256), so the regression is purely performance. Two causes: the V transpose is staged with byte-wise global reads (uncoalesced, 8 KB per key block), and every warp in the CTA iterates the whole 64-row key range, so the lower warps do up to 4x the blocks they need while the `__syncthreads` per block serialises them.
+
+Budget accounting per head at S=15639 explains why 8 TFLOPS is so far from the 283 TOPS peak: with 16-row tiles there are 978 tiles per head, each re-reading its key prefix (K+V ~4 MB average), i.e. ~3.9 GB of K/V traffic per head (94 GB per layer) — but at ~900 GB/s that is only ~4.3 ms of the 15.3 ms, so the rest is instruction overhead around the mma (8 score mmas + 32 PV mmas per block plus softmax, shuffles and masked stores).
+
+A proper FA2-style rewrite is needed (larger query tiles with coalesced staged K/V, pipelined loads, register-resident P via shuffle transpose, no per-block barriers). That is the next increment; neither of the two cheap changes helped on its own.
