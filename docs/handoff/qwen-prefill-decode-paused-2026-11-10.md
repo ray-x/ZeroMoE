@@ -941,3 +941,31 @@ Two measurements settle it:
 So the ~843 ms of `k_bin_bcast` in prefill is the **unfused HC mix/combine fallback**, not the top-k reduction (fused, 97.7 ms) and not routing arithmetic. Closing it means extending `zm_hc_node`/`zm_hc_mix_kernel` to S > 1 — the fused kernel already exists and is exercised every decode token, so this is a kernel-shape extension rather than a new algorithm.
 
 Artifacts: `2026-11-11-qwen38-prefill-profile/profile.sqlite` (no `zm_hc_*`), plus the timing log at `/tmp/opencode/optime15k/engine.log`.
+
+## Fused hyper-connection chain enabled for prefill: 1,632.80 -> 1,726.60 tok/s (2026-11-11)
+
+Read the `patches/ggml/0015` kernel before enabling it. It is **shape-general**, not single-token:
+
+```cpp
+const int64_t total = ggml_nelements(dst);          // D * S
+for (i = ...; i < total; ...) {
+    const int d = i % D;
+    const int64_t s = i / D;                        // token index
+    const float * xs = x + s * D * HC + d;
+    ...
+}
+```
+
+So the fused op is correct for any S; it had only ever been *scoped* to graphs that run entirely on CUDA (`ZmHcScope(g.decode_mode)` in `build_graph`). Opened the scope for prefill behind `ZEROMOE_QWEN4EXP_HC_FUSED_PREFILL`.
+
+Teacher-forced A/B on the full 16K prompt against the pre-change reference: **64/64 identical raw-logits hashes**. The patch's explicit `__fmul_rn`/`__fadd_rn` sequence reproduces the unfused chain exactly, as its comment claims.
+
+Measured with ring + padding also enabled (clean tree, gate PASS):
+
+| workload | before | fused HC | delta |
+|---|---:|---:|---:|
+| 16K prefill | 1,632.80 | **1,726.60** | **+5.7%** |
+| 16K decode | 45.88 | 46.11 | flat |
+| --full-fit gate | PASS | PASS | |
+
+Session total for prefill: **1,211.92 -> 1,726.60 tok/s (+42.5%)**, gap to Speedy 1.77x -> **1.24x**. Decode is unchanged at 46.1 (1.33x).
