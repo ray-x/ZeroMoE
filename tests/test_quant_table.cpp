@@ -30,7 +30,7 @@ int main() {
   }
   CHECK(row_bytes(4242, 256) == 0);        // unknown: offload store semantics
   CHECK(tensor_bytes(4242, 256) == 256);   // unknown: GGUF loader fallback
-  CHECK(takes_mmq(39) && takes_mmq(16) && takes_mmq(14));    // MXFP4, IQ2_XXS, Q6_K
+  CHECK(takes_mmq(39) && takes_mmq(16) && takes_mmq(14) && takes_mmq(42)); // MXFP4, IQ2_XXS, Q6_K, Q2_0
   CHECK(!takes_mmq(29) && !takes_mmq(0) && !takes_mmq(1) && !takes_mmq(30)); // IQ1_M, F32, F16, BF16
   CHECK(!takes_mmq(4242));
   if (failures) { std::fprintf(stderr, "%d failure(s)\n", failures); return 1; }

@@ -42,7 +42,7 @@ inline constexpr QuantInfo kQuantTable[] = {
     {29, "IQ1_M", 256, 56, false}, {30, "BF16", 1, 2, false},
     {34, "TQ1_0", 256, 54, false}, {35, "TQ2_0", 256, 66, false},
     {39, "MXFP4", 32, 17, true},   {40, "NVFP4", 64, 36, false},
-    {42, "Q2_0", 64, 18, false},
+    {42, "Q2_0", 64, 18, true},
 };
 
 inline const QuantInfo *find(uint32_t type) {
