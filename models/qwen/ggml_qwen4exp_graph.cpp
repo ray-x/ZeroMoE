@@ -722,11 +722,20 @@ bool qwen4exp_full_graph_prepare(StreamingEngine &engine, int S, int pos_base,
   const bool sched_serial =
       !prefill_op_offload &&
       zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_SCHED_SERIAL") != nullptr;
+  // Prefill normally runs the scheduler without pipeline_parallel (one copy),
+  // which serialises each layer's host->device expert copy with its compute.
+  // Patch 0005 gives every static weight a single persistent copy, so the
+  // event/pipeline path no longer multiplies the expert buffers; this switch
+  // tests whether it overlaps the copy with the previous layer's compute.
+  const bool sched_parallel_prefill =
+      prefill_op_offload &&
+      zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PREFILL_PARALLEL") != nullptr;
   g->sched =
       ggml_backend_sched_new(backends, sched_bufts_ptr, sched_n, kGraphSize,
                              // one copy with op-offload: the four pipeline copies multiplied the expert input buffers
                              // (measured reserve at 1611 tokens: 44 GiB with four copies, 4.7 GiB with one)
-                             !prefill_op_offload && !sched_serial,
+                             (!prefill_op_offload && !sched_serial) ||
+                                 sched_parallel_prefill,
                              prefill_op_offload);
   if (!g->sched)
     return false;
