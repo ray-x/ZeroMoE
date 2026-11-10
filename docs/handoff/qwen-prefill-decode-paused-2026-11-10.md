@@ -433,3 +433,19 @@ Both runs used identical config (`expert_promotion = "off"`) and identical token
 Consequence for the ring plan: the chunked prefill is **not a free performance change**. It alters model output the same way any graph re-partition does, so it would need a teacher-forced parity investigation (which boundary stage diverges and why) and an explicit acceptance decision before it can ship. That is a correctness project on top of the performance project, and it must be settled before the ring is worth building.
 
 Artifacts: `/tmp/opencode/cluster-test/` (range runs, boundary and logits files), captured from the current binary.
+
+## Dense-weight narrowing is a non-lever: the arena is already native-quant (2026-11-11)
+
+Tested the "BF16 dense arena -> Q8" lever by disabling both dense-conversion flags (`dense_bf16_prefill_gemm = false`, `dense_bf16_kquant = false`) and re-running the 16K bench:
+
+```
+prefill 1214.28  decode 45.98  p50 20.83ms     (baseline: 1214.98 / 46.07 / 20.80)
+[GGML-QWEN-FULL] dense device arena=3.74 GiB for 1030 graph weight tensors
+[CONFIG] REAL dense-tensor requirement (native quant, nothing BF16-converted) is 3.75451 GB
+```
+
+Nothing moved, and the reason is visible in the startup line the engine already prints: **the 3.75 GB dense arena is the model's native-quantized size** (Q5_K/Q6_K/Q8_0), i.e. the full-graph path binds the GGUF tensors in their own types and never BF16-converts them. The `dense_bf16_*` flags only affect the legacy dense dispatch. So there is no wider format to narrow: the 9.93 ms/token dense pre-fork is already reading ~3.74 GiB of quantized weights, close to the ~4 ms PCIe/DRAM read floor only in byte terms, and the gap to that floor is S=1 kernel efficiency (small matvec launches), not weight width.
+
+That closes the last configuration-level decode lever. The remaining decode work is CUDA kernel engineering: batching a layer's dense projections into fewer, wider launches so the S=1 matvecs can saturate memory bandwidth (the same class of change as the grouped hot-expert kernel, but on the path that actually dominates).
+
+Artifacts: `2026-11-11-qwen38-dense-native/`.
