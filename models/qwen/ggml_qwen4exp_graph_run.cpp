@@ -6,6 +6,7 @@
 #include "ggml_qwen4exp_graph_internal.hpp"
 #if defined(__GNUC__) && !defined(_WIN32)
 extern "C" void zeromoe_ggml_cuda_set_graphs_disabled(int) __attribute__((weak));
+extern "C" void ggml_backend_sched_ring_release(void) __attribute__((weak));
 #endif
 #include "full_graph_boundary_probe.hpp"
 #include "tensor_trace.hpp"
@@ -701,6 +702,12 @@ bool qwen4exp_full_graph_run(StreamingEngine &engine, float *hidden_states,
   if (!dump_full_graph_boundary_taps(g))
     return fail("boundary probe dump failed");
   const auto t_sync_end = std::chrono::steady_clock::now();
+#if defined(__GNUC__) && !defined(_WIN32)
+  // Prefill-only: drop the host->device ring so the decode admission keeps its
+  // full expert budget.
+  if (!g.decode_mode && ggml_backend_sched_ring_release)
+    ggml_backend_sched_ring_release();
+#endif
   if (g.ranged() && !g.range_last()) {
     // Boundary for the next node: all S rows of streams, in hc_stream_buf (sized D*HC*S, like the input). The state
     // export below (KV, GDN, PLE history) still runs: decode needs this node's state.
