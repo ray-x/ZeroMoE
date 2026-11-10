@@ -134,3 +134,16 @@ Speedy same box, same prompt/pack (15,627 tokens, `--max-context 20000`): prefil
 - 16K context is the matched comparison to Speedy's 20K max context: prefill gap **1.77x**, decode gap **1.49x**.
 - 64K context: prefill **1.78x**, decode **1.87x**; this is not a matched decode comparison because Speedy ran a 20K context. The lower 64K decode comes from the honest plan's smaller hot set (K=10,356 vs the historical 12,000).
 - Against the earlier matched ZeroMoE run (1,085.39 tok/s prefill, 33.47 tok/s at 64K context), prefill is +11.1% and the gap has narrowed from 1.97x; 16K decode is +0.9% over the post-prefill-fix 40.95 tok/s.
+
+## Decode cold lane: what was tried (2026-11-10)
+
+Clean baseline at `5e09875`, binary `bfb22c19`, 16K/64-token, three reps: prefill 1,209.60 tok/s, decode 41.18 tok/s, gate and provenance PASS. The earlier 16K cold-lane trace measured 8.3-8.65 ms/token (2.04 cold experts/layer, ~180 us/layer) with GPU duty 31%. The lane's per-layer stats are wait ~194 us (GPU to fork) and CPU ~139 us; the GPU has only ~63 us of post-fork work, so the lane is exposed at every layer.
+
+Tested and rejected:
+
+- **Prompt-local hot set** (prefill routing used to rank decode): pooled prompt coverage rises 87.82% -> 96.50%, but the per-layer cold count rises 2.04 -> 3.39 and decode falls to 32.80 tok/s. The prompt's top-K overfits the prompt's frequent experts; the historical survey is better for the continuation. Reverted.
+- **Runtime hot-set growth** into post-prefill free VRAM: inert. The live decode budget is 15.42 GiB (free 18.09 after the 3.74 GiB dense arena and CUDA context), lower than the startup plan's 16.89, so the runtime trims 11,952 -> 11,028 instead. Reverted.
+- **Promotion budget 32/64**: +5.9% on a high-miss story prompt (38.83 -> 41.12) and +14% on MTP story, but 40.54 vs 40.90 on the 16K filler. Conditional, not a default.
+- **Thread sweep 6/8/10/12**: 34.60 / 35.56 / 38.68 / 38.95 tok/s; 10-12 best.
+
+Kept: `kRows2=64` in the fused cold down projection (bit-identical test passes; lane 8.65 -> 8.34 ms, decode 40.90 -> 41.18). The structural blocker remains: with the join order unchanged the ~139 us CPU tail per layer cannot hide behind ~63 us of GPU work. The next options are the shared GPU-assist cold lane (currently GLM-only; changing it would affect GLM) or a Qwen-only copy of it, or an opt-in deferred join, which changes the output and needs a teacher-forced A/B.
