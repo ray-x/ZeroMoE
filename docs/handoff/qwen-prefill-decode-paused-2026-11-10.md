@@ -505,3 +505,16 @@ Measured at 16K, 3 reps + warmup, flag on vs off:
 | on (run 2) | 1210.05 | 45.46 | 21.26 ms |
 
 The fused path is confirmed engaged (12 `[QWEN4EXP-FUSE-QKV] layer=.. rows=12288+512+512` lines per graph build), so this is a real ~1.4% regression: merging the k/v matvecs into the much wider q matvec loses more in kernel scheduling than it saves in launches. The flag stays default-off; the kernel keeps the three separate projections.
+
+## Prefill expert ring: implemented, but ggml does not order the copy stream (2026-11-11)
+
+Implemented the ring as planned (`3b1aee0` + `4f8ce03`): a second CUDA backend on the same device registered in the scheduler, one two-slot device buffer per (projection type, shape) — 12 slots, free offsets because layers of the same type share — and one `ggml_cpy(host_expert, slot)` node per layer assigned to the ring backend, with the MoE reading the slot.
+
+Two failures found, both fatal, so the change is reverted (provenance-valid default restored at `2d08e49`):
+
+1. **Null buffer type for the new backend.** `sched_bufts[1]` was left unset when the ring backend replaced `gpu1`, and the scheduler dereferenced it (segfault at startup). Fixed in `4f8ce03`.
+2. **NaN hidden states with the ring active.** The graph builds (`splits=194`, workspace 7.84 GiB, close to the 8.00 GiB baseline), but the prefill output is entirely NaN. The cause is ordering, not values: when the consumer's input lives in a CUDA device buffer that the compute backend also accepts, `ggml_backend_sched` performs **no input copy and therefore inserts no event** between the ring split and the CUDA split, so compute can read the slot before the `ggml_cpy` lands (and layer L+2's copy can overwrite slot `L%2` while L still reads it). The same-type `ggml_cpy` also assumed a device source (`cudaMemcpyDeviceToDevice`) even when the source is the host expert tensor; patching that locally to `cudaMemcpyDefault` did not fix the NaN, confirming the ordering is the real defect.
+
+The remaining fix is a ggml scheduler change: record and wait on an event for every cross-backend producer→consumer edge, and insert a write-after-read event when a ring slot is rewritten — i.e. express the ring as an explicit dependency the scheduler tracks, not as a bare `cpy` node whose destination it considers copy-free. That is a scheduler patch, not an engine change, and it must be validated with the teacher-forced A/B because operand ordering is unchanged but the data flow is new.
+
+Artifacts: `build_mtp_results/2026-11-11-qwen38-prefill-ring/` (`engine.log` shows the 194-split graph and the NaN), reverted commits `3b1aee0`, `4f8ce03`.
