@@ -1,0 +1,185 @@
+--- a/src/ggml-backend.cpp	2026-11-11 08:27:10.671703738 +1100
++++ b/src/ggml-backend.cpp	2026-11-11 08:24:29.319381802 +1100
+@@ -1933,11 +1933,156 @@
+         ggml_backend_buffer_is_host(t->buffer);
+ }
+ 
++// ZeroMoE: two-slot per-type device ring for host expert weights. The copy is
++// issued on a dedicated backend (its own stream) into slot k%2, the split's
++// graph is rewritten to read that slot, and events order it against the
++// compute that used the same slot two splits earlier.
++struct ggml_sched_ring_slot {
++    enum ggml_type type;
++    int64_t ne[4];
++    ggml_tensor * t[2];
++};
++static struct {
++    ggml_backend_t copy_be;
++    ggml_backend_dev_t dev;
++    ggml_context * ctx;
++    ggml_backend_event_t copy_done;
++    ggml_backend_event_t hazard[2];
++    struct ggml_sched_ring_slot slots[32];
++    int n_slots;
++    int counter;
++} g_sched_ring;
++
++static struct ggml_sched_ring_slot * ggml_sched_ring_slot_for(ggml_backend_t copy_be,
++        const struct ggml_tensor * input) {
++    for (int i = 0; i < g_sched_ring.n_slots; ++i) {
++        struct ggml_sched_ring_slot * s = &g_sched_ring.slots[i];
++        if (s->type == input->type && s->ne[0] == input->ne[0] &&
++            s->ne[1] == input->ne[1] && s->ne[2] == input->ne[2] && s->ne[3] == input->ne[3]) {
++            return s;
++        }
++    }
++    if (g_sched_ring.n_slots >= 32) {
++        return NULL;
++    }
++    if (g_sched_ring.ctx == NULL) {
++        struct ggml_init_params ip = { 16u << 20, NULL, true };
++        g_sched_ring.ctx = ggml_init(ip);
++    }
++    struct ggml_sched_ring_slot * s = &g_sched_ring.slots[g_sched_ring.n_slots];
++    s->type = input->type;
++    for (int d = 0; d < 4; ++d) s->ne[d] = input->ne[d];
++    for (int k = 0; k < 2; ++k) {
++        s->t[k] = ggml_new_tensor_4d(g_sched_ring.ctx, input->type,
++                                     input->ne[0], input->ne[1], input->ne[2], input->ne[3]);
++        if (!s->t[k]) return NULL;
++        ggml_backend_buffer_t buf = ggml_backend_alloc_buffer(copy_be, ggml_nbytes(s->t[k]) + 4096);
++        if (!buf) return NULL;
++        if (ggml_backend_tensor_alloc(buf, s->t[k], ggml_backend_buffer_get_base(buf)) != GGML_STATUS_SUCCESS) {
++            return NULL;
++        }
++    }
++    // register only after both slots are fully allocated, so a failure here
++    // simply leaves the standard copy path in place
++    g_sched_ring.n_slots++;
++    return s;
++}
++
++// Free the ring buffers so prefill-only staging does not shrink the decode
++// hot set (the scheduler may not reuse them after the prefill graph).
++extern "C" __attribute__((visibility("default"))) void ggml_backend_sched_ring_release(void) {
++    for (int i = 0; i < g_sched_ring.n_slots; ++i) {
++        for (int k = 0; k < 2; ++k) {
++            ggml_tensor * t = g_sched_ring.slots[i].t[k];
++            if (t != NULL && t->buffer != NULL) {
++                ggml_backend_buffer_free(t->buffer);
++                t->buffer = NULL;
++                t->data = NULL;
++            }
++        }
++    }
++    g_sched_ring.n_slots = 0;
++    g_sched_ring.counter = 0;
++}
++
++// returns true when the copy was handled by the ring
++static bool ggml_backend_sched_copy_input_ring(ggml_backend_sched_t sched,
++        struct ggml_backend_sched_split * split, struct ggml_tensor * input,
++        struct ggml_tensor * input_cpy) {
++    if (getenv("GGML_SCHED_RING_COPIES") == NULL) return false;
++    if (!ggml_backend_sched_is_host_weight(input)) return false;
++    if (input->ne[2] <= 1 || input->type == GGML_TYPE_F32 || input->data == NULL) return false;
++    // A linear H2D is only valid for a contiguous host tensor; a strided arena
++    // (the scheduler's own set_tensor_2d path handles those) must keep the
++    // standard copy.
++    if (!ggml_is_contiguous(input)) {
++        static int skip_logged = 0;
++        if (skip_logged < 4) {
++            fprintf(stderr, "[SCHED-RING] skipping non-contiguous %s nb=[%zu %zu %zu %zu] ne=[%lld %lld %lld %lld]\n",
++                    input->name, input->nb[0], input->nb[1], input->nb[2], input->nb[3],
++                    (long long)input->ne[0], (long long)input->ne[1], (long long)input->ne[2], (long long)input->ne[3]);
++            ++skip_logged;
++        }
++        return false;
++    }
++
++    const int split_backend_id = split->backend_id;
++    ggml_backend_t split_backend = sched->backends[split_backend_id];
++    ggml_backend_dev_t dev = ggml_backend_get_device(split_backend);
++
++    if (g_sched_ring.copy_be == NULL || g_sched_ring.dev != dev) {
++        g_sched_ring.copy_be = ggml_backend_dev_init(dev, NULL);
++        g_sched_ring.dev = dev;
++        if (g_sched_ring.copy_be == NULL) return false;
++        g_sched_ring.copy_done = ggml_backend_event_new(dev);
++        for (int k = 0; k < 2; ++k) g_sched_ring.hazard[k] = ggml_backend_event_new(dev);
++        g_sched_ring.n_slots = 0;
++        g_sched_ring.counter = 0;
++    }
++
++    struct ggml_sched_ring_slot * slot = ggml_sched_ring_slot_for(g_sched_ring.copy_be, input);
++    if (slot == NULL || slot->t[0] == NULL || slot->t[1] == NULL ||
++        slot->t[0]->data == NULL || slot->t[1]->data == NULL) {
++        return false;
++    }
++    const int k = g_sched_ring.counter++ & 1;
++
++    // Reverse hazard: slot k was last read by the compute two splits back.
++    // The event recorded at the *previous* copy marks the position after that
++    // compute, so wait on the other slot's event (recorded at copy k-1).
++    if (g_sched_ring.hazard[k ^ 1] != NULL) {
++        ggml_backend_event_wait(g_sched_ring.copy_be, g_sched_ring.hazard[k ^ 1]);
++    }
++    ggml_backend_tensor_set_async(g_sched_ring.copy_be, slot->t[k], input->data, 0, ggml_nbytes(input));
++    if (g_sched_ring.copy_done != NULL) {
++        ggml_backend_event_record(g_sched_ring.copy_done, g_sched_ring.copy_be);
++        ggml_backend_event_wait(split_backend, g_sched_ring.copy_done);
++    }
++    // remember this stream position (after the previous split's compute)
++    if (g_sched_ring.hazard[k] != NULL) {
++        ggml_backend_event_record(g_sched_ring.hazard[k], split_backend);
++    }
++
++    // rewrite the split graph to read the ring slot instead of the copy buffer
++    struct ggml_cgraph * graph = &split->graph;
++    int hits = 0;
++    for (int i = 0; i < graph->n_nodes; ++i) {
++        struct ggml_tensor * node = graph->nodes[i];
++        for (int j = 0; j < GGML_MAX_SRC; ++j) {
++            if (node->src[j] == input_cpy) { node->src[j] = slot->t[k]; ++hits; }
++        }
++    }
++    return hits > 0;
++}
++
+ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input) {
+     const int split_backend_id = split->backend_id;
+     ggml_backend_t split_backend = sched->backends[split_backend_id];
+     ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
+     struct ggml_tensor * input_cpy = tensor_copy(input, split_backend_id, sched->cur_copy);
++    if (ggml_backend_sched_copy_input_ring(sched, split, input, input_cpy)) {
++        return;
++    }
+ 
+     if (input->flags & GGML_TENSOR_FLAG_INPUT) {
+         // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
+--- a/src/ggml-cuda/ggml-cuda.cu	2026-11-11 08:27:10.681801479 +1100
++++ b/src/ggml-cuda/ggml-cuda.cu	2026-11-11 03:30:46.393941184 +1100
+@@ -4863,6 +4863,12 @@
+ }
+ 
+ #ifdef USE_CUDA_GRAPH
++// ZeroMoE: let the engine disable CUDA graphs for one graph build (the prefill
++// graph, which a host->device ring callback must rewrite per execution) while
++// leaving the decode graph captured.
++static int g_zm_graphs_disabled = 0;
++extern "C" void zeromoe_ggml_cuda_set_graphs_disabled(int v) { g_zm_graphs_disabled = v; }
++
+ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, const void * graph_key) {
+     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+ 
+@@ -5094,7 +5100,9 @@
+ 
+ #ifdef USE_CUDA_GRAPH
+     const void * graph_key = ggml_cuda_graph_get_key(cgraph);
+-    const bool use_cuda_graph = ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
++    const bool use_cuda_graph = !g_zm_graphs_disabled &&
++        getenv("GGML_CUDA_DISABLE_GRAPHS") == nullptr &&
++        ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
+ #else
+     const bool use_cuda_graph = false;
+     GGML_UNUSED(cuda_ctx);
