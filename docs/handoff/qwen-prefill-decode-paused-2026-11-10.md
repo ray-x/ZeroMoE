@@ -411,3 +411,25 @@ Integration points:
 4. The scheduler then submits copy(L+1) on B right after compute(L) on A, which overlaps the ~0.23 s copy with the ~0.19 s compute per layer.
 
 This replaces the failed scheduler pipeline path (copies=2 needs the whole expert set duplicated, >19.34 GiB) with a fixed 2.5-3.5 GB footprint.
+
+## Chunked prefill feasibility test: it runs, but it changes the logits (2026-11-11)
+
+Before building the ring, tested the prerequisite: can the full-graph prefill be split into layer ranges in-process with state handoff? The range driver (`--cluster-layer-range LO:HI`) does exactly this, so it was used as the harness on a 26-token prompt with 4 forced decode steps.
+
+- It works **only with `expert_promotion = "off"`**: otherwise graph construction rejects the range with `[QWEN-RANGE] ... cannot run: expert promotion assumes a whole-model graph` (the check is in `ggml_qwen4exp_graph_settings.cpp:242`). Promotion is a decode optimisation, so a chunked prefill would need it disabled or made range-aware.
+- Both halves build and run and exchange boundary state: `[QWEN-RANGE] graph covers layers [0,24) ... outputs streams for the next node`, then `[24,48) ... inputs the previous node's streams, last: head side`, and the second half produces logits.
+
+But the split result does **not** match the whole-model result:
+
+```
+dec0: max_abs_diff=6.785e-01  argmax full=488   split=488
+dec1: max_abs_diff=4.904e-01  argmax full=1719  split=1719
+dec2: max_abs_diff=4.716e-01  argmax full=518   split=9825   <- argmax diverges
+dec3: max_abs_diff=1.356e+00  argmax full=828   split=828
+```
+
+Both runs used identical config (`expert_promotion = "off"`) and identical tokens, so the difference comes from the graph split itself, not from promotion: a 24+24 layer pipeline produces materially different logits and a different sampled token by step 2.
+
+Consequence for the ring plan: the chunked prefill is **not a free performance change**. It alters model output the same way any graph re-partition does, so it would need a teacher-forced parity investigation (which boundary stage diverges and why) and an explicit acceptance decision before it can ship. That is a correctness project on top of the performance project, and it must be settled before the ring is worth building.
+
+Artifacts: `/tmp/opencode/cluster-test/` (range runs, boundary and logits files), captured from the current binary.
