@@ -909,3 +909,24 @@ Checked the other families' attention builders before porting the padding. Both 
 So the 256-alignment padding is not a Qwen discovery that might transfer — it is an existing optimisation in GLM and DeepSeek that **Qwen was missing**. The change inside this session (`attn_kv_pad`, commit `466b9bd`) brings Qwen into line with the other two families, and is bit-exact for the same reason their implementations are: the padded columns are `-inf`/zero and contribute nothing.
 
 That resolves the applicability question for this optimisation without a GLM/DeepSeek run: there is nothing to port. What remains unmeasured for the clause is the *ring*, which is a scheduler host->device copy optimisation — GLM's prefill uses its own offload pool rather than scheduler host-weight copies, and DeepSeek has no persistent decode copy path, so the ring genuinely does not apply there.
+
+## Prefill timing mode unblocked; op-level attribution now possible (2026-11-11)
+
+Layer timing (DEBUG verbosity) asserted against the early-ready lane (`ggml_qwen4exp_graph_build_moe.cpp:992`), so no per-node attribution was possible. Fixed by dropping the lane when timing is enabled — the lane's private CPU graph and a per-node eval callback cannot coexist, and a timing run is diagnostic only.
+
+The eval callback now emits `[GGML-QWEN-FULL-LAYER-TIMING-VERBOSE]` lines with `name`, `op`, `backend` and `since_last` per node. Aggregating a short-prompt run by op:
+
+```
+MUL_MAT_ID      457.0 ms  n=864
+MUL_MAT         205.0 ms  n=4566
+ADD              58.5 ms  n=4718
+MUL              36.8 ms  n=2515
+UNARY            25.9 ms  n=2023
+CUSTOM           23.9 ms  n=240
+RMS_NORM         19.3 ms  n=1392
+FLASH_ATTN_EXT   14.7 ms  n=72
+ARGSORT           9.9 ms  n=288
+GLU               9.1 ms  n=576
+```
+
+Caveat that matters: the eval callback makes every node its own submission, so these are launch-latency dominated (4,566 `MUL_MAT` at ~45 us each) and are **not** comparable to the nsys prefill profile. The mechanism is now available for a real 15.6K prefill timing run, which is what the 843 ms `k_bin_bcast` attribution needs; the short-prompt numbers above only prove the plumbing.
