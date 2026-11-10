@@ -132,11 +132,16 @@ static ggml_tensor *build_qwen35moe_graph_layer(FullGraph &g,
     if (!wq || !wk || !wv || !wqn || !wkn || !wo)
       return nullptr;
     if (decode) {
+      // F16 KV: flash-attention already consumes F32 KV only after casting the
+      // whole capacity to F16 every token. Storing F16 rounds each value once
+      // at write time with the same F32->F16 conversion, so attention sees
+      // identical inputs, while the cache halves in size and the per-token
+      // full-capacity cast disappears.
       ggml_tensor *k_cache = new_device_state_tensor(
-          g, GGML_TYPE_F32, {g.hd, g.kv_capacity * g.Hkv},
+          g, GGML_TYPE_F16, {g.hd, g.kv_capacity * g.Hkv},
           "qwen35_decode_kv_k");
       ggml_tensor *v_cache = new_device_state_tensor(
-          g, GGML_TYPE_F32, {g.hd, g.kv_capacity * g.Hkv},
+          g, GGML_TYPE_F16, {g.hd, g.kv_capacity * g.Hkv},
           "qwen35_decode_kv_v");
       if (!k_cache || !v_cache)
         return nullptr;
@@ -707,10 +712,10 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
       return false;
     if (g.decode_mode) {
       ggml_tensor *k_cache = new_device_state_tensor(
-          g, GGML_TYPE_F32, {g.hd, g.kv_capacity * g.Hkv},
+          g, GGML_TYPE_F16, {g.hd, g.kv_capacity * g.Hkv},
           "qwen_full_decode_kv_k");
       ggml_tensor *v_cache = new_device_state_tensor(
-          g, GGML_TYPE_F32, {g.hd, g.kv_capacity * g.Hkv},
+          g, GGML_TYPE_F16, {g.hd, g.kv_capacity * g.Hkv},
           "qwen_full_decode_kv_v");
       if (!k_cache || !v_cache)
         return false;
@@ -1467,7 +1472,11 @@ bool sync_decode_state_to_host(FullGraph &g) {
   const int rows = std::min(std::max(0, g.decode_last_pos + 1), g.kv_capacity);
   const size_t kv_device_head_stride =
       static_cast<size_t>(g.kv_capacity) * g.hd;
-  const size_t kv_head_bytes = static_cast<size_t>(rows) * g.hd * sizeof(float);
+  // Decode KV is stored F16; the legacy host attention cache is F32.
+  const bool kv_f16 = !g.kv_state_k.empty() &&
+                      g.kv_state_k.front()->type == GGML_TYPE_F16;
+  const size_t kv_elem_bytes = kv_f16 ? sizeof(ggml_fp16_t) : sizeof(float);
+  const size_t kv_head_bytes = static_cast<size_t>(rows) * g.hd * kv_elem_bytes;
   for (size_t i = 0; i < g.kv_layers.size(); ++i) {
     const int l = g.kv_layers[i];
     if (i >= g.kv_state_k.size() || i >= g.kv_state_v.size() || l < 0 ||
@@ -1481,18 +1490,29 @@ bool sync_decode_state_to_host(FullGraph &g) {
       // Unpack each head's prefix instead of copying a flattened prefix with
       // the wrong head/position order.
       std::vector<float> head_rows(static_cast<size_t>(rows) * g.hd);
+      std::vector<ggml_fp16_t> head_rows_f16;
+      if (kv_f16)
+        head_rows_f16.resize(static_cast<size_t>(rows) * g.hd);
+      const int64_t head_elems = static_cast<int64_t>(rows) * g.hd;
+      auto read_head = [&](ggml_tensor *src, int h, float *dst) {
+        const size_t byte_offset =
+            static_cast<size_t>(h) * kv_device_head_stride * kv_elem_bytes;
+        if (kv_f16) {
+          ggml_backend_tensor_get(src, head_rows_f16.data(), byte_offset,
+                                  kv_head_bytes);
+          ggml_fp16_to_fp32_row(head_rows_f16.data(), dst, head_elems);
+        } else {
+          ggml_backend_tensor_get(src, dst, byte_offset, kv_head_bytes);
+        }
+      };
       for (int h = 0; h < g.Hkv; ++h) {
-        const size_t device_offset =
-            static_cast<size_t>(h) * kv_device_head_stride * sizeof(float);
-        ggml_backend_tensor_get(g.kv_state_k[i], head_rows.data(),
-                                device_offset, kv_head_bytes);
+        read_head(g.kv_state_k[i], h, head_rows.data());
         for (int p = 0; p < rows; ++p)
           std::memcpy(engine.Kc[l] + static_cast<size_t>(p) * row +
                           static_cast<size_t>(h) * g.hd,
                       head_rows.data() + static_cast<size_t>(p) * g.hd,
                       static_cast<size_t>(g.hd) * sizeof(float));
-        ggml_backend_tensor_get(g.kv_state_v[i], head_rows.data(),
-                                device_offset, kv_head_bytes);
+        read_head(g.kv_state_v[i], h, head_rows.data());
         for (int p = 0; p < rows; ++p)
           std::memcpy(engine.Vc[l] + static_cast<size_t>(p) * row +
                           static_cast<size_t>(h) * g.hd,

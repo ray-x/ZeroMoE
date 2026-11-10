@@ -909,9 +909,10 @@ size_t qwen4exp_full_graph_decode_state_bytes(const StreamingEngine &engine,
       if (!add(state) || !add(hist))
         return 0;
     } else {
-      // F32 K and V rows. init_device_state_arena allocates the two planes
-      // as separate sub-allocations, so mirror the two add() calls.
-      const size_t layer_kv = kv * Hkv * hd * sizeof(float);
+      // F16 K and V rows, matching the decode graph's KV storage type.
+      // init_device_state_arena allocates the two planes as separate
+      // sub-allocations, so mirror the two add() calls.
+      const size_t layer_kv = kv * Hkv * hd * sizeof(ggml_fp16_t);
       if (!add(layer_kv) || !add(layer_kv))
         return 0;
     }

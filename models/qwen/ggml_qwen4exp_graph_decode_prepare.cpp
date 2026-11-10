@@ -635,6 +635,13 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
       static_cast<size_t>(g->kv_capacity) * g->hd;
   const size_t packed_kv_bytes =
       static_cast<size_t>(pos_base) * g->hd * sizeof(float);
+  // Decode KV is stored F16; the host cache is F32.
+  const bool kv_f16 =
+      !g->kv_state_k.empty() && g->kv_state_k.front()->type == GGML_TYPE_F16;
+  const size_t kv_elem_bytes = kv_f16 ? sizeof(ggml_fp16_t) : sizeof(float);
+  std::vector<ggml_fp16_t> head_rows_f16;
+  if (kv_f16)
+    head_rows_f16.resize(static_cast<size_t>(pos_base) * g->hd);
       for (size_t i = 0; i < g->kv_layers.size(); ++i) {
         const int l = g->kv_layers[i];
         if (i >= g->kv_state_k.size() || i >= g->kv_state_v.size() ||
@@ -659,10 +666,20 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
                       src, static_cast<size_t>(g->hd) * sizeof(float));
         }
         const size_t dst_offset =
-            static_cast<size_t>(h) * head_stride * sizeof(float);
+            static_cast<size_t>(h) * head_stride * kv_elem_bytes;
+        auto upload = [&](ggml_tensor *dst, const float *rows_f32) {
+          if (kv_f16) {
+            const int64_t n = static_cast<int64_t>(pos_base) * g->hd;
+            ggml_fp32_to_fp16_row(rows_f32, head_rows_f16.data(), n);
+            ggml_backend_tensor_set(dst, head_rows_f16.data(), dst_offset,
+                                    static_cast<size_t>(n) * kv_elem_bytes);
+          } else {
+            ggml_backend_tensor_set(dst, rows_f32, dst_offset,
+                                    packed_kv_bytes);
+          }
+        };
         if (g->state_handoff_tensors.count(g->kv_state_k[i]) == 0)
-          ggml_backend_tensor_set(g->kv_state_k[i], head_rows.data(),
-                                  dst_offset, packed_kv_bytes);
+          upload(g->kv_state_k[i], head_rows.data());
         if (g->state_handoff_tensors.count(g->kv_state_v[i]) == 0) {
           for (int p = 0; p < pos_base; ++p) {
             const float *src = engine.Vc[l] +
@@ -671,8 +688,7 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
             std::memcpy(head_rows.data() + static_cast<size_t>(p) * g->hd,
                         src, static_cast<size_t>(g->hd) * sizeof(float));
           }
-          ggml_backend_tensor_set(g->kv_state_v[i], head_rows.data(),
-                                  dst_offset, packed_kv_bytes);
+          upload(g->kv_state_v[i], head_rows.data());
         }
       }
         }
