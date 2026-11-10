@@ -150,15 +150,26 @@ inline uint64_t decode_logits_fnv64(const float *logits, size_t n) {
 }
 
 inline bool decode_logits_hash_enabled() {
-    return Logger::instance().would_log(LogLevel::DEBUG);
+    static const bool requested =
+        zeromoe::graphcfg::env("ZEROMOE_LOG_DECODE_LOGITS") != nullptr;
+    return requested || Logger::instance().would_log(LogLevel::DEBUG);
 }
 
 
 inline void log_decode_logits_hash(int step, uint64_t hash, int sampled_token,
                                    int forced_token) {
     if (!decode_logits_hash_enabled()) return;
-    LOG_DEBUG("[TEACHER-FORCE-LOGITS] step=%d sampled_token=%d forced_token=%d fnv64=0x%llx\n",
-              step, sampled_token, forced_token, static_cast<unsigned long long>(hash));
+    // A dedicated switch lets an INFO-level A/B compare logits hashes; DEBUG
+    // verbosity also enables layer timing, which changes the execution path.
+    const bool explicit_request =
+        zeromoe::graphcfg::env("ZEROMOE_LOG_DECODE_LOGITS") != nullptr;
+    if (explicit_request) {
+        LOG_INFO("[TEACHER-FORCE-LOGITS] step=%d sampled_token=%d forced_token=%d fnv64=0x%llx\n",
+                 step, sampled_token, forced_token, static_cast<unsigned long long>(hash));
+    } else {
+        LOG_DEBUG("[TEACHER-FORCE-LOGITS] step=%d sampled_token=%d forced_token=%d fnv64=0x%llx\n",
+                  step, sampled_token, forced_token, static_cast<unsigned long long>(hash));
+    }
 }
 
 // Diagnostic-only teacher-forcing support.  A baseline run can write the
