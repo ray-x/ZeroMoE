@@ -760,3 +760,19 @@ Correctness stayed within the int8-P tolerance (4.9e-04 at S=64/hd=64, 4.7e-04 a
 Budget accounting per head at S=15639 explains why 8 TFLOPS is so far from the 283 TOPS peak: with 16-row tiles there are 978 tiles per head, each re-reading its key prefix (K+V ~4 MB average), i.e. ~3.9 GB of K/V traffic per head (94 GB per layer) — but at ~900 GB/s that is only ~4.3 ms of the 15.3 ms, so the rest is instruction overhead around the mma (8 score mmas + 32 PV mmas per block plus softmax, shuffles and masked stores).
 
 A proper FA2-style rewrite is needed (larger query tiles with coalesced staged K/V, pipelined loads, register-resident P via shuffle transpose, no per-block barriers). That is the next increment; neither of the two cheap changes helped on its own.
+
+## INT8 attention: kernel work stopped (2026-11-11)
+
+Three variants measured at S=15639 / hd=256, causal, QK+PV+softmax:
+
+| variant | ms/head | TFLOPS |
+|---|---:|---:|
+| 1 warp/CTA, byte PV B loads | **15.28** | 8.19 |
+| 4 warps/CTA, transposed V (int32 B) | 26.17 | 4.78 |
+| 4 warps/CTA, untransposed V (byte B) | 21.00 | 5.96 |
+
+The shipping F16 attention is 2.04 s for 12 layers × 24 heads = **7.08 ms/head equivalent**, so none of the three beats the path it would replace, and the best is 2.2x slower. Correctness was maintained in all three (4.9e-04 worst), so the gap is structural: with 16-row tiles the kernel re-reads ~3.9 GB of K/V per head, and the 4-warp CTA variants pay more in wasted key-range compute and per-block `__syncthreads` than they save in traffic.
+
+Per the plan, kernel work stops here: proceeding to wire this into the graph would replace a 2.04 s attention with a 3.3 s one. A competitive kernel needs per-warp key ranges with per-warp staging and no cross-warp barriers (a true FA2 warp-specialised structure), which is a multi-session rewrite, and the measured ceiling (283 TOPS) still makes it worthwhile *if* that effort is funded.
+
+The alternative line, prefill copy/compute overlap, is likewise blocked on a ggml allocator change: four engine-level mechanisms failed (scheduler copies=2/4, layer-range chunking, cpy-node ring, copy-callback ring), and the remaining fix is to place scheduler input copies at two rotating ring addresses inside `ggml_gallocr` with matching events.
