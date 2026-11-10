@@ -491,3 +491,17 @@ Two independent gaps, in order of size:
 2. **Kernel time (≈3.1 s).** Even with perfect overlap our kernels take 8.92 s against Speedy's 5.78 s on the same GPU, so overlap alone reaches ~1,750 tok/s, not 2,164. Speedy also serves 38% of expert uses from a VRAM cache during prefill (we serve 0), which removes compute and copy work, not just bytes.
 
 Artifacts: `/tmp/opencode/speedy-prof/` (nsys profile + `profile.sqlite`), Speedy stdout captured there.
+
+## Fused q/k/v decode projection: measured slower (2026-11-11)
+
+Implemented `ZEROMOE_QWEN4EXP_FUSE_QKV` (`d366cd0`): one `[q|k|v]` device weight per full-attention layer (byte copy of the three Q6_K tensors, cached per layer) so the decode layer issues one matvec instead of three, slicing the rows from the result. Each output row uses the same kernel path, so the values should be unchanged.
+
+Measured at 16K, 3 reps + warmup, flag on vs off:
+
+| | prefill | decode | p50 |
+|---|---:|---:|---:|
+| off (baseline) | 1216.36 | **46.14** | 20.83 ms |
+| on (run 1) | 1209.57 | 45.58 | 21.14 ms |
+| on (run 2) | 1210.05 | 45.46 | 21.26 ms |
+
+The fused path is confirmed engaged (12 `[QWEN4EXP-FUSE-QKV] layer=.. rows=12288+512+512` lines per graph build), so this is a real ~1.4% regression: merging the k/v matvecs into the much wider q matvec loses more in kernel scheduling than it saves in launches. The flag stays default-off; the kernel keeps the three separate projections.
