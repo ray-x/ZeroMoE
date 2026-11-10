@@ -249,3 +249,20 @@ Re-measured after the docs commits so the binary, gate and provenance all refer 
 - `build_provenance.py check` PASS (`dirty=False`).
 
 Against Speedy on the same box: prefill 2,142.28 (1.77x), 16K decode 61.39 (1.33x); 64K decode has no matched reference. Artifacts: `2026-11-10-qwen38-f16-kv/bench-final.json`, `2026-11-10-qwen38-memory-plan-hotset/bench-f16kv-final.json`.
+
+## The hot branch already overlaps the cold lane (2026-11-10)
+
+The planned fix was to move the hot expert GPU work to a second CUDA stream so it could run during the cold lane. An nsys trace of the 16K decode (same binary as the F16 KV run, `2026-11-10-qwen38-decode-timeline/profile-f16`) shows that overlap already happens, so that change would not help:
+
+- 200 ms steady window: GPU busy 75.2 ms (37.6%), 280 lane windows (`lane.run`) occupying 78.7 ms.
+- **51.8 ms of the 75.2 ms of GPU work (69%) executes while a lane is running**, and it is the layer's own `mul_mat_vec_q` hot-expert matvecs (e.g. a 213 us lane contains 122.6 us of `mul_mat_vec_q`, 0.89 overlap).
+- Lane wall time with no GPU work underneath: 26.9 ms / 280 = **96 us per lane** (4.6 ms/token across 48 layers).
+- The rest of the idle is **outside** lane windows: 73 ms of 200 ms (36.5%), which is the inter-split / per-token submission gap, not the lane.
+
+Per-layer in the 3-rep 16K run the token is ~450 us: ~237 us of GPU work, ~281 us of lane wall time, overlapping. The lane is therefore not the serialization the two-stream split would remove, and the earlier assist result (cold CPU -34%, decode flat) agrees.
+
+### Corrected next lever
+
+The GPU is the critical path and it is dominated by per-expert matvec launches: `mul_mat_vec_q` is 50.5 ms of the 90.9 ms of GPU kernel time in the decode window (3,801 launches, ~13 us each, ~31 GB/s effective on a 0.4 MB expert plane — latency/occupancy bound, not bandwidth bound). `mul_mat_id` currently dispatches one matvec per routed expert; batching a layer's hot experts into one grouped launch per projection is the change that attacks the critical path. The other component is the 36.5% outside-lane idle (per-split submission), which a split-fusion pass would address.
+
+No performance change was landed in this step; it replaces the planned second-stream work with measured evidence about where the time actually goes.
