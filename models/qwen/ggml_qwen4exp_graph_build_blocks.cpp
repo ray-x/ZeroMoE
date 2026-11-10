@@ -531,6 +531,9 @@ ggml_tensor *build_full_attention_decode(
         ggml_set_name(w_qkv, ("qwen_fused_qkv_l" + std::to_string(layer)).c_str());
         qkv_q_rows = static_cast<int>(f->rows_q);
         qkv_k_rows = static_cast<int>(f->rows_k);
+        LOG_INFO("[QWEN4EXP-FUSE-QKV] layer=%d rows=%lld+%lld+%lld cols=%lld\n",
+                 layer, (long long)f->rows_q, (long long)f->rows_k,
+                 (long long)f->rows_k, (long long)f->cols);
       } else {
         w_qkv = nullptr;
       }
