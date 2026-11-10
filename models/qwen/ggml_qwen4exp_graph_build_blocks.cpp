@@ -401,10 +401,15 @@ ggml_tensor *build_full_attention(FullGraph &g, ggml_context *ctx,
   // The CUDA MMA flash-attention implementation intentionally consumes Q as
   // F32 and converts/loads K and V as F16.  Casting Q to F16 selects the MMA
   // path and then trips its Q-type assertion during graph execution.
+  // INT8-KV prefill attention: ggml's CUDA flash-attention has q8_0-q8_0
+  // templates (GGML_CUDA_FA_QUANTS), the same KV quantization Speedy's
+  // prompt_attn_i8v3 path uses. Quantizes KV only; Q stays F32.
+  const bool int8_kv =
+      zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_INT8_KV_PREFILL") != nullptr;
   if (k->type == GGML_TYPE_F32)
-    k = ggml_cast(ctx, k, GGML_TYPE_F16);
+    k = ggml_cast(ctx, k, int8_kv ? GGML_TYPE_Q8_0 : GGML_TYPE_F16);
   if (v->type == GGML_TYPE_F32)
-    v = ggml_cast(ctx, v, GGML_TYPE_F16);
+    v = ggml_cast(ctx, v, int8_kv ? GGML_TYPE_Q8_0 : GGML_TYPE_F16);
   ggml_tensor *attn = ggml_flash_attn_ext(
       ctx, q, k, v, g.attn_mask, 1.0f / std::sqrt(static_cast<float>(g.hd)),
       0.0f, 0.0f);
