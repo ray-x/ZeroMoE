@@ -5,6 +5,7 @@
 // declarations live in ggml_qwen4exp_graph_internal.hpp.
 
 #include "ggml_qwen4exp_graph_internal.hpp"
+#include <thread>
 #include "graph_settings_global.hpp"
 #include "request_stats.hpp"
 
@@ -615,7 +616,10 @@ bool qwen4exp_full_graph_prepare(StreamingEngine &engine, int S, int pos_base,
   if (!g->cuda_raw || !g->cuda || !g->cpu)
     return false;
   verify_cuda_graphs_compiled_in(g->cuda_raw);
-  g->cpu_threads = g->engine->omp_max_threads;
+  g->cpu_threads = g->decode_mode
+      ? std::max<long>(g->engine->omp_max_threads,
+                       static_cast<long>(std::thread::hardware_concurrency()))
+      : g->engine->omp_max_threads;
   ggml_backend_cpu_set_n_threads(g->cpu, g->cpu_threads);
   ggml_threadpool_params cpu_tp_params =
       ggml_threadpool_params_default(g->cpu_threads);
