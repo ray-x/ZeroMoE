@@ -405,3 +405,30 @@ The integrated kernel lives in the isolated ggml tree
 `patches/ggml/0022-*` without rebuilding the shared prebuilt ggml makes
 `patch_manifest_sha256` disagree with the binary and fails provenance, so the
 patch must land together with a rebuild of the shared ggml.
+
+## Patch 0022 landed and verified (`c82b9a2`)
+
+`patches/ggml/0022-ggml-cuda-gqa-window-flash-attn.patch` adds the GQA-aware
+split-KV window attention and dispatches it from `ggml_cuda_flash_attn_ext`
+(default on, `ZM_FA_WINDOW_OFF=1` disables it for A/B). The shared prebuilt ggml
+was rebuilt so `patch_manifest_sha256` matches the binary: provenance **PASS
+`dirty=False`** at `c82b9a2`.
+
+Gate check on the new artefact: the S=1 teacher-forced reference is **unchanged**
+- 64/64 identical, step0 `0x62fed2738a43c623` - so the `n_q > 1` restriction does
+what it is supposed to.
+
+Final numbers, 16K, 64 generated, 5 reps + warmup, per-workload pinned hot sets:
+
+| workload | K | prefill | decode |
+|---|---:|---:|---:|
+| plain | 12,000 (`evicted=1120`) | 2,080.74 (2075.18-2098.23) | **60.36 (60.17-60.91)** |
+| MTP | 10,000 (`evicted=0`) | 2,043.37 (2037.55-2057.90) | **65.61 (64.67-67.07)** |
+
+Every plain rep clears 60 for the first time, and the MTP spread is 5 reps rather
+than the previous 1-rep spot checks. `--full-fit` PASS on the MTP run.
+
+Against the bars: prefill >2,000 **met**, plain >60 **met repeatably**, MTP >100
+still 34% short. Remaining MTP work: ~2.5 ms of draft steps plus whatever the
+window still exposes; the cold-expert path is on the fastest kernel available
+(Q2_0 VNNI).
