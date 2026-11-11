@@ -1,5 +1,11 @@
 # Qwen4Exp MTP shared handoff
 
+**2026-11-11 (newest).** The MTP verify window was not using the early-ready
+lane; enabling it plus a right-sized draft reserve moved 16K decode from 48.49
+to **55.78 tok/s** (3 reps) at `423c8a4`. The historical v0.0.1 "83 tok/s"
+figure does not reproduce here (same source, same ggml: 49.43 tok/s). See
+`docs/handoff/qwen-mtp-window-lane-2026-11-11.md`.
+
 Updated 2026-11-04. Promo and MTP prefill-overlap controls are now typed Qwen graph settings (`graph_promo_*`, `graph_mtp_prefill_overlap`); `ZEROMOE_MTP_GREEDY_FAST_PATH`, `ZEROMOE_QWEN4EXP_EXPERT_PROMOTION`, and `ZEROMOE_QWEN4EXP_ROUTE_IDS_DUMP` were removed. Refresh the current HEAD and worktree list before using any
 binary or citing a result.
 
