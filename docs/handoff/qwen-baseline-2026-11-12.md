@@ -587,3 +587,31 @@ Nothing in the existing engine moves this cell. The measured reason is structura
 our non-cold work (attention ~8.5, GPU hot branch ~7.5, draft ~3, restores ~3) is
 serialised inside a per-layer graph against a 12.38 ms cold lane, while Speedy's
 18.1 ms round is almost entirely cold transfer with everything else hidden.
+
+## 21. Proof that the hot branch and the cold lane are serialised, and the last knob ruled out
+
+Marker attribution at 16K MTP (S=3 window, 12 full-attention layers) gives the
+per-layer MoE span as **20.14 ms** for the whole window, against **12.38 ms** of
+measured cold work. The difference, ~7.8 ms, is the GPU hot-expert branch. That
+means the span is `cold + hot` (serialised), not `max(cold, hot)` (overlapped):
+if the two overlapped, the span would be ~12.4 ms and the round would already be
+in the target band.
+
+Hypothesis tested: CUDA-graph capture forces the CPU lane node to run
+host-synchronously between GPU nodes, preventing overlap. Ruled out:
+
+| 16K MTP, 3 reps | decode |
+|---|---:|
+| decode graph captured (default) | **67.13** |
+| `GGML_CUDA_DISABLE_GRAPHS=1` | 62.86 |
+
+So capture is not the blocker; removing it only costs launch overhead. Combined
+with the earlier negatives (prelaunch 63.72, prediction 66.12, GPU assist 54.16),
+the conclusion is that the current graph construction itself puts the hot branch
+and the cold lane in sequence, and no scheduler-level knob changes that.
+
+Closing the cell therefore needs the graph restructure: issue layer L+1's cold
+compute (or layer L's hot branch) on a separate stream with the combine as the
+only join. That is a change to `build_moe`/`ggml_qwen4exp_graph_build_moe.cpp` and
+the lane fork/combine contract, and it must keep the S=1 teacher-forced gate
+(`0x62fed2738a43c623`) intact.
