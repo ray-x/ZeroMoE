@@ -639,3 +639,26 @@ from *before the split* to *before only the nodes that consume the cold result*,
 i.e. split the launched GPU split into a pre-gate (independent) part and a
 post-gate (combine) part. That is a change in ggml patch 0004's scheduler, not in
 the engine.
+
+## 23. Why the gate cannot simply be moved: the split is submitted as one graph
+
+`ggml_backend_sched_run_plain_split` (ggml-backend.cpp:2248-2276) submits an
+entire split in a single call:
+
+```c
+enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+```
+
+There is no node-level seam inside a split, so "place the producer wait between
+the independent nodes and the cold-dependent combine" cannot be expressed by
+moving a call: it requires **splitting the prelaunched split into two graphs**
+(independent part, then gate_next(), then the cold-dependent remainder) and
+running them back to back on the same backend - with the scheduler's buffer
+allocations and `node_start/node_end` bookkeeping kept consistent for the part
+that was already submitted.
+
+That is a change to the scheduler's split execution model, in shared ggml, and the
+abort we hit by dropping the handshake (`pregate accepted but the lane did not
+run`) shows how brittle that path is. It is the correct fix and it is the only
+remaining one; it is not something to land without a full rebuild, the S=1
+teacher-forced gate, `--full-fit` and a 5-rep measurement.
