@@ -65,3 +65,30 @@ per-layer host round trip.
    fits VRAM and the cold lane disappears — removes both the 9.2 ms lane and the
    MTP chaining penalty. Changes the model, not just the runtime.
 3. **Accept** 48.4 tok/s decode with 2,024 prefill on this 24 GiB card.
+
+## CORRECTION (same day): the MTP ceiling claim was wrong
+
+The "MTP tops out near 48-55" conclusion above was measured only at the 15.6K
+prompt. Our own v0.0.1 baseline (`docs/handoff/qwen4exp-mtp-current.md`, source
+`ea2b200`, 3 draft tokens, Q4_K_M draft) records MTP decode **83.0 tok/s**
+(palindrome, 463 generated tokens, 79.3% acceptance, 1.72x over plain 48.3),
+78.3 / 79.9 / 80.7 / 74.3 / 64.1 on the other five prompts. So MTP is worth
+~1.3-1.7x and can reach ~80+ tok/s -- at SHORT context.
+
+At 15.6K it collapses to 41-48 tok/s because the verify window's attention cost
+scales with context x window while the amortizable part (the ~9.2 ms per-layer
+cold-lane round trip) does not. Speedy keeps 1.52x at 15.6K (61.39 -> 93.21)
+because its KV cache is int8 (`--kv int8`) while ours is F16.
+
+The like-for-like lever is therefore **int8 / Q8_0 decode KV**, not graph
+restructuring. First attempt (`ZEROMOE_QWEN4EXP_DECODE_KV_Q8` -> GGML_TYPE_Q8_0)
+aborts in the host->device seed: `qwen4exp_full_graph_decode_prepare` uploads
+`kv_n * sizeof(float)` bytes from the F32 host cache into the device tensor, and
+a Q8_0 tensor is smaller, so `ggml_backend_tensor_set` asserts "tensor write out
+of bounds" (ggml-backend.cpp:500). It needs host-side Q8_0 quantisation of the
+K/V rows before upload -- the same shape of work as the prefill write-back that
+landed earlier (dequant there, quantise here). Reverted until that exists.
+
+With int8 decode KV the 16K MTP window should lose most of its attention cost;
+at 3.43 tokens/window (baseline acceptance) a window near 40 ms gives ~85 tok/s,
+and plain decode also benefits. That is the concrete path to >60 at 16K.
