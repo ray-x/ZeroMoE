@@ -308,3 +308,38 @@ away more residency than the offload returns.
 That is the state of the gap: 29-token MTP 94.30 (needs -5.7%), 16K MTP 67.13
 (needs -33%), both limited by per-token cold-expert execution that the current CPU
 lane and the existing GPU assist cannot improve further.
+
+## 14. The streaming premise is wrong: we are 5x cheaper per cold expert than Speedy
+
+Recomputing from measured numbers rather than assuming:
+
+| | Speedy (this box, 15.6K) | ZeroMoE (this box, 16K) |
+|---|---:|---:|
+| cold experts per round | ~65 (1.36/layer) | 241 per 3-token window |
+| cold cost per round | 16.4 ms (rings 9.57 + pool 6.77) | **12.38 ms** |
+| **cost per cold expert** | **~252 us** | **~51 us** |
+| cold routes per token | ~41 | ~80 |
+| non-cold per round | ~1-2 ms (pipelined) | ~24 ms |
+
+So moving cold experts from CPU to GPU cannot be the fix: our CPU dot is already
+5x cheaper per expert than Speedy's PCIe-streamed path. Their advantage is that
+the cold work is **overlapped** with everything else (their round time is almost
+entirely the transfer, pipelined across layers), while ours is per layer and
+serialised against the GPU hot branch.
+
+## The cross-layer overlap lever hangs for a 3-token window
+
+`graph_early_ready_prelaunch = true` (ggml patch 0004 scheduler look-ahead, wired
+through the lane's `gate_next()`) is exactly that overlap, and it works at S=1.
+Enabled for the verify window it **hangs** (killed after 40 min; the pregate
+accepts at most one lane marker per split, while the window has one per layer, so
+the gate/release pairing cannot complete).
+
+That is a concrete, in-repo defect in the launch-ahead path for `n_tok > 1`, and
+it is the most promising remaining lever: if the window's per-layer lane calls can
+be gated the way S=1 is, the cold work overlaps the GPU branch across layers the
+way Speedy's rings do.
+
+State after the experiment: no stray processes, GPUs idle, tree clean, provenance
+PASS `dirty=False` at `646ea66`; the hang config lives only under
+`build_mtp_results/2026-11-12-cold-assist/` and is not committed.
