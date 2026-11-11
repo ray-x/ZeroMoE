@@ -4,6 +4,7 @@
 // declarations live in ggml_qwen4exp_graph_internal.hpp.
 
 #include "ggml_qwen4exp_graph_internal.hpp"
+#include <thread>
 #include "graph_settings_global.hpp"
 
 #if defined(ZEROMOE_USE_GGML_CUDA)
@@ -392,7 +393,11 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
     if (!g->cuda_raw || !g->cuda || !g->cpu)
       return nullptr;
     verify_cuda_graphs_compiled_in(g->cuda_raw);
-    g->cpu_threads = g->engine->omp_max_threads;
+    // Decode graphs get every logical thread; see the same rule (and the
+    // prefill regression that motivates it) in ggml_qwen4exp_graph.cpp.
+    g->cpu_threads = std::max<long>(
+        g->engine->omp_max_threads,
+        static_cast<long>(std::thread::hardware_concurrency()));
     ggml_backend_cpu_set_n_threads(g->cpu, g->cpu_threads);
     ggml_threadpool_params cpu_tp_params =
         ggml_threadpool_params_default(g->cpu_threads);
