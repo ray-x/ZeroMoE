@@ -980,10 +980,14 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
         pl.mask_gpu = tab.mask_gpu;   pl.mask_cpu = tab.mask_cpu;
       }
       const bool early_all_split = zeromoe::graphsettings::active_settings().tun.early_ready_all_split.value != 0;
+      // The lane is n_tok-aware end to end (prepare() sizes the private CPU
+      // graph, the route tables and the cold output for n_tok), so the MTP
+      // verify window uses it too instead of running the cold branch as a
+      // serialised in-graph CPU node. Numerics are unchanged: same operator,
+      // same routes; only the overlap does.
       const bool early_requested =
           early_all_split &&
-          g.decode_mode && g.S >= 1 &&
-          g.S == 1 &&
+          g.decode_mode && g.S >= 1 && g.S <= 8 &&
           // Layer timing (DEBUG verbosity) instruments every node and cannot
           // coexist with the lane's private CPU graph; drop the lane so a
           // timing run can attribute ops.
