@@ -161,3 +161,39 @@ So the ranked prefill work list by measured value is now:
    and is a pure layout copy of the GDN conv history).
 2. `mm_ids_helper` gate/up dedupe (687 -> ~458 ms, ~229 ms).
 3. int8 KV attention (607 -> 368 ms, ~238 ms).
+
+## Decode: per-layer device attribution (ZEROMOE_QWEN4EXP_DECODE_MARKERS=1)
+
+Four markers per layer (`100+4*l+{0,1,2,3}`: layer input, post-attention,
+MoE fork input, layer output). Event deltas read after the per-token
+synchronize, sampled every 32 tokens. 16K, 64 tokens, `2026-11-11-qwen38-decode-layer-markers/`:
+
+| segment | ms/token |
+|---|---:|
+| attn (layer input -> post-attention) | 6.23-7.61 |
+| hc (post-attention -> MoE fork input) | 1.16-1.44 |
+| **moe (fork input -> layer output)** | **12.32** |
+| layer gap (layer output -> next layer input) | 0.06-0.07 |
+| total marker span | 19.75 |
+| token wall (p50) | 21.2-21.3 |
+
+Answers the open question: the idle is **not** at layer boundaries (0.06 ms
+total per token, i.e. ~1.3 us per layer -- the scheduler is not the problem)
+and it is **not** the token boundary (LM head 0.595 + post-logits 0.85 +
+logits D2H 0.175 + sync + promo 1.0 ~= 2.6 ms). It is inside the MoE span.
+
+GPU work inside that span is small: the whole decode profile has
+`zm_hc_mix` 0.205 + `zm_hc_combine` 0.160 = 0.365 ms/token, and the post-fork
+hot/shared MoE previously measured 1.16-1.43 ms/token. So ~10.9 of the 12.3 ms
+is device idle inside the per-layer cold-expert lane round trip
+(host lane stats on the same workload: wait 9.9 ms, cpu 3.9 ms, gap 5.2 ms).
+
+Consequence: the decode lever is the per-layer CPU cold-expert round trip,
+not scheduling and not the token boundary. Ranked options:
+1. Raise the decode hot set (45% of experts resident today: 11,028 of
+   24,576, 15.42 GiB) so fewer layers route anything to the lane. VRAM-bound.
+2. Collapse the lane's per-layer round trip: it issues up to four
+   `cudaMemcpyAsync` + event pairs (input snapshot, ids, weights, position);
+   packing ids/weights/position into one D2H per layer removes latency, not work.
+3. Streaming cold experts to the GPU is not viable: 8 experts x 3 planes per
+   layer per token is ~0.5 GiB/token of H2D.

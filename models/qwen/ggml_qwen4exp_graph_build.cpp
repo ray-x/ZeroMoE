@@ -560,6 +560,8 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
   }
   for (int l = g.layer_lo; l < g.range_end(); ++l) {
     const std::string p = "blk." + std::to_string(l) + ".";
+    if (!build_decode_timing_marker(g, res, "qwen_layer_in", 100 + 4 * l))
+      return false;
     if (g.engine->family_ops.family == ModelFamily::Qwen) {
       if (const char *probe_dir =
               zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_DUMP");
@@ -820,6 +822,13 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
     g.kv_layers.push_back(l);
   }
   res = hc_combine(g, g.ctx, res, attn_out, inject);
+  // Per-layer decode chronology (diagnostic): 100 + 3*l + {0 after attention,
+  // 1 at the MoE fork input, 2 at the layer output}. Reading the event deltas
+  // after the synchronize splits the per-layer device time into attention,
+  // hyper-connection mix, MoE (which waits on the cold lane) and the idle gap
+  // between layers.
+  if (!build_decode_timing_marker(g, res, "qwen_layer_post_attn", 101 + 4 * l))
+    return false;
   g.attn_construction_ms_total += std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - t_attn_start).count();
 
@@ -834,6 +843,8 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
     ggml_tensor *ffn_in =
         hc_mix(g, g.ctx, res, hn, hdn, hup, hinj, &inject);
     if (!ffn_in)
+      return false;
+    if (!build_decode_timing_marker(g, ffn_in, "qwen_layer_moe_fork", 102 + 4 * l))
       return false;
     ggml_tensor *router = resident_tensor(g, g.ctx, p + "ffn_gate_inp.weight");
     ggml_tensor *bias = resident_tensor(g, g.ctx, p + "exp_probs_b.bias");
@@ -942,6 +953,8 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
       ggml_build_forward_expand(g.graph, early_output->second->cpu_marker);
     }
     res = hc_combine(g, g.ctx, res, moe, inject);
+    if (!build_decode_timing_marker(g, res, "qwen_layer_out", 103 + 4 * l))
+      return false;
     g.moe_construction_ms_total += std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t_moe_start).count();
   }

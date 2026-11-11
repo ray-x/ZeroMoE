@@ -602,6 +602,51 @@ bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
   // "submit" the replay submission, "sync" the scheduler synchronize, and the
   // two D2H readbacks after it. "tail" is the remaining bookkeeping.
   if (boundary_diag) {
+    // Per-layer chronology from the 100+4*l markers, sampled once per 32 tokens
+    // so the 192 cudaEventElapsedTime calls do not perturb the measurement.
+    static std::vector<double> layer_attn_s, layer_hc_s, layer_moe_s,
+        layer_gap_s, layer_total_s;
+    static size_t layer_samples = 0;
+    ++layer_samples;
+    if (g.decode_markers.size() > 48 && layer_samples % 32 == 0) {
+      std::vector<std::pair<int, cudaEvent_t>> seq;
+      seq.reserve(g.decode_markers.size());
+      for (const auto &marker : g.decode_markers)
+        if (marker->slot >= 100 && marker->event)
+          seq.emplace_back(marker->slot, marker->event);
+      std::sort(seq.begin(), seq.end(),
+                [](const auto &a, const auto &b) { return a.first < b.first; });
+      double attn = 0.0, hc = 0.0, moe = 0.0, gap = 0.0, total = 0.0;
+      for (size_t i = 0; i + 1 < seq.size(); ++i) {
+        float ms = 0.0f;
+        if (cudaEventElapsedTime(&ms, seq[i].second, seq[i + 1].second) !=
+            cudaSuccess)
+          continue;
+        const int phase = seq[i].first % 4;
+        if (phase == 0) attn += ms;        // layer start -> post-attention
+        else if (phase == 1) hc += ms;     // post-attention -> MoE fork input
+        else if (phase == 2) moe += ms;    // MoE fork -> layer output
+        else gap += ms;                    // layer output -> next layer start
+        total += ms;
+      }
+      layer_attn_s.push_back(attn);
+      layer_hc_s.push_back(hc);
+      layer_moe_s.push_back(moe);
+      layer_gap_s.push_back(gap);
+      layer_total_s.push_back(total);
+      auto layer_med = [](std::vector<double> v) {
+        if (v.empty()) return -1.0;
+        const size_t mid = v.size() / 2;
+        std::nth_element(v.begin(), v.begin() + mid, v.end());
+        return v[mid];
+      };
+      LOG_INFO("[QWEN4EXP-DECODE-LAYER-BREAKDOWN] n=%zu layers=%zu "
+               "attn=%.3fms hc=%.3fms moe=%.3fms layer_gap=%.3fms "
+               "total=%.3fms (per token)\n",
+               layer_attn_s.size(), seq.size() / 4, layer_med(layer_attn_s),
+               layer_med(layer_hc_s), layer_med(layer_moe_s),
+               layer_med(layer_gap_s), layer_med(layer_total_s));
+    }
     static std::vector<double> prep_s, pre_s, submit_h_s, dev_to_lm_s,
         lm_head_s, sync_s, hidden_s, logits_s, promo_s, tail_s, dev_end_s;
     const auto to_ms = [](const auto &a, const auto &b) {
