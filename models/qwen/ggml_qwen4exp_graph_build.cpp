@@ -254,20 +254,23 @@ static ggml_tensor *build_qwen35moe_graph_layer(FullGraph &g,
       split ? down.gpu : nullptr, split_ids, nullptr,
       (probe_moe || g.usage_tap_enabled) ? &route_ids : nullptr,
       probe_moe ? &route_weights : nullptr);
-  if (g.usage_tap_enabled && route_ids) {
-    // Same accumulation the Qwen4Exp branch performs inline: append this
-    // layer's routed ids (flattened to 1D for a prompt batch) so the single
-    // flush marker after the layer loop reads every layer's real routing.
+  if (g.usage_tap_enabled && route_ids && g.usage_track_ids) {
+    // Same disjoint per-layer slice the Qwen4Exp branch writes inline: no
+    // dependency chain between layers, so the tap cannot serialise the graph.
+    const int64_t per_layer = static_cast<int64_t>(c.topk) * (g.S > 0 ? g.S : 1);
     ggml_tensor *ids_cont = ggml_cont(g.ctx, route_ids);
-    if (g.S > 1 && !g.decode_mode)
-      ids_cont = ids_cont ? ggml_reshape_1d(
-                                g.ctx, ids_cont,
-                                static_cast<int64_t>(c.topk) * g.S)
-                          : nullptr;
-    if (ids_cont)
-      g.usage_track_ids = g.usage_track_ids
-                              ? ggml_concat(g.ctx, g.usage_track_ids, ids_cont, 0)
-                              : ids_cont;
+    ggml_tensor *ids_flat = ids_cont
+        ? ggml_reshape_1d(g.ctx, ids_cont, per_layer)
+        : nullptr;
+    ggml_tensor *ids_dst = ids_flat
+        ? ggml_view_1d(g.ctx, g.usage_track_ids, per_layer,
+                       static_cast<size_t>(layer) * per_layer * sizeof(int32_t))
+        : nullptr;
+    ggml_tensor *ids_write =
+        ids_dst ? ggml_cpy(g.ctx, ids_flat, ids_dst) : nullptr;
+    if (!ids_write)
+      return nullptr;
+    ggml_build_forward_expand(g.graph, ids_write);
   }
   if (!moe)
     return nullptr;
@@ -538,6 +541,23 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
   const bool promo_tap = g.decode_mode && g.engine->qwen4exp_expert_promotion > 0;
   const bool ids_tap = usage_track_enabled || promo_tap;
   g.usage_tap_enabled = usage_track_enabled;
+  // One preallocated [topk*n_layers, S] id buffer; each layer writes its own
+  // slice with an INDEPENDENT ggml_cpy below. Accumulating with a chain of
+  // ggml_concat nodes instead made every layer's write depend on the previous
+  // layer's concat, which put 48 serialised extra nodes per token on the decode
+  // critical path (the promotion A/B measured the whole tap at ~7.9 ms/token
+  // while the promotions it enables only recover ~3.5 ms).
+  const int64_t ids_total = static_cast<int64_t>(c.topk) * g.n_layers *
+                            (g.S > 0 ? g.S : 1);
+  if (ids_tap) {
+    g.usage_track_ids = ggml_new_tensor_1d(g.ctx, GGML_TYPE_I32, ids_total);
+    if (!g.usage_track_ids) {
+      LOG_WARN("[QWEN4EXP-USAGE-TRACK] id buffer construction failed; "
+               "router-id tap disabled for this graph\n");
+    } else if (g.sched) {
+      ggml_backend_sched_set_tensor_backend(g.sched, g.usage_track_ids, g.cuda);
+    }
+  }
   for (int l = g.layer_lo; l < g.range_end(); ++l) {
     const std::string p = "blk." + std::to_string(l) + ".";
     if (g.engine->family_ops.family == ModelFamily::Qwen) {
@@ -879,27 +899,26 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
     }
     if (g.exl3_bridge_failed)
       return false;
-    if (ids_tap && layer_ids_for_usage) {
-      // Ordinary device-side accumulation -- ggml_concat inherits CUDA
-      // placement from layer_ids_for_usage's argsort_top_k ancestor, no
-      // manual backend pin needed (unlike the host-node CPY markers, this
-      // is a totally normal graph op). ggml_cont matches the same
-      // defensive-robustness convention build_qwen4exp_host_node's
-      // route_ids already uses, even though decode S==1 rows never hit the
-      // argsort-view-stride pitfall that convention guards against.
+    if (ids_tap && layer_ids_for_usage && g.usage_track_ids) {
+      // Disjoint write: this layer's [topk, S] ids go into its own slice of the
+      // preallocated buffer, with no dependency on any other layer's node.
       ggml_tensor *ids_cont = ggml_cont(g.ctx, layer_ids_for_usage);
-      if (g.S > 1 && !g.decode_mode) {
-        // Dense [topk, S] per layer -> 1D so the per-layer blocks concatenate
-        // as [layer][token][route] instead of along the route axis.
-        ggml_tensor *flat = ggml_reshape_1d(
-            g.ctx, ids_cont, static_cast<int64_t>(c.topk) * g.S);
-        if (!flat)
-          return false;
-        ids_cont = flat;
-      }
-      g.usage_track_ids = g.usage_track_ids
-                              ? ggml_concat(g.ctx, g.usage_track_ids, ids_cont, 0)
-                              : ids_cont;
+      ggml_tensor *ids_flat = ids_cont
+          ? ggml_reshape_1d(g.ctx, ids_cont,
+                            static_cast<int64_t>(c.topk) * (g.S > 0 ? g.S : 1))
+          : nullptr;
+      const int64_t per_layer = static_cast<int64_t>(c.topk) * (g.S > 0 ? g.S : 1);
+      ggml_tensor *ids_dst = ids_flat
+          ? ggml_view_1d(g.ctx, g.usage_track_ids, per_layer,
+                         static_cast<size_t>(l) * per_layer * sizeof(int32_t))
+          : nullptr;
+      ggml_tensor *ids_write =
+          ids_dst ? ggml_cpy(g.ctx, ids_flat, ids_dst) : nullptr;
+      if (!ids_write)
+        return false;
+      // The write is a sibling of the buffer, not an ancestor of it, so it has
+      // to be expanded explicitly or the slice would never be populated.
+      ggml_build_forward_expand(g.graph, ids_write);
     }
     ggml_tensor *sg =
         resident_tensor(g, g.ctx, p + "ffn_gate_inp_shexp.weight");
