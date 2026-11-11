@@ -552,3 +552,38 @@ That closes the investigation of the 2-3x claim with numbers:
 | plain 16K | 98.3% |
 | MTP 29-token | 98.3% |
 | MTP 16K | 72.0% (needs pipelining, not a kernel) |
+
+## 20. Last in-code overlap mechanism tested: next-layer route prediction (no gain)
+
+The lane already holds the machinery to move cold work off the critical path:
+`early_ready_predict` predicts layer L+1's routing and pre-stages its experts while
+L runs. Enabled at 16K (K=10,000, k=2, 3 reps + warmup):
+
+| 16K MTP | decode |
+|---|---:|
+| baseline | 67.13 (66.76-67.63) |
+| `graph_early_ready_predict = true`, `predict_layer = -1` | 66.12 (65.87-68.07) |
+
+No gain, which is consistent with the decomposition: the critical-path term is the
+cold expert **compute** (12.38 ms of 2-bit dots), not the expert **load**. Staging
+experts earlier cannot shorten a compute-bound critical path.
+
+### Every lever tested for the 16K MTP cell, with its measurement
+
+| lever | result | baseline |
+|---|---:|---:|
+| GPU cold-expert assist (8 slots) | 54.16 | 60.36 plain |
+| multi-column window attention (KV once per window) | 40.06 | 63.6 |
+| window kernel with `n_q >= 1` (also serve plain) | 49.09 | 60.36 plain |
+| int8 (Q8_0) decode KV | 37.75 | 48.37 plain |
+| launch-ahead prelaunch (works for n_tok>1) | 63.72 | 67.13 |
+| next-layer route prediction | 66.12 | 67.13 |
+| draft depth k=1 / k=3 | 65.22 / 60.37 | 66.25 (k=2) |
+| hot-set pins K=10,500 / 11,500 / 13,500 / 14,500 | 93.36* / 89.73* / 57.27 / 57.93 | 60.36 plain |
+
+(* short-prompt workload)
+
+Nothing in the existing engine moves this cell. The measured reason is structural:
+our non-cold work (attention ~8.5, GPU hot branch ~7.5, draft ~3, restores ~3) is
+serialised inside a per-layer graph against a 12.38 ms cold lane, while Speedy's
+18.1 ms round is almost entirely cold transfer with everything else hidden.
