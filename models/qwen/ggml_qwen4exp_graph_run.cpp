@@ -857,8 +857,19 @@ bool qwen4exp_full_graph_run(StreamingEngine &engine, float *hidden_states,
     ggml_backend_tensor_get(g.final_streams, engine.hc_stream_buf.data(), 0,
                             static_cast<size_t>(g.D) * g.HC * S * sizeof(float));
   } else {
-    ggml_backend_tensor_get(g.output, hidden_states, 0,
-                            static_cast<size_t>(g.D) * S * sizeof(float));
+    // The host hidden state is only consumed by paths that hand the residual
+    // back to the layered executor (hc_collapse_output), by MTP, or by the
+    // diagnostics. For a plain Qwen4Exp graph prefill the next token's input is
+    // engine.hc_stream_buf and the prompt's logits come from the graph's own LM
+    // head, so this 160 MB (D*S) readback is dead weight -- it measured 26.6 ms
+    // of the prefill tail (output_get in [GGML-QWEN-FULL-TIME]).
+    const bool prefill_need_host_hidden =
+        standard_qwen || engine.mtp_enabled || engine.qwen4exp_wide_export ||
+        trace_gate("HIDDEN") ||
+        zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_DUMP");
+    if (prefill_need_host_hidden)
+      ggml_backend_tensor_get(g.output, hidden_states, 0,
+                              static_cast<size_t>(g.D) * S * sizeof(float));
   }
   if (engine.qwen4exp_wide_export &&
       engine.family_ops.family != ModelFamily::Qwen) {
