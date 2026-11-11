@@ -1,0 +1,118 @@
+# Qwen3.8-Flash-Next prefill breakdown (2026-11-11, HEAD d1eadc0)
+
+Measured state after the ring one-split-lookahead change. 16K context,
+15,639-token prompt, RTX 3090, ring + fused-HC prefill. Same-box Speedy
+(commit `1c7a0b6`): 2,142.28 tok/s / 7.22 s.
+
+| metric | before | now |
+|---|---:|---:|
+| prefill | 1,727.28 tok/s | **1,849.47** (1849.16–1854.53, 3 reps) |
+| prefill gap to Speedy | 1.24x | **1.16x** |
+| decode | 46.18 tok/s | 45.79 tok/s (unchanged) |
+| graph total (`[GGML-QWEN-FULL-TIME]`) | 8.73 s | 8.06 s |
+
+Teacher-forced raw-logits A/B: 64/64 identical, step0 `0x29fa2818f67dee5b`.
+Gate `--full-fit --require-full-graph-prefill` PASS. Provenance PASS.
+
+## Where the prefill time goes (nsys, `2026-11-11-qwen38-prefill-breakdown/`)
+
+Device window 7.625 s (first ring copy to last):
+
+| component | time | duty |
+|---|---:|---:|
+| kernels | 6.978 s | 91.5% |
+| all H2D (35.5 GiB, 218 calls) | 3.143 s | 41.2% |
+| ring H2D (34.79 GiB, 144 calls) | 3.070 s | 40.3% |
+| ring H2D overlapping kernels | 2.516 s | — |
+| **ring H2D exposed** | **0.553 s** | — |
+| device idle | 0.093 s | 1.2% |
+
+Ceilings: kernels alone 2,241 tok/s; kernels + exposed copy 2,076 tok/s.
+
+Request wall (`[PREFILL-DONE]` 8.63 s under nsys, 8.06 s steady) =
+submit 7.37–7.91 s + sync 0.37 s (host now runs ahead) + output_get 0.026 s +
+`state_cache_get` 0.29–0.30 s (KV F32 D2H into the host cache, 12 KV layers).
+
+## Kernel breakdown (7.18 s summed, 149.6 ms/layer)
+
+| family | ms | % | calls |
+|---|---:|---:|---:|
+| quantized GEMMs (`mul_mat_q`) | 3,697 | 51.5% | 1,276 |
+| MoE id sort/route (`mm_ids_helper`) | 687 | 9.6% | 144 |
+| attention (`flash_attn_ext_f16`) | 607 | 8.4% | 192 |
+| GDN / SSM | 472 | 6.6% | 576 |
+| hyper-connections (fused) | 330 | 4.6% | 1,544 |
+| elementwise / broadcast | 316 | 4.4% | 8,854 |
+| concat / layout | 236 | 3.3% | 625 |
+| rms_norm | 231 | 3.2% | 1,856 |
+| dtype convert / copy | 178 | 2.5% | 354 |
+| other | 144 | 2.0% | 3,209 |
+| dense bf16 GEMM (cutlass) | 116 | 1.6% | 145 |
+| MoE weighted reduction | 98 | 1.4% | 48 |
+| quantized matvec | 51 | 0.7% | 3,802 |
+| MoE router top-k | 13 | 0.2% | 384 |
+| activation quantize (q8_1) | 5 | 0.1% | 3,802 |
+
+Top single kernels: `mul_mat_q` Q2_0 921 ms / 39 calls (23.6 ms each),
+IQ2_S 703 ms / 60, `mm_ids_helper` 687 ms / 144 (4.8 ms each, exactly 3 per
+layer), `flash_attn_ext_f16` 599 ms / 12 (49.9 ms each), Q8_0 407 ms / 277,
+Q6_K 400 ms / 84, `gdn_single` 390 ms / 36, IQ2_XXS 369 ms / 36, Q5_K 288 ms / 36.
+
+## Remaining gap accounting (1.16x = 0.84 s of steady prefill)
+
+Ours 8.06 s = 6.98 s kernels + 1.08 s everything else.
+Speedy 7.22 s = 5.78 s kernels + 1.44 s everything else.
+
+Our non-kernel wall is *already better* than Speedy's (1.08 s vs 1.44 s). The
+remaining gap is almost entirely **kernel time: 6.98 s vs 5.78 s (+1.20 s)**.
+Note matmul is not the lever: an earlier matched window measured our
+`mul_mat_q` + cutlass at 3,321 ms vs Speedy 3,652 ms.
+
+So the 1.20 s sits in the non-GEMM kernels, in measured order:
+
+1. `mm_ids_helper` 687 ms — 3 calls/layer (gate, up, down). Gate and up share
+   the same routed ids, so one of the three sorts is redundant (~229 ms, 2.5%).
+   Flagged "corruption risk" in the paused handoff; needs a correctness-first
+   implementation (ids identity + freshness), not a blind cache.
+2. attention 607 ms — needs the int8 KV attention kernel (Speedy's
+   `prompt_attn_i8v3` equivalent). The earlier prototype was 2.2x slower than
+   F16; this is a kernel-authoring project, not a tuning knob.
+3. GDN/SSM 472 ms + concat/layout 236 ms — the conv-history `concat_non_cont`
+   (37 calls, 6.4 ms each) copies the whole `[d_conv-1 + S, conv_dim]` history
+   per layer; writing the new rows into a preallocated history buffer would
+   remove ~14 GiB of GPU-side traffic and 37 launches.
+4. hyper-connections 330 ms / 1,544 calls and elementwise 316 ms / 8,854 calls
+   — launch-count-bound; only worth fusing if the above are done.
+5. Exposed ring copy 0.553 s — the one-split lookahead removed 0.60 s of the
+   1.15 s that was exposed; a two-split lookahead (4 sub-slots/shape, ~2 GiB)
+   would take the rest.
+6. `state_cache_get` 0.29 s — KV F32 D2H into the pageable host cache.
+
+## What changed at d1eadc0
+
+`patches/ggml/0021-ggml-sched-prefill-expert-ring.patch`:
+- the ring stages split N+1's host expert weights while split N computes; the
+  gate event recorded on the compute stream before the copy completes after the
+  previous split's compute (the split that last read the overwritten sub-slot),
+  and each pending copy carries its own completion event so the consumer waits
+  only for the copy it reads. `GGML_SCHED_RING_NO_PREFETCH=1` restores the old
+  immediate path.
+- the reverse-hazard events are owned by each slot instead of the ring, so a
+  copy waits for its own consumer, not an unrelated shape's compute.
+
+Engine: `ZEROMOE_QWEN4EXP_PREFILL_CUDA_GRAPHS` (opt-in, default off). Capture
+does engage (`[CUDA-GRAPH-TRACE] capture=1`) but a single-shot prefill graph is
+captured on its only execution, so it measures neutral (1,708.84 tok/s).
+
+## Reproduce
+
+```bash
+cd /home/ray/Projects/ZeroMoE/.worktrees/qwen-launch-hiding
+d=build_mtp_results/2026-11-11-qwen38-prefill-ring-prefetch
+CUDA_VISIBLE_DEVICES=0 GGML_SCHED_RING_COPIES=1 ZEROMOE_QWEN4EXP_HC_FUSED_PREFILL=1 \
+  scripts/run_capped.sh -- /home/ray/Projects/ZeroMoE/.worktrees/_build_qkv_precision/zeromoe \
+  bench --config $d/config.toml --bench-prompt $d/prompt.txt \
+  --bench-ngen 64 --bench-reps 3 --bench-warmup 1 --bench-out $d/bench-final.json
+python3 tools/check_full_graph_moe_run.py $d/engine.log --full-fit --require-full-graph-prefill
+python3 tools/build_provenance.py check --binary /home/ray/Projects/ZeroMoE/.worktrees/_build_qkv_precision/zeromoe --repo .
+```
