@@ -92,3 +92,32 @@ landed earlier (dequant there, quantise here). Reverted until that exists.
 With int8 decode KV the 16K MTP window should lose most of its attention cost;
 at 3.43 tokens/window (baseline acceptance) a window near 40 ms gives ~85 tok/s,
 and plain decode also benefits. That is the concrete path to >60 at 16K.
+
+## int8 decode KV: implemented, measured, REJECTED (same day)
+
+The previous section proposed int8 decode KV as the lever to recover MTP's
+short-context 1.7x at 15.6K. It was implemented (ZEROMOE_QWEN4EXP_DECODE_KV_Q8
+-> GGML_TYPE_Q8_0, plus a host-side Q8_0 quantising seed in
+qwen4exp_full_graph_decode_prepare so the F32 host cache uploads as 34-byte
+blocks instead of overrunning the smaller device tensor) and it runs clean.
+
+Measured at 16K, 64 tokens, 3 reps + warmup, same config as the F16 baseline:
+
+| KV dtype | plain decode | MTP decode |
+|---|---:|---:|
+| F16 (default) | 48.37 (p50 19.72 ms) | 48.49 best (k=2) |
+| Q8_0 (flag on) | **37.75** (p50 25.47 ms) | **20.48** |
+
+It is 22% SLOWER for plain and 58% slower for MTP. Reason, from ggml's own
+fattn dispatch (fattn.cu:520-523): `BEST_FATTN_KERNEL_MMA_F16` -- the
+tensor-core path -- only exists for F16 K/V; Q8_0 is served by the *vector*
+kernel. Halving KV bytes loses the MMA path and costs more than it saves. This
+matches the earlier standalone int8 attention prototype note (2.2x slower than
+F16, "needs a real rewrite").
+
+Speedy keeps its 1.52x at 15.6K because it has a tensor-core int8 attention
+kernel of its own (`prompt_attn_i8v3`, 368 ms for the prefill pass). Matching
+that requires authoring a Q8_0 MMA flash-attention kernel in this ggml -- kernel
+work, not a dtype switch.
+
+Reverted; tree clean.
