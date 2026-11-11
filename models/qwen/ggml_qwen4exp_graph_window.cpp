@@ -77,6 +77,39 @@ bool qwen4exp_full_graph_window_run(StreamingEngine &engine, int S, int pos_base
     ggml_backend_tensor_get(g.final_streams, wide, 0, W * static_cast<size_t>(S) * sizeof(float));
   }
 
+  // Per-phase split of the window graph, same 100+4*l+{0,1,2,3} markers the
+  // S==1 decode path uses (layer input, post-attention, MoE fork input, layer
+  // output). This is the verify-window cost that decides whether MTP can beat
+  // plain decode, so attribute it before changing anything.
+  if (g.decode_markers_enabled && !g.decode_markers.empty()) {
+    static int windows_seen = 0;
+    ++windows_seen;
+    if (windows_seen % 8 == 1) {
+      std::vector<std::pair<int, cudaEvent_t>> seq;
+      seq.reserve(g.decode_markers.size());
+      for (const auto &marker : g.decode_markers)
+        if (marker->slot >= 100 && marker->event)
+          seq.emplace_back(marker->slot, marker->event);
+      std::sort(seq.begin(), seq.end(),
+                [](const auto &a, const auto &b) { return a.first < b.first; });
+      double attn = 0.0, hc = 0.0, moe = 0.0, gap = 0.0, total = 0.0;
+      for (size_t i = 0; i + 1 < seq.size(); ++i) {
+        float e = 0.0f;
+        if (cudaEventElapsedTime(&e, seq[i].second, seq[i + 1].second) != cudaSuccess)
+          continue;
+        switch (seq[i].first % 4) {
+          case 0: attn += e; break;
+          case 1: hc += e; break;
+          case 2: moe += e; break;
+          default: gap += e; break;
+        }
+        total += e;
+      }
+      LOG_INFO("[QWEN4EXP-WINDOW-BREAKDOWN] S=%d attn=%.2fms hc=%.2fms "
+               "moe=%.2fms gap=%.2fms total=%.2fms (per window)\n",
+               S, attn, hc, moe, gap, total);
+    }
+  }
   // The graph has advanced the device state past the whole window. Host
   // metadata (PLE token window, positions) is applied by the commit below, so
   // a caller keeping only a prefix never sees the rejected tokens.
