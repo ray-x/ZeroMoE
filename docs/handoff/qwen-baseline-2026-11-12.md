@@ -662,3 +662,23 @@ abort we hit by dropping the handshake (`pregate accepted but the lane did not
 run`) shows how brittle that path is. It is the correct fix and it is the only
 remaining one; it is not something to land without a full rebuild, the S=1
 teacher-forced gate, `--full-fit` and a 5-rep measurement.
+
+## 24. Launch-then-arm attempt: also aborts; reverted
+
+Second attempt at the launch-ahead overlap: keep the handshake but move the arming
+*after* the split submission (new
+`zeromoe_ggml_sched_early_cpu_gate_arm()` weak hook called by
+`ggml_backend_sched_compute_splits` right after `run_plain_split`, with the pregate
+only recording the lane). Rationale: the wait would then cover the cold-dependent
+work enqueued later instead of blocking the independent split.
+
+Result: **abort** again (no GGML_ASSERT line reaches the log; the failure is in
+`ggml_abort` from the scheduler, i.e. the lane/handshake state machine rejects the
+reordering). Both edits (engine hook and ggml-backend.cpp) were reverted; the ggml
+tree is byte-identical to patch 0022's state again, tree clean, provenance PASS
+`dirty=False` at `266fb44`.
+
+Conclusion: the launch-ahead handshake is not reorderable without understanding the
+lane's `early_cpu` state machine (`ggml_backend_sched_early_cpu` return-value
+contract). Both naive placements abort, so the next attempt must start by reading
+that contract and the abort condition, not by moving calls.
