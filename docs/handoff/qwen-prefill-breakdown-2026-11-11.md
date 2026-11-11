@@ -116,3 +116,48 @@ CUDA_VISIBLE_DEVICES=0 GGML_SCHED_RING_COPIES=1 ZEROMOE_QWEN4EXP_HC_FUSED_PREFIL
 python3 tools/check_full_graph_moe_run.py $d/engine.log --full-fit --require-full-graph-prefill
 python3 tools/build_provenance.py check --binary /home/ray/Projects/ZeroMoE/.worktrees/_build_qkv_precision/zeromoe --repo .
 ```
+
+## Matched kernel-family comparison with Speedy (same box, same pack)
+
+Speedy profile: `/tmp/opencode/speedy-dec/p.sqlite` (nsys, commit `1c7a0b6`,
+`--prefill 4096 --spec 2 --kv int8 --max-context 20000`), prefill phase
+0-7.5 s of an 8.2 s window. Zero profile:
+`2026-11-11-qwen38-prefill-breakdown/`. Both are the 15.6K prompt.
+
+| kernel family | Zero (ms) | Speedy (ms) | delta |
+|---|---:|---:|---:|
+| GEMM (quant `mul_mat_q` + dense cutlass/bf16) | 3,522 | 3,672 | **-151** |
+| elementwise / layout / other | 1,223 | 330 | **+892** |
+| MoE index / combine / expert copy | 797 | 458 | +340 |
+| attention | 607 | 368 | +238 |
+| HC / norm+mix | 561 | 509 | +52 |
+| GDN / SSM | 470 | 450 | +20 |
+| **total** | **7,179** | **5,787** | **+1,392** |
+
+Reading: our matmul is already 151 ms *faster* than Speedy's; the whole remaining
+kernel gap is our 21,536 small elementwise/layout kernels (43 distinct) plus
+`mm_ids_helper` and the attention type.
+
+Inside the +892 ms bucket:
+
+| kernel | ms | calls | us/call |
+|---|---:|---:|---:|
+| `k_bin_bcast<op_mul>` | 248.2 | 2,332 | 106 |
+| `concat_non_cont` (GDN conv history) | 235.4 | 37 | 6,363 |
+| `quantize_mmq_q8_1` (all layouts) | 290.6 | 638 | 455 |
+| `convert_unary_cont_vec4<float,bfloat16>` | 129.8 | 170 | 763 |
+| `unary_gated_op_kernel<silu>` | 75.7 | 96 | 789 |
+| `unary_op_kernel<sigmoid>` | 44.8 | 1,064 | 42 |
+| `cpy_scalar` (all types) | 48.5 | 152 | 319 |
+| `k_bin_bcast<op_add>` | 44.4 | 3,820 | 12 |
+
+Speedy has no equivalents: it folds norm/mix/activation into `gr_write_norm_rs`
+(327 ms), `gr_mix_r` (178 ms) and `gdn_rec_kh` (325 ms), and pays 304 ms of
+`copy16_group` for expert staging. Its attention is `prompt_attn_i8v3`
+(368 ms, int8 KV) against our F16 `flash_attn_ext_f16` (607 ms).
+
+So the ranked prefill work list by measured value is now:
+1. elementwise/layout fusion (up to 892 ms; `concat_non_cont` alone is 235 ms
+   and is a pure layout copy of the GDN conv history).
+2. `mm_ids_helper` gate/up dedupe (687 -> ~458 ms, ~229 ms).
+3. int8 KV attention (607 -> 368 ms, ~238 ms).
