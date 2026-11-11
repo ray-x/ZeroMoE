@@ -76,18 +76,14 @@ bool decode_hot_budget(const StreamingEngine &engine, int kv_capacity,
   const int batch = std::max(window, engine.mtp_enabled ? 4 : 1);
   out.decode_batch = batch;
   constexpr size_t kBaseWorkspace = 256ull << 20;
-  // The decode admission measures the graph's own workspace at ~0.12 GiB
-  // ([QWEN4EXP-PLAN] workspace+reserve). 32 MiB per batch slot keeps ~3x that
-  // headroom for the widest (1+3 MTP) graph while giving the hot set back the
-  // bytes that were never going to be touched.
-  constexpr size_t kPerTokenWorkspace = 32ull << 20;
+  constexpr size_t kPerTokenWorkspace = 64ull << 20;
   out.workspace_bytes = kBaseWorkspace + static_cast<size_t>(batch) *
                                              kPerTokenWorkspace;
-  // Match the planner's construction reserve exactly (1 GiB). The extra
-  // 256 MiB "safety" here was stricter than both the planner and the live
-  // decode admission, and only ever trimmed hot experts.
   constexpr size_t kConstruction = 1ull << 30;
-  out.reserve_bytes = kConstruction;
+  // Match the planner's construction reserve (1 GiB + 256 MiB). The live
+  // admission used an extra 256 MiB, which only trimmed more hot experts.
+  constexpr size_t kSafety = 256ull << 20;
+  out.reserve_bytes = kConstruction + kSafety;
   // Graph-native MTP builds its draft head after the trunk decode graph. Its
   // weights, KV and workspace are a hard 3 GiB budget, so the expert set must
   // leave that much free or the draft build fails after prefill.
