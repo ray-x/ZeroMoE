@@ -65,10 +65,6 @@ fit), not an allocation size, so 2.5 GiB is safe with a 0.25 GiB cushion.
 
 ## Where the remaining 4.2 tok/s is (55.78 -> 60)
 
-16K window split (S=3, markers): `attn=8.52 hc=1.38 moe=28.7-39.4 gap=0.07
-total=38.7-49.4 ms`. Cold MoE is still ~10 ms/token -- the same as an S=1 token,
-i.e. DDR-bandwidth bound at ~30 GB/s. The cycle is 47.8 ms for 2.67 tokens.
-
 Correction to the earlier record: our v0.0.1 binary (`ea2b200`, built here
 against the same ggml) measures **49.43 tok/s** on the 29-token prompt, not 83.
 At a pinned hot set of 9,000 experts v0.0.1 is 61.6 ms/cycle and HEAD was 71.9
@@ -79,3 +75,44 @@ patch the window-lane gate into every candidate to be homogeneous.
 Other levers, in order: trim the planner's over-provisioned construction reserve
 (`kConstruction` 1 GiB + `kSafety` 256 MiB, worth ~+350-700 hot experts), and
 the draft step cost (1.25 ms/draft vs Speedy's 0.23 ms/draft).
+
+### Re-measured after the reserve probe: 56.16 (55.03-56.35), 3 reps
+
+16K window split (S=3, markers): `attn=8.52 hc=1.38 moe=28.7-39.4 gap=0.07
+total=38.7-49.4 ms`. Cold MoE is still ~10 ms/token -- the same as an S=1 token.
+At ~5 distinct cold experts x 48 layers x 1.3 MB per token that is ~30 GB/s,
+i.e. 75-85% of achievable DDR4 bandwidth, so the cold path is at the hardware
+limit and the only way to cut it is MORE HOT EXPERTS.
+
+## Negative results this round (all measured, all rejected)
+
+| change | 16K MTP decode | why it failed |
+|---|---:|---|
+| auto-K reserve aligned to the planner (no 256 MiB safety, 32 MiB/slot workspace) | 54.76 | +269 hot experts but `[QWEN4EXP-PLAN] required=23.21 available=23.33` left 0.12 GiB free, and with no free VRAM **expert promotion cannot move experts** -- promotion is worth +2.2% here (on 55.78 vs off 54.58), so the static gain lost more than it won. Reverted (`9376600`). |
+| `qwen4exp_option_b_global_top_k = 10000` | 52.69 | non-monotonic: k=10,729 -> 54.76, k=10,460 -> 55.78, k=10,000 -> 52.69, k=9,200 -> 55.31. The auto-K clamp at 10,460 is already the best point. |
+| `expert_promotion = "off"` | 54.58 | promotion is a real +2% at this workload even at 64 generated tokens. |
+
+## The bisect is not viable (measured, not assumed)
+
+`ea2b200 -> 271fee4` at a pinned 9,000-expert hot set was launched with an
+era-aware promotion key. Both mid-range candidates (`5674aa3`, `8ee02f9`)
+measure **157 ms/cycle (19.8 tok/s)** because at those revisions the early-ready
+lane is not instantiated at all for this model (0 `[OPTION-B-EARLY-READY]`
+lines; the mixed-quant Q2_0/Q8_0 cold path only became lane-eligible in
+`c52d777`). That is a 2.5x swing that swamps the 17% signal, and it is
+non-monotonic across the range, so bisect cannot converge on the 4.3 ms/cycle.
+The v0.0.1-vs-HEAD comparison itself is sound (both endpoint runs show the 48
+lane lines), but locating it needs a hand-rolled, per-commit-patched sweep, not
+`git bisect`.
+
+## What >60 actually needs
+
+Cycle is 47.8 ms for 2.67 tokens (81% acceptance, k=2). 60 tok/s needs
+44.4 ms. The static hot set cannot simply be raised: the reserve accounting and
+the k sweep above show the trunk is already at the VRAM/promotion balance point.
+The one remaining source of ~1.0-1.5 GiB is the **draft checkpoint itself**:
+ours allocates 2.31 GiB of device state (2,414,401,280 B weights + 65,011,712 B
+state) against Speedy's 900 MiB. A Q3_K_M/Q2_K requant of the same NextN head
+would free ~0.5-0.8 GiB for hot experts *and* speed up the draft steps, at the
+cost of draft acceptance (currently a strong 81% at k=2 vs Speedy's 57% at k=3).
+That is an artifact decision, so it needs the user's call.
