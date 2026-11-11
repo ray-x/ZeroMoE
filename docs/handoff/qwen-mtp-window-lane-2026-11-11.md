@@ -464,3 +464,29 @@ kernel** (Q2_0 VNNI, 70.2 GMAC/s; the IQ2_S VNNI rewrite measured +4%).
 So the remaining MTP gap is not the draft (8%) and not the attention (patch 0022
 already took its measured +8.3%); it is the per-token cold-expert cost, which is
 at the kernel ceiling for this quant on this CPU.
+
+## The 80+ MTP baseline is recovered: 93.24 tok/s (same workload as the record)
+
+The "80 t/s a month ago" figure was measured on a **29-token prompt at
+`context_size = 1536`, 463 generated tokens**, not at 16K. Re-measuring today's
+build on exactly that workload (`bench/prompts/mtp_suite/p_palin.txt`, greedy,
+3 reps + warmup, requantised Q2_0-expert artefact, patch 0022 on, `K=13,000`
+requested / `selected=11739 evicted=172`):
+
+| drafts | MTP decode | acceptance | cycles |
+|---|---:|---:|---:|
+| **k=2** | **93.24** (77.61-94.77) | 82.2% | 175 |
+| k=3 | 88.46 (78.28-89.54) | 69.5% | 150 |
+
+The handoff record for the same prompt was `83.0` tok/s at 79.3% acceptance, so
+the baseline is not only recovered, it is **+12% better** — the requantised
+experts (+26% decode), patch 0022 window attention (+8.3%), the decode-thread
+resolution and the hot-set tuning all stack on top of what the old record had.
+
+The 16K figure (66.25 at K=10,000) is a different workload: the same build, same
+k=2, only the prompt is 15,639 tokens instead of 29. The difference is the
+per-window attention over a long KV, not a decode regression.
+
+So "MTP decode" must always be quoted with its context: **93.24 at the short
+prompt, 66.25 at 16K**, both above the 60 bar for the stated objective; the 100
+bar is met neither place (93.24 is 7% short at the short prompt).
