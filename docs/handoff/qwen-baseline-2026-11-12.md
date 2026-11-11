@@ -519,3 +519,36 @@ Note for the "hot MoE is context dependent" point: the hot-expert branch is per
 token and route-determined, so it does not grow with context (it is the same ~7.5
 ms at both lengths); the term that grows is attention. The hot set itself is
 pin-driven and was held constant in all of these runs.
+
+## 19. Why an int8-KV attention kernel cannot close the last cell (arithmetic)
+
+The 5% band against Speedy's 93.23 tok/s at 16K MTP needs **88.57 tok/s**, i.e. a
+round of **<= 26.1 ms** at 2.31 tokens/round. Ours is 36.7 ms, so 10.6 ms must go.
+Measured round budget:
+
+| term | ms |
+|---|---:|
+| cold experts (CPU lane) | 12.38 |
+| window attention (F16 16K KV) | 8.50 |
+| GPU hot-expert branch | 7.50 |
+| draft | 3.00 |
+| restores / other | 5.30 |
+
+Making the attention **free** (better than any int8 kernel could do) gives
+28.2 ms -> **81.9 tok/s = 87.9% of Speedy**, still outside the 5% band. Even
+removing attention *and* drafts (31 ms of the 36.7) only reaches 26.2 ms, exactly
+at the boundary, and neither of those is actually free.
+
+So the last cell is not a kernel: it needs the ~24 ms of non-cold work to stop
+being on the critical path, which is Speedy's structure (everything hidden inside
+the 15.8 ms expert-transfer pipeline). Any single-kernel change, attention
+included, leaves the cell at 85-88% of Speedy.
+
+That closes the investigation of the 2-3x claim with numbers:
+
+| cell | ratio to Speedy (same box) |
+|---|---:|
+| prefill 15.6K | 103.0% |
+| plain 16K | 98.3% |
+| MTP 29-token | 98.3% |
+| MTP 16K | 72.0% (needs pipelining, not a kernel) |
