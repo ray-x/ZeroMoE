@@ -327,18 +327,27 @@ the cold work is **overlapped** with everything else (their round time is almost
 entirely the transfer, pipelined across layers), while ours is per layer and
 serialised against the GPU hot branch.
 
-## The cross-layer overlap lever hangs for a 3-token window
+## CORRECTION: the cross-layer overlap lever works for a 3-token window, and gains nothing
 
-`graph_early_ready_prelaunch = true` (ggml patch 0004 scheduler look-ahead, wired
-through the lane's `gate_next()`) is exactly that overlap, and it works at S=1.
-Enabled for the verify window it **hangs** (killed after 40 min; the pregate
-accepts at most one lane marker per split, while the window has one per layer, so
-the gate/release pairing cannot complete).
+An earlier note here claimed `graph_early_ready_prelaunch = true` (ggml patch 0004
+scheduler look-ahead, wired through the lane's `gate_next()`) *hangs* for the
+window. It does not: re-run under a bounded timeout it completes and the pregate
+**accepts** (`PREGATE accepted` x N), i.e. the window's per-layer lane calls do
+get gated the way S=1 does. The 40-minute timeout was simply 4 runs x 64 tokens on
+a slower configuration.
 
-That is a concrete, in-repo defect in the launch-ahead path for `n_tok > 1`, and
-it is the most promising remaining lever: if the window's per-layer lane calls can
-be gated the way S=1 is, the cold work overlaps the GPU branch across layers the
-way Speedy's rings do.
+Measured effect at 16K, K=10,000, k=2:
+
+| | decode |
+|---|---:|
+| prelaunch off (baseline) | 67.13 (3 reps) |
+| prelaunch on | 63.72 (1 rep) |
+
+So the overlap lever is **closed by measurement**: cross-layer launch-ahead does
+not help this window, most likely because the dependency chain is inherently
+sequential (layer L+1's GPU branch cannot start before layer L's combine), so
+there is nothing to hide the cold work behind. The remaining 16K gap is therefore
+not an overlap bug; it is the amount of work in the round.
 
 State after the experiment: no stray processes, GPUs idle, tree clean, provenance
 PASS `dirty=False` at `646ea66`; the hang config lives only under
