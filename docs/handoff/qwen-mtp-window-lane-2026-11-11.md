@@ -116,3 +116,49 @@ state) against Speedy's 900 MiB. A Q3_K_M/Q2_K requant of the same NextN head
 would free ~0.5-0.8 GiB for hot experts *and* speed up the draft steps, at the
 cost of draft acceptance (currently a strong 81% at k=2 vs Speedy's 57% at k=3).
 That is an artifact decision, so it needs the user's call.
+
+## The draft-artifact axis is closed (measured)
+
+Requantizing the same NextN head with `llama-quantize --allow-requantize`:
+
+| draft quant | file | device weights | acceptance (k=2) | 16K decode |
+|---|---:|---:|---:|---:|
+| **Q4_K_M (current)** | 1.91 GB | 2,414,401,280 B | **81.2%** | **56.16** |
+| Q3_K_M | 1.36 GB | 1,866,734,208 B | 67.9% | 48.90 |
+| Q5_K_M | 2.13 GB | — | — | does not fit (draft weights+KV > admitted free VRAM) |
+| Q6_K | 2.36 GB | — | — | does not fit |
+
+Draft quality dominates: a 0.5 GiB VRAM saving (+~350 hot experts, ~+1%) costs
+13 points of acceptance (-12%). Higher quality does not fit at any reserve this
+workload can afford. The rejected quantizations were deleted; the Q4_K_M
+checkpoint is untouched.
+
+## The live admission evicts 900 experts, and reclaiming them is a net loss
+
+`[OPTION-B] decode hotset admission: selected=10460 evicted=900 resident=13.33
+GiB budget=13.34 GiB available=18.07 GiB`: the graph-build-time budget is
+1.4 GiB smaller than the startup plan assumed (the post-prefill free figure is
+18.07 GiB, not ~19.5), so 900 of the planned experts are evicted.
+
+Raising the budget back (0d004e8, reserve aligned to the planner) made decode
+**slower** (54.76 vs 56.16) despite +269 resident experts, because promotion
+needs free VRAM to move experts and that change left 0.12 GiB. `graph_alloc_floor_mib`
+768/512 does not move this budget at all (13.34 GiB unchanged; it only bounds
+the separate decode-graph admission). So the decode hot set is NOT the limiter:
+free-VRAM headroom is, because it is what lets promotion work.
+
+## Status vs the target
+
+| | target | best verified |
+|---|---:|---:|
+| 16K prefill | > 2,000 | **2,010.68** |
+| 16K decode MTP | > 60 | **56.16** (55.03-56.35, 3 reps) |
+| 16K decode plain | > 60 | 48.09 |
+
+Every lever tried is measured and recorded above. The cold MoE is at 75-85% of
+achievable DDR4 bandwidth, the draft is at its quality/size optimum, and the
+decode hot set is bounded by the free VRAM that expert promotion itself needs.
+Reaching 60 at this workload therefore needs one of: more VRAM headroom on the
+device, a faster Q2_0 cold-expert kernel (the current one is ggml patch 0016 at
+2.2x per thread), or a cheaper per-window fixed cost (attention is 8.52 ms of a
+47.8 ms cycle at batch 3).
