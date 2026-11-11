@@ -415,10 +415,28 @@ ggml_tensor *build_full_attention(FullGraph &g, ggml_context *ctx,
   // The CUDA MMA flash-attention implementation intentionally consumes Q as
   // F32 and converts/loads K and V as F16.  Casting Q to F16 selects the MMA
   // path and then trips its Q-type assertion during graph execution.
-  if (k->type == GGML_TYPE_F32)
-    k = ggml_cast(ctx, k, GGML_TYPE_F16);
-  if (v->type == GGML_TYPE_F32)
-    v = ggml_cast(ctx, v, GGML_TYPE_F16);
+  //
+  // Opt-in int8 K/V (ZEROMOE_QWEN4EXP_PREFILL_KV_Q8=1): ggml's flash-attn has
+  // native Q8_0 K/V vector kernels (fattn.cu: ggml_cuda_fattn_kv_type_supported)
+  // and Speedy's same-box reference runs --kv int8, so this is the like-for-like
+  // dtype. It is a NUMERICS change: attention over a quantised K/V produces
+  // different logits, so it cannot reproduce the F16 reference hashes.
+  static const bool kv_q8 =
+      !g.decode_mode &&
+      zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PREFILL_KV_Q8") != nullptr;
+  if (kv_q8) {
+    ggml_tensor *kq = ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, k->ne[0], k->ne[1], k->ne[2]);
+    ggml_tensor *vq = ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, v->ne[0], v->ne[1], v->ne[2]);
+    if (!kq || !vq || !ggml_cpy(ctx, k, kq) || !ggml_cpy(ctx, v, vq))
+      return nullptr;
+    k = kq;
+    v = vq;
+  } else {
+    if (k->type == GGML_TYPE_F32)
+      k = ggml_cast(ctx, k, GGML_TYPE_F16);
+    if (v->type == GGML_TYPE_F32)
+      v = ggml_cast(ctx, v, GGML_TYPE_F16);
+  }
   ggml_tensor *attn = ggml_flash_attn_ext(
       ctx, q, k, v, g.attn_mask, 1.0f / std::sqrt(static_cast<float>(g.hd)),
       0.0f, 0.0f);
