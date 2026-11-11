@@ -43,8 +43,15 @@ size_t qwen35moe_full_graph_dense_weight_bytes(const StreamingEngine &engine);
 // Device budget for the graph-native MTP draft head (NextN weights + KV +
 // workspace). The decode planner and auto-K reserve it when MTP is enabled so
 // the trunk hot set cannot starve the draft build.
+//
+// Sized from the measured draft footprint, not a round number: the shared
+// Q4_K_M checkpoint loads 2,414,401,280 B of weights (2.25 GiB) plus 2 MiB of
+// state and ~1.2 MiB of workspace, i.e. 2.25 GiB. The old 3 GiB figure held
+// 0.75 GiB that never gets allocated, and the reserve is charged against the
+// decode hot set -- at 16K that was ~530 hot experts the trunk could not hold.
+// 2.5 GiB keeps a 0.25 GiB cushion for backend allocation granularity.
 inline constexpr size_t qwen4exp_mtp_draft_budget_bytes =
-    static_cast<size_t>(3) << 30;
+    static_cast<size_t>(5) << 29;
 
 // Clamp (or auto-size, when qwen4exp_option_b_global_top_k is negative) the
 // global Option-B expert count so the decode hot set fits beside the graph's
