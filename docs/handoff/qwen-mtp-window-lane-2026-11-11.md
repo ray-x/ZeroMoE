@@ -327,3 +327,39 @@ Integration needs a ggml patch (the attention is built inside the graph by
 [hd, n_q, H, 1] F32 output layout, gate it to `n_q > 1` so the S=1 path and its
 teacher-forced hashes are untouched (the window differs at ~1e-8 from ggml's
 kernel, which changes MTP acceptance slightly but not the 64/64 S=1 gate).
+
+## GQA-aware window attention prototype: 2.5x faster at the REAL shape
+
+The first prototype was measured at HDA=128 / GQA 1:1, which is not this model.
+Probing `ggml_flash_attn_ext` on the wire (`ZM_FA_DEBUG`, isolated tree) gave the
+real window shape:
+
+```
+q=[256,3,24,1] F32   k=[256,16384,2] F16   v=[256,16384] F16   mask=f16[16384,3,1]
+```
+
+i.e. head_dim **256**, **24 query heads over 2 KV heads (GQA 12:1)**, n_q=3,
+KV 16,384. A port of the 128/no-GQA kernel therefore declined (correctly) and,
+when loosened to match, ran at 41.46 tok/s vs the 74.13 baseline because each of
+the 24 query heads re-read the same KV (12x traffic).
+
+`/tmp/opencode/fa_gqa_window.cu` is the shape-correct design: one block per
+(KV head, query column, KV chunk) owning all 12 query heads of that KV head, one
+warp per 3 query heads with accumulators in registers, no block-wide sync in the
+position loop, split-KV + merge.
+
+| | ms/layer | K+V bytes/s |
+|---|---:|---:|
+| ggml MMA (current) | 0.71 | 47 GB/s |
+| **GQA-aware split-KV, nsplit=64** | **0.277-0.285** | **118-121 GB/s** |
+
+Correctness: max abs error **3.5e-08** against a double-precision CPU attention
+at kv=1024, nsplit=64 (the whole merge path is exercised). Two harness bugs were
+found on the way (per-head softmax state, and comparing ranges where the 16K mask
+leaves the first 1024 positions masked); the kernel itself needed the warp-leader
+gate for its per-head state.
+
+At 12 full-attention layers this is ~5 ms off the ~30 ms MTP cycle, i.e.
+74 -> ~88 tok/s projected. Integration into `_ggml_attn` (dispatch already wired,
+proven to fire) is the next step: swap the kernel for this version, keep the
+`n_q > 1` gate so the S=1 64/64 reference is untouched.
