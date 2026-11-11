@@ -604,23 +604,50 @@ extern "C" int zeromoe_ggml_sched_early_cpu(
 // producer stream now waits on the lane's gate, and the scheduler will run the lane next (this must mirror the checks above).
 extern "C" int zeromoe_ggml_sched_early_cpu_pregate(
     ggml_backend_t backend, ggml_cgraph *graph, ggml_backend_t next_backend) {
-  if (zeromoe::graphsettings::active_settings().tun.early_ready_prelaunch.value == 0) return 0;
+  // Diagnostic (ZEROMOE_QWEN4EXP_PREGATE_TRACE=1): the pregate silently
+  // returning 0 is indistinguishable from the feature being off, so record the
+  // first few decline reasons per session.
+  const bool trace =
+      zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PREGATE_TRACE") != nullptr;
+  static int traced_off = 0, traced_ok = 0;
+  auto decline = [&](const char *why) {
+    if (trace && traced_off < 8) {
+      ++traced_off;
+      LOG_WARN("[PREGATE] decline: %s\n", why);
+    }
+    return 0;
+  };
+  if (zeromoe::graphsettings::active_settings().tun.early_ready_prelaunch.value == 0)
+    return decline("early_ready_prelaunch disabled");
   EarlyReadyLane *context = nullptr;
   for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
     auto *node = ggml_graph_node(graph, i);
     if (node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE ||
         node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE)
       continue;
-    if (node->op != GGML_OP_MAP_CUSTOM1 || !node->extra || context) return 0;
+    if (node->op != GGML_OP_MAP_CUSTOM1 || !node->extra)
+      return decline("split is not exactly one early-ready marker");
+    if (context)
+      return decline("more than one early-ready marker in the split");
     auto *candidate = static_cast<EarlyReadyLane *>(node->extra);
-    if (candidate->magic != EarlyReadyLane::kMagic) return 0;
+    if (candidate->magic != EarlyReadyLane::kMagic)
+      return decline("marker magic mismatch");
     context = candidate;
   }
-  if (!context || context->cpu != backend || context->device < 0) return 0;
+  if (!context)
+    return decline("no early-ready marker in the split");
+  if (context->cpu != backend) return decline("split backend is not the lane's CPU backend");
+  if (context->device < 0) return decline("lane has no CUDA device");
   // Only the CUDA backend that owns the lane's producer stream can be gated.
   const std::string want = "CUDA" + std::to_string(context->device);
-  if (want != ggml_backend_dev_name(ggml_backend_get_device(next_backend))) return 0;
-  return context->gate_next() ? 1 : 0;
+  if (want != ggml_backend_dev_name(ggml_backend_get_device(next_backend)))
+    return decline("next backend is not the lane's CUDA device");
+  if (!context->gate_next()) return decline("gate_next refused");
+  if (trace && traced_ok < 4) {
+    ++traced_ok;
+    LOG_WARN("[PREGATE] accepted (launching the next GPU split ahead of the lane)\n");
+  }
+  return 1;
 }
 
 extern "C" bool zeromoe_qwen4exp_cuda_host_node_enqueue(
