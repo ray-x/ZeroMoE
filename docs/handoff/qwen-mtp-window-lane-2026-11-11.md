@@ -432,3 +432,35 @@ Against the bars: prefill >2,000 **met**, plain >60 **met repeatably**, MTP >100
 still 34% short. Remaining MTP work: ~2.5 ms of draft steps plus whatever the
 window still exposes; the cold-expert path is on the fastest kernel available
 (Q2_0 VNNI).
+
+## Draft-depth sweep and where the MTP ceiling actually is (2026-11-12)
+
+16K, 64 generated, 3 reps + warmup, K=10,000 (`evicted=0`), patch 0022 on:
+
+| drafts k | window cols | acceptance | tokens/cycle | decode | ms/cycle |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 2 | 90.9% | 1.94 | 65.22 | 29.7 |
+| **2** | 3 | 71.2% | 2.46 | **66.25** | **37.2** |
+| 3 | 4 | 58.0% | 2.78 | 60.37 | 46.1 |
+
+Every extra draft column costs ~8-9 ms/cycle (one ~1.5 ms draft step plus one more
+token of window work) and buys +0.3-0.5 tokens/cycle. k=2 is the optimum, as it
+was before the requantisation.
+
+`[MTP-PROFILE]` at k=2: `speculate=2060ms windows=15 run=1545 prepare=40 copy=7
+commit=7 | draft steps=290 440ms` -> **1.52 ms/step**, and in the real (non-debug)
+cycle the draft is ~3 ms of ~37 ms, i.e. **~8%**. Eliminating it entirely would
+give ~71 tok/s, not 100.
+
+### The actual ceiling
+
+Per emitted token: plain decode 16.6 ms (60.36 tok/s), MTP k=2 15.1 ms, MTP k=1
+15.3 ms. The verify window costs almost exactly what plain decode costs per token,
+so MTP's gain comes from tokens/cycle (2.46x) minus the extra window work, not from
+amortising anything. Reaching 100 tok/s means 24.6 ms/cycle at k=2, i.e. **-34% on
+a cycle whose ~60% is cold-expert MoE already running on the fastest available
+kernel** (Q2_0 VNNI, 70.2 GMAC/s; the IQ2_S VNNI rewrite measured +4%).
+
+So the remaining MTP gap is not the draft (8%) and not the attention (patch 0022
+already took its measured +8.3%); it is the per-token cold-expert cost, which is
+at the kernel ceiling for this quant on this CPU.
