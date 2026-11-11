@@ -316,9 +316,12 @@ struct EarlyReadyLane {
     const size_t out_off = pos_off + 64;
     const size_t pin_bytes = out_off + align(static_cast<size_t>(d) * rows * sizeof(float));
     cudaSetDevice(device);
+    // No cudaEventBlockingSync on `ready`: the lane synchronizes on it once per
+    // layer (48 times per decode token), and the blocking flag makes the host
+    // sleep-then-wake instead of spinning, which showed up as per-layer device
+    // idle (0.23 ms/layer measured with the 100+4*l markers).
     if (pinned.allocate(pin_bytes, device) != cudaSuccess ||
-        ready.create(cudaEventDisableTiming | cudaEventBlockingSync, device) !=
-            cudaSuccess)
+        ready.create(cudaEventDisableTiming, device) != cudaSuccess)
       {
         LOG_ERROR("[EARLY-READY-PREPARE] layer=%d failed pinned buffers; "
                   "fused_builder=%d\n", trace_layer,
@@ -499,8 +502,7 @@ struct EarlyReadyLane {
 
   bool prepare_prediction_readback(ggml_backend_t backend, ggml_context *outer_ctx) {
     if (prediction_pinned.allocate(128 + k * sizeof(int32_t), device) != cudaSuccess ||
-        prediction_ready.create(cudaEventDisableTiming | cudaEventBlockingSync,
-                                device) != cudaSuccess) return false;
+        prediction_ready.create(cudaEventDisableTiming, device) != cudaSuccess) return false;
     prediction_ids = reinterpret_cast<int32_t *>(prediction_pinned.get());
     prediction_epoch = reinterpret_cast<unsigned long long *>(
         prediction_pinned.get() + 64);
