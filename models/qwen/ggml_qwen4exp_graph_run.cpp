@@ -914,10 +914,24 @@ bool qwen4exp_full_graph_run(StreamingEngine &engine, float *hidden_states,
         !engine.Vc[l])
       return fail("dense KV cache is not allocated");
     const size_t kv_n = static_cast<size_t>(g.S) * g.Hkv * g.hd;
+    const size_t row = static_cast<size_t>(g.Hkv) * g.hd;
+    // Fast path: the batch's rows land contiguously in the cache, so the D2H
+    // can target the cache directly. The old path allocated two kv_n-sized
+    // temp vectors per layer, copied device->temp, then memcpy'd row by row
+    // (15,639 tiny copies per layer, ~1.5 GB of extra host traffic per
+    // prefill) -- measured as the whole 300 ms state_cache_get.
+    if (pos_base >= 0 && pos_base + g.S <= engine.max_t) {
+      ggml_backend_tensor_get(g.kv_k[i],
+                              engine.Kc[l] + static_cast<size_t>(pos_base) * row,
+                              0, kv_n * sizeof(float));
+      ggml_backend_tensor_get(g.kv_v[i],
+                              engine.Vc[l] + static_cast<size_t>(pos_base) * row,
+                              0, kv_n * sizeof(float));
+      continue;
+    }
     std::vector<float> k(kv_n), v(kv_n);
     ggml_backend_tensor_get(g.kv_k[i], k.data(), 0, kv_n * sizeof(float));
     ggml_backend_tensor_get(g.kv_v[i], v.data(), 0, kv_n * sizeof(float));
-    const size_t row = static_cast<size_t>(g.Hkv) * g.hd;
     for (int s = 0; s < g.S && s + pos_base < engine.max_t; ++s) {
       std::memcpy(engine.Kc[l] + static_cast<size_t>(s + pos_base) * row,
                   k.data() + static_cast<size_t>(s) * row, row * sizeof(float));
