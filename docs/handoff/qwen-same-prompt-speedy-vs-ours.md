@@ -90,3 +90,21 @@ draft-head reserve), `9136757` (per-token step times), plus this session's
 `ef2b5e8` (GDN state copies expanded inline) which is the only session commit
 that touches decode-side node ordering. `restores` is 58-76 per run, so the
 checkpoint/rollback path is a co-suspect with the window MoE span.
+
+## Bisect log
+
+| step | change | MTP decode (palin, 463) | verdict |
+|---|---|---:|---|
+| baseline cfg, current HEAD | — | 50.39 | reference for the bisect |
+| `ef2b5e8` reverted | inline GDN state-copy expansion | **51.49** | NOT the regression (+1.1%, noise) |
+
+Next candidates, in cost order: `650d195` (F16 decode KV), `75d9f3a` (GDN
+snapshot lifetime), `9136757` (per-token step times), `7ab6f57`/`c60358f`
+(decode admission + MTP draft-head reserve).
+
+The key open question the numbers point at: the window's MoE span is ~47-54 ms
+real for 4 tokens (~12-13 ms/token) against 10.6 ms for an S=1 token, i.e. it is
+per-token cost wearing a window label. Either the early-ready lane is invoked
+once per token inside the window (n_tok=1 x4) instead of once with n_tok=4, or
+the window's MoE is built per token rather than as one [D,S] op. One log line in
+the lane's window path (calls, n_tok) settles it before any further revert work.
