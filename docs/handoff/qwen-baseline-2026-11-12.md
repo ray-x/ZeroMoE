@@ -231,3 +231,30 @@ An attempt to improve the window attention further (one block per KV head servin
 all window columns, to fetch the KV once instead of once per column) regressed to
 40.06 tok/s and was reverted; the shipped single-column kernel (0.28 ms/layer)
 remains. Current verified state after the revert: 16K MTP 63.63 tok/s.
+
+## 11. Final verified matrix (2026-11-12, commit 1ca53d3 + patch 0022)
+
+Applied ggml tree byte-identical to the committed patch; provenance PASS
+`dirty=False`; `--full-fit` PASS.
+
+| workload | mode | K | reps | prefill | decode | every rep >60 |
+|---|---|---:|---:|---:|---:|---|
+| 16K (15,639 tok) | plain | 11,000 | 5 | **2,086.49** | **60.36** (60.32-60.55) | yes |
+| 16K | MTP k=2 | 10,000 | 3 | 2,051.61 | **67.13** (66.76-67.63) | yes |
+| 29-token | plain | 11,000 | 3 | n/a | **62.82** (62.72-63.04) | yes |
+| 29-token | MTP k=2 | 13,000 | 3 | n/a | **92.92** (91.59-95.81) | yes |
+
+Two earlier numbers in this document are superseded by noise, not by a change:
+the 29-token plain figure of 59.12 was a single-run outlier (three reps now give
+62.72-63.04), and the MTP-ceiling discussion above assumed the pre-draft-sweep
+configuration.
+
+Rejected experiments this round, with their measurements:
+
+| change | result | why rejected |
+|---|---|---|
+| window attention: one block per KV head serving all columns | 40.06 tok/s (vs 63.6) | 12 heads x 4 columns of accumulators spill registers; the KV-fetch-once win is smaller than the occupancy loss |
+| window attention with n_q >= 1 (also serve plain decode) | 49.09 tok/s (vs 60.36) | one column cannot amortise the per-position register work; ggml's path is better at S=1 |
+
+Both were reverted; the applied ggml equals the committed patch (verified byte for
+byte).
