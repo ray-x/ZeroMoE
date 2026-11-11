@@ -146,7 +146,7 @@ void hc_flatten_and_norm(StreamingEngine &engine, int S, int HC, int D,
   int width = HC * D;
   out_normed.resize((size_t)S * width);
   for (int s = 0; s < S; ++s) {
-    const float *row = engine.hc_stream_buf.data() + (size_t)s * width;
+    const float *row = engine.hc_stream_data() + (size_t)s * width;
     float *out = out_normed.data() + (size_t)s * width;
     double ss = 0.0;
     for (int i = 0; i < width; ++i) ss += (double)row[i] * row[i];
@@ -306,7 +306,7 @@ void hc_pre_collapse(StreamingEngine &engine, int layer_idx, int sub_block,
 
     // Collapse: hidden_states[s][d] = sum_h pre_gate[h] * stream[s][h][d].
     float *out = hidden_states + (size_t)s * D;
-    const float *streams = engine.hc_stream_buf.data() + (size_t)s * HC * D;
+    const float *streams = engine.hc_stream_data() + (size_t)s * HC * D;
     std::memset(out, 0, (size_t)D * sizeof(float));
     for (int h = 0; h < HC; ++h) {
       const float *stream_h = streams + (size_t)h * D;
@@ -337,7 +337,7 @@ void hc_post_combine(StreamingEngine &engine, int layer_idx, int sub_block,
     const float *pg = engine.hc_post_gate_scratch.data() + (size_t)s * HC;
     const float *cb = engine.hc_comb_scratch.data() + (size_t)s * HC * HC;
     const float *old_streams =
-        engine.hc_stream_buf.data() + (size_t)s * HC * D;
+        engine.hc_stream_data() + (size_t)s * HC * D;
     const float *sub_out = sub_block_out + (size_t)s * D;
     float *out_streams = new_streams.data() + (size_t)s * HC * D;
 
@@ -362,7 +362,7 @@ void hc_post_combine(StreamingEngine &engine, int layer_idx, int sub_block,
     dsv41_trace::save(post_label, layer_idx, 0, hidden_states,
                       (size_t)S * D);
     dsv41_trace::save(streams_label, layer_idx, 0,
-                      engine.hc_stream_buf.data(), (size_t)S * HC * D);
+                      engine.hc_stream_data(), (size_t)S * HC * D);
   }
 
   // hidden_states is left holding the collapsed single-stream value the
@@ -379,7 +379,7 @@ void hc_post_combine(StreamingEngine &engine, int layer_idx, int sub_block,
   // immediately).
   for (int s = 0; s < S; ++s) {
     std::memcpy(hidden_states + (size_t)s * D,
-                engine.hc_stream_buf.data() + (size_t)s * HC * D,
+                engine.hc_stream_data() + (size_t)s * HC * D,
                 (size_t)D * sizeof(float));
   }
 }
@@ -407,7 +407,7 @@ void hc_post_combine(StreamingEngine &engine, int layer_idx, int sub_block,
 // receives [S,HC].
 // `in_streams`: the [S, HC, D] multi-stream state to mix, stream-major per
 // token (same layout as engine.hc_stream_buf). Defaults to nullptr, meaning
-// "use engine.hc_stream_buf.data()" -- the trunk's own live, shared
+// "use engine.hc_stream_data()" -- the trunk's own live, shared
 // residual state, exactly as before this parameter was added (both
 // pre-existing call sites omit it, so their behavior is byte-for-byte
 // unchanged). qwen4exp_mtp_forward (execution_layer.cpp) passes its own
@@ -435,7 +435,7 @@ void qwen4exp_hc_mix_impl(StreamingEngine &engine,
   const int hc_dim = HC * D;
   const int hc_lr = c.hc_low_rank;
   const float *const streams_base =
-      in_streams ? in_streams : engine.hc_stream_buf.data();
+      in_streams ? in_streams : engine.hc_stream_data();
 
   // 1. grouped RMS norm: ggml_rms_norm over x [n_embd, hc, T] normalizes
   // over ne0 = n_embd PER (stream, token) with NO learned gain (the gain is
@@ -577,7 +577,7 @@ bool qwen4exp_hc_prepare_host_layer_input(StreamingEngine &engine,
   // view before its gather/hash update.
   if (!qwen4exp_is_ple_layer(engine.model_file.architecture_config, layer_idx))
     return true;
-  if (GgmlHcRunner::instance().download_streams(engine.hc_stream_buf.data(), S))
+  if (GgmlHcRunner::instance().download_streams(engine.hc_stream_data(), S))
     return true;
   hc_ggml_abort(engine, S, "layer-input host sync failed");
   return false;
@@ -591,7 +591,7 @@ bool qwen4exp_hc_prepare_host_layer_input(StreamingEngine &engine,
 bool qwen4exp_hc_download_streams(StreamingEngine &engine, int S) {
   if (!g_hc_ggml_live) return true;
   return GgmlHcRunner::instance().download_streams(
-      engine.hc_stream_buf.data(), S);
+      engine.hc_stream_data(), S);
 }
 
 bool qwen4exp_hc_commit_host_layer_input(StreamingEngine &engine,
@@ -599,7 +599,7 @@ bool qwen4exp_hc_commit_host_layer_input(StreamingEngine &engine,
   if (!g_hc_ggml_live) return true;
   if (!qwen4exp_is_ple_layer(engine.model_file.architecture_config, layer_idx))
     return true;
-  if (GgmlHcRunner::instance().upload_streams(engine.hc_stream_buf.data(), S))
+  if (GgmlHcRunner::instance().upload_streams(engine.hc_stream_data(), S))
     return true;
   hc_ggml_abort(engine, S, "layer-input device sync failed");
   return false;
@@ -678,7 +678,7 @@ static bool hc_ggml_register(StreamingEngine &engine, int layer, int sub,
 static void hc_ggml_abort(StreamingEngine &engine, int S, const char *why) {
   if (!g_hc_ggml_live) return;
   auto &c = engine.model_file.architecture_config;
-  GgmlHcRunner::instance().download_streams(engine.hc_stream_buf.data(), S);
+  GgmlHcRunner::instance().download_streams(engine.hc_stream_data(), S);
   // Device HC post-combine normally consumes t_inject_ directly.  The host
   // copy is only needed if this forward pass is being abandoned and a later
   // fallback hook must finish the current bracket on CPU.  Keeping it lazy
@@ -879,7 +879,7 @@ void qwen4exp_hc_post_combine(StreamingEngine &engine, int layer_idx,
 #pragma omp parallel for if (S > 1) schedule(static)
   for (int s = 0; s < S; ++s) {
     const float *inj = engine.qwen4exp_hc_inject.data() + (size_t)s * HC;
-    float *streams = engine.hc_stream_buf.data() + (size_t)s * HC * D;
+    float *streams = engine.hc_stream_data() + (size_t)s * HC * D;
     const float *sub_out = sub_block_out + (size_t)s * D;
     for (int h = 0; h < HC; ++h) {
       // 2*sigmoid centres the scatter weight on 1, so a zero injection is a
@@ -890,13 +890,13 @@ void qwen4exp_hc_post_combine(StreamingEngine &engine, int layer_idx,
     }
   }
   check_finite_hc("hc_stream_buf (post qwen4exp hc_post_combine)", layer_idx,
-                  engine.hc_stream_buf.data(), (size_t)S * HC * D, HC * D);
+                  engine.hc_stream_data(), (size_t)S * HC * D, HC * D);
 
   // Keep hidden_states well-defined between sub-blocks (stream 0), same
   // convention as hc_post_combine above.
   for (int s = 0; s < S; ++s) {
     std::memcpy(hidden_states + (size_t)s * D,
-                engine.hc_stream_buf.data() + (size_t)s * HC * D,
+                engine.hc_stream_data() + (size_t)s * HC * D,
                 (size_t)D * sizeof(float));
   }
 }
@@ -1070,19 +1070,34 @@ void hc_expand_embedding(StreamingEngine &engine, const float *hidden_states,
   engine.hc_final_pre_mix.clear();
   for (int s = 0; s < S; ++s)
     engine.hc_pending_pre_mix[(size_t)s * HC] = 1.0f;
-  engine.hc_stream_buf.resize((size_t)S * HC * D);
+  const size_t hc_stream_n = (size_t)S * HC * D;
+  // Qwen graph paths bind this buffer directly as the prefill graph input, so
+  // it must be 64-byte aligned (ggml TENSOR_ALIGNMENT); a std::vector<float>
+  // base is only 16-byte aligned. Other families keep the vector.
+  if (engine.family_ops.family == ModelFamily::Qwen4Exp) {
+    const size_t need = hc_stream_n * sizeof(float);
+    if (engine.hc_stream_aligned_bytes < need) {
+      void *p = nullptr;
+      if (posix_memalign(&p, 64, need) == 0 && p) {
+        free(engine.hc_stream_aligned);
+        engine.hc_stream_aligned = p;
+        engine.hc_stream_aligned_bytes = need;
+      }
+    }
+  }
+  if (!engine.hc_stream_aligned) engine.hc_stream_buf.resize(hc_stream_n);
   // Structural repeat, no weights -- every one of the HC streams starts as
   // an identical copy of the token embedding (ggml_repeat_4d in
   // deepseek4.cpp's model-input handling).
   for (int s = 0; s < S; ++s) {
     const float *emb = hidden_states + (size_t)s * D;
     for (int h = 0; h < HC; ++h) {
-      std::memcpy(engine.hc_stream_buf.data() + ((size_t)s * HC + h) * D,
+      std::memcpy(engine.hc_stream_data() + ((size_t)s * HC + h) * D,
                   emb, (size_t)D * sizeof(float));
     }
   }
   check_finite_hc("hc_stream_buf (post hc_expand_embedding)", -1,
-                  engine.hc_stream_buf.data(), (size_t)S * HC * D, HC * D);
+                  engine.hc_stream_data(), (size_t)S * HC * D, HC * D);
 
   // Hand the freshly expanded streams to the GPU and make the device copy
   // authoritative for the rest of this forward pass. This is the ONLY upload:
@@ -1090,7 +1105,7 @@ void hc_expand_embedding(StreamingEngine &engine, const float *hidden_states,
   // CPU path it replaces, which is the whole reason the runner keeps state.
   g_hc_ggml_live = false;
   if (hc_ggml_usable(engine, D) &&
-      GgmlHcRunner::instance().upload_streams(engine.hc_stream_buf.data(), S))
+      GgmlHcRunner::instance().upload_streams(engine.hc_stream_data(), S))
     g_hc_ggml_live = true;
 }
 
@@ -1140,7 +1155,7 @@ void hc_collapse_output(StreamingEngine &engine, float *hidden_states, int S,
   // model-level collapse below (and anything else that reads hc_stream_buf)
   // sees the real streams. One download per forward pass.
   if (g_hc_ggml_live) {
-    GgmlHcRunner::instance().download_streams(engine.hc_stream_buf.data(), S);
+    GgmlHcRunner::instance().download_streams(engine.hc_stream_data(), S);
     g_hc_ggml_live = false;
   }
   const auto after_hc = std::chrono::steady_clock::now();
@@ -1158,7 +1173,7 @@ void hc_collapse_output(StreamingEngine &engine, float *hidden_states, int S,
   if (detect_model_family(engine.model_file) == ModelFamily::GLM5NEXT) {
     const float inv_hc = 1.0f / (float)HC;
     for (int s = 0; s < S; ++s) {
-      const float *streams = engine.hc_stream_buf.data() + (size_t)s * HC * D;
+      const float *streams = engine.hc_stream_data() + (size_t)s * HC * D;
       float *out = hidden_states + (size_t)s * D;
       std::memcpy(out, streams, (size_t)D * sizeof(float));
       for (int h = 1; h < HC; ++h) {
@@ -1198,7 +1213,7 @@ void hc_collapse_output(StreamingEngine &engine, float *hidden_states, int S,
       return;
     }
     for (int s = 0; s < S; ++s) {
-      const float *streams = engine.hc_stream_buf.data() + (size_t)s * HC * D;
+      const float *streams = engine.hc_stream_data() + (size_t)s * HC * D;
       const float *mix = engine.hc_final_pre_mix.data() + (size_t)s * HC;
       float *out = hidden_states + (size_t)s * D;
       std::memset(out, 0, (size_t)D * sizeof(float));
@@ -1229,7 +1244,7 @@ void hc_collapse_output(StreamingEngine &engine, float *hidden_states, int S,
 
   for (int s = 0; s < S; ++s) {
     const float *row = gate_logits.data() + (size_t)s * HC;
-    const float *streams = engine.hc_stream_buf.data() + (size_t)s * HC * D;
+    const float *streams = engine.hc_stream_data() + (size_t)s * HC * D;
     float *out = hidden_states + (size_t)s * D;
     std::memset(out, 0, (size_t)D * sizeof(float));
     for (int h = 0; h < HC; ++h) {

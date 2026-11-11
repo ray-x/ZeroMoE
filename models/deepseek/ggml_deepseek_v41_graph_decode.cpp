@@ -138,9 +138,9 @@ void engram_node(ggml_tensor *dst, const ggml_tensor *a, int ith, int,
   auto &s = *static_cast<DecodeSite *>(ud);
   auto &g = *s.owner;
   auto &e = *g.engine;
-  std::memcpy(e.hc_stream_buf.data(), a->data, ggml_nbytes(a));
+  std::memcpy(e.hc_stream_data(), a->data, ggml_nbytes(a));
   e.family_ops.layer_input_fn(e, s.layer, 1, g.pos, &g.token);
-  std::memcpy(dst->data, e.hc_stream_buf.data(), ggml_nbytes(dst));
+  std::memcpy(dst->data, e.hc_stream_data(), ggml_nbytes(dst));
   dsv41_trace::save("post-input-hook", s.layer, g.pos,
                     static_cast<const float *>(dst->data), g.D);
   g.node_ms_total[kHcAndEngram] +=
@@ -157,9 +157,9 @@ void hc_pre_node(ggml_tensor *dst, int ith, int, void *ud) {
   const size_t stream_bytes = (size_t)g.D * g.HC * sizeof(float);
   if (!dst->src[0] || !dst->src[0]->data || !e.family_ops.hc_pre_fn ||
       ggml_nbytes(dst->src[0]) != stream_bytes ||
-      e.hc_stream_buf.size() < (size_t)g.D * g.HC)
+      e.hc_stream_elems() < (size_t)g.D * g.HC)
     throw std::runtime_error("DeepSeek-V4.1 decode HC pre state is not ready");
-  std::memcpy(e.hc_stream_buf.data(), dst->src[0]->data, stream_bytes);
+  std::memcpy(e.hc_stream_data(), dst->src[0]->data, stream_bytes);
   e.family_ops.hc_pre_fn(e, s.layer, s.sub_block,
                          static_cast<float *>(dst->data), 1, g.D);
   const char *label = s.sub_block == 0 ? "hc-attn-pre" : "hc-ffn-pre";
@@ -245,16 +245,16 @@ void hc_post_node(ggml_tensor *dst, int ith, int, void *ud) {
       !dst->src[1] || !dst->src[1]->data ||
       ggml_nelements(dst->src[0]) != (size_t)g.D ||
       ggml_nelements(dst->src[1]) != stream_elements ||
-      e.hc_stream_buf.size() < stream_elements ||
+      e.hc_stream_elems() < stream_elements ||
       g.hc_hidden_scratch.size() < (size_t)g.D)
     throw std::runtime_error("DeepSeek-V4.1 decode HC post state is not ready");
-  std::memcpy(e.hc_stream_buf.data(), dst->src[1]->data,
+  std::memcpy(e.hc_stream_data(), dst->src[1]->data,
               stream_elements * sizeof(float));
   e.family_ops.hc_post_fn(e, s.layer, s.sub_block,
                           g.hc_hidden_scratch.data(),
                           static_cast<const float *>(dst->src[0]->data), 1,
                           g.D);
-  std::memcpy(dst->data, e.hc_stream_buf.data(),
+  std::memcpy(dst->data, e.hc_stream_data(),
               stream_elements * sizeof(float));
   const char *hidden_label =
       s.sub_block == 0 ? "post-attn" : "post-ffn";
@@ -262,7 +262,7 @@ void hc_post_node(ggml_tensor *dst, int ith, int, void *ud) {
       s.sub_block == 0 ? "post-attn-streams" : "post-ffn-streams";
   dsv41_trace::save(hidden_label, s.layer, g.pos,
                     g.hc_hidden_scratch.data(), (size_t)g.D);
-  dsv41_trace::save(stream_label, s.layer, g.pos, e.hc_stream_buf.data(),
+  dsv41_trace::save(stream_label, s.layer, g.pos, e.hc_stream_data(),
                     stream_elements);
   const auto pilot_start = std::chrono::steady_clock::now();
   if (s.sub_block == 1)
@@ -1089,13 +1089,13 @@ bool deepseek_v41_full_graph_decode_run(StreamingEngine &e, float *hidden,
   if (g.expert.buffer || g.expert.capacity || g.expert_source_base ||
       !g.expert_source_views.empty())
     throw std::logic_error("DeepSeek decode graph allocated duplicate MoE storage");
-  if (e.hc_stream_buf.size() != static_cast<size_t>(g.D * g.HC) ||
+  if (e.hc_stream_elems() != static_cast<size_t>(g.D * g.HC) ||
       e.hc_pending_pre_mix.size() != static_cast<size_t>(g.HC)) return false;
   g.pos = pos; g.token = *ids;
   g.ram = runtime_ram; g.prefetch = runtime_prefetch; g.scratch = runtime_scratch;
   if (g.runs == 0) g.perf_at_first_run = perf().snapshot();
   const auto node_ms_before = g.node_ms_total;
-  std::memcpy(g.input->data, e.hc_stream_buf.data(), g.D * g.HC * sizeof(float));
+  std::memcpy(g.input->data, e.hc_stream_data(), g.D * g.HC * sizeof(float));
   if (g.hc_carry_in)
     std::memcpy(g.hc_carry_in->data, e.hc_pending_pre_mix.data(), g.HC * sizeof(float));
   const auto start = std::chrono::steady_clock::now();
@@ -1108,7 +1108,7 @@ bool deepseek_v41_full_graph_decode_run(StreamingEngine &e, float *hidden,
     throw std::runtime_error("DeepSeek-V4.1 decode graph compute failed");
   }
   ggml_backend_tensor_get(g.output, hidden, 0, g.D * sizeof(float));
-  ggml_backend_tensor_get(g.final_streams, e.hc_stream_buf.data(), 0,
+  ggml_backend_tensor_get(g.final_streams, e.hc_stream_data(), 0,
                            g.D * g.HC * sizeof(float));
   if (g.hc_carry_in && g.dsv41_final_pre_mix) {
     // The last FFN pre-gate is both the next token's attention carry and the
@@ -1235,14 +1235,14 @@ bool deepseek_v41_split_decode_run(StreamingEngine &e, int split_layer, float *h
   const auto &c = e.model_file.architecture_config;
   const int n = c.n_layers;
   const size_t streams = (size_t)c.hidden * c.hc_mult, hc = (size_t)c.hc_mult;
-  if (split_layer <= 0 || split_layer >= n || !hidden || !ids || e.hc_stream_buf.size() != streams ||
+  if (split_layer <= 0 || split_layer >= n || !hidden || !ids || e.hc_stream_elems() != streams ||
       e.hc_pending_pre_mix.size() != hc) return false;
   // The boundary that would cross the network: streams + carry, in explicit buffers.
   static thread_local std::vector<float> boundary_streams, boundary_carry;
   boundary_streams.resize(streams);
   boundary_carry.resize(hc);
   DsvRangeIO a;
-  a.streams_in = e.hc_stream_buf.data();
+  a.streams_in = e.hc_stream_data();
   a.carry_in = e.hc_pending_pre_mix.data();
   a.streams_out = boundary_streams.data();
   a.carry_out = boundary_carry.data();
@@ -1255,7 +1255,7 @@ bool deepseek_v41_split_decode_run(StreamingEngine &e, int split_layer, float *h
   DsvRangeIO b;
   b.streams_in = boundary_streams.data();
   b.carry_in = boundary_carry.data();
-  b.streams_out = e.hc_stream_buf.data();
+  b.streams_out = e.hc_stream_data();
   b.carry_out = e.hc_final_pre_mix.data();
   b.hidden = hidden;
   b.logits = logits;

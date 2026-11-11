@@ -26,7 +26,7 @@ bool qwen4exp_full_graph_window_run(StreamingEngine &engine, int S, int pos_base
     return false;
   FullGraph &g = *g_graph;
   const size_t W = static_cast<size_t>(g.D) * g.HC;
-  if (engine.hc_stream_buf.size() < W * static_cast<size_t>(S) || !g.input ||
+  if (engine.hc_stream_elems() < W * static_cast<size_t>(S) || !g.input ||
       !g.logits || ggml_nelements(g.logits) <
           static_cast<int64_t>(S) * engine.model_file.architecture_config.vocab ||
       !g.final_streams ||
@@ -36,7 +36,7 @@ bool qwen4exp_full_graph_window_run(StreamingEngine &engine, int S, int pos_base
     return false;
 
   ZE_NVTX("win.run");
-  std::memcpy(g.input->data, engine.hc_stream_buf.data(),
+  std::memcpy(g.input->data, engine.hc_stream_data(),
               W * static_cast<size_t>(S) * sizeof(float));
   auto *positions = static_cast<int32_t *>(g.positions->data);
   for (int i = 0; i < S; ++i)

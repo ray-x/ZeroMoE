@@ -421,9 +421,30 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
                          static_cast<size_t>(g.D) * g.S * sizeof(float),
                          "qwen_full_input");
   } else {
-    g.input = host_input(g, g.ctx, GGML_TYPE_F32, {g.D, g.HC, g.S},
-                         static_cast<size_t>(g.D) * g.HC * g.S * sizeof(float),
-                         "qwen_full_input");
+    // Qwen4Exp: the expanded HC input already lives in a 64-byte aligned
+    // buffer (engine.hc_stream_aligned, filled by hc_expand_embedding and
+    // updated by the PLE pass). Bind the graph input straight to it instead of
+    // allocating a staging buffer and memcpy'ing D*HC*S floats (640 MB at
+    // S=15639) on every prefill -- that copy measured 151 ms of the prefill
+    // wall. Falls back to the staging buffer if the aligned home is absent.
+    const size_t in_bytes =
+        static_cast<size_t>(g.D) * g.HC * g.S * sizeof(float);
+    ggml_tensor *aliased = nullptr;
+    if (g.engine->hc_stream_elems() >=
+        static_cast<size_t>(g.D) * g.HC * g.S) {
+      ggml_tensor *t =
+          ggml_new_tensor_3d(g.ctx, GGML_TYPE_F32, g.D, g.HC, g.S);
+      void *p = g.engine->hc_stream_data();
+      if (t && g.bind_host(t, p, in_bytes, GGML_BACKEND_BUFFER_USAGE_COMPUTE)) {
+        ggml_set_input(t);
+        ggml_set_name(t, "qwen_full_input");
+        g.host_inputs.push_back(p);
+        aliased = t;
+      }
+    }
+    g.input = aliased ? aliased
+                      : host_input(g, g.ctx, GGML_TYPE_F32, {g.D, g.HC, g.S},
+                                   in_bytes, "qwen_full_input");
   }
   g.position_ids_per_token =
       g.engine->family_ops.family == ModelFamily::Qwen &&

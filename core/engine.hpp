@@ -710,6 +710,22 @@ public:
     // scratch buffers). Sized [S * hc_mult * D] floats, resized once per
     // layers_forward_gguf call (S can change between prefill and decode).
     std::vector<float> hc_stream_buf;
+    // Qwen-only 64-byte aligned home for the expanded HC input. ggml requires
+    // TENSOR_ALIGNMENT (64) for a buffer pointer, and std::vector<float> only
+    // guarantees 16, so binding the graph input to hc_stream_buf is rejected.
+    // When this is allocated (Qwen graph paths) every HC-stream reader/writer
+    // goes through hc_stream_data()/hc_stream_elems(); for every other family
+    // it stays null and those accessors return hc_stream_buf unchanged.
+    void *hc_stream_aligned = nullptr;
+    size_t hc_stream_aligned_bytes = 0;
+    float *hc_stream_data() {
+      return hc_stream_aligned ? static_cast<float *>(hc_stream_aligned)
+                               : hc_stream_buf.data();
+    }
+    size_t hc_stream_elems() const {
+      return hc_stream_aligned ? hc_stream_aligned_bytes / sizeof(float)
+                               : hc_stream_buf.size();
+    }
     // Reference HC carry: previous FFN pre-mix feeds the next layer's
     // attention, and the final FFN pre-mix collapses V4.1 output.
     std::vector<float> hc_pending_pre_mix;
@@ -1151,6 +1167,11 @@ public:
         for (float* p : Kc) if (p) free(p);
         for (float* p : Vc) if (p) free(p);
         for (float* p : KVc) if (p) free(p);
+        if (hc_stream_aligned) {
+            free(hc_stream_aligned);
+            hc_stream_aligned = nullptr;
+            hc_stream_aligned_bytes = 0;
+        }
         MemoryGuard::release_host_bytes(host_memory_reservation_bytes);
         host_memory_reservation_bytes = 0;
 

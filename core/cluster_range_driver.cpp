@@ -170,10 +170,10 @@ std::expected<void, std::string> EngineRunner::run_range_driver() {
         return std::unexpected("range driver: " + err);
       io_ms += ms_since(t_io);
     } else {
-      if (engine.hc_stream_buf.size() < stream_floats)
+      if (engine.hc_stream_elems() < stream_floats)
         return std::unexpected("range driver: no boundary streams were produced at step " + tag);
       const auto t_io = Clock::now();
-      if (!write_f32(out_dir / ("b_" + tag + ".f32"), engine.hc_stream_buf.data(), stream_floats, err))
+      if (!write_f32(out_dir / ("b_" + tag + ".f32"), engine.hc_stream_data(), stream_floats, err))
         return std::unexpected("range driver: " + err);
       io_ms += ms_since(t_io);
     }

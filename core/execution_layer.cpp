@@ -1255,11 +1255,11 @@ void layers_forward_gguf(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
       if (engine.family_ops.family == ModelFamily::DeepSeek_V41)
         dsv41_trace::save(
             "post-input-hook", l, pos_base,
-            engine.hc_stream_buf.data() + (size_t)(S - 1) * c.hc_mult * D,
+            engine.hc_stream_data() + (size_t)(S - 1) * c.hc_mult * D,
             D);
       if (engine.family_ops.family == ModelFamily::DeepSeek_V41 && S > 1)
         dsv41_trace::save("post-input-hook-seq", l, pos_base,
-                          engine.hc_stream_buf.data(),
+                          engine.hc_stream_data(),
                           (size_t)S * c.hc_mult * D);
       // A/A diagnostic: after a sparse Qwen PLE layer has modified the
       // host HC copy and committed it back to the device-authoritative
@@ -1381,10 +1381,10 @@ void layers_forward_gguf(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
       dsv41_trace::save("post-attn", l, pos_base,
                         hidden_states + (size_t)(S - 1) * D, D);
     if (engine.family_ops.family == ModelFamily::DeepSeek_V41 &&
-        engine.hc_stream_buf.size() >= (size_t)S * c.hc_mult * D)
+        engine.hc_stream_elems() >= (size_t)S * c.hc_mult * D)
       dsv41_trace::save(
           "post-attn-streams", l, pos_base,
-          engine.hc_stream_buf.data() + (size_t)(S - 1) * c.hc_mult * D,
+          engine.hc_stream_data() + (size_t)(S - 1) * c.hc_mult * D,
           (size_t)c.hc_mult * D);
     if (trace)
       LOG_STREAM_VERBOSE() << "[TRACE l=" << l << "] post-attn |attn_out|="
@@ -1686,10 +1686,10 @@ void layers_forward_gguf(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
     if (engine.family_ops.family == ModelFamily::DeepSeek_V41) {
       dsv41_trace::save("post-ffn", l, pos_base,
                         hidden_states + (size_t)(S - 1) * D, D);
-      if (engine.hc_stream_buf.size() >= (size_t)S * c.hc_mult * D)
+      if (engine.hc_stream_elems() >= (size_t)S * c.hc_mult * D)
         dsv41_trace::save(
             "post-ffn-streams", l, pos_base,
-            engine.hc_stream_buf.data() + (size_t)(S - 1) * c.hc_mult * D,
+            engine.hc_stream_data() + (size_t)(S - 1) * c.hc_mult * D,
             (size_t)c.hc_mult * D);
       if (dsv41_trace::enabled(l, pos_base) &&
           (int)scratch.tok_topk_ids.size() >= c.topk &&
@@ -1814,7 +1814,7 @@ void layers_forward_gguf(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
       }
       if (!gpu_pilot_ok) {
         const size_t hc_need = (size_t)S * c.hc_mult * D;
-        const bool host_snapshot_ok = engine.hc_stream_buf.size() >= hc_need &&
+        const bool host_snapshot_ok = engine.hc_stream_elems() >= hc_need &&
                                       qwen4exp_hc_download_streams(engine, S);
         if (!host_snapshot_ok) {
           perf().n_qwen_pilot_sync_fail.fetch_add(1, std::memory_order_relaxed);
@@ -1826,7 +1826,7 @@ void layers_forward_gguf(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
                                qwen_router_it->second.host_ptr)) {
             if (!gpu_pilot_ok) {
               const float *proxy =
-                  engine.hc_stream_buf.data() + (size_t)(S - 1) * c.hc_mult * D;
+                  engine.hc_stream_data() + (size_t)(S - 1) * c.hc_mult * D;
               dense_proj(engine, qwen_router_key, proxy,
                          scratch.qwen_pilot_logits.data(), 1, D, c.n_experts);
               apply_gating_activation(

@@ -31,7 +31,7 @@ bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
   FullGraph &g = *g_graph;
   const bool standard_qwen = engine.family_ops.family == ModelFamily::Qwen;
   if (!standard_qwen &&
-      engine.hc_stream_buf.size() < static_cast<size_t>(g.D) * g.HC)
+      engine.hc_stream_elems() < static_cast<size_t>(g.D) * g.HC)
     return false;
   if (has_ple_layer(engine.model_file.architecture_config) &&
       (!g.ple_embedding || !token_ids))
@@ -53,7 +53,7 @@ bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
 
   const float *graph_input = standard_qwen
                                  ? hidden_states
-                                 : engine.hc_stream_buf.data();
+                                 : engine.hc_stream_data();
   std::memcpy(g.input->data, graph_input,
               static_cast<size_t>(g.D) * g.HC * sizeof(float));
   auto *positions = static_cast<int32_t *>(g.positions->data);
@@ -483,7 +483,7 @@ bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
   if (g.ranged() && !g.range_last()) {
     // A pipeline node that stops before the head: its output streams are the next node's input. They go back into
     // hc_stream_buf, the same buffer a node reads its input from, and nothing else is produced.
-    ggml_backend_tensor_get(g.final_streams, engine.hc_stream_buf.data(), 0,
+    ggml_backend_tensor_get(g.final_streams, engine.hc_stream_data(), 0,
                             static_cast<size_t>(g.D) * g.HC * sizeof(float));
     g.decode_last_pos = pos_base;
     g.decode_host_state_dirty = false;
@@ -783,14 +783,17 @@ bool qwen4exp_full_graph_run(StreamingEngine &engine, float *hidden_states,
     return fail("PLE graph input is missing");
   }
   const float *prefill_input =
-      standard_qwen ? hidden_states : engine.hc_stream_buf.data();
+      standard_qwen ? hidden_states : engine.hc_stream_data();
   if (g.host_inputs.empty() ||
       (!standard_qwen &&
-       engine.hc_stream_buf.size() < static_cast<size_t>(g.D) * g.HC * S))
+       engine.hc_stream_elems() < static_cast<size_t>(g.D) * g.HC * S))
     return fail(standard_qwen ? "standard Qwen prefill input is missing"
                               : "expanded HC input is missing or too small");
-  std::memcpy(g.host_inputs[0], prefill_input,
-              static_cast<size_t>(g.D) * g.HC * S * sizeof(float));
+  // The graph input may already alias this buffer (build_graph binds the
+  // aligned HC stream directly); only copy for a distinct staging buffer.
+  if (g.host_inputs[0] != static_cast<const void *>(prefill_input))
+    std::memcpy(g.host_inputs[0], prefill_input,
+                static_cast<size_t>(g.D) * g.HC * S * sizeof(float));
 
   // Real-hardware incident (2026-09-09, GLM5NEXT side): a 480-token prompt
   // crashed the whole machine (hard reboot required, no surviving kernel/
@@ -854,7 +857,7 @@ bool qwen4exp_full_graph_run(StreamingEngine &engine, float *hidden_states,
   if (g.ranged() && !g.range_last()) {
     // Boundary for the next node: all S rows of streams, in hc_stream_buf (sized D*HC*S, like the input). The state
     // export below (KV, GDN, PLE history) still runs: decode needs this node's state.
-    ggml_backend_tensor_get(g.final_streams, engine.hc_stream_buf.data(), 0,
+    ggml_backend_tensor_get(g.final_streams, engine.hc_stream_data(), 0,
                             static_cast<size_t>(g.D) * g.HC * S * sizeof(float));
   } else {
     // The host hidden state is only consumed by paths that hand the residual

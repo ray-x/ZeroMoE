@@ -113,7 +113,7 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
     }
     const auto t0 = Clock::now();
     engine.hc_stream_buf.resize(floats);
-    std::memcpy(engine.hc_stream_buf.data(), sv.boundary, sv.boundary_bytes);
+    std::memcpy(engine.hc_stream_data(), sv.boundary, sv.boundary_bytes);
     std::vector<int> ids(sv.token_ids.begin(), sv.token_ids.end());
     std::vector<float> hidden(static_cast<size_t>(S) * D, 0.0f);
     engine.qwen4exp_full_graph_logits_target = logits.data();
@@ -212,12 +212,12 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
     engine.qwen4exp_full_graph_output_ready = false;
     if (!engine.qwen4exp_full_graph_failure.empty()) return std::unexpected("graph failed: " + engine.qwen4exp_full_graph_failure);
     const size_t bytes = static_cast<size_t>(S) * HC * D * sizeof(float);
-    if (engine.hc_stream_buf.size() * sizeof(float) < bytes) return std::unexpected("no boundary streams were produced");
+    if (engine.hc_stream_elems() * sizeof(float) < bytes) return std::unexpected("no boundary streams were produced");
     std::vector<std::int32_t> tok(ids, ids + S);
     ResultPayload out;
     std::string why;
     const auto t_rtt = Clock::now();
-    const Status st = ms.step(is_prefill, tok.data(), static_cast<std::uint32_t>(S), engine.hc_stream_buf.data(), bytes, nullptr, 0, out, &why);
+    const Status st = ms.step(is_prefill, tok.data(), static_cast<std::uint32_t>(S), engine.hc_stream_data(), bytes, nullptr, 0, out, &why);
     const double rtt_ms = ms_since(t_rtt);
     if (st != Status::Ok) return std::unexpected(std::string("step: ") + status_name(st) + " " + why);
     if (out.ids.empty()) return std::unexpected("empty result");
