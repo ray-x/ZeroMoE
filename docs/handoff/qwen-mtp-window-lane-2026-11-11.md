@@ -204,3 +204,35 @@ any hot-set/plan change requires re-baselining the reference hashes.
 | MTP decode | **58.26** (58.18-58.32) |
 | plain decode | 47.79 |
 | gates | `--full-fit` PASS, provenance PASS `dirty=False`, parity 64/64 |
+
+## The IQ2_S VNNI rewrite was prototyped and measured: it does not pay
+
+`/tmp/opencode/iq2s_vnni.cpp` ports the AVX2 kernel to `_mm256_dpbusd_epi32`
+(the grid expands to unsigned 0-3 with the sign already folded into the signed
+activation, and there is one scale per 32-element group, so the VNNI lane is
+`vpdpbusd(q2, q8s) * scale_g` with even/odd groups accumulated separately to
+mirror `maddubs`+`madd` exactly).
+
+Measured over 200k random blocks, 12 threads, best of 3:
+
+| kernel | GMAC/s |
+|---|---:|
+| ggml AVX2 (reference) | 39.3 |
+| AVX-512 VNNI port | **40.9 (+4%)** |
+
+The multiply-accumulate is not the bottleneck - the 1024-entry `iq2s_grid`
+expansion (4 scalar table loads plus `set_epi64x` per 32 elements) and the sign
+shuffles are, and VNNI does not touch those. So a VNNI IQ2_S kernel cannot close
+the gap; the earlier hope of 43 -> 70 GMAC/s is not reachable that way.
+
+(Note: in this standalone harness the library trait for IQ2_S returns 0 for
+every block, so the port could only be compared for throughput, not bitwise.
+The engine computes real values, so its cold path is calling a different
+IQ2_S entry point than `ggml_get_type_traits_cpu(IQ2_S)->vec_dot` in a bare
+process.)
+
+Consequence: the only remaining route to the stated bars is the expert
+representation itself - Q2_0 has a VNNI kernel at 70 GMAC/s (+78% over IQ2_S)
+and Q4_0 at 62, but requantising the expert tensors changes logits (IQ2_S's
+grid is higher quality per bit), permanently breaks the 64/64 reference, and
+needs a quality check. That is a model/quality decision, not a kernel task.
