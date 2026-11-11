@@ -394,3 +394,37 @@ Their *prefill* overlap is the opposite kind - genuinely bitwise (`PF_GROUP_SCRA
 
 It is the only remaining lever with that magnitude, and it is a quality trade, not
 a free speedup.
+
+## 16. Target: within 5% of Speedy on the SAME hardware (W-2235 + RTX 3090)
+
+Speedy numbers are from its runs on this box (archived in
+`build_mtp_results/2026-11-11-same-prompt-compare/`); ours are the 5-rep numbers
+above. Ratio is ours/Speedy.
+
+| workload | mode | ZeroMoE | Speedy (this box) | ratio | within 5%? |
+|---|---|---:|---:|---:|---|
+| 15.6K | plain | 60.36 | 61.39 | 98.3% | **yes** |
+| 15.6K | MTP | 67.13 | 93.21 | 72.0% | no (-28%) |
+| 29-token | plain | 62.82 | 69.65 | 90.2% | no (-10%) |
+| 29-token | MTP | 94.30 | 93.49 | 100.9% | **yes** |
+
+So two of the four cells are already inside the 5% band, and both failures are
+bounded by the same two quantities:
+
+1. **15.6K MTP (-28%)**: our verify round is 36.4 ms against Speedy's 17.2. Its
+   budget is cold CPU 12.38 + attention ~8.5 + GPU hot ~7.5 + HC 1.4 + draft ~3 +
+   restores ~3, all sequential inside one graph per layer. Speedy removes the cold
+   wait from the critical path with a deferred residual
+   (`STRATA_VERIFY_DEFER_CPU`, weight < 0.1, explicitly **not bitwise** - see
+   section 15) and keeps its KV in int8. Closing this needs one of those two
+   arithmetic changes, not more tuning.
+2. **29-token plain (-10%)**: 15.9 vs 14.4 ms/token. Both are cold-expert bound
+   (attention is negligible at 29 tokens); the difference is cold routes per
+   token, i.e. hot-set coverage: we run 1.7 cold experts per layer at 47% coverage
+   (11,567 of 24,576 resident), Speedy leaves 1.36. More residency is VRAM-bound
+   here: at K=13,000 the planner already clamps to 11,739 and the decode admission
+   trims 172, with Q2_0 experts at 1.318 MiB and 0.49 GiB of 16K state.
+
+Both remaining cells therefore require an arithmetic/residency change with a
+quality or memory cost, not a scheduling one. This is the honest state of the
+5% target.
