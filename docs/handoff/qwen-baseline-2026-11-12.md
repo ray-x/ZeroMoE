@@ -258,3 +258,28 @@ Rejected experiments this round, with their measurements:
 
 Both were reverted; the applied ggml equals the committed patch (verified byte for
 byte).
+
+## 12. 29-token MTP: stable 94.30, and why 100 is 5.7% away
+
+5 reps + warmup at K=13,000 (clamped to 11,739, `evicted=172`), k=2, 82.2% draft
+acceptance, 175 cycles:
+
+| | value |
+|---|---:|
+| MTP decode | **94.30** (91.16-95.18) |
+| ms/cycle | 28.06 |
+| tokens/cycle | 2.646 |
+
+Cycle budget at this workload: **cold CPU experts 10.50 ms/window** (241 experts,
+286 slots over 48 layers), draft ~3.0 ms (2 x ~1.5), the rest window/attention/hc.
+100 tok/s needs 26.46 ms/cycle, i.e. **-1.6 ms (-5.7%)**.
+
+Pin sweep at this workload (3 reps each): K=10,500 -> 93.36, K=11,500 -> 89.73,
+K=13,000 -> **94.30** (5 reps). 13,000 (the clamp) is the best point.
+
+Neither remaining term has headroom without changing the execution model:
+the cold dot is at the Q2_0 VNNI kernel ceiling (70.2 GMAC/s; the IQ2_S VNNI
+rewrite measured +4%), and the draft step is a one-token NextN pass whose cost is
+its output-head matmul. Closing 5.7% therefore means moving cold-expert execution
+to the GPU with a streaming pipeline (Speedy's model: 17.2 ms/round vs our 28.1 at
+this workload's cycle), which is a redesign rather than a tuning change.
