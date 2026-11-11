@@ -151,3 +151,35 @@ context. Speedy's round is nearly free per token because its expert tier is
 adaptive/profiled and its KV is int8; ours is `hot + cold` per token against a
 16K F16 cache. Closing it is expert-tier and KV work, not drafting (the draft is
 8% of our cycle) and not the window attention (patch 0022 already took +8.3%).
+
+## 9. Correction: the host bandwidth figure and what actually limits decode
+
+An earlier note in this session said the box's achievable host read bandwidth is
+59.7 GB/s and implied the cold-expert path was bandwidth-bound. The measurement is
+right, the inference was not.
+
+Measured again with a corrected harness (4 GiB buffers, `OMP_PROC_BIND=spread`,
+best of 3, 2 GiB per buffer):
+
+| threads | copy (r+w) | read |
+|---:|---:|---:|
+| 6 | 43.47 GB/s | 45.02 GB/s |
+| 10 | 43.36 GB/s | 59.49 GB/s |
+| 12 | 43.17 GB/s | 60.16 GB/s |
+
+Why ~60 and not ~100: EDAC reports **8 x 16 GiB DIMMs (2 controllers x 4 DIMMs)**,
+i.e. **2 DIMMs per channel**. Cascade Lake-W runs DDR4-2933 at 1 DIMM/channel and
+**2666 at 2 DIMMs/channel** (the W-2235 also caps at 2933), so DDR4-3200 parts run
+at ~2666: theoretical 4 ch x 8 B x 2666 = **85.3 GB/s**, measured 60.2 = 71 %,
+which is normal for a read stream on this part. Not a misconfiguration.
+
+The cold-expert path is **compute**-bound, not bandwidth-bound: Q2_0 at
+70.2 GMAC/s with 0.28 B/param is only **~19.6 GB/s** of weight traffic, one third
+of what the memory delivers. This is why the VNNI rewrite of the other 2-bit type
+(IQ2_S) gained only 4 % and why the requantisation to Q2_0 (43.3 -> 70.2 GMAC/s)
+was the real win. More RAM bandwidth would not move decode; a faster 2-bit dot
+would.
+
+For reference, Speedy's published table is from an 8-channel Threadripper PRO
+5975WX with 32 cores; this box is 6 cores / 4 channels, which is the same
+difference seen at every CPU-side stage.
