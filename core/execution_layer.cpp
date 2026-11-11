@@ -1065,14 +1065,30 @@ void layers_forward_gguf(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
       fail_graph("required full-graph prefill adapter is unavailable for this request shape");
       return;
     }
+    const auto t_pre_build = std::chrono::steady_clock::now();
     if (!graph_model->build(engine, prefill_graph_request)) {
       fail_graph("required full-graph prefill construction failed");
       return;
     }
+    const auto t_post_build = std::chrono::steady_clock::now();
     qwen4exp_graph_mtp_prefill_begin(engine);
+    const auto t_post_mtp = std::chrono::steady_clock::now();
     if (!graph_model->run(engine, prefill_graph_request)) {
       fail_graph("required full-graph prefill execution failed");
       return;
+    }
+    // Diagnostic: the prefill wall the benchmark reports includes this window,
+    // and it measured 253 ms between graph construction finishing and the
+    // graph run starting. Split it so the dominant block is identifiable.
+    {
+      const auto t_post_run = std::chrono::steady_clock::now();
+      const auto ms = [](const auto &a, const auto &b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+      };
+      LOG_INFO("[QWEN4EXP-PREFILL-WINDOW] build=%.3fms mtp_begin=%.3fms "
+               "run=%.3fms build_to_run=%.3fms\n",
+               ms(t_pre_build, t_post_build), ms(t_post_build, t_post_mtp),
+               ms(t_post_mtp, t_post_run), ms(t_post_build, t_post_mtp));
     }
     ++engine.full_graph_prefill_runs;
     return;
