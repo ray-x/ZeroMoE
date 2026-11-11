@@ -49,3 +49,44 @@ our only 16K MTP numbers (48.49) come from the regressed build.
 Speedy 69.65 vs ours 52.38 (1.33x) -- the same ratio as at 15.6K
 (61.39 vs 48.37). So the plain-decode gap is context-independent; the MTP gap is
 where the recoverable headroom is.
+
+## Regression localisation (same day, no rebuilds)
+
+### The window's MoE span dominates, and it is context-independent
+
+`[QWEN4EXP-WINDOW-BREAKDOWN]` at the 29-token prompt (markers on, ~1.8x
+inflated; decode 43.66 vs 42.42 without):
+
+```
+S=4  attn=9.70  hc=1.69  moe=85.23-97.14  gap=0.07  total=96.68-108.59 ms
+```
+
+At 15.6K the same line was `attn=27.7 hc=4.4 moe=58.6`. Attention grows with
+context (9.7 -> 27.7); **MoE does not** (85-97 -> 59-71, i.e. the short-context
+window is if anything worse). So the per-cycle cost is the MoE span, not
+attention and not the verify-mode choice (window 42.42 vs stepwise 43.66).
+
+### Part of the loss is config, not code
+
+Running the documented v0.0.1 config (`configs/bench/qwen38-flash-q2_0-mtp.toml`:
+13,000-expert hot set, `expert_promotion="on"`, `graph_mtp_prompt_window=512`,
+3 drafts) with the current binary:
+
+| config | decode | acceptance | cycles | ms/cycle |
+|---|---:|---:|---:|---:|
+| my earlier ad-hoc (12,000 top-K, window 256) | 42.42 | 67.2% | 154 | 71 |
+| documented v0.0.1 config | **50.39** | 73.2% | 145 | 63 |
+| v0.0.1 binary (`ea2b200`) | **83.0** | 79.3% | ~135 | 41 |
+
+So ~8 tok/s is configuration (hot set size + promotion + prompt window), and
+~22 ms/cycle is still code-level regression between `ea2b200` and HEAD.
+
+### What a bisect now needs
+
+A build of `ea2b200`-equivalent code to confirm 41 ms/cycle reproduces on this
+box, then a bisect over the window/MoE path: `650d195` (F16 decode KV),
+`75d9f3a` (GDN snapshot lifetime), `7ab6f57`/`c60358f` (decode admission + MTP
+draft-head reserve), `9136757` (per-token step times), plus this session's
+`ef2b5e8` (GDN state copies expanded inline) which is the only session commit
+that touches decode-side node ordering. `restores` is 58-76 per run, so the
+checkpoint/rollback path is a co-suspect with the window MoE span.
