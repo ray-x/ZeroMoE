@@ -615,3 +615,27 @@ compute (or layer L's hot branch) on a separate stream with the combine as the
 only join. That is a change to `build_moe`/`ggml_qwen4exp_graph_build_moe.cpp` and
 the lane fork/combine contract, and it must keep the S=1 teacher-forced gate
 (`0x62fed2738a43c623`) intact.
+
+## 22. Attempted fix: remove the launch-ahead gate so the split is not serialised
+
+Diagnosis from the scheduler source (`ggml-backend.cpp:2299-2329`): the pregate
+launches the next GPU split *before* the lane runs
+(`ggml_backend_sched_run_plain_split(sched, next, split_backend_id)`), but the
+engine's `gate_next()` enqueues `cuStreamWaitValue32` on the producer stream
+**before** that split's kernels, so the split still waits for the lane - the
+launch-ahead cannot overlap anything. The pregate only accepts when the next
+split's inputs do not come from the CPU split, so the wait looked unnecessary in
+exactly the accepted case.
+
+Change tried (`graph_host_node.cpp`): skip `gate_next()` for the accepted case.
+Result: **aborts** (`ggml_abort`, "early-CPU pregate accepted but the lane did not
+run"). So the gate is part of the lane protocol - the scheduler's abort path
+requires the gated handshake - and cannot simply be dropped.
+
+Reverted; verified state unchanged (`1f49730`, provenance PASS `dirty=False`).
+
+The correct fix is narrower: keep the handshake but move the producer-side wait
+from *before the split* to *before only the nodes that consume the cold result*,
+i.e. split the launched GPU split into a pre-gate (independent) part and a
+post-gate (combine) part. That is a change in ggml patch 0004's scheduler, not in
+the engine.
