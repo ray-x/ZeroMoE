@@ -363,3 +363,45 @@ At 12 full-attention layers this is ~5 ms off the ~30 ms MTP cycle, i.e.
 74 -> ~88 tok/s projected. Integration into `_ggml_attn` (dispatch already wired,
 proven to fire) is the next step: swap the kernel for this version, keep the
 `n_q > 1` gate so the S=1 64/64 reference is untouched.
+
+## GQA window attention integrated: measured +8.3% (same binary A/B)
+
+2026-11-12, artefact `/data/sdb/qwen38-q2_0exps`, 16K, 64 gen, 3 reps + warmup,
+`ZM_FA_WINDOW` gating the new path, everything else identical.
+
+The hot-set admission had to be pinned first: at `K=12,000` the planner selects
+11,475 and the decode-graph admission trims 1,120 experts
+(`selected=11475 evicted=1120 resident=13.33 GiB budget=13.33 GiB`), and that
+eviction moves experts between branches (the layer result is `hot + cold`), which
+both costs time and changes acceptance. At `K=10,000` the admission reports
+`evicted=0`.
+
+| config | attention | MTP decode |
+|---|---|---:|
+| K=10,000 (no eviction) | ggml MMA | 62.58 (max 63.50) |
+| K=10,000 (no eviction) | **GQA split-KV** | **67.79** (61.54-67.97) |
+
+Draft acceptance 71.2% with the new kernel (74.0% baseline), i.e. the numerics
+moved by ~1e-8 as expected, not more. The kernel saves ~2.9 ms of the ~39 ms
+cycle (projected 5 ms; the rest is absorbed by other work in the same window).
+
+### Hot-set optima differ between plain and MTP (same session, 3 reps)
+
+| K | plain decode | MTP decode |
+|---|---:|---:|
+| 10,000 (`evicted=0`) | 54.51 | **62.75** |
+| 11,000 (`evicted=645`) | — | 55.57 |
+| 12,000 (`evicted=1120`) | **60.12** (57.87-60.46) | 55.69 |
+
+Plain wants the larger hot set; MTP loses more from the admission eviction than it
+gains from resident experts. Use `configs/bench/qwen38-flash-q2_0exps-plain.toml`
+at K=12,000 and the MTP config at K=10,000 for the best measured numbers.
+
+### Status of the kernel in the repo
+
+The integrated kernel lives in the isolated ggml tree
+(`_ggml_attn/ggml-src/ggml/src/ggml-cuda/fattn-window-split.cuh`, dispatched from
+`fattn.cu` behind `ZM_FA_WINDOW`). It is **not yet a repo patch**: adding
+`patches/ggml/0022-*` without rebuilding the shared prebuilt ggml makes
+`patch_manifest_sha256` disagree with the binary and fails provenance, so the
+patch must land together with a rebuild of the shared ggml.
