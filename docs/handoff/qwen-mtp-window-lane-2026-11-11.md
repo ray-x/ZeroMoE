@@ -269,3 +269,33 @@ step0 `0x62fed2738a43c623`, full list in
 
 Status against the bars: prefill **met** (2,082 plain / 2,050 with MTP), plain
 decode **59.73** (bar 60, 0.5% short), MTP **72.31** (bar 100, 28% short).
+
+## Final numbers on the Q2_0-expert artifact (2026-11-12)
+
+16K, 15,639-token prompt, 64 generated, warmup 1, binary `bcd8440`
+(provenance PASS `dirty=False`), `model_path = /data/sdb/qwen38-q2_0exps`:
+
+| | 3 reps | 5 reps | bar |
+|---|---:|---:|---:|
+| plain prefill | 2,082.27 (2077.62-2087.53) | 2,069.54 (2062.54-2084.70) | >2,000 **met** |
+| **plain decode** | 59.73 (53.07-60.57) | **60.26 (59.73-60.84)** | >60 **met** |
+| MTP decode | **74.13** (63.01-74.19) | — | >100, 26% short |
+| MTP prefill | 2,048.07 | — | (draft resident) |
+
+Hot-set sweep on the new artifact (the requant freed ~3.2 GiB, so auto-K no
+longer clamps: `hot=15.45 GiB (12000 experts) required=20.96 available=23.33`):
+
+| requested K | plain decode | MTP decode |
+|---|---:|---:|
+| 11,000 | 59.89 | 71.33 |
+| **12,000** | **60.26** | **74.13** |
+| 13,500 | 57.27 | — |
+| 14,500 | 57.93 | — |
+
+The U-shape is the same promotion-headroom effect seen before: beyond ~12,000 the
+extra resident experts cost more (no free VRAM for promotion) than they save in
+cold misses.
+
+Remaining work for MTP > 100 is the window attention (~8.5 ms of a ~30 ms cycle
+now; micro-benchmark: 0.334 ms/layer achievable vs ggml's 0.71 at this
+3-column/16K-KV shape) and the ~2.5 ms of draft steps.
