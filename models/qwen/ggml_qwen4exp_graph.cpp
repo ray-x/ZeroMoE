@@ -5,7 +5,6 @@
 // declarations live in ggml_qwen4exp_graph_internal.hpp.
 
 #include "ggml_qwen4exp_graph_internal.hpp"
-#include <thread>
 #include "graph_settings_global.hpp"
 #include "request_stats.hpp"
 
@@ -616,15 +615,7 @@ bool qwen4exp_full_graph_prepare(StreamingEngine &engine, int S, int pos_base,
   if (!g->cuda_raw || !g->cuda || !g->cpu)
     return false;
   verify_cuda_graphs_compiled_in(g->cuda_raw);
-  // Decode (and therefore the MTP verify window) runs the cold-expert branch
-  // on the CPU, so it benefits from every logical thread; prefill is GPU-bound
-  // and oversubscribing its host side measures slower (16K prefill 2,010 ->
-  // 1,994 tok/s at 11 threads). Keep the user's omp_max_threads for prefill and
-  // give decode graphs the full hardware thread count.
-  g->cpu_threads = g->decode_mode
-      ? std::max<long>(g->engine->omp_max_threads,
-                       static_cast<long>(std::thread::hardware_concurrency()))
-      : g->engine->omp_max_threads;
+  g->cpu_threads = g->engine->omp_max_threads;
   ggml_backend_cpu_set_n_threads(g->cpu, g->cpu_threads);
   ggml_threadpool_params cpu_tp_params =
       ggml_threadpool_params_default(g->cpu_threads);
