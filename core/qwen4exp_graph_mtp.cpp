@@ -218,7 +218,13 @@ class GraphWindowTarget final : public SpecTarget {
       error = "window decode graph execution failed";
       return false;
     }
-    g_profile.run_ms += since_ms(t0);
+    const double run_ms = since_ms(t0);
+    g_profile.run_ms += run_ms;
+    // The window IS full-graph decode: it replays the decode graph over the
+    // whole verify window. Account it like the S=1 path so the onboarding gate
+    // ([MOE-GRAPH-GATE] graph_decode_runs) sees the deploys that actually ran.
+    engine_.full_graph_decode_run_ns += static_cast<uint64_t>(run_ms * 1.0e6);
+    ++engine_.full_graph_decode_runs;
     t0 = std::chrono::steady_clock::now();
     std::copy_n(all_logits_.begin(), n * V, logits.begin());
     std::copy_n(all_wide_.begin(), n * W, wide.begin());
