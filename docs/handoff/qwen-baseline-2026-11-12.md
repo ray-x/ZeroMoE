@@ -1,0 +1,153 @@
+# Qwen3.8-Flash-Next current baseline (2026-11-12)
+
+Reproducible from this repo + one external model artefact. Measured on one
+RTX 3090 (24 GB), Xeon W-2235 (6C/12T), CUDA 13.3 / driver 610.57.04,
+provenance PASS `dirty=False`, `--full-fit` PASS.
+
+## 1. Model artefact (required)
+
+The routed-expert tensors are requantised IQ2_S/IQ2_XXS -> Q2_0, which is where
+most of the decode win comes from (the original mix leaves 69% of expert weight on
+an AVX2-only LUT kernel at 43.3 GMAC/s, versus 70.2 GMAC/s for Q2_0's VNNI kernel).
+
+- Built artefact: `/data/sdb/qwen38-q2_0exps/` (62.6 GiB, 3 shards).
+- Recipe and rationale: `docs/handoff/qwen-q2_0-expert-requant.md`.
+- Type-list generator: `tools/make_expert_requant_types.py` (reproduces the exact
+  1224-tensor list, 144 experts -> q2_0, that the artefact was built from).
+- Numerics differ from stock UD-Q2_0: teacher-forced 64-step baseline
+  step0 `0x62fed2738a43c623`
+  (`build_mtp_results/2026-11-11-q2_0exps/hashes-q2_0exps.txt`).
+
+If the artefact is rebuilt elsewhere, point `model_path` at the new directory; no
+other change is needed.
+
+## 2. Code state
+
+- ZeroMoE: `acde95f` (this worktree `qwen-launch-hiding`), clean.
+- ggml: base `8baabd53b77d1c48c6ef8d3b620436292f3f6231` + `patches/ggml` 0001-0022
+  (0022 is the GQA window attention added today) + `patches/ggml-host-node`
+  0001-0004, built with `scripts/build_ggml.sh`.
+- Build: `python3 tools/build_provenance.py check --binary <build>/zeromoe --repo .`
+
+## 3. Configurations
+
+Two workloads are reported. Every number below names its config explicitly because
+the hot-set optimum differs between plain decode and MTP.
+
+| workload | config file | `qwen4exp_option_b_global_top_k` |
+|---|---|---|
+| 16K, plain | `configs/bench/qwen38-flash-q2_0exps-plain.toml` | 11,000 |
+| 16K, MTP | `configs/bench/qwen38-flash-q2_0exps-mtp.toml` | 10,000 |
+| 29-token, MTP | MTP config with `context_size = 1536`, `spec_draft_n_max = 2`, K = 13,000 | 13,000 |
+
+The 16K hot sets are pinned just below the decode-graph admission budget: at
+K=12,000 the admission trims 1,120 experts (`selected=11475 evicted=1120`) and
+both throughput and draft acceptance move, so MTP uses 10,000 (evicted=0) and plain
+uses 11,000 (measured fastest at 5 reps).
+
+## 4. Commands
+
+```bash
+AUDIO=/dev/null   # placeholder to show the env; CUDA_VISIBLE_DEVICES selects the 3090
+CUDA_VISIBLE_DEVICES=0 GGML_SCHED_RING_COPIES=1 ZEROMOE_QWEN4EXP_HC_FUSED_PREFILL=1 \
+  scripts/run_capped.sh -- <build>/zeromoe bench \
+    --config configs/bench/qwen38-flash-q2_0exps-{plain,mtp}.toml \
+    --bench-prompt <15.6K prompt> --bench-ngen 64 --bench-reps 5 --bench-warmup 1 \
+    --bench-out <out>.json
+```
+
+`GGML_SCHED_RING_COPIES=1` and `ZEROMOE_QWEN4EXP_HC_FUSED_PREFILL=1` are both
+required for the prefill number. `ZM_FA_WINDOW_OFF=1` disables patch 0022's window
+attention for A/B runs.
+
+## 5. Baseline
+
+### 16K workload (15,639-token prompt, 64 generated, 5 reps + warmup)
+
+| metric | value | config |
+|---|---:|---|
+| **prefill** | **2,086.49** (2076.46-2100.80) | plain, K=11,000 |
+| prefill (draft resident) | 2,043.37 (2037.55-2057.90) | MTP, K=10,000 |
+| **plain decode** | **60.36** (60.32-60.55), every rep >60 | plain, K=11,000 |
+| **MTP decode** | **66.25** (65.23-66.50, 3 reps) | MTP, K=10,000, k=2 |
+
+### 29-token workload (palindrome prompt, 463 generated, 3 reps + warmup)
+
+| metric | value |
+|---|---:|
+| **plain decode** | 59.12 (58.54-59.75) |
+| **MTP decode** | **93.24** (77.61-94.77), acceptance 82.2%, k=2 |
+| MTP decode, k=3 | 88.46, acceptance 69.5% |
+
+The historical record for this same prompt was 83.0 tok/s at 79.3% acceptance, so
+this is +12% on the workload that record was taken on.
+
+## 6. Same-prompt comparison against Speedy (29-token palindrome, 463 tokens)
+
+Speedy numbers are the archived runs in
+`build_mtp_results/2026-11-11-same-prompt-compare/` (identical token ids, same
+GPU). Speedy's plain run passed zero `--mtp` flags (1/63 drafts accepted, 1.02
+tokens/round); with `--mtp /home/ray/Projects/Strata-data/mtp/rt` it reaches the
+MTP row.
+
+| engine | plain decode | MTP decode | MTP speed-up |
+|---|---:|---:|---:|
+| Speedy | **69.65** | **93.49** | 1.34x |
+| ZeroMoE now | 59.12 | **93.24** | **1.58x** |
+
+At the short prompt **MTP is level with Speedy** (93.24 vs 93.49, -0.3%): our
+draft path is actually more efficient per token (1.58x over plain vs Speedy's
+1.34x), but our plain decode is 15% slower, so we start from behind.
+
+At 16K the picture inverts:
+
+| engine | plain decode | MTP decode |
+|---|---:|---:|
+| Speedy (15.6K) | 61.39 | **93.21** |
+| ZeroMoE (15.6K) | 60.36 | 66.25 |
+
+Plain is level (60.36 vs 61.39, -1.7%), and the entire remaining gap is the MTP
+verify window at long context: Speedy keeps 1.52x there, we keep 1.10x. That is
+the attention cost of verifying 3 tokens against a 16K KV; patch 0022 already cut
+per-layer window attention from 0.71 to ~0.28 ms, and what is left is bounded by
+the remaining per-window attention plus the cold-expert work.
+
+## 7. Known non-reproducibility and how it is handled
+
+- Decode figures move with the admission: always record `selected=/evicted=` next
+  to a rate (grep `hotset admission` in the run log). An eviction moves experts
+  between the GPU and CPU branches, which changes both speed and acceptance.
+- Free generation is not bit-reproducible at the tail; only teacher-forced hashes
+  are authoritative gates.
+- Run-to-run spread at 16K is +-1.5% on 5 reps; the short-prompt MTP spread is
+  wider (77.6-94.8 over 3 reps) because one rep can hit the draft catch-up.
+
+## 8. Why Speedy's published table is not a same-hardware comparison
+
+Speedy's `docs/BENCHMARKS.md` reference machine is an **RTX 3080 10 GB with a
+Threadripper PRO 5975WX (32 cores, 8-channel DDR4-3200, 128 GB)**. This box is an
+RTX 3090 with a **Xeon W-2235 (6 cores/12 threads, dual-channel DDR4)** whose
+measured achievable host read bandwidth is **59.7 GB/s**. ZeroMoE's cold-expert
+path is host-memory-bound, so the published 2,824 prefill / 152 decode at 200K is
+not comparable with anything measured here.
+
+Same hardware, same model, same prompt (Speedy runs recorded on this box in
+`build_mtp_results/2026-11-11-same-prompt-compare/`):
+
+| workload | engine | plain | MTP | MTP speed-up | tokens/round | ms/round |
+|---|---|---:|---:|---:|---:|---:|
+| 29-token, 463 gen | Speedy | 69.65 | 93.49 | 1.34x | 1.70 | ~18 |
+| 29-token, 463 gen | ZeroMoE | 59.12 | **93.24** | **1.58x** | 2.46 | ~17 (k=2) |
+| 15.6K, 64 gen | Speedy | 61.39 | 93.21 | 1.52x | 1.70 | 18.2 |
+| 15.6K, 64 gen | ZeroMoE | 60.36 | 66.25 | 1.10x | 2.46 | 37.1 |
+
+So on identical hardware: at the short prompt our MTP is level with Speedy
+(93.24 vs 93.49); at 16K our plain decode is level (60.36 vs 61.39) but our MTP
+verify round costs 2x Speedy's (37.1 vs 18.2 ms) even though it emits more tokens
+per round (2.46 vs 1.70).
+
+That is the one remaining same-hardware gap: the cost of a verify round at long
+context. Speedy's round is nearly free per token because its expert tier is
+adaptive/profiled and its KV is int8; ours is `hot + cold` per token against a
+16K F16 cache. Closing it is expert-tier and KV work, not drafting (the draft is
+8% of our cycle) and not the window attention (patch 0022 already took +8.3%).
