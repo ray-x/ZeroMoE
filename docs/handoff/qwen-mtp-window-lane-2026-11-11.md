@@ -299,3 +299,31 @@ cold misses.
 Remaining work for MTP > 100 is the window attention (~8.5 ms of a ~30 ms cycle
 now; micro-benchmark: 0.334 ms/layer achievable vs ggml's 0.71 at this
 3-column/16K-KV shape) and the ~2.5 ms of draft steps.
+
+## Window flash-attention prototype: validated and 2.4x faster
+
+`/tmp/opencode/fa_window_kernel.cu` implements the verify-window attention
+(Hkv=4, hd=128, S columns, 16K KV, F16 K/V, additive F16 mask) as
+one block per (head, column, KV-chunk) with a two-stage online-softmax merge,
+i.e. split-KV across 768 blocks instead of ggml's ncols=8 MMA tile that spends
+5/8 of its tile on a 3-column window.
+
+Checked against a double-precision CPU attention over the same inputs:
+
+| kernel | ms/layer | K+V bytes/s | max error vs fp64 |
+|---|---:|---:|---:|
+| ggml MMA+stream-K (current) | 0.71 | 47 GB/s | (not the reference) |
+| one-block-per-column | 15.9 | 2 GB/s | 8.5e-08 |
+| **split-KV + merge (768 blocks)** | **0.298** | **112 GB/s** | **8.1e-09** |
+
+So the shape supports 2.4x the current attention throughput and the prototype is
+more accurate than the simple reference. At 12 full-attention layers that is
+~4.9 ms off a ~30 ms MTP cycle: 74.13 -> ~88 tok/s projected, before the
+~2.5 ms of draft steps.
+
+Integration needs a ggml patch (the attention is built inside the graph by
+`ggml_flash_attn_ext`): dispatch the kernel when
+`Q->ne[1] <= 4 && Q->ne[0] == 128 && K/V type F16 && mask F16`, keep the
+[hd, n_q, H, 1] F32 output layout, gate it to `n_q > 1` so the S=1 path and its
+teacher-forced hashes are untouched (the window differs at ~1e-8 from ggml's
+kernel, which changes MTP acceptance slightly but not the 64/64 S=1 gate).
