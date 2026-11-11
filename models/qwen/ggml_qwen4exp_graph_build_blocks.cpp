@@ -140,7 +140,16 @@ ggml_tensor *build_gdn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
   ggml_tensor *beta = ggml_sigmoid(ctx, beta_raw);
   diag("gdn_beta", beta);
 
-  ggml_tensor *conv_in = ggml_concat(ctx, hist_in, ggml_transpose(ctx, qkv), 0);
+  // Materialize the transpose first so the concat sees two contiguous inputs.
+  // Concatenating the *view* (ggml_concat(hist, transpose(qkv), 0)) made the
+  // generic concat_non_cont kernel walk the transposed source with a stride,
+  // which measured 6.4 ms per layer (235 ms over 37 calls) for ~384 MB.
+  ggml_tensor *qkv_t = ggml_cont(ctx, ggml_transpose(ctx, qkv));
+  if (!qkv_t)
+    return nullptr;
+  ggml_tensor *conv_in = ggml_concat(ctx, hist_in, qkv_t, 0);
+  if (!conv_in)
+    return nullptr;
   diag("gdn_conv_in", conv_in);
   ggml_tensor *conv = ggml_silu(ctx, ggml_ssm_conv(ctx, conv_in, w_conv));
   diag("gdn_conv", conv);
