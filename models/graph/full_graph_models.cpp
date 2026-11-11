@@ -378,7 +378,7 @@ class Qwen4ExpGraphModel final : public FullGraphModelBase<Qwen4ExpGraphModel> {
     // MTP builds its draft head after the trunk graph, so its 3 GiB budget is
     // a mandatory reservation too.
     constexpr size_t kDecodeWorkspaceBytes = 256ull * 1024ull * 1024ull;
-    constexpr size_t kConstructionReserveBytes = 512ull * 1024ull * 1024ull;
+    constexpr size_t kConstructionReserveBytes = 1ull * 1024ull * 1024ull * 1024ull;
     const size_t mtp_reserve_bytes =
         engine.mtp_enabled ? qwen4exp_mtp_draft_budget_bytes : 0;
 
