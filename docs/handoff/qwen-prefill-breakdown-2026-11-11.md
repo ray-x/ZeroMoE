@@ -197,3 +197,12 @@ not scheduling and not the token boundary. Ranked options:
    packing ids/weights/position into one D2H per layer removes latency, not work.
 3. Streaming cold experts to the GPU is not viable: 8 experts x 3 planes per
    layer per token is ~0.5 GiB/token of H2D.
+
+## User-set targets (2026-11-11, authoritative)
+
+**prefill > 2,000 tok/s and decode > 60 tok/s** on the 16K profile
+(15,639-token prompt, RTX 3090, ring + fused-HC prefill). Enforce with
+`--minimum-tps` in the first matched performance check and in every final check.
+
+Progress: 1,727.28/46.18 at session start -> 1,850/46.81 now.
+Shortfall: prefill +8.1%, decode +28.2%.
