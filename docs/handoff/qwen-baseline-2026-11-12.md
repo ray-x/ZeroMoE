@@ -682,3 +682,34 @@ Conclusion: the launch-ahead handshake is not reorderable without understanding 
 lane's `early_cpu` state machine (`ggml_backend_sched_early_cpu` return-value
 contract). Both naive placements abort, so the next attempt must start by reading
 that contract and the abort condition, not by moving calls.
+
+## 25. The launch-ahead contract, extracted (what the next attempt needs)
+
+`zeromoe_ggml_sched_early_cpu` (`graph_host_node.cpp:532-600`) returns 1 only after
+`context->run()` completes; every return-0 path logs a specific WARN:
+
+| condition | log |
+|---|---|
+| no marker in the split | `EARLY-BRIDGE refusing marker split: markers=0` |
+| more than one marker, or any non-marker op in the split | `markers=%d other=%s` |
+| marker's backend != the split's CPU backend | `marker backend mismatch` |
+
+Scheduler side: `GGML_ABORT("early-CPU pregate accepted but the lane did not run")`
+fires when the pregate returned 1 but `early_cpu` did not return 1 for that split.
+
+**What the aborts tell us:** in both reordered attempts the log contains
+`PREGATE accepted` and *none* of the three EARLY-BRIDGE warnings, so
+`zeromoe_ggml_sched_early_cpu` was never reached with a rejecting split - either it
+was not called at all (the pregate's own `split->n_inputs == 0` gate and the
+early_cpu gate diverging after the reorder changed `prev_backend_id`), or it
+reached `context->run()` and the abort came from inside the lane (e.g. the
+`GGML_ASSERT(!completed)` / `expected_pos` / residency asserts), which log nothing.
+
+So the next step is not another placement guess: it is to build with
+`-DGGML_ASSERT` diagnostics or run the abort under gdb and read the failing frame -
+the distinction between "early_cpu never called" and "run() asserted" determines
+which half of the handshake needs the change. That is a debugging session on the
+core dump, and it is the correct entry point for the scheduler work.
+
+State: tree clean, ggml byte-identical to patch 0022, provenance PASS `dirty=False`
+at `8a8cf12`; scorecard unchanged (3 of 4 cells inside the 5% band).
