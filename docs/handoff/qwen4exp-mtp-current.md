@@ -24,7 +24,37 @@ Config: `configs/bench/qwen38-flash-q2_0-mtp.toml` (13,000-expert global hot set
 | story (high entropy) | 43 | 500 | 48.6 (48.4-49.5) | **64.1** (63.4-64.5) | 1.32x | 52.4% | 45.8 | 3.07 s |
 
 * End-to-end is the engine's `Rates: overall=` (prompt plus generated tokens over prefill plus decode, model load excluded). Decode is `[REQUEST-DECODE-WALL]`, which includes the one-time decode-graph setup (plus about 0.23 s of
-  draft-graph setup with MTP); no separate steady-state rate is logged. Prefill is 0.74 s for the 29-token prompt but about 3.1 s for 43-128 tokens (probably a one-time prefill-graph build; not investigated).
+  draft-graph setup with MTP); no separate steady-state rate is logged.
+
+**2026-11-11 REPRODUCTION ATTEMPT: the 83.0 figure above does not reproduce.**
+`ea2b200` was rebuilt from this tree in a clean worktree against the same ggml
+base (`8baabd53b`), with the same `configs/bench/qwen38-flash-q2_0-mtp.toml`
+(13,000-expert hot set, `expert_promotion = "on"`, 3 draft tokens, Q4_K_M
+draft), the same 29-token palindrome prompt, 463 generated tokens, greedy, on
+the same RTX 3090 / CUDA 13.3 / driver 610.57.04 / 10 threads. One exploratory
+patch was required to start at all: v0.0.1 prefetches the draft head during
+prefill without reserving device memory, which the target decode graph then
+cannot fit, so the prefetch was disabled (labelled exploratory, no provenance
+claim). Results:
+
+| requested hot set (`qwen4exp_option_b_global_top_k`) | decode | cycles | acceptance | outcome |
+|---|---:|---:|---:|---|
+| 13,000 (as documented) | — | — | — | **fails**: target decode graph cannot fit (18.4 GiB of experts + 3.81 dense + state) |
+| 12,000 | — | — | — | **fails**: `draft weights and KV do not fit admitted/free device memory` |
+| 11,500 | 56.90 | 148 | 71.4% | runs |
+| **11,000** | **57.42** | 143 | 75.1% | runs — best reproducible |
+| 9,000 (pinned, for A/Bs) | 49.43 | 152 | 68.6% | runs |
+
+So the largest hot set this card actually admits for v0.0.1 is ~11,000 and the
+best MTP rate is **57.42 tok/s**, 1.45x below the recorded 83.0. The two failure
+modes are exactly the bug that `c60358f` later fixed by reserving the draft
+budget in the planner, which is also why today's build cannot hold more than
+~10,460 experts at 16K.
+
+Consequence: the 83.0 row for the palindrome prompt (and the 64-81 range in that
+table) should be treated as unverified. Quote **57.42 tok/s at the documented
+config** as the v0.0.1 reference on this machine, or re-measure on the original
+one. Artifacts: `build_mtp_results/2026-11-11-ea2b200-repro/`. Prefill is 0.74 s for the 29-token prompt but about 3.1 s for 43-128 tokens (probably a one-time prefill-graph build; not investigated).
 
 Engine gate line on every run (36 of 36): `policy=required memory_plan=unknown layered_s1_forwards=0 legacy_s1_expert_dispatches=0`. `tools/check_full_graph_moe_run.py` has only `--full-fit` and `--allow-memory-fallback`
 modes, neither of which fits a hot/cold split with an Unknown plan, so it was not run. The llama.cpp ratio required by `AGENTS.md` was not measured for this model (no matched reference build).
