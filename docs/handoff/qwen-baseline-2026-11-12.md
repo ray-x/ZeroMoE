@@ -283,3 +283,28 @@ rewrite measured +4%), and the draft step is a one-token NextN pass whose cost i
 its output-head matmul. Closing 5.7% therefore means moving cold-expert execution
 to the GPU with a streaming pipeline (Speedy's model: 17.2 ms/round vs our 28.1 at
 this workload's cycle), which is a redesign rather than a tuning change.
+
+## 13. GPU-side cold-expert assist measured: regression, not a config flip
+
+The repo already has a cold-expert GPU assist (`qwen4exp_cold_gpu_assist_slots`,
+added in `7490596`), which is exactly the "stream cold experts to the GPU" idea in
+miniature. Benchmarked against the CPU lane at 16K, 3 reps + warmup, K=11,000:
+
+| plain decode 16K | slots | decode |
+|---|---:|---:|
+| CPU lane (current) | 0 | **60.36** (60.32-60.55) |
+| GPU assist | 8 | **54.16** (52.75-54.23) |
+
+Two reasons it loses here: the assist slots are charged against the decoder's VRAM
+budget (fewer resident hot experts), and the feature is gated to `n_tok == 1` in
+`early_ready_lane.hpp` (``if (n_tok == 1 && expert_planes && n_owned > 1 ...)``), so
+the verify window - the case that actually needs it at 16K - never engages it.
+
+So the Speedy-style pipeline is not reachable by turning this knob on: it needs a
+real streaming implementation (host->device rings for cold experts, GPU compute,
+pipelined across layers) rather than the existing per-expert assist, which trades
+away more residency than the offload returns.
+
+That is the state of the gap: 29-token MTP 94.30 (needs -5.7%), 16K MTP 67.13
+(needs -33%), both limited by per-token cold-expert execution that the current CPU
+lane and the existing GPU assist cannot improve further.
