@@ -162,3 +162,45 @@ Reaching 60 at this workload therefore needs one of: more VRAM headroom on the
 device, a faster Q2_0 cold-expert kernel (the current one is ggml patch 0016 at
 2.2x per thread), or a cheaper per-window fixed cost (attention is 8.52 ms of a
 47.8 ms cycle at batch 3).
+
+## Why the cold-expert path is slow: the experts are IQ2_S and their dot has no VNNI kernel
+
+Direct `ggml_vec_dot` micro-benchmarks at the expert shape ([2560x640] gate/up,
+[640x2560] down, weights cache-resident, 12 threads):
+
+| weight type | gate/up GMAC/s | down GMAC/s |
+|---|---:|---:|
+| **IQ2_S (what this model uses, `type=22`)** | **43.3** | 41.4 |
+| Q2_0 (our patch 0016 adds a VNNI kernel) | 70.2 | 62.1 |
+| Q4_0 | 61.8 | — |
+
+`ggml/src/ggml-cpu/arch/x86/quants.c` has exactly one IQ2_S dot variant:
+`#if defined(__AVX2__)` with a 1024-entry `iq2s_grid` lookup, `maddubs_epi16`
+and `madd_epi16`, falling back to the generic scalar loop otherwise. There is no
+AVX-512 / VNNI path, unlike Q2_0 (patch 0016), IQ1_S (0013) and IQ3_XXS (0017)
+in our own series.
+
+Consequence for the targets: the cold path is ~58% of the MTP cycle. At the
+IQ2_S rate it costs ~26 ms/window; at the _Q2_0_ kernel's rate the same bytes
+would cost ~16 ms, which is the difference between the current 58.3 tok/s and
+~74 tok/s (and would lift plain decode from 47.8 to ~69). So the missing VNNI
+IQ2_S kernel is exactly the size of the remaining gap.
+
+## Thread count and parity (corrected)
+
+An earlier note blamed the 12-thread decode setting for breaking teacher-forced
+parity. That was wrong: reverted in isolation, 12 decode threads give **64/64
+identical** hashes (step0 `0x29fa2818f67dee5b`, `db83985`) because the fused
+cold op writes disjoint per-(expert, row-block) outputs. The actual parity
+breaker was the reserve trim/decode-plan change: moving an expert between the
+hot (GPU) and cold (CPU) branches changes the `hot + cold` summation order, so
+any hot-set/plan change requires re-baselining the reference hashes.
+
+## Verified state after this round (`db83985`)
+
+| 16K, 3 reps + warmup | value |
+|---|---:|
+| plain prefill | 1,999.78 (1,998.24-2,007.12) |
+| MTP decode | **58.26** (58.18-58.32) |
+| plain decode | 47.79 |
+| gates | `--full-fit` PASS, provenance PASS `dirty=False`, parity 64/64 |
