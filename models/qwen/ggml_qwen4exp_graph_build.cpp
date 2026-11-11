@@ -782,6 +782,15 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
           ggml_cpy(g.ctx, so, g.gdn_state_storage.back());
       g.gdn_hist_updates.back() =
           ggml_cpy(g.ctx, ho, g.gdn_hist_storage.back());
+      // Expand the two state copies HERE, not with the batch of state updates
+      // after the layer loop: expanded at the end they became a ~96-node tail
+      // that could only run after the logits matmul (measured 0.85 ms/token of
+      // device work between the logits marker and the graph-end marker). Here
+      // they sit inside the layer and overlap the next layer's compute.
+      if (g.gdn_state_updates.back())
+        ggml_build_forward_expand(g.graph, g.gdn_state_updates.back());
+      if (g.gdn_hist_updates.back())
+        ggml_build_forward_expand(g.graph, g.gdn_hist_updates.back());
     } else {
       g.gdn_state_out.push_back(so);
       g.gdn_hist_out.push_back(ho);
