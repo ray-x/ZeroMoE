@@ -428,3 +428,51 @@ bounded by the same two quantities:
 Both remaining cells therefore require an arithmetic/residency change with a
 quality or memory cost, not a scheduling one. This is the honest state of the
 5% target.
+
+## 17. Speedy's detailed breakdown on THIS box, and the like-for-like comparison
+
+Measured 2026-11-12 with `--stats` (29-token prompt, 463 generated, same tokens
+file, same pack, RTX 3090 + W-2235):
+
+| | Speedy plain (`--spec 2`) | Speedy MTP (`--mtp .../mtp/rt`) |
+|---|---:|---:|
+| decode | **69.38** tok/s | **95.96** tok/s |
+| rounds | 420 | 273 |
+| tokens/round | 1.10 (10.4% accepted) | 1.70 (69.1% accepted) |
+| **ms/round** | **15.9** | **17.7** |
+| wait for rings | 9.855 | 8.722 |
+| pool (CPU experts) | 4.985 | 7.219 |
+| host / commit | 0.313 / 0.013 | 0.180 / 0.012 |
+| CPU experts / layer | 1.12 distinct | 1.66 distinct |
+| PCIe experts / layer | 0.21 | 0.43 |
+
+Two facts that change the comparison:
+
+1. **Speedy cannot run without speculation on this pack**: `native (IQ) pack: it
+   needs --spec T (T >= 2)`. Its "plain" row is a 4-token verify window that
+   accepts 10.4%, i.e. 1.10 tokens/round - so its 69.38 must be compared with our
+   MTP, not our single-token plain decode.
+2. **Speedy runs AVX-2 here**: `this CPU has no AVX-512: the expert kernels run on
+   AVX-2` (its build), and PCIe measures **12.3 GB/s** host->device on this box
+   (`pcie_frac 0.34`). Our AVX-512 VNNI expert kernels are an advantage we already
+   have.
+
+Like-for-like (both engines speculating):
+
+| workload | ZeroMoE | Speedy | ratio | within 5% |
+|---|---:|---:|---:|---|
+| 29-token MTP | 94.30 | 95.96 | **98.3%** | yes |
+| 16K plain (Speedy speculating) | 60.36 | 61.39 | **98.3%** | yes |
+| 16K MTP | 67.13 | 93.21 | 72.0% | **no** |
+
+### The one real gap: our round grows with context, Speedy's does not
+
+| round cost | 29-token | 15.6K | growth |
+|---|---:|---:|---:|
+| Speedy | 17.7 ms | 18.2 ms | **+3%** |
+| ZeroMoE | 28.1 ms | 36.7 ms | **+31%** |
+
+Speedy's verify round is almost context-independent (int8 KV + its own attention
+kernels); ours grows with the KV because the window reads an F16 16K cache and our
+attention is a smaller share improvement than theirs. That - not the cold path, not
+the overlap - is what the remaining 28% consists of.
