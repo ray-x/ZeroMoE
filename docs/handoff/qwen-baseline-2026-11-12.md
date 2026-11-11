@@ -183,3 +183,51 @@ would.
 For reference, Speedy's published table is from an 8-channel Threadripper PRO
 5975WX with 32 cores; this box is 6 cores / 4 channels, which is the same
 difference seen at every CPU-side stage.
+
+## 10. Where the 2-3x versus Speedy actually comes from
+
+Two different comparisons are being conflated. The published Speedy table
+(2,824 prefill / 152 decode on one 3080; 4,151 / 187 on two) is measured on
+Speedy's reference box: **Threadripper PRO 5975WX, 32 cores, 8-channel DDR4-3200
+(~205 GB/s theoretical, 128 GB)**. This box is **Xeon W-2235, 6 cores,
+4-channel at ~2666 (~85 GB/s theoretical, measured 60 GB/s read)**.
+
+The control that separates engine from machine is the *same engine on our box*:
+
+| same model, our 3090 + Xeon | Speedy on this box | ZeroMoE on this box | ratio |
+|---|---:|---:|---:|
+| plain decode, 15.6K | 61.39 | 60.36 | 1.02x |
+| MTP decode, 15.6K | 93.21 | 63.6 | 1.47x |
+| plain decode, 29-token | 69.65 | 59.12 | 1.18x |
+| MTP decode, 29-token | 93.49 | 93.24 | 1.00x |
+
+Speedy on its own reference box does 152 plain at 60K on one 3080; the same engine
+on this box does 61.39. **That 2.5x is the host machine, not the framework** - the
+cold-expert path is host-bound and their host has 2.4x the memory bandwidth and 5x
+the cores. Against that control, ZeroMoE and Speedy are level on plain decode
+(60.36 vs 61.39) and level on MTP at short context (93.24 vs 93.49).
+
+### The one real framework gap: the 16K verify round
+
+| | Speedy (this box, 15.6K) | ZeroMoE (this box, 16K) |
+|---|---:|---:|
+| ms per round | 17.2 | 36.4 |
+| tokens per round | 1.60 | 2.31 |
+| ms per token | 10.75 | 15.75 |
+| cold cost | rings 9.57 + pool 6.77 (gate/up 3.9, down 1.75) | CPU cold 12.38 |
+| CPU experts per layer | 1.36 distinct | 5.1 per window (1.7/token) |
+
+Speedy streams cold experts from pinned host RAM to the GPU over PCIe rings and
+computes them there, pipelined across layers ("wait for rings" is that transfer);
+its CPU-side pool work is 5.7 ms/round. We compute cold experts on the CPU in the
+early-ready lane, serialised per layer, 12.38 ms/round, and our hot set covers 41%
+of experts where theirs covers ~99% of the *routing* (1.36 cold per layer).
+
+That difference - GPU compute of streamed experts + cross-layer pipelining vs
+per-layer CPU compute - is the whole remaining gap at long context, and it is
+architectural, not a tuning knob.
+
+An attempt to improve the window attention further (one block per KV head serving
+all window columns, to fetch the KV once instead of once per column) regressed to
+40.06 tok/s and was reverted; the shipped single-column kernel (0.28 ms/layer)
+remains. Current verified state after the revert: 16K MTP 63.63 tok/s.
