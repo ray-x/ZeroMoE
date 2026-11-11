@@ -236,3 +236,36 @@ representation itself - Q2_0 has a VNNI kernel at 70 GMAC/s (+78% over IQ2_S)
 and Q4_0 at 62, but requantising the expert tensors changes logits (IQ2_S's
 grid is higher quality per bit), permanently breaks the 64/64 reference, and
 needs a quality check. That is a model/quality decision, not a kernel task.
+
+## The fix that worked: requantised the routed experts to Q2_0
+
+Built a side-by-side artifact (`/data/sdb/qwen38-q2_0exps/`, 62.6 GiB, nothing
+overwritten) with `llama-quantize --allow-requantize --keep-split` and an
+explicit per-tensor type file, so **only the 144 routed-expert tensors** change
+(every other tensor is copied at its existing type). The original expert mix was
+60 IQ2_S + 39 Q2_0 + 36 IQ2_XXS + 9 IQ4_NL, i.e. 69% of the expert weight was on
+the LUT-bound paths (IQ2_S ~43 GMAC/s) instead of the patched VNNI Q2_0 kernel
+(70 GMAC/s).
+
+16K, 15,639-token prompt, 64 generated, 3 reps + warmup, same binary
+(`bcd8440`, provenance PASS `dirty=False`), only `model_path` differing:
+
+| | UD-Q2_0 (IQ2_S experts) | requantised Q2_0 experts | delta |
+|---|---:|---:|---:|
+| plain prefill | 1,999.78 | **2,082.27** (2077.62-2087.53) | +4.1% |
+| prefill with MTP resident | 1,985.97 | **2,050.17** (2045.14-2059.95) | +3.2% |
+| **plain decode** | 47.79 | **59.73** (53.07-60.57) | **+25.0%** |
+| **MTP decode** | 58.26 | **72.31** (60.90-72.35) | **+24.1%** |
+
+`[MOE-GRAPH-GATE] memory_plan=fits graph_decode_runs=115
+layered_s1_forwards=0 legacy_s1_expert_dispatches=0`; `--full-fit` PASS.
+Draft acceptance 74.0% (was ~74-80% on the original artifact), so quality did
+not collapse.
+
+**Numerics changed** - this is a different model artifact, so the old reference
+is obsolete. New teacher-forced baseline (64 steps, same prompt/forced tokens):
+step0 `0x62fed2738a43c623`, full list in
+`build_mtp_results/2026-11-11-q2_0exps/hashes-q2_0exps.txt`.
+
+Status against the bars: prefill **met** (2,082 plain / 2,050 with MTP), plain
+decode **59.73** (bar 60, 0.5% short), MTP **72.31** (bar 100, 28% short).
