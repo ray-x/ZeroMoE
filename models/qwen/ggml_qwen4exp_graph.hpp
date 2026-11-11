@@ -51,7 +51,7 @@ size_t qwen35moe_full_graph_dense_weight_bytes(const StreamingEngine &engine);
 // decode hot set -- at 16K that was ~530 hot experts the trunk could not hold.
 // 2.5 GiB keeps a 0.25 GiB cushion for backend allocation granularity.
 inline constexpr size_t qwen4exp_mtp_draft_budget_bytes =
-    static_cast<size_t>(5) << 29;
+    (static_cast<size_t>(2440) << 20);   // 2.25 GiB weights + 62 MiB KV at 16K + margin
 
 // Clamp (or auto-size, when qwen4exp_option_b_global_top_k is negative) the
 // global Option-B expert count so the decode hot set fits beside the graph's
