@@ -1,27 +1,46 @@
---- a/src/ggml-backend.cpp	2026-11-11 08:27:10.671703738 +1100
-+++ b/src/ggml-backend.cpp	2026-11-11 08:24:29.319381802 +1100
-@@ -1933,11 +1933,156 @@
+--- a/src/ggml-backend.cpp
++++ b/src/ggml-backend.cpp
+@@ -1918,11 +1918,280 @@
          ggml_backend_buffer_is_host(t->buffer);
  }
  
 +// ZeroMoE: two-slot per-type device ring for host expert weights. The copy is
 +// issued on a dedicated backend (its own stream) into slot k%2, the split's
-+// graph is rewritten to read that slot, and events order it against the
-+// compute that used the same slot two splits earlier.
++// graph is rewritten to read that slot, and two events per slot order the copy
++// against the compute that last read that slot.
 +struct ggml_sched_ring_slot {
 +    enum ggml_type type;
 +    int64_t ne[4];
 +    ggml_tensor * t[2];
++    // Per slot, not per ring: hazard[k] is recorded on the compute stream at the
++    // copy that wrote t[k^1], so it marks completion of the compute that read
++    // t[k]. A shared pair made every shape wait for whatever compute happened to
++    // run between two unrelated copies, which serialised the copy stream behind
++    // the compute it was meant to hide behind (1.16 s of exposed H2D at 16K).
++    ggml_backend_event_t hazard[2];
++    int counter;
 +};
++#define GGML_SCHED_RING_PREFETCH_MAX 8
 +static struct {
 +    ggml_backend_t copy_be;
 +    ggml_backend_dev_t dev;
 +    ggml_context * ctx;
 +    ggml_backend_event_t copy_done;
-+    ggml_backend_event_t hazard[2];
 +    struct ggml_sched_ring_slot slots[32];
 +    int n_slots;
-+    int counter;
++    // One-split lookahead. A host expert weight is staged for split N+1 while
++    // split N computes, so its H2D is hidden behind ~150 ms of kernels instead
++    // of being exposed at the split that consumes it (measured: 1.15 s of the
++    // 8.2 s prefill window was H2D that only ran once compute needed it).
++    struct {
++        const struct ggml_tensor * input_cpy;   // split's copy buffer
++        ggml_backend_event_t done;              // copy finished
++    } pending[GGML_SCHED_RING_PREFETCH_MAX];
++    ggml_backend_event_t gate[2];               // hazard events for prefetch
++    ggml_backend_event_t spare[GGML_SCHED_RING_PREFETCH_MAX];
++    int n_spare;
++    int gate_idx;
++    int prefetch_enabled;                       // defaults on; GGML_SCHED_RING_NO_PREFETCH=1 disables
 +} g_sched_ring;
 +
 +static struct ggml_sched_ring_slot * ggml_sched_ring_slot_for(ggml_backend_t copy_be,
@@ -43,6 +62,9 @@
 +    struct ggml_sched_ring_slot * s = &g_sched_ring.slots[g_sched_ring.n_slots];
 +    s->type = input->type;
 +    for (int d = 0; d < 4; ++d) s->ne[d] = input->ne[d];
++    s->counter = 0;
++    s->hazard[0] = NULL;
++    s->hazard[1] = NULL;
 +    for (int k = 0; k < 2; ++k) {
 +        s->t[k] = ggml_new_tensor_4d(g_sched_ring.ctx, input->type,
 +                                     input->ne[0], input->ne[1], input->ne[2], input->ne[3]);
@@ -51,6 +73,12 @@
 +        if (!buf) return NULL;
 +        if (ggml_backend_tensor_alloc(buf, s->t[k], ggml_backend_buffer_get_base(buf)) != GGML_STATUS_SUCCESS) {
 +            return NULL;
++        }
++    }
++    for (int k = 0; k < 2; ++k) {
++        s->hazard[k] = ggml_backend_event_new(ggml_backend_get_device(copy_be));
++        if (s->hazard[k] == NULL) {
++            return NULL;   // no event support -> keep the standard copy path
 +        }
 +    }
 +    // register only after both slots are fully allocated, so a failure here
@@ -70,10 +98,84 @@
 +                t->buffer = NULL;
 +                t->data = NULL;
 +            }
++            if (g_sched_ring.slots[i].hazard[k] != NULL) {
++                ggml_backend_event_free(g_sched_ring.slots[i].hazard[k]);
++                g_sched_ring.slots[i].hazard[k] = NULL;
++            }
 +        }
++        g_sched_ring.slots[i].counter = 0;
 +    }
 +    g_sched_ring.n_slots = 0;
-+    g_sched_ring.counter = 0;
++}
++
++// Stage the NEXT split's host expert weights while this split computes. The
++// gate event is recorded on the compute stream now, i.e. it completes after the
++// previous split's compute -- the split that last read the sub-slot being
++// overwritten -- so the copy is safe and gets a whole split of kernels to hide
++// behind instead of being exposed at its own consumer.
++static void ggml_backend_sched_ring_prefetch(ggml_backend_sched_t sched,
++        struct ggml_backend_sched_split * split) {
++    if (!g_sched_ring.prefetch_enabled || g_sched_ring.copy_be == NULL ||
++        g_sched_ring.n_spare == 0 || sched->splits == NULL) {
++        return;
++    }
++    struct ggml_backend_sched_split * next = split + 1;
++    if (next < sched->splits || next >= sched->splits + sched->n_splits || next->n_inputs == 0) {
++        return;
++    }
++    ggml_backend_t next_backend = sched->backends[next->backend_id];
++    if (next_backend == NULL || ggml_backend_get_device(next_backend) != g_sched_ring.dev) {
++        return;
++    }
++    ggml_backend_t cur_backend = sched->backends[split->backend_id];
++    ggml_backend_event_t gate = g_sched_ring.gate[g_sched_ring.gate_idx];
++    if (gate == NULL) return;
++    g_sched_ring.gate_idx ^= 1;
++    ggml_backend_event_record(gate, cur_backend);
++
++    for (int i = 0; i < next->n_inputs; ++i) {
++        struct ggml_tensor * in = next->inputs[i];
++        if (!ggml_backend_sched_is_host_weight(in)) continue;
++        if (in->ne[2] <= 1 || in->type == GGML_TYPE_F32 || in->data == NULL) continue;
++        if (!ggml_is_contiguous(in)) continue;
++        struct ggml_sched_ring_slot * slot = ggml_sched_ring_slot_for(g_sched_ring.copy_be, in);
++        if (slot == NULL || slot->t[0] == NULL || slot->t[1] == NULL ||
++            slot->t[0]->data == NULL || slot->t[1]->data == NULL) {
++            continue;
++        }
++        struct ggml_tensor * cpy = tensor_copy(in, next->backend_id, sched->cur_copy);
++        if (cpy == NULL) continue;
++        bool already = false;
++        for (int q = 0; q < GGML_SCHED_RING_PREFETCH_MAX; ++q)
++            if (g_sched_ring.pending[q].input_cpy == cpy) already = true;
++        if (already) continue;
++
++        const int k = slot->counter++ & 1;
++        ggml_backend_event_wait(g_sched_ring.copy_be, gate);
++        ggml_backend_tensor_set_async(g_sched_ring.copy_be, slot->t[k], in->data, 0, ggml_nbytes(in));
++        if (slot->hazard[k] != NULL) {
++            ggml_backend_event_record(slot->hazard[k], cur_backend);
++        }
++        struct ggml_cgraph * graph = &next->graph;
++        int hits = 0;
++        for (int n = 0; n < graph->n_nodes; ++n) {
++            struct ggml_tensor * node = graph->nodes[n];
++            for (int j = 0; j < GGML_MAX_SRC; ++j) {
++                if (node->src[j] == cpy) { node->src[j] = slot->t[k]; ++hits; }
++            }
++        }
++        if (hits == 0) continue;
++        ggml_backend_event_t done = g_sched_ring.spare[--g_sched_ring.n_spare];
++        if (done == NULL) continue;
++        ggml_backend_event_record(done, g_sched_ring.copy_be);
++        for (int q = 0; q < GGML_SCHED_RING_PREFETCH_MAX; ++q) {
++            if (g_sched_ring.pending[q].input_cpy == NULL) {
++                g_sched_ring.pending[q].input_cpy = cpy;
++                g_sched_ring.pending[q].done = done;
++                break;
++            }
++        }
++    }
 +}
 +
 +// returns true when the copy was handled by the ring
@@ -106,9 +208,13 @@
 +        g_sched_ring.dev = dev;
 +        if (g_sched_ring.copy_be == NULL) return false;
 +        g_sched_ring.copy_done = ggml_backend_event_new(dev);
-+        for (int k = 0; k < 2; ++k) g_sched_ring.hazard[k] = ggml_backend_event_new(dev);
++        for (int i = 0; i < 2; ++i) g_sched_ring.gate[i] = ggml_backend_event_new(dev);
++        for (int i = 0; i < GGML_SCHED_RING_PREFETCH_MAX; ++i)
++            g_sched_ring.spare[i] = ggml_backend_event_new(dev);
++        g_sched_ring.n_spare = GGML_SCHED_RING_PREFETCH_MAX;
++        g_sched_ring.gate_idx = 0;
++        g_sched_ring.prefetch_enabled = getenv("GGML_SCHED_RING_NO_PREFETCH") == NULL;
 +        g_sched_ring.n_slots = 0;
-+        g_sched_ring.counter = 0;
 +    }
 +
 +    struct ggml_sched_ring_slot * slot = ggml_sched_ring_slot_for(g_sched_ring.copy_be, input);
@@ -116,13 +222,30 @@
 +        slot->t[0]->data == NULL || slot->t[1]->data == NULL) {
 +        return false;
 +    }
-+    const int k = g_sched_ring.counter++ & 1;
++    // Consume an already-prefetched copy: the staging and the graph rewrite
++    // happened one split earlier, so only the consumer-side wait is left.
++    for (int i = 0; i < GGML_SCHED_RING_PREFETCH_MAX; ++i) {
++        if (g_sched_ring.pending[i].input_cpy == input_cpy) {
++            if (g_sched_ring.pending[i].done != NULL) {
++                ggml_backend_event_wait(split_backend, g_sched_ring.pending[i].done);
++                g_sched_ring.spare[g_sched_ring.n_spare++] = g_sched_ring.pending[i].done;
++            }
++            g_sched_ring.pending[i].input_cpy = NULL;
++            g_sched_ring.pending[i].done = NULL;
++            ggml_backend_sched_ring_prefetch(sched, split);
++            return true;
++        }
++    }
 +
-+    // Reverse hazard: slot k was last read by the compute two splits back.
-+    // The event recorded at the *previous* copy marks the position after that
-+    // compute, so wait on the other slot's event (recorded at copy k-1).
-+    if (g_sched_ring.hazard[k ^ 1] != NULL) {
-+        ggml_backend_event_wait(g_sched_ring.copy_be, g_sched_ring.hazard[k ^ 1]);
++    const int k = slot->counter++ & 1;
++
++    // Reverse hazard, per slot: t[k] was last written by this slot's copy two
++    // copies back and read by that copy's split. The event recorded at the
++    // *previous* copy of this slot (on the compute stream) marks the point after
++    // that read, so waiting on hazard[k ^ 1] frees the sub-slot as soon as its
++    // own consumer is done.
++    if (slot->hazard[k ^ 1] != NULL) {
++        ggml_backend_event_wait(g_sched_ring.copy_be, slot->hazard[k ^ 1]);
 +    }
 +    ggml_backend_tensor_set_async(g_sched_ring.copy_be, slot->t[k], input->data, 0, ggml_nbytes(input));
 +    if (g_sched_ring.copy_done != NULL) {
@@ -130,8 +253,8 @@
 +        ggml_backend_event_wait(split_backend, g_sched_ring.copy_done);
 +    }
 +    // remember this stream position (after the previous split's compute)
-+    if (g_sched_ring.hazard[k] != NULL) {
-+        ggml_backend_event_record(g_sched_ring.hazard[k], split_backend);
++    if (slot->hazard[k] != NULL) {
++        ggml_backend_event_record(slot->hazard[k], split_backend);
 +    }
 +
 +    // rewrite the split graph to read the ring slot instead of the copy buffer
@@ -143,6 +266,7 @@
 +            if (node->src[j] == input_cpy) { node->src[j] = slot->t[k]; ++hits; }
 +        }
 +    }
++    if (hits > 0) ggml_backend_sched_ring_prefetch(sched, split);
 +    return hits > 0;
 +}
 +
