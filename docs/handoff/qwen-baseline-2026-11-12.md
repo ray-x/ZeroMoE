@@ -352,3 +352,45 @@ not an overlap bug; it is the amount of work in the round.
 State after the experiment: no stray processes, GPUs idle, tree clean, provenance
 PASS `dirty=False` at `646ea66`; the hang config lives only under
 `build_mtp_results/2026-11-12-cold-assist/` and is not committed.
+
+## 15. Why Speedy's overlap works and ours did not: theirs is a deferred residual
+
+Speedy's decode-side "overlap" is not a scheduling wait. From Speedy's own
+`docs/SPEEDY_DEFAULTS.md`:
+
+> `STRATA_VERIFY_DEFER_CPU` / `_BELOW` = 1 / 0.1 (upstream default 0, opt-in):
+> "**Changes the decode arithmetic**: CPU rows of routing weight below 0.1 join the
+> residual **one layer late** (upstream marks it 'opt-in, changes the output').
+> **Not bitwise**; quality-gated instead: short gate Q2_0 8/8 + 4/4 and UD-IQ4_XS
+> 8/8 + 4/4."
+
+Mechanism (`src/core/verify.cpp:945-968`, `src/core/expert_source.cpp`,
+`src/kernels/cuda/verify_kernels.cu`): in the verify window, the CPU-computed cold
+rows whose routing weight is below 0.1 are **not waited for**; their contribution
+is added to the *next* layer's residual. The GPU therefore never blocks on the
+cold lane, at the cost of a slightly different sum.
+
+That is exactly why our own overlap attempts measured no gain:
+
+| | dependency on the cold rows | overlap possible |
+|---|---|---|
+| ZeroMoE (ours) | the layer's combine is `hot + cold` in the same layer | none - the GPU must wait; `prelaunch` only reorders the wait (63.72 vs 67.13 measured) |
+| Speedy | low-weight cold rows carried into the next layer's residual | yes, the wait disappears |
+
+Their *prefill* overlap is the opposite kind - genuinely bitwise (`PF_GROUP_SCRATCH`,
+`PREFILL_ROUTED_STREAM`: fewer experts cross PCIe), which is why their prefill lead
+(2,824 vs 2,086) is a scheduling/buffering difference rather than an arithmetic one.
+
+### What porting it would take
+
+1. A carry buffer in the window graph: layer L's deferred cold rows (weight < w)
+   added into layer L+1's residual instead of L's.
+2. A numerics decision: this is **not bitwise**. Speedy gates it with an 8/8 + 4/4
+   task suite; our equivalent would be a quality check plus a re-baselined
+   teacher-forced reference (the current `0x62fed2738a43c623` no longer applies).
+3. Expected: the 12.38 ms of per-layer cold wait at 16K largely disappears from the
+   critical path, taking the round from 36.4 ms toward ~24 ms, i.e. 67 -> ~95-100
+   tok/s at 16K (and a little on the 29-token workload too).
+
+It is the only remaining lever with that magnitude, and it is a quality trade, not
+a free speedup.
