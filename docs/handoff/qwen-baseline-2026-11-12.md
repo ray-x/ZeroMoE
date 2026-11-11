@@ -476,3 +476,46 @@ Speedy's verify round is almost context-independent (int8 KV + its own attention
 kernels); ours grows with the KV because the window reads an F16 16K cache and our
 attention is a smaller share improvement than theirs. That - not the cold path, not
 the overlap - is what the remaining 28% consists of.
+
+## 18. Speedy prefill + 16K MTP breakdown measured on this box: 3 of 4 cells are inside 5%
+
+Speedy, 15,639 random token ids (identical ids file), `--stats`, RTX 3090 + W-2235:
+
+```
+decode    64 tokens in 686.5 ms  ->  93.23 tok/s      (38 rounds, 1.68 tokens/round)
+prefill   15638 tokens in 7719.2 ms -> 2025.85 tok/s
+verify window  wait for rings 9.345  pool 6.515  host 0.389  commit 0.011 ms/round
+               CPU experts 1.39 distinct / 1.71 routed per layer
+pool multi     gate/up 4.035  quantize 0.045  down 1.816 ms/round; 17.4 GB/s
+pcie experts   0.31 distinct experts per layer
+```
+
+### Scorecard against the 5% target (same hardware, like-for-like)
+
+| cell | ZeroMoE | Speedy | ratio | within 5% |
+|---|---:|---:|---:|---|
+| **prefill 15.6K** | **2,086.49** | **2,025.85** | **103.0%** | yes (we lead) |
+| plain 16K | 60.36 | 61.39 | 98.3% | yes |
+| MTP 29-token | 94.30 | 95.96 | 98.3% | yes |
+| **MTP 16K** | 67.13 | 93.23 | 72.0% | **no** |
+
+So three of the four cells are inside the 5% band, and prefill is met by a margin
+rather than a deficit.
+
+### Why the 16K MTP cell is the only failure
+
+Speedy's round at 16K is **18.1 ms** and is almost entirely cold work
+(rings 9.3 + pool 6.5 = 15.8); everything else - attention, draft, HC, combine -
+is hidden inside that transfer pipeline. Ours is **36.7 ms** with cold at only
+**12.38 ms** (cheaper than theirs!), i.e. ~24 ms of non-cold work that never
+overlaps: attention ~8.5 (F16 16K KV), GPU hot-expert branch ~7.5, draft ~3,
+restores ~3.
+
+Our round grows +31% from 29-token to 16K while Speedy's grows +3%, which matches
+that decomposition: the growing term is the attention over an F16 16K cache, and
+the non-growing terms are serialised behind it.
+
+Note for the "hot MoE is context dependent" point: the hot-expert branch is per
+token and route-determined, so it does not grow with context (it is the same ~7.5
+ms at both lengths); the term that grows is attention. The hot set itself is
+pin-driven and was held constant in all of these runs.
