@@ -20,8 +20,32 @@ inline ggml_tensor *hc_mix(const HcShape &g, ggml_context *ctx, ggml_tensor *x,
                           ggml_tensor *norm, ggml_tensor *down, ggml_tensor *up,
                           ggml_tensor *inject, ggml_tensor **inject_out) {
   ggml_tensor *xn = ggml_rms_norm(ctx, x, g.eps);
+  // Multiply while the tensor is still [D, HC, S] and RESHAPE afterwards. The
+  // old order (reshape to [D*HC, S] then multiply) put a RESHAPE node between
+  // the RMS_NORM and its MUL, which is exactly the pair ggml's
+  // ggml_cuda_can_fuse({RMS_NORM, MUL}) matches -- so the fused
+  // rms_norm+mul kernel never engaged and every layer paid a separate
+  // rms_norm_f32 launch (800 calls, 155 ms) plus its k_bin_bcast multiply.
+  // Element (d, hc, s) is scaled by norm[d + D*hc] in both orders.
+  ggml_tensor *norm_dhc = norm;
+  if (norm && ggml_is_contiguous(norm) && norm->buffer && norm->data &&
+      norm->ne[0] == (int64_t) g.D * g.HC && norm->ne[1] == 1 &&
+      norm->ne[2] == 1 && norm->ne[3] == 1) {
+    // A 4-D ALIAS of the same bytes, not a reshape: a reshape/view would add a
+    // node between RMS_NORM and MUL, and ggml's fusion matcher requires those
+    // two op nodes to be adjacent. The alias is a leaf (same trick
+    // fused_qkv_get uses), so the pair stays adjacent and the fused
+    // rms_norm+mul kernel engages.
+    ggml_tensor *alias = ggml_new_tensor_4d(ctx, norm->type, g.D, g.HC, 1, 1);
+    if (alias &&
+        ggml_backend_tensor_alloc(norm->buffer, alias, norm->data) ==
+            GGML_STATUS_SUCCESS) {
+      ggml_set_name(alias, "hc_norm_dhc");
+      norm_dhc = alias;
+    }
+  }
+  xn = ggml_mul(ctx, xn, norm_dhc);
   xn = ggml_reshape_2d(ctx, xn, g.D * g.HC, g.S);
-  xn = ggml_mul(ctx, xn, norm);
   ggml_tensor *lo = ggml_mul_mat(ctx, down, xn);
   lo = ggml_silu(ctx, ggml_scale(ctx, lo, 1.0f / static_cast<float>(g.HC)));
   ggml_tensor *gate_logits = ggml_mul_mat(ctx, up, lo);
