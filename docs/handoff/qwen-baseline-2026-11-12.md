@@ -1098,3 +1098,19 @@ step (the expert copies on `promo_stream` are not waited for). After: `promo.ste
 per layer, cycle wall 41.6 -> 40.5 ms; numerics unchanged (37 and 242 accepted, as before). 64-token benchmark 67.30 and
 67.12 tok/s (3 reps + warmup; about 65.5 before), 400-token 76.31 (unchanged). Remaining promotion cost per cycle:
 stream sync 0.41 ms, expert-copy submission 0.40 ms, residual uploads 0.45 ms.
+
+### 27.17 The draft step: kernel budget and a host-overhead guess that did not pan out (2026-11-13)
+
+nsys, 16K MTP, 114 decode draft steps (the other 256 are the prompt window): wall **1.79 ms** per step with node-level
+tracing (1.61 ms plain), GPU kernel busy **1.07 ms**, 75 kernels, 17 `mul_mat_vec_q` = 755 us (the output head over the
+full vocabulary is the likely bulk), `cpy_scalar_contiguous` 2 x 79 us = 159 us (a 65 MB draft-state copy?), flash
+attention 47 us, everything else under 25 us each. Per verify cycle that is about 3.9 ms for about 2.4 steps; Speedy's
+draft costs 0.69 ms per round. `commit_prefix` (3.05 ms) contains `promotion_step`, so its own cost is about 0.4 ms.
+
+`MtpGraphRuntime::replay` copies the full-vocabulary logits (about 1 MB) to the host, scans them with `std::all_of`,
+copies them again, and the caller scans them for the argmax. Reading the logits straight into the caller's buffer and
+using a vectorising integer finite test changed the step from 1,605 to 1,623 us (no gain, same acceptance): the
+0.5-0.7 ms between GPU busy time and wall time is not those host passes. Remaining suspects: launch cost of 75
+kernels outside a CUDA graph, the two synchronous input copies, `prepare_position`, the stream synchronise. Larger
+levers not tried: a reduced candidate vocabulary for the draft head (the target still verifies, so output is
+unchanged, but acceptance may drop) and an on-GPU argmax (the caller applies a repetition penalty first).
