@@ -1060,3 +1060,27 @@ at least 5-6 dedicated threads, leaving 6 for the heavy rows (about 107 us). Bes
 = about 3.9 ms per cycle (about 10%), before the quality cost (cosine down to 0.91 at 0.10). This is why the worker
 variants, which shared 12 pinned threads with a busy-waiting host thread, were slower (a 75 ms cycle is about 0.8 ms
 of scheduler latency per layer).
+
+### 27.15 PCIe / GPU-assisted cold experts in the verify window (2026-11-13, reverted)
+
+`EarlyReadyLane` already has a GPU assist (private VRAM ring, second CUDA backend; `qwen4exp_cold_gpu_assist_slots`) but
+gates it on `n_tok == 1`, so it never ran in the MTP window; the old "cold assist 54.16 tok/s" number was therefore not
+a window measurement. Generalised it to n_tok = S (graph x [d,1,T], ids [k,T], w [1,k,T], result [d, k*T], slot mapping
+and merge over n_rows) and tested 16K MTP, 64 tokens, 3 reps + warmup, interleaved twice (dirty build):
+
+| assist slots | tok/s | accepted (of 64) |
+|---|---:|---:|
+| 0 (baseline) | 64.62, 65.33 | 37 |
+| 1 | 53.64, 54.19 | 34 |
+| 2 | 53.39, 54.65 | 35 |
+| 3 | 51.85 | 34 |
+
+17% slower regardless of slot count, i.e. a fixed per-layer cost, and acceptance falls 37 -> 34-35 (GPU vs CPU rounding,
+or a slot-mapping bug in the generalisation; not isolated). Lane counters (2,640 calls, 72% assisted): wait before the
+CPU phase 311 -> 338 us (assist submission), CPU phase 176 -> 197 us including a **78 us average wait for the GPU
+result after the CPU had finished**; the CPU graph alone fell to about 141 us (one fewer expert, as predicted), but the
+GPU path (3 plane copies at about 12 GB/s = 112 us per expert, plus launch and compute) takes about 220 us. Offloading
+one expert only pays when the CPU has more than about 220 us left, i.e. 6+ distinct cold experts per window; the mean is
+3.87, so under a fifth of layers qualify: ceiling about 0.5 ms per cycle (1-2%), not the 7% a perfectly balanced split
+would give. Not a lever for this machine (PCIe at 12 GB/s adds 12 GB/s to a CPU that already delivers about 27 GB/s,
+and the GPU path's latency is about 2x its ideal).
