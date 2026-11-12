@@ -25,9 +25,10 @@ using zeromoe::graph::PromotionConfig;
 
 bool promotion_init(FullGraph &g) {
   const auto &c = g.engine->model_file.architecture_config;
+  // The tap is one 1-D buffer: layer l's [topk, S] ids sit at ((l * S) + t) * topk (build.cpp), so an S>1 window graph
+  // has topk * n_layers * S elements, not a [topk * n_layers, S] matrix.
   if (!g.usage_track_ids || g.usage_track_ids->type != GGML_TYPE_I32 ||
-      g.usage_track_ids->ne[0] != static_cast<int64_t>(c.topk) * g.n_layers ||
-      g.usage_track_ids->ne[1] != g.S)
+      ggml_nelements(g.usage_track_ids) != static_cast<int64_t>(c.topk) * g.n_layers * std::max(g.S, 1))
     return false;
   std::vector<std::vector<int>> slots(static_cast<size_t>(g.n_layers));
   size_t hot_layers = 0;
@@ -134,7 +135,7 @@ void qwen4exp_promotion_step(FullGraph &g, int tokens) {
   for (int t = 0; t < ntok; ++t)
     for (int l = 0; l < g.n_layers; ++l) {
       if (policy.slots(l) == 0) continue;
-      const int32_t *ids = &g.promo_ids_host[static_cast<size_t>(t) * row + static_cast<size_t>(l) * c.topk];
+      const int32_t *ids = &g.promo_ids_host[(static_cast<size_t>(l) * g.S + static_cast<size_t>(t)) * c.topk];
       if (Logger::instance().would_log(LogLevel::DEBUG)) {
   std::ostringstream line;
   line << "[PROMO-TRACE] "
@@ -154,7 +155,7 @@ void qwen4exp_promotion_step(FullGraph &g, int tokens) {
           if (ggml_nbytes(lane->second->prediction) >= pred.size() * sizeof(int32_t)) {
             ggml_backend_tensor_get(lane->second->prediction, pred.data(), 0, pred.size() * sizeof(int32_t));
             const int32_t *mine = &pred[static_cast<size_t>(t) * k];
-            const int32_t *actual = &g.promo_ids_host[static_cast<size_t>(t) * row + static_cast<size_t>(l + 1) * c.topk];
+            const int32_t *actual = &g.promo_ids_host[(static_cast<size_t>(l + 1) * g.S + static_cast<size_t>(t)) * c.topk];
             ++g_pred.layers_tokens;
             for (int i = 0; i < k; ++i) {
               const bool in_pred = std::find(mine, mine + k, actual[i]) != mine + k;

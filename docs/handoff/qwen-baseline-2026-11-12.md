@@ -750,3 +750,313 @@ contract in the scheduler/allocator, not a matter of where the gate is placed.
 
 Everything was reverted: tree clean, ggml byte-identical to patch 0022, provenance
 PASS `dirty=False` at `136b2ea`.
+
+## 27. Per-layer timeline (nsys) corrects §21 and §26; unprofiled prelaunch A/B
+
+Source `07eb0a6`, binary `_build_qkv_precision/zeromoe`, 16K MTP, `p16k_s1.txt`, RTX 3090.
+Run directory `build_mtp_results/2026-11-12-nsys-layer-timeline/` (nsys reports and sqlite
+exports deleted after analysis; bench JSON/logs kept).
+
+**The hot branch and the cold lane are NOT serialised.** One decode layer, `nsys
+--cuda-graph-trace=node`: router (`topk_moe`) finishes, the hot-expert and shared-expert
+kernels run while the lane is still computing, then the GPU idles until the lane's output
+arrives. §21's "span = cold + hot" came from subtracting two totals and is not supported.
+Averages over 2,880 lane calls (nsys inflates absolute times; use proportions):
+
+| phase, per layer | base | `graph_early_ready_prelaunch` |
+|---|---:|---:|
+| lane `wait_ready` (GPU attention+router) | 259 us | 92 us |
+| lane cold compute + output copy | 385 us | 358 us |
+| lane end -> next GPU kernel | **208 us** | 35 us |
+| verify-window mean | 53.8 ms | 38.7 ms |
+
+GPU kernels are busy only 34% of the window. Identical draft counts in both runs
+(169 proposed / 105 accepted), so the token flow is the same.
+
+**But nsys node tracing inflates launch cost.** Unprofiled ABAB, 3 reps + 1 warmup each:
+base 66.84/65.99/68.12 and 65.6/66.82/68.35 (median 66.83); prelaunch 65.64/68.17/67.63 and
+69.56/70.14/69.33 (median 68.9). About +2 to 3%, ranges overlap. This replaces the
+earlier 63.72 loss (§20) for the 3-rep ordering used here; it is not a 95% result.
+
+**§26's "buffer-lifetime hazard" is probably a missing dependency.** In launch-then-arm
+the whole next split, including the combine that reads `gpu_output`, is enqueued before the
+lane's output copy and the gate wait, so the combine reads unwritten data and the next
+layer's router weights come out non-finite. Untested: it needs the §23 two-graph split, and
+the next split's independent prefix (before the first node that reads `gpu_output`) may be
+nearly empty since the hot branch sits in the split before the lane.
+
+**Real critical path per layer:** attention+router (GPU) -> lane cold compute (385 us,
+CPU 2-bit dots) -> output copy and next-split launch. Cold compute is the largest single
+term and the only one a scheduler change does not touch. Next measurements: an
+unprofiled launch gap (nsys graph-level trace, not node-level) and the lane's own
+gap/wait medians at a log level that prints them.
+
+### 27.1 Cold-row routing-weight distribution at 16K MTP (Speedy deferral question)
+
+Speedy defers CPU expert rows with routing weight < 0.1 by one layer during verify
+(`STRATA_VERIFY_DEFER_CPU`, `src/core/verify.cpp:945`, on by default). To size that lever
+here, a temporary (reverted) tally in `EarlyReadyLane::run` counted cold rows of verify
+calls (`n_tok > 1`) at 16K MTP: 5,424 lane calls, 29,015 cold rows, 21,695 unique cold
+experts, 3 reps (66.91 median; dirty exploratory build, source `07eb0a6`).
+
+| routing weight below | cold rows | unique experts (all rows light) | share of cold weight mass |
+|---:|---:|---:|---:|
+| 0.02 | 0.1% | 0.1% | 0.0% |
+| 0.05 | 6.5% | 6.8% | 3.0% |
+| 0.10 (Speedy default) | **72.8%** | **71.2%** | **57.6%** |
+| 0.20 | 97.5% | 97.0% | 93.1% |
+
+Mean cold weight is 0.09 (top-k 10), so Speedy's 0.1 threshold is the average weight for
+this model, not a "small" weight: at 0.1 about 71% of the lane work could move behind the
+next layer's GPU attention, but 57.6% of the cold contribution would be added one layer
+late. Thresholds 0.05 and below defer under 7% of the work: no time gain.
+Upper bound at 0.1 (unverified): cold critical path 12.38 ms -> ~3.6 ms, round 36.7 ms ->
+~28 ms (~88 tok/s); the CPU is busy about a third of the round, so it has room for the
+deferred work. The quality cost is unmeasured: needs KL / logit cosine and draft
+acceptance versus the exact path, not bitwise hashes.
+
+## 27.2 Late-join prototype, and why expert promotion never ran in the MTP window
+
+**Late-join of light cold rows (`ZEROMOE_QWEN4EXP_DEFER_BELOW`, prototype, uncommitted).** Machinery verified:
+the same-layer control (light rows computed in-layer) is bitwise identical to exact. The one-layer delay itself
+degrades output in this model: threshold 0.03 (0.7% of cold experts deferred) already gives KL 0.017 / cosine min
+0.992; 0.05: KL 0.066, cos 0.942; 0.10 (72% deferred): KL 0.092, cos 0.908, top-1 83%. Speed at 0.10 was 30.8 vs
+35.5 ms/cycle on ONE rep (about 13%); the interleaved ABAB did not complete (the defer-0.10 run hung in setup under
+the prelaunch config, killed). Not a path to 90 tok/s on its own.
+
+**Defect: expert promotion (Speedy's "adaptive tier" counterpart) was disabled for every MTP window.**
+`[EXPERT-PROMOTION] unavailable for this graph; static hot set` in every 16K MTP log. `promotion_init`
+(`models/qwen/ggml_qwen4exp_graph_promote.cpp`) required a 2-D `[topk*n_layers, S]` id tap, but the graph builds a
+1-D `topk*n_layers*S` buffer written layer-major (`((l*S)+t)*topk`), and the step reader assumed token-major.
+Only S==1 passed. Fixed locally (element-count check, layer-major index). With it engaged
+(`promoting: 48 layers`, cap 12/token): 16K MTP **65.99 tok/s** (min 59.52, max 66.02, 3 reps, dirty build)
+vs 67.13 before: no gain on this repetitive synthetic prompt (the design study already measured about -3% there).
+Its value on ordinary prompts is not measured. `qwen4exp_track_router_usage=true` aborts at graph build on the MTP
+window (`ggml_cpy` element-count assert) - separate, unfixed.
+
+**Speedy comparison (its 16K log):** 11,731 resident expert slots (vs ~10,355 here), 91.2% routed-expert hit rate,
+1.39 distinct CPU experts per layer per window, adaptive swaps every 4 rounds, round 17-18 ms.
+
+**Prompt-matched hot set (oracle, 2026-11-13).** Recorded the 16K prompt's own routing with the plain config
+(`qwen4exp_track_router_usage=true`, 256 tokens; the delta against the survey file is 7.6M routings, i.e. dominated
+by the prefill), then used only that delta as `pin_file` for the 16K MTP run: **50.33 tok/s** (min 47.41, max
+50.46, 3 reps) vs 67.13 with the survey file. Prefill-derived "need" ranking does not predict decode routing here,
+so a naive "rank by prompt prefill routing" hot set is a regression. Speedy's gain must come from its adaptive swap
+during decode plus its larger resident set, not from a prefill-ranked pin.
+
+**Promotion pays on longer generations (400 tokens, 16K prompt, MTP, 1 rep each, dirty build with the §27.2 fix).**
+
+| mode | decode tok/s | ms / verify cycle | cumulative routed-expert miss |
+|---|---:|---:|---:|
+| `expert_promotion = observe` (static set) | 55.85 | 45.3 | 19% at 100 tok, 25% at 200, 35% at 300 |
+| `expert_promotion = auto` (promoting) | **68.06** | 37.4 | 12% at 100, 9.7% at 200, 9.9% at 300 |
+
+The static set drifts away from the routing as decoding continues (repetitive filler prompt); promotion holds the miss
+rate at about 10%, the same as Speedy's 9% hit-miss (91.2% hits) in its 16K log, and recovers +22% on this length. With
+the benchmark's 64 tokens the static set has not drifted yet, so the same fix measured 65.99 vs 67.13 (no gain).
+Remaining gap to Speedy at equal miss rate: 37.4 ms/cycle vs its 17-18 ms, so the cold hit rate is no longer the
+difference; the rest is the per-layer serialisation of the cold lane and the 24 ms of non-cold work (§14).
+
+### 27.3 Final state of this investigation (2026-11-13, source 07eb0a6 + promotion fix, dirty build)
+
+16K MTP, `configs/bench/qwen38-flash-q2_0exps-mtp.toml`, `p16k_s1.txt`, RTX 3090.
+
+| measurement | tok/s | note |
+|---|---:|---|
+| 64 tokens, 5 reps + warmup (headline) | **65.82** (60.62-66.38) | promotion fix in; 67.13 before, within noise |
+| 400 tokens, exact, promotion on (2 runs) | 76.26, 76.39 | 157 cycles, 33.4 ms/cycle, accept 77.1% |
+| 400 tokens, static set (`observe`) | 55.85 | 45.3 ms/cycle, miss rate 19% -> 35% |
+| 400 tokens, late-join 0.10 + promotion (2 runs) | 74.38, 75.02 | accept 87.2%, 146 cycles, but 36.8 ms/cycle: slower per cycle than exact |
+| marginal rate, tokens 64..400 (promotion on) | about 78.5 | (400-64)/(5.25-0.97 s) |
+| best 32-step window of the 400-token run | 95.5 | acceptance-dependent, NOT a sustained rate |
+
+* Late-join is a net loss once promotion works (the light pass runs serially on the CPU after the output
+  copy; +17% acceptance does not pay for +3.4 ms/cycle). The prototype was removed; its diff is kept in
+  `build_mtp_results/2026-11-12-nsys-layer-timeline/late-join-prototype.patch`.
+* A 64-token request loses about 0.15 s to a start-of-request ramp (promotion burst, first-window effects);
+  a steady 78.5 tok/s would take 0.82 s for 64 tokens against the measured 0.97 s.
+* The same code measured 68.06 on one 400-token run an hour earlier and 76.3 twice later on the same
+  config: single runs on this host move about +-10% with machine state. Compare only interleaved runs.
+* Gap to Speedy (93.2) is now about 16% at the marginal rate and 29% at the 64-token headline.
+
+### 27.4 Promotion budget sweep: 64-token speed vs long-generation speed (dirty build, interleaved, 3 reps + warmup)
+
+Defaults: `graph_promo_cap=12`, `graph_promo_burst=20` (first 40 tokens), `graph_promo_min_misses=2`.
+The promotion copies compete with the decode for PCIe, so a large early budget slows the first tokens and pays
+back later. Single settings, 64 tokens (median of reps) and, where run, one 400-token request:
+
+| setting | 64-token tok/s | 400-token tok/s |
+|---|---:|---:|
+| default (12 / burst 20) | 66.18, 64.32 | 76.26, 76.39, 76.69 |
+| cap 12, burst 0 | 65.20, 65.54 | - |
+| cap 24, burst 40 | 64.14, 62.65 | - |
+| cap 4, burst 0 | 70.18, 70.35, 70.94, 69.79 | 61.46 |
+| cap 2, burst 0 / cap 6, burst 0 | 61.65, 62.20 / 64.16, 63.05 | - |
+| cap 4, min_misses 3, burst 0 | 63.93, 66.73 | - |
+| cap 4 for the first 64 tokens, then 12 (burst 0) | 71.13 | 66.81 |
+| same, first 128 / 256 tokens | 70.10 / 70.51 | 67.95 / 67.47 |
+
+Low early promotion is +7-8% on a 64-token request and -11 to -20% on a 400-token one (the miss rate stays
+higher). The optimum between cap 2 and 6 is not monotonic (cap 4 beat both neighbours on repeated runs; cause not
+found). Not adopted: the default stays tuned for long generations. A schedule needs a setting, not an env toggle;
+the experiment was removed.
+
+### 27.5 Window lane timings and two ggml options that do nothing (2026-11-13, dirty build)
+
+Temporary `ZEROMOE_LANE_STATS` totals (removed) over two 64-token requests, 96 lanes, 2,640 lane calls
+(about 27.5 verify cycles x 48 layers per request): **mean wait 312 us, mean cold CPU 180 us per layer call**.
+Per verify cycle that is 48 x 312 = 15 ms of waiting for the GPU chain that precedes the lane (attention / GDN /
+norm / router) plus 48 x 180 = 8.6 ms of cold compute: 23.6 ms of the 33-37 ms round is this per-layer chain. In
+plain S=1 decode the same lane measured 23-50 us of CPU per call, so the window's CPU term is 4-8x larger
+(3-4 tokens x about 3 cold experts each, plus the output copy).
+
+The 312 us GPU term is the largest single item. The decode graph has 6,562 nodes (about 136 per layer) in 98
+splits, and the earlier nsys run showed the GPU busy only 34% of the window: it looks launch/dependency-gap
+bound, not bandwidth bound (dense weights 3.8 GiB / 936 GB/s is about 4 ms per round). Untested lever: fewer,
+fused kernels per layer.
+
+`GGML_CUDA_GRAPH_OPT=1` (parallel streams for independent branches) and `ZEROMOE_QWEN4EXP_HOST_NODE_PARALLEL=1`,
+64 tokens, 3 reps + warmup, interleaved twice: base 65.88 / 65.67, graph-opt 65.23 / 65.99, host-node-parallel
+65.79 / 65.86 tok/s; draft acceptance identical (37 accepted). No effect.
+
+### 27.6 Kernel budget of a verify cycle, and the ceiling it implies (nsys --cuda-graph-trace=node, dirty build)
+
+16K MTP, 48 generated tokens, last 1.2 s of the trace = 21.8 verify cycles (262 `zm_gqa_split_kernel` calls /
+12 attention layers). Totals per cycle (kernel durations, so not distorted by node-tracing launch cost):
+
+| kernel | calls / cycle | ms / cycle | note |
+|---|---:|---:|---|
+| `mul_mat_vec_q` (dense quantised weights) | 535 | 7.9 | 14.8 us avg; dense weights 3.8 GiB / 936 GB/s = 4.1 ms floor with `mul_mat_vec_f`, so about 2x floor |
+| `zm_gqa_split_kernel` (window attention, patch 0022) | 12 | 3.25 | 270 us per call over about 33 MB of F16 KV = about 124 GB/s, 13% of the card's bandwidth |
+| `mul_mat_vec_q_moe` (hot experts) | 96 | 2.3 | |
+| `mul_mat_vec_f` | 269 | 1.7 | |
+| small kernels (bin_bcast, quantize_q8_1, rms_norm, unary, hc_*, get_rows, concat, scale) | about 2,000 | about 3.7 | 1-2 us each; the dependency gap between them is not in this number |
+| everything else | | about 2 | gated_delta_net 0.6, topk_moe 0.2, cpy 0.4, flash_attn 0.1 |
+
+About 3,770 kernels and 21 ms of GPU busy time per cycle inside a 55 ms profiled cycle (about 33-37 ms unprofiled).
+
+Ceiling if the GPU side were improved without touching the cold lane (estimates, none implemented):
+window attention to near bandwidth (-2.5 ms), fusing the small kernels and their launch gaps (-3 to -5 ms),
+dense mat-vec toward the floor (-2 ms): cycle 35 -> about 26-28 ms, i.e. 80-88 tok/s at 2.46 tokens per cycle.
+That needs three separate ggml kernel projects on top of the cold-lane serialisation (23.6 ms of the cycle is the
+per-layer GPU-wait + cold-CPU chain, 27.5 above), so ~90 is the limit of everything together, not of any one lever.
+
+### 27.7 Window attention kernel: vectorised loads are not the lever (2026-11-13, reverted)
+
+Tried in `fattn-window-split.cuh` (patch 0022 kernel): 16-byte `uint4` K/V loads plus two KV positions per iteration
+(independent score chains, 5 shuffles each). Kernel time under nsys: split 270 -> 235.6 us per call (-13%),
+merge 19.6 -> 32.6 us; about 0.4 ms per cycle, 1% of the round. 64-token benchmark 63.99 tok/s (3 reps) vs 65.7-65.9
+baseline: no gain, and draft acceptance moved 37 -> 36 (slightly different rounding). Reverted; the shared prebuilt
+`_ggml_qkv_precision/ggml-build` is back at patch 0022. The kernel is not limited by load width or one chain's
+latency; reaching bandwidth (about 36 us for 33 MB) would need a restructure (K/V staged once for all window columns,
+tensor-core QK/PV), which the earlier multi-column attempt (40.06 tok/s) did not achieve. Window attention is at most
+2-3 ms of a 33-37 ms cycle even at the floor.
+
+### 27.8 Draft length 1 with promotion working (2026-11-13)
+
+`spec_draft_n_max = 1` (2-token window): 64 tokens, 3 reps + warmup 62.87 (61.68-64.41); 400 tokens 62.05
+(222 cycles, 79.7% acceptance). Versus draft length 2: 65.8 and 76.3. Fewer tokens per cycle outweigh the cheaper
+cycle; k=1 is not a lever. (Speedy's 17 ms round also emits only 1.7 tokens, but its cycle cost is the difference.)
+
+### 27.9 Decode CPU thread count for the verify window (2026-11-13, temporary override, removed)
+
+64 tokens, 3 reps + warmup, interleaved twice, threads 12 / 10 / 8 / 6: 65.02, 67.21 / 65.27, 65.59 / 58.96, 58.44 /
+65.67, 65.70 tok/s. 12 (all logical), 10 and 6 (physical cores) are equivalent within noise; 8 is about 10% worse
+(probably a thread/affinity mismatch). Not a lever.
+
+### 27.10 Kernel sequence of a verify layer, and ranked fusion candidates (nsys, one 4-layer group = 296 kernels)
+
+A GDN layer (3 of every 4) runs about 70 kernels, the full-attention layer about 80; there are about 3,770 per
+cycle. Per layer, in order: `hc_mix` / `rms_norm` / `quantize_q8_1` + `mul_mat_vec_q` pairs for each projection
+(about 11 `quantize_q8_1` per layer: each matmul re-quantises its input even when it shares the activation with its
+neighbours), `ssm_conv`, 2x `rms_norm`, 3x `gated_delta_net`, `topk_moe`, 2x `mul_mat_vec_q_moe` (gate/up, down)
+plus their `quantize_q8_1`, 12 `k_bin_bcast` (the expert-weight multiply and residual adds), `hc_combine`.
+
+At about 2-3 us of launch plus dependency gap per kernel inside a CUDA graph, 74 kernels is about 150-220 us per
+layer, which is the same order as the measured 312 us lane wait. Candidates, with rough savings per cycle (estimates
+from kernel counts and the 1.4-1.6 us average duration, none implemented):
+
+| candidate | kernels removed / cycle | est. saving |
+|---|---:|---:|
+| share one `quantize_q8_1` between projections reading the same activation (q/k/v/gate/up) | about 250 | 0.8-1.2 ms |
+| fuse `hc_mix` / `rms_norm` / `scale` / `unary_op` chains | about 500 | 1.0-1.5 ms |
+| fuse the 12 `k_bin_bcast` expert-weight multiply + add into the MoE combine | about 550 | 1.0-1.5 ms |
+| fold `get_rows` / `concat` / `cpy` into neighbours | about 250 | 0.4-0.6 ms |
+
+Total about 3-5 ms of a 33-37 ms cycle, i.e. 8-14%: roughly 71-75 tok/s at 64 tokens. It is a real but bounded
+gain and does not reach 90 without the cold-lane chain (23.6 ms) also changing.
+
+**Correction to the first row of §27.10 (checked against the kernel sequence before writing any code).** Most of the
+631 `quantize_q8_1` calls per cycle feed different tensors (norm outputs, shared-expert paths, router inputs); only
+the pairs that read one activation twice (MoE gate+up, a few projection pairs) can share a quantisation, about 3-4
+per layer = 150-190 per cycle = 0.4-0.6 ms (1-1.5% of the cycle), not 0.8-1.2 ms. Sharing would need a per-context
+persistent quantised-activation cache keyed on the graph node and a per-`graph_compute` epoch, touching the shared
+`mmvq` path for about 1%. Not done. Remaining fusion rows are also estimates from kernel counts and carry the
+same uncertainty; the realistic total for all fusion work is nearer 2-4 ms (6-11%) than 3-5 ms.
+
+### 27.11 What Speedy does differently per layer (read from its docs and 16K log)
+
+Speedy's whole 48-layer round is 17.2 ms = about 358 us per layer, and that already contains its PCIe ring wait
+(9.3 ms) and CPU pool (6.5 ms), so its GPU work per layer (attention/GDN, norms, hyper-connection, router, hot
+experts) is hidden under or comparable to about 150 us. Ours spends 312 us per layer waiting for the GPU chain
+before the cold lane even starts (§27.5). Speedy's switches are hand-fused CUDA kernels, exact (not
+arithmetic-changing): `STRATA_HC_UPMIX` (hyper-connection up projection + mix in one kernel, decode +5.4%),
+`STRATA_ATTN_DAILY` (decode attention, two cells per step), `STRATA_GU_SWIGLU` (gate/up/SwiGLU fused),
+`STRATA_QSA_ROWS`, `STRATA_B6_MMVQ_ROWS`, `STRATA_GR_UP75`, `STRATA_SIDE_MIXER=2`, `STRATA_HC_PERSIST`.
+The only arithmetic-changing default is `STRATA_VERIFY_DEFER_CPU` (measured here: not a gain once promotion works).
+So the per-layer GPU chain, not the cold lane, is where Speedy is ahead; closing it is a custom-kernel project
+(fused hyper-connection + norm + router + shared-expert/SwiGLU), larger than a ggml graph-level fusion.
+
+### 27.12 Why ggml's MoE weighted-reduction fusion never engages (temporary debug print, reverted)
+
+The patched ggml has `ggml_cuda_match_moe_weighted_reduction` (MUL [+MUL scale], then k views and k-1 adds in one
+fused kernel, up to 15 experts). In the verify window it fails for every 10-expert layer: the slot sum is applied to
+`experts = hot_weighted + cold_weighted` (build_moe.cpp:1303), whose root is an ADD, not the MUL the matcher requires
+as its first node, so the 9 slot adds (plus the final add) run as the 12 separate `k_bin_bcast` kernels seen in
+the layer sequence (§27.10). Making it match needs the hot and cold sides summed separately (hot: MUL + views + adds
+adjacent in node order before the host node; cold: the lane's slot-shaped output reduced on the CPU or by another
+fused op, changing the lane's output contract and its H2D size). Saves about 10 kernels per layer, roughly
+1-1.5 ms per cycle (3-4%); numerics change (different summation order, hash re-baseline). Not implemented.
+
+### 27.13 Short prompt vs 16K at the same expert set; late-join on a worker thread (2026-11-13, dirty build)
+
+**Short prompt, same binary and model** (29-token `p_palin.txt`, `context_size=1536`, 200 tokens, 3 reps + warmup):
+K=10,000: **86.48 tok/s** (85.77-89.75), 74 cycles, 85.0% acceptance (2.70 tokens/cycle), miss 7.1% at 100 tokens;
+K=13,000: 82.82 (35.50-84.60, one bad first rep), 77 cycles, 80.3% acceptance, miss 6.3%.
+At 16K the same K gives 66 tok/s (37 ms/cycle, 2.46 tokens/cycle, 74% acceptance). So at an equal expert set, going
+from 29 to 16K tokens of context costs about 24% in tok/s: about 10% from lower draft acceptance (2.70 -> 2.46
+tokens/cycle; the synthetic 16K filler is less predictable than the palindrome code) and about 14% from a longer
+cycle (31 -> 37 ms; window attention over the KV, about 3.3 ms plus related copies). **The cycle is 31 ms even at a
+29-token prompt**, against Speedy's 17.2 ms: the per-layer GPU chain plus cold lane (23.6 ms, §27.5) is
+context-independent and is the larger gap. The 93.24 short-prompt figure in §6 came from an earlier build and is
+not reproduced by this one (86.5).
+
+**Late-join with the light pass on a worker thread (not working).** Moving the light pass out of the lane's run() onto
+a worker thread (shared pinned 12-thread CPU pool): light pass 973 us (inline: about 175 us), decode 25.9 tok/s at 64
+tokens. With its own unpinned pool (6 / 4 threads): light pass 347 / 298 us, still 33 tok/s: CPU oversubscription (6
+physical cores; the main pool, the GPU-wait spinner and the worker all compete) or a stall on the stream/host-node
+ordering; cause not isolated. Reverted; the broken diff is kept as `late-join-worker-broken.patch` next to the earlier
+inline prototype.
+
+### 27.14 The fused cold op in the verify window, and the CPU-core budget (2026-11-13)
+
+`ZEROMOE_QWEN4EXP_COLD_FUSED_TIMING=1`, 16K MTP, 2 requests x 64 tokens (96 lanes, 2,445 calls): **mean 189.9 us per
+call, 5.01 cold token-slots and 3.87 distinct cold experts per layer per window**. At about 1.35 MB per expert
+(gate+up+down, Q2_0 exps) and 60 GB/s the bandwidth floor is about 22 us per expert = 87 us, so the op runs at
+about 2.2x the floor (about 49 us per expert; plain S=1 decode, about 1.3 experts, measured 23-50 us). The lane
+already uses this fused op for the window (`cold_builder` in build_moe.cpp:1003), so there is no unfused window
+path to fix. Cold cost scales with distinct experts.
+
+Speedy at 16K for comparison: 1.39 distinct CPU experts per layer per window of 4 (the rest of its misses go over
+PCIe to the GPU, rings 9.3 ms/round) and a pool of 6.5 ms/round. Its total cold cost (about 15.8 ms) is not
+smaller than ours (about 9 ms CPU + idle PCIe); the difference is that its GPU work runs concurrently with that
+cold work (deferred light rows, dedicated CPUs 0-5 for the pool and host thread, PCIe used as a second compute
+resource), whereas ours is serial (GPU chain about 15 ms, then lane about 9 ms).
+
+CPU budget for a correct late-join on this 6-core / 12-thread box: the lane costs about 2,280 thread-us per layer
+(190 us x 12 threads); about 28% of that is heavy rows (>= 0.1 weight) that must stay on the critical path
+(about 640 thread-us), the other 72% (about 1,640 thread-us) must finish inside the 312 us GPU chain, which needs
+at least 5-6 dedicated threads, leaving 6 for the heavy rows (about 107 us). Best case per layer 190 -> about 110 us
+= about 3.9 ms per cycle (about 10%), before the quality cost (cosine down to 0.91 at 0.10). This is why the worker
+variants, which shared 12 pinned threads with a busy-waiting host thread, were slower (a 75 ms cycle is about 0.8 ms
+of scheduler latency per layer).
