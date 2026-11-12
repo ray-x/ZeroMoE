@@ -1084,3 +1084,17 @@ one expert only pays when the CPU has more than about 220 us left, i.e. 6+ disti
 3.87, so under a fifth of layers qualify: ceiling about 0.5 ms per cycle (1-2%), not the 7% a perfectly balanced split
 would give. Not a lever for this machine (PCIe at 12 GB/s adds 12 GB/s to a CPU that already delivers about 27 GB/s,
 and the GPU path's latency is about 2x its ideal).
+
+### 27.16 Work outside the verify window: promotion route-table uploads (2026-11-13)
+
+nsys NVTX trace of 16K MTP (47 cycles): cycle wall 41.6 ms = `mtp.verify_window` 33.9 ms + **7.8 ms between windows**
+(`mtp.draft_step` 3.9 ms/cycle at 1.6 ms per step, `mtp.commit_prefix` 3.07 ms, `promo.step` 2.70 ms; the ranges overlap
+somewhat). `promo.step` was split: id read 22 us, counting 65 us, planning 49 us, issuing the expert copies 370 us, and
+**route-table writes 2.26 ms** = `pt.upload` 74.5 us per dirty layer x about 28.5 dirty layers per step (four synchronous
+`ggml_backend_tensor_set` per layer); map building and `refresh_routes` are under 1 us.
+
+Fix: queue the four small copies with `cudaMemcpyAsync` on a dedicated `promo_table_stream` and synchronise it once per
+step (the expert copies on `promo_stream` are not waited for). After: `promo.step` 2.67 -> 1.57 ms, `pt.upload` 16.2 us
+per layer, cycle wall 41.6 -> 40.5 ms; numerics unchanged (37 and 242 accepted, as before). 64-token benchmark 67.30 and
+67.12 tok/s (3 reps + warmup; about 65.5 before), 400-token 76.31 (unchanged). Remaining promotion cost per cycle:
+stream sync 0.41 ms, expert-copy submission 0.40 ms, residual uploads 0.45 ms.

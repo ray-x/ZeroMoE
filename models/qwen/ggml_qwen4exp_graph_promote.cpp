@@ -56,6 +56,7 @@ bool promotion_init(FullGraph &g) {
   g.promo = std::make_unique<ExpertPromotionPolicy>(cfg, c.n_experts, slots);
   if (cudaSetDevice(g.device) != cudaSuccess ||
       cudaStreamCreateWithFlags(&g.promo_stream, cudaStreamNonBlocking) != cudaSuccess ||
+      cudaStreamCreateWithFlags(&g.promo_table_stream, cudaStreamNonBlocking) != cudaSuccess ||
       cudaEventCreateWithFlags(&g.promo_event, cudaEventDisableTiming) != cudaSuccess) {
     g.promo.reset();
     return false;
@@ -73,14 +74,17 @@ bool promotion_init(FullGraph &g) {
 void write_tables(FullGraph &g, int layer) {
   const int E = g.engine->model_file.architecture_config.n_experts;
   auto &pl = g.promo_layers.at(layer);
+  ZE_NVTX("pt.all");
   std::vector<int32_t> gpu_index(static_cast<size_t>(E), -1), cpu_index(static_cast<size_t>(E), -1);
+  { ZE_NVTX("pt.maps");
   for (int e = 0; e < E; ++e) {
     const int s = g.promo->slot_of(layer, e);
     if (s >= 0) gpu_index[static_cast<size_t>(e)] = s;
     else cpu_index[static_cast<size_t>(e)] = e;
   }
-  const auto gm = moe_partial::ExpertBranchMap::build(gpu_index, 1, true, {}, moe_partial::SentinelPolicy::Auto);
-  const auto cm = moe_partial::ExpertBranchMap::build(cpu_index, 1, true, {}, moe_partial::SentinelPolicy::Auto);
+  }
+  const auto gm = [&]{ ZE_NVTX("pt.build"); return moe_partial::ExpertBranchMap::build(gpu_index, 1, true, {}, moe_partial::SentinelPolicy::Auto); }();
+  const auto cm = [&]{ ZE_NVTX("pt.build"); return moe_partial::ExpertBranchMap::build(cpu_index, 1, true, {}, moe_partial::SentinelPolicy::Auto); }();
   std::memcpy(pl.remap_gpu->data, gm.route_ids().data(), gm.route_ids().size() * sizeof(int32_t));
   std::memcpy(pl.remap_cpu->data, cm.route_ids().data(), cm.route_ids().size() * sizeof(int32_t));
   std::memcpy(pl.mask_gpu->data, gm.route_mask().data(), gm.route_mask().size() * sizeof(float));
@@ -88,12 +92,17 @@ void write_tables(FullGraph &g, int layer) {
   const auto lane = g.early_ready.find(layer);
   if (lane == g.early_ready.end()) return;
   EarlyReadyLane &early = *lane->second;
-  early.refresh_routes();
+  { ZE_NVTX("pt.refresh"); early.refresh_routes(); }
+  ZE_NVTX("pt.upload");
   if (early.resident_tables) {
     ggml_tensor *host[4] = {pl.remap_gpu, pl.remap_cpu, pl.mask_gpu, pl.mask_cpu};
+    // Four small copies per dirty layer used to be synchronous (ggml_backend_tensor_set, about 18 us each, 2.1 ms per
+    // verify cycle across about 28 dirty layers). Queue them on a dedicated stream; promote.cpp synchronises it once
+    // per step, after every dirty layer has been written.
     for (int i = 0; i < 4; ++i)
       if (early.gpu_tables[i])
-        ggml_backend_tensor_set(early.gpu_tables[i], host[i]->data, 0, ggml_nbytes(host[i]));
+        cudaMemcpyAsync(early.gpu_tables[i]->data, host[i]->data, ggml_nbytes(host[i]), cudaMemcpyHostToDevice,
+                        g.promo_table_stream);
   }
 }
 
@@ -126,12 +135,13 @@ void qwen4exp_promotion_step(FullGraph &g, int tokens) {
   std::vector<uint8_t> dirty(static_cast<size_t>(g.n_layers), 0);
 
   // 1. routed ids of the committed tokens, counted against the residency the run actually executed with
-  ZE_NVTX("promo.ids");
   const size_t row = static_cast<size_t>(c.topk) * g.n_layers;
   g.promo_ids_host.resize(row * static_cast<size_t>(g.S));
+  { ZE_NVTX("promo.get");
   ggml_backend_tensor_get(g.usage_track_ids, g.promo_ids_host.data(), 0,
-                          g.promo_ids_host.size() * sizeof(int32_t));
+                          g.promo_ids_host.size() * sizeof(int32_t)); }
   const int ntok = std::min(tokens, g.S);
+  { ZE_NVTX("promo.count");
   for (int t = 0; t < ntok; ++t)
     for (int l = 0; l < g.n_layers; ++l) {
       if (policy.slots(l) == 0) continue;
@@ -174,6 +184,7 @@ void qwen4exp_promotion_step(FullGraph &g, int tokens) {
       for (int k = 0; k < c.topk; ++k)
         if (ids[k] >= 0 && ids[k] < c.n_experts) policy.note_routed(l, ids[k]);
     }
+  }
 
   // 2. copies that have landed make their experts resident
   if (!g.promo_pending.empty()) {
@@ -187,7 +198,9 @@ void qwen4exp_promotion_step(FullGraph &g, int tokens) {
 
   // 3. plan, unless the previous batch of copies is still in flight
   if (g.promo_pending.empty()) {
-    auto actions = policy.plan(tokens);
+    std::vector<PromotionAction> actions;
+    { ZE_NVTX("promo.plan"); actions = policy.plan(tokens); }
+    ZE_NVTX("promo.copy");
     for (const auto &a : actions) {
       auto &pl = g.promo_layers.at(a.layer);
       for (const auto &plane : pl.plane)
@@ -203,8 +216,11 @@ void qwen4exp_promotion_step(FullGraph &g, int tokens) {
   }
 
   // 4. route tables of every layer whose residency changed
+  { ZE_NVTX("promo.tables");
   for (int l = 0; l < g.n_layers; ++l)
     if (dirty[static_cast<size_t>(l)]) write_tables(g, l);
+  ZE_NVTX("pt.sync");
+  cudaStreamSynchronize(g.promo_table_stream); }
 
   g.promo_steps += static_cast<uint64_t>(tokens);
   if (g.promo_steps / 100 != (g.promo_steps - static_cast<uint64_t>(tokens)) / 100) {

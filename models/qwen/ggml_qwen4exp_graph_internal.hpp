@@ -888,6 +888,7 @@ struct CompletionPayloadBinding {
   std::unique_ptr<zeromoe::graph::ExpertPromotionPolicy> promo;
   std::vector<zeromoe::graph::PromotionAction> promo_pending;   // copies in flight
   cudaStream_t promo_stream = nullptr;
+  cudaStream_t promo_table_stream = nullptr;  // route-table uploads only (the expert copies on promo_stream are not waited for)
   cudaEvent_t promo_event = nullptr;
   std::vector<int32_t> promo_ids_host;
   uint64_t promo_steps = 0, promo_late = 0;
@@ -1083,6 +1084,7 @@ struct CompletionPayloadBinding {
   promo_pending.clear();
   if (promo_event) { cudaEventDestroy(promo_event); promo_event = nullptr; }
   if (promo_stream) { cudaStreamDestroy(promo_stream); promo_stream = nullptr; }
+  if (promo_table_stream) { cudaStreamDestroy(promo_table_stream); promo_table_stream = nullptr; }
     gdn_state_updates.clear();
     gdn_hist_updates.clear();
     gdn_layers.clear();
