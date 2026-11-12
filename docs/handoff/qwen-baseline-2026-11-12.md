@@ -1114,3 +1114,32 @@ using a vectorising integer finite test changed the step from 1,605 to 1,623 us 
 kernels outside a CUDA graph, the two synchronous input copies, `prepare_position`, the stream synchronise. Larger
 levers not tried: a reduced candidate vocabulary for the draft head (the target still verifies, so output is
 unchanged, but acceptance may drop) and an on-GPU argmax (the caller applies a repetition penalty first).
+
+### 27.18 Draft-step profile and a reduced draft head (2026-11-13, reverted)
+
+One decode draft step (nsys, node tracing): wall 1,752 us; first kernel 357 us after the step starts and the last ends 323 us
+before it returns (host work either side); 75 kernels, 1,072 us busy, essentially no gaps between kernels. The output head
+`mul_mat_vec_q` (grid 248,320 rows = the full vocabulary) is **603 us (34% of the step)**; two `cpy_scalar_contiguous` of 79 us
+each (grid 126,976) are another 157 us (a draft-state copy, probably 65 MB / 2).
+
+Experiment: score only the first N rows of the draft head (`ggml_view_2d` prefix: no copy, logits index = token id, tail filled
+with -inf); the target still verifies every token, so only acceptance can change.
+16K MTP, 64 tokens, 3 reps + warmup, interleaved twice: full 66.63 / 67.11 tok/s (37 accepted); N=65,536 68.07 / 68.29; N=32,768
+68.63 / 68.56 (37 accepted); N=16,384 72.47 / 71.78 (39 accepted, 24 cycles). Five-prompt suite (2K context, 200 tokens,
+2 reps + warmup):
+
+| prompt | full head | 32,768 rows | 16,384 rows |
+|---|---|---|---|
+| story | 56.46 (94/208 accepted) | 61.47 (96/206) | 58.35 (87/221) |
+| math | 81.26 (124/148) | 80.20 (120/158) | 80.75 (121/154) |
+| btree | 76.68 (114/170) | 81.16 (111/174) | **49.98 (65/266)** |
+| leet | 87.29 (126/145) | 87.14 (119/159) | 86.23 (117/161) |
+| palin | 91.79 (120/155) | 91.90 (119/160) | 79.32 (110/176) |
+
+16,384 rows collapses acceptance on code-like text (btree 49.98, palin 79.32), so it is unsafe. 32,768 rows averages about +2.7%
+but the run ranges overlap and acceptance falls on math (84% -> 76%) and leet (87% -> 75%): not a reliable gain, not adopted.
+The earlier 16K-prompt result (+8% at 16,384 rows) was specific to the repetitive filler prompt.
+
+Host-side note on Speedy's H2D: its "wait for rings" (9.3 ms of a 17.2 ms round) is a real wait. `--pcie-frac` is a static split of
+the missing rows between PCIe and the CPU pool, tuned per machine (its docs say the default was wrong on the 3060 and P100, and
+that CPU and PCIe share host memory bandwidth, so more is slower).
