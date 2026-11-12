@@ -713,3 +713,40 @@ core dump, and it is the correct entry point for the scheduler work.
 
 State: tree clean, ggml byte-identical to patch 0022, provenance PASS `dirty=False`
 at `8a8cf12`; scorecard unchanged (3 of 4 cells inside the 5% band).
+
+## 26. The abort is instrumented and identified: a routing-weights data hazard
+
+Added `[ZM-DBG]` traces to the scheduler and the engine's arm hook, then re-ran the
+launch-then-arm variant (16K, 8 tokens). Output:
+
+```
+[ZM-DBG] pregate accepted split=4 next=5 next_inputs=0
+[ZM-DBG] launched split=5 ec=0            (GGML_STATUS_SUCCESS)
+[ZM-DBG] gate_arm lane=1 ok=1
+[ZM-DBG] gate armed for split=4
+```
+
+So the reorder does exactly what it was meant to: the pregate accepts, the
+independent split is submitted, the gate is armed. The abort then happens *inside
+the lane*, and the stack names the cause:
+
+```
+#4 EarlyReadyLane::report_nonfinite_weights
+#5 EarlyReadyLane::run()
+#6 zeromoe_ggml_sched_early_cpu
+```
+
+The lane read **non-finite routing weights**, i.e. the launched split (or the
+buffer reuse it triggers) clobbers the probs tensor the lane is about to consume.
+Adding an explicit synchronisation on the preceding split before launching did
+**not** fix it (`[ZM-DBG] synced split=3 (prev backend 0)` then the same assert),
+so the clobber is not simply "split 5 runs before split 4 finishes": the fork's
+D2H is enqueued through the CUDA host-node hook at split-launch time, and
+launching a later split in between reorders that copy relative to the buffer the
+lane reads.
+
+That is the real constraint on the launch-ahead, and it is a buffer-lifetime
+contract in the scheduler/allocator, not a matter of where the gate is placed.
+
+Everything was reverted: tree clean, ggml byte-identical to patch 0022, provenance
+PASS `dirty=False` at `136b2ea`.
