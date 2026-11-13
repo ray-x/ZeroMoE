@@ -1,5 +1,14 @@
 # Qwen3.8-Flash-Next: session handoff (2026-11-11 / 11-12)
 
+> **Update 2026-11-13 (source `5f86bd6`, provenance PASS `dirty=False`).** 16K MTP, `p16k_s1`, same config: 64 tokens
+> **68.46 tok/s** (5 reps, 67.30-69.16; was 67.13) = 73% of Speedy's 93.23; 400 tokens **82.08** (3 reps, 78.87-82.33) = 88%.
+> What moved it (all in `qwen-baseline-2026-11-12.md` sections 27.2-27.22): expert promotion now runs in the MTP window (it was
+> silently disabled), asynchronous promotion table uploads, F16 draft KV, pinned draft logits, and ggml's expert-sum fusion
+> now matching in the window. Tried and rejected with numbers: late-join of light cold rows, a prompt-ranked hot set, GPU/PCIe
+> assisted cold experts (17% slower), a reduced draft head, thread-count and ggml stream options, vectorised window attention.
+> The remaining gap is the serial per-layer chain (GPU, then cold CPU lane) and about 3,400 kernels per cycle; see 27.14, 27.10.
+
+
 Worktree: `.worktrees/qwen-launch-hiding`, branch `qwen-launch-hiding`.
 Final state: tree clean, `tools/build_provenance.py check` **PASS `dirty=False`**,
 `tools/check_full_graph_moe_run.py --full-fit` PASS on the decode runs.
