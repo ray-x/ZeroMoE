@@ -1373,3 +1373,22 @@ about 0.5 ms per cycle. A captured CUDA graph removes launch cost, not the copy.
 acceptance falling 37 -> 34-35, so part of it was text path; the per-call arithmetic above is what rules the idea out. Speedy's PCIe share (0.31
 distinct experts per layer, 34% of its misses) overlaps the transfers with GPU work for other layers; that needs the next layer's routing known earlier
 than the router provides it (our next-layer prediction recall was too low, 27.x/handoff section 4).
+
+### 27.30 Dense Q8_0 mat-vec: a purpose-built kernel is about 2x faster per call, worth under 2% of a window (2026-11-13)
+
+`bench/kernels/q8_matvec_bench.cu` (standalone; build with nvcc against the ggml headers and libs, e.g.
+`nvcc -O3 -arch=sm_86 -I<ggml>/include q8_matvec_bench.cu -lggml -lggml-base -lggml-cuda`) times ggml's `mul_mat` (quantise + `mul_mat_vec_q`) against a
+kernel written for the hyper-connection up-projection shape (Q8_0 weights, 10,240 rows x K=320, 2-4 token columns). One lane per (row, quarter of the
+32-wide block), 8 rows per warp, plain 16-bit loads for the 34-byte blocks, `dp4a`, two xor shuffles:
+
+| tokens | ggml (quantise + mmvq + launch) | purpose-built | speed-up |
+|---|---|---|---|
+| 2 | 14.66 us | 7.58 us | 1.9x |
+| 3 | 17.08 us | 8.37 us | 2.0x |
+| 4 | 19.23 us | 8.99 us | 2.1x |
+
+Not bit-exact as written (31% of outputs identical, max relative difference 1.1e-3 on random data): it sums the four quarter partials in a different
+order than ggml. Making it identical means mirroring ggml's per-lane block assignment and its xor-shuffle plus cross-warp reduction for K=320 (10
+blocks), then a bitwise check against the ggml output. In the engine: 96 hyper-connection up-projection calls per window x about 7 us saved = about
+0.7 ms (under 2% of a 35-40 ms window). The other dense shapes (5120/1280/3072-grid mmvq, 6.1 ms per window in total) have a similar bound, so a full
+set of custom Q8_0/Q-type mat-vec kernels is worth roughly 3 ms per window (7-9%) at best, each with the exactness work above. Not built.
