@@ -1451,3 +1451,15 @@ Steps, each measurable on identical text before the next:
 Projected (model, identical text): fixed k=2 85.8 -> 92.6 (gate guesses 2-3) -> 95.9 tok/s (gate all), i.e. +8-12%; on the benchmark's own text
 (82 tok/s) that would be about 89-92. Risk: four graphs' CUDA-graph captures and lanes; the state handoff paths (commit, restore, PLE history)
 must be single-sourced.
+
+**Feasibility of step 1 (checked in the code, 2026-11-13).** The borrowing machinery already exists: `build_one(state_source, dense_source,
+expert_source)` in `qwen4exp_full_graph_decode_prepare` builds decode `FullGraph` instances that take the KV/GDN/PLE state (`state_source_graph`),
+dense weights (`dense_source_graph`) and expert arena (`expert_source_graph`) from another graph while keeping their own tensor handles (used today
+for prefill-to-decode borrowing and the Phase-2 three-instance split). `init_device_expert_arena` on a borrower copies the owner's hard arena,
+placement (`device_expert_layers`, `split_gpu_expert_ids`) and buffer, and address lookups go through `expert_arena_owner()` so siblings bind the
+same physical records; the soft tier is allocated only on the owning graph. What is missing for variable-width windows: (a) `build_one` takes `S`
+from the global `engine.qwen4exp_decode_window` - it needs an explicit width; (b) a registry of width graphs next to `g_graph` and a lookup in
+`qwen4exp_full_graph_window_run` / `_window_commit`; (c) promotion and route-table writes applied to every width graph's lanes and device tables
+(`promo_layers`, `early_ready`), since each graph owns its own tables; (d) the window's GDN/conv snapshot tensors are per graph, so commit must use
+the graph that ran the window. First experiment: a width-2 sibling with promotion off, checking VRAM growth (should be one scheduler workspace,
+about 0.23 GiB), per-cycle cost (about 25 ms) and identical logits against a standalone width-2 graph.
