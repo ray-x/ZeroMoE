@@ -16,6 +16,8 @@
 #include <algorithm>
 #include <cmath>
 #include <chrono>
+#include <cstdlib>
+#include <fstream>
 #include <future>
 #include <chrono>
 #include <memory>
@@ -441,13 +443,31 @@ bool qwen4exp_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
 
   SpecConfig config{V, W, max_draft, max_new_tokens, eos_id, max_position};
   config.draft_prompt_window = static_cast<int>(std::max(0L, zeromoe::graphsettings::active_settings().tun.mtp_prompt_window.value));
+  // Benchmark aids. ZEROMOE_MTP_FOLLOW_DUMP=<file> writes the emitted token ids of a normal run; ZEROMOE_MTP_FOLLOW_FILE=<file>
+  // makes the target emit exactly those ids (greedy mode), so configurations are compared on identical text.
+  if (const char *follow_path = std::getenv("ZEROMOE_MTP_FOLLOW_FILE"); follow_path && follow_path[0]) {
+    std::ifstream in(follow_path);
+    int id;
+    while (in >> id) { config.follow.push_back(id); if (in.peek() == ',') in.get(); }
+    if (config.follow.empty()) { error = "ZEROMOE_MTP_FOLLOW_FILE holds no token ids"; return false; }
+    if (static_cast<int>(config.follow.size()) < max_new_tokens) {
+      error = "ZEROMOE_MTP_FOLLOW_FILE holds fewer ids than max_new_tokens";
+      return false;
+    }
+    LOG_INFO("[MTP-GRAPH] following %zu given tokens (%s)\n", config.follow.size(), follow_path);
+  }
+  std::vector<int> emitted_ids;
   SpecStats stats;
   TimedDraft timed_draft(draft);
   const auto speculate_begin = std::chrono::steady_clock::now();
   const bool ok = speculate(
       target, timed_draft, config, prompt, distribution, rng,
-      [&](int token) { return base.emit_token(sequence, token, eos_id, emit); },
+      [&](int token) { emitted_ids.push_back(token); return base.emit_token(sequence, token, eos_id, emit); },
       stats, error, greedy);
+  if (const char *dump = std::getenv("ZEROMOE_MTP_FOLLOW_DUMP"); dump && dump[0]) {
+    std::ofstream out(dump, std::ios::trunc);
+    for (int id : emitted_ids) out << id << ' ';
+  }
 
   if (Logger::instance().would_log(LogLevel::DEBUG)) {
     const double total = since_ms(speculate_begin);

@@ -158,6 +158,7 @@ struct GraphSettings {
   Resolved<double> soft_pin_gib;
   // Qwen4Exp adaptive expert promotion (docs/design/expert-promotion.md).
   Resolved<long> promo_cap;          // promotions per committed token
+  Resolved<long> decode_reserve_trim_mib;  // Qwen4Exp: MiB taken off the decode-time VRAM reserves so the hot set can use them
   Resolved<long> promo_burst;        // extra promotions per step during the burst window
   Resolved<long> promo_min_misses;   // misses before an expert becomes a promotion candidate
   Resolved<long> promo_freq_weight;  // eviction-score weight for hit counts
@@ -384,6 +385,8 @@ inline const std::vector<Field<long>> &long_fields() {
        {}, false},
       {"promo_cap", ZEROMOE_SETTINGS_REF(tun.promo_cap), 12, Parse::IntStrict,
        claims_for(Family::Qwen), {}, false},
+      {"decode_reserve_trim_mib", ZEROMOE_SETTINGS_REF(tun.decode_reserve_trim_mib), 0, Parse::IntStrict,
+       claims_for(Family::Qwen), {}, false},
       {"promo_burst", ZEROMOE_SETTINGS_REF(tun.promo_burst), 20, Parse::IntStrict,
        claims_for(Family::Qwen), {}, false},
       {"promo_min_misses", ZEROMOE_SETTINGS_REF(tun.promo_min_misses), 2, Parse::IntStrict,
@@ -600,6 +603,7 @@ inline bool valid_integer(const std::string &name, long n) {
   if (name == "early_ready_predict_layer") return n >= -1 && n <= 1000000;
   if (name == "graph_host_offset") return n >= 0 && n <= 4096;
   if (name == "sparse_decode_reserve") return n >= 0 && n <= 1000000;
+  if (name == "decode_reserve_trim_mib") return n >= 0 && n <= 4096;
   if (name == "assist_device") return n >= -1 && n <= 1000;
 if (name == "mem_guard_floor_mb")
   return n == -1 || n >= kMinimumConfigurableMemGuardFloorMiB;
@@ -763,6 +767,7 @@ inline const char *meaning(const std::string &name) {
       {"cache_moe_decode", "DeepSeek V4.1 cache-backed MoE decode (default off)."},
       {"soft_pin_gib", "GiB of split expert arenas kept in separately freeable soft-pin buffers so prefill can reclaim them; 0 disables. Currently Qwen full-graph decode; intended to generalize to other families."},
       {"promo_cap", "Qwen4Exp adaptive expert promotion: promotions per committed token. Higher values react faster but copy more."},
+      {"decode_reserve_trim_mib", "Qwen4Exp: MiB taken off the decode-time VRAM reserves (planner, hot-set admission, arena margin) so more experts stay resident. Default 0 keeps the conservative reserves (about 4.25 GiB with graph-native MTP); during a 16K decode about 2.3 GiB of the card was idle. Raise it only after checking free VRAM under your own workload; the draft build keeps its own hard cap."},
       {"promo_burst", "Qwen4Exp adaptive expert promotion: extra promotions per step during the burst window at the start of a request."},
       {"promo_min_misses", "Qwen4Exp adaptive expert promotion: misses before an expert becomes a promotion candidate."},
       {"promo_freq_weight", "Qwen4Exp adaptive expert promotion: eviction-score weight for an expert's hit count; higher keeps frequently used experts longer."},

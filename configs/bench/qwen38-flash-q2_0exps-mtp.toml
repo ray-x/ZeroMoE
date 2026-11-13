@@ -58,7 +58,12 @@ qwen4exp_option_b_stage_expert = -1
 qwen4exp_option_b_stage_count = 1
 # Global pool: rank every (layer, expert) of the 48 selected layers together and keep the
 # top K of the pool, spent where the survey says the traffic is.
-qwen4exp_option_b_global_top_k = 12000
+# The decode reserves (workspace + 1.25 GiB construction margin + 2.5 GiB draft allowance, about 4.25 GiB) held more than a 16K MTP decode
+# ever allocates: nvidia-smi peaks at 22.2 of 24.6 GiB. Taking 800 MiB off the reserves lets about 600 more experts stay resident
+# (12,082 against 11,475 requested-and-fitted; 1.5 GiB stays free). On identical text (ZEROMOE_MTP_FOLLOW_FILE): -2.9% ms/cycle at 64
+# tokens, -1.3% at 400. The planner clamps the request to what fits. Set graph_decode_reserve_trim_mib = 0 for the old reserves.
+graph_decode_reserve_trim_mib = 800
+qwen4exp_option_b_global_top_k = 14000
 qwen4exp_option_b_global_floor_per_layer = 1
 
 graph_device_expert_layers = 0

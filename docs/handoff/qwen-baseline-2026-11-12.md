@@ -1292,3 +1292,34 @@ Reading it: per emitted token we are at 12.0 ms against Speedy's 10.7 (12% apart
 distinct per layer per round on the CPU against 1.39 on the CPU plus 0.31 over PCIe; (2) the draft, about 3.1 ms per round against
 0.73; (3) promotion/commit bookkeeping, about 2 ms against 0.1; (4) the window itself, 910 us per layer profiled against Speedy's 375 us
 for its whole round.
+
+### 27.26 Same-text benchmarking, Speedy's expert profile, and the idle VRAM reserve (2026-11-13)
+
+**Free-running text is not a fair A/B for anything that touches numerics.** A different hot set or kernel shifts logits slightly, the
+greedy continuation changes, and draft acceptance (tokens per cycle) moves with it: a reserve-trim run showed 92.6 tok/s at 400 tokens
+(2.86 tokens per cycle) against 82 (2.55) with only about a 1% real change in ms per cycle. New benchmark aids (greedy MTP only):
+`ZEROMOE_MTP_FOLLOW_DUMP=<file>` writes the emitted token ids of a run; `ZEROMOE_MTP_FOLLOW_FILE=<file>` makes the target emit exactly those
+ids (`SpecConfig::follow`; the draft still proposes its own argmax and the target computes everything), so every configuration emits the
+same text and tok/s differences are cycle cost. Compare with ms per cycle = emitted / tok/s / cycles.
+
+**Speedy's expert ranking is not better for this workload.** `data/expert-profile.bin` (`STRP`: 24-byte header, 24,576 (layer, expert) pairs
+hottest first, then a slot map) converted to a usage file (count = 24,576 - rank) and used as `pin_file`: 64.51 vs 69.21 tok/s at 64
+tokens and 78.60 vs 81.65 at 400, cold experts per layer 3.93 vs 3.95 and 3.74 vs 3.16. Dropped.
+
+**The decode reserves are larger than a 16K MTP decode allocates.** nvidia-smi during a 400-token decode peaks at 22,184 of 24,576 MiB
+(2.3 GiB idle) while the hot-set budget reserves about 4.25 GiB (workspace 0.5 + construction margin 1.25 + draft allowance 2.5; the
+draft weights are 1.97 GiB with the reduced draft head). New setting `graph_decode_reserve_trim_mib` (default 0; planner, admission
+and arena margin all honour it; the draft build keeps its own hard cap). Same-text A/B (`graph_option_b_global_top_k = 14000`, two
+interleaved rounds), ms per verify cycle:
+
+| trim | resident experts | 64 tokens | 400 tokens |
+|---|---|---|---|
+| 0 | 13.33 GiB (about 10,300) | 33.16, 32.93 | 30.79 |
+| 800 MiB | 14.11 GiB (12,082 selected) | 32.05, 32.04 | 30.20, 30.49 |
+| 1,500 MiB | 14.80 GiB | 31.76, 31.62 | 30.20, 29.89 |
+
+About -3% per cycle at 64 tokens and -1..-2% at 400 (promotion converges the hot set during a long decode, so the starting size matters
+less). The 16K bench config enables 800 MiB (1.5 GiB stays idle); no out-of-memory failure in any run.
+
+Note the cold-expert counter during this study: 3.9 distinct cold experts per layer per round at 64 tokens falling to 3.1 at 400.
+Speedy's 1.7 (1.39 CPU + 0.31 PCIe) at the same context is still 2x lower; the hit-rate gap is not closed by the resident-set size alone.

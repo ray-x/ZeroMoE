@@ -379,8 +379,9 @@ class Qwen4ExpGraphModel final : public FullGraphModelBase<Qwen4ExpGraphModel> {
     // a mandatory reservation too.
     constexpr size_t kDecodeWorkspaceBytes = 256ull * 1024ull * 1024ull;
     constexpr size_t kConstructionReserveBytes = 1ull * 1024ull * 1024ull * 1024ull;
-    const size_t mtp_reserve_bytes =
+    const size_t mtp_reserve_bytes_raw =
         engine.mtp_enabled ? qwen4exp_mtp_draft_budget_bytes : 0;
+    const size_t mtp_reserve_bytes = mtp_reserve_bytes_raw > qwen4exp_decode_reserve_trim_bytes() ? mtp_reserve_bytes_raw - qwen4exp_decode_reserve_trim_bytes() : 0;
 
     plan.required_device_bytes = add_sat(
         add_sat(add_sat(dense_with_slack, state_bytes), device_expert_bytes),

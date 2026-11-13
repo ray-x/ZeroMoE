@@ -118,6 +118,10 @@ struct SpecConfig {
   int max_position = 0;   // exclusive capacity of both target and draft
   bool batch_verify = true;  // use SpecTarget::step_batch when the target has it
   int draft_prompt_window = 0;  // >0: the draft catches up on only the last N prompt tokens (needs SpecDraft::skip_to)
+  // Benchmarks (greedy mode only): the target's token at generated index i is follow[i] instead of its argmax, so every
+  // configuration emits the same text and differs only in cost per cycle. The draft still proposes its own argmax and the
+  // target still computes everything. Empty = normal generation.
+  std::vector<int> follow;
 };
 
 struct SpecPrompt {
@@ -327,6 +331,7 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
     std::vector<float> probs;
   int y = -1;
   if (!select_token(prompt.last_logits, seq, y, &probs)) return false;
+  if (greedy_mode && !cfg.follow.empty()) y = cfg.follow[0];
   if (!commit(y)) return true;
   }
 
@@ -384,6 +389,10 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
         if (token < 0 || size_t(token) >= V) {
           error = "greedy selector returned an invalid target token";
           return false;
+        }
+        if (!cfg.follow.empty()) {
+          const size_t gi = context.size() - size_t(n);  // generated index of this token
+          if (gi < cfg.follow.size()) token = cfg.follow[gi];
         }
         return true;
       }
