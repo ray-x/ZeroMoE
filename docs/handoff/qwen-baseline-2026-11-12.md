@@ -1481,3 +1481,22 @@ width 3 36.44 ms x 126 (only 20% of windows narrowed, width 3 +0.9 ms). End to e
 token, and the saving per narrowed cycle (about 10 ms) does not make up for it. The model of 27.31 (+8-12%) assumed a 4-token window with a
 1-token path and no VRAM cost; that needs three siblings (about 1.9 GiB taken from the hot set) and the fixed 4-token window is already slower
 than 3 here (88.4 vs 90.0). Not pursued further on this machine.
+
+### 27.34 Speedy with `STRATA_VERIFY_DEFER_CPU=0` against ZeroMoE (2026-11-13)
+
+Same 15,639-token prompt (`ids16k.txt`), 64 new tokens, GPU 0, Speedy `--spec 4 --prefill 4096 --kv int8`, 3 interleaved runs each.
+
+| | tok/s | rounds | tokens/round | ms/round | rings / pool ms per round | CPU / PCIe experts per layer |
+|---|---|---|---|---|---|---|
+| Speedy, deferral on (default) | 96.26 / 95.54 / 95.50 | 26 | 2.50 | 26.1 | 10.2 / 12.0 | 2.42 / 0.74 |
+| Speedy, deferral off | 73.18 / 74.94 / 74.57 | 33 | 1.97 | 26.5 | 12.1-12.3 / 10.5-11.2 | 2.20 / 0.65 |
+| ZeroMoE (this branch, k=2) | 72.18 (1 run; 73.23 over 5 at `6039349`) | 28 | 2.29 | 31.7 | - | - |
+
+- Turning the deferral off costs Speedy 22.5% (95.8 -> 74.2) while its cost per round barely moves (26.1 -> 26.5 ms). The loss is in
+  tokens per round (2.50 -> 1.97): the deferred rows change the logits, so the text and the draft acceptance change, not the round cost.
+- With deferral off, Speedy and ZeroMoE are at parity at 64 tokens (74.2 vs 72-73). Speedy still spends about 5 ms (16%) less per round,
+  which ZeroMoE makes up with more tokens per round (2.29 vs 1.97).
+- The three texts diverge at the first or third token (Speedy on/off differ from token 3; ZeroMoE shares no prefix with either), so this
+  is a free-running comparison and the tokens-per-round column carries text-path noise of the order seen in 27.x (about +-5%).
+- Conclusion: most of Speedy's 20-30% lead on this prompt comes from an output-changing approximation, not from a faster exact pipeline.
+  The exact-path gap is the per-round cost (31.7 vs 26.5 ms). Logs: `build_mtp_results/2026-11-13-speedy-defer/` (not tracked).
