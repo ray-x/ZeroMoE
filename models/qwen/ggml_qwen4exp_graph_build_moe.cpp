@@ -1308,6 +1308,10 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
         ggml_build_forward_expand(g.graph, rr);
         experts = ggml_add(ctx, experts, rr);
       }
+      // Re-root the slot sum at a MUL so ggml-cuda's weighted-MoE reduction (MUL -> views -> adds, one kernel) can match:
+      // its first node must be a MUL, and hot + cold ends in an ADD. Multiplying by exactly 1.0 changes no value.
+      if (g.decode_mode && g.S > 1 && c.topk > 1 && weights->ne[0] == 1 && weights->type == GGML_TYPE_F32)
+        experts = ggml_mul(ctx, experts, ggml_scale_bias(ctx, weights, 0.0f, 1.0f));
       if (!g.decode_mode && g.S > 1) {
         // Both branches read input3 = [D, 1, S] and per-token route ids, so
         // this layer's MoE output covers every token in the batch: the GPU

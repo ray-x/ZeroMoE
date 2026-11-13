@@ -1170,3 +1170,19 @@ teardown, so it overlaps the 2-3 draft steps (about 3 ms) that follow. Acceptanc
 cycles). Speed: 64 tokens 67.99 / 67.33 tok/s (67.66 / 68.01 before), 400 tokens 81.22 (80.62): no measurable gain although
 the step costs about 1.6 ms per cycle, so the cycle is not waiting on it the way the NVTX ranges suggested (or the join
 still blocks on the first copy). Not adopted.
+
+### 27.22 Expert-sum fusion in the verify window (2026-11-13, adopted)
+
+The slot sum over the top-10 experts is applied to `hot_weighted + cold_weighted`, whose root is an ADD, so ggml-cuda's
+`moe_weighted_reduction` fusion (it must start at a MUL) never matched and the 9 adds ran as separate `k_bin_bcast`
+kernels (§27.12). Multiplying that sum by `scale_bias(weights, 0, 1)` (exactly 1.0) re-roots the chain at a MUL (window
+graphs only: decode_mode, S > 1). nsys: kernels per cycle 3,782 -> 3,429, `k_bin_bcast` 821 -> 386, `moe_weighted_reduction_f32`
+about 50 per cycle (one per layer). Interleaved A/B, two rounds, acceptance identical (37 of 64, 242 of 400):
+
+| | fusion off | fusion on |
+|---|---|---|
+| 64 tokens | 67.53, 67.85 | 68.36, 68.73 (+1.2%, +1.3%) |
+| 400 tokens | 79.29, 78.93 | 81.63, 80.73 (+3.0%, +2.3%) |
+
+The fused kernel may sum in a different order than the chained adds; teacher-forced hashes for the window path should be
+re-baselined if they are used as a gate.
