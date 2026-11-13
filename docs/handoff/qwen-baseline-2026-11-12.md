@@ -1323,3 +1323,27 @@ less). The 16K bench config enables 800 MiB (1.5 GiB stays idle); no out-of-memo
 
 Note the cold-expert counter during this study: 3.9 distinct cold experts per layer per round at 64 tokens falling to 3.1 at 400.
 Speedy's 1.7 (1.39 CPU + 0.31 PCIe) at the same context is still 2x lower; the hit-rate gap is not closed by the resident-set size alone.
+
+### 27.27 Promotion parameters on identical text: the default is at the knee (2026-11-13)
+
+Same 400-token text for every row (`ZEROMOE_MTP_FOLLOW_FILE`), the committed 16K config, ms per verify cycle (4 rounds for the default and
+24/40/2, 2 rounds for the rest; tokens per cycle identical within a length). This replaces the free-running promotion sweep of 27.4, whose
+"cap 4 is +7% at 64 tokens" was a text-path artefact (on identical text cap 4 is 11% slower per cycle at 400 tokens and not faster at 64).
+
+| cap / burst / min_misses | 400 tokens: ms/cycle | cold experts per layer | 64 tokens: ms/cycle |
+|---|---|---|---|
+| 4 / 0 / 2 | 34.44 | 5.34 | 31.80 |
+| 8 / 8 / 2 | 32.01 | 3.73 | 31.71 |
+| **12 / 20 / 2 (default)** | **31.03** | 3.09 | **31.63** |
+| 24 / 40 / 2 | 30.78 | 2.72 | 31.92 |
+| 48 / 80 / 2 | 30.77 | 2.62 | 32.44 |
+| 96 / 160 / 2 | 30.76 | 2.62 | 32.30 |
+| 12 / 20 / 1 | 30.89 | 3.10 | 32.51 |
+| 24 / 40 / 1 | 32.00 | 2.58 | 35.25 |
+
+More promotion lowers the cold-expert count to a floor of about 2.6 per layer per window but saves under 1% of a 400-token cycle and costs
+1-3% at 64 tokens (more copies and table writes per step); the default stays. The floor is the practical limit of promotion with about 12k
+resident experts: Speedy's 1.7 (1.39 CPU + 0.31 PCIe) needs either about 30% more resident experts or its PCIe streaming of part of the misses.
+
+On this text path the committed config measures 89.4-90.3 tok/s at 400 tokens (2.78 tokens per cycle, 31.0 ms per cycle); on the other path
+(2.55 tokens per cycle) 82. Both are real runs of the same engine; the difference is only how predictable the continuation is.
