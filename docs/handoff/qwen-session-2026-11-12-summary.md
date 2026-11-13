@@ -1,14 +1,18 @@
 # Qwen3.8-Flash-Next: session handoff (2026-11-11 / 11-12)
 
-> **Update 2026-11-13 (source `7ea8930`, provenance PASS `dirty=False`).** 16K MTP, `p16k_s1`, `configs/bench/qwen38-flash-q2_0exps-mtp.toml`:
-> 64 tokens **69.37 tok/s** (5 reps, 67.47-70.21; was 67.13) = 74% of Speedy's 93.23; 400 tokens **83.96** (3 reps, 82.21-84.00) = 90%.
-> What moved it (`qwen-baseline-2026-11-12.md` sections 27.2-27.25): expert promotion now runs in the MTP window (it was silently disabled),
-> asynchronous promotion table uploads, F16 draft KV, pinned draft logits, ggml's expert-sum fusion now matching in the window, and a
-> curated draft vocabulary (`graph_mtp_draft_vocab`, Speedy's own list). Tried and rejected with numbers: late-join of light cold rows, a
-> prompt-ranked hot set, GPU/PCIe assisted cold experts (17% slower), a prefix draft head, thread-count and ggml stream options, a
-> vectorised attention kernel. Compare against Speedy category by category with `tools/mtp_gap_report.py` (27.25). The remaining gap:
-> 3.7 distinct cold experts per layer per round against Speedy's 1.7 (it also streams 0.3 over PCIe), the serial per-layer GPU chain
-> (about 3,300 kernels per window), and about 2 ms per round of promotion/commit bookkeeping.
+> **Update 2026-11-13 (source `6039349`, provenance PASS `dirty=False`).** 16K MTP, `p16k_s1`, `configs/bench/qwen38-flash-q2_0exps-mtp.toml`:
+> 64 tokens **73.23 tok/s** (5 reps, 70.75-73.96; was 67.13) = 79% of Speedy's 93.23; 400 tokens **81.89** (3 reps, 81.70-82.27) = 88%.
+> **Free-running tok/s moves about +-5% with the generated text alone**: anything that shifts numerics (hot-set size, kernels) changes the
+> greedy continuation and the draft acceptance (tokens per cycle 2.46..2.86 across configurations, e.g. 83.96 at 400 tokens with the
+> previous hot set). Compare configurations on identical text (`ZEROMOE_MTP_FOLLOW_DUMP/FILE`) and in ms per verify cycle (27.26).
+> What moved it (`qwen-baseline-2026-11-12.md` sections 27.2-27.26): expert promotion now runs in the MTP window (it was silently
+> disabled), asynchronous promotion table uploads, F16 draft KV, pinned draft logits, ggml's expert-sum fusion now matching in the
+> window, a curated draft vocabulary (`graph_mtp_draft_vocab`, Speedy's own list) and 800 MiB less decode reserve
+> (`graph_decode_reserve_trim_mib`). Rejected with numbers: late-join of light cold rows, a prompt-ranked hot set, Speedy's expert ranking,
+> GPU/PCIe assisted cold experts (17% slower), a prefix draft head, thread-count and ggml stream options, a vectorised attention kernel.
+> Compare against Speedy category by category with `tools/mtp_gap_report.py`. The remaining gap: 3.1-3.9 distinct cold experts per layer
+> per round against Speedy's 1.7 (it also streams 0.3 over PCIe), the serial per-layer GPU chain (about 3,300 kernels per window), about 2 ms
+> per round of promotion/commit bookkeeping, and the draft (about 3 ms against 0.73).
 
 
 Worktree: `.worktrees/qwen-launch-hiding`, branch `qwen-launch-hiding`.
