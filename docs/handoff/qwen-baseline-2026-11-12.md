@@ -1362,3 +1362,14 @@ rounds, ms per verify cycle (cold experts per layer in brackets):
 
 Every extra cold expert per layer costs about 49 us x 48 layers (2.4 ms per cycle), more than the table writes and copy submissions saved
 (about 1 ms of the 1.6 ms step). The per-step promotion is right for this CPU; the setting was reverted.
+
+### 27.29 Why a PCIe-assisted cold path cannot pay here, even with a captured graph (analysis, 2026-11-13)
+
+Per cold expert (gate+up+down, about 1.35 MB): PCIe copy at 12 GB/s = 112 us before any launch or compute (measured assist path: about 220 us per
+assisted expert end to end, 78 us of it a wait after the CPU had finished); CPU fused op = about 49 us per expert (190 us for 3.87 experts). With
+3.1-3.9 distinct cold experts per layer, assisting one expert leaves the CPU 2.1-2.9 experts = 100-140 us, so the GPU path (at least about 150 us even
+with zero launch overhead) is the longer one; it only wins on layers with about 6 or more distinct cold experts (under a fifth of them), a ceiling of
+about 0.5 ms per cycle. A captured CUDA graph removes launch cost, not the copy. Note the 17% slowdown in 27.15 was measured on free-running text with
+acceptance falling 37 -> 34-35, so part of it was text path; the per-call arithmetic above is what rules the idea out. Speedy's PCIe share (0.31
+distinct experts per layer, 34% of its misses) overlaps the transfers with GPU work for other layers; that needs the next layer's routing known earlier
+than the router provides it (our next-layer prediction recall was too low, 27.x/handoff section 4).
