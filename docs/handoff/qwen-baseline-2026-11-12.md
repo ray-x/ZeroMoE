@@ -1162,3 +1162,11 @@ Draft step 1,454 -> 1,345 us; acceptance and cycle counts are unchanged (37 of 6
 16K MTP: 64 tokens 67.66 / 68.01 tok/s, 400 tokens 80.62 (was 78.53 after the F16 draft KV). Not done: an on-GPU argmax would
 remove the 1 MB readback and scans entirely (about 0.3 ms per cycle more) but needs changes in the speculation interface and
 the repetition-penalty path.
+
+### 27.21 Promotion step on a helper thread (2026-11-13, reverted)
+
+Ran `qwen4exp_promotion_step` from the window commit on `std::async`, joined at the next window run, the next S=1 run and
+teardown, so it overlaps the 2-3 draft steps (about 3 ms) that follow. Acceptance identical (37 of 64, 242 of 400, same
+cycles). Speed: 64 tokens 67.99 / 67.33 tok/s (67.66 / 68.01 before), 400 tokens 81.22 (80.62): no measurable gain although
+the step costs about 1.6 ms per cycle, so the cycle is not waiting on it the way the NVTX ranges suggested (or the join
+still blocks on the first copy). Not adopted.
