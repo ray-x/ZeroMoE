@@ -1392,3 +1392,14 @@ order than ggml. Making it identical means mirroring ggml's per-lane block assig
 blocks), then a bitwise check against the ggml output. In the engine: 96 hyper-connection up-projection calls per window x about 7 us saved = about
 0.7 ms (under 2% of a 35-40 ms window). The other dense shapes (5120/1280/3072-grid mmvq, 6.1 ms per window in total) have a similar bound, so a full
 set of custom Q8_0/Q-type mat-vec kernels is worth roughly 3 ms per window (7-9%) at best, each with the exactness work above. Not built.
+
+
+**Correction and result for 27.30: the exact kernel.** The first version above was not bit-exact and its 2x included launch overhead. A bit-identical
+version is now in `bench/kernels/q8_matvec_bench.cu`: one warp per row reproducing ggml's arithmetic exactly (thread tid = 32*ty + tx takes blocks
+kbx = 8*ty + tx/4 + 32*n, quarter tx%4, accumulating (d_w*d_x)*sumi in order of n; warps 1-3 added into warp 0 per lane as ((w0+w1)+w2)+w3; then a
+32-lane xor butterfly), with ggml's own quantiser formulas (d = amax/127, q = roundf(x/d), ds = half2(d, sum)). Against ggml's output it is
+**100% bitwise identical** for 2, 3 and 4 token columns (20,480 / 30,720 / 40,960 of the same count, max relative difference 0). Kernel-only times
+under nsys (3 tokens, 10,240 x 320 Q8_0): ggml `mul_mat_vec_q` 11.04 us + `quantize_q8_1` 2.24 us = 13.3 us; exact kernel 8.23 us + quantiser
+1.32 us = 9.6 us, i.e. **-28% (-3.7 us per call)**. In the engine that is 96 up-projection calls x 3.7 us = about 0.35 ms per window (under 1%); the
+other dense shapes have a similar bound, so a full set of exact Q8_0 kernels is worth roughly 1.5 ms per window (about 4%), not the 7-9% estimated
+before. Not built.

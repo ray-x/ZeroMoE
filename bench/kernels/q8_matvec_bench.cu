@@ -15,56 +15,64 @@
 
 static const int K = 320, ROWS = 10240, NBLK = K / 32, ROWBYTES = NBLK * 34;
 
-// Q8_1-style quantisation of T vectors: per 32 values {half d, half s, int8 q[32]} = 36 bytes.
+// ggml quantize_q8_1, T vectors of K values: per 32 values {half2 ds(d, sum), int8 q[32]} = 36 bytes. Same formulas as quantize.cu.
 __global__ void my_quant(const float *x, uint8_t *xq, int T) {
     int blk = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;  // global (t, b)
     int lane = threadIdx.x & 31;
     if (blk >= T * NBLK) return;
-    float v = x[(size_t)blk * 32 + lane];
-    float a = fabsf(v);
-    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
-    float d = a / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
-    int q = (int) roundf(v * id);
-    int s = q;
-    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    float xi = x[(size_t) blk * 32 + lane];
+    float amax = fabsf(xi), sum = xi;
+    for (int o = 16; o > 0; o >>= 1) { amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o)); sum += __shfl_xor_sync(0xffffffffu, sum, o); }
+    const float d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : (int8_t) roundf(xi / d);
     uint8_t *p = xq + (size_t) blk * 36;
-    ((int8_t *) (p + 4))[lane] = (int8_t) q;
-    if (lane == 0) { ((__half *) p)[0] = __float2half(d); ((__half *) p)[1] = __float2half(d * s); }
+    ((int8_t *) (p + 4))[lane] = q;
+    if (lane == 0) { ((__half *) p)[0] = __float2half(d); ((__half *) p)[1] = __float2half(sum); }
 }
 
-// One lane = (row, quarter of the 32-wide block); 8 rows per warp; sum the 4 quarters with two xor shuffles.
+// Bit-identical to ggml mul_mat_vec_q for Q8_0 on sm_86 with 2..4 columns: ggml runs 4 warps x 32 lanes per row pair; thread
+// tid = 32*ty + tx takes blocks kbx = 8*ty + tx/4 + 32*n, quarter q = tx%4 (two ints), accumulating (dw*dx)*sumi in order of n.
+// Warps 1..3 are added into warp 0 per lane in order, then a 32-lane xor butterfly. One warp per row reproduces exactly that
+// arithmetic without shared memory, __syncthreads or the idle lanes.
 template <int T>
 __global__ void my_matvec(const uint8_t *W, const uint8_t *xq, float *out) {
-    int warp = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
-    int lane = threadIdx.x & 31;
-    int r = warp * 8 + lane / 4, q = lane & 3;
-    float acc[T];
+    int r = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    int tx = threadIdx.x & 31;
+    if (r >= ROWS) return;
+    const uint8_t *row = W + (size_t) r * ROWBYTES;
+    const int q = tx & 3;
+    float a[4][T];
 #pragma unroll
-    for (int t = 0; t < T; ++t) acc[t] = 0.0f;
-    if (r < ROWS) {
-        const uint8_t *row = W + (size_t) r * ROWBYTES;
-        for (int b = 0; b < NBLK; ++b) {
-            const uint8_t *wb = row + b * 34;
-            float dw = __half2float(*(const __half *) wb);
+    for (int ty = 0; ty < 4; ++ty)
+#pragma unroll
+        for (int t = 0; t < T; ++t) a[ty][t] = 0.0f;
+#pragma unroll
+    for (int ty = 0; ty < 4; ++ty) {
+        for (int kbx = 8 * ty + (tx >> 2); kbx < NBLK; kbx += 32) {
+            const uint8_t *wb = row + kbx * 34;
+            const float dw = __half2float(*(const __half *) wb);
             const uint16_t *wq = (const uint16_t *) (wb + 2) + q * 4;
-            int w0 = (int) wq[0] | ((int) wq[1] << 16), w1 = (int) wq[2] | ((int) wq[3] << 16);
+            const int w0 = (int) wq[0] | ((int) wq[1] << 16), w1 = (int) wq[2] | ((int) wq[3] << 16);
 #pragma unroll
             for (int t = 0; t < T; ++t) {
-                const uint8_t *xb = xq + ((size_t) t * NBLK + b) * 36;
-                float dx = __half2float(*(const __half *) xb);
+                const uint8_t *xb = xq + ((size_t) t * NBLK + kbx) * 36;
+                const float dx = __half2float(*(const __half *) xb);
                 const int *xi = (const int *) (xb + 4) + q * 2;
                 int s = __dp4a(w0, xi[0], 0);
                 s = __dp4a(w1, xi[1], s);
-                acc[t] += dw * dx * (float) s;
+                a[ty][t] += dw * dx * ((float) s);
             }
         }
     }
 #pragma unroll
     for (int t = 0; t < T; ++t) {
-        float v = acc[t];
-        v += __shfl_xor_sync(0xffffffffu, v, 1);
-        v += __shfl_xor_sync(0xffffffffu, v, 2);
-        if (q == 0 && r < ROWS) out[(size_t) t * ROWS + r] = v;
+        float v = a[0][t];
+        v += a[1][t];
+        v += a[2][t];
+        v += a[3][t];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (tx == 0) out[(size_t) t * ROWS + r] = v;
     }
 }
 
@@ -112,10 +120,10 @@ int main(int argc, char **argv) {
     CK(cudaMalloc(&dXq, (size_t) T * NBLK * 36)); CK(cudaMalloc(&dY, (size_t) T * ROWS * 4));
     auto run = [&]() {
         my_quant<<<(T * NBLK + 7) / 8, 256>>>(dX, dXq, T);
-        const int warps = (ROWS + 7) / 8, blocks = (warps + 3) / 4;
-        if (T == 2) my_matvec<2><<<blocks, 128>>>(dW, dXq, dY);
-        else if (T == 3) my_matvec<3><<<blocks, 128>>>(dW, dXq, dY);
-        else my_matvec<4><<<blocks, 128>>>(dW, dXq, dY);
+        const int blocks = (ROWS + 7) / 8;  // 8 warps of 32 lanes per block, one row per warp
+        if (T == 2) my_matvec<2><<<blocks, 256>>>(dW, dXq, dY);
+        else if (T == 3) my_matvec<3><<<blocks, 256>>>(dW, dXq, dY);
+        else my_matvec<4><<<blocks, 256>>>(dW, dXq, dY);
     };
     for (int i = 0; i < 20; ++i) run();
     CK(cudaDeviceSynchronize());
