@@ -1217,3 +1217,17 @@ from one normalised input (ggml_qwen4exp_graph_build.cpp:51-55). Aliasing `qkv` 
 (about 36 per window, roughly 0.4 ms of GPU time), but the fused output [rows_total, n_tok] has to be sliced back into the two
 tensors build_gdn consumes; for a window (n_tok > 1) those slices are strided and need a `ggml_cont` each, which costs the
 launches saved. alpha/beta are small and probably a different type (F32/F16, `mul_mat_vec_f`). Estimated net gain 1% or less.
+
+### 27.24 Hyper-connection fusion: what the tensors actually are (2026-11-13, analysis, not built)
+
+GGUF headers (layer 0): `hc_attn_down` [10240 -> 320] Q8_0 (3.5 MB), `hc_attn_up` [320 -> 10240] Q8_0 (3.5 MB), `hc_attn_inject`
+[10240 -> 4] BF16, `hc_attn_norm` [10240] F32; D*HC = 10,240 per token. Each mix is rms_norm*weight (already one fused
+kernel) -> `mul_mat_vec_q` down -> scale + silu -> `mul_mat_vec_q` up -> `zm_hc_mix` (sigmoid, gate, sum over HC); two mixes per
+layer plus the BF16 `inject` mat-vec and `zm_hc_combine`. So 192 of the 495 `mul_mat_vec_q` calls per window are these Q8_0
+projections (about 14 MB of weights per layer): about 2.4 ms per window against a bandwidth floor of about 0.75 ms.
+
+Speedy's `STRATA_HC_UPMIX` (up-projection and mix in one kernel, decode +5.4% on its stack) would here mean a custom Q8_0
+integer mat-vec fused with the mix. Bit-identical results require the same q8_1 activation quantisation and accumulation
+order as ggml's `mul_mat_vec_q`; anything else changes low bits and needs the layer-by-layer llama.cpp parity run (CLAUDE.md).
+It would save one launch and one 40 KB intermediate per mix (about 96 launches a window): an estimated 1-1.5%. Not built. The
+larger inefficiency is the tall-skinny Q8_0 mat-vecs themselves running at about 3x their bandwidth floor.
