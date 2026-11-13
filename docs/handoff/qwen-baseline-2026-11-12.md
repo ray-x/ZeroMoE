@@ -1210,3 +1210,10 @@ The dense mat-vecs are 34% of the GPU time. At 12.4 us average for matrices of a
 (fixed cost per launch), not bandwidth-bound (80 GB/s against a 936 GB/s card): fewer, larger launches (concatenating
 projections that share an input, as attention_decode already does for q/k/v) is the lever, together with the 270 us
 attention kernel (13% of the card's bandwidth, 3.2 ms per window). Neither is a quick change.
+
+**Dense-projection concatenation (analysed, not built).** A GDN layer (36 of 48) reads `attn_qkv`, `attn_gate`, `ssm_alpha`, `ssm_beta`
+from one normalised input (ggml_qwen4exp_graph_build.cpp:51-55). Aliasing `qkv` and `gate` as one row-concatenated tensor
+(they would have to be adjacent in the dense arena and share a type) would save one `mul_mat_vec_q` launch per GDN layer
+(about 36 per window, roughly 0.4 ms of GPU time), but the fused output [rows_total, n_tok] has to be sliced back into the two
+tensors build_gdn consumes; for a window (n_tok > 1) those slices are strided and need a `ggml_cont` each, which costs the
+launches saved. alpha/beta are small and probably a different type (F32/F16, `mul_mat_vec_f`). Estimated net gain 1% or less.
