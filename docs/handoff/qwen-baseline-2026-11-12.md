@@ -1403,3 +1403,26 @@ under nsys (3 tokens, 10,240 x 320 Q8_0): ggml `mul_mat_vec_q` 11.04 us + `quant
 1.32 us = 9.6 us, i.e. **-28% (-3.7 us per call)**. In the engine that is 96 up-projection calls x 3.7 us = about 0.35 ms per window (under 1%); the
 other dense shapes have a similar bound, so a full set of exact Q8_0 kernels is worth roughly 1.5 ms per window (about 4%), not the 7-9% estimated
 before. Not built.
+
+### 27.31 The MTP-path gap: a fixed-width verify window (2026-11-13)
+
+**Structural difference.** `GraphWindowTarget::step_batch` (core/qwen4exp_graph_mtp.cpp) always runs the window graph at `window_` tokens and pads
+the tail ("the graph always runs window_ tokens; the tail is padding"); there is one window graph. Speedy captures 1-, 2-, 3- and 4-token windows
+and extends a round with another guess only while the draft is sure of it (`--spec 4 --spec-min-p 0.5`); on the 16K text that averaged one guess
+per round. Our verify width is fixed at 3 tokens (k=2) every cycle.
+
+**Each verify token is expensive.** Identical 400-token text (`ZEROMOE_MTP_FOLLOW_FILE`), ms per verify cycle by window width: 2 tokens (k=1) 25.25,
+3 tokens (k=2) 30.87, 4 tokens (k=3) 37.71, i.e. +5.6 and +6.8 ms per extra token (about 20% of a cycle). Fixed k=3 against k=2: 70.98 vs 70.29
+tok/s at 64 tokens, 88.40 vs 90.00 at 400 (a third guess about breaks even: it buys about half a token for about 6.5 ms).
+
+**The draft's confidence predicts acceptance well for the 2nd and 3rd guesses** (120 logged cycles, k=3): 2nd guess p >= 0.8 accepted 100% (80
+cycles), 0.6-0.8 78%, 0.4-0.6 71%, < 0.4 25% or less; 3rd guess p >= 0.8 96% (73), 0.6-0.8 50%. The first guess's probability is poorly calibrated
+(0.3-0.4 even when all three are accepted). A model using the measured window costs (and 16.6 ms for a 1-token step) and the logged accepted prefix:
+fixed k=2 85.8 tok/s, fixed k=3 88.2, gate guesses 2-3 at p >= 0.8 92.6, gate every guess at 0.8 95.9: **about +8-12% over fixed k=2**, the largest
+lever found in the MTP path.
+
+**It needs real per-width graphs.** Gating guesses inside the existing padded 4-token graph (temporary `min_p` switch, reverted): 78.10 vs 91.44 tok/s
+at 400 tokens and 55.04 vs 70.22 at 64; a cycle costs 39.7 ms however few guesses are real, because padded rows are computed in full (plus about 2 ms
+of host softmax for the gate). Realising the gain needs window graphs for 1..4 tokens that share the KV / GDN state arena, the dense and expert
+arenas and the promotion route tables, and a per-cycle choice of width from the draft's confidence. The first guess should then also be gated
+(gate_first in the model), which needs a 1-token path that is not a padded window either.
