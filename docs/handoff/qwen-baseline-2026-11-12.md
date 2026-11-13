@@ -1347,3 +1347,18 @@ resident experts: Speedy's 1.7 (1.39 CPU + 0.31 PCIe) needs either about 30% mor
 
 On this text path the committed config measures 89.4-90.3 tok/s at 400 tokens (2.78 tokens per cycle, 31.0 ms per cycle); on the other path
 (2.55 tokens per cycle) 82. Both are real runs of the same engine; the difference is only how predictable the continuation is.
+
+### 27.28 Batching the promotion step (Speedy swaps every 4 rounds): slower per cycle (2026-11-13, reverted)
+
+Plan, copy and route-table writes only every N steps (misses still counted every step, budget accumulated), identical 400-token text, 3 interleaved
+rounds, ms per verify cycle (cold experts per layer in brackets):
+
+| interval | 64 tokens | 400 tokens |
+|---|---|---|
+| 1 (default) | 31.52 (3.26) | 31.71 (3.09) |
+| 2 | 33.02 (3.59) | 32.52 (3.31) |
+| 4 | 33.79 (3.74) | 33.98 (3.58) |
+| 8 | 34.16 (3.97) | 35.36 (4.09) |
+
+Every extra cold expert per layer costs about 49 us x 48 layers (2.4 ms per cycle), more than the table writes and copy submissions saved
+(about 1 ms of the 1.6 ms step). The per-step promotion is right for this CPU; the setting was reverted.
