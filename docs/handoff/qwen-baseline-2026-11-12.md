@@ -1426,3 +1426,28 @@ at 400 tokens and 55.04 vs 70.22 at 64; a cycle costs 39.7 ms however few guesse
 of host softmax for the gate). Realising the gain needs window graphs for 1..4 tokens that share the KV / GDN state arena, the dense and expert
 arenas and the promotion route tables, and a per-cycle choice of width from the draft's confidence. The first guess should then also be gated
 (gate_first in the model), which needs a 1-token path that is not a padded window either.
+
+### 27.32 Plan: variable-width verify windows (the remaining MTP-path lever, not started)
+
+Why it is a refactor: `g_graph` (one global decode graph) owns the decode hot set's own expert arena (device 7.26 GiB + soft tier 6.03 GiB at 16K =
+the 13.3 GiB of resident experts), the KV/GDN/PLE state arena, the per-layer early-ready lanes and the promotion route tables; building it takes
+about 2.2 s. A second width cannot be an ordinary second graph (it would need another 13 GiB of experts).
+
+Rejected shortcut: masking padded rows' expert routes in the 4-token graph removes only their cold-expert cost (about 2.8 ms of the 6.5 ms per row);
+dense, attention, GDN and hot-expert work per row remain, and with those costs the gated model is about break-even.
+
+Steps, each measurable on identical text before the next:
+1. **Shared-arena window graphs.** Build window graphs for widths 2, 3, 4 (and use the existing S=1 decode graph for 1) that borrow one owner's dense
+   arena, split/soft expert arenas and KV/GDN state arena (the dense/expert borrowing from the prefill owner in
+   `qwen4exp_full_graph_decode_prepare` is the pattern; the state arena needs the same treatment). Measure: ms per cycle at each width must match
+   the single-width numbers above (25.25 / 30.87 / 37.71 ms) and VRAM must not grow beyond each graph's scheduler workspace (about 0.23 GiB each).
+2. **One residency, many tables.** Promotion (`qwen4exp_promotion_step`) and the route tables must update every width's lanes and device tables
+   (today per graph); window commit / checkpoint restore must act on the shared state once.
+3. **Width choice.** `speculate()` drafts up to 3 guesses and stops at the first with draft probability below tau (the 2nd/3rd guesses are well
+   calibrated: p >= 0.8 accepted 96-100%); the target runs the matching width. Compute the probability on the device or from the subset logits
+   (host softmax over 248k logits cost about 2 ms per cycle in the experiment).
+4. **Gate the first guess** (Speedy's behaviour) via the S=1 graph; its probability is poorly calibrated, so tune tau on the suite, not one prompt.
+
+Projected (model, identical text): fixed k=2 85.8 -> 92.6 (gate guesses 2-3) -> 95.9 tok/s (gate all), i.e. +8-12%; on the benchmark's own text
+(82 tok/s) that would be about 89-92. Risk: four graphs' CUDA-graph captures and lanes; the state handoff paths (commit, restore, PLE history)
+must be single-sourced.
