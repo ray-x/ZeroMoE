@@ -1463,3 +1463,21 @@ from the global `engine.qwen4exp_decode_window` - it needs an explicit width; (b
 (`promo_layers`, `early_ready`), since each graph owns its own tables; (d) the window's GDN/conv snapshot tensors are per graph, so commit must use
 the graph that ran the window. First experiment: a width-2 sibling with promotion off, checking VRAM growth (should be one scheduler workspace,
 about 0.23 GiB), per-cycle cost (about 25 ms) and identical logits against a standalone width-2 graph.
+
+### 27.33 Variable-width verify windows: prototype works, gain does not materialise (2026-11-13, reverted)
+
+Prototype (diff kept as `build_mtp_results/2026-11-13-variable-window/variable-width-window-prototype.patch`, untracked): `ZEROMOE_TMP_WINDOW_WIDTHS`
+builds verify-window siblings of other widths through `build_one(owner, owner, owner)` after the main window graph; a registry next to `g_graph`
+swaps the right width into `g_graph` before `decode_prepare` (carrying `decode_last_pos`), so commit, checkpoints and the PLE fast path act on the
+graph that runs; checkpoint restore accepts siblings sharing the state arena; the rebuild and prefill paths put the owner back first; the MTP
+target runs the narrowest width that holds the drafted tokens; `ZEROMOE_TMP_MTP_MIN_P` gates guesses after the first on the draft's probability.
+A width-2 sibling costs 0.62 GiB of VRAM; two siblings plus the 800 MiB reserve trim left no room for the draft head (out of memory).
+**Promotion must be off**: it swaps experts in the shared arena but rewrites only the active graph's route tables.
+
+Identical text, promotion off in every arm, ms per window by width (temporary per-width timer): width 3 alone 35.55 ms; forced width 2 on the
+sibling 29.46 ms (native width-2 graph 31.3-31.9 ms per cycle: the sibling is not slower); mixed run (gate 0.6) width 2 25.01 ms x 31 windows,
+width 3 36.44 ms x 126 (only 20% of windows narrowed, width 3 +0.9 ms). End to end: 64 tokens 77.77 (fixed) -> 74.02 (gate 0.8) / 74.90 (gate 0.6);
+400 tokens 67.44 -> 65.50 / 66.19. The confident text narrows few cycles, a narrowed cycle that would have accepted its second guess loses a
+token, and the saving per narrowed cycle (about 10 ms) does not make up for it. The model of 27.31 (+8-12%) assumed a 4-token window with a
+1-token path and no VRAM cost; that needs three siblings (about 1.9 GiB taken from the hot set) and the fixed 4-token window is already slower
+than 3 here (88.4 vs 90.0). Not pursued further on this machine.
