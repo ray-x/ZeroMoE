@@ -1231,3 +1231,64 @@ integer mat-vec fused with the mix. Bit-identical results require the same q8_1 
 order as ggml's `mul_mat_vec_q`; anything else changes low bits and needs the layer-by-layer llama.cpp parity run (CLAUDE.md).
 It would save one launch and one 40 KB intermediate per mix (about 96 launches a window): an estimated 1-1.5%. Not built. The
 larger inefficiency is the tall-skinny Q8_0 mat-vecs themselves running at about 3x their bandwidth floor.
+
+
+### 27.25 Draft vocabulary, and the ZeroMoE-vs-Speedy gap report (2026-11-13)
+
+**Speedy's draft head is a curated token subset.** `strata generate --mtp-draft-vocab` (default `<mtp>/draft_vocab.bin`) restricts the
+draft layer to a list of token ids: 40,525 (English/code, `mtp/rt/draft_vocab.bin`) or 106,299 (English/code plus CJK,
+`data/draft_vocab.bin`). Our draft head scored all 248,320 rows: 603-645 us of a 1.35-1.75 ms draft step. New setting
+`graph_mtp_draft_vocab = "<file>"` (a little-endian u32 id list, unique ids below the vocabulary; the same file works): the head tensor is
+built from the gathered rows, the runtime reads back only those logits and expands them to the full vocabulary with -inf. The target
+still verifies every drafted token, so output cannot change; only acceptance can.
+
+* 16K MTP, real config key, 106,299-id list, 3 interleaved rounds: 64 tokens 68.02 / 68.89 / 63.72 -> 69.32 / 69.39 / 68.63; 400 tokens
+  80.05 / 80.13 / 78.67 -> 83.43 / 81.93 / 80.98 (+2.2..+4.2%); accepted 37 of 64 and 242 of 400 in every run.
+* Six-prompt suite (`bench/prompts/mtp_suite`, 2K context, 200 tokens, 2 reps): acceptance within 4 accepted tokens of the full head with
+  both lists (the two lists gave identical counts on these English/code prompts); per-prompt speed within +-10% noise (two reps).
+  A naive prefix of the vocabulary (first 16,384 ids, §27.18) collapsed acceptance on code; a curated list does not.
+* Needs the file: the 16K bench config points at Speedy's `data/draft_vocab.bin`; remove the line on a machine without it. The ids are
+  the model's token ids (same tokenizer), so a list built for another vocabulary must not be used.
+
+**`tools/mtp_gap_report.py`** prints ZeroMoE (nsys NVTX/kernel trace + bench log) and Speedy (`strata generate --stats` log) in the same
+categories. Capture: `nsys profile --trace=cuda,nvtx --cuda-graph-trace=node -o p zeromoe bench ...; nsys export --type sqlite p.nsys-rep`,
+run with `ZEROMOE_QWEN4EXP_COLD_FUSED_TIMING=1` for the cold-expert counts, then
+`tools/mtp_gap_report.py --ours-sqlite p.sqlite --ours-log bench.log --ours-toks <unprofiled tok/s> --speedy-log speedy.log`.
+Profiled ZeroMoE times are inflated by node-level tracing (use them for proportions); Speedy's are its own unprofiled counters.
+Output for the 16K configuration above (one 64-token request; ZeroMoE tokens/round 2.21 includes the start-of-request cycles):
+
+```
+                                                                                ZeroMoE                  Speedy
+decode tok/s                                                                      83.40                   93.23
+tokens per round                                                                   2.21                    1.68
+ms per round (unprofiled)                                                          26.5                    18.0
+ms per emitted token                                                              11.99                   10.73
+-- per round, profiled ZeroMoE (node tracing inflates) vs Speedy --                                            
+verify window wall                                                                 43.7                       -
+  GPU kernels busy in the window                                                   18.0                       -
+  kernels launched per window                                                      3264                       -
+outside the window (cycle - window)                                                 6.5                       -
+  draft                                                                            3.12                    0.73
+  promotion / adaptive tier                                                        1.71                   0.084
+  commit (includes promotion)                                                      2.12                   0.011
+cold work: PCIe rings wait                                                            -                    9.35
+cold work: CPU pool                                                               10.31                    6.51
+-- cold experts --                                                                                             
+distinct cold experts / layer / round (CPU)                                        3.69                    1.39
+distinct cold experts / layer / round (PCIe)                               0 (not used)                    0.31
+routed-expert miss rate / hit rate                                                    -               91.2% hit
+PCIe probe                                                           12 GB/s (not probed)               12.3 GB/s
+-- ZeroMoE GPU kernel groups (per window) --                                      calls                      ms
+  dense mat-vec                                                                    1350                    8.63
+  attention (window)                                                                 24                    3.47
+  hot experts (moe mat-vec)                                                         288                    2.81
+  elementwise / copies / other                                                      743                    1.19
+  hyper-connection + norm                                                           571                    1.01
+  GDN                                                                               288                    0.89
+per layer: window wall / layer (us)                                                 910  375  (Speedy whole round / layer)
+```
+
+Reading it: per emitted token we are at 12.0 ms against Speedy's 10.7 (12% apart at 83 tok/s). The gap is in (1) cold experts, 3.69
+distinct per layer per round on the CPU against 1.39 on the CPU plus 0.31 over PCIe; (2) the draft, about 3.1 ms per round against
+0.73; (3) promotion/commit bookkeeping, about 2 ms against 0.1; (4) the window itself, 910 us per layer profiled against Speedy's 375 us
+for its whole round.

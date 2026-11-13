@@ -164,6 +164,7 @@ struct GraphSettings {
   Resolved<long> promo_decay_every;  // halve all hit counts after this many hits
   // Qwen4Exp graph-native MTP: overlap the draft setup with prompt prefill.
   Resolved<long> mtp_prefill_overlap;
+  Resolved<std::string> mtp_draft_vocab;  // Qwen4Exp graph-native MTP: file of u32 token ids the draft head scores (empty = the whole vocabulary)
   Resolved<long> mtp_prompt_window;  // draft catches up on only the last N prompt tokens (0 = all)
   // Graph allocator admission floor in MiB. 0 leaves the built-in default
   // (family-specific). Replaces the family-specific alloc-floor env knobs.
@@ -545,6 +546,8 @@ inline const std::vector<Field<std::string>> &text_fields() {
        kClaimAll, {}, true},
       {"gpu1_whole_layers", ZEROMOE_SETTINGS_REF(tun.gpu1_whole_layers), std::string(), Parse::Text,
        claims_for(Family::Qwen), {}, false},
+      {"mtp_draft_vocab", ZEROMOE_SETTINGS_REF(tun.mtp_draft_vocab), std::string(), Parse::Text,
+       claims_for(Family::Qwen), {}, false},
       {"remote_experts", ZEROMOE_SETTINGS_REF(tun.remote_experts), std::string(), Parse::Text,
        claims_for(Family::Qwen), {}, false},
       {"remote_expert_set", ZEROMOE_SETTINGS_REF(tun.remote_expert_set), std::string(), Parse::Text,
@@ -766,6 +769,7 @@ inline const char *meaning(const std::string &name) {
       {"promo_decay_every", "Qwen4Exp adaptive expert promotion: halve all hit counts after this many hits; the default effectively disables decay within a session."},
       {"mtp_prompt_window", "Qwen4Exp graph-native MTP: the draft head catches up on only the last N prompt tokens after prefill (earlier positions are masked out of its attention; the target still verifies every token, so output is unchanged). 0 = every prompt token, one S=1 step each (about 1.6 ms)."},
       {"mtp_prefill_overlap", "Qwen4Exp graph-native MTP: overlap draft setup with prompt prefill when free VRAM allows. Off by default."},
+      {"mtp_draft_vocab", "Qwen4Exp graph-native MTP: path of a little-endian u32 token-id list (unique ids below the vocabulary; Speedy's mtp/rt/draft_vocab.bin is such a file). The draft head then scores only those tokens (about a third of a draft step at the full 248k vocabulary); the target still verifies every token, so output is unchanged and only draft acceptance can change. Empty (default): the whole vocabulary."},
       {"usage_record_file", "Diagnostic route-survey output path; empty disables recording. Excluded from default hashes."},
       {"diag_dump_dir", "Diagnostic CPU graph boundary snapshot directory; empty disables snapshots."},
       {"prefill_boundary_dump", "Prefill boundary dump directory; empty disables."},

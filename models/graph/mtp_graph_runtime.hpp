@@ -23,6 +23,9 @@ struct MtpGraphState : GraphCore {
   // workspace on the first build and checks the real sizes, instead of measuring on a throwaway build.
   bool allocate_to_measure = false;
   std::function<bool()> bindings_valid;
+  // Empty: logits index = token id over the full vocabulary. Otherwise the draft head scores only these tokens
+  // (unique ids, logits[i] is the score of logit_token_ids[i]) and the runtime expands to the full vocabulary with -inf.
+  std::vector<int32_t> logit_token_ids;
   size_t device_weight_bytes = 0;
   size_t device_state_bytes = 0;
 
