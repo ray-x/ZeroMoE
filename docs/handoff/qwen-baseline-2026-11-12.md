@@ -1151,3 +1151,14 @@ The draft's K/V state was F32; `attention_decode` casts an F32 cache to F16 over
 F32 -> F16 rounding once per new row, so the attention inputs are bit-identical. nsys: casts per step 2 -> 0, GPU busy 1,067 ->
 906 us, wall 1,787 -> 1,642 us (node-traced), draft state 65 MB -> 32.5 MB. 16K MTP: acceptance identical (37 of 64 and 242 of
 400, same cycle counts); 64 tokens 67.42 / 68.13 tok/s (was about 67.2), 400 tokens 78.53 (was about 76.3).
+
+### 27.20 Draft step host work: pinned logits and a vectorised finite test (2026-11-13)
+
+NVTX split of one draft step (plain tracing, 1,454 us wall): `compute_launch` 1,070 us (906 us of kernels plus launch),
+`get_logits` 167 us (1 MB D2H into pageable memory), `post` 137 us (finite scan + copies), `prepare` 41 us (rebuilds a
+16,384-entry F16 mask), hidden read 19 us, embed 4 us, input copies 2.5 us. Changes: the logits scratch is
+`cudaHostRegister`ed (D2H now 87 us) and the finite test is an integer exponent check that vectorises (`post` 105 us).
+Draft step 1,454 -> 1,345 us; acceptance and cycle counts are unchanged (37 of 64, 242 of 400), so numerics are identical.
+16K MTP: 64 tokens 67.66 / 68.01 tok/s, 400 tokens 80.62 (was 78.53 after the F16 draft KV). Not done: an on-GPU argmax would
+remove the 1 MB readback and scans entirely (about 0.3 ms per cycle more) but needs changes in the speculation interface and
+the repetition-penalty path.

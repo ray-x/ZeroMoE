@@ -75,6 +75,8 @@ class MtpGraphRuntime {
   MtpGraphMemory memory_;
   std::shared_ptr<MtpGraphState> state_;
   std::vector<float> hidden_scratch_, logits_scratch_;
+  bool logits_pinned_ = false;
+  void pin_logits_scratch();
   size_t workspace_reservation_ = 0;
   size_t replay_count_ = 0;
   size_t build_count_ = 0;

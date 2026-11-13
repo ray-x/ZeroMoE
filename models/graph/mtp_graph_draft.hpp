@@ -17,6 +17,8 @@
 #include <string>
 #include <vector>
 
+#include "nvtx_range.hpp"
+
 namespace zeromoe::graph {
 
 class GraphMtpDraft final : public SpecDraft {
@@ -32,7 +34,10 @@ class GraphMtpDraft final : public SpecDraft {
   bool step(int token, int position, std::span<const float> hidden,
             std::span<float> next_hidden, std::span<float> logits,
             std::string &error) override {
-    if (!embed_(token, embedding_.data())) {
+    ZE_NVTX("dr.step");
+    bool embed_ok;
+    { ZE_NVTX("dr.embed"); embed_ok = embed_(token, embedding_.data()); }
+    if (!embed_ok) {
       error = "draft token embedding failed";
       return false;
     }
