@@ -1186,3 +1186,27 @@ about 50 per cycle (one per layer). Interleaved A/B, two rounds, acceptance iden
 
 The fused kernel may sum in a different order than the chained adds; teacher-forced hashes for the window path should be
 re-baselined if they are used as a gate.
+
+### 27.23 Kernel budget of a verify window after the changes above (nsys node tracing, 22 windows, source 5f86bd6)
+
+3,264 kernels and 18.0 ms of GPU busy time per window (window wall 45 ms under node tracing, which inflates launch cost):
+
+| kernel | calls / window | us / window | avg us |
+|---|---:|---:|---:|
+| `mul_mat_vec_q` (dense projections) | 495 | 6,127 | 12.4 |
+| `zm_gqa_split_kernel` (window attention, patch 0022) | 12 | 3,245 | 270 |
+| `mul_mat_vec_q_moe` (hot experts) | 96 | 2,303 | 24 |
+| `mul_mat_vec_f` | 264 | 1,709 | 6.5 |
+| `quantize_q8_1` | 591 | 805 | 1.4 |
+| `k_bin_bcast` | 376 | 664 | 1.8 |
+| `gated_delta_net_cuda` | 108 | 579 | 5.4 |
+| `rms_norm_f32` | 208 | 399 | 1.9 |
+| `unary_op_kernel` | 270 | 301 | 1.1 |
+| `zm_gqa_merge_kernel` | 12 | 234 | 19.5 |
+| `topk_moe_cuda` | 48 | 228 | 4.7 |
+| `zm_hc_mix_kernel` / `zm_hc_combine_kernel` | 97 / 96 | 207 / 175 | 2.1 / 1.8 |
+
+The dense mat-vecs are 34% of the GPU time. At 12.4 us average for matrices of about 1 MB or less they are latency-bound
+(fixed cost per launch), not bandwidth-bound (80 GB/s against a 936 GB/s card): fewer, larger launches (concatenating
+projections that share an input, as attention_decode already does for q/k/v) is the lever, together with the 270 us
+attention kernel (13% of the card's bandwidth, 3.2 ms per window). Neither is a quick change.
