@@ -1143,3 +1143,11 @@ The earlier 16K-prompt result (+8% at 16,384 rows) was specific to the repetitiv
 Host-side note on Speedy's H2D: its "wait for rings" (9.3 ms of a 17.2 ms round) is a real wait. `--pcie-frac` is a static split of
 the missing rows between PCIe and the CPU pool, tuned per machine (its docs say the default was wrong on the 3060 and P100, and
 that CPU and PCIe share host memory bandwidth, so more is slower).
+
+### 27.19 F16 draft KV: removes two full-cache casts per draft step (2026-11-13)
+
+The draft's K/V state was F32; `attention_decode` casts an F32 cache to F16 over the whole capacity on every step (two
+`cpy_scalar_contiguous` of 79 us each at 16K capacity, 8.4M elements). Storing the state as F16 makes `set_rows` do the same
+F32 -> F16 rounding once per new row, so the attention inputs are bit-identical. nsys: casts per step 2 -> 0, GPU busy 1,067 ->
+906 us, wall 1,787 -> 1,642 us (node-traced), draft state 65 MB -> 32.5 MB. 16K MTP: acceptance identical (37 of 64 and 242 of
+400, same cycle counts); 64 tokens 67.42 / 68.13 tok/s (was about 67.2), 400 tokens 78.53 (was about 76.3).

@@ -280,7 +280,10 @@ std::shared_ptr<MtpGraphState> build(
         !add("ffn_down_shexp.weight", {width, c.D}) ||
         !add("ffn_gate_inp_shexp.weight", {c.D, 1}, true)) return nullptr;
   }
-  auto *keys = ggml_new_tensor_2d(g->state_ctx, GGML_TYPE_F32, c.hd,
+  // F16 draft KV: attention_decode casts an F32 cache to F16 over the WHOLE capacity on every step (two 79 us copies of
+  // 8.4M elements at 16K), and set_rows rounds the new row F32 -> F16 exactly as that cast does, so the attention inputs
+  // are bit-identical. It also halves the draft state (65 MB -> 33 MB).
+  auto *keys = ggml_new_tensor_2d(g->state_ctx, GGML_TYPE_F16, c.hd,
                                   static_cast<int64_t>(g->kv_capacity) * c.Hkv);
   auto *values = ggml_dup_tensor(g->state_ctx, keys);
   const auto buft = ggml_backend_get_default_buffer_type(g->cuda);
