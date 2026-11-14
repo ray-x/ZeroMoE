@@ -158,7 +158,7 @@ Current verified design at `e5f2e0e`, binary `5e18f90d`, dirty=False: prefill **
 
 ## Cold assist engages but decode is flat (2026-11-10, after master rebase)
 
-Rebased onto master `6c372d1`; clean at `7490596`, binary `0eea0b08` (16K) / `6000a041` (64K), GGML `8baabd53`, both gates and provenance PASS.
+Rebased onto master `6c372d1`; clean at `3f5e1ff`, binary `0eea0b08` (16K) / `6000a041` (64K), GGML `8baabd53`, both gates and provenance PASS.
 
 - 16K: prefill 1,212.00 tok/s, decode 41.65 tok/s (p50 23.21 ms).
 - 64K after the rebase: prefill 1,209.81 tok/s, decode **33.22** tok/s (was 32.86).
@@ -173,7 +173,7 @@ Implemented an opt-in one-layer deferred CPU join (`qwen4exp_deferred_cpu_join`)
 
 Together with the assist result (cold CPU -34%, decode flat) and pinned-source copies (flat), this shows the cold lane and the join order are not the critical path. The token is bound by the GPU kernel time plus the per-token graph/host submission gaps (GPU duty ~31%), not by the lane. The next diagnosis must be a per-token nsys timeline of the decode graph replay and host submissions, not another cold-lane change.
 
-Verified state remains `7490596` (docs HEAD `19fefb2`): 16K prefill 1,212.00 tok/s, decode 41.65; 64K decode 33.22; gate and provenance PASS.
+Verified state remains `3f5e1ff` (docs HEAD `40ebec6`): 16K prefill 1,212.00 tok/s, decode 41.65; 64K decode 33.22; gate and provenance PASS.
 
 ## Decode timeline: 48 synchronous per-layer callbacks (2026-11-10)
 
@@ -185,9 +185,9 @@ So the decode gap is the synchronous per-layer host callback: each layer's lane/
 
 The decode graph stored K/V in F32 and then cast the **whole capacity** to F16 on every token, because flash-attention only consumes F16. That cast moved ~1.2 GB/token of state traffic (12 full-attention layers x 2 planes x 16,384 positions x 2 KV heads x 256 dim) and pinned 0.75 GiB of the 0.86 GiB state arena at 16K.
 
-Change (`650d195`): allocate the two decode KV planes as F16 and drop the per-token cast. Each value is rounded once at write with the same F32->F16 conversion, so attention sees the same inputs; host readback (`sync_state_to_host`) and the chunked-prefill upload convert at the boundary.
+Change (`9584e2b`): allocate the two decode KV planes as F16 and drop the per-token cast. Each value is rounded once at write with the same F32->F16 conversion, so attention sees the same inputs; host readback (`sync_state_to_host`) and the chunked-prefill upload convert at the boundary.
 
-Verification on clean HEAD `dcbfb6a`, binary `c72cb823`, GGML `8baabd53`, `dirty=False`; full-fit gate and provenance PASS for both runs.
+Verification on clean HEAD `de1824a`, binary `c72cb823`, GGML `8baabd53`, `dirty=False`; full-fit gate and provenance PASS for both runs.
 
 | Workload | Before | After | Delta |
 |---|---:|---:|---:|
@@ -202,7 +202,7 @@ The freed state budget immediately admits more hot experts through the live grow
 
 ### Output parity (teacher-forced A/B)
 
-`ZEROMOE_QWEN4EXP_DECODE_KV_F32=1` restores the old F32 cache in the same binary (`6eb9e7b`); `ZEROMOE_QWEN4EXP_HOTSET_GROW_OFF=1` (`dcbfb6a`) holds the hot set fixed so both runs route through identical experts. Full 15,639-token prompt, 64 greedy steps, F32 baseline token sequence replayed into the F16 run through `ZEROMOE_TEACHER_FORCE_TOKEN_FILE`, per-step logits hash via `ZEROMOE_LOG_DECODE_LOGITS` (`e1eadfd`, needed because DEBUG verbosity enables layer timing and disables the early-ready lane):
+`ZEROMOE_QWEN4EXP_DECODE_KV_F32=1` restores the old F32 cache in the same binary (`f146209`); `ZEROMOE_QWEN4EXP_HOTSET_GROW_OFF=1` (`de1824a`) holds the hot set fixed so both runs route through identical experts. Full 15,639-token prompt, 64 greedy steps, F32 baseline token sequence replayed into the F16 run through `ZEROMOE_TEACHER_FORCE_TOKEN_FILE`, per-step logits hash via `ZEROMOE_LOG_DECODE_LOGITS` (`61992fb`, needed because DEBUG verbosity enables layer timing and disables the early-ready lane):
 
 ```
 steps f16 64 f32 64
@@ -222,7 +222,7 @@ So the lever is specific to the Qwen4Exp trunk decode builder. The recommendatio
 
 ### Follow-ups after the F16 KV change
 
-Two experiments were run on the same clean HEAD `dcbfb6a`:
+Two experiments were run on the same clean HEAD `de1824a`:
 
 - **MTP with F16 KV** (`2026-11-10-qwen38-mtp-f16kv/`): the draft head's 3 GiB reserve leaves only 10.45 GiB for experts (10,107 selected, 2,569 evicted), so decode is **44.48** tok/s vs 46.21 without MTP. The per-layer cost is amortised over the verify window, but the smaller hot set costs more than it saves. Keep MTP off for this workload.
 - **Oversubscribed hot request** (`2026-11-10-qwen38-hotset-14000/`, `global_top_k = 14500`): admission trims to the exact budget (12,393 resident vs 12,000), decode **46.32** tok/s — inside run-to-run noise of 46.21. The hot set already fills the budget at `top_k = 12000`, so there is no free coverage left.
@@ -274,13 +274,13 @@ The planned next lever was to batch a layer's hot experts into one grouped matve
 - Kernels with `gridY=10` (one block per routed expert) are the hot-expert matvecs: `gridX=160` 7.43 ms + `gridX=640` 3.66 ms = **11.1 ms of the 50.5 ms** of `mul_mat_vec_q` in the window. The other 39.4 ms is dense work: attention/GDN projections (`gridX=2560` 9.19 ms, `gridX=6144` 4.28 ms, `gridX=12288` 2.23 ms), HC mix (`gridX=10240` 4.95 ms), the router/shared expert (`gridX=320` 3.38 ms, `gridX=640` 2.84 ms) and the LM head (`gridX=248320` 3.55 ms). Grouping the hot experts can therefore address at most ~22% of GPU kernel time, not the 55% the earlier `mul_mat_vec_q` total suggested.
 - **nsys distorts this workload**: the 8-token profiled run measures 34.72 tok/s against 46.31 unprofiled (−25%), so per-launch host times from `--cuda-graph-trace=node` (89 `cudaGraphLaunch` at ~216 us) are directional only and must not be used as a budget. Wall-clock A/B remains the acceptance test.
 
-Wall-clock scheduler test (`c29a939`, `ZEROMOE_QWEN4EXP_SCHED_SERIAL=1`): serial mode builds the decode graph at 98 splits and 0.12 GiB workspace instead of 146 splits and 0.32 GiB, and decode is **46.22** tok/s versus 46.31 — host split submission is not the limiter, and the smaller workspace is not worth a behaviour change on its own.
+Wall-clock scheduler test (`4c2cc0f`, `ZEROMOE_QWEN4EXP_SCHED_SERIAL=1`): serial mode builds the decode graph at 98 splits and 0.12 GiB workspace instead of 146 splits and 0.32 GiB, and decode is **46.22** tok/s versus 46.31 — host split submission is not the limiter, and the smaller workspace is not worth a behaviour change on its own.
 
 Conclusion: neither the grouped hot-expert kernel (bounded by dense kernels) nor split-count tuning explains the remaining 21.6 -> 16.3 ms gap to Speedy. The next step must be a wall-clock experiment that identifies where GPU idle time goes without nsys instrumentation, for example a per-layer GPU-event timing harness in the engine, or comparing decode with the dense path switched to a cheaper kernel set.
 
 ## Profiler-free decode breakdown: the host submits for 17.4 ms of a 21.0 ms token (2026-11-11)
 
-Added a host-timestamp harness (no nsys, which inflates this workload by ~25%): per-layer lane medians (`med_wait` = time to the pre-fork ready event, `med_cpu` = cold compute, `med_gap` = merge plus the next layer's submission), a per-token sum, a forward-vs-rest split, and a submit-vs-sync split around `ggml_backend_sched_graph_compute_async`. Source `8155ded`; artifacts in `build_mtp_results/2026-11-10-qwen38-breakdown/`.
+Added a host-timestamp harness (no nsys, which inflates this workload by ~25%): per-layer lane medians (`med_wait` = time to the pre-fork ready event, `med_cpu` = cold compute, `med_gap` = merge plus the next layer's submission), a per-token sum, a forward-vs-rest split, and a submit-vs-sync split around `ggml_backend_sched_graph_compute_async`. Source `32ed717`; artifacts in `build_mtp_results/2026-11-10-qwen38-breakdown/`.
 
 Measured at 16K, 3 reps + warmup (decode 46.03 tok/s, p50 20.87 ms; `--full-fit` PASS):
 
@@ -365,7 +365,7 @@ So prefill cannot be moved by configuration; it needs either an engine-managed d
 
 ## Prefill copy/compute overlap: scheduler double-buffering does not fit (2026-11-11)
 
-Tested the scheduler's own overlap path with an explicit copy count (`GGML_SCHED_N_COPIES` in the local ggml tree, `ZEROMOE_QWEN4EXP_PREFILL_PARALLEL` in the engine, commit `d74aefe`):
+Tested the scheduler's own overlap path with an explicit copy count (`GGML_SCHED_N_COPIES` in the local ggml tree, `ZEROMOE_QWEN4EXP_PREFILL_PARALLEL` in the engine, commit `f27966f`):
 
 ```
 copies=4: graph construction declined at S=15639/7816/3904/1952
@@ -378,7 +378,7 @@ The decode expert arena is already released **whole** before prefill (`arena_rel
 
 So on this 24 GB card the scheduler cannot overlap prefill copies with compute at any copy count. The remaining mechanism is the engine-managed per-layer ring (2 x one layer's expert tensors, ~1.6 GiB) with copies issued on a side stream, which requires submitting the prefill as per-layer/per-chunk graphs (the layer-range facility exists for this) — a graph-pipeline redesign, not a scheduler setting.
 
-Artifacts: `2026-11-11-qwen38-prefill-parallel/`, `2026-11-11-qwen38-prefill-parallel2/`; diagnostic retained in `9decbf0` (logs free VRAM when `sched_alloc_graph` fails).
+Artifacts: `2026-11-11-qwen38-prefill-parallel/`, `2026-11-11-qwen38-prefill-parallel2/`; diagnostic retained in `045a250` (logs free VRAM when `sched_alloc_graph` fails).
 
 ## Prefill ring design: layout, memory math and integration points (2026-11-11)
 
@@ -494,7 +494,7 @@ Artifacts: `/tmp/opencode/speedy-prof/` (nsys profile + `profile.sqlite`), Speed
 
 ## Fused q/k/v decode projection: measured slower (2026-11-11)
 
-Implemented `ZEROMOE_QWEN4EXP_FUSE_QKV` (`d366cd0`): one `[q|k|v]` device weight per full-attention layer (byte copy of the three Q6_K tensors, cached per layer) so the decode layer issues one matvec instead of three, slicing the rows from the result. Each output row uses the same kernel path, so the values should be unchanged.
+Implemented `ZEROMOE_QWEN4EXP_FUSE_QKV` (`c526899`): one `[q|k|v]` device weight per full-attention layer (byte copy of the three Q6_K tensors, cached per layer) so the decode layer issues one matvec instead of three, slicing the rows from the result. Each output row uses the same kernel path, so the values should be unchanged.
 
 Measured at 16K, 3 reps + warmup, flag on vs off:
 
@@ -508,20 +508,20 @@ The fused path is confirmed engaged (12 `[QWEN4EXP-FUSE-QKV] layer=.. rows=12288
 
 ## Prefill expert ring: implemented, but ggml does not order the copy stream (2026-11-11)
 
-Implemented the ring as planned (`3b1aee0` + `4f8ce03`): a second CUDA backend on the same device registered in the scheduler, one two-slot device buffer per (projection type, shape) — 12 slots, free offsets because layers of the same type share — and one `ggml_cpy(host_expert, slot)` node per layer assigned to the ring backend, with the MoE reading the slot.
+Implemented the ring as planned (`17d60d0` + `5a811f4`): a second CUDA backend on the same device registered in the scheduler, one two-slot device buffer per (projection type, shape) — 12 slots, free offsets because layers of the same type share — and one `ggml_cpy(host_expert, slot)` node per layer assigned to the ring backend, with the MoE reading the slot.
 
-Two failures found, both fatal, so the change is reverted (provenance-valid default restored at `2d08e49`):
+Two failures found, both fatal, so the change is reverted (provenance-valid default restored at `361bec3`):
 
-1. **Null buffer type for the new backend.** `sched_bufts[1]` was left unset when the ring backend replaced `gpu1`, and the scheduler dereferenced it (segfault at startup). Fixed in `4f8ce03`.
+1. **Null buffer type for the new backend.** `sched_bufts[1]` was left unset when the ring backend replaced `gpu1`, and the scheduler dereferenced it (segfault at startup). Fixed in `5a811f4`.
 2. **NaN hidden states with the ring active.** The graph builds (`splits=194`, workspace 7.84 GiB, close to the 8.00 GiB baseline), but the prefill output is entirely NaN. The cause is ordering, not values: when the consumer's input lives in a CUDA device buffer that the compute backend also accepts, `ggml_backend_sched` performs **no input copy and therefore inserts no event** between the ring split and the CUDA split, so compute can read the slot before the `ggml_cpy` lands (and layer L+2's copy can overwrite slot `L%2` while L still reads it). The same-type `ggml_cpy` also assumed a device source (`cudaMemcpyDeviceToDevice`) even when the source is the host expert tensor; patching that locally to `cudaMemcpyDefault` did not fix the NaN, confirming the ordering is the real defect.
 
 The remaining fix is a ggml scheduler change: record and wait on an event for every cross-backend producer→consumer edge, and insert a write-after-read event when a ring slot is rewritten — i.e. express the ring as an explicit dependency the scheduler tracks, not as a bare `cpy` node whose destination it considers copy-free. That is a scheduler patch, not an engine change, and it must be validated with the teacher-forced A/B because operand ordering is unchanged but the data flow is new.
 
-Artifacts: `build_mtp_results/2026-11-11-qwen38-prefill-ring/` (`engine.log` shows the 194-split graph and the NaN), reverted commits `3b1aee0`, `4f8ce03`.
+Artifacts: `build_mtp_results/2026-11-11-qwen38-prefill-ring/` (`engine.log` shows the 194-split graph and the NaN), reverted commits `17d60d0`, `5a811f4`.
 
 ## Ring retry with a scheduler event patch: still NaN (2026-11-11)
 
-Re-applied the ring (`f32baea` + `68ab67c`) and patched ggml twice in the local tree:
+Re-applied the ring (`b9d136b` + `7c54d6f`) and patched ggml twice in the local tree:
 
 1. `ggml_backend_sched_copy_input`: wait on the **producer's** event (found by matching the input's backend against the scheduler backend list) before reading a cross-backend input, in addition to the existing destination-backend wait.
 2. `ggml_cuda_cpy`: same-type contiguous copies use `cudaMemcpyDefault` instead of `cudaMemcpyDeviceToDevice`, because the ring's source is a host-resident expert tensor.
@@ -535,7 +535,7 @@ Result with `ZEROMOE_QWEN4EXP_PREFILL_RING=1`:
 
 Still all-NaN, so the producer-event wait is not the missing piece. The remaining suspect is the **host-weight staging path**: a `ggml_cpy` whose source is a host weight gets its input copied into a scheduler staging buffer before the split runs, and that staging copy plus the slot binding does not line up with the ring stream — the slot is either read before its staging copy lands or the node reads the wrong buffer. Diagnosing it needs a slot-content dump (compare the ring slot against the host tensor after one layer), not another blind event patch.
 
-Both ggml edits and the ring commits are reverted again; `build_provenance.py check` passes at `3cc3cc8` and the default path is unchanged.
+Both ggml edits and the ring commits are reverted again; `build_provenance.py check` passes at `787c497` and the default path is unchanged.
 
 ## Ring NaN: the scheduler does stage the host weight, and in-place waits do not fix it (2026-11-11)
 
@@ -563,7 +563,7 @@ So ordering is not the (only) defect: the slot does not receive the expert bytes
 
 Next diagnostic (not yet run) is the byte dump the plan called for: after one prefill, read the ring slot with `ggml_backend_tensor_get` and compare with the host expert tensor. If the slot is zeros/garbage, the CPY wrote elsewhere; the fix is then to bind the slot as the scheduler's *input-copy destination* (so `copy_input` stages straight into the slot) rather than using a `ggml_cpy` node.
 
-All ring commits and local ggml edits are reverted; `build_provenance.py check` passes at `43cb47c`.
+All ring commits and local ggml edits are reverted; `build_provenance.py check` passes at `6a1e60c`.
 
 ## Speedy vs Zero prefill: kernel-level comparison (2026-11-11)
 
@@ -614,7 +614,7 @@ Two independent problems:
 1. **Prefill collapses by ~85x** (14.29 tok/s). With graphs disabled the whole 6,500-node graph is launched node-by-node, and every layer now also crosses the callback with two event waits, so host submission dominates. Whatever the exact split between "graphs off" and "callback overhead", the mechanism as written is far slower than the 5.2 s it was meant to hide.
 2. **The ring consumes the decode budget.** The scheduler still allocates the copy buffers the callback bypasses, and the 12 ring slots (~3.5 GB) are added on top, leaving 0.47 GiB free when the decode graph is built — so the request cannot continue.
 
-Reverted (`46f3e27`); `build_provenance.py check` passes and the default path measures 1216.94 tok/s prefill / 46.14 decode / p50 20.84 ms with the full-fit gate.
+Reverted (`c9596ab`); `build_provenance.py check` passes and the default path measures 1216.94 tok/s prefill / 46.14 decode / p50 20.84 ms with the full-fit gate.
 
 This is the fourth distinct prefill-overlap mechanism to fail, each for a different reason: scheduler copy counts (VRAM), layer-range chunking (logits change), cpy-node ring (NaN), callback ring (throughput collapse + VRAM). The common cause is that ggml's scheduler owns the copy buffer allocation and the stream assignment, and every bypass either gives up the pipeline, adds memory, or loses the copy.
 
@@ -627,7 +627,7 @@ baseline:  prefill 1216.94  decode 46.14
 INT8 KV :  prefill 1215.15  decode 46.10   (p50 20.83 ms)
 ```
 
-No change, so ggml's q8_0 flash-attention **dequantizes inside the kernel and still runs MMA in F16**; it saves KV bytes (16 MB per layer here, negligible versus the 489 MB mask) but does not use int8 tensor cores. Speedy's `i8v3` kernel does integer dot products, which is where its 5.5x comes from. Matching it needs a custom INT8 attention kernel, not a KV type change. Reverted (`a202ea9`).
+No change, so ggml's q8_0 flash-attention **dequantizes inside the kernel and still runs MMA in F16**; it saves KV bytes (16 MB per layer here, negligible versus the 489 MB mask) but does not use int8 tensor cores. Speedy's `i8v3` kernel does integer dot products, which is where its 5.5x comes from. Matching it needs a custom INT8 attention kernel, not a KV type change. Reverted (`49979ea`).
 
 This closes the last cheap prefill lever: overlap (4 mechanisms), KV type, and dense-weight narrowing are all measured and none moves the number. What remains is kernel authoring: an INT8 attention kernel and a large-batch routed-MoE GEMM, which are separate multi-session projects.
 
@@ -800,11 +800,11 @@ That is ~150 lines in `ggml-backend.cpp` with no engine changes, and it is the o
 
 ## Prefill expert ring landed: 1,211.92 -> 1,423.61 tok/s (+17.5%), decode unchanged, logits identical (2026-11-11)
 
-The ring is now implemented inside the scheduler (`patches/ggml/0021-ggml-sched-prefill-expert-ring.patch`, commit `37acf73`) and enabled with `GGML_SCHED_RING_COPIES=1`.
+The ring is now implemented inside the scheduler (`patches/ggml/0021-ggml-sched-prefill-expert-ring.patch`, commit `04f771e`) and enabled with `GGML_SCHED_RING_COPIES=1`.
 
 How it works: in `ggml_backend_sched_copy_input`, a host expert weight (`ne[2] > 1`, contiguous) is staged into a two-slot per-type device ring at slot `k%2` on a dedicated backend stream; the split's graph nodes that read the scheduler's copy buffer are repointed at the slot; the split backend waits on the copy event; and the reverse hazard waits on the event recorded at the previous copy, which marks completion of the compute that last read that slot. A `ggml_backend_sched_ring_release` hook (exported) frees the ring after prefill so the decode admission keeps its full expert budget, and the engine disables CUDA graphs for the prefill graph only (the rewrite is per execution; decode keeps capture).
 
-Measured on the clean tree (`source=37acf73`, `dirty=False`, `PASS` provenance):
+Measured on the clean tree (`source=04f771e`, `dirty=False`, `PASS` provenance):
 
 | workload | before | ring | delta |
 |---|---:|---:|---:|
@@ -857,7 +857,7 @@ Measured on the clean tree (`dirty=False`, provenance PASS), with the ring also 
 
 Against Speedy: prefill 2,142.28 / 1,632.80 = **1.31x** (was 1.77x at session start), decode 1.34x.
 
-Commit `466b9bd`; the change is `attn_kv_pad` in `FullGraph`, set from the mask builder and applied in `build_full_attention` with `ggml_pad` on dim 2.
+Commit `718c479`; the change is `attn_kv_pad` in `FullGraph`, set from the mask builder and applied in `build_full_attention` with `ggml_pad` on dim 2.
 
 ## Correction: the fused top-k reduction is already running (2026-11-11)
 
@@ -906,7 +906,7 @@ Checked the other families' attention builders before porting the padding. Both 
   ```
   with the extra keys appended as zeros (`dsv41_graph_attention_padding`) and masked.
 
-So the 256-alignment padding is not a Qwen discovery that might transfer — it is an existing optimisation in GLM and DeepSeek that **Qwen was missing**. The change inside this session (`attn_kv_pad`, commit `466b9bd`) brings Qwen into line with the other two families, and is bit-exact for the same reason their implementations are: the padded columns are `-inf`/zero and contribute nothing.
+So the 256-alignment padding is not a Qwen discovery that might transfer — it is an existing optimisation in GLM and DeepSeek that **Qwen was missing**. The change inside this session (`attn_kv_pad`, commit `718c479`) brings Qwen into line with the other two families, and is bit-exact for the same reason their implementations are: the padded columns are `-inf`/zero and contribute nothing.
 
 That resolves the applicability question for this optimisation without a GLM/DeepSeek run: there is nothing to port. What remains unmeasured for the clause is the *ring*, which is a scheduler host->device copy optimisation — GLM's prefill uses its own offload pool rather than scheduler host-weight copies, and DeepSeek has no persistent decode copy path, so the ring genuinely does not apply there.
 

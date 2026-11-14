@@ -92,7 +92,7 @@ tokens 21-99 `FULL-DECODE-TIME`. Box load 12-14 from other jobs during the runs 
 **Model file:** `/data/sdb/qwen38-q2_0exps/qwen38-q2_0exps-0000{1,2,3}-of-00003.gguf` (62.56 GiB): UD-Q2_0 with every routed
 expert requantised to Q2_0 (recipe `docs/handoff/qwen-q2_0-expert-requant.md`). MTP draft
 `mtp-Qwen3.8-Flash-Next-shared-Q4_K_M.gguf` (1.9 GB), k = 2, scoring Speedy's 106,299-id `draft_vocab.bin`.
-**GPU:** one RTX 3090 (`CUDA_VISIBLE_DEVICES=0`); Xeon W-2235, 10 OpenMP threads. **Source:** `qwen-launch-hiding` `6d309d6`
+**GPU:** one RTX 3090 (`CUDA_VISIBLE_DEVICES=0`); Xeon W-2235, 10 OpenMP threads. **Source:** `qwen-launch-hiding` `f1d7d64`
 (provenance PASS `dirty=False`), ggml `8baabd53b` + `patches/ggml` 0001-0020 + `patches/ggml-host-node` 0001-0004 built by
 `scripts/build_ggml.sh`, CUDA 13.4, driver 615.78.08. **Configs:** `configs/bench/qwen38-flash-q2_0exps-{plain,mtp}.toml`.
 **Prompt:** `bench/prompts/long_context/p16k_s1.txt` (15,639 tokens). `zeromoe bench`, 1 warmup rep. `--full-fit` gate PASS.

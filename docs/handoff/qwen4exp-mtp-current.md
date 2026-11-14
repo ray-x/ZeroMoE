@@ -1,6 +1,6 @@
 # Qwen4Exp MTP shared handoff
 
-> **2026-11-14 (newest, `qwen-launch-hiding` `6d309d6`, ready for merge).** Q2_0-expert artefact, one RTX 3090, 16K prompt:
+> **2026-11-14 (newest, `qwen-launch-hiding` `f1d7d64`, ready for merge).** Q2_0-expert artefact, one RTX 3090, 16K prompt:
 > plain 60.7 tok/s, MTP 72.99 (64 tokens) / 81.76 (400 tokens), prefill 2,013-2,046; recipe in `docs/models/qwen38-flash.md`, numbers in
 > `configs/bench/perf-baselines.md`, every experiment with its result and how to repeat it in
 > `docs/experiments/qwen38-mtp-decode-experiments.md`. The experiment switches named in older notes are removed and the
@@ -8,7 +8,7 @@
 
 **2026-11-11.** The MTP verify window was not using the early-ready
 lane; enabling it plus a right-sized draft reserve moved 16K decode from 48.49
-to **55.78 tok/s** (3 reps) at `423c8a4`. The historical v0.0.1 "83 tok/s"
+to **55.78 tok/s** (3 reps) at `9697c25`. The historical v0.0.1 "83 tok/s"
 figure does not reproduce here (same source, same ggml: 49.43 tok/s). See
 `docs/handoff/qwen-mtp-window-lane-2026-11-11.md`.
 
@@ -53,7 +53,7 @@ claim). Results:
 
 So the largest hot set this card actually admits for v0.0.1 is ~11,000 and the
 best MTP rate is **57.42 tok/s**, 1.45x below the recorded 83.0. The two failure
-modes are exactly the bug that `c60358f` later fixed by reserving the draft
+modes are exactly the bug that `4b619ec` later fixed by reserving the draft
 budget in the planner, which is also why today's build cannot hold more than
 ~10,460 experts at 16K.
 
@@ -1411,9 +1411,9 @@ The earlier 51.796938% route agreement was a CUDA-vs-CPU comparison, so it is no
 
 ### F16 decode KV cache (2026-11-10)
 
-Source owner `/home/ray/Projects/ZeroMoE/.worktrees/qwen-launch-hiding`, branch `qwen-launch-hiding`, commit `1aaa802`; GGML base `8baabd53b77d1c48c6ef8d3b620436292f3f6231`. Each run directory holds its own `zeromoe.build-info.json`.
+Source owner `/home/ray/Projects/ZeroMoE/.worktrees/qwen-launch-hiding`, branch `qwen-launch-hiding`, commit `cc0f094`; GGML base `8baabd53b77d1c48c6ef8d3b620436292f3f6231`. Each run directory holds its own `zeromoe.build-info.json`.
 
-The decode graph stored K/V in F32 and cast the whole capacity to F16 on every token (flash-attention consumes F16). It now allocates the two planes as F16 (`650d195`) and drops the cast; host readback and the chunked-prefill upload convert at the boundary. `ZEROMOE_QWEN4EXP_DECODE_KV_F32=1` restores the F32 cache for A/B runs.
+The decode graph stored K/V in F32 and cast the whole capacity to F16 on every token (flash-attention consumes F16). It now allocates the two planes as F16 (`9584e2b`) and drops the cast; host readback and the chunked-prefill upload convert at the boundary. `ZEROMOE_QWEN4EXP_DECODE_KV_F32=1` restores the F32 cache for A/B runs.
 
 Locally measured, 3 reps + warmup, clean tree, `--full-fit` gate and `build_provenance.py check` PASS:
 

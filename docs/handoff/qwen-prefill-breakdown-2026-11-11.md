@@ -1,4 +1,4 @@
-# Qwen3.8-Flash-Next prefill breakdown (2026-11-11, HEAD d1eadc0)
+# Qwen3.8-Flash-Next prefill breakdown (2026-11-11, HEAD 4a1375e)
 
 Measured state after the ring one-split-lookahead change. 16K context,
 15,639-token prompt, RTX 3090, ring + fused-HC prefill. Same-box Speedy
@@ -88,7 +88,7 @@ So the 1.20 s sits in the non-GEMM kernels, in measured order:
    would take the rest.
 6. `state_cache_get` 0.29 s — KV F32 D2H into the pageable host cache.
 
-## What changed at d1eadc0
+## What changed at 4a1375e
 
 `patches/ggml/0021-ggml-sched-prefill-expert-ring.patch`:
 - the ring stages split N+1's host expert weights while split N computes; the

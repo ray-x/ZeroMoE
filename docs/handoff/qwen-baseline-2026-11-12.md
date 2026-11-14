@@ -1,6 +1,6 @@
 # Qwen3.8-Flash-Next current baseline (2026-11-12)
 
-> **2026-11-14 (newest, `qwen-launch-hiding` `6d309d6`, ready for merge).** Q2_0-expert artefact, one RTX 3090, 16K prompt:
+> **2026-11-14 (newest, `qwen-launch-hiding` `f1d7d64`, ready for merge).** Q2_0-expert artefact, one RTX 3090, 16K prompt:
 > plain 60.7 tok/s, MTP 72.99 (64 tokens) / 81.76 (400 tokens), prefill 2,013-2,046; recipe in `docs/models/qwen38-flash.md`, numbers in
 > `configs/bench/perf-baselines.md`, every experiment with its result and how to repeat it in
 > `docs/experiments/qwen38-mtp-decode-experiments.md`. The experiment switches named in older notes are removed and the
@@ -29,7 +29,7 @@ other change is needed.
 
 ## 2. Code state
 
-- ZeroMoE: `acde95f` (this worktree `qwen-launch-hiding`), clean.
+- ZeroMoE: `d35dc37` (this worktree `qwen-launch-hiding`), clean.
 - ggml: base `8baabd53b77d1c48c6ef8d3b620436292f3f6231` + `patches/ggml` 0001-0020 + `patches/ggml-host-node`
   0001-0004, built with `scripts/build_ggml.sh`. The series was consolidated before merge (2026-11-14); older
   sections of this record use the previous numbers: old 0019 (F32-precision cuBLAS) + 0020 (quantized-to-F32 copy)
@@ -240,7 +240,7 @@ all window columns, to fetch the KV once instead of once per column) regressed t
 40.06 tok/s and was reverted; the shipped single-column kernel (0.28 ms/layer)
 remains. Current verified state after the revert: 16K MTP 63.63 tok/s.
 
-## 11. Final verified matrix (2026-11-12, commit 1ca53d3 + patch 0022)
+## 11. Final verified matrix (2026-11-12, commit 73fb1fb + patch 0022)
 
 Applied ggml tree byte-identical to the committed patch; provenance PASS
 `dirty=False`; `--full-fit` PASS.
@@ -295,7 +295,7 @@ this workload's cycle), which is a redesign rather than a tuning change.
 ## 13. GPU-side cold-expert assist measured: regression, not a config flip
 
 The repo already has a cold-expert GPU assist (`qwen4exp_cold_gpu_assist_slots`,
-added in `7490596`), which is exactly the "stream cold experts to the GPU" idea in
+added in `3f5e1ff`), which is exactly the "stream cold experts to the GPU" idea in
 miniature. Benchmarked against the CPU lane at 16K, 3 reps + warmup, K=11,000:
 
 | plain decode 16K | slots | decode |
@@ -358,7 +358,7 @@ there is nothing to hide the cold work behind. The remaining 16K gap is therefor
 not an overlap bug; it is the amount of work in the round.
 
 State after the experiment: no stray processes, GPUs idle, tree clean, provenance
-PASS `dirty=False` at `646ea66`; the hang config lives only under
+PASS `dirty=False` at `fef0240`; the hang config lives only under
 `build_mtp_results/2026-11-12-cold-assist/` and is not committed.
 
 ## 15. Why Speedy's overlap works and ours did not: theirs is a deferred residual
@@ -640,7 +640,7 @@ Result: **aborts** (`ggml_abort`, "early-CPU pregate accepted but the lane did n
 run"). So the gate is part of the lane protocol - the scheduler's abort path
 requires the gated handshake - and cannot simply be dropped.
 
-Reverted; verified state unchanged (`1f49730`, provenance PASS `dirty=False`).
+Reverted; verified state unchanged (`5487cea`, provenance PASS `dirty=False`).
 
 The correct fix is narrower: keep the handshake but move the producer-side wait
 from *before the split* to *before only the nodes that consume the cold result*,
@@ -684,7 +684,7 @@ Result: **abort** again (no GGML_ASSERT line reaches the log; the failure is in
 `ggml_abort` from the scheduler, i.e. the lane/handshake state machine rejects the
 reordering). Both edits (engine hook and ggml-backend.cpp) were reverted; the ggml
 tree is byte-identical to patch 0022's state again, tree clean, provenance PASS
-`dirty=False` at `266fb44`.
+`dirty=False` at `e8c7be5`.
 
 Conclusion: the launch-ahead handshake is not reorderable without understanding the
 lane's `early_cpu` state machine (`ggml_backend_sched_early_cpu` return-value
@@ -720,7 +720,7 @@ which half of the handshake needs the change. That is a debugging session on the
 core dump, and it is the correct entry point for the scheduler work.
 
 State: tree clean, ggml byte-identical to patch 0022, provenance PASS `dirty=False`
-at `8a8cf12`; scorecard unchanged (3 of 4 cells inside the 5% band).
+at `f52c3bd`; scorecard unchanged (3 of 4 cells inside the 5% band).
 
 ## 26. The abort is instrumented and identified: a routing-weights data hazard
 
@@ -757,11 +757,11 @@ That is the real constraint on the launch-ahead, and it is a buffer-lifetime
 contract in the scheduler/allocator, not a matter of where the gate is placed.
 
 Everything was reverted: tree clean, ggml byte-identical to patch 0022, provenance
-PASS `dirty=False` at `136b2ea`.
+PASS `dirty=False` at `f674e14`.
 
 ## 27. Per-layer timeline (nsys) corrects §21 and §26; unprofiled prelaunch A/B
 
-Source `07eb0a6`, binary `_build_qkv_precision/zeromoe`, 16K MTP, `p16k_s1.txt`, RTX 3090.
+Source `0e3a885`, binary `_build_qkv_precision/zeromoe`, 16K MTP, `p16k_s1.txt`, RTX 3090.
 Run directory `build_mtp_results/2026-11-12-nsys-layer-timeline/` (nsys reports and sqlite
 exports deleted after analysis; bench JSON/logs kept).
 
@@ -805,7 +805,7 @@ Speedy defers CPU expert rows with routing weight < 0.1 by one layer during veri
 (`STRATA_VERIFY_DEFER_CPU`, `src/core/verify.cpp:945`, on by default). To size that lever
 here, a temporary (reverted) tally in `EarlyReadyLane::run` counted cold rows of verify
 calls (`n_tok > 1`) at 16K MTP: 5,424 lane calls, 29,015 cold rows, 21,695 unique cold
-experts, 3 reps (66.91 median; dirty exploratory build, source `07eb0a6`).
+experts, 3 reps (66.91 median; dirty exploratory build, source `0e3a885`).
 
 | routing weight below | cold rows | unique experts (all rows light) | share of cold weight mass |
 |---:|---:|---:|---:|
@@ -865,7 +865,7 @@ the benchmark's 64 tokens the static set has not drifted yet, so the same fix me
 Remaining gap to Speedy at equal miss rate: 37.4 ms/cycle vs its 17-18 ms, so the cold hit rate is no longer the
 difference; the rest is the per-layer serialisation of the cold lane and the 24 ms of non-cold work (§14).
 
-### 27.3 Final state of this investigation (2026-11-13, source 07eb0a6 + promotion fix, dirty build)
+### 27.3 Final state of this investigation (2026-11-13, source 0e3a885 + promotion fix, dirty build)
 
 16K MTP, `configs/bench/qwen38-flash-q2_0exps-mtp.toml`, `p16k_s1.txt`, RTX 3090.
 
@@ -1195,7 +1195,7 @@ about 50 per cycle (one per layer). Interleaved A/B, two rounds, acceptance iden
 The fused kernel may sum in a different order than the chained adds; teacher-forced hashes for the window path should be
 re-baselined if they are used as a gate.
 
-### 27.23 Kernel budget of a verify window after the changes above (nsys node tracing, 22 windows, source 5f86bd6)
+### 27.23 Kernel budget of a verify window after the changes above (nsys node tracing, 22 windows, source 3b2e37b)
 
 3,264 kernels and 18.0 ms of GPU busy time per window (window wall 45 ms under node tracing, which inflates launch cost):
 
@@ -1498,7 +1498,7 @@ Same 15,639-token prompt (`ids16k.txt`), 64 new tokens, GPU 0, Speedy `--spec 4 
 |---|---|---|---|---|---|---|
 | Speedy, deferral on (default) | 96.26 / 95.54 / 95.50 | 26 | 2.50 | 26.1 | 10.2 / 12.0 | 2.42 / 0.74 |
 | Speedy, deferral off | 73.18 / 74.94 / 74.57 | 33 | 1.97 | 26.5 | 12.1-12.3 / 10.5-11.2 | 2.20 / 0.65 |
-| ZeroMoE (this branch, k=2) | 72.18 (1 run; 73.23 over 5 at `6039349`) | 28 | 2.29 | 31.7 | - | - |
+| ZeroMoE (this branch, k=2) | 72.18 (1 run; 73.23 over 5 at `724b335`) | 28 | 2.29 | 31.7 | - | - |
 
 - Turning the deferral off costs Speedy 22.5% (95.8 -> 74.2) while its cost per round barely moves (26.1 -> 26.5 ms). The loss is in
   tokens per round (2.50 -> 1.97): the deferred rows change the logits, so the text and the draft acceptance change, not the round cost.

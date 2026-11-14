@@ -9,7 +9,7 @@ outputs, every measurement and dead end) is in
 | item | value |
 |---|---|
 | source worktree | `/home/ray/Projects/ZeroMoE/.worktrees/qwen-launch-hiding` (branch `qwen-launch-hiding`) |
-| HEAD | `2fb33c6` — clean (`dirty=False`), provenance PASS |
+| HEAD | `d3273eb` — clean (`dirty=False`), provenance PASS |
 | build tree | `/home/ray/Projects/ZeroMoE/.worktrees/_build_qkv_precision` (binary `zeromoe`) |
 | ggml tree | `/home/ray/Projects/ZeroMoE/.worktrees/_ggml_qkv_precision/ggml-src`, build `.../ggml-build` |
 | binary sha | `1dbb00ee9b2be765...`, `ggml_base=8baabd53b77d1c48...` |
@@ -38,11 +38,11 @@ closed on prefill from 1.77x to 1.24x; decode improved only via the F16 KV chang
 
 | change | commit | effect |
 |---|---|---|
-| F16 decode KV cache | `650d195` | decode 41.53 -> 46.08 |
-| Expert ring in the ggml scheduler (`patches/ggml/0021-...patch`) | `37acf73` | prefill 1,211.92 -> 1,423.61 (+17.5%) |
-| Attention K/V + mask padded to a 256 multiple | `466b9bd` | 1,423.61 -> 1,632.80 (+14.7%) |
-| Fused hyper-connection chain in prefill | `a65dac1` | 1,632.80 -> 1,727.28 (+5.7%) |
-| Layer timing can run without the early-ready lane | `2db441d` | unblocks per-node attribution |
+| F16 decode KV cache | `9584e2b` | decode 41.53 -> 46.08 |
+| Expert ring in the ggml scheduler (`patches/ggml/0021-...patch`) | `04f771e` | prefill 1,211.92 -> 1,423.61 (+17.5%) |
+| Attention K/V + mask padded to a 256 multiple | `718c479` | 1,423.61 -> 1,632.80 (+14.7%) |
+| Fused hyper-connection chain in prefill | `5441f6b` | 1,632.80 -> 1,727.28 (+5.7%) |
+| Layer timing can run without the early-ready lane | `edc8e49` | unblocks per-node attribution |
 
 Two of these are **opt-in env flags**, not defaults:
 

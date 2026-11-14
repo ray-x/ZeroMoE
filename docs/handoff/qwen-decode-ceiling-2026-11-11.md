@@ -1,4 +1,4 @@
-# Qwen decode: measured ceiling (2026-11-11, HEAD fbc0db3)
+# Qwen decode: measured ceiling (2026-11-11, HEAD a1e8a07)
 
 Prefill target met; decode target not met. This records the concrete ceiling
 with the evidence behind it, so the next session does not re-run dead ends.
@@ -11,7 +11,7 @@ with the evidence behind it, so the next session does not re-run dead ends.
 | 16K decode (plain) | > 60 | **48.37** (p50 19.72 ms) | not met, 24% short |
 | 16K decode (MTP) | > 60 | **48.49** (k=2, 3 reps) | not met |
 
-All at `fbc0db3`, teacher-forced 64/64 hashes (step0 `0x29fa2818f67dee5b`),
+All at `a1e8a07`, teacher-forced 64/64 hashes (step0 `0x29fa2818f67dee5b`),
 `--full-fit` PASS, provenance PASS `dirty=False`.
 
 ## MTP draft-length sweep (shared checkpoint, prompt_window=256)

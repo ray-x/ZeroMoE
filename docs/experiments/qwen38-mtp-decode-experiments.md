@@ -66,11 +66,11 @@ Verdict: **adopted** (in the code), **rejected** (measured, reverted), **kept of
 |---|---|---|---|
 | Requantise routed experts IQ2_S/IQ2_XXS to Q2_0 | 16K plain 47.8 -> 59.7, MTP 58.3 -> 72.3, prefill back above 2,000 | adopted (model artefact) | The CPU cold dot speed decides decode; the type with the fastest CPU kernel wins, not the smallest |
 | VNNI IQ2_S dot kernel | 40.9 vs 39.3 GMAC/s (+4%) | rejected | The 1024-entry grid expansion, not the MAC, bounds IQ2_S |
-| Expert promotion in the MTP window (it was silently off: the id tap was 1-D layer-major, the reader expected 2-D) | Enabled; part of every later number | adopted (`5a04ed4`) | Check the log for `promoting: 48 layers`, not `unavailable for this graph` |
+| Expert promotion in the MTP window (it was silently off: the id tap was 1-D layer-major, the reader expected 2-D) | Enabled; part of every later number | adopted (`348d54d`) | Check the log for `promoting: 48 layers`, not `unavailable for this graph` |
 | Promotion cap / burst / min_misses sweep, same text (§27.27) | Default 12 / 20 / 2 at the knee; more promotion lowers cold experts to 2.6 but saves < 1% at 400 and costs 1-3% at 64 | rejected (default kept) | The earlier free-running "cap 4 is +7%" was text noise |
 | Batch the promotion step every N steps (§27.28) | N = 2/4/8: +3% to +11% per cycle | rejected | Each extra cold expert costs more than the bookkeeping saved |
 | Promotion step on a helper thread (§27.21) | No change (67.99 vs 67.66) | rejected | The cycle does not wait on the step the way NVTX suggests |
-| Async route-table uploads (§27.16) | promo step 2.67 -> 1.57 ms, +2-3% at 64 tokens | adopted (`2fa168f`) | |
+| Async route-table uploads (§27.16) | promo step 2.67 -> 1.57 ms, +2-3% at 64 tokens | adopted (`e1a33a0`) | |
 | Decode reserve trim 800 MiB (`graph_decode_reserve_trim_mib`, §27.26) | About -3% ms per cycle at 64 tokens, -1-2% at 400 | adopted (bench config) | About 1.5 GiB still idle at peak; going further risks OOM on other prompts |
 | Speedy's expert profile as the pin file | 64.5 vs 69.2 tok/s | rejected | Its ranking is for its own placement |
 | Hot-set size (global top-K) | 13,000-14,000 best; the planner clamps to what fits | tuned | Plain and MTP have different optima (MTP needs room for the draft) |
@@ -95,7 +95,7 @@ Verdict: **adopted** (in the code), **rejected** (measured, reverted), **kept of
 | Window attention also for n_q = 1 | 49.09 vs 60.36 | rejected | ggml's S = 1 path is better |
 | Vectorised loads in the window attention kernel (§27.7) | No gain | rejected | |
 | int8 (Q8_0) K/V for prefill attention | 37.75 tok/s; logits change | rejected | Even free attention would leave the 16K cell at 88% of Speedy |
-| Expert-sum fusion in the window (multiply by `scale_bias(w, 0, 1)` so ggml's `moe_weighted_reduction` matches, §27.22) | Kernels per cycle 3,782 -> 3,429; +1.2% at 64, +2.5% at 400 | adopted (`5f86bd6`) | Summation order may differ: re-baseline window hashes |
+| Expert-sum fusion in the window (multiply by `scale_bias(w, 0, 1)` so ggml's `moe_weighted_reduction` matches, §27.22) | Kernels per cycle 3,782 -> 3,429; +1.2% at 64, +2.5% at 400 | adopted (`3b2e37b`) | Summation order may differ: re-baseline window hashes |
 | Fused q/k/v mat-vec for full-attention layers | 0% | rejected (code removed) | Launches are not the bound at this layer count |
 | Fused hyper-connection op in prefill | Prefill +5.7%, bit-exact | adopted (default) | |
 | `GGML_CUDA_GRAPH_OPT=1`, host-node parallel gate | No effect | rejected | |
@@ -110,8 +110,8 @@ Verdict: **adopted** (in the code), **rejected** (measured, reverted), **kept of
 | Experiment | Result | Verdict | Expect if repeated |
 |---|---|---|---|
 | Draft length k = 1 / 2 / 3, same text | 76.1 / 90.0 / 88.4 tok/s at 400 tokens | k = 2 kept | A third guess buys about half a token for 6.5 ms |
-| F16 draft KV (§27.19) | Two full-cache casts per draft step removed; bit-identical; +1-3% | adopted (`591efe5`) | |
-| Pinned draft logits, integer finite check (§27.20) | Draft step 1,454 -> 1,345 us; identical | adopted (`82c0202`) | An on-GPU argmax would save about 0.3 ms per cycle more (needs interface changes) |
+| F16 draft KV (§27.19) | Two full-cache casts per draft step removed; bit-identical; +1-3% | adopted (`f8e17fe`) | |
+| Pinned draft logits, integer finite check (§27.20) | Draft step 1,454 -> 1,345 us; identical | adopted (`df24eb5`) | An on-GPU argmax would save about 0.3 ms per cycle more (needs interface changes) |
 | Draft head scores a prefix of the vocabulary (§27.18) | Faster but acceptance collapses on code | rejected | |
 | Curated draft vocabulary (`graph_mtp_draft_vocab`, Speedy's 106,299-id list, §27.25) | +2-4%; acceptance unchanged on the suite | adopted (bench config) | Target verifies every token, so output cannot change |
 | Variable-width verify windows (1-4 tokens chosen by draft confidence, §27.33) | 77.77 -> 74.02 / 74.90 tok/s | rejected | Narrowing loses tokens on cycles that would have accepted; the 4-token sibling graph needs about 1.9 GiB of hot set |

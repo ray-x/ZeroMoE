@@ -1,7 +1,7 @@
 # Qwen4Exp MTP: the verify window was not using the early-ready lane
 
-2026-11-11. Source `qwen-launch-hiding`, commits `eea0dd5`, `a9af1f2`,
-`423c8a4`. Artifacts: `build_mtp_results/2026-11-11-bisect/`.
+2026-11-11. Source `qwen-launch-hiding`, commits `6d462f5`, `2bf4b04`,
+`9697c25`. Artifacts: `build_mtp_results/2026-11-11-bisect/`.
 
 ## Result
 
@@ -19,7 +19,7 @@ MTP 50.39 -> **54.78** (63.4 -> 58.3 ms/cycle), acceptance unchanged
 Gates on the 3-rep 16K MTP run: `[MOE-GRAPH-GATE] policy=required
 memory_plan=fits graph_decode_runs=97 layered_s1_forwards=0
 legacy_s1_expert_dispatches=0`; `tools/check_full_graph_moe_run.py --full-fit`
-PASS; `tools/build_provenance.py check` PASS `dirty=False` at `423c8a4`.
+PASS; `tools/build_provenance.py check` PASS `dirty=False` at `9697c25`.
 Teacher-forced plain-path A/B: 64/64 identical, step0 `0x29fa2818f67dee5b`.
 
 ## What was wrong
@@ -41,9 +41,9 @@ draft counters match the pre-change build exactly (145 cycles / 433 drafted /
 `[MOE-GRAPH-GATE]` also reported `graph_decode_runs=0` for MTP even though every
 window replays the decode graph, so the onboarding gate could not see the
 deploys that actually ran. Each successful window replay is now accounted like
-the S=1 path (`a9af1f2`).
+the S=1 path (`2bf4b04`).
 
-## Draft reserve: 3 GiB -> 2.5 GiB (`423c8a4`)
+## Draft reserve: 3 GiB -> 2.5 GiB (`9697c25`)
 
 The shared Q4_K_M draft loads 2,414,401,280 B of weights plus 2 MiB state and
 ~1.2 MiB workspace = 2.25 GiB, so the 3 GiB budget held 0.75 GiB that is never
@@ -88,18 +88,18 @@ limit and the only way to cut it is MORE HOT EXPERTS.
 
 | change | 16K MTP decode | why it failed |
 |---|---:|---|
-| auto-K reserve aligned to the planner (no 256 MiB safety, 32 MiB/slot workspace) | 54.76 | +269 hot experts but `[QWEN4EXP-PLAN] required=23.21 available=23.33` left 0.12 GiB free, and with no free VRAM **expert promotion cannot move experts** -- promotion is worth +2.2% here (on 55.78 vs off 54.58), so the static gain lost more than it won. Reverted (`9376600`). |
+| auto-K reserve aligned to the planner (no 256 MiB safety, 32 MiB/slot workspace) | 54.76 | +269 hot experts but `[QWEN4EXP-PLAN] required=23.21 available=23.33` left 0.12 GiB free, and with no free VRAM **expert promotion cannot move experts** -- promotion is worth +2.2% here (on 55.78 vs off 54.58), so the static gain lost more than it won. Reverted (`adbfc46`). |
 | `qwen4exp_option_b_global_top_k = 10000` | 52.69 | non-monotonic: k=10,729 -> 54.76, k=10,460 -> 55.78, k=10,000 -> 52.69, k=9,200 -> 55.31. The auto-K clamp at 10,460 is already the best point. |
 | `expert_promotion = "off"` | 54.58 | promotion is a real +2% at this workload even at 64 generated tokens. |
 
 ## The bisect is not viable (measured, not assumed)
 
-`ea2b200 -> 271fee4` at a pinned 9,000-expert hot set was launched with an
+`ea2b200 -> fe66ec5` at a pinned 9,000-expert hot set was launched with an
 era-aware promotion key. Both mid-range candidates (`5674aa3`, `8ee02f9`)
 measure **157 ms/cycle (19.8 tok/s)** because at those revisions the early-ready
 lane is not instantiated at all for this model (0 `[OPTION-B-EARLY-READY]`
 lines; the mixed-quant Q2_0/Q8_0 cold path only became lane-eligible in
-`c52d777`). That is a 2.5x swing that swamps the 17% signal, and it is
+`4ad21da`). That is a 2.5x swing that swamps the 17% signal, and it is
 non-monotonic across the range, so bisect cannot converge on the 4.3 ms/cycle.
 The v0.0.1-vs-HEAD comparison itself is sound (both endpoint runs show the 48
 lane lines), but locating it needs a hand-rolled, per-commit-patched sweep, not
@@ -140,7 +140,7 @@ GiB budget=13.34 GiB available=18.07 GiB`: the graph-build-time budget is
 1.4 GiB smaller than the startup plan assumed (the post-prefill free figure is
 18.07 GiB, not ~19.5), so 900 of the planned experts are evicted.
 
-Raising the budget back (0d004e8, reserve aligned to the planner) made decode
+Raising the budget back (8309965, reserve aligned to the planner) made decode
 **slower** (54.76 vs 56.16) despite +269 resident experts, because promotion
 needs free VRAM to move experts and that change left 0.12 GiB. `graph_alloc_floor_mib`
 768/512 does not move this budget at all (13.34 GiB unchanged; it only bounds
@@ -190,13 +190,13 @@ IQ2_S kernel is exactly the size of the remaining gap.
 
 An earlier note blamed the 12-thread decode setting for breaking teacher-forced
 parity. That was wrong: reverted in isolation, 12 decode threads give **64/64
-identical** hashes (step0 `0x29fa2818f67dee5b`, `db83985`) because the fused
+identical** hashes (step0 `0x29fa2818f67dee5b`, `4e0f300`) because the fused
 cold op writes disjoint per-(expert, row-block) outputs. The actual parity
 breaker was the reserve trim/decode-plan change: moving an expert between the
 hot (GPU) and cold (CPU) branches changes the `hot + cold` summation order, so
 any hot-set/plan change requires re-baselining the reference hashes.
 
-## Verified state after this round (`db83985`)
+## Verified state after this round (`4e0f300`)
 
 | 16K, 3 reps + warmup | value |
 |---|---:|
@@ -248,7 +248,7 @@ the LUT-bound paths (IQ2_S ~43 GMAC/s) instead of the patched VNNI Q2_0 kernel
 (70 GMAC/s).
 
 16K, 15,639-token prompt, 64 generated, 3 reps + warmup, same binary
-(`bcd8440`, provenance PASS `dirty=False`), only `model_path` differing:
+(`a7d31a9`, provenance PASS `dirty=False`), only `model_path` differing:
 
 | | UD-Q2_0 (IQ2_S experts) | requantised Q2_0 experts | delta |
 |---|---:|---:|---:|
@@ -272,7 +272,7 @@ decode **59.73** (bar 60, 0.5% short), MTP **72.31** (bar 100, 28% short).
 
 ## Final numbers on the Q2_0-expert artifact (2026-11-12)
 
-16K, 15,639-token prompt, 64 generated, warmup 1, binary `bcd8440`
+16K, 15,639-token prompt, 64 generated, warmup 1, binary `a7d31a9`
 (provenance PASS `dirty=False`), `model_path = /data/sdb/qwen38-q2_0exps`:
 
 | | 3 reps | 5 reps | bar |
@@ -406,13 +406,13 @@ The integrated kernel lives in the isolated ggml tree
 `patch_manifest_sha256` disagree with the binary and fails provenance, so the
 patch must land together with a rebuild of the shared ggml.
 
-## Patch 0022 landed and verified (`c82b9a2`)
+## Patch 0022 landed and verified (`1bb4fff`)
 
 `patches/ggml/0022-ggml-cuda-gqa-window-flash-attn.patch` adds the GQA-aware
 split-KV window attention and dispatches it from `ggml_cuda_flash_attn_ext`
 (default on, `ZM_FA_WINDOW_OFF=1` disables it for A/B). The shared prebuilt ggml
 was rebuilt so `patch_manifest_sha256` matches the binary: provenance **PASS
-`dirty=False`** at `c82b9a2`.
+`dirty=False`** at `1bb4fff`.
 
 Gate check on the new artefact: the S=1 teacher-forced reference is **unchanged**
 - 64/64 identical, step0 `0x62fed2738a43c623` - so the `n_q > 1` restriction does

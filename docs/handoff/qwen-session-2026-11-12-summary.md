@@ -1,12 +1,12 @@
 # Qwen3.8-Flash-Next: session handoff (2026-11-11 / 11-12)
 
-> **2026-11-14 (newest, `qwen-launch-hiding` `6d309d6`, ready for merge).** Q2_0-expert artefact, one RTX 3090, 16K prompt:
+> **2026-11-14 (newest, `qwen-launch-hiding` `f1d7d64`, ready for merge).** Q2_0-expert artefact, one RTX 3090, 16K prompt:
 > plain 60.7 tok/s, MTP 72.99 (64 tokens) / 81.76 (400 tokens), prefill 2,013-2,046; recipe in `docs/models/qwen38-flash.md`, numbers in
 > `configs/bench/perf-baselines.md`, every experiment with its result and how to repeat it in
 > `docs/experiments/qwen38-mtp-decode-experiments.md`. The experiment switches named in older notes are removed and the
 > branch's ggml patches are consolidated (0019, 0020, host-node/0004).
 
-> **Update 2026-11-13 (source `6039349`, provenance PASS `dirty=False`).** 16K MTP, `p16k_s1`, `configs/bench/qwen38-flash-q2_0exps-mtp.toml`:
+> **Update 2026-11-13 (source `724b335`, provenance PASS `dirty=False`).** 16K MTP, `p16k_s1`, `configs/bench/qwen38-flash-q2_0exps-mtp.toml`:
 > 64 tokens **73.23 tok/s** (5 reps, 70.75-73.96; was 67.13) = 79% of Speedy's 93.23; 400 tokens **81.89** (3 reps, 81.70-82.27) = 88%.
 > **Free-running tok/s moves about +-5% with the generated text alone**: anything that shifts numerics (hot-set size, kernels) changes the
 > greedy continuation and the draft acceptance (tokens per cycle 2.46..2.86 across configurations, e.g. 83.96 at 400 tokens with the
@@ -81,16 +81,16 @@ Recipe (reproducible, nothing of the original modified):
 
 | commit | change | measured effect |
 |---|---|---|
-| `eea0dd5` | MTP verify window uses the early-ready lane (was gated to S==1) | MTP 48.49 -> 52.33 (+8.7%) |
-| `a9af1f2` | window replays counted as graph decode runs (gate line) | `--full-fit` PASS for MTP |
-| `423c8a4` | draft reserve sized from the measured footprint (3 -> 2.5 GiB) | +3.3% |
-| `db83985` | decode graphs take every logical thread, prefill keeps `omp_max_threads` | +3.8% decode, prefill unchanged |
-| `c82b9a2` | **ggml patch 0022**: GQA split-KV window attention (n_q 2-4, hd 256, GQA 12:1) | 0.28 vs 0.71 ms/layer; +8.3% MTP |
-| `1eccb3e` | committed requant recipe + bench configs + type-list generator | reproducible win |
-| `f504857`..`a3705a6` | docs/measurement records (see §5) | - |
+| `6d462f5` | MTP verify window uses the early-ready lane (was gated to S==1) | MTP 48.49 -> 52.33 (+8.7%) |
+| `2bf4b04` | window replays counted as graph decode runs (gate line) | `--full-fit` PASS for MTP |
+| `9697c25` | draft reserve sized from the measured footprint (3 -> 2.5 GiB) | +3.3% |
+| `4e0f300` | decode graphs take every logical thread, prefill keeps `omp_max_threads` | +3.8% decode, prefill unchanged |
+| `1bb4fff` | **ggml patch 0022**: GQA split-KV window attention (n_q 2-4, hd 256, GQA 12:1) | 0.28 vs 0.71 ms/layer; +8.3% MTP |
+| `11a324c` | committed requant recipe + bench configs + type-list generator | reproducible win |
+| `445fc5f`..`c347e0f` | docs/measurement records (see §5) | - |
 
 Also landed and then **reverted after measurement** (all recorded with numbers):
-reserve trims that broke teacher-forced parity (`0d004e8`/`9376600`), and two
+reserve trims that broke teacher-forced parity (`8309965`/`adbfc46`), and two
 launch-ahead reorderings (§5).
 
 ## 4. Why 16K MTP is the only cell outside 5%

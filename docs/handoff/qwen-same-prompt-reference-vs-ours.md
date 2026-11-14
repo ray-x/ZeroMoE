@@ -9,7 +9,7 @@
 |---|---|---:|---:|---:|
 | Speedy (`--spec 2`, no `--mtp`) | plain | **69.65** | 1.10 | 10.4% |
 | Speedy (`--mtp .../mtp/rt`) | MTP | **93.49** | 1.70 | 69.1% |
-| ZeroMoE HEAD (fbc0db3) | plain | **52.38** | — | — |
+| ZeroMoE HEAD (a1e8a07) | plain | **52.38** | — | — |
 | ZeroMoE HEAD, k=3 window | MTP | **42.42** | 3.00 | 67.2% |
 | ZeroMoE HEAD, k=3 stepwise | MTP | **43.66** | — | — |
 | ZeroMoE v0.0.1 (`ea2b200`, 2026-10-28) | MTP | **83.0** | 3.43 | 79.3% |
@@ -32,9 +32,9 @@ emitted=463 batches=153 batch_tokens=611 draft_steps=565 restores=76`.
 
 The next step is a bisect of the verify window between `ea2b200` (v0.0.1,
 83 tok/s, 41 ms/cycle) and HEAD (71 ms/cycle). Candidate commits touching that
-path: `650d195` F16 decode KV, `75d9f3a` GDN snapshot lifetime,
-`7ab6f57`/`c60358f` decode admission + MTP draft-head reserve,
-`9136757` decode admission shrink + per-token step times.
+path: `9584e2b` F16 decode KV, `627a93a` GDN snapshot lifetime,
+`4622231`/`4b619ec` decode admission + MTP draft-head reserve,
+`18728cb` decode admission shrink + per-token step times.
 
 ## Corrected reading of the earlier "MTP ceiling"
 
@@ -84,10 +84,10 @@ So ~8 tok/s is configuration (hot set size + promotion + prompt window), and
 ### What a bisect now needs
 
 A build of `ea2b200`-equivalent code to confirm 41 ms/cycle reproduces on this
-box, then a bisect over the window/MoE path: `650d195` (F16 decode KV),
-`75d9f3a` (GDN snapshot lifetime), `7ab6f57`/`c60358f` (decode admission + MTP
-draft-head reserve), `9136757` (per-token step times), plus this session's
-`ef2b5e8` (GDN state copies expanded inline) which is the only session commit
+box, then a bisect over the window/MoE path: `9584e2b` (F16 decode KV),
+`627a93a` (GDN snapshot lifetime), `4622231`/`4b619ec` (decode admission + MTP
+draft-head reserve), `18728cb` (per-token step times), plus this session's
+`1db23c0` (GDN state copies expanded inline) which is the only session commit
 that touches decode-side node ordering. `restores` is 58-76 per run, so the
 checkpoint/rollback path is a co-suspect with the window MoE span.
 
@@ -96,10 +96,10 @@ checkpoint/rollback path is a co-suspect with the window MoE span.
 | step | change | MTP decode (palin, 463) | verdict |
 |---|---|---:|---|
 | baseline cfg, current HEAD | — | 50.39 | reference for the bisect |
-| `ef2b5e8` reverted | inline GDN state-copy expansion | **51.49** | NOT the regression (+1.1%, noise) |
+| `1db23c0` reverted | inline GDN state-copy expansion | **51.49** | NOT the regression (+1.1%, noise) |
 
-Next candidates, in cost order: `650d195` (F16 decode KV), `75d9f3a` (GDN
-snapshot lifetime), `9136757` (per-token step times), `7ab6f57`/`c60358f`
+Next candidates, in cost order: `9584e2b` (F16 decode KV), `627a93a` (GDN
+snapshot lifetime), `18728cb` (per-token step times), `4622231`/`4b619ec`
 (decode admission + MTP draft-head reserve).
 
 The key open question the numbers point at: the window's MoE span is ~47-54 ms
