@@ -209,7 +209,7 @@ index 7a6af5f..64225bf 100644
 +// Off by default; a ZeroMoE graph that wants the ring for its prefill expert
 +// copies enables it before computing.
 +static int g_zm_sched_ring_enabled = 0;
-+extern "C" void zeromoe_ggml_sched_set_ring_copies(int on) { g_zm_sched_ring_enabled = on; }
++extern "C" __attribute__((visibility("default"))) void zeromoe_ggml_sched_set_ring_copies(int on) { g_zm_sched_ring_enabled = on; }
 +
 +// returns true when the copy was handled by the ring
 +static bool ggml_backend_sched_copy_input_ring(ggml_backend_sched_t sched,
