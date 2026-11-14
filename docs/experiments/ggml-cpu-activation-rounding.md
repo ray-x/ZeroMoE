@@ -88,4 +88,4 @@ placement-invariant numerics, so it was rejected. End-to-end Ling decode with th
   (the diffs are relative to the llama.cpp repo root), build with CUDA for the GPU half. Use `ggml-cpu-act32-down-only-avx2.diff`
   for the benchmarked kernel.
 
-Numbers are from the session notes in `docs/handoff-2026-10-23-phase-cache.md`.
+Numbers are from the session notes in `~/Projects/ZeroMoE-handoff/handoff-2026-10-23-phase-cache.md`.

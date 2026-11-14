@@ -41,7 +41,7 @@ int env_device_expert_layers() {
   // 0 is the explicit "no whole-layer block" sentinel (the global-pool recipe
   // uses it).  Any enabled block needs at least two complete layers: one layer
   // cannot amortize the per-layer device arena and made the 5060 Ti decline the
-  // dense-arena path (docs/handoff-2026-10-03-option-b-global-pool.md).
+  // dense-arena path (~/Projects/ZeroMoE-handoff/handoff-2026-10-03-option-b-global-pool.md).
   if (n == 1) {
     static bool warned = false;
     if (!warned) {

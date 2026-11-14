@@ -3,7 +3,7 @@
 Qwen3.8-Flash-Next **Q2_0** (`/path/to/models/qwen3.8-flash-next/Q2_0`, verified with `gguf_tool verify`), RTX 3090 24 GiB (220 W power limit),
 Xeon W-2235, 10 CPU threads, single-GPU full-graph decode (`ZEROMOE_QWEN4EXP_FULL_GRAPH=1`, `..._DECODE=1`, `GRAPH_PRELOAD_LAYERS=0`),
 engine `../moestream-build-upstream-master/moestream` built from this tree. Decode speed = mean of `TOKEN-LOOP-DIAG iter_total`, steps >= 3.
-Related: `docs/handoff-2026-10-03-option-b-global-pool.md` (global pool and the teacher-forced numerics), `docs/runtime-settings.md`.
+Related: `~/Projects/ZeroMoE-handoff/handoff-2026-10-03-option-b-global-pool.md` (global pool and the teacher-forced numerics), `docs/runtime-settings.md`.
 
 ## 1. Design policy that drove this work
 

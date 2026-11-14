@@ -2,7 +2,7 @@
 
 What was tried to speed up Qwen 3.8 Flash decode (plain and MTP) on one RTX 3090, what each experiment measured, and
 what to expect if it is repeated. Read this before starting a similar experiment. The raw records, with every
-number and command, are `docs/handoff/qwen-baseline-2026-11-12.md` (section numbers below, "§27.15" etc.); the
+number and command, are `~/Projects/ZeroMoE-handoff/qwen-baseline-2026-11-12.md` (section numbers below, "§27.15" etc.); the
 current recipe and baseline are in `docs/models/qwen38-flash.md`.
 
 ## Setup the numbers refer to
@@ -10,7 +10,7 @@ current recipe and baseline are in `docs/models/qwen38-flash.md`.
 | | |
 |---|---|
 | Host | Xeon W-2235 (6 cores / 12 threads, AVX-512 VNNI), 8 x 16 GiB DDR4 at 2666 MT/s (60 GB/s measured read), RTX 3090 24 GiB (PCIe about 12 GB/s), Linux |
-| Model | `/data/sdb/qwen38-q2_0exps/` (62.56 GiB, 3 shards): Qwen3.8-Flash-Next UD-Q2_0 with the routed experts requantised to Q2_0 (`docs/handoff/qwen-q2_0-expert-requant.md`), 48 layers, 512 experts, top-10 |
+| Model | `/data/sdb/qwen38-q2_0exps/` (62.56 GiB, 3 shards): Qwen3.8-Flash-Next UD-Q2_0 with the routed experts requantised to Q2_0 (`docs/models/qwen38-flash-q2_0-expert-requant.md`), 48 layers, 512 experts, top-10 |
 | Draft | `mtp-Qwen3.8-Flash-Next-shared-Q4_K_M.gguf` (1.9 GB) scoring Speedy's 106,299-token draft vocabulary, k = 2 (3-token verify window) |
 | Configs | `configs/bench/qwen38-flash-q2_0exps-{plain,mtp}.toml` |
 | Prompts | `bench/prompts/long_context/p16k_s1.txt` (15,639 tokens, "16K"); `p_palin.txt` (29 tokens, "short") |

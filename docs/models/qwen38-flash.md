@@ -49,7 +49,7 @@ VRAM workspace.
 
 - **Model:** `/data/sdb/qwen38-q2_0exps/` (62.56 GiB, 3 shards): UD-Q2_0 with the routed experts requantised to Q2_0,
   because the cold experts run on the CPU and Q2_0 has the fastest CPU dot (VNNI, 70 GMAC/s against 43 for IQ2_S).
-  Rebuild recipe: `docs/handoff/qwen-q2_0-expert-requant.md` (`tools/make_expert_requant_types.py`).
+  Rebuild recipe: `docs/models/qwen38-flash-q2_0-expert-requant.md` (`tools/make_expert_requant_types.py`).
 - **Draft:** `mtp-Qwen3.8-Flash-Next-shared-Q4_K_M.gguf`, k = 2; `graph_mtp_draft_vocab` points at Speedy's
   `data/draft_vocab.bin` (remove the line where that file is absent; output does not depend on it).
 - **Configs:** `configs/bench/qwen38-flash-q2_0exps-plain.toml`, `configs/bench/qwen38-flash-q2_0exps-mtp.toml`

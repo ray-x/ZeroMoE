@@ -45,7 +45,7 @@ Per-block size: experts 3 x 802 MB, BF16 attention + shared expert ~140 MB. Tota
 
 Has: the DeepSeek-V4.1 graph blocks (HC pre/post/head, MLA attention, sqrt-softplus router, cache-backed MoE), MXFP4 GPU matvec
 (`launch_mxfp4_matmul`), BF16 matched-cuBLAS path, `ZEROMOE_TEACHER_FORCE_TOKEN_FILE`, a Qwen4Exp MTP pipeline for reference
-(`docs/handoff/qwen4exp-mtp-current.md`), GGUF split loader.
+(`~/Projects/ZeroMoE-handoff/qwen4exp-mtp-current.md`), GGUF split loader.
 Lacks: the `dflash` architecture adapter, target-hidden-state taps at layers 37-39, the draft graph (non-causal block attention over a
 128-position ring + the block), the Markov/confidence heads, and above all **multi-token verification with state rollback** in the
 DeepSeek target path.
