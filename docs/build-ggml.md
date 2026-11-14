@@ -19,6 +19,14 @@ directory that was deleted by accident, and how it was patched had not been writ
      when the worktree is merged back and removed.
 3. `scripts/build_with_ggml.sh <build-dir>` refuses a `GGML_PREBUILT` that sits inside *another* worktree.
 4. The way a ggml tree is patched must be a script or a document in this repo, never a one-off command.
+5. **Test a changed patch against clean upstream** with the build script's own rule (GNU `patch -p1 -F0`, whole
+   series in order). A hand-patched tree can carry edits the series lacks: host-node 0004 once relied on a
+   condition that existed only in a hand-edited tree and did not apply to upstream.
+6. **A hook the engine calls through a weak symbol must be exported.** ggml builds with hidden visibility, so a
+   plain `extern "C"` function in `ggml-backend.cpp` is not in the dynamic symbol table; the engine's weak
+   reference then resolves to null and the feature silently stays off (this happened to the prefill ring:
+   prefill -25%). Mark it `__attribute__((visibility("default")))` or `GGML_API` and check with
+   `nm -D --defined-only <lib> | grep <name>`.
 
 ## CUDA architecture selection
 
@@ -66,6 +74,11 @@ op-offloaded prefill sets it, effect unmeasured), 0011 (bridge-only variant of 0
 
 Verified: every `ggml_*`, `gguf_*` and `zeromoe_*` symbol the branch's binary imports is present in the
 patched sources.
+
+Branch additions after 0018 (consolidated 2026-11-14 so each file is patched once per directory): 0019 (ggml-cuda
+engine hooks: F32-precision quantized projections through cuBLAS, quantized-to-F32 copies, per-graph CUDA-graph
+toggle), 0020 (GQA split-KV flash attention for 2-4-token verify windows), host-node/0004 (scheduler: prefill
+expert-copy ring and the opt-in launch-ahead of the GPU split after an early CPU lane).
 
 ## Choosing a ggml source tree
 

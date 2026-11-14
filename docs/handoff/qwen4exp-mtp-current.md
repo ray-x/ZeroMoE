@@ -1,6 +1,12 @@
 # Qwen4Exp MTP shared handoff
 
-**2026-11-11 (newest).** The MTP verify window was not using the early-ready
+> **2026-11-14 (newest, `qwen-launch-hiding` `6d309d6`, ready for merge).** Q2_0-expert artefact, one RTX 3090, 16K prompt:
+> plain 60.7 tok/s, MTP 72.99 (64 tokens) / 81.76 (400 tokens), prefill 2,013-2,046; recipe in `docs/models/qwen38-flash.md`, numbers in
+> `configs/bench/perf-baselines.md`, every experiment with its result and how to repeat it in
+> `docs/experiments/qwen38-mtp-decode-experiments.md`. The experiment switches named in older notes are removed and the
+> branch's ggml patches are consolidated (0019, 0020, host-node/0004).
+
+**2026-11-11.** The MTP verify window was not using the early-ready
 lane; enabling it plus a right-sized draft reserve moved 16K decode from 48.49
 to **55.78 tok/s** (3 reps) at `423c8a4`. The historical v0.0.1 "83 tok/s"
 figure does not reproduce here (same source, same ggml: 49.43 tok/s). See

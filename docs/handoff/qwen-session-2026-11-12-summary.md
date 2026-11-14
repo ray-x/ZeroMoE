@@ -1,5 +1,11 @@
 # Qwen3.8-Flash-Next: session handoff (2026-11-11 / 11-12)
 
+> **2026-11-14 (newest, `qwen-launch-hiding` `6d309d6`, ready for merge).** Q2_0-expert artefact, one RTX 3090, 16K prompt:
+> plain 60.7 tok/s, MTP 72.99 (64 tokens) / 81.76 (400 tokens), prefill 2,013-2,046; recipe in `docs/models/qwen38-flash.md`, numbers in
+> `configs/bench/perf-baselines.md`, every experiment with its result and how to repeat it in
+> `docs/experiments/qwen38-mtp-decode-experiments.md`. The experiment switches named in older notes are removed and the
+> branch's ggml patches are consolidated (0019, 0020, host-node/0004).
+
 > **Update 2026-11-13 (source `6039349`, provenance PASS `dirty=False`).** 16K MTP, `p16k_s1`, `configs/bench/qwen38-flash-q2_0exps-mtp.toml`:
 > 64 tokens **73.23 tok/s** (5 reps, 70.75-73.96; was 67.13) = 79% of Speedy's 93.23; 400 tokens **81.89** (3 reps, 81.70-82.27) = 88%.
 > **Free-running tok/s moves about +-5% with the generated text alone**: anything that shifts numerics (hot-set size, kernels) changes the

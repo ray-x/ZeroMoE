@@ -88,6 +88,30 @@ tokens 21-99 `FULL-DECODE-TIME`. Box load 12-14 from other jobs during the runs 
 | Q2_K x Q8_K CPU dot, stock AVX2 vs 512-bit (`bench/q2k_dot_bench.cpp`) | 8.3 vs 8.2 GB/s (1 thread), 30.0 vs 29.9 (6), 37.5 vs 38.1 (10); bit-exact | 2026-10-29 | no gain from a wider kernel; DRAM read limit on this box is ~60 GB/s (6-12 threads), the dot reaches ~63% of it |
 | decode, 3090 only, pool 80 | 190 ms = 5.3 tok/s (5.8 with assist) | 2026-10-29 | ~2 SSD misses/token |
 
+## Qwen 3.8 Flash Next, Q2_0-expert artefact, single RTX 3090, 16K prompt, plain and MTP (2026-11-14)
+**Model file:** `/data/sdb/qwen38-q2_0exps/qwen38-q2_0exps-0000{1,2,3}-of-00003.gguf` (62.56 GiB): UD-Q2_0 with every routed
+expert requantised to Q2_0 (recipe `docs/handoff/qwen-q2_0-expert-requant.md`). MTP draft
+`mtp-Qwen3.8-Flash-Next-shared-Q4_K_M.gguf` (1.9 GB), k = 2, scoring Speedy's 106,299-id `draft_vocab.bin`.
+**GPU:** one RTX 3090 (`CUDA_VISIBLE_DEVICES=0`); Xeon W-2235, 10 OpenMP threads. **Source:** `qwen-launch-hiding` `6d309d6`
+(provenance PASS `dirty=False`), ggml `8baabd53b` + `patches/ggml` 0001-0020 + `patches/ggml-host-node` 0001-0004 built by
+`scripts/build_ggml.sh`, CUDA 13.4, driver 615.78.08. **Configs:** `configs/bench/qwen38-flash-q2_0exps-{plain,mtp}.toml`.
+**Prompt:** `bench/prompts/speedy_style/p16k_s1.txt` (15,639 tokens). `zeromoe bench`, 1 warmup rep. `--full-fit` gate PASS.
+Raw logs: `build_mtp_results/2026-11-14-merge-check/` (not tracked).
+
+| mode | generated | reps | decode tok/s, median (range) | prefill tok/s |
+|---|---|---|---|---|
+| plain | 64 | 2 x 3 | **60.69, 60.82** (59.22-61.01) | 2,046, 2,047 |
+| MTP, free-running | 64 | 5 | **72.99** (71.71-74.26), 25 cycles, 38 accepted | 2,013 |
+| MTP, free-running | 400 | 3 | **81.76** (73.36-81.91), 157 cycles, 242 accepted | 2,013 |
+| MTP, same text as the pre-cleanup binary | 64 | 2 x 3 | 70.22, 67.97 (old binary 69.64, 70.09) | 2,017, 2,019 |
+
+Free-running MTP tok/s moves about +-5% with the generated text; compare configurations on identical text
+(`ZEROMOE_MTP_FOLLOW_DUMP/FILE`, `docs/experiments/qwen38-mtp-decode-experiments.md`). Teacher-forced plain decode is
+bit-identical to the pre-cleanup binary (64/64 logits hashes). Prefill is about 1.5% below the pre-cleanup binary
+(2,075): that binary's ggml was a hand-patched tree without master's MMQ inactive-slot initialisation; cause not
+verified. Speedy on the same box and prompt: 95.8 tok/s MTP with its default output-changing CPU-row deferral,
+74.2 with `STRATA_VERIFY_DEFER_CPU=0`.
+
 ## Qwen 3.8 Flash Next (GSQ-RCO Q2_0), single 3090, plain decode and MTP (v0.0.1 baseline)
 **Model file:** `Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-0000{1,2}-of-00002.gguf` (`/home/ray/vllm-workspace/qwen3.8-flash-next/Q2_0/`), Q2_0 experts (68.3% of 176.944 B params), IQ4_NL non-expert (28.9%), 66.42 GB (61.86 GiB), 3.003 bpw. MTP draft: `mtp-Qwen3.8-Flash-Next-shared-Q4_K_M.gguf` (1.9 GB).
 

@@ -1,5 +1,11 @@
 # Qwen3.8-Flash-Next current baseline (2026-11-12)
 
+> **2026-11-14 (newest, `qwen-launch-hiding` `6d309d6`, ready for merge).** Q2_0-expert artefact, one RTX 3090, 16K prompt:
+> plain 60.7 tok/s, MTP 72.99 (64 tokens) / 81.76 (400 tokens), prefill 2,013-2,046; recipe in `docs/models/qwen38-flash.md`, numbers in
+> `configs/bench/perf-baselines.md`, every experiment with its result and how to repeat it in
+> `docs/experiments/qwen38-mtp-decode-experiments.md`. The experiment switches named in older notes are removed and the
+> branch's ggml patches are consolidated (0019, 0020, host-node/0004).
+
 Reproducible from this repo + one external model artefact. Measured on one
 RTX 3090 (24 GB), Xeon W-2235 (6C/12T), CUDA 13.3 / driver 610.57.04,
 provenance PASS `dirty=False`, `--full-fit` PASS.
@@ -24,9 +30,12 @@ other change is needed.
 ## 2. Code state
 
 - ZeroMoE: `acde95f` (this worktree `qwen-launch-hiding`), clean.
-- ggml: base `8baabd53b77d1c48c6ef8d3b620436292f3f6231` + `patches/ggml` 0001-0022
-  (0022 is the GQA window attention added today) + `patches/ggml-host-node`
-  0001-0004, built with `scripts/build_ggml.sh`.
+- ggml: base `8baabd53b77d1c48c6ef8d3b620436292f3f6231` + `patches/ggml` 0001-0020 + `patches/ggml-host-node`
+  0001-0004, built with `scripts/build_ggml.sh`. The series was consolidated before merge (2026-11-14); older
+  sections of this record use the previous numbers: old 0019 (F32-precision cuBLAS) + 0020 (quantized-to-F32 copy)
+  + the CUDA part of 0021 (per-graph CUDA-graph toggle) are now **0019**; old 0022 (GQA window attention) is now
+  **0020**; old 0021's scheduler part (prefill expert ring) + old host-node 0004 (launch-ahead) are now
+  **host-node/0004**.
 - Build: `python3 tools/build_provenance.py check --binary <build>/zeromoe --repo .`
 
 ## 3. Configurations
@@ -48,17 +57,16 @@ uses 11,000 (measured fastest at 5 reps).
 ## 4. Commands
 
 ```bash
-AUDIO=/dev/null   # placeholder to show the env; CUDA_VISIBLE_DEVICES selects the 3090
-CUDA_VISIBLE_DEVICES=0 GGML_SCHED_RING_COPIES=1 ZEROMOE_QWEN4EXP_HC_FUSED_PREFILL=1 \
-  scripts/run_capped.sh -- <build>/zeromoe bench \
+CUDA_VISIBLE_DEVICES=0 scripts/run_capped.sh -- <build>/zeromoe bench \
     --config configs/bench/qwen38-flash-q2_0exps-{plain,mtp}.toml \
     --bench-prompt <15.6K prompt> --bench-ngen 64 --bench-reps 5 --bench-warmup 1 \
     --bench-out <out>.json
 ```
 
-`GGML_SCHED_RING_COPIES=1` and `ZEROMOE_QWEN4EXP_HC_FUSED_PREFILL=1` are both
-required for the prefill number. `ZM_FA_WINDOW_OFF=1` disables patch 0022's window
-attention for A/B runs.
+The prefill expert ring and the fused hyper-connection prefill op are defaults since the merge cleanup
+(2026-11-14). Earlier sections ran them with `GGML_SCHED_RING_COPIES=1 ZEROMOE_QWEN4EXP_HC_FUSED_PREFILL=1`;
+those variables, `ZM_FA_WINDOW_OFF` and the other experiment switches named in this record are removed
+(`docs/experiments/qwen38-mtp-decode-experiments.md` lists what each one measured).
 
 ## 5. Baseline
 
