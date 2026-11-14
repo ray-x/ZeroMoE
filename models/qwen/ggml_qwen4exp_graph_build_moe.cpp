@@ -5,6 +5,7 @@
 // declarations live in ggml_qwen4exp_graph_internal.hpp.
 
 #include "ggml_qwen4exp_graph_internal.hpp"
+#include "remote_expert_lane.hpp"
 #include "aliased_expert_placement.hpp"
 #include "graph_settings_global.hpp"
 
@@ -15,6 +16,49 @@
 using namespace qwen4exp_graph;
 
 namespace qwen4exp_graph {
+
+namespace {
+// Qwen-only GPU-assist ring: a small VRAM ring per projection, sized for the
+// largest expert plane of the model. The lane's private GPU graph stages a
+// subset of the cold experts into it and computes them concurrently with the
+// fused CPU cold node. No GLM or shared-lane state is touched.
+std::shared_ptr<GpuAssistShared> qwen_cold_assist_ring(
+    const StreamingEngine &engine, int device, int slots) {
+  static std::shared_ptr<GpuAssistShared> shared;
+  static int shared_device = -1;
+  if (shared && shared_device == device) return shared;
+  shared.reset();
+  const auto &c = engine.model_file.architecture_config;
+  if (c.n_experts <= 0 || slots <= 0) return nullptr;
+  auto s = std::make_shared<GpuAssistShared>();
+  s->be = ggml_backend_cuda_init(device);
+  if (!s->be) return nullptr;
+  s->slots = slots;
+  const char *stems[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight",
+                          "ffn_down_exps.weight"};
+  for (int p = 0; p < 3; ++p) {
+    const std::string suffix = stems[p];
+    for (const auto &[name, t] : engine.model_file.tensors) {
+      if (name.size() < suffix.size() ||
+          name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0)
+        continue;
+      if (t.shape.size() < 3 || t.shape[0] <= 0 || t.shape[1] <= 0)
+        continue;
+      const size_t plane = static_cast<size_t>(
+          ggml_row_size(static_cast<ggml_type>(t.type), t.shape[0])) *
+          static_cast<size_t>(t.shape[1]);
+      s->plane_cap[p] = std::max(s->plane_cap[p], plane);
+    }
+    if (s->plane_cap[p] == 0) return nullptr;
+    s->ring[p] = ggml_backend_alloc_buffer(
+        s->be, s->plane_cap[p] * static_cast<size_t>(slots) + 4096);
+    if (!s->ring[p]) return nullptr;
+  }
+  shared = std::move(s);
+  shared_device = device;
+  return shared;
+}
+} // namespace
 
 // Replace one complete routed MoE FFN with a CUDA-captured host marker. The
 // marker carries route tensors as hidden GGML dependencies, while the bridge
@@ -541,19 +585,27 @@ int build_gpu_stage_node(FullGraph &g, ggml_context *ctx, ggml_tensor *ids,
 ExpertSplitTables build_expert_split_tables(
     FullGraph &g, ggml_context *ctx, int n_experts,
     const std::vector<int> &gpu_ids, moe_partial::SentinelPolicy policy,
-    bool single_token_decode)  {
+    bool single_token_decode, const std::vector<int> &gpu1_ids)  {
   ExpertSplitTables r;
   if (n_experts <= 0)
     return r;
-  // Decode-only builder (S == 1).  The inactive-route id, the 0/1 masks and the
-  // table layout come from moe_partial::ExpertBranchMap
+  // The inactive-route id, the 0/1 masks and the table layout come from
+  // moe_partial::ExpertBranchMap
   // (include/moe_partial_route.hpp), the same code every graph uses: -1 only
   // when the linked ggml advertises the negative-id skip, else the dummy id
   // + mask, so a build against a stock ggml degrades safely instead of faulting.
   const size_t n = static_cast<size_t>(n_experts);
-  std::vector<int32_t> gpu_index(n, -1), cpu_index(n, -1);
+  std::vector<int32_t> gpu_index(n, -1), cpu_index(n, -1), gpu1_index(n, -1);
   for (int e = 0; e < n_experts; ++e)
     cpu_index[static_cast<size_t>(e)] = e;
+  // Second GPU: its experts are neither GPU 0's nor the CPU's.
+  for (size_t k = 0; k < gpu1_ids.size(); ++k) {
+    const int e = gpu1_ids[k];
+    if (e < 0 || e >= n_experts)
+      continue;
+    gpu1_index[static_cast<size_t>(e)] = static_cast<int32_t>(k);
+    cpu_index[static_cast<size_t>(e)] = -1;
+  }
   for (size_t k = 0; k < gpu_ids.size(); ++k) {
     const int e = gpu_ids[k];
     if (e < 0 || e >= n_experts)
@@ -568,6 +620,10 @@ ExpertSplitTables build_expert_split_tables(
       moe_partial::ExpertBranchMap::build(cpu_index, 1, single_token_decode, {},
                                           policy);
   const std::vector<int32_t> &remap_gpu = gpu_map.route_ids();
+  std::unique_ptr<moe_partial::ExpertBranchMap> gpu1_map;
+  if (!gpu1_ids.empty())
+    gpu1_map = std::make_unique<moe_partial::ExpertBranchMap>(
+        moe_partial::ExpertBranchMap::build(gpu1_index, 1, single_token_decode, {}, policy));
   const std::vector<int32_t> &remap_cpu = cpu_map.route_ids();
   const std::vector<float> &mgpu = gpu_map.route_mask();
   const std::vector<float> &mcpu = cpu_map.route_mask();
@@ -584,6 +640,16 @@ ExpertSplitTables build_expert_split_tables(
                           mcpu.size() * sizeof(float), "split_mask_cpu");
   if (!r.remap_gpu || !r.remap_cpu || !r.mask_gpu || !r.mask_cpu)
     return {};
+  if (gpu1_map) {
+    const std::vector<int32_t> &remap_gpu1 = gpu1_map->route_ids();
+    const std::vector<float> &mgpu1 = gpu1_map->route_mask();
+    r.remap_gpu1 = host_input(g, ctx, GGML_TYPE_I32, shape, remap_gpu1.size() * sizeof(int32_t), "split_remap_gpu1");
+    r.mask_gpu1 = host_input(g, ctx, GGML_TYPE_F32, shape, mgpu1.size() * sizeof(float), "split_mask_gpu1");
+    if (!r.remap_gpu1 || !r.mask_gpu1)
+      return {};
+    std::memcpy(r.remap_gpu1->data, remap_gpu1.data(), remap_gpu1.size() * sizeof(int32_t));
+    std::memcpy(r.mask_gpu1->data, mgpu1.data(), mgpu1.size() * sizeof(float));
+  }
   // host_input() binds these to already-allocated host memory (->data is
   // live immediately, same idiom this file already uses for g.positions);
   // written once here since a split layer's expert->device assignment
@@ -692,6 +758,24 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
     return nullptr;
   if (route_weights_out)
     *route_weights_out = weights;
+  if (!g.decode_mode && g.S > 1 &&
+      (zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_DUMP") ||
+       zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_ROUTES_DIR"))) {
+    ggml_tensor *probe_ids = ggml_cont(ctx, ids);
+    ggml_tensor *probe_weights = ggml_cont(ctx, weights);
+    if (probe_ids && probe_weights) {
+      ggml_set_name(probe_ids,
+                    ("qwen4exp_route_ids_" + std::to_string(layer)).c_str());
+      ggml_set_name(probe_weights,
+                    ("qwen4exp_route_weights_" + std::to_string(layer))
+                        .c_str());
+      ggml_set_output(probe_ids);
+      ggml_set_output(probe_weights);
+      ggml_build_forward_expand(g.graph, probe_ids);
+      ggml_build_forward_expand(g.graph, probe_weights);
+      g.route_probe_taps.emplace_back(layer, probe_ids, probe_weights);
+    }
+  }
   ggml_build_forward_expand(g.graph, weights);
 
   std::string exl3_bridge_path;
@@ -837,27 +921,77 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
     // 0/1 mask, which makes every branch compute all top-k routes -- the
     // reason enabling the hotset for prefill used to be a net loss.
     const bool prefill_batch = g.S > 1 && !g.decode_mode;
-    const bool batched_negative_skip =
-        prefill_batch && g.engine &&
-        zeromoe::graph::layer_experts_take_mmq(*g.engine, layer) &&
-        mmid_negative_skip_batched_available();
-    const moe_partial::SentinelPolicy split_policy =
-        batched_negative_skip ? moe_partial::SentinelPolicy::AutoBatched
-                              : moe_partial::SentinelPolicy::Auto;
+    // A split layer may mix projection quantizations. Use negative batched
+    // skips only for each projection whose kernel advertises support; a
+    // repeated dummy ID is unsafe for MMQ's per-expert row compaction when
+    // another projection requires a valid dummy route.
+    const auto takes_batched_mmq = [&](ggml_tensor *weights) {
+      return weights &&
+             zeromoe::quant::takes_mmq(static_cast<uint32_t>(weights->type));
+    };
+    const bool can_skip_batched =
+        prefill_batch && g.engine && mmid_negative_skip_batched_available();
+    const auto policy_for_projection = [&](ggml_tensor *weights) {
+      return can_skip_batched && takes_batched_mmq(weights)
+                 ? moe_partial::SentinelPolicy::AutoBatched
+                 : moe_partial::SentinelPolicy::Auto;
+    };
+    const moe_partial::SentinelPolicy gate_split_policy =
+        policy_for_projection(gate_exps);
+    const moe_partial::SentinelPolicy up_split_policy =
+        policy_for_projection(up_exps);
+    const moe_partial::SentinelPolicy down_split_policy =
+        policy_for_projection(down_exps);
+    const auto gpu1_w = g.split_gpu1_weights.find(layer);
+    const bool have_remote = g.remote_gpu1 && g.decode_mode && !prefill_batch && g.S == 1 &&
+                             g.split_gpu1_expert_ids.count(layer);
+    const bool have_gpu1 = have_remote ||
+                           (g.gpu1 && g.decode_mode && !prefill_batch && gpu1_w != g.split_gpu1_weights.end() &&
+                            gpu1_w->second.gate && gpu1_w->second.up && gpu1_w->second.down &&
+                            g.split_gpu1_expert_ids.count(layer));
+    static const std::vector<int> no_gpu1_ids;
     ExpertSplitTables tab = build_expert_split_tables(
-        g, ctx, c.n_experts, *split_gpu_ids, split_policy,
-        /*single_token_decode=*/!prefill_batch);
-    if (tab.remap_gpu && tab.remap_cpu && tab.mask_gpu && tab.mask_cpu) {
+        g, ctx, c.n_experts, *split_gpu_ids, gate_split_policy,
+        /*single_token_decode=*/!prefill_batch, have_gpu1 ? g.split_gpu1_expert_ids.at(layer) : no_gpu1_ids);
+    ExpertSplitTables tab_up;
+    const bool separate_up_routes = up_split_policy != gate_split_policy;
+    if (separate_up_routes) {
+      tab_up = build_expert_split_tables(
+          g, ctx, c.n_experts, *split_gpu_ids, up_split_policy,
+          /*single_token_decode=*/!prefill_batch,
+          have_gpu1 ? g.split_gpu1_expert_ids.at(layer) : no_gpu1_ids);
+    }
+    const ExpertSplitTables &up_tab = separate_up_routes ? tab_up : tab;
+    ExpertSplitTables tab_down;
+    const bool separate_down_routes = down_split_policy != gate_split_policy;
+    if (separate_down_routes) {
+      tab_down = build_expert_split_tables(
+          g, ctx, c.n_experts, *split_gpu_ids, down_split_policy,
+          /*single_token_decode=*/!prefill_batch,
+          have_gpu1 ? g.split_gpu1_expert_ids.at(layer) : no_gpu1_ids);
+    }
+    const ExpertSplitTables &down_tab = separate_down_routes ? tab_down : tab;
+    if (tab.remap_gpu && tab.remap_cpu && tab.mask_gpu && tab.mask_cpu &&
+        up_tab.remap_gpu && up_tab.remap_cpu && down_tab.remap_gpu &&
+        down_tab.remap_cpu) {
       if (g.decode_mode) {
         auto &pl = g.promo_layers[layer];
         pl.remap_gpu = tab.remap_gpu; pl.remap_cpu = tab.remap_cpu;
         pl.mask_gpu = tab.mask_gpu;   pl.mask_cpu = tab.mask_cpu;
       }
       const bool early_all_split = zeromoe::graphsettings::active_settings().tun.early_ready_all_split.value != 0;
+      // The lane is n_tok-aware end to end (prepare() sizes the private CPU
+      // graph, the route tables and the cold output for n_tok), so the MTP
+      // verify window uses it too instead of running the cold branch as a
+      // serialised in-graph CPU node. Numerics are unchanged: same operator,
+      // same routes; only the overlap does.
       const bool early_requested =
           early_all_split &&
-          g.decode_mode && g.S >= 1 &&
-          g.S == 1;
+          g.decode_mode && g.S >= 1 && g.S <= 8 &&
+          // Layer timing (DEBUG verbosity) instruments every node and cannot
+          // coexist with the lane's private CPU graph; drop the lane so a
+          // timing run can attribute ops.
+          !g.layer_timing_enabled;
       std::unique_ptr<EarlyReadyLane> early;
       ExpertSplitTables route_tab = tab;
       if (early_requested) {
@@ -865,8 +999,65 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
                     ggml_backend_sched_early_cpu_supported() == 1);
         GGML_ASSERT(!g.layer_timing_enabled && g.early_ready.count(layer) == 0);
         early = std::make_unique<EarlyReadyLane>();
+        early->trace_layer = layer;
+        EarlyReadyLane::CpuColdGraphBuilder cold_builder =
+            [layer, cpu_threads = g.cpu_threads, topk = c.topk,
+             tokens = g.S, allow_fused = g.stage_route_ids == nullptr](
+                ggml_context *private_ctx, ggml_tensor *private_input,
+                ggml_tensor *private_ids, ggml_tensor *private_weights,
+                ggml_tensor *private_remap, ggml_tensor *private_mask,
+                const moe_routed::ExpertWeights &private_experts,
+                std::shared_ptr<void> &owner) -> ggml_tensor * {
+          if (!allow_fused || private_experts.gate_up ||
+              !private_experts.gate ||
+              !private_experts.up || !private_experts.down ||
+              !qwen4exp_cold::supported(private_experts.gate,
+                                         private_experts.up,
+                                         private_experts.down, topk, tokens))
+            return nullptr;
+          std::shared_ptr<qwen4exp_cold::Context> fused_owner;
+          ggml_tensor *fused = qwen4exp_cold::build(
+              private_ctx, fused_owner, private_input, private_ids,
+              private_weights, private_remap, private_mask,
+              private_experts.gate, private_experts.up, private_experts.down,
+              cpu_threads, layer);
+          if (fused)
+            owner = std::move(fused_owner);
+          return fused;
+        };
         GGML_ASSERT(early->prepare(g.cpu, g.device, g.D, c.topk,
-                    gate_exps, up_exps, down_exps, tab.remap_cpu, tab.mask_cpu, g.S));
+                    gate_exps, up_exps, down_exps, tab.remap_cpu,
+                    tab.mask_cpu, g.S, std::move(cold_builder)));
+        const int assist_slots = g.engine->qwen4exp_cold_gpu_assist_slots;
+        if (assist_slots > 0 && g.engine) {
+          auto ring = qwen_cold_assist_ring(*g.engine, g.device, assist_slots);
+          if (ring) {
+            moe_routed::ExpertWeights cold_assist;
+            cold_assist.gate = gate_exps;
+            cold_assist.up = up_exps;
+            cold_assist.down = down_exps;
+            if (early->prepare_gpu_assist(cold_assist, ring, 0)) {
+              early->expert_planes = [gate_exps, up_exps, down_exps](
+                                         int expert,
+                                         const void *planes[3]) {
+                if (expert < 0)
+                  return false;
+                planes[0] = static_cast<const char *>(gate_exps->data) +
+                            static_cast<size_t>(expert) * gate_exps->nb[2];
+                planes[1] = static_cast<const char *>(up_exps->data) +
+                            static_cast<size_t>(expert) * up_exps->nb[2];
+                planes[2] = static_cast<const char *>(down_exps->data) +
+                            static_cast<size_t>(expert) * down_exps->nb[2];
+                return true;
+              };
+              LOG_INFO("[QWEN4EXP-COLD-ASSIST] layer=%d slots=%d\n", layer,
+                       assist_slots);
+            } else {
+              LOG_WARN("[QWEN4EXP-COLD-ASSIST] layer=%d private graph declined; "
+                       "using the CPU lane only\n", layer);
+            }
+          }
+        }
         if (early->resident_tables) {
           GGML_ASSERT(early->prepare_gpu_tables(g.cuda, ctx,
                       tab.remap_gpu, tab.remap_cpu, tab.mask_gpu, tab.mask_cpu));
@@ -920,12 +1111,39 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
       };
       ggml_tensor *ids_gpu_raw = ggml_get_rows(ctx, route_tab.remap_gpu, ids_flat);
       ggml_tensor *ids_gpu = ggml_reshape_2d(ctx, ids_gpu_raw, c.topk, g.S);
+      ggml_tensor *ids_gpu_up = ids_gpu;
+      if (separate_up_routes) {
+        ggml_tensor *ids_gpu_up_raw =
+            ggml_get_rows(ctx, up_tab.remap_gpu, ids_flat);
+        ids_gpu_up = ggml_reshape_2d(ctx, ids_gpu_up_raw, c.topk, g.S);
+      }
+      ggml_tensor *ids_gpu_down = ids_gpu;
+      if (separate_down_routes) {
+        ggml_tensor *ids_gpu_down_raw =
+            ggml_get_rows(ctx, down_tab.remap_gpu, ids_flat);
+        ids_gpu_down = ggml_reshape_2d(ctx, ids_gpu_down_raw, c.topk, g.S);
+      }
       ggml_tensor *ids_cpu_raw = ggml_get_rows(ctx, route_tab.remap_cpu, ids_flat);
       ggml_tensor *ids_cpu = ggml_reshape_2d(ctx, ids_cpu_raw, c.topk, g.S);
+      ggml_tensor *ids_cpu_up = ids_cpu;
+      if (separate_up_routes) {
+        ggml_tensor *ids_cpu_up_raw =
+            ggml_get_rows(ctx, up_tab.remap_cpu, ids_flat);
+        ids_cpu_up = ggml_reshape_2d(ctx, ids_cpu_up_raw, c.topk, g.S);
+      }
+      ggml_tensor *ids_cpu_down = ids_cpu;
+      if (separate_down_routes) {
+        ggml_tensor *ids_cpu_down_raw =
+            ggml_get_rows(ctx, down_tab.remap_cpu, ids_flat);
+        ids_cpu_down = ggml_reshape_2d(ctx, ids_cpu_down_raw, c.topk, g.S);
+      }
       ggml_tensor *weights_gpu =
           ggml_mul(ctx, weights, lookup_like_weights(route_tab.mask_gpu));
       ggml_tensor *weights_cpu =
           ggml_mul(ctx, weights, lookup_like_weights(route_tab.mask_cpu));
+      if (!ids_gpu || !ids_gpu_up || !ids_gpu_down || !ids_cpu ||
+          !ids_cpu_up || !ids_cpu_down || !weights_gpu || !weights_cpu)
+        return nullptr;
 
       ggml_tensor *cold_weighted = nullptr;
       if (early) {
@@ -989,15 +1207,52 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
         LOG_INFO("[OPTION-B-EARLY-READY] layer=%d private CPU graph enabled\n", layer);
       }
 
+      // Second GPU: its hot experts of this layer. Built (and expanded) BEFORE the GPU 0 branch so the scheduler issues the GPU 1
+      // split first and the two cards compute at the same time; the partial sum crosses PCIe once and is added below
+      // (GLM's hot1 branch has the same order for the same reason).
+      ggml_tensor *hot1_weighted = nullptr;
+      ggml_tensor *remote_ticket = nullptr;
+      ggml_tensor *remote_x = nullptr;
+      if (have_gpu1 && tab.remap_gpu1 && tab.mask_gpu1) {
+        ggml_tensor *ids_gpu1_raw = ggml_get_rows(ctx, tab.remap_gpu1, ids_flat);
+        ggml_tensor *ids_gpu1 = ggml_reshape_2d(ctx, ids_gpu1_raw, c.topk, g.S);
+        ggml_tensor *weights_gpu1 = ggml_mul(ctx, weights, lookup_like_weights(tab.mask_gpu1));
+        if (have_remote && qwen4exp_remote::overlap()) {
+          remote_x = ggml_cont(ctx, input3);
+          remote_ticket = qwen4exp_remote::build_send(ctx, remote_x, ggml_cont(ctx, ids), ggml_cont(ctx, weights), tab.mask_gpu1, layer);
+          ggml_backend_sched_set_tensor_backend(g.sched, remote_x, g.cpu);
+          ggml_backend_sched_set_tensor_backend(g.sched, remote_ticket, g.cpu);
+          ggml_build_forward_expand(g.graph, remote_ticket);
+        } else if (have_remote) {
+          hot1_weighted = qwen4exp_remote::build(ctx, ggml_cont(ctx, input3), ggml_cont(ctx, ids), ggml_cont(ctx, weights), tab.mask_gpu1, layer);
+          ggml_backend_sched_set_tensor_backend(g.sched, hot1_weighted, g.cpu);
+          ggml_build_forward_expand(g.graph, hot1_weighted);
+        } else {
+        moe_routed::ExpertWeights hot1_w;
+        hot1_w.gate = gpu1_w->second.gate;
+        hot1_w.up = gpu1_w->second.up;
+        hot1_w.down = gpu1_w->second.down;
+        const moe_routed::FfnNodes hot1_ffn = moe_routed::expert_ffn(ctx, hot1_w, input3, ids_gpu1);
+        for (ggml_tensor *n : {hot1_ffn.gate, hot1_ffn.up, hot1_ffn.down})
+          if (n)
+            ggml_backend_sched_set_tensor_backend(g.sched, n, g.gpu1);
+        hot1_weighted = ggml_mul(ctx, hot1_ffn.down, weights_gpu1);
+        ggml_build_forward_expand(g.graph, hot1_weighted);
+        }
+      }
+
       moe_routed::ExpertWeights hot_w;
       hot_w.gate = gate_exps_gpu;
       hot_w.up = up_exps_gpu;
       hot_w.down = down_exps_gpu;
       const moe_routed::FfnNodes hot_ffn =
-          moe_routed::expert_ffn(ctx, hot_w, input3, ids_gpu);
+          moe_routed::expert_ffn_with_projection_ids(
+              ctx, hot_w, input3, ids_gpu, ids_gpu_up, ids_gpu_down);
       ggml_tensor *experts_gpu = hot_ffn.down;
 
       ggml_tensor *hot_weighted = ggml_mul(ctx, experts_gpu, weights_gpu);
+      if (hot1_weighted)
+        hot_weighted = ggml_add(ctx, hot1_weighted, hot_weighted);  // GPU 1 first: its split is issued first
       const auto stage = g.early_ready.find(layer);
       if (stage != g.early_ready.end() && stage->second->stage_target) {
         auto &early = *stage->second;
@@ -1039,12 +1294,24 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
           cold_w.up = up_exps;
           cold_w.down = down_exps;
           const moe_routed::FfnNodes cold_ffn =
-              moe_routed::expert_ffn(ctx, cold_w, input3, ids_cpu);
+              moe_routed::expert_ffn_with_projection_ids(
+                  ctx, cold_w, input3, ids_cpu, ids_cpu_up, ids_cpu_down);
           ggml_tensor *experts_cpu = cold_ffn.down;
           cold_weighted = ggml_mul(ctx, experts_cpu, weights_cpu);
         }
       }
       experts = ggml_add(ctx, hot_weighted, cold_weighted);
+      if (remote_ticket) {
+        ggml_build_forward_expand(g.graph, experts);  // everything local first, then wait for the worker's reply
+        ggml_tensor *rr = qwen4exp_remote::build_recv(ctx, remote_x, remote_ticket, layer, static_cast<int>(c.topk));
+        ggml_backend_sched_set_tensor_backend(g.sched, rr, g.cpu);
+        ggml_build_forward_expand(g.graph, rr);
+        experts = ggml_add(ctx, experts, rr);
+      }
+      // Re-root the slot sum at a MUL so ggml-cuda's weighted-MoE reduction (MUL -> views -> adds, one kernel) can match:
+      // its first node must be a MUL, and hot + cold ends in an ADD. Multiplying by exactly 1.0 changes no value.
+      if (g.decode_mode && g.S > 1 && c.topk > 1 && weights->ne[0] == 1 && weights->type == GGML_TYPE_F32)
+        experts = ggml_mul(ctx, experts, ggml_scale_bias(ctx, weights, 0.0f, 1.0f));
       if (!g.decode_mode && g.S > 1) {
         // Both branches read input3 = [D, 1, S] and per-token route ids, so
         // this layer's MoE output covers every token in the batch: the GPU

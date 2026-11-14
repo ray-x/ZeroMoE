@@ -93,6 +93,7 @@ inline bool full_graph_decode_enabled_for_engine(const StreamingEngine &engine) 
 struct Qwen4ExpCudaHostNodeContext;
 struct Qwen4ExpGpuStageContext;
 struct Qwen4ExpUsageTrackContext;
+struct Qwen4ExpMarkerContext;
 struct Qwen4ExpHostNodeCpuExecutionGuard;
 struct Qwen4ExpHostNodeCpuActivityGuard;
 struct FullGraph;
@@ -133,11 +134,31 @@ bool env_layer_timing_verbose();
 std::chrono::milliseconds env_storage_wait_timeout();
 bool env_adaptive_completion_policy_enabled();
 int env_decode_kv_capacity(int max_t, int required);
+// Decode KV cache element type: flash-attention consumes F16, so the cache is
+// stored as F16 rather than cast from F32 on every token.
+inline ggml_type qwen4exp_decode_kv_type() { return GGML_TYPE_F16; }
+
 void pin_host_node_threads(ggml_threadpool_params &p, int n_threads);
 bool graph_cuda_host_buffers();
 bool graph_match_llama_cpp_topology(const FullGraph &graph);
 bool graph_layout_debug();
 bool has_ple_layer(const ArchitectureConfig &c);
+// Looks up the second CUDA device's shared backend when graph_gpu1_hot_gib > 0 and two devices are visible; sets g.gpu1 and
+// g.gpu1_device (left unset otherwise). Never fails: a missing second device just leaves the graph on one GPU.
+void qwen4exp_bind_second_gpu(FullGraph &g);
+// True for a layer in the GPU 1 trailing block (g.gpu1_expert_layers).
+bool gpu1_block_covers(const FullGraph &g, int layer);
+// Compact gate/up/down tensor for the layer's GPU 1 hot ids, bound into expert1 (no promotion/staging bookkeeping).
+ggml_tensor *build_split_gpu1_tensor(FullGraph &g, ggml_context *ctx, const std::string &name, const GGUFTensor &m,
+                                     const std::vector<int> &ids);
+// Allocates g.expert1 on gpu1 (size of the block's routed experts, with a free-VRAM floor). Fails closed.
+bool init_gpu1_expert_arena(FullGraph &g);
+// Applies engine.cluster_layer_lo/hi to a graph being created (after g.n_layers is set). A whole-model request is a no-op.
+// Returns false, with the reason logged, when the range is invalid or needs a feature a range graph does not support.
+bool qwen4exp_apply_cluster_range(FullGraph &g, StreamingEngine &engine);
+// For a range node, drops the PLE layers outside the range from the engine's config view, so the host n-gram gather
+// (the 27 GB memory-mapped table) is never touched on a node that does not own a PLE layer. Idempotent.
+void qwen4exp_restrict_config_to_range(StreamingEngine &engine);
 bool type_ok(GGUFType type);
 void verify_cuda_graphs_compiled_in(ggml_backend_t cuda_backend);
 int layer_timing_parse_layer(const char *name);
@@ -206,15 +227,17 @@ bool prepare_prefill_state_handoff(FullGraph &source);
 ggml_backend_t full_graph_cuda_scheduler_backend(FullGraph &g);
 bool engine_plans_decode_expert_split(const StreamingEngine &engine);
 std::unique_ptr<FullGraph> extract_decode_arena_owner( FullGraph &g, StreamingEngine &engine);
-// Device bytes a prefill batch of S tokens needs beyond the resident arenas, as the allocator's admission check
-// (build_graph) measures it: a fixed part (0.6 GiB with GPU op-offload, 0.3 GiB without, plus the 1 GiB admission floor)
-// and a per-token part (2.7 MiB with op-offload, 8 MiB without), 5% margin. Measured with op-offload: 0.80 / 1.57 / 2.60 /
-// 4.67 GiB at 96 / 400 / 800 / 1611 tokens. manage_decode_arena_for_prefill uses the same numbers to decide whether the
-// decode arena can stay resident, so the two cannot disagree.
+// Conservative prefill admission estimate beyond resident arenas. After
+// materializing each GDN state/history snapshot beside its layer, measured
+// scheduler reserves with op-offload are 0.55 / 0.73 / 1.02 GiB at S=64 / 512 /
+// 1088. Keep fixed headroom (including the 1 GiB post-prefill floor) and use a
+// padded per-token estimate for the pre-allocation check, Option-B admission,
+// and arena retention. The no-op-offload path remains at its older
+// conservative slope until it has a matched sizing trace.
 inline double prefill_fixed_bytes(bool op_offload) {
   return ((op_offload ? 0.6 : 0.3) + 1.0) * 1024.0 * 1024.0 * 1024.0;
 }
-inline double prefill_per_token_bytes(bool op_offload) { return (op_offload ? 2.7 : 8.0) * 1024.0 * 1024.0; }
+inline double prefill_per_token_bytes(bool op_offload) { return (op_offload ? 0.55 : 8.0) * 1024.0 * 1024.0; }
 inline size_t estimate_prefill_workspace_bytes(int S, bool op_offload) {
   return static_cast<size_t>((prefill_fixed_bytes(op_offload) + prefill_per_token_bytes(op_offload) * S) * 1.05);
 }
@@ -402,6 +425,23 @@ struct Qwen4ExpUsageTrackContext {
   uint64_t token_count = 0;
 };
 
+// Diagnostic-only token-boundary markers (env:
+// ZEROMOE_QWEN4EXP_DECODE_MARKERS=1). Each marker is a one-element CPY node
+// placed at a semantic boundary of the decode graph (LM-head input, logits
+// output); the ggml-cuda host-node weak hook replaces the copy itself with a
+// cudaEventRecord, so the event lands at that node's exact position on the
+// compute stream without copying or changing any value. Reading the two
+// events after the per-token synchronize splits the device side of the token
+// boundary (LM head vs. everything before it vs. the drain that follows) from
+// the host-side setup the host timestamps already cover.
+struct Qwen4ExpMarkerContext {
+  static constexpr uint64_t kMagic = 0x514d41524b455231ull; // "QMARKER1"
+  uint64_t magic = kMagic;
+  const char *name = "";
+  int slot = -1;
+  cudaEvent_t event = nullptr;
+};
+
 struct Qwen4ExpHostNodeCpuExecutionGuard {
   const std::chrono::steady_clock::time_point start =
       std::chrono::steady_clock::now();
@@ -437,6 +477,17 @@ using zeromoe::graph::new_tensor;
 using zeromoe::graph::resident;
 
 struct FullGraph : zeromoe::graph::GraphCore {
+  // Layer range this graph covers (two-node pipeline). layer_hi == 0 means the whole model; n_layers stays the model's
+  // global layer count so everything indexed by global layer keeps working.
+  // Padded KV length for prefill attention (multiple of 256 so ggml enables
+  // its GQA batch optimisation); padded columns are -inf in the mask.
+  int64_t attn_kv_pad = 0;
+  int layer_lo = 0;
+  int layer_hi = 0;
+  int range_end() const { return layer_hi > 0 ? layer_hi : n_layers; }
+  bool range_first() const { return layer_lo == 0; }
+  bool range_last() const { return range_end() >= n_layers; }
+  bool ranged() const { return layer_lo != 0 || range_end() != n_layers; }
   FullGraph() { mem_tag = "GGML-QWEN-FULL-MEM"; }
 
   // Chunked prefill: the tokens before this batch, and per full-attention layer the host inputs holding the K/V rows of
@@ -461,6 +512,17 @@ struct FullGraph : zeromoe::graph::GraphCore {
   int conv_dim = 0;
 
   ggml_backend_t cuda_raw = nullptr;
+  // Optional second CUDA device (docs/design/qwen-two-gpu.md). Null unless graph_gpu1_hot_gib > 0 and a second device is visible;
+  // when set the scheduler is built with {cuda, gpu1, cpu}. The hot/cold planner does not place experts on it yet.
+  ggml_backend_t gpu1 = nullptr;
+  // Experimental (ZEROMOE_REMOTE_EXPERTS): the GPU 1 pool is owned by a worker process reached over net/ instead of a local
+  // second device (docs/design/qwen-expert-split-cluster.md). Planning runs as for gpu1; the branch is a remote CPU node.
+  bool remote_gpu1 = false;
+  int gpu1_device = -1;
+  // Trailing block [n_layers - N, n_layers) whose routed experts live in `expert1` on gpu1 (placement v1 in
+  // docs/design/qwen-two-gpu.md). Needs a leading device_expert_layers block on GPU 0; the rest stays on the CPU.
+  int gpu1_expert_layers = 0;
+  DeviceArena expert1;
   ggml_backend_t exl3_cuda_adapter = nullptr;
   bool exl3_bridge_failed = false;
   ggml_threadpool_t cpu_threadpool = nullptr;
@@ -524,6 +586,9 @@ struct FullGraph : zeromoe::graph::GraphCore {
   // same semantic boundary.
   // ZEROMOE_QWEN4EXP_PROBE_DUMP: per-layer (FFN input, router probs) taps for offline next-layer predictor studies.
   std::vector<std::tuple<int, ggml_tensor *, ggml_tensor *>> probe_taps;
+  // Teacher-forced routed IDs/normalized weights, same [topk, tokens] order
+  // as llama.cpp's ffn_moe_topk/ffn_moe_weights_norm callbacks.
+  std::vector<std::tuple<int, ggml_tensor *, ggml_tensor *>> route_probe_taps;
   std::vector<std::pair<int, ggml_tensor *>> router_logits_taps;
 std::vector<std::tuple<int, std::string, ggml_tensor *>> gdn_probe_taps;
 // Optional input hidden state at each layer boundary, emitted alongside the
@@ -592,6 +657,14 @@ std::vector<std::tuple<int, ggml_tensor *>> layer_input_taps;
   // already claim. Empty/absent entry = no split for that layer (today's
   // behavior, unchanged). v1 scope: decode only (S==1) -- see build_moe.
   std::unordered_map<int, std::vector<int>> split_gpu_expert_ids;
+  // Per-expert hot set on the second GPU (docs/design/qwen-two-gpu.md): layer -> expert ids ranked just below the GPU 0 set.
+  // Filled by plan_expert_vram_split() in global-pool mode when gpu1 and graph_gpu1_hot_gib are set; disjoint from the GPU 0 ids.
+  std::unordered_map<int, std::vector<int>> split_gpu1_expert_ids;
+  // Compact [cols,rows,M1] gate/up/down tensors for those ids, bound into expert1 on gpu1 (filled by expert_weight_split).
+  struct Gpu1SplitWeights { ggml_tensor *gate = nullptr, *up = nullptr, *down = nullptr; };
+  std::unordered_map<int, Gpu1SplitWeights> split_gpu1_weights;
+  // While true, bind_or_allocate_expert() binds into expert1 instead of expert (set around build_split_gpu1_tensor).
+  bool expert_bind_gpu1 = false;
   // Phase 2 suffix graphs borrow the immutable VRAM expert arena from the
   // prefix owner.  Expert tensors are keyed by their source layout because
   // the same logical layer can be represented as a full, strided, gathered,
@@ -715,6 +788,17 @@ std::vector<std::tuple<int, ggml_tensor *>> layer_input_taps;
   cudaEvent_t stage_compute_end_event = nullptr;
   ggml_tensor *stage_route_ids = nullptr;
 
+  // Diagnostic decode token-boundary markers -- see Qwen4ExpMarkerContext.
+  // All null/false and zero-cost when ZEROMOE_QWEN4EXP_DECODE_MARKERS is unset.
+  bool decode_markers_enabled = false;
+  std::vector<std::unique_ptr<struct Qwen4ExpMarkerContext>> decode_markers;
+  // Host-recorded positions on the graph stream: immediately before the graph
+  // replay is submitted, and immediately after the scheduler synchronize
+  // returns. Together with the marker events they give the device span of the
+  // replay and the drain that the host waits through after submitting.
+  cudaEvent_t decode_submit_event = nullptr;
+  cudaEvent_t decode_sync_event = nullptr;
+
   // Decode graphs reuse state buffers from a source graph while keeping
   // each ggml tensor handle local to its own context.
   FullGraph *state_source_graph = nullptr;
@@ -799,6 +883,7 @@ struct CompletionPayloadBinding {
   std::unique_ptr<zeromoe::graph::ExpertPromotionPolicy> promo;
   std::vector<zeromoe::graph::PromotionAction> promo_pending;   // copies in flight
   cudaStream_t promo_stream = nullptr;
+  cudaStream_t promo_table_stream = nullptr;  // route-table uploads only (the expert copies on promo_stream are not waited for)
   cudaEvent_t promo_event = nullptr;
   std::vector<int32_t> promo_ids_host;
   uint64_t promo_steps = 0, promo_late = 0;
@@ -912,6 +997,9 @@ struct CompletionPayloadBinding {
     expert.base = nullptr;
     expert.capacity = 0;
     expert.used = 0;
+    if (expert1.buffer && !expert_source_graph)
+      ggml_backend_buffer_free(expert1.buffer);
+    expert1.forget();
     if (dense.buffer && !dense_source_graph) {
       ggml_backend_buffer_free(dense.buffer);
     }
@@ -991,6 +1079,7 @@ struct CompletionPayloadBinding {
   promo_pending.clear();
   if (promo_event) { cudaEventDestroy(promo_event); promo_event = nullptr; }
   if (promo_stream) { cudaStreamDestroy(promo_stream); promo_stream = nullptr; }
+  if (promo_table_stream) { cudaStreamDestroy(promo_table_stream); promo_table_stream = nullptr; }
     gdn_state_updates.clear();
     gdn_hist_updates.clear();
     gdn_layers.clear();
@@ -1042,6 +1131,9 @@ struct ExpertSplitTables {
   ggml_tensor *remap_cpu = nullptr;
   ggml_tensor *mask_gpu = nullptr;
   ggml_tensor *mask_cpu = nullptr;
+  // Optional third branch (second GPU). Keep these LAST: the early-ready lane brace-initializes the first four positionally.
+  ggml_tensor *remap_gpu1 = nullptr;
+  ggml_tensor *mask_gpu1 = nullptr;
 };
 
 

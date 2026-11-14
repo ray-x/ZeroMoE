@@ -150,15 +150,26 @@ inline uint64_t decode_logits_fnv64(const float *logits, size_t n) {
 }
 
 inline bool decode_logits_hash_enabled() {
-    return Logger::instance().would_log(LogLevel::DEBUG);
+    static const bool requested =
+        zeromoe::graphcfg::env("ZEROMOE_LOG_DECODE_LOGITS") != nullptr;
+    return requested || Logger::instance().would_log(LogLevel::DEBUG);
 }
 
 
 inline void log_decode_logits_hash(int step, uint64_t hash, int sampled_token,
                                    int forced_token) {
     if (!decode_logits_hash_enabled()) return;
-    LOG_DEBUG("[TEACHER-FORCE-LOGITS] step=%d sampled_token=%d forced_token=%d fnv64=0x%llx\n",
-              step, sampled_token, forced_token, static_cast<unsigned long long>(hash));
+    // A dedicated switch lets an INFO-level A/B compare logits hashes; DEBUG
+    // verbosity also enables layer timing, which changes the execution path.
+    const bool explicit_request =
+        zeromoe::graphcfg::env("ZEROMOE_LOG_DECODE_LOGITS") != nullptr;
+    if (explicit_request) {
+        LOG_INFO("[TEACHER-FORCE-LOGITS] step=%d sampled_token=%d forced_token=%d fnv64=0x%llx\n",
+                 step, sampled_token, forced_token, static_cast<unsigned long long>(hash));
+    } else {
+        LOG_DEBUG("[TEACHER-FORCE-LOGITS] step=%d sampled_token=%d forced_token=%d fnv64=0x%llx\n",
+                  step, sampled_token, forced_token, static_cast<unsigned long long>(hash));
+    }
 }
 
 // Diagnostic-only teacher-forcing support.  A baseline run can write the
@@ -1167,8 +1178,22 @@ const bool token_loop_diag_enabled =
         engine.mtp_enabled && pc_reuse == 0 && pc_n_new == prompt_ids.size() &&
         !prompt_ids.empty();
     if (mtp_context_ready) {
+        // Per-token timing for the request stats (bench validity, decode rates): the time since the previous emitted token, so
+        // a speculation cycle that commits several tokens shows as one long step followed by near-zero ones; sums and rates
+        // stay right. The first step includes draft catch-up and graph setup and falls inside kSkipSteps.
+        auto mtp_prev_emit = std::chrono::steady_clock::now();
+        size_t mtp_emitted = 0;
         auto emit_mtp = [&](int next_token) {
             if (cancelled()) return false;
+            {
+                const auto now = std::chrono::steady_clock::now();
+                stats_scope.s.step_ms.push_back(static_cast<float>(
+                    std::chrono::duration<double, std::milli>(now - mtp_prev_emit).count()));
+                mtp_prev_emit = now;
+                if (mtp_emitted++ == 0)
+                    stats_scope.s.ttft_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::high_resolution_clock::now() - request_wall_start).count();
+            }
             perf().n_tokens_generated.fetch_add(1, std::memory_order_relaxed);
             // Same ordering fix as the main decode loop above: check for a
             // stop token before printing its decoded text, so a correctly-
@@ -1275,6 +1300,7 @@ const bool token_loop_diag_enabled =
         engine.qwen4exp_full_graph_failure = "MTP failed after emitting output";
         return;
     }
+    std::vector<float> diag_decode_core_ms;  // per-token forward (graph submit+sync)
     if (!mtp_started) for (int step = 0; step < max_new_tokens; ++step) {
         auto diag_loop_iter_start = std::chrono::high_resolution_clock::now();
         // Cooperative shutdown checkpoint: a decode step can take many
@@ -1571,6 +1597,7 @@ const bool token_loop_diag_enabled =
             hc_collapse_output(engine, decode_hidden.data(), 1, D);
         double token_wall_ms = std::chrono::duration<double, std::milli>(
             std::chrono::high_resolution_clock::now() - token_wall_start).count();
+        diag_decode_core_ms.push_back(static_cast<float>(token_wall_ms));
         auto token_snap_after = perf().snapshot();
         char token_label[32];
         snprintf(token_label, sizeof(token_label), "TOKEN %5d", step);
@@ -1615,6 +1642,24 @@ const bool token_loop_diag_enabled =
     
     // prefetcher is caller-owned (started once for the whole session by
     // main.cpp) -- not stopped here.
+    // Profiler-free split of a decode step: the forward call (graph submit plus
+    // the sync that returns the logits) against the rest of the loop
+    // (sampling, tokenizer, emit). nsys inflates this workload by ~25%, so
+    // these host medians are the numbers a change has to move.
+    if (!diag_decode_core_ms.empty()) {
+        std::vector<float> iter_ms = stats_scope.s.step_ms;
+        auto med = [](std::vector<float> &v) {
+            if (v.empty()) return 0.0;
+            const size_t mid = v.size() / 2;
+            std::nth_element(v.begin(), v.begin() + mid, v.end());
+            return double(v[mid]);
+        };
+        const double core = med(diag_decode_core_ms);
+        const double iter = med(iter_ms);
+        LOG_INFO("[DECODE-BREAKDOWN] tokens=%zu step_median=%.2fms forward_median=%.2fms rest_median=%.2fms\n",
+                 diag_decode_core_ms.size(), iter, core,
+                 std::max(0.0, iter - core));
+    }
     if (!bench_silent && reasoning.think_tokens > 0) {
         std::cout << "\n[Reasoning: " << reasoning.think_tokens << " tokens | Output: "
                   << reasoning.output_tokens << " tokens]\n";

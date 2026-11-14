@@ -1,5 +1,7 @@
 #include <algorithm>
 #include "mtp_graph_runtime.hpp"
+#include "nvtx_range.hpp"
+#include <cuda_runtime.h>
 
 #if defined(ZEROMOE_USE_GGML_CUDA)
 #include <climits>
@@ -76,7 +78,7 @@ std::unique_ptr<MtpGraphRuntime> MtpGraphRuntime::create(
         ggml_nelements(g.embedding) != static_cast<int64_t>(shape.embedding) ||
         ggml_nelements(g.hidden) != static_cast<int64_t>(shape.hidden) ||
         ggml_nelements(g.final_streams) != static_cast<int64_t>(shape.hidden) ||
-        ggml_nelements(g.logits) != static_cast<int64_t>(shape.vocab)) {
+        ggml_nelements(g.logits) != static_cast<int64_t>(g.logit_token_ids.empty() ? shape.vocab : g.logit_token_ids.size())) {
       error = "draft graph shape or placement does not match the requested shape";
       return nullptr;
     }
@@ -108,6 +110,7 @@ std::unique_ptr<MtpGraphRuntime> MtpGraphRuntime::create(
     result->memory_.scheduler_alloc_ms = scheduler_alloc_ms;
     result->hidden_scratch_.resize(shape.hidden);
     result->logits_scratch_.resize(shape.vocab);
+    result->pin_logits_scratch();
     g.ready = true;
     const auto reset_started = std::chrono::steady_clock::now();
     if (!result->reset(error)) return nullptr;
@@ -150,7 +153,7 @@ std::unique_ptr<MtpGraphRuntime> MtpGraphRuntime::create(
       ggml_nelements(g.embedding) != static_cast<int64_t>(shape.embedding) ||
       ggml_nelements(g.hidden) != static_cast<int64_t>(shape.hidden) ||
       ggml_nelements(g.final_streams) != static_cast<int64_t>(shape.hidden) ||
-      ggml_nelements(g.logits) != static_cast<int64_t>(shape.vocab)) {
+      ggml_nelements(g.logits) != static_cast<int64_t>(g.logit_token_ids.empty() ? shape.vocab : g.logit_token_ids.size())) {
     error = "draft graph shape or placement changed between measure and build";
     return nullptr;
   }
@@ -201,6 +204,7 @@ std::unique_ptr<MtpGraphRuntime> MtpGraphRuntime::create(
   }
   result->hidden_scratch_.resize(shape.hidden);
   result->logits_scratch_.resize(shape.vocab);
+  result->pin_logits_scratch();
   g.ready = true;
   const auto reset_started = std::chrono::steady_clock::now();
   if (!result->reset(error)) return nullptr;
@@ -216,8 +220,15 @@ std::unique_ptr<MtpGraphRuntime> MtpGraphRuntime::create(
 MtpGraphRuntime::~MtpGraphRuntime() {
   state_.reset();
   std::vector<float>().swap(hidden_scratch_);
+  if (logits_pinned_) cudaHostUnregister(logits_scratch_.data());
   std::vector<float>().swap(logits_scratch_);
   MemoryGuard::release_host_bytes(workspace_reservation_);
+}
+
+void MtpGraphRuntime::pin_logits_scratch() {
+  // Best effort: an unpinned buffer only costs speed.
+  logits_pinned_ = cudaHostRegister(logits_scratch_.data(), logits_scratch_.size() * sizeof(float),
+                                    cudaHostRegisterPortable) == cudaSuccess;
 }
 
 bool MtpGraphRuntime::replay(const MtpGraphRequest &r, std::string &error) {
@@ -244,17 +255,33 @@ bool MtpGraphRuntime::replay(const MtpGraphRequest &r, std::string &error) {
   ggml_backend_sched_synchronize(g.sched);
   ggml_backend_tensor_get(g.final_streams, hidden_scratch_.data(), 0,
                           hidden_scratch_.size() * sizeof(float));
-  ggml_backend_tensor_get(g.logits, logits_scratch_.data(), 0,
-                          logits_scratch_.size() * sizeof(float));
-  const auto finite = [](float v) { return std::isfinite(v); };
-  if (!std::all_of(hidden_scratch_.begin(), hidden_scratch_.end(), finite) ||
-      !std::all_of(logits_scratch_.begin(), logits_scratch_.end(), finite)) {
+  const size_t scored = static_cast<size_t>(ggml_nelements(g.logits));  // < vocab when the draft head is a token subset
+  { ZE_NVTX("dr.get_logits");
+  ggml_backend_tensor_get(g.logits, logits_scratch_.data(), 0, scored * sizeof(float)); }
+  ZE_NVTX("dr.post");
+  // Integer exponent test: vectorises, unlike std::all_of(std::isfinite) over 248k floats.
+  const auto all_finite = [](const float *x, size_t n) {
+    uint32_t bad = 0;
+    for (size_t i = 0; i < n; ++i) {
+      uint32_t b;
+      std::memcpy(&b, x + i, sizeof(b));
+      bad |= static_cast<uint32_t>(((b >> 23) & 0xffu) == 0xffu);
+    }
+    return bad == 0;
+  };
+  if (!all_finite(hidden_scratch_.data(), hidden_scratch_.size()) ||
+      !all_finite(logits_scratch_.data(), scored)) {
     error = "draft graph produced non-finite output; reset required";
     cursor_.poison();
     return false;
   }
   std::copy(hidden_scratch_.begin(), hidden_scratch_.end(), r.next_hidden.begin());
-  std::copy(logits_scratch_.begin(), logits_scratch_.end(), r.logits.begin());
+  if (g.logit_token_ids.empty()) {
+    std::copy(logits_scratch_.begin(), logits_scratch_.end(), r.logits.begin());
+  } else {
+    std::fill(r.logits.begin(), r.logits.end(), -std::numeric_limits<float>::infinity());
+    for (size_t i = 0; i < scored; ++i) r.logits[static_cast<size_t>(g.logit_token_ids[i])] = logits_scratch_[i];
+  }
   cursor_.commit();
   ++replay_count_;
   has_output_ = true;
@@ -271,6 +298,15 @@ bool MtpGraphRuntime::reset(std::string &error) {
   }
   if (g.state.buffer) ggml_backend_buffer_clear(g.state.buffer, 0);
   cursor_.reset();
+  g.window_start = 0;
+  has_output_ = false;
+  return true;
+}
+
+bool MtpGraphRuntime::skip_to(int position, std::string &error) {
+  error = cursor_.skip_to(position);
+  if (!error.empty()) return false;
+  state_->window_start = position;
   has_output_ = false;
   return true;
 }

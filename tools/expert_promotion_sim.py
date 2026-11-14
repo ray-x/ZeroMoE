@@ -82,7 +82,7 @@ def run_tiered(trace, hot, K, T=2, F=64, decay_every=4096, cap=10**9, rotate=Fal
     return miss, tot, prom
 
 def run_batch(trace, hot, K, period=13, swaps=96, minc=2.0, margin=1.5, decay=0.9):
-    """Strata-style: decayed per-(layer,expert) usage; every `period` tokens swap the best candidates in."""
+    """Periodic swap: decayed per-(layer,expert) usage; every `period` tokens swap the best candidates in."""
     res = [set(hot[l]) for l in range(L)]
     fill = [K[l] - len(hot[l]) for l in range(L)]
     use = [collections.defaultdict(float) for _ in range(L)]

@@ -29,9 +29,9 @@ void expect_valid(const char *mode, bool want) {
 }  // namespace
 
 int main() {
-  // "auto" is the default: promotion follows MTP (the speculative path is where it pays most and is measured).
+  // "auto" is the default and is on with or without MTP (plain decode measured +40-66% on poorly covered prompts, -3% worst case).
   expect_level("auto", true, 2);
-  expect_level("auto", false, 0);
+  expect_level("auto", false, 2);
   // An explicit setting always wins over MTP in both directions.
   expect_level("on", false, 2);
   expect_level("on", true, 2);

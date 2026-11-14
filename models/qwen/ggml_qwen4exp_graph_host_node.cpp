@@ -600,6 +600,53 @@ extern "C" int zeromoe_ggml_sched_early_cpu(
   return 1;
 }
 
+// Asked by the patched scheduler (patch host-node/0004) before the lane runs: may the GPU split after it be launched first? 1 = yes, the
+// producer stream now waits on the lane's gate, and the scheduler will run the lane next (this must mirror the checks above).
+extern "C" int zeromoe_ggml_sched_early_cpu_pregate(
+    ggml_backend_t backend, ggml_cgraph *graph, ggml_backend_t next_backend) {
+  if (zeromoe::graphsettings::active_settings().tun.early_ready_prelaunch.value == 0)
+    return 0;
+  // The setting is opt-in, so log the first few decline reasons: a silent 0 is
+  // indistinguishable from the feature being off.
+  static int traced_off = 0, traced_ok = 0;
+  auto decline = [&](const char *why) {
+    if (traced_off < 8) {
+      ++traced_off;
+      LOG_WARN("[PREGATE] decline: %s\n", why);
+    }
+    return 0;
+  };
+  EarlyReadyLane *context = nullptr;
+  for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+    auto *node = ggml_graph_node(graph, i);
+    if (node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE ||
+        node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE)
+      continue;
+    if (node->op != GGML_OP_MAP_CUSTOM1 || !node->extra)
+      return decline("split is not exactly one early-ready marker");
+    if (context)
+      return decline("more than one early-ready marker in the split");
+    auto *candidate = static_cast<EarlyReadyLane *>(node->extra);
+    if (candidate->magic != EarlyReadyLane::kMagic)
+      return decline("marker magic mismatch");
+    context = candidate;
+  }
+  if (!context)
+    return decline("no early-ready marker in the split");
+  if (context->cpu != backend) return decline("split backend is not the lane's CPU backend");
+  if (context->device < 0) return decline("lane has no CUDA device");
+  // Only the CUDA backend that owns the lane's producer stream can be gated.
+  const std::string want = "CUDA" + std::to_string(context->device);
+  if (want != ggml_backend_dev_name(ggml_backend_get_device(next_backend)))
+    return decline("next backend is not the lane's CUDA device");
+  if (!context->gate_next()) return decline("gate_next refused");
+  if (traced_ok < 4) {
+    ++traced_ok;
+    LOG_WARN("[PREGATE] accepted (launching the next GPU split ahead of the lane)\n");
+  }
+  return 1;
+}
+
 extern "C" bool zeromoe_qwen4exp_cuda_host_node_enqueue(
     const ggml_tensor *node, cudaStream_t stream) {
   if (!node || node->op != GGML_OP_CPY || !node->extra || !stream)
@@ -627,6 +674,25 @@ extern "C" bool zeromoe_qwen4exp_cuda_host_node_enqueue(
         static_cast<const Qwen4ExpUsageTrackContext *>(node->extra);
     if (maybe_usage->magic == Qwen4ExpUsageTrackContext::kMagic)
       return qwen4exp_cuda_usage_track_node_enqueue(node, stream);
+  }
+  {
+    // Diagnostic token-boundary marker (see Qwen4ExpMarkerContext): the copy
+    // is consumed and replaced by an event record at this node's position on
+    // the stream. Nothing is read or written, so numerics are unaffected.
+    const auto *maybe_marker =
+        static_cast<const Qwen4ExpMarkerContext *>(node->extra);
+    if (maybe_marker->magic == Qwen4ExpMarkerContext::kMagic) {
+      if (!maybe_marker->event || !node->src[0] || !node->src[0]->data)
+        return false;
+      cudaStreamCaptureStatus capture;
+      if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess)
+        return false;
+      return (capture == cudaStreamCaptureStatusNone
+                  ? cudaEventRecord(maybe_marker->event, stream)
+                  : cudaEventRecordWithFlags(maybe_marker->event, stream,
+                                             cudaEventRecordExternal)) ==
+             cudaSuccess;
+    }
   }
   auto *ctx = static_cast<Qwen4ExpCudaHostNodeContext *>(node->extra);
   const bool needs_host_weights = !ctx->gpu_reduce;

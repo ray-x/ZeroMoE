@@ -98,6 +98,10 @@ class FullGraphModel {
   virtual GraphMemoryPlan plan_decode_memory(const StreamingEngine &) const {
     return {};
   }
+  // Optional, idempotent adjustment of engine-owned placement knobs before
+  // plan_decode_memory() runs (for example, fitting a usage-ranked expert
+  // budget to free device memory). Implementations must not allocate.
+  virtual void adjust_decode_plan_inputs(StreamingEngine &) const {}
   // Some native-cache graphs cannot size their final decode headroom until
   // dense weights and expert pools have been allocated and placement has
   // been resolved. Such adapters return Unknown during early startup, then

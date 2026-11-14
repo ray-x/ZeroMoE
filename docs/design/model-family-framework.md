@@ -434,7 +434,7 @@ select a different strategy automatically. The extension stays opt-in pending st
   changes decode logits after the long prompt. The current isolated check disables GPU assist in both control
   and candidate. The no-assist control reproduces all repeated-prompt logits exactly; candidate validation **failed**: minimum short-request cosine 0.9932799, long-request cosine 0.9732832
   (required 0.999). The phase placement itself reproduces repeated-request logits exactly. Root cause is unresolved;
-  see `docs/handoff-2026-10-23-phase-cache.md`. Its standard DDR+VRAM profile has incomplete identity coverage and existing SSD demand loads;
+  see `~/Projects/ZeroMoE-handoff/handoff-2026-10-23-phase-cache.md`. Its standard DDR+VRAM profile has incomplete identity coverage and existing SSD demand loads;
   those are distinct from extension refills, which read only pinned, ready DDR sources.
 
 No frozen performance bands were rerun, and these short correctness runs do not establish a steady-state

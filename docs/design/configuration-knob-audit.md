@@ -2275,7 +2275,7 @@ Current status (2026-10-27): K0032 is removed; the six remaining source guards a
 
 | K1154 `ZEROMOE_MTP_WINDOW_PROBE` | current master | A timing-only probe ran a prompt-tail window repeatedly and returned before generation. | REMOVED 2026-10-28; probe code and its environment control deleted. | No inference behavior changed. | LOW | `core/qwen4exp_graph_mtp.cpp` |
 
-| K1155 `ZEROMOE_QWEN4EXP_MTP_WINDOW` | current master | `=0` selects stepwise graph-target verification while leaving graph-native MTP enabled; used to isolate the active window/prefix-commit correctness failure. | KEEP and document for user review; no equivalent llama.cpp setting selects ZeroMoE's graph verification shape. | MTP correctness isolation only. | MEDIUM | `core/qwen4exp_graph_mtp.cpp`; `docs/handoff/qwen4exp-mtp-current.md` |
+| K1155 `ZEROMOE_QWEN4EXP_MTP_WINDOW` | current master | `=0` selects stepwise graph-target verification while leaving graph-native MTP enabled; used to isolate the active window/prefix-commit correctness failure. | KEEP and document for user review; no equivalent llama.cpp setting selects ZeroMoE's graph verification shape. | MTP correctness isolation only. | MEDIUM | `core/qwen4exp_graph_mtp.cpp`; `~/Projects/ZeroMoE-handoff/qwen4exp-mtp-current.md` |
 
 ### 2026-10-28 — move two diagnostics to DEBUG verbosity
 

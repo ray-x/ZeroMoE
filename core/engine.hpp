@@ -477,7 +477,11 @@ public:
     float qwen4exp_option_b_min_coverage = 0.80f;
     bool qwen4exp_option_b_right_size_top_n = false;
     int qwen4exp_option_b_global_top_k = 0;
+    bool qwen4exp_option_b_global_top_k_auto = false;
     int prefill_batch_tokens = 0; // EngineConfig::prefill_batch_tokens (0 = family default)
+    int cluster_split_layer = 0;  // EngineConfig::cluster_split_layer (0 = unsplit decode graph)
+    int cluster_layer_lo = 0;     // EngineConfig::cluster_layer_lo / _hi (hi 0 = whole model)
+    int cluster_layer_hi = 0;
     bool capture_prefill_usage = false; // derived from prefill_pin_file and freeze_usage_stats
     int omp_max_threads = 0; // EngineConfig::omp_max_threads; set by -t/--threads
   bool ignore_eos = false; // continue generation past EOS/stop tokens
@@ -493,6 +497,11 @@ public:
     int qwen4exp_option_b_stage_count = 1;
     std::vector<uint8_t> qwen4exp_option_b_hot_mask;
     std::vector<int> qwen4exp_option_b_layers;
+    // Config allow-list before startup usage-file filtering. The planner runs
+    // before the preload pass finalizes qwen4exp_option_b_layers, so it reads
+    // this copy to price the decode hot set the graph will select.
+    int qwen4exp_option_b_config_layer = -1;
+    std::vector<int> qwen4exp_option_b_config_layers;
     std::unordered_map<int, double> qwen4exp_option_b_layer_coverage;
     std::unordered_map<int, std::vector<uint8_t>>
         qwen4exp_option_b_hot_masks;
@@ -511,6 +520,7 @@ public:
     // at startup, same convention as qwen4exp_cpu_offload_layers) so the
     // binary_search below is valid.
     bool qwen4exp_gpu_stage_enabled = false;
+    int qwen4exp_cold_gpu_assist_slots = 0;
     std::vector<int> qwen4exp_gpu_stage_layers;
 
     // Decode-only router-usage tap: batches every layer's real routed
@@ -700,6 +710,22 @@ public:
     // scratch buffers). Sized [S * hc_mult * D] floats, resized once per
     // layers_forward_gguf call (S can change between prefill and decode).
     std::vector<float> hc_stream_buf;
+    // Qwen-only 64-byte aligned home for the expanded HC input. ggml requires
+    // TENSOR_ALIGNMENT (64) for a buffer pointer, and std::vector<float> only
+    // guarantees 16, so binding the graph input to hc_stream_buf is rejected.
+    // When this is allocated (Qwen graph paths) every HC-stream reader/writer
+    // goes through hc_stream_data()/hc_stream_elems(); for every other family
+    // it stays null and those accessors return hc_stream_buf unchanged.
+    void *hc_stream_aligned = nullptr;
+    size_t hc_stream_aligned_bytes = 0;
+    float *hc_stream_data() {
+      return hc_stream_aligned ? static_cast<float *>(hc_stream_aligned)
+                               : hc_stream_buf.data();
+    }
+    size_t hc_stream_elems() const {
+      return hc_stream_aligned ? hc_stream_aligned_bytes / sizeof(float)
+                               : hc_stream_buf.size();
+    }
     // Reference HC carry: previous FFN pre-mix feeds the next layer's
     // attention, and the final FFN pre-mix collapses V4.1 output.
     std::vector<float> hc_pending_pre_mix;
@@ -1141,6 +1167,11 @@ public:
         for (float* p : Kc) if (p) free(p);
         for (float* p : Vc) if (p) free(p);
         for (float* p : KVc) if (p) free(p);
+        if (hc_stream_aligned) {
+            free(hc_stream_aligned);
+            hc_stream_aligned = nullptr;
+            hc_stream_aligned_bytes = 0;
+        }
         MemoryGuard::release_host_bytes(host_memory_reservation_bytes);
         host_memory_reservation_bytes = 0;
 
@@ -2846,6 +2877,11 @@ public:
         for (size_t layer = 0; layer < requested.size(); ++layer) {
             if (!requested[layer] || layers_experts[layer].size() < (size_t)n_experts)
                 continue;
+            // Cluster range node: layers outside [cluster_layer_lo, cluster_layer_hi) belong to the other node and
+            // are never executed here, so they get no DDR arena (about 0.66 GiB each for Qwen 3.8 Flash).
+            if (cluster_layer_hi > 0 &&
+                ((int)layer < cluster_layer_lo || (int)layer >= cluster_layer_hi))
+                continue;
 
             size_t gb = 0, ub = 0, db = 0;
             const GGUFTensor *gM = nullptr, *uM = nullptr, *dM = nullptr;
@@ -3122,6 +3158,12 @@ public:
         }
         arena.ready = true;
         return true;
+    }
+
+    // True for a layer that belongs to the other node of a cluster layer range: this process never runs it, so it needs
+    // no DDR arena, no expert source and no placement.
+    bool cluster_layer_outside_range(int layer) const {
+        return cluster_layer_hi > 0 && (layer < cluster_layer_lo || layer >= cluster_layer_hi);
     }
 
     bool qwen_ram_vram_only_layer(int layer) const {

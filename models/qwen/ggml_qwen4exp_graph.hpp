@@ -1,4 +1,6 @@
 #pragma once
+#include <cstdlib>
+#include "graph_settings.hpp"
 
 // Qwen4Exp full graph.  The implementation is deliberately kept behind this
 // small bridge so the per-layer path remains available as an explicit
@@ -39,6 +41,42 @@ bool qwen4exp_full_graph_device_expert_trailing();
 // Bytes in the resident dense-weight manifest consumed by the shared Qwen
 // graph. The Qwen35MoE memory planner uses the same predicate as its arena.
 size_t qwen35moe_full_graph_dense_weight_bytes(const StreamingEngine &engine);
+
+// Device budget for the graph-native MTP draft head (NextN weights + KV +
+// workspace). The decode planner and auto-K reserve it when MTP is enabled so
+// the trunk hot set cannot starve the draft build.
+//
+// Sized from the measured draft footprint, not a round number: the shared
+// Q4_K_M checkpoint loads 2,414,401,280 B of weights (2.25 GiB) plus 2 MiB of
+// state and ~1.2 MiB of workspace, i.e. 2.25 GiB. The old 3 GiB figure held
+// 0.75 GiB that never gets allocated, and the reserve is charged against the
+// decode hot set -- at 16K that was ~530 hot experts the trunk could not hold.
+// 2.5 GiB keeps a 0.25 GiB cushion for backend allocation granularity.
+inline constexpr size_t qwen4exp_mtp_draft_budget_bytes =
+    static_cast<size_t>(5) << 29;
+
+// graph_decode_reserve_trim_mib: bytes taken off the decode reserves (planner, admission, arena margin). The draft's hard cap
+// (qwen4exp_mtp_draft_budget_bytes) is unchanged. 0 by default.
+inline size_t qwen4exp_decode_reserve_trim_bytes() {
+  const long mib = zeromoe::graphsettings::active_settings().tun.decode_reserve_trim_mib.value;
+  return mib > 0 ? static_cast<size_t>(mib) << 20 : size_t{0};
+}
+
+// Clamp (or auto-size, when qwen4exp_option_b_global_top_k is negative) the
+// global Option-B expert count so the decode hot set fits beside the graph's
+// dense arena, F32 state, workspace and construction reserve for the current
+// context, decode batch and free device memory. Idempotent; the plan and every
+// decode graph then select the same set.
+void qwen4exp_full_graph_fit_global_hot_set(StreamingEngine &engine);
+
+// Device bytes the one-token decode graph's state arena will allocate for
+// `kv_capacity` attention rows: F32 KV for the full-attention layers, the GDN
+// recurrent state and convolution history for the recurrent layers, and the
+// PLE convolution history on PLE layers. Mirrors init_device_state_arena()
+// (including its per-allocation slack) so the planner and the arena cannot
+// disagree. Returns 0 when the architecture dimensions are unusable.
+size_t qwen4exp_full_graph_decode_state_bytes(const StreamingEngine &engine,
+                                              int kv_capacity);
 
 // Build/rebuild the graph for a prompt shape.  This is intended to run before
 // the measured prefill window, just as llama.cpp builds its graph before execution.

@@ -29,6 +29,7 @@ a built binary.
 | `--drop-pages` | Drop expert pages from the OS page cache after use. |
 | `--direct-io` | `O_DIRECT` expert-slab reads (Linux only; requires a model repacked with `tools/gguf_tool pack`). Falls back to buffered reads automatically if unsupported/unaligned. (`unpacked_expert_format` is TOML-config-only — see `--config`.) |
 | `--io-uring` | Batch the async prefetcher's per-expert reads through `io_uring` (Linux only, kernel ≥ 5.6; independent of `--direct-io`). Falls back to sequential `pread`s automatically if unsupported. |
+| `--cluster-split-layer N` | DeepSeek-V4.1 decode only: run the decode graph as layers `[0,N)` then `[N,end)` in one process, handing the hyper-connection streams and carry between them (TOML `cluster_split_layer`). Results must equal the unsplit run bit for bit; see `scripts/check_split_decode.sh` and `docs/design/cluster-pipeline.md`. Default off. |
 | `--prefetch-threads <N>` | Concurrent async prefetcher worker threads (default: 2). |
 | `--promote-threshold <N>` | Number of host re-hits before an async host→device (H2D) promote (default: 1). |
 | `--pin-threshold <N>` | VRAM-resident hit-count before permanently pinning an expert (never evicted; default: 8, `0` = off). |

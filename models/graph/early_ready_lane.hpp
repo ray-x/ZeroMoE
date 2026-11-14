@@ -35,6 +35,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 extern "C" int ggml_backend_sched_early_cpu_supported() __attribute__((weak));
@@ -73,6 +74,11 @@ inline void log_moe_route_trace_record(int layer, const int32_t *ids, int count)
 }
 
 struct EarlyReadyLane {
+  using CpuColdGraphBuilder = std::function<ggml_tensor *(
+      ggml_context *, ggml_tensor *, ggml_tensor *, ggml_tensor *,
+      ggml_tensor *, ggml_tensor *, const moe_routed::ExpertWeights &,
+      std::shared_ptr<void> &)>;
+
   static constexpr uint64_t kMagic = 0x514541524c593133ull;
   uint64_t magic = kMagic;
   ggml_context *ctx = nullptr;
@@ -128,6 +134,15 @@ struct EarlyReadyLane {
                                  // distinct from `completed`, which marks run() finished (§3.8)
   bool skip_all_hot = false;
   bool async_output_copy = false;
+  // Optional adapter-owned fused CPU operator and its scratch lifetime.
+  std::shared_ptr<void> cpu_cold_graph_owner;
+  // Launch-ahead gate (docs/design/qwen-launch-hiding.md): a 32-bit counter in mapped pinned memory. gate_next() makes the producer
+  // stream wait for counter >= token before the following GPU split's graph runs; run() releases it with a stream-ordered write
+  // after the cold result copy, so that split can be launched before the lane runs.
+  uint32_t *gate_host = nullptr;
+  unsigned long long gate_dev = 0;
+  uint32_t gate_token = 0, gate_pending = 0;
+  bool gate_failed = false;
   bool resident_tables = false;
   std::vector<uint8_t> cold_mask;
   // Buffers owned on behalf of the builder (e.g. host copies of routing tables).
@@ -137,6 +152,12 @@ struct EarlyReadyLane {
   uint64_t all_hot_visits = 0, all_hot_skips = 0;
   uint64_t output_uploads = 0;
   int64_t wait_us = 0, compute_us = 0;
+  // Profiler-free per-layer attribution: the host gap between this lane's
+  // exit and the next lane's entry covers the merge plus the next layer's
+  // graph submission (and the token boundary once per token). nsys distorts
+  // this workload by ~25%, so these host timings are the acceptance numbers.
+  int64_t gap_us = 0, gap_max_us = 0;
+  std::vector<int64_t> gap_samples, wait_samples, cpu_samples;
   int64_t begin_us = 0, p1_us = 0, p2_us = 0, plain_us = 0; // lane breakdown: begin_load, phase-1 graph, phase-2 graph, unsplit graph
 
   ~EarlyReadyLane() {
@@ -166,12 +187,14 @@ struct EarlyReadyLane {
   // Separate gate/up/down expert tensors (Qwen4Exp).
   bool prepare(ggml_backend_t backend, int dev, int dim, int topk,
                ggml_tensor *gate, ggml_tensor *up, ggml_tensor *down,
-               ggml_tensor *remap, ggml_tensor *mask, int ntok = 1) {
+               ggml_tensor *remap, ggml_tensor *mask, int ntok = 1,
+               CpuColdGraphBuilder cold_builder = {}) {
     moe_routed::ExpertWeights w;
     w.gate = gate;
     w.up = up;
     w.down = down;
-    return prepare(backend, dev, dim, topk, w, remap, mask, ntok);
+    return prepare(backend, dev, dim, topk, w, remap, mask, ntok,
+                   std::move(cold_builder));
   }
 
   // The host route tables (cpu_remap/cpu_mask, shared with the owner) changed between graph runs
@@ -231,7 +254,10 @@ struct EarlyReadyLane {
 
   bool prepare(ggml_backend_t backend, int dev, int dim, int topk,
                const moe_routed::ExpertWeights &w,
-               ggml_tensor *remap, ggml_tensor *mask, int ntok = 1) {
+               ggml_tensor *remap, ggml_tensor *mask, int ntok = 1,
+               CpuColdGraphBuilder cold_builder = {}) {
+    const bool fused_builder_requested = static_cast<bool>(cold_builder);
+    bool fused_builder_used = false;
     n_tok = ntok < 1 ? 1 : ntok;
     ggml_tensor *gate = w.gate_up ? w.gate_up : w.gate;
     ggml_tensor *up = w.gate_up ? nullptr : w.up;
@@ -245,7 +271,18 @@ struct EarlyReadyLane {
     expert_bytes = ggml_row_size(gate->type, gate->ne[0]) * gate->ne[1] +
                    (up ? ggml_row_size(up->type, up->ne[0]) * up->ne[1] : 0) +
                    ggml_row_size(down->type, down->ne[0]) * down->ne[1];
-    skip_all_hot = zeromoe::graphsettings::active_settings().tun.early_ready_skip_all_hot.value != 0;
+    {
+      const auto &st = zeromoe::graphsettings::active_settings();
+      skip_all_hot = st.tun.early_ready_skip_all_hot.value != 0;
+      // Qwen on one GPU defaults to skipping the lane on all-hot layers (bitwise identical logits, +1-1.5% on one RTX 3090; it was
+      // 7% slower with a second GPU or remote worker, which keep the old default). An explicit setting always wins.
+      if (st.tun.early_ready_skip_all_hot.src == zeromoe::graphsettings::Source::Default &&
+          st.family == zeromoe::graphsettings::Family::Qwen) {
+        const bool second_gpu = st.tun.gpu1_hot_gib.value > 0.0 || !st.tun.remote_experts.value.empty() ||
+                                (!st.tun.gpu1_layers.value.empty() && st.tun.gpu1_layers.value != "0");
+        skip_all_hot = !second_gpu;
+      }
+    }
     // Accepted production profile (early-ready + immutable resident route tables +
     // asynchronous cold-output upload): on unless explicitly disabled with =0.
     async_output_copy = zeromoe::graphsettings::active_settings().tun.early_ready_async_output.value != 0;
@@ -255,12 +292,22 @@ struct EarlyReadyLane {
       cold_mask[e] = static_cast<const float *>(mask->data)[e] != 0.0f;
     // Conservative admission for metadata, pins and small FFN intermediates.
     const size_t reserve = 2 * 1024 * 1024;
-    if (!MemoryGuard::try_reserve_host_bytes(reserve)) return false;
+    if (!MemoryGuard::try_reserve_host_bytes(reserve)) {
+      LOG_ERROR("[EARLY-READY-PREPARE] layer=%d failed host reservation; "
+                "fused_builder=%d\n", trace_layer,
+                fused_builder_requested ? 1 : 0);
+      return false;
+    }
     reservation = reserve;
     const size_t meta = 256 * ggml_tensor_overhead() +
                         ggml_graph_overhead_custom(256, false);
     ctx = ggml_init({meta, nullptr, true});
-    if (!ctx) return false;
+    if (!ctx) {
+      LOG_ERROR("[EARLY-READY-PREPARE] layer=%d failed private context; "
+                "fused_builder=%d\n", trace_layer,
+                fused_builder_requested ? 1 : 0);
+      return false;
+    }
     const auto align = [](size_t n) { return (n + 63) & ~size_t(63); };
     const size_t rows = static_cast<size_t>(k) * n_tok;
     const size_t id_off = align(static_cast<size_t>(d) * n_tok * sizeof(float));
@@ -269,10 +316,18 @@ struct EarlyReadyLane {
     const size_t out_off = pos_off + 64;
     const size_t pin_bytes = out_off + align(static_cast<size_t>(d) * rows * sizeof(float));
     cudaSetDevice(device);
+    // No cudaEventBlockingSync on `ready`: the lane synchronizes on it once per
+    // layer (48 times per decode token), and the blocking flag makes the host
+    // sleep-then-wake instead of spinning, which showed up as per-layer device
+    // idle (0.23 ms/layer measured with the 100+4*l markers).
     if (pinned.allocate(pin_bytes, device) != cudaSuccess ||
-        ready.create(cudaEventDisableTiming | cudaEventBlockingSync, device) !=
-            cudaSuccess)
-      return false;
+        ready.create(cudaEventDisableTiming, device) != cudaSuccess)
+      {
+        LOG_ERROR("[EARLY-READY-PREPARE] layer=%d failed pinned buffers; "
+                  "fused_builder=%d\n", trace_layer,
+                  fused_builder_requested ? 1 : 0);
+        return false;
+      }
     std::memset(pinned.get(), 0, pin_bytes);
     auto *base = pinned.get();
     input = reinterpret_cast<float *>(base);
@@ -287,14 +342,6 @@ struct EarlyReadyLane {
     x->data = input; x->buffer = pinned_buffer;
     route->data = ids; route->buffer = pinned_buffer;
     prob->data = weights; prob->buffer = pinned_buffer;
-    // The route tables are [1, n_experts, 1]: ggml_get_rows wants one index per
-    // element, so look up the flattened ids and restore the [k, n_tok] layout.
-    auto *route_flat = n_tok == 1 ? route : ggml_reshape_1d(ctx, route, static_cast<int64_t>(k) * n_tok);
-    auto *cold_ids = ggml_reshape_2d(ctx,
-        ggml_get_rows(ctx, alias(ctx, remap), route_flat), k, n_tok);
-    auto *cold_mask_rows = ggml_get_rows(ctx, alias(ctx, mask), route_flat);
-    auto *cold_weights = ggml_mul(ctx, prob,
-        n_tok == 1 ? cold_mask_rows : ggml_reshape_3d(ctx, cold_mask_rows, 1, k, n_tok));
     moe_routed::ExpertWeights private_w;
     if (w.gate_up) {
       private_w.gate_up = alias(ctx, w.gate_up);
@@ -303,16 +350,46 @@ struct EarlyReadyLane {
       private_w.up = alias(ctx, w.up);
     }
     private_w.down = alias(ctx, down);
-    const moe_routed::FfnNodes ffn =
-        moe_routed::expert_ffn(ctx, private_w, x, cold_ids, swiglu_clamp,
-                                swiglu_clamp_fused);
-    output = ggml_mul(ctx, ffn.down, cold_weights);
+    if (cold_builder) {
+      std::shared_ptr<void> owner;
+      output = cold_builder(ctx, x, route, prob, alias(ctx, remap),
+                            alias(ctx, mask), private_w, owner);
+      fused_builder_used = output != nullptr;
+      if (output)
+        cpu_cold_graph_owner = std::move(owner);
+    }
+    if (!output) {
+      // The route tables are [1, n_experts, 1]: ggml_get_rows wants one index
+      // per element, so look up flattened ids and restore [k, n_tok].
+      auto *route_flat = n_tok == 1 ? route : ggml_reshape_1d(ctx, route, static_cast<int64_t>(k) * n_tok);
+      auto *cold_ids = ggml_reshape_2d(
+          ctx, ggml_get_rows(ctx, alias(ctx, remap), route_flat), k, n_tok);
+      auto *cold_mask_rows = ggml_get_rows(ctx, alias(ctx, mask), route_flat);
+      auto *cold_weights = ggml_mul(
+          ctx, prob, n_tok == 1 ? cold_mask_rows
+                                : ggml_reshape_3d(ctx, cold_mask_rows, 1, k, n_tok));
+      const moe_routed::FfnNodes ffn =
+          moe_routed::expert_ffn(ctx, private_w, x, cold_ids, swiglu_clamp,
+                                 swiglu_clamp_fused);
+      output = ggml_mul(ctx, ffn.down, cold_weights);
+    }
     output->data = base + out_off; output->buffer = pinned_buffer;
     graph = ggml_new_graph_custom(ctx, 256, false);
     ggml_build_forward_expand(graph, output);
     scratch = ggml_backend_alloc_ctx_tensors(ctx, cpu);
-    return scratch && meta + pin_bytes + ggml_backend_buffer_get_size(scratch)
-                                     <= reservation;
+    const size_t scratch_bytes =
+        scratch ? ggml_backend_buffer_get_size(scratch) : 0;
+    const bool prepared =
+        (scratch || fused_builder_used) &&
+        meta + pin_bytes + scratch_bytes <= reservation;
+    if (!prepared)
+      LOG_ERROR("[EARLY-READY-PREPARE] layer=%d fused_requested=%d "
+                "fused_used=%d scratch=%zu metadata=%zu pinned=%zu "
+                "reserved=%zu\n",
+                trace_layer, fused_builder_requested ? 1 : 0,
+                fused_builder_used ? 1 : 0, scratch_bytes, meta, pin_bytes,
+                reservation);
+    return prepared;
   }
 
   // Builds the private GPU graph for up to shared->slots cold experts. Separate gate/up/down tensors only.
@@ -425,8 +502,7 @@ struct EarlyReadyLane {
 
   bool prepare_prediction_readback(ggml_backend_t backend, ggml_context *outer_ctx) {
     if (prediction_pinned.allocate(128 + k * sizeof(int32_t), device) != cudaSuccess ||
-        prediction_ready.create(cudaEventDisableTiming | cudaEventBlockingSync,
-                                device) != cudaSuccess) return false;
+        prediction_ready.create(cudaEventDisableTiming, device) != cudaSuccess) return false;
     prediction_ids = reinterpret_cast<int32_t *>(prediction_pinned.get());
     prediction_epoch = reinterpret_cast<unsigned long long *>(
         prediction_pinned.get() + 64);
@@ -564,10 +640,61 @@ struct EarlyReadyLane {
                static_cast<unsigned long long>(calls));
   }
 
+  using StreamValueFn = int (*)(cudaStream_t, unsigned long long, unsigned int, unsigned int);
+  static StreamValueFn stream_value_fn(const char *name) {
+    void *fn = nullptr;
+    cudaDriverEntryPointQueryResult q{};
+    if (cudaGetDriverEntryPoint(name, &fn, cudaEnableDefault, &q) != cudaSuccess || q != cudaDriverEntryPointSuccess)
+      return nullptr;
+    return reinterpret_cast<StreamValueFn>(fn);
+  }
+
+  // Enqueues the wait on the producer stream. Returns false (and leaves everything unchanged) when the gate cannot be used.
+  bool gate_next() {
+    if (gate_failed || !async_output_copy || !producer_stream) return false;
+    static const StreamValueFn wait_fn = stream_value_fn("cuStreamWaitValue32");
+    static const StreamValueFn write_fn = stream_value_fn("cuStreamWriteValue32");
+    if (!wait_fn || !write_fn) { gate_failed = true; return false; }
+    if (!gate_host) {
+      if (cudaHostAlloc(reinterpret_cast<void **>(&gate_host), sizeof(uint32_t), cudaHostAllocMapped) != cudaSuccess) {
+        gate_failed = true; return false;
+      }
+      *gate_host = 0;
+      void *dp = nullptr;
+      if (cudaHostGetDevicePointer(&dp, gate_host, 0) != cudaSuccess) { gate_failed = true; return false; }
+      gate_dev = reinterpret_cast<unsigned long long>(dp);
+    }
+    const uint32_t token = gate_token + 1;
+    if (wait_fn(producer_stream, gate_dev, token, 0 /* CU_STREAM_WAIT_VALUE_GEQ */) != 0) { gate_failed = true; return false; }
+    gate_token = token;
+    gate_pending = token;
+    return true;
+  }
+
+  void gate_release() {
+    if (!gate_pending) return;
+    static const StreamValueFn write_fn = stream_value_fn("cuStreamWriteValue32");
+    GGML_ASSERT(write_fn && write_fn(output_stream, gate_dev, gate_pending, 0) == 0);
+    gate_pending = 0;
+  }
+
   void run() {
     GGML_ASSERT(!completed);
     ZE_NVTX("lane.run");
     const int64_t start = ggml_time_us();
+    // Host gap since the previous lane call, across ALL layers: the merge plus
+    // the next layer's graph submission. One gap per token (layer 0's) also
+    // covers the token boundary (sampling, logits).
+    const int64_t previous_exit = shared_last_exit();
+    if (previous_exit > 0) {
+      const int64_t gap = start - previous_exit;
+      if (gap >= 0) {
+        gap_us += gap;
+        gap_max_us = std::max(gap_max_us, gap);
+        if (gap_samples.size() < 4096)
+          gap_samples.push_back(gap);
+      }
+    }
     cudaError_t status;
     {
       ZE_NVTX("lane.wait_ready");
@@ -609,7 +736,9 @@ struct EarlyReadyLane {
     gpu_pending += tail == cudaErrorNotReady;
     int32_t owned[64];
     int n_owned = 0;
-    if ((before_compute || begin_load) && cold_count > 0) {
+    // The per-expert list feeds both the residency adapter and the GPU assist.
+    // Qwen has no offload adapter; expert_planes is enough to split colds.
+    if ((before_compute || begin_load || expert_planes) && cold_count > 0) {
       for (int i = 0; i < n_rows && n_owned < 64; ++i) {
         if (cpu_mask[ids[i]] == 0.0f) continue;
         bool seen = false;
@@ -772,11 +901,37 @@ struct EarlyReadyLane {
           cudaMemcpyHostToDevice, output_stream) == cudaSuccess);
       GGML_ASSERT(cudaEventRecord(output_done, output_stream) == cudaSuccess);
       GGML_ASSERT(cudaStreamWaitEvent(producer_stream, output_done, 0) == cudaSuccess);
+      gate_release();  // after the copy in stream order: the pre-launched split may now run
       ++output_uploads;
     }
     wait_us += copied - start; compute_us += done - copied;
+    if (wait_samples.size() < 4096)
+      wait_samples.push_back(copied - start);
+    if (cpu_samples.size() < 4096)
+      cpu_samples.push_back(done - copied);
+    shared_last_exit() = ggml_time_us();
     ++calls; completed = true;
   }
+
+  // Process-wide timestamp of the previous lane call (layer N -> N+1, and the
+  // wrapping call into the next token).
+  static int64_t & shared_last_exit() {
+    static int64_t value = 0;
+    return value;
+  }
+
+  // Median of the retained samples (0 when nothing was recorded).
+  static int64_t median_us(const std::vector<int64_t> &samples) {
+    if (samples.empty())
+      return 0;
+    std::vector<int64_t> sorted = samples;
+    const size_t mid = sorted.size() / 2;
+    std::nth_element(sorted.begin(), sorted.begin() + mid, sorted.end());
+    return sorted[mid];
+  }
+  int64_t median_gap_us() const { return median_us(gap_samples); }
+  int64_t median_wait_us() const { return median_us(wait_samples); }
+  int64_t median_cpu_us() const { return median_us(cpu_samples); }
 
   static void fallback(ggml_tensor *node, const ggml_tensor *, int ith, int,
                        void *userdata) {

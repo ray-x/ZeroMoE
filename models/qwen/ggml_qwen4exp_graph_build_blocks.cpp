@@ -96,7 +96,16 @@ ggml_tensor *build_gdn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
   ggml_tensor *beta = ggml_sigmoid(ctx, beta_raw);
   diag("gdn_beta", beta);
 
-  ggml_tensor *conv_in = ggml_concat(ctx, hist_in, ggml_transpose(ctx, qkv), 0);
+  // Materialize the transpose first so the concat sees two contiguous inputs.
+  // Concatenating the *view* (ggml_concat(hist, transpose(qkv), 0)) made the
+  // generic concat_non_cont kernel walk the transposed source with a stride,
+  // which measured 6.4 ms per layer (235 ms over 37 calls) for ~384 MB.
+  ggml_tensor *qkv_t = ggml_cont(ctx, ggml_transpose(ctx, qkv));
+  if (!qkv_t)
+    return nullptr;
+  ggml_tensor *conv_in = ggml_concat(ctx, hist_in, qkv_t, 0);
+  if (!conv_in)
+    return nullptr;
   diag("gdn_conv_in", conv_in);
   ggml_tensor *conv = ggml_silu(ctx, ggml_ssm_conv(ctx, conv_in, w_conv));
   diag("gdn_conv", conv);
@@ -194,7 +203,12 @@ ggml_tensor *build_gdn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
   // the GDN kernel. Wrapping it in CONT forces an extra full-state D2D copy
   // and prevents that fusion. Keep the historical materialization for the
   // Qwen4Exp/HC path, which also exposes this state to host consumers.
-  *state_out = g.engine->family_ops.family == ModelFamily::Qwen
+  // Qwen decode feeds this view directly into the persistent cache copy so
+  // GGML can fuse GDN -> VIEW -> CPY. Prefill must own only the small final
+  // state snapshot: keeping this view as a graph output retains the full
+  // sequence-sized GDN result until the late output roots are expanded.
+  *state_out = g.engine->family_ops.family == ModelFamily::Qwen &&
+                       g.decode_mode
                    ? state_raw
                    : ggml_cont(ctx, state_raw);
   diag("gdn_state_out", *state_out);
@@ -229,6 +243,19 @@ ggml_tensor *build_gdn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
                       g.decode_mode
                   ? history_view
                   : ggml_cont(ctx, history_view);
+  // Prefill exports one short recurrent snapshot per layer. Expand its copies
+  // now, while this layer is being built, instead of appending all snapshots
+  // after the final logits root. In particular, hist_out is a small CONT of a
+  // tail view into conv_in; delaying that CONT keeps every layer's full prompt
+  // QKV/conv concatenation live until graph end.
+  if (!g.decode_mode && g.graph) {
+    for (ggml_tensor *snapshot : {*hist_out, *state_out}) {
+      if (!snapshot)
+        return nullptr;
+      ggml_set_output(snapshot);
+      ggml_build_forward_expand(g.graph, snapshot);
+    }
+  }
   zeromoe::graph::capture_full_graph_boundary(g, layer, "gdn_hist_out",
                                               *hist_out);
   (void)layer;
@@ -332,6 +359,11 @@ ggml_tensor *build_full_attention(FullGraph &g, ggml_context *ctx,
     g.prev_kv_inputs.push_back({layer, static_cast<float *>(pk->data), static_cast<float *>(pv->data)});
     k = ggml_concat(ctx, pk, k, 2);
     v = ggml_concat(ctx, pv, v, 2);
+  }
+  if (!g.decode_mode && g.attn_kv_pad > k->ne[2]) {
+    const int64_t pad = g.attn_kv_pad - k->ne[2];
+    k = ggml_pad(ctx, k, 0, 0, pad, 0);
+    v = ggml_pad(ctx, v, 0, 0, pad, 0);
   }
   q = ggml_permute(ctx, q, 0, 2, 1, 3);
   k = ggml_permute(ctx, k, 0, 2, 1, 3);

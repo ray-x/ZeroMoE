@@ -20,6 +20,10 @@ ggml_backend_buffer_t expert_buffer_for_addr(FullGraph &owner, const void *addr)
       p >= static_cast<const uint8_t *>(owner.expert.base) &&
       p < static_cast<const uint8_t *>(owner.expert.base) + owner.expert.capacity)
     return owner.expert.buffer;
+  if (owner.expert1.buffer && owner.expert1.base &&
+      p >= static_cast<const uint8_t *>(owner.expert1.base) &&
+      p < static_cast<const uint8_t *>(owner.expert1.base) + owner.expert1.capacity)
+    return owner.expert1.buffer;
   for (auto &seg : owner.expert_soft) {
     if (seg.buffer && seg.base && p >= static_cast<const uint8_t *>(seg.base) &&
         p < static_cast<const uint8_t *>(seg.base) + seg.capacity)
@@ -126,16 +130,20 @@ bool bind_or_allocate_expert(FullGraph &g, ggml_tensor *t,
     return true;
   }
 
+  // A layer in the GPU 1 block binds into expert1 (a buffer on the second device); every other layer uses the GPU 0 arena.
+  const bool on_gpu1 = owner.expert1.buffer != nullptr &&
+                       (g.expert_bind_gpu1 || (g.expert_alloc_layer >= 0 && gpu1_block_covers(owner, g.expert_alloc_layer)));
   const ggml_backend_buffer_type_t buft =
-      ggml_backend_buffer_get_type(owner.expert.buffer);
+      ggml_backend_buffer_get_type(on_gpu1 ? owner.expert1.buffer : owner.expert.buffer);
   // Which buffer takes this tensor: the hard arena, or the soft segment of the layer being bound (allocated again here
   // when a prefill released it).
-  ggml_backend_buffer_t arena_buffer = owner.expert.buffer;
-  void *arena_base = owner.expert.base;
-  size_t *arena_used = &owner.expert.used;
-  size_t arena_capacity = owner.expert.capacity;
+  ggml_backend_buffer_t arena_buffer = on_gpu1 ? owner.expert1.buffer : owner.expert.buffer;
+  void *arena_base = on_gpu1 ? owner.expert1.base : owner.expert.base;
+  size_t *arena_used = on_gpu1 ? &owner.expert1.used : &owner.expert.used;
+  size_t arena_capacity = on_gpu1 ? owner.expert1.capacity : owner.expert.capacity;
   const auto soft_it = owner.expert_soft_of_layer.find(g.expert_alloc_layer);
-  if (soft_it != owner.expert_soft_of_layer.end()) {
+  // The soft tier belongs to the GPU 0 split arena; a GPU 1 tensor must never be redirected into one of its segments.
+  if (!on_gpu1 && soft_it != owner.expert_soft_of_layer.end()) {
     auto &seg = owner.expert_soft[static_cast<size_t>(soft_it->second)];
     if (!seg.buffer) {
       seg.buffer = ggml_backend_buft_alloc_buffer(buft, seg.capacity);
@@ -574,6 +582,44 @@ ggml_tensor *expert_weight(FullGraph &g, ggml_context *ctx, int layer,
 // stride math. Returns nullptr (never a hard error -- caller falls back to
 // CPU-only for this layer) whenever the arena isn't ready, e.g. during
 // prefill/non-decode graph builds that don't unconditionally require it.
+ggml_tensor *build_split_gpu1_tensor(FullGraph &g, ggml_context *ctx, const std::string &name, const GGUFTensor &m,
+                                     const std::vector<int> &ids) {
+  if (!g.gpu1 || !g.expert1.buffer || ids.empty())
+    return nullptr;
+  void *ptr = nullptr;
+  size_t bytes = 0, stride = 0, arena_bytes = 0;
+  if (!preloaded_ram_expert_source(g, name, m, ptr, bytes, stride, arena_bytes))
+    return nullptr;
+  const int n_experts = g.engine->model_file.architecture_config.n_experts;
+  if (n_experts <= 0 || m.size_bytes % static_cast<uint64_t>(n_experts) != 0)
+    return nullptr;
+  const size_t plane_bytes = static_cast<size_t>(m.size_bytes) / static_cast<size_t>(n_experts);
+  std::vector<int64_t> shape;
+  for (uint64_t d : m.shape)
+    shape.push_back(static_cast<int64_t>(d));
+  if (plane_bytes == 0 || shape.size() < 3 || shape[2] != n_experts)
+    return nullptr;
+  shape[2] = static_cast<int64_t>(ids.size());
+  ggml_tensor *t = new_tensor(ctx, static_cast<ggml_type>(m.type), shape);
+  if (!t)
+    return nullptr;
+  std::vector<const void *> src_ptrs;
+  src_ptrs.reserve(ids.size());
+  for (int e : ids) {
+    if (e < 0 || e >= n_experts)
+      return nullptr;
+    src_ptrs.push_back(static_cast<const uint8_t *>(ptr) + static_cast<size_t>(e) * stride);
+  }
+  struct Scope {
+    FullGraph &graph;
+    explicit Scope(FullGraph &gr) : graph(gr) { graph.expert_bind_gpu1 = true; }
+    ~Scope() { graph.expert_bind_gpu1 = false; }
+  } scope(g);
+  if (!bind_device_expert_gather(g, t, src_ptrs, plane_bytes))
+    return nullptr;
+  return t;
+}
+
 ggml_tensor *build_split_gpu_tensor(FullGraph &g, ggml_context *ctx,
                                     const std::string &name,
                                     const GGUFTensor &m,
@@ -749,6 +795,19 @@ SplitExpertWeight expert_weight_split(FullGraph &g, ggml_context *ctx,
   if (!m)
     return r;
   r.gpu = build_split_gpu_tensor(g, ctx, name, *m, it->second);
+  if (r.gpu && g.gpu1 && g.expert1.buffer) {
+    const auto it1 = g.split_gpu1_expert_ids.find(layer);
+    if (it1 != g.split_gpu1_expert_ids.end() && !it1->second.empty()) {
+      ggml_tensor *t1 = build_split_gpu1_tensor(g, ctx, name, *m, it1->second);
+      auto &slot = g.split_gpu1_weights[layer];
+      if (std::strcmp(stem, "ffn_gate_exps.weight") == 0) slot.gate = t1;
+      else if (std::strcmp(stem, "ffn_up_exps.weight") == 0) slot.up = t1;
+      else if (std::strcmp(stem, "ffn_down_exps.weight") == 0) slot.down = t1;
+      if (!t1)
+        LOG_WARN("[GGML-QWEN-FULL-SPLIT] layer=%d %s: GPU 1 hot set unavailable this run; those experts fall to the CPU\n",
+                 layer, stem);
+    }
+  }
   if (!r.gpu)
     LOG_WARN("[GGML-QWEN-FULL-SPLIT] layer=%d %s: planned split unavailable "
              "this run (RAM arena not ready) -- falling back to CPU-only "

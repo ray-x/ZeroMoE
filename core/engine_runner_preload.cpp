@@ -540,7 +540,7 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
       }
 
       for (int layer = 0; layer < (int)engine.layers_experts.size(); ++layer)
-        if (engine.qwen_ram_vram_only_layer(layer))
+        if (engine.qwen_ram_vram_only_layer(layer) || engine.cluster_layer_outside_range(layer))
           by_layer.erase(layer);
 
       // Selective DeepSeek strategy tests use frozen usage files as their
@@ -573,7 +573,7 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
         size_t added = 0;
         for (int layer = 0; layer < model_layers; ++layer) {
           if (engine.compute_expert_slab_bytes(layer) == 0 ||
-              model_experts <= 0)
+              model_experts <= 0 || engine.cluster_layer_outside_range(layer))
             continue;
           auto &v = by_layer[layer];
           std::vector<unsigned char> present((size_t)model_experts, 0);

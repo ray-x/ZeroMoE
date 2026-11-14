@@ -84,9 +84,33 @@ tokens 21-99 `FULL-DECODE-TIME`. Box load 12-14 from other jobs during the runs 
 | decode, 3090 + 5060 Ti, 6 pilot prompts, resident-expert headroom (550 tokens, shipped ranking, 3 clean runs, 0 contaminated samples each; master `b7d6bd1e027c`) | baseline 14.2 GiB hot on the 5060 Ti + 12.4 GB 3090 cache: **69.7 ms = 14.35 tok/s**; 15.0 GiB hot: 70.1 ms = 14.26 tok/s; 15.0 GiB hot + 13.4 GB 3090 cache: 68.9 ms = 14.51 tok/s | 2026-10-30 | **no measurable gain** (best case -0.8 ms, inside run-to-run noise): about +3% resident experts do not move decode. An earlier attempt at the same three configurations was discarded: a neighbour's CUDA compile overlapped every run and moved the baseline itself from 70.8 to 75.1 ms |
 | decode, 3090 + 5060 Ti, 6 pilot prompts, Q2_K dot **stock AVX2 vs AVX512-VNNI two-blocks-in-flight** (550 tokens, same binary master `b7d6bd1e027c`, private libggml-cpu built twice from one source tree with identical flags, 4 clean runs, 0 contaminated samples) | stock 69.0 / 69.4 ms (14.48 / 14.41 tok/s); patched 70.9 / 71.2 ms (14.10 / 14.04 tok/s) | 2026-10-30 | **no gain, 1.9 ms slower** (alternating stock, patched, stock, patched; stopped after two rounds). The kernel is bit-exact and 1.11x faster in the standalone microbenchmark (`bench/q2k_dot_bench.cpp`), but not in the engine, consistent with the lane being bound by memory access and thread sync rather than the dot's instruction count; other agents saw no gain from AVX/VNNI Q2_K either. Not adopted |
 | prefill, 2,313-token prompt, GLM full-graph default (planner margin 1 GiB; `618d454`, 3090 + 5060 Ti, pool 88, default 12.4 GB cache) | completes in 408 s = **5.7 tok/s** (408-token chunks, cold experts on the CPU) | 2026-10-30 | previously crashed with GPU out of memory (0.15 GiB margin); `graph_prefill_op_offload = true` runs out of memory again (3090 peak 24,112 of 24,576 MiB); short prompts (13-104 tokens) prefill at 20-31 tok/s |
-| decode, 3090 + 5060 Ti, 6 pilot prompts, **5060 Ti hot branch before the CPU lane marker** (550 tokens; A = master `48ddafa`, B = A + `4eb6825`; same binary setup, A/B/B/A order) | clean runs: **A 70.5 ms (14.19 tok/s), B 69.8 ms (14.32 tok/s)**; A 72.4 (clangd load, marginal); a second B run 619.7 ms invalid (compile storm, 2,337 `cc1plus` samples) | 2026-10-30 | logits **bitwise identical** to A on all 8 teacher-forced steps (full-graph prefill), but **no measurable gain** (-0.7 ms, inside noise; predicted ~7 ms); not merged (branch `glm-gpu1-concurrent`); cause of the missing gain not yet diagnosed, see `docs/handoff/glm-handoff-2026-10-30.md` |
+| decode, 3090 + 5060 Ti, 6 pilot prompts, **5060 Ti hot branch before the CPU lane marker** (550 tokens; A = master `48ddafa`, B = A + `4eb6825`; same binary setup, A/B/B/A order) | clean runs: **A 70.5 ms (14.19 tok/s), B 69.8 ms (14.32 tok/s)**; A 72.4 (clangd load, marginal); a second B run 619.7 ms invalid (compile storm, 2,337 `cc1plus` samples) | 2026-10-30 | logits **bitwise identical** to A on all 8 teacher-forced steps (full-graph prefill), but **no measurable gain** (-0.7 ms, inside noise; predicted ~7 ms); not merged (branch `glm-gpu1-concurrent`); cause of the missing gain not yet diagnosed, see `~/Projects/ZeroMoE-handoff/glm-handoff-2026-10-30.md` |
 | Q2_K x Q8_K CPU dot, stock AVX2 vs 512-bit (`bench/q2k_dot_bench.cpp`) | 8.3 vs 8.2 GB/s (1 thread), 30.0 vs 29.9 (6), 37.5 vs 38.1 (10); bit-exact | 2026-10-29 | no gain from a wider kernel; DRAM read limit on this box is ~60 GB/s (6-12 threads), the dot reaches ~63% of it |
 | decode, 3090 only, pool 80 | 190 ms = 5.3 tok/s (5.8 with assist) | 2026-10-29 | ~2 SSD misses/token |
+
+## Qwen 3.8 Flash Next, Q2_0-expert artefact, single RTX 3090, 16K prompt, plain and MTP (2026-11-14)
+**Model file:** `/data/sdb/qwen38-q2_0exps/qwen38-q2_0exps-0000{1,2,3}-of-00003.gguf` (62.56 GiB): UD-Q2_0 with every routed
+expert requantised to Q2_0 (recipe `docs/models/qwen38-flash-q2_0-expert-requant.md`). MTP draft
+`mtp-Qwen3.8-Flash-Next-shared-Q4_K_M.gguf` (1.9 GB), k = 2, scoring Speedy's 106,299-id `draft_vocab.bin`.
+**GPU:** one RTX 3090 (`CUDA_VISIBLE_DEVICES=0`); Xeon W-2235, 10 OpenMP threads. **Source:** `qwen-launch-hiding` `f1d7d64`
+(provenance PASS `dirty=False`), ggml `8baabd53b` + `patches/ggml` 0001-0020 + `patches/ggml-host-node` 0001-0004 built by
+`scripts/build_ggml.sh`, CUDA 13.4, driver 615.78.08. **Configs:** `configs/bench/qwen38-flash-q2_0exps-{plain,mtp}.toml`.
+**Prompt:** `bench/prompts/long_context/p16k_s1.txt` (15,639 tokens). `zeromoe bench`, 1 warmup rep. `--full-fit` gate PASS.
+Raw logs: `build_mtp_results/2026-11-14-merge-check/` (not tracked).
+
+| mode | generated | reps | decode tok/s, median (range) | prefill tok/s |
+|---|---|---|---|---|
+| plain | 64 | 2 x 3 | **60.69, 60.82** (59.22-61.01) | 2,046, 2,047 |
+| MTP, free-running | 64 | 5 | **72.99** (71.71-74.26), 25 cycles, 38 accepted | 2,013 |
+| MTP, free-running | 400 | 3 | **81.76** (73.36-81.91), 157 cycles, 242 accepted | 2,013 |
+| MTP, same text as the pre-cleanup binary | 64 | 2 x 3 | 70.22, 67.97 (old binary 69.64, 70.09) | 2,017, 2,019 |
+
+Free-running MTP tok/s moves about +-5% with the generated text; compare configurations on identical text
+(`ZEROMOE_MTP_FOLLOW_DUMP/FILE`, `docs/experiments/qwen38-mtp-decode-experiments.md`). Teacher-forced plain decode is
+bit-identical to the pre-cleanup binary (64/64 logits hashes). Prefill is about 1.5% below the pre-cleanup binary
+(2,075): that binary's ggml was a hand-patched tree without master's MMQ inactive-slot initialisation; cause not
+verified. Speedy on the same box and prompt: 95.8 tok/s MTP with its default output-changing CPU-row deferral,
+74.2 with `STRATA_VERIFY_DEFER_CPU=0`.
 
 ## Qwen 3.8 Flash Next (GSQ-RCO Q2_0), single 3090, plain decode and MTP (v0.0.1 baseline)
 **Model file:** `Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-0000{1,2}-of-00002.gguf` (`/home/ray/vllm-workspace/qwen3.8-flash-next/Q2_0/`), Q2_0 experts (68.3% of 176.944 B params), IQ4_NL non-expert (28.9%), 66.42 GB (61.86 GiB), 3.003 bpw. MTP draft: `mtp-Qwen3.8-Flash-Next-shared-Q4_K_M.gguf` (1.9 GB).
@@ -848,7 +872,7 @@ Model: DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS (5 shards, IQ2_XXS mix) + Engram
 | Prefill | 91.56 / 94.24 / 94.30 tok/s (3 requests; no route log or tracing) | 70.37 / 71.81 / 71.66 |
 | Decode (first-to-last output) | 13.05 / 13.22 / 13.19 tok/s (p50 ~74 ms) | 10.73 / 10.81 / 10.81 (p50 ~91 ms) |
 
-Changes since v74: Q5_K lane8 kernel for 4-7 blocks/row (attn_q_b), fused Q/KV device chain, batched grouped out-projection fused with attn_output_b, GPU Lightning-indexer scores, and a fix for GPU mirrors going stale across requests. Rounding-changing items (Q5_K lane8 for attn_q_b and the earlier GPU kernels) are not compared with llama.cpp; no matched llama.cpp run. Recipe and gaps: `docs/models/deepseek41-flash.md`; evidence: `docs/handoff/deepseek-v41-flash-current.md`.
+Changes since v74: Q5_K lane8 kernel for 4-7 blocks/row (attn_q_b), fused Q/KV device chain, batched grouped out-projection fused with attn_output_b, GPU Lightning-indexer scores, and a fix for GPU mirrors going stale across requests. Rounding-changing items (Q5_K lane8 for attn_q_b and the earlier GPU kernels) are not compared with llama.cpp; no matched llama.cpp run. Recipe and gaps: `docs/models/deepseek41-flash.md`; evidence: `~/Projects/ZeroMoE-handoff/deepseek-v41-flash-current.md`.
 
 ## DeepSeek V4.1 Flash (2026-10-21, superseded)
 3090 + 5060 Ti, Release, coherent chat-template text at temp 0.8, `configs/bench/deepseek_v41_100gib_ddr_17gib_vram_dual_gpu.toml`:

@@ -1,8 +1,12 @@
 #include "qwen4exp_mtp_graph.hpp"
+#include <cstdint>
+#include <cstdlib>
+#include <fstream>
 
 #if defined(ZEROMOE_USE_GGML_CUDA)
 #include "ggml-alloc.h"
 #include "ggml-cuda.h"
+#include "graph_settings.hpp"
 #include "moe_routed_ggml.hpp"
 #include "qwen4exp_graph_ops.hpp"
 
@@ -183,6 +187,31 @@ std::shared_ptr<MtpGraphState> build(
   }
   std::map<std::string, ggml_tensor *> weights;
   std::vector<std::pair<ggml_tensor *, const QuantizedTensor *>> uploads;
+  // Draft vocabulary (a file of ascending little-endian u32 token ids). The
+  // draft head then scores only these rows: the full-vocabulary head is a third of a draft step. The target still verifies
+  // every drafted token, so the output cannot change; only the draft's acceptance can.
+  if (const char *vocab_path = zeromoe::graphsettings::active_settings().tun.mtp_draft_vocab.value.c_str(); vocab_path[0]) {
+    std::ifstream in(vocab_path, std::ios::binary | std::ios::ate);
+    const std::streamsize bytes = in.good() ? static_cast<std::streamsize>(in.tellg()) : -1;
+    if (bytes <= 0 || bytes % 4 != 0) {
+      error = std::string("unreadable draft vocabulary file: ") + vocab_path;
+      return nullptr;
+    }
+    std::vector<uint32_t> raw(static_cast<size_t>(bytes) / 4);
+    in.seekg(0);
+    in.read(reinterpret_cast<char *>(raw.data()), bytes);
+    std::vector<bool> seen(static_cast<size_t>(c.vocab), false);
+    for (size_t i = 0; i < raw.size(); ++i) {
+      if (raw[i] >= static_cast<uint32_t>(c.vocab) || seen[raw[i]]) {
+        error = "draft vocabulary ids must be unique and below the vocabulary size";
+        return nullptr;
+      }
+      seen[raw[i]] = true;
+      g->logit_token_ids.push_back(static_cast<int32_t>(raw[i]));
+    }
+    LOG_INFO("[MTP-GRAPH] draft head scores %zu of %d tokens (%s)\n", g->logit_token_ids.size(), c.vocab, vocab_path);
+  }
+  const size_t subset_rows = g->logit_token_ids.size();
   const std::string prefix = "blk." + std::to_string(c.layer) + ".";
   const auto add = [&](const std::string &suffix, std::vector<int64_t> dims,
                        bool norm = false, bool head = false) -> bool {
@@ -227,8 +256,14 @@ std::shared_ptr<MtpGraphState> build(
       error = "invalid draft tensor geometry or non-F32 gain: " + name;
       return false;
     }
-    auto *t = new_tensor(g->weight_ctx, type, dims);
-    if (!t || ggml_nbytes(t) != source->meta.size_bytes) {
+    std::vector<int64_t> out_dims = dims;
+    size_t expected_bytes = source->meta.size_bytes;
+    if (head && subset_rows > 0) {
+      out_dims[1] = static_cast<int64_t>(subset_rows);
+      expected_bytes = ggml_row_size(type, dims[0]) * subset_rows;
+    }
+    auto *t = new_tensor(g->weight_ctx, type, out_dims);
+    if (!t || ggml_nbytes(t) != expected_bytes) {
       error = "invalid draft tensor byte geometry: " + name;
       return false;
     }
@@ -280,7 +315,10 @@ std::shared_ptr<MtpGraphState> build(
         !add("ffn_down_shexp.weight", {width, c.D}) ||
         !add("ffn_gate_inp_shexp.weight", {c.D, 1}, true)) return nullptr;
   }
-  auto *keys = ggml_new_tensor_2d(g->state_ctx, GGML_TYPE_F32, c.hd,
+  // F16 draft KV: attention_decode casts an F32 cache to F16 over the WHOLE capacity on every step (two 79 us copies of
+  // 8.4M elements at 16K), and set_rows rounds the new row F32 -> F16 exactly as that cast does, so the attention inputs
+  // are bit-identical. It also halves the draft state (65 MB -> 33 MB).
+  auto *keys = ggml_new_tensor_2d(g->state_ctx, GGML_TYPE_F16, c.hd,
                                   static_cast<int64_t>(g->kv_capacity) * c.Hkv);
   auto *values = ggml_dup_tensor(g->state_ctx, keys);
   const auto buft = ggml_backend_get_default_buffer_type(g->cuda);
@@ -308,7 +346,16 @@ std::shared_ptr<MtpGraphState> build(
   double weight_upload_ms = 0.0, head_upload_ms = 0.0;
   for (const auto &[tensor, source] : uploads) {
     const auto upload_started = std::chrono::steady_clock::now();
-    ggml_backend_tensor_set(tensor, source->host_ptr, 0, ggml_nbytes(tensor));
+    if (subset_rows > 0 && std::strcmp(ggml_get_name(tensor), "output.weight") == 0) {
+      const size_t row = ggml_row_size(tensor->type, tensor->ne[0]);
+      std::vector<uint8_t> gathered(subset_rows * row);
+      for (size_t i = 0; i < subset_rows; ++i)
+        std::memcpy(gathered.data() + i * row,
+                    static_cast<const uint8_t *>(source->host_ptr) + static_cast<size_t>(g->logit_token_ids[i]) * row, row);
+      ggml_backend_tensor_set(tensor, gathered.data(), 0, ggml_nbytes(tensor));
+    } else {
+      ggml_backend_tensor_set(tensor, source->host_ptr, 0, ggml_nbytes(tensor));
+    }
     const double upload_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - upload_started).count();
     if (std::strcmp(ggml_get_name(tensor), "output.weight") == 0)
@@ -428,7 +475,7 @@ std::shared_ptr<MtpGraphState> build(
     *p = position;
     for (int h = 0; h < heads; ++h) rows[h] = h * raw->kv_capacity + position;
     for (int i = 0; i < raw->kv_capacity; ++i)
-      mask[i] = ggml_fp32_to_fp16(i <= position ? 0.0f : -INFINITY);
+      mask[i] = ggml_fp32_to_fp16(i >= raw->window_start && i <= position ? 0.0f : -INFINITY);
     return {};
   };
   const double build_ms = std::chrono::duration<double, std::milli>(

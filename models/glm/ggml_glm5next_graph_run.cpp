@@ -65,11 +65,11 @@ bool glm5next_full_graph_run(StreamingEngine &engine, float *hidden_states,
   }
   const bool plain_residual = g.dsa_plain || engine.family_ops.family == ModelFamily::BailingMoE3;
   if ((!plain_residual &&
-       engine.hc_stream_buf.size() < (size_t)g.D * g.HC * S) ||
+       engine.hc_stream_elems() < (size_t)g.D * g.HC * S) ||
       g.host_inputs.empty())
     return false;
   std::memcpy(g.host_inputs[0],
-              plain_residual ? hidden_states : engine.hc_stream_buf.data(),
+              plain_residual ? hidden_states : engine.hc_stream_data(),
               (size_t)g.D * g.HC * S * sizeof(float));
 
   // Real-hardware incident (2026-09-09): a 480-token prompt crashed the

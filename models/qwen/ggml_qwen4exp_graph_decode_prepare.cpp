@@ -4,6 +4,7 @@
 // declarations live in ggml_qwen4exp_graph_internal.hpp.
 
 #include "ggml_qwen4exp_graph_internal.hpp"
+#include <thread>
 #include "graph_settings_global.hpp"
 
 #if defined(ZEROMOE_USE_GGML_CUDA)
@@ -42,6 +43,7 @@ bool feed_decode_common_inputs(FullGraph &g, int pos_base) {
 bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
                                         const int *token_ids) {
   const auto decode_prepare_started = std::chrono::steady_clock::now();
+  qwen4exp_restrict_config_to_range(engine);
   if (!full_graph_decode_enabled_for_engine(engine) || pos_base < 0 ||
       (engine.family_ops.family != ModelFamily::Qwen4Exp &&
        engine.family_ops.family != ModelFamily::Qwen))
@@ -158,7 +160,7 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
   // graph construction. Models with lazy host expert ownership stay on the
   // established layered path.
   for (int layer = 0; layer < c.n_layers; ++layer) {
-    if (engine.qwen_ram_vram_only_layer(layer))
+    if (engine.qwen_ram_vram_only_layer(layer) || engine.cluster_layer_outside_range(layer))
       continue;
     if (!engine.graph_ram_layer_ready(layer)) {
       LOG_ERROR("[GGML-QWEN-FULL-DECODE] refusing decode: layer=%d has no "
@@ -348,6 +350,7 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
     g->conv_dim = 2 * g->key_dim + g->value_dim;
     g->d_conv = c.ssm_conv_kernel;
     g->decode_mode = true;
+    // (the range check runs after device_expert_layers is set, below)
     g->kv_capacity = env_decode_kv_capacity(engine.max_t, required);
     g->decode_last_pos = pos_base - 1;
     // device_expert_layers_shrink: only ever nonzero when the caller (the
@@ -378,6 +381,8 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
     g->device_expert_partial_gate_up = g->device_expert_layers > 0 &&
                                        !g->device_expert_trailing &&
                                        zeromoe::graphsettings::active_settings().tun.partial_gate_up.value != 0;
+    if (!qwen4exp_apply_cluster_range(*g, engine))
+      return nullptr;
     g->state_source_graph = state_source;
     g->dense_source_graph = dense_source;
     g->expert_source_graph = expert_source;
@@ -388,7 +393,9 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
     if (!g->cuda_raw || !g->cuda || !g->cpu)
       return nullptr;
     verify_cuda_graphs_compiled_in(g->cuda_raw);
-    g->cpu_threads = g->engine->omp_max_threads;
+    g->cpu_threads = std::max<long>(
+        g->engine->omp_max_threads,
+        static_cast<long>(std::thread::hardware_concurrency()));
     ggml_backend_cpu_set_n_threads(g->cpu, g->cpu_threads);
     ggml_threadpool_params cpu_tp_params =
         ggml_threadpool_params_default(g->cpu_threads);
@@ -428,10 +435,56 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
       const cudaError_t mem_status = cudaMemGetInfo(&free_bytes, &total_bytes);
       constexpr size_t kPhase2ArenaMargin = 768ull * 1024ull * 1024ull;
       const size_t expert_need = device_expert_bytes(*g);
-      const bool insufficient =
+      // After the arena the scheduler still needs its admission floor (alloc_floor_mib, 1 GiB by default) plus the decode
+      // workspace, so the arena margin is the larger of the fixed margin and floor + 0.5 GiB.
+      const long admit_floor_mib = zeromoe::graphsettings::active_settings().tun.alloc_floor_mib.value;
+      const size_t admit_margin = std::max<size_t>(
+          kPhase2ArenaMargin,
+          (admit_floor_mib > 0 ? static_cast<size_t>(admit_floor_mib) : 1024ull) * 1024ull * 1024ull + (512ull << 20));
+      bool insufficient =
           mem_status != cudaSuccess ||
-          expert_need > SIZE_MAX - kPhase2ArenaMargin ||
-          free_bytes < expert_need + kPhase2ArenaMargin;
+          expert_need > SIZE_MAX - admit_margin ||
+          free_bytes < expert_need + admit_margin;
+      // A long context's KV/state arena takes VRAM the hot set was planned without (32K tokens: 1.6 GiB). Rather than decline
+      // the whole decode graph, drop the lowest-ranked experts (the tail of each layer's ranked list, from the largest layers
+      // first) until the arena fits; those experts simply run on the CPU lane.
+      if (insufficient && mem_status == cudaSuccess && free_bytes > kPhase2ArenaMargin &&
+          !g->split_gpu_expert_ids.empty()) {
+        // Leave what the scheduler's own allocation needs afterwards: its admission floor (alloc_floor_mib, 1 GiB by default)
+        // plus the decode workspace (~0.12 GiB) and some slack.
+        const long floor_mib = zeromoe::graphsettings::active_settings().tun.alloc_floor_mib.value;
+        // With graph-native MTP the draft head is built right after this graph: ~2.4 GB of weights plus its KV and workspace
+        // (MTP-GRAPH-BUILD: weights=2414401280 state=65011712), which must still fit.
+        const size_t mtp_reserve_raw =
+            engine.mtp_enabled ? qwen4exp_mtp_draft_budget_bytes : 0;
+        const size_t mtp_reserve = mtp_reserve_raw > qwen4exp_decode_reserve_trim_bytes() ? mtp_reserve_raw - qwen4exp_decode_reserve_trim_bytes() : 0;
+        const size_t keep_free = std::max<size_t>(
+            kPhase2ArenaMargin, (floor_mib > 0 ? static_cast<size_t>(floor_mib) : 1024ull) * 1024ull * 1024ull + (512ull << 20)) +
+            mtp_reserve;
+        const size_t budget = free_bytes > keep_free ? free_bytes - keep_free : 0;
+        size_t bytes = expert_need;
+        size_t dropped = 0;
+        while (bytes > budget) {
+          int shrink_layer = -1;
+          size_t largest = 1;
+          for (const auto &[layer, ids] : g->split_gpu_expert_ids)
+            if (ids.size() > largest) { largest = ids.size(); shrink_layer = layer; }
+          if (shrink_layer < 0)
+            break;
+          g->split_gpu_expert_ids[shrink_layer].pop_back();
+          ++dropped;
+          bytes = device_expert_bytes(*g);
+        }
+        if (bytes <= budget) {
+          LOG_WARN("[GGML-QWEN-FULL] hot set shrunk by %zu experts to fit the decode arena: %.3f -> %.3f GiB (free %.3f GiB, "
+                   "margin %.3f GiB)\n",
+                   dropped, static_cast<double>(expert_need) / (1024.0 * 1024.0 * 1024.0),
+                   static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0),
+                   static_cast<double>(free_bytes) / (1024.0 * 1024.0 * 1024.0),
+                   static_cast<double>(keep_free) / (1024.0 * 1024.0 * 1024.0));
+          insufficient = false;
+        }
+      }
       if (insufficient) {
         qwen4exp_memory_snapshot("decode.vram_admission.declined", g->device,
                                  "compact_expert_arena");
@@ -457,18 +510,21 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
                          .count();
     setup_stage_started = std::chrono::steady_clock::now();
     ggml_backend_t sched_cuda = full_graph_cuda_scheduler_backend(*g);
-    ggml_backend_t backends[] = {sched_cuda, g->cpu};
-    ggml_backend_buffer_type_t sched_bufts[2] = {};
+    qwen4exp_bind_second_gpu(*g);
+    const int sched_n = g->gpu1 ? 3 : 2;  // {cuda, [gpu1,] cpu}
+    ggml_backend_t backends[3] = {sched_cuda, g->gpu1 ? g->gpu1 : g->cpu, g->gpu1 ? g->cpu : nullptr};
+    ggml_backend_buffer_type_t sched_bufts[3] = {};
     ggml_backend_buffer_type_t *sched_bufts_ptr = nullptr;
     if (graph_cuda_host_buffers()) {
       sched_bufts[0] = ggml_backend_get_default_buffer_type(g->cuda);
-      sched_bufts[1] = ggml_backend_dev_host_buffer_type(
+      if (g->gpu1) sched_bufts[1] = ggml_backend_get_default_buffer_type(g->gpu1);
+      sched_bufts[sched_n - 1] = ggml_backend_dev_host_buffer_type(
           ggml_backend_get_device(g->cuda));
-      if (sched_bufts[1]) {
+      if (sched_bufts[sched_n - 1]) {
         sched_bufts_ptr = sched_bufts;
         LOG_INFO("[GGML-QWEN-FULL-DECODE] scheduler CPU buffer=%s (CUDA "
                  "host buffer)\n",
-                 ggml_backend_buft_name(sched_bufts[1]));
+                 ggml_backend_buft_name(sched_bufts[sched_n - 1]));
       }
     }
     // Match the prefill scheduler mode above; event/four-copy mode is opt-in.
@@ -478,7 +534,7 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
     // way; kept false here purely for consistency with the shared scheduler
     // contract, not because decode itself is at risk.
     g->sched =
-        ggml_backend_sched_new(backends, sched_bufts_ptr, 2, kGraphSize,
+        ggml_backend_sched_new(backends, sched_bufts_ptr, sched_n, kGraphSize,
                                true, false);
     if (!g->sched)
       return nullptr;
@@ -583,6 +639,13 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
       static_cast<size_t>(g->kv_capacity) * g->hd;
   const size_t packed_kv_bytes =
       static_cast<size_t>(pos_base) * g->hd * sizeof(float);
+  // Decode KV is stored F16; the host cache is F32.
+  const bool kv_f16 =
+      !g->kv_state_k.empty() && g->kv_state_k.front()->type == GGML_TYPE_F16;
+  const size_t kv_elem_bytes = kv_f16 ? sizeof(ggml_fp16_t) : sizeof(float);
+  std::vector<ggml_fp16_t> head_rows_f16;
+  if (kv_f16)
+    head_rows_f16.resize(static_cast<size_t>(pos_base) * g->hd);
       for (size_t i = 0; i < g->kv_layers.size(); ++i) {
         const int l = g->kv_layers[i];
         if (i >= g->kv_state_k.size() || i >= g->kv_state_v.size() ||
@@ -607,10 +670,20 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
                       src, static_cast<size_t>(g->hd) * sizeof(float));
         }
         const size_t dst_offset =
-            static_cast<size_t>(h) * head_stride * sizeof(float);
+            static_cast<size_t>(h) * head_stride * kv_elem_bytes;
+        auto upload = [&](ggml_tensor *dst, const float *rows_f32) {
+          if (kv_f16) {
+            const int64_t n = static_cast<int64_t>(pos_base) * g->hd;
+            ggml_fp32_to_fp16_row(rows_f32, head_rows_f16.data(), n);
+            ggml_backend_tensor_set(dst, head_rows_f16.data(), dst_offset,
+                                    static_cast<size_t>(n) * kv_elem_bytes);
+          } else {
+            ggml_backend_tensor_set(dst, rows_f32, dst_offset,
+                                    packed_kv_bytes);
+          }
+        };
         if (g->state_handoff_tensors.count(g->kv_state_k[i]) == 0)
-          ggml_backend_tensor_set(g->kv_state_k[i], head_rows.data(),
-                                  dst_offset, packed_kv_bytes);
+          upload(g->kv_state_k[i], head_rows.data());
         if (g->state_handoff_tensors.count(g->kv_state_v[i]) == 0) {
           for (int p = 0; p < pos_base; ++p) {
             const float *src = engine.Vc[l] +
@@ -619,8 +692,7 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
             std::memcpy(head_rows.data() + static_cast<size_t>(p) * g->hd,
                         src, static_cast<size_t>(g->hd) * sizeof(float));
           }
-          ggml_backend_tensor_set(g->kv_state_v[i], head_rows.data(),
-                                  dst_offset, packed_kv_bytes);
+          upload(g->kv_state_v[i], head_rows.data());
         }
       }
         }
@@ -711,22 +783,44 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
     // what it hands over).
     const double decode_expert_budget_gb =
         engine.qwen4exp_graph_expert_vram_budget_gb;
+    const bool option_b_auto = engine.qwen4exp_option_b_concentrated_only &&
+                               engine.qwen4exp_option_b_layer < 0;
+    const bool option_b_configured =
+        engine.qwen4exp_option_b_top_n > 0 &&
+        (engine.qwen4exp_option_b_layer >= 0 || option_b_auto ||
+         !engine.qwen4exp_option_b_layers.empty());
+    const bool prefill_ranked_option_b_arena =
+        option_b_configured && engine.qwen4exp_option_b_global_top_k > 0 &&
+        expert_source && expert_source == prefill_arena_source &&
+        !expert_source->split_gpu_expert_ids.empty();
     if (expert_source && !prefill_state_handoff &&
-        decode_expert_budget_gb > 0.0) {
+        (decode_expert_budget_gb > 0.0 || prefill_ranked_option_b_arena)) {
       const size_t want_bytes = static_cast<size_t>(
           decode_expert_budget_gb * 1024.0 * 1024.0 * 1024.0);
       const size_t have_bytes = expert_source->expert.capacity;
       constexpr size_t kBudgetSlackBytes = 256ull << 20;
-      if (have_bytes + kBudgetSlackBytes < want_bytes) {
+      if (prefill_ranked_option_b_arena ||
+          have_bytes + kBudgetSlackBytes < want_bytes) {
         if (prefill_state_source &&
             prefill_state_source->prefill_host_state_deferred &&
             !sync_prefill_recurrent_state_to_host(*prefill_state_source))
           return false;
-        LOG_INFO("[GGML-QWEN-FULL-DECODE] releasing the prefill-sized expert "
-                 "arena (%.2f GiB) so decode can build its planned %.2f GiB "
-                 "hotset; the prefill graph's VRAM returns to decode here\n",
-                 static_cast<double>(have_bytes) / (1024.0 * 1024.0 * 1024.0),
-                 decode_expert_budget_gb);
+        if (prefill_ranked_option_b_arena) {
+          LOG_INFO("[GGML-QWEN-FULL-DECODE] releasing the prefill-ranked "
+                   "Option-B expert arena (%.2f GiB) so decode can replan "
+                   "from its decode profile instead of retaining a separate "
+                   "phase-specific hotset\n",
+                   static_cast<double>(have_bytes) /
+                       (1024.0 * 1024.0 * 1024.0));
+        } else {
+          LOG_INFO("[GGML-QWEN-FULL-DECODE] releasing the prefill-sized "
+                   "expert arena (%.2f GiB) so decode can build its planned "
+                   "%.2f GiB hotset; the prefill graph's VRAM returns to "
+                   "decode here\n",
+                   static_cast<double>(have_bytes) /
+                       (1024.0 * 1024.0 * 1024.0),
+                   decode_expert_budget_gb);
+        }
         g_graph_prefill_state_owner.reset();
         g_graph_prefill_arena_owner.reset();
         g_graph_decode_arena_owner.reset();
@@ -778,7 +872,7 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
     // gate refuses.
     int ddr_layers = 0;
     for (int layer = 0; layer < c.n_layers; ++layer) {
-      if (device_expert_block_covers(*g, layer))
+      if (device_expert_block_covers(*g, layer) || engine.cluster_layer_outside_range(layer))
         continue;
       if (!engine.graph_ram_layer_ready(layer)) {
         LOG_ERROR("[QWEN35MOE-GRAPH] planner selected a full-fit run, but "

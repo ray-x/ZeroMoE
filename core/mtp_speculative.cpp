@@ -964,7 +964,7 @@ bool Qwen4ExpMtpSpeculator::run(const std::vector<int> &prompt_ids,
     const bool full_graph_used = engine_.qwen4exp_full_graph_output_ready;
     std::vector<float> wide_prompt;
     if (cap_ok && !full_graph_used &&
-        engine_.hc_stream_buf.size() == prompt_ids.size() * (size_t)HCD) {
+        engine_.hc_stream_elems() == prompt_ids.size() * (size_t)HCD) {
         wide_prompt = engine_.hc_stream_buf;
     }
     GgmlMoeRunner::active_instance().invalidate_graph();
@@ -1149,17 +1149,17 @@ bool Qwen4ExpMtpSpeculator::run(const std::vector<int> &prompt_ids,
         // that produced verified_raw's row (j-1).
         std::memcpy(sync_input.data() + (size_t)HCD, current_wide.data(),
                    (size_t)HCD * sizeof(float));
-        if (engine_.hc_stream_buf.size() < (size_t)K * HCD) {
+        if (engine_.hc_stream_elems() < (size_t)K * HCD) {
             restore_snapshot(snap);
             return false;
         }
         for (int j = 1; j < K; ++j) {
-            if (engine_.hc_stream_buf.size() < (size_t)(j) * HCD + HCD) {
+            if (engine_.hc_stream_elems() < (size_t)(j) * HCD + HCD) {
                 restore_snapshot(snap);
                 return false;
             }
             std::memcpy(sync_input.data() + (size_t)(j + 1) * HCD,
-                       engine_.hc_stream_buf.data() + (size_t)(j - 1) * HCD,
+                       engine_.hc_stream_data() + (size_t)(j - 1) * HCD,
                        (size_t)HCD * sizeof(float));
         }
         std::vector<float> sync_hidden((size_t)(K + 1) * HCD);
@@ -1246,7 +1246,7 @@ bool Qwen4ExpMtpSpeculator::run(const std::vector<int> &prompt_ids,
         // row last -- capture it now, before anything else overwrites
         // hc_stream_buf, to keep current_wide in lock-step with
         // current_raw (see current_wide's own comment).
-        if (engine_.hc_stream_buf.size() >= (size_t)HCD) {
+        if (engine_.hc_stream_elems() >= (size_t)HCD) {
             current_wide.assign(engine_.hc_stream_buf.end() - HCD,
                                 engine_.hc_stream_buf.end());
         }

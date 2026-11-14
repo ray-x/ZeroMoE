@@ -431,7 +431,7 @@ void deepseek41_engram_layer_input(StreamingEngine &engine, int layer_idx,
     const float *row = kv.data() + (size_t)s * (HC + 1) * D;
     const float *value = row + (size_t)HC * D;
     for (int h = 0; h < HC; ++h) {
-      float *stream = engine.hc_stream_buf.data() + ((size_t)s * HC + h) * D;
+      float *stream = engine.hc_stream_data() + ((size_t)s * HC + h) * D;
       const float *key = row + (size_t)h * D;
       double hss = 0.0, kss = 0.0, dot = 0.0;
       for (int d = 0; d < D; ++d) {

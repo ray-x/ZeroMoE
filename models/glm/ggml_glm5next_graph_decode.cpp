@@ -386,14 +386,14 @@ bool glm5next_full_graph_decode_run(StreamingEngine &engine,
   const bool plain_residual = g.dsa_plain ||
                               engine.family_ops.family == ModelFamily::BailingMoE3;
   if ((!plain_residual &&
-       engine.hc_stream_buf.size() < (size_t)g.D * g.HC) ||
+       engine.hc_stream_elems() < (size_t)g.D * g.HC) ||
       !g.input || !g.attn_mask || !g.decode_indices)
     return false;
 
   if (g.dsa_plain)
     *static_cast<int32_t *>(g.positions->data) = pos_base;
   std::memcpy(g.input->data,
-              plain_residual ? hidden_states : engine.hc_stream_buf.data(),
+              plain_residual ? hidden_states : engine.hc_stream_data(),
               (size_t)g.D * g.HC * sizeof(float));
   *static_cast<int32_t *>(g.decode_indices->data) = pos_base;
   auto *mask = static_cast<ggml_fp16_t *>(g.attn_mask->data);

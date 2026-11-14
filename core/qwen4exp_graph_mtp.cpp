@@ -16,6 +16,8 @@
 #include <algorithm>
 #include <cmath>
 #include <chrono>
+#include <cstdlib>
+#include <fstream>
 #include <future>
 #include <chrono>
 #include <memory>
@@ -32,7 +34,8 @@ namespace {
 
 using namespace zeromoe::graph;
 
-constexpr size_t kDraftBudgetBytes = size_t{3} << 30;  // NextN weights + K/V + workspace
+// qwen4exp_mtp_draft_budget_bytes (ggml_qwen4exp_graph.hpp) is the single
+// source of truth for NextN weights + K/V + workspace.
 
 struct MtpGraphPrefetchResult {
   std::unique_ptr<MtpGraphRuntime> runtime;
@@ -151,6 +154,7 @@ class TimedDraft final : public SpecDraft {
   }
   bool rewind(int position, std::string &error) override { return inner_.rewind(position, error); }
   int next_position() const override { return inner_.next_position(); }
+  bool skip_to(int position, std::string &error) override { return inner_.skip_to(position, error); }
  private:
   SpecDraft &inner_;
 };
@@ -216,7 +220,13 @@ class GraphWindowTarget final : public SpecTarget {
       error = "window decode graph execution failed";
       return false;
     }
-    g_profile.run_ms += since_ms(t0);
+    const double run_ms = since_ms(t0);
+    g_profile.run_ms += run_ms;
+    // The window IS full-graph decode: it replays the decode graph over the
+    // whole verify window. Account it like the S=1 path so the onboarding gate
+    // ([MOE-GRAPH-GATE] graph_decode_runs) sees the deploys that actually ran.
+    engine_.full_graph_decode_run_ns += static_cast<uint64_t>(run_ms * 1.0e6);
+    ++engine_.full_graph_decode_runs;
     t0 = std::chrono::steady_clock::now();
     std::copy_n(all_logits_.begin(), n * V, logits.begin());
     std::copy_n(all_wide_.begin(), n * W, wide.begin());
@@ -280,7 +290,7 @@ void qwen4exp_graph_mtp_prefill_begin(StreamingEngine &engine) {
   qwen4exp_mtp::Options options;
   options.device = engine.gpu_device_id >= 0 ? engine.gpu_device_id : 0;
   options.capacity = engine.max_t;
-  options.device_budget = kDraftBudgetBytes;
+  options.device_budget = qwen4exp_mtp_draft_budget_bytes;
   constexpr size_t kDecodeAdmissionHeadroom = size_t{1} << 30;
   size_t free_bytes = 0, total_bytes = 0;
   if (cudaSetDevice(options.device) != cudaSuccess ||
@@ -393,7 +403,7 @@ bool qwen4exp_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
     qwen4exp_mtp::Options options;
     options.device = engine.gpu_device_id >= 0 ? engine.gpu_device_id : 0;
     options.capacity = max_position;
-    options.device_budget = kDraftBudgetBytes;
+    options.device_budget = qwen4exp_mtp_draft_budget_bytes;
     // The engine outlives this call; the draft only borrows it.
     std::shared_ptr<StreamingEngine> borrowed(std::shared_ptr<void>(), &engine);
     const auto draft_setup_started = std::chrono::steady_clock::now();
@@ -431,14 +441,33 @@ bool qwen4exp_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
   prompt.wide = engine.qwen4exp_wide_prompt;
   prompt.last_logits = last_logits;
 
-  const SpecConfig config{V, W, max_draft, max_new_tokens, eos_id, max_position};
+  SpecConfig config{V, W, max_draft, max_new_tokens, eos_id, max_position};
+  config.draft_prompt_window = static_cast<int>(std::max(0L, zeromoe::graphsettings::active_settings().tun.mtp_prompt_window.value));
+  // Benchmark aids. ZEROMOE_MTP_FOLLOW_DUMP=<file> writes the emitted token ids of a normal run; ZEROMOE_MTP_FOLLOW_FILE=<file>
+  // makes the target emit exactly those ids (greedy mode), so configurations are compared on identical text.
+  if (const char *follow_path = std::getenv("ZEROMOE_MTP_FOLLOW_FILE"); follow_path && follow_path[0]) {
+    std::ifstream in(follow_path);
+    int id;
+    while (in >> id) { config.follow.push_back(id); if (in.peek() == ',') in.get(); }
+    if (config.follow.empty()) { error = "ZEROMOE_MTP_FOLLOW_FILE holds no token ids"; return false; }
+    if (static_cast<int>(config.follow.size()) < max_new_tokens) {
+      error = "ZEROMOE_MTP_FOLLOW_FILE holds fewer ids than max_new_tokens";
+      return false;
+    }
+    LOG_INFO("[MTP-GRAPH] following %zu given tokens (%s)\n", config.follow.size(), follow_path);
+  }
+  std::vector<int> emitted_ids;
   SpecStats stats;
   TimedDraft timed_draft(draft);
   const auto speculate_begin = std::chrono::steady_clock::now();
   const bool ok = speculate(
       target, timed_draft, config, prompt, distribution, rng,
-      [&](int token) { return base.emit_token(sequence, token, eos_id, emit); },
+      [&](int token) { emitted_ids.push_back(token); return base.emit_token(sequence, token, eos_id, emit); },
       stats, error, greedy);
+  if (const char *dump = std::getenv("ZEROMOE_MTP_FOLLOW_DUMP"); dump && dump[0]) {
+    std::ofstream out(dump, std::ios::trunc);
+    for (int id : emitted_ids) out << id << ' ';
+  }
 
   if (Logger::instance().would_log(LogLevel::DEBUG)) {
     const double total = since_ms(speculate_begin);

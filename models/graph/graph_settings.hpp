@@ -112,6 +112,7 @@ struct GraphSettings {
   Resolved<long> early_ready;              // -1 = on when the layer has overlap work, 0 off, 1 forced
   Resolved<long> early_ready_skip_all_hot;
   Resolved<long> early_ready_async_output;
+  Resolved<long> early_ready_prelaunch;  // launch the GPU split after the lane before the lane runs (ggml patch host-node/0004); default off, experimental
   Resolved<long> early_ready_resident_tables;
   Resolved<long> early_ready_stage_verify;
   Resolved<long> early_ready_all_split;
@@ -134,6 +135,9 @@ struct GraphSettings {
   Resolved<double> prefill_split;
   Resolved<long> prefill_ahead;
   Resolved<double> gpu1_hot_gib;
+  Resolved<std::string> gpu1_whole_layers;  // Qwen: comma list of layers whose every expert not on GPU 0 goes to GPU 1 (first claim on graph_gpu1_hot_gib)
+  Resolved<std::string> remote_experts;     // Qwen: host:port of an expert_worker serving the gpu1 pool (empty = off)
+  Resolved<std::string> remote_expert_set;  // Qwen: file the planned remote expert set is written to for the worker
   Resolved<double> graph_pin_gb;
   Resolved<double> graph_resident_gb;
   Resolved<long> gpu_assist2_slots;
@@ -154,12 +158,15 @@ struct GraphSettings {
   Resolved<double> soft_pin_gib;
   // Qwen4Exp adaptive expert promotion (docs/design/expert-promotion.md).
   Resolved<long> promo_cap;          // promotions per committed token
+  Resolved<long> decode_reserve_trim_mib;  // Qwen4Exp: MiB taken off the decode-time VRAM reserves so the hot set can use them
   Resolved<long> promo_burst;        // extra promotions per step during the burst window
   Resolved<long> promo_min_misses;   // misses before an expert becomes a promotion candidate
   Resolved<long> promo_freq_weight;  // eviction-score weight for hit counts
   Resolved<long> promo_decay_every;  // halve all hit counts after this many hits
   // Qwen4Exp graph-native MTP: overlap the draft setup with prompt prefill.
   Resolved<long> mtp_prefill_overlap;
+  Resolved<std::string> mtp_draft_vocab;  // Qwen4Exp graph-native MTP: file of u32 token ids the draft head scores (empty = the whole vocabulary)
+  Resolved<long> mtp_prompt_window;  // draft catches up on only the last N prompt tokens (0 = all)
   // Graph allocator admission floor in MiB. 0 leaves the built-in default
   // (family-specific). Replaces the family-specific alloc-floor env knobs.
   Resolved<long> alloc_floor_mib;
@@ -337,6 +344,8 @@ inline const std::vector<Field<long>> &long_fields() {
        claims_for(Family::Qwen), {}, false},
       {"early_ready_all_split", ZEROMOE_SETTINGS_REF(tun.early_ready_all_split), 1, Parse::FlagUnlessOff,
        claims_for(Family::Qwen), {}, false},
+      {"early_ready_prelaunch", ZEROMOE_SETTINGS_REF(tun.early_ready_prelaunch), 0, Parse::FlagOn,
+       claims_for(Family::Qwen), {}, false},
       {"early_ready_predict", ZEROMOE_SETTINGS_REF(tun.early_ready_predict), 0, Parse::FlagOn,
        claims_for(Family::Qwen), {}, false},
       {"early_ready_predict_layer", ZEROMOE_SETTINGS_REF(tun.early_ready_predict_layer), -1, Parse::IntAtoi,
@@ -360,7 +369,7 @@ inline const std::vector<Field<long>> &long_fields() {
       {"prefill_gpu1", ZEROMOE_SETTINGS_REF(tun.prefill_gpu1), 1, Parse::FlagUnlessOff,
        claims_for(F::Glm), {}, false},
       {"gpu1_min_layer", ZEROMOE_SETTINGS_REF(tun.gpu1_min_layer), 0, Parse::IntStrict,
-       claims_for(F::Glm), {}, false},
+       claims_for(F::Glm, F::Qwen), {}, false},
       {"dsa_cpu_lane", ZEROMOE_SETTINGS_REF(tun.dsa_cpu_lane), 0, Parse::FlagOn,
        claims_for(F::Glm), {}, false},
       {"sparse_decode_reserve", ZEROMOE_SETTINGS_REF(tun.sparse_decode_reserve), 1024, Parse::IntStrict,
@@ -376,6 +385,8 @@ inline const std::vector<Field<long>> &long_fields() {
        {}, false},
       {"promo_cap", ZEROMOE_SETTINGS_REF(tun.promo_cap), 12, Parse::IntStrict,
        claims_for(Family::Qwen), {}, false},
+      {"decode_reserve_trim_mib", ZEROMOE_SETTINGS_REF(tun.decode_reserve_trim_mib), 0, Parse::IntStrict,
+       claims_for(Family::Qwen), {}, false},
       {"promo_burst", ZEROMOE_SETTINGS_REF(tun.promo_burst), 20, Parse::IntStrict,
        claims_for(Family::Qwen), {}, false},
       {"promo_min_misses", ZEROMOE_SETTINGS_REF(tun.promo_min_misses), 2, Parse::IntStrict,
@@ -385,6 +396,8 @@ inline const std::vector<Field<long>> &long_fields() {
       {"promo_decay_every", ZEROMOE_SETTINGS_REF(tun.promo_decay_every), 16000000, Parse::IntStrict,
        claims_for(Family::Qwen), {}, false},
       {"mtp_prefill_overlap", ZEROMOE_SETTINGS_REF(tun.mtp_prefill_overlap), 0, Parse::FlagOn,
+       claims_for(Family::Qwen), {}, false},
+      {"mtp_prompt_window", ZEROMOE_SETTINGS_REF(tun.mtp_prompt_window), 2048, Parse::IntStrict,
        claims_for(Family::Qwen), {}, false},
       {"alloc_floor_mib", ZEROMOE_SETTINGS_REF(tun.alloc_floor_mib), 1024, Parse::IntStrict,
        claims_for(F::Qwen, F::Glm), {}, false},
@@ -496,7 +509,7 @@ inline const std::vector<Field<double>> &real_fields() {
       {"soft_pin_gib", ZEROMOE_SETTINGS_REF(tun.soft_pin_gib), 6.0, Parse::RealOrAuto,
        claims_for(Family::Qwen), {}, false},
       {"gpu1_hot_gib", ZEROMOE_SETTINGS_REF(tun.gpu1_hot_gib), 0.0, Parse::RealOrAuto,
-       claims_for(Family::Glm), {}, false},
+       claims_for(Family::Glm, Family::Qwen), {}, false},
       {"graph_pin_gb", ZEROMOE_SETTINGS_REF(tun.graph_pin_gb), 0.0, Parse::RealOrAuto,
        claims_for(Family::Glm), {}, false},
       {"graph_resident_gb", ZEROMOE_SETTINGS_REF(tun.graph_resident_gb), 0.0, Parse::RealOrAuto,
@@ -521,7 +534,7 @@ inline const std::vector<Field<std::string>> &text_fields() {
       {"cuda_schedule", ZEROMOE_SETTINGS_REF(tun.cuda_schedule), std::string("auto"), Parse::Text,
        kClaimAll, {}, false},
       {"gpu1_layers", ZEROMOE_SETTINGS_REF(tun.gpu1_layers), std::string(), Parse::Text,
-       claims_for(Family::Glm), {}, false},
+       claims_for(Family::Glm, Family::Qwen), {}, false},
       {"usage_record_file", ZEROMOE_SETTINGS_REF(diag.usage_record_file), std::string(), Parse::Text,
        claims_for(Family::MiMo2, Family::Glm), {}, true},
       {"diag_dump_dir", ZEROMOE_SETTINGS_REF(diag.diag_dump_dir), std::string(), Parse::Text,
@@ -534,6 +547,14 @@ inline const std::vector<Field<std::string>> &text_fields() {
        kClaimAll, {}, true},
       {"hc_compare_dump", ZEROMOE_SETTINGS_REF(diag.hc_compare_dump), std::string(), Parse::Text,
        kClaimAll, {}, true},
+      {"gpu1_whole_layers", ZEROMOE_SETTINGS_REF(tun.gpu1_whole_layers), std::string(), Parse::Text,
+       claims_for(Family::Qwen), {}, false},
+      {"mtp_draft_vocab", ZEROMOE_SETTINGS_REF(tun.mtp_draft_vocab), std::string(), Parse::Text,
+       claims_for(Family::Qwen), {}, false},
+      {"remote_experts", ZEROMOE_SETTINGS_REF(tun.remote_experts), std::string(), Parse::Text,
+       claims_for(Family::Qwen), {}, false},
+      {"remote_expert_set", ZEROMOE_SETTINGS_REF(tun.remote_expert_set), std::string(), Parse::Text,
+       claims_for(Family::Qwen), {}, false},
       {"early_ready_stage_layer", ZEROMOE_SETTINGS_REF(tun.early_ready_stage_layer), std::string(), Parse::Text,
        claims_for(Family::Qwen), {}, false},
       {"early_ready_ridge", ZEROMOE_SETTINGS_REF(tun.early_ready_ridge), std::string(), Parse::Text,
@@ -582,6 +603,7 @@ inline bool valid_integer(const std::string &name, long n) {
   if (name == "early_ready_predict_layer") return n >= -1 && n <= 1000000;
   if (name == "graph_host_offset") return n >= 0 && n <= 4096;
   if (name == "sparse_decode_reserve") return n >= 0 && n <= 1000000;
+  if (name == "decode_reserve_trim_mib") return n >= 0 && n <= 4096;
   if (name == "assist_device") return n >= -1 && n <= 1000;
 if (name == "mem_guard_floor_mb")
   return n == -1 || n >= kMinimumConfigurableMemGuardFloorMiB;
@@ -659,8 +681,12 @@ inline const char *meaning(const std::string &name) {
       {"early_ready_resident_tables", "Qwen early-ready resident tables (default on)."},
       {"early_ready_stage_verify", "Qwen early-ready stage verification (default off)."},
       {"early_ready_all_split", "Qwen early-ready all-split (default on)."},
+      {"gpu1_whole_layers", "Qwen: comma list of layers fully resident via GPU 1 (all experts GPU 0 does not hold); charged to graph_gpu1_hot_gib first."},
+      {"early_ready_prelaunch", "Qwen: launch the GPU split after the early lane before the lane runs (ggml patch host-node/0004). Experimental: measured slower than the serial order on Qwen 3.8 16K MTP; default off."},
       {"early_ready_predict", "Qwen early-ready predict (default off)."},
       {"early_ready_predict_layer", "Qwen early-ready predict layer (-1 = all)."},
+      {"remote_experts", "Qwen: host:port of an expert_worker that serves the graph_gpu1_hot_gib pool (empty = local)."},
+      {"remote_expert_set", "Qwen: path the planned remote expert set is written to (pass it to expert_worker --set-file)."},
       {"early_ready_stage_layer", "Qwen early-ready stage layer (empty disables; 'all' or layer number)."},
       {"early_ready_ridge", "Qwen early-ready ridge table path (empty disables)."},
       {"early_ready_ridge", "Qwen early-ready ridge table path (empty disables)."},
@@ -696,7 +722,7 @@ inline const char *meaning(const std::string &name) {
       {"full_graph_usage_file", "GLM full-graph usage file path (empty uses family default)."},
       {"offload_evict", "Offload eviction advice: dontneed (default) or free."},
       {"cuda_schedule", "CUDA schedule mode: auto, blocking, or spin."},
-      {"gpu1_layers", "GLM GPU1 expert layer range 'a-b' (empty disables)."},
+      {"gpu1_layers", "GLM GPU1 expert layer range 'a-b' (empty disables). Qwen: a decimal count N, the last N layers' routed experts go to the second GPU (needs a leading graph_device_expert_layers block)."},
       {"alloc_floor_mib", "Graph allocator admission floor in MiB (0 keeps the family default: 1024 for Qwen, 2048 for GLM)."},
       {"storage_timeout_ms", "Qwen storage-wait timeout in milliseconds for the staged graph path (0..30000)."},
       {"ring_spin_us", "Qwen CPU offload ring spin budget in microseconds (0 disables spinning)."},
@@ -741,11 +767,14 @@ inline const char *meaning(const std::string &name) {
       {"cache_moe_decode", "DeepSeek V4.1 cache-backed MoE decode (default off)."},
       {"soft_pin_gib", "GiB of split expert arenas kept in separately freeable soft-pin buffers so prefill can reclaim them; 0 disables. Currently Qwen full-graph decode; intended to generalize to other families."},
       {"promo_cap", "Qwen4Exp adaptive expert promotion: promotions per committed token. Higher values react faster but copy more."},
+      {"decode_reserve_trim_mib", "Qwen4Exp: MiB taken off the decode-time VRAM reserves (planner, hot-set admission, arena margin) so more experts stay resident. Default 0 keeps the conservative reserves (about 4.25 GiB with graph-native MTP); during a 16K decode about 2.3 GiB of the card was idle. Raise it only after checking free VRAM under your own workload; the draft build keeps its own hard cap."},
       {"promo_burst", "Qwen4Exp adaptive expert promotion: extra promotions per step during the burst window at the start of a request."},
       {"promo_min_misses", "Qwen4Exp adaptive expert promotion: misses before an expert becomes a promotion candidate."},
       {"promo_freq_weight", "Qwen4Exp adaptive expert promotion: eviction-score weight for an expert's hit count; higher keeps frequently used experts longer."},
       {"promo_decay_every", "Qwen4Exp adaptive expert promotion: halve all hit counts after this many hits; the default effectively disables decay within a session."},
+      {"mtp_prompt_window", "Qwen4Exp graph-native MTP: the draft head catches up on only the last N prompt tokens after prefill (earlier positions are masked out of its attention; the target still verifies every token, so output is unchanged). 0 = every prompt token, one S=1 step each (about 1.6 ms)."},
       {"mtp_prefill_overlap", "Qwen4Exp graph-native MTP: overlap draft setup with prompt prefill when free VRAM allows. Off by default."},
+      {"mtp_draft_vocab", "Qwen4Exp graph-native MTP: path of a little-endian u32 token-id list (unique ids below the vocabulary). The draft head then scores only those tokens (about a third of a draft step at the full 248k vocabulary); the target still verifies every token, so output is unchanged and only draft acceptance can change. Empty (default): the whole vocabulary."},
       {"usage_record_file", "Diagnostic route-survey output path; empty disables recording. Excluded from default hashes."},
       {"diag_dump_dir", "Diagnostic CPU graph boundary snapshot directory; empty disables snapshots."},
       {"prefill_boundary_dump", "Prefill boundary dump directory; empty disables."},

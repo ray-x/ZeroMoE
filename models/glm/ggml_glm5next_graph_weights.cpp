@@ -228,7 +228,7 @@ size_t graph_host_live_bytes(const StreamingEngine &engine) {
     add(state.indexer_state_kv.size() * sizeof(float));
     add(state.indexer_state_score.size() * sizeof(float));
   }
-  add(engine.hc_stream_buf.size() * sizeof(float));
+  add(engine.hc_stream_elems() * sizeof(float));
   return total;
 }
 

@@ -112,3 +112,6 @@ bench/results/*.rejected.jsonl
 
 # CMake-generated in-tree build files
 /tools/Makefile
+
+# Session handoff notes live outside git, in ~/Projects/ZeroMoE-handoff
+docs/handoff/

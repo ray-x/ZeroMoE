@@ -310,7 +310,7 @@ not yet exist — only its ridge-table dedup does.
 - `docs/graph-framework-architecture.md` — how the framework is structured; how to add a family.
 - `docs/source-layout-2026-10-18.md` — folder split, "one family = one implementation" rule.
 - `docs/graph-design-conformance-2026-10-08.md` — six-requirement design audit.
-- `docs/handoff-2026-10-11-graph-framework-refactor.md` — the last big refactor's commits + gates.
+- `~/Projects/ZeroMoE-handoff/handoff-2026-10-11-graph-framework-refactor.md` — the last big refactor's commits + gates.
 - `docs/execution-profile-spec.md` — R4: machine-loadable execution profiles (keyed by hardware /
   shapes / quant / budgets / workload; the data that selects + parameterises `ExecutionPolicy`).
 - `docs/models/README.md` — per-model playbook and the frozen baseline bands.

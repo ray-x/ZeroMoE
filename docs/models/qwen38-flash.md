@@ -45,6 +45,35 @@ VRAM workspace.
   legacy path and fakes a gap.
 - If `[MOE-OWNERSHIP]` does not show the 22-layer device block, the graph fell back to legacy decode.
 
+## Q2_0-expert artefact, 16K prompt: current baseline (2026-11-14)
+
+- **Model:** `/data/sdb/qwen38-q2_0exps/` (62.56 GiB, 3 shards): UD-Q2_0 with the routed experts requantised to Q2_0,
+  because the cold experts run on the CPU and Q2_0 has the fastest CPU dot (VNNI, 70 GMAC/s against 43 for IQ2_S).
+  Rebuild recipe: `docs/models/qwen38-flash-q2_0-expert-requant.md` (`tools/make_expert_requant_types.py`).
+- **Draft:** `mtp-Qwen3.8-Flash-Next-shared-Q4_K_M.gguf`, k = 2; `graph_mtp_draft_vocab` points at Speedy's
+  `data/draft_vocab.bin` (remove the line where that file is absent; output does not depend on it).
+- **Configs:** `configs/bench/qwen38-flash-q2_0exps-plain.toml`, `configs/bench/qwen38-flash-q2_0exps-mtp.toml`
+  (global hot set 12,000 / 14,000 experts, expert promotion on, `graph_decode_reserve_trim_mib = 800` for MTP).
+- **Build:** `scripts/build_ggml.sh <worktree>/build-ggml`, then `GGML_ROOT=<...>/ggml-src/ggml
+  GGML_PREBUILT=<...>/ggml-build scripts/build_with_ggml.sh <worktree>/build-<name>`; check
+  `tools/build_provenance.py check` before quoting a rate.
+- **Run:** `CUDA_VISIBLE_DEVICES=0 scripts/run_capped.sh -- <build>/zeromoe bench --config <config> --bench-prompt
+  bench/prompts/long_context/p16k_s1.txt --bench-ngen 64 --bench-reps 5 --bench-warmup 1 --bench-out <out>.json`.
+  No environment variables are needed (the prefill expert ring and fused hyper-connection prefill are defaults).
+
+| 16K (15,639-token prompt), one RTX 3090 | decode tok/s | prefill tok/s |
+|---|---|---|
+| plain, 64 tokens | 60.7-60.8 | 2,046 |
+| MTP, 64 tokens | 72.99 (5 reps) | 2,013 |
+| MTP, 400 tokens | 81.76 (3 reps) | 2,013 |
+
+Details, provenance and the comparison with Speedy: `configs/bench/perf-baselines.md`. What was tried to get here,
+what each lever is worth and how to measure the next one: `docs/experiments/qwen38-mtp-decode-experiments.md`.
+Gotchas: compare MTP configurations on identical text (free-running tok/s moves +-5% with the continuation);
+64-token and 400-token results can move in opposite directions (promotion warms the hot set during a request);
+the disk is shared, and a one-off rep at a fraction of the speed with unchanged cycles is a host stall, not the
+engine.
+
 ## Q2_0 global-pool recipe: current baseline (v0.0.1, 2026-10-28)
 
 - **Model:** Qwen3.8-Flash-Next GSQ-RCO Q2_0 (two shards, 99 GB), plus the Q4_K_M shared MTP draft checkpoint (1.9 GB).

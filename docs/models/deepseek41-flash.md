@@ -21,7 +21,7 @@ Source: `fcaca95`, clean tree; no route log or tensor tracing enabled; `ram_pinn
 | 3 | 94.30 | 13.19 |
 
 Decode p50 about 74 ms/token; start to ready about 76 s (was about 91 ms at v74). `tools/check_full_graph_moe_run.py --full-fit --require-full-graph-prefill` passes.
-Raw evidence and history: `docs/handoff/deepseek-v41-flash-current.md` (v70-v104).
+Raw evidence and history: `~/Projects/ZeroMoE-handoff/deepseek-v41-flash-current.md` (v70-v104).
 
 ## How to run
 

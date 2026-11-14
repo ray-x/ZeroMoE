@@ -5,6 +5,7 @@
 // declarations live in ggml_qwen4exp_graph_internal.hpp.
 
 #include "ggml_qwen4exp_graph_internal.hpp"
+#include "remote_expert_lane.hpp"
 #include "graph_settings_global.hpp"
 #include <sched.h>
 #include <vector>
@@ -40,7 +41,7 @@ int env_device_expert_layers() {
   // 0 is the explicit "no whole-layer block" sentinel (the global-pool recipe
   // uses it).  Any enabled block needs at least two complete layers: one layer
   // cannot amortize the per-layer device arena and made the 5060 Ti decline the
-  // dense-arena path (docs/handoff-2026-10-03-option-b-global-pool.md).
+  // dense-arena path (~/Projects/ZeroMoE-handoff/handoff-2026-10-03-option-b-global-pool.md).
   if (n == 1) {
     static bool warned = false;
     if (!warned) {
@@ -106,7 +107,10 @@ bool env_adaptive_completion_policy_enabled() {
 int env_decode_kv_capacity(int max_t, int required) {
   const long requested = zeromoe::graphsettings::active_settings().tun.decode_kv_capacity.value;
   const int clamped = requested > 0 ? static_cast<int>(std::min<long>(requested, max_t)) : 2048;
-  return std::min(max_t, std::max(required, clamped));
+  // Headroom when the prompt already exceeds the floor: sizing to exactly `required` rebuilt the whole decode graph (~2.4 s) on
+  // every generated token after a long prefill (15.6K-token prompt: 0.29 tok/s).
+  constexpr int kGrowthHeadroom = 1024;
+  return std::min(max_t, std::max(required + kGrowthHeadroom, clamped));
 }
 
 // Host-node mode runs the CPU MoE inside a CUDA host callback, so a CUDA driver thread
@@ -182,6 +186,77 @@ bool graph_layout_debug() {
 bool has_ple_layer(const ArchitectureConfig &c) {
   return !c.ple_layers.empty() && c.ple_n_heads > 0 &&
          c.ple_n_embd_per_layer > 0;
+}
+
+void qwen4exp_bind_second_gpu(FullGraph &g) {
+  g.gpu1 = nullptr;
+  g.gpu1_device = -1;
+  g.gpu1_expert_layers = 0;
+  const auto &tun = zeromoe::graphsettings::active_settings().tun;
+  // For Qwen `gpu1_layers` is a decimal count: the last N layers' routed experts go to GPU 1.
+  const long block = std::strtol(tun.gpu1_layers.value.c_str(), nullptr, 10);
+  g.remote_gpu1 = false;
+  if (qwen4exp_remote::enabled() && tun.gpu1_hot_gib.value > 0.0 && block <= 0) {
+    g.remote_gpu1 = true;
+    LOG_INFO("[GGML-QWEN-FULL] GPU 1 pool is served by a remote expert worker (%s)\n", tun.remote_experts.value.c_str());
+    return;
+  }
+  if (tun.gpu1_hot_gib.value <= 0.0 && block <= 0) return;
+  int n = 0;
+  if (cudaGetDeviceCount(&n) != cudaSuccess || n < 2) return;
+  const int second = g.device == 0 ? 1 : 0;
+  auto backend = static_cast<ggml_backend_t>(ggml_shared_backend(second));
+  if (!backend) {
+    LOG_WARN("[GGML-QWEN-FULL] second GPU %d requested (gpu1_hot_gib > 0) but has no backend; staying on one GPU\n", second);
+    return;
+  }
+  g.gpu1 = backend;
+  g.gpu1_device = second;
+  if (g.engine && block > 0)
+    g.gpu1_expert_layers = static_cast<int>(
+        std::min<long>(block, g.engine->model_file.architecture_config.n_layers));
+  LOG_INFO("[GGML-QWEN-FULL] second GPU: device %d joins the scheduler as a backend\n", second);
+}
+
+void qwen4exp_restrict_config_to_range(StreamingEngine &engine) {
+  if (engine.cluster_layer_hi <= 0) return;
+  auto &c = engine.model_file.architecture_config;
+  auto &layers = c.ple_layers;
+  layers.erase(std::remove_if(layers.begin(), layers.end(),
+                              [&](int64_t l) { return l < engine.cluster_layer_lo || l >= engine.cluster_layer_hi; }),
+               layers.end());
+}
+
+bool qwen4exp_apply_cluster_range(FullGraph &g, StreamingEngine &engine) {
+  if (engine.cluster_layer_hi <= 0 && engine.cluster_layer_lo == 0) return true;   // whole model
+  const int lo = engine.cluster_layer_lo, hi = engine.cluster_layer_hi > 0 ? engine.cluster_layer_hi : g.n_layers;
+  auto reject = [&](const char *why) {
+    LOG_ERROR("[QWEN-RANGE] layers [%d,%d) of %d cannot run: %s\n", lo, hi, g.n_layers, why);
+    return false;
+  };
+  if (engine.family_ops.family == ModelFamily::Qwen) return reject("only the qwen4exp family supports layer ranges");
+  if (lo < 0 || hi > g.n_layers || lo >= hi) return reject("invalid range");
+  if (g.S != 1 && g.decode_mode) return reject("a range graph needs qwen4exp_decode_window = 1");
+  if (engine.mtp_enabled) return reject("MTP is not supported on a range node");
+  if (engine.qwen4exp_track_router_usage) return reject("router usage tracking assumes a whole-model graph");
+  if (engine.qwen4exp_expert_promotion > 0) return reject("expert promotion assumes a whole-model graph");
+  if (engine.qwen4exp_wide_export) return reject("the MTP wide-residual export is whole-model only");
+  if (g.device_expert_layers != 0) {
+    // The GPU-resident block must lie entirely inside this node's range: a leading block [0, N) on the first node, a
+    // trailing block [n_layers - N, n_layers) on the last one. A block that reaches into another node's layers would
+    // plan arena bytes for weights this node never loads.
+    const int block_lo = g.device_expert_trailing ? g.n_layers - g.device_expert_layers : 0;
+    const int block_hi = g.device_expert_trailing ? g.n_layers : g.device_expert_layers;
+    if (block_lo < lo || block_hi > hi)
+      return reject("graph_device_expert_layers selects layers outside the node's range (use a leading block on the first "
+                    "node and graph_device_expert_trailing = true on the last)");
+  }
+  g.layer_lo = lo;
+  g.layer_hi = hi;
+  LOG_INFO("[QWEN-RANGE] graph covers layers [%d,%d) of %d (%s%s)\n", lo, hi, g.n_layers,
+           lo == 0 ? "first: embedding side" : "inputs the previous node's streams",
+           hi == g.n_layers ? ", last: head side" : ", outputs streams for the next node");
+  return true;
 }
 
 bool type_ok(GGUFType type) {

@@ -407,7 +407,7 @@ both comparisons have zero KL, TV and maximum delta. These dump timings are
 invalid for throughput. The final native suite passed in
 `logs/option_b_scheduler_final_native.log` against the current working tree.
 Shell/Python syntax and diff whitespace checks passed. The completed handoff
-is `docs/handoff-2026-10-05-graph-refactor-complete.md`; it supersedes the
+is `~/Projects/ZeroMoE-handoff/handoff-2026-10-05-graph-refactor-complete.md`; it supersedes the
 historical pending-state notes earlier in this worklog.
 
 Post-native current-binary parity also passed in

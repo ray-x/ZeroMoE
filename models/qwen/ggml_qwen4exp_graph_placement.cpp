@@ -5,6 +5,9 @@
 // declarations live in ggml_qwen4exp_graph_internal.hpp.
 
 #include "ggml_qwen4exp_graph_internal.hpp"
+#include "remote_expert_lane.hpp"
+#include <fstream>
+#include <sstream>
 
 #include <map>
 #include <numeric>
@@ -15,6 +18,289 @@ using namespace qwen4exp_graph;
 
 namespace qwen4exp_graph {
 
+namespace {
+
+constexpr size_t kGiB = 1024ull * 1024ull * 1024ull;
+
+size_t sat_add(size_t a, size_t b) {
+  return b > SIZE_MAX - a ? SIZE_MAX : a + b;
+}
+
+// Device budget for the decode hot set. The decode graph allocates its F32
+// state arena and scheduler workspace after this point; the dense arena is
+// either already committed (the retained prefill graph owns it) or must be
+// reserved here. `decode_batch` is the wider of the decode window and a
+// 1+3 MTP verify window, so a larger batch reduces the expert budget.
+struct DecodeHotBudget {
+  size_t available_bytes = 0;
+  size_t dense_bytes = 0;
+  size_t state_bytes = 0;
+  size_t workspace_bytes = 0;
+  size_t reserve_bytes = 0;
+  size_t expert_bytes = 0;
+  int decode_batch = 1;
+};
+
+bool decode_hot_budget(const StreamingEngine &engine, int kv_capacity,
+                       bool dense_committed, DecodeHotBudget &out) {
+  out = {};
+  out.state_bytes =
+      qwen4exp_full_graph_decode_state_bytes(engine, kv_capacity);
+  if (out.state_bytes == 0)
+    return false;
+  if (!dense_committed) {
+    const size_t dense = qwen35moe_full_graph_dense_weight_bytes(engine);
+    if (dense == 0)
+      return false;
+    out.dense_bytes = sat_add(dense, sat_add(dense / 100, 1ull << 20));
+  }
+  const int window = std::clamp(engine.qwen4exp_decode_window, 1, 8);
+  // The widest decode graph the engine builds is a 1+3 MTP verify window.
+  const int batch = std::max(window, engine.mtp_enabled ? 4 : 1);
+  out.decode_batch = batch;
+  constexpr size_t kBaseWorkspace = 256ull << 20;
+  constexpr size_t kPerTokenWorkspace = 64ull << 20;
+  out.workspace_bytes = kBaseWorkspace + static_cast<size_t>(batch) *
+                                             kPerTokenWorkspace;
+  constexpr size_t kConstruction = 1ull << 30;
+  // Match the planner's construction reserve (1 GiB + 256 MiB). The live
+  // admission used an extra 256 MiB, which only trimmed more hot experts.
+  constexpr size_t kSafety = 256ull << 20;
+  out.reserve_bytes = kConstruction + kSafety;
+  // Graph-native MTP builds its draft head after the trunk decode graph. Its
+  // weights, KV and workspace are a hard 3 GiB budget, so the expert set must
+  // leave that much free or the draft build fails after prefill.
+  if (engine.mtp_enabled)
+    out.reserve_bytes = sat_add(out.reserve_bytes,
+                                qwen4exp_mtp_draft_budget_bytes);
+  out.reserve_bytes = out.reserve_bytes > qwen4exp_decode_reserve_trim_bytes() ? out.reserve_bytes - qwen4exp_decode_reserve_trim_bytes() : 0;
+
+  int active_device = -1;
+  if (cudaGetDevice(&active_device) != cudaSuccess)
+    active_device = -1;
+  size_t min_free_bytes = SIZE_MAX;
+  int checked_devices = 0;
+  if (engine.gpu) {
+    for (const auto &device : engine.gpu->topology.devices) {
+      if (device.role == GpuRole::Unused)
+        continue;
+      if (cudaSetDevice(device.id) != cudaSuccess) {
+        if (active_device >= 0)
+          cudaSetDevice(active_device);
+        return false;
+      }
+      size_t free_bytes = 0, total_bytes = 0;
+      const cudaError_t status = cudaMemGetInfo(&free_bytes, &total_bytes);
+      (void)total_bytes;
+      if (status != cudaSuccess || free_bytes == 0) {
+        if (active_device >= 0)
+          cudaSetDevice(active_device);
+        return false;
+      }
+      min_free_bytes = std::min(min_free_bytes, free_bytes);
+      ++checked_devices;
+    }
+  }
+  if (active_device >= 0)
+    cudaSetDevice(active_device);
+  if (checked_devices == 0 || min_free_bytes == SIZE_MAX)
+    return false;
+
+  out.available_bytes = min_free_bytes;
+  const size_t fixed = sat_add(
+      sat_add(out.dense_bytes, out.state_bytes),
+      sat_add(out.workspace_bytes, out.reserve_bytes));
+  out.expert_bytes =
+      min_free_bytes > fixed ? min_free_bytes - fixed : 0;
+  return true;
+}
+
+size_t selected_hot_bytes(const StreamingEngine &engine,
+                          const option_b_global::Result &sel) {
+  size_t bytes = 0;
+  for (const auto &[layer, ids] : sel.hot) {
+    const size_t slab = engine.compute_expert_slab_bytes(layer);
+    if (slab == 0 || ids.empty())
+      continue;
+    if (ids.size() > (SIZE_MAX - bytes) / slab)
+      return SIZE_MAX;
+    bytes += slab * ids.size();
+  }
+  return bytes;
+}
+
+// Evict the lowest count-per-byte tail until the decode selection fits
+// `budget`. Mirrors the prefill phase's admission rule (routing count per
+// byte, ties by layer/expert id) so a live graph never over-commits VRAM.
+size_t admit_decode_hotset(
+    option_b_global::Result &sel,
+    const std::vector<StreamingEngine::UsageEntry> &entries,
+    const std::vector<int> &live_layers, const StreamingEngine &engine,
+    size_t budget, size_t *evicted_out) {
+  const int n_experts =
+      engine.model_file.architecture_config.n_experts;
+  std::map<std::pair<int, int>, uint64_t> counts;
+  for (const auto &entry : entries) {
+    if (entry.expert < 0 || entry.expert >= n_experts ||
+        std::find(live_layers.begin(), live_layers.end(), entry.layer) ==
+            live_layers.end())
+      continue;
+    auto &count = counts[{entry.layer, entry.expert}];
+    count = entry.count > UINT64_MAX - count ? UINT64_MAX
+                                             : count + entry.count;
+  }
+  size_t selected_bytes = selected_hot_bytes(engine, sel);
+  size_t evicted = 0;
+  while (selected_bytes > budget && sel.total_hot > 0) {
+    auto victim = sel.hot.end();
+    size_t victim_slab = 0;
+    uint64_t victim_count = 0;
+    for (auto it = sel.hot.begin(); it != sel.hot.end(); ++it) {
+      if (it->second.empty())
+        continue;
+      const size_t slab = engine.compute_expert_slab_bytes(it->first);
+      if (slab == 0)
+        continue;
+      const uint64_t count = counts[{it->first, it->second.back()}];
+      const std::pair<int, int> current_key{it->first, it->second.back()};
+      const std::pair<int, int> victim_key =
+          victim == sel.hot.end()
+              ? std::pair<int, int>{-1, -1}
+              : std::pair<int, int>{victim->first, victim->second.back()};
+      if (victim == sel.hot.end() ||
+          static_cast<long double>(count) / slab <
+              static_cast<long double>(victim_count) / victim_slab ||
+          (static_cast<long double>(count) / slab ==
+               static_cast<long double>(victim_count) / victim_slab &&
+           current_key > victim_key)) {
+        victim = it;
+        victim_slab = slab;
+        victim_count = count;
+      }
+    }
+    if (victim == sel.hot.end())
+      break;
+    victim->second.pop_back();
+    selected_bytes -= std::min(selected_bytes, victim_slab);
+    --sel.total_hot;
+    ++evicted;
+    if (victim->second.empty())
+      sel.hot.erase(victim);
+  }
+  if (evicted_out)
+    *evicted_out = evicted;
+  return selected_bytes;
+}
+
+} // namespace
+
+// Clamp (or auto-size, when the setting is negative) the global Option-B top-K
+// so the decode hot set fits beside the dense arena, F32 KV/GDN/PLE state, the
+// decode scheduler workspace and the construction reserve. Both the startup
+// memory plan and every later decode graph read the clamped value, so they
+// select the same expert set.
+void fit_global_hot_set(StreamingEngine &engine) {
+  const int configured = engine.qwen4exp_option_b_global_top_k;
+  const bool auto_k = engine.qwen4exp_option_b_global_top_k_auto;
+  if (configured == 0 && !auto_k)
+    return;
+  const auto &c = engine.model_file.architecture_config;
+  if (c.n_layers <= 0 || c.n_experts <= 0 ||
+      engine.qwen4exp_option_b_top_n <= 0)
+    return;
+
+  std::vector<int> configured_layers;
+  if (engine.qwen4exp_option_b_config_layer >= 0) {
+    configured_layers.push_back(engine.qwen4exp_option_b_config_layer);
+  } else if (!engine.qwen4exp_option_b_config_layers.empty()) {
+    configured_layers = engine.qwen4exp_option_b_config_layers;
+  } else if (engine.qwen4exp_option_b_concentrated_only) {
+    for (int layer = 0; layer < c.n_layers; ++layer)
+      configured_layers.push_back(layer);
+  }
+  const int device_layers = std::clamp(
+      qwen4exp_full_graph_device_expert_layers(), 0, c.n_layers);
+  const bool trailing = qwen4exp_full_graph_device_expert_trailing();
+  const int first_device = trailing ? c.n_layers - device_layers : 0;
+  std::vector<int> live_layers;
+  for (int layer : configured_layers) {
+    if (layer < 0 || layer >= c.n_layers || is_cpu_affinity_layer(layer))
+      continue;
+    if (device_layers > 0 && layer >= first_device &&
+        layer < first_device + device_layers)
+      continue;
+    live_layers.push_back(layer);
+  }
+  if (live_layers.empty())
+    return;
+
+  const std::string usage_path = engine.qwen4exp_graph_pin_file.empty()
+                                     ? std::string(".zeromoe_usage")
+                                     : engine.qwen4exp_graph_pin_file;
+  auto [entries, max_count] = StreamingEngine::load_usage(usage_path);
+  (void)max_count;
+  if (entries.empty()) {
+    LOG_WARN("[OPTION-B] auto K: no usage data at %s; keeping requested K=%d\n",
+             usage_path.c_str(), configured);
+    return;
+  }
+
+  DecodeHotBudget budget;
+  if (!decode_hot_budget(engine, engine.max_t, /*dense_committed=*/false,
+                         budget)) {
+    LOG_WARN("[OPTION-B] auto K: CUDA could not price the decode hot-set "
+             "budget; keeping requested K=%d\n", configured);
+    return;
+  }
+
+  const int possible = static_cast<int>(live_layers.size()) * c.n_experts;
+  const int upper = configured > 0 ? std::min(configured, possible) : possible;
+  auto bytes_at = [&](int k) {
+    const auto sel = option_b_global::select(
+        entries, live_layers, c.n_layers, c.n_experts, k,
+        engine.qwen4exp_option_b_global_floor_per_layer,
+        engine.qwen4exp_option_b_top_n);
+    return selected_hot_bytes(engine, sel);
+  };
+
+  int effective = 0;
+  if (budget.expert_bytes > 0 && bytes_at(upper) <= budget.expert_bytes) {
+    effective = upper;
+  } else if (budget.expert_bytes > 0) {
+    int lo = 1, hi = upper;
+    while (lo <= hi) {
+      const int mid = lo + (hi - lo) / 2;
+      if (bytes_at(mid) <= budget.expert_bytes) {
+        effective = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    effective = std::max(1, effective);
+  } else {
+    effective = 1; // still global mode; the memory plan will fail closed
+  }
+
+  engine.qwen4exp_option_b_global_top_k = effective;
+  const double kib = 1024.0;
+  LOG_INFO("[OPTION-B] auto K: requested=%d effective=%d context=%d "
+           "decode_batch=%d available=%.2fGiB dense=%.2f state=%.2f "
+           "workspace=%.2f reserve=%.2f expert_budget=%.2f selected=%.2f\n",
+           configured, effective, engine.max_t, budget.decode_batch,
+           static_cast<double>(budget.available_bytes) / (kib * kib * kib),
+           static_cast<double>(budget.dense_bytes) / (kib * kib * kib),
+           static_cast<double>(budget.state_bytes) / (kib * kib * kib),
+           static_cast<double>(budget.workspace_bytes) / (kib * kib * kib),
+           static_cast<double>(budget.reserve_bytes) / (kib * kib * kib),
+           static_cast<double>(budget.expert_bytes) / (kib * kib * kib),
+           static_cast<double>(bytes_at(effective)) / (kib * kib * kib));
+  if (configured > 0 && effective < configured)
+    LOG_WARN("[OPTION-B] global top-K reduced %d -> %d for the current "
+             "context/batch/hardware; set a smaller K explicitly to silence "
+             "this\n", configured, effective);
+}
+
 // Per-expert VRAM split planner (qwen4exp_graph_expert_vram_budget_gb).
 // Generalizes cpu_affinity_layers/device_expert_layers' whole-layer choice:
 // instead of an all-or-nothing residency decision per layer, spend a fixed
@@ -24,11 +310,12 @@ namespace qwen4exp_graph {
 // device_expert_partial_gate_up -- those two mechanisms are checked FIRST
 // and always win, so this planner never double-places a layer they already
 // resolved. Must run before init_device_expert_arena() so the arena can
-// size itself for the resulting split_gpu_expert_ids. v1 scope: decode only
-// (g.S==1) -- see build_moe()'s own S==1 guard for why; a config with the
-// budget set during prefill (S>1) simply plans nothing here, no error.
+// size itself for the resulting split_gpu_expert_ids. Option B's batched
+// prefill path uses the prefill profile and a workspace-aware hotset cap;
+// staging and GPU-1 assignment remain decode-only.
 void plan_expert_vram_split(FullGraph &g) {
   g.split_gpu_expert_ids.clear();
+  g.split_gpu1_expert_ids.clear();
   if (g.engine && g.engine->family_ops.family == ModelFamily::Qwen &&
       g.engine->cuda_moe_full_graph_decode_required &&
       g.engine->qwen4exp_graph_expert_vram_budget_gb <= 0.0)
@@ -50,18 +337,48 @@ void plan_expert_vram_split(FullGraph &g) {
   const int option_top_n = g.engine->qwen4exp_option_b_top_n;
   const bool option_b_auto =
       g.engine->qwen4exp_option_b_concentrated_only && option_layer < 0;
-  if (option_top_n > 0 &&
+  const bool option_b_configured =
+      option_top_n > 0 &&
       (option_layer >= 0 || option_b_auto ||
-       !g.engine->qwen4exp_option_b_layers.empty())) {
-    // Option B's staging proof is decode-only (S == 1): its route tables and
-    // staged single-expert proof assume one token.
-    if (g.S != 1 && !g.decode_mode)
+       !g.engine->qwen4exp_option_b_layers.empty());
+  constexpr int kOptionBPrefillMinTokens = 128;
+  const bool option_b_prefill_phase =
+      !g.decode_mode && g.S >= kOptionBPrefillMinTokens &&
+      option_b_configured &&
+      g.engine->qwen4exp_option_b_global_top_k > 0 &&
+      !g.engine->qwen4exp_prefill_graph_pin_file.empty();
+  // Prefill op-offload already copies the routed expert planes the batch uses
+  // to the device through the scheduler's weight copy. A pinned prefill hot
+  // arena then duplicates that H2D traffic and takes VRAM from the graph:
+  // measured 91.4 -> 79.3 GiB H2D and 1,081.8 -> 1,205.5 tok/s at 15.6K when
+  // the hot set was disabled. Skip it whenever op-offload is the expert path.
+  const bool prefill_op_offload =
+      qwen4exp_prefill_op_offload_enabled() &&
+      g.engine->qwen4exp_gpu_stage_layers.empty() &&
+      !g.engine->qwen4exp_cpu_offload;
+  if (option_b_prefill_phase && prefill_op_offload) {
+    LOG_INFO("[OPTION-B] prefill hot set skipped: op-offload already copies "
+             "the routed experts to the device\n");
+    return;
+  }
+  if (option_b_configured) {
+    // Batched Option B prefill currently uses the global pool selector only.
+    // Its per-layer staging proof and optional second-GPU placement remain
+    // single-token/decode strategies.
+    const bool global_mode = g.engine->qwen4exp_option_b_global_top_k > 0;
+    if (g.S != 1 && !g.decode_mode &&
+        (!global_mode || !option_b_prefill_phase))
       return;
     const auto &c = g.engine->model_file.architecture_config;
 
-    const std::string path = g.engine->qwen4exp_graph_pin_file.empty()
-                                 ? std::string(".zeromoe_usage")
-                                 : g.engine->qwen4exp_graph_pin_file;
+    const std::string &phase_pin =
+        option_b_prefill_phase ? g.engine->qwen4exp_prefill_graph_pin_file
+                               : g.engine->qwen4exp_graph_pin_file;
+    const std::string path = phase_pin.empty()
+                                 ? (g.engine->qwen4exp_graph_pin_file.empty()
+                                        ? std::string(".zeromoe_usage")
+                                        : g.engine->qwen4exp_graph_pin_file)
+                                 : phase_pin;
     auto [entries, maxc] = StreamingEngine::load_usage(path);
     (void)maxc;
     if (entries.empty()) {
@@ -83,7 +400,6 @@ void plan_expert_vram_split(FullGraph &g) {
     // startup pass in main.cpp runs the same helper, so the layer list and the
     // hot sets agree). Per-layer top_n, right-sizing and the coverage gate do
     // not apply; top_n is only a per-layer ceiling.
-    const bool global_mode = g.engine->qwen4exp_option_b_global_top_k > 0;
     option_b_global::Result global_sel;
     if (global_mode) {
       std::vector<int> live_layers;
@@ -94,17 +410,375 @@ void plan_expert_vram_split(FullGraph &g) {
           continue;
         live_layers.push_back(layer);
       }
+
+      const int global_top_k = g.engine->qwen4exp_option_b_global_top_k;
       global_sel = option_b_global::select(
           entries, live_layers, c.n_layers, c.n_experts,
-          g.engine->qwen4exp_option_b_global_top_k,
+          global_top_k,
           g.engine->qwen4exp_option_b_global_floor_per_layer, option_top_n);
+      if (option_b_prefill_phase) {
+        // The global selector ranks by traffic count. Convert its selected
+        // set into a byte-admitted set by evicting the lowest count-per-byte
+        // tail first; within each layer the selector already stores experts
+        // in descending count order, so each iteration considers one tail
+        // candidate per layer.
+        constexpr size_t kGiB = 1024ull * 1024ull * 1024ull;
+        size_t free_bytes = 0, total_bytes = 0;
+        int previous_device = -1;
+        cudaGetDevice(&previous_device);
+        cudaSetDevice(g.device);
+        const cudaError_t mem = cudaMemGetInfo(&free_bytes, &total_bytes);
+        if (previous_device >= 0)
+          cudaSetDevice(previous_device);
+        size_t replaceable_prefill_arena = 0;
+        if (g_graph_prefill_arena_owner &&
+            g_graph_prefill_arena_owner->engine == g.engine &&
+            g_graph_prefill_arena_owner->device == g.device &&
+            !g_graph_prefill_arena_owner->expert_source_graph &&
+            g_graph_prefill_arena_owner->expert.buffer) {
+          // qwen4exp_full_graph_prepare() reuses this buffer only when the
+          // selected IDs match exactly. Otherwise it destroys this owner
+          // before allocating the newly selected prefill set, so its bytes
+          // are reclaimable for admission planning.
+          replaceable_prefill_arena =
+              g_graph_prefill_arena_owner->expert.capacity;
+          if (mem == cudaSuccess &&
+              free_bytes <= SIZE_MAX - replaceable_prefill_arena)
+            free_bytes += replaceable_prefill_arena;
+        }
+        size_t fixed_reserve = 5ull * kGiB;
+        // Probe outputs are explicit graph roots and increase the allocator
+        // footprint. Keep their measured headroom out of the expert budget
+        // so a diagnostic parity run does not admit a set the graph cannot
+        // reserve.
+        constexpr size_t kProbeDumpReserve = 1536ull * 1024ull * 1024ull;
+        constexpr size_t kProbeDumpPerTokenReserve = 7ull * 1024ull * 1024ull;
+        const bool probe_dump_active =
+            zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_DUMP") != nullptr;
+        if (probe_dump_active)
+          fixed_reserve += kProbeDumpReserve;
+        const bool prefill_op_offload =
+            qwen4exp_prefill_op_offload_enabled() &&
+            g.engine->qwen4exp_gpu_stage_layers.empty() &&
+            !g.engine->qwen4exp_cpu_offload;
+        size_t workspace =
+            estimate_prefill_workspace_bytes(g.S, prefill_op_offload);
+        if (probe_dump_active &&
+            static_cast<size_t>(g.S) <=
+                (SIZE_MAX - workspace) / kProbeDumpPerTokenReserve)
+          workspace += static_cast<size_t>(g.S) *
+                       kProbeDumpPerTokenReserve;
+        else if (probe_dump_active)
+          workspace = SIZE_MAX;
+        const size_t reserved =
+            workspace > SIZE_MAX - fixed_reserve
+                ? SIZE_MAX
+                : workspace + fixed_reserve;
+        const size_t expert_budget =
+            mem == cudaSuccess && free_bytes > reserved
+                ? free_bytes - reserved
+                : 0;
+        std::map<std::pair<int, int>, uint64_t> counts;
+        uint64_t total_count = 0;
+        for (const auto &entry : entries) {
+          if (std::find(live_layers.begin(), live_layers.end(), entry.layer) ==
+                  live_layers.end() ||
+              entry.expert < 0 || entry.expert >= c.n_experts)
+            continue;
+          auto &count = counts[{entry.layer, entry.expert}];
+          count = entry.count > UINT64_MAX - count ? UINT64_MAX
+                                                   : count + entry.count;
+          total_count = entry.count > UINT64_MAX - total_count
+                            ? UINT64_MAX
+                            : total_count + entry.count;
+        }
+        size_t selected_bytes = 0;
+        uint64_t covered_count = 0;
+        for (const auto &[layer, ids] : global_sel.hot) {
+          const size_t slab = g.engine->compute_expert_slab_bytes(layer);
+          for (int expert : ids) {
+            if (slab == 0 || selected_bytes > SIZE_MAX - slab) {
+              selected_bytes = SIZE_MAX;
+              continue;
+            }
+            selected_bytes += slab;
+            const uint64_t count = counts[{layer, expert}];
+            covered_count = count > UINT64_MAX - covered_count
+                                ? UINT64_MAX
+                                : covered_count + count;
+          }
+        }
+        size_t evicted = 0;
+        while (selected_bytes > expert_budget && global_sel.total_hot > 0) {
+          auto victim = global_sel.hot.end();
+          size_t victim_slab = 0;
+          uint64_t victim_count = 0;
+          for (auto it = global_sel.hot.begin(); it != global_sel.hot.end();
+               ++it) {
+            if (it->second.empty())
+              continue;
+            const size_t slab =
+                g.engine->compute_expert_slab_bytes(it->first);
+            const int expert = it->second.back();
+            const uint64_t count = counts[{it->first, expert}];
+            if (slab == 0)
+              continue;
+            const std::pair<int, int> current_key{it->first, expert};
+            const std::pair<int, int> victim_key =
+                victim == global_sel.hot.end()
+                    ? std::pair<int, int>{-1, -1}
+                    : std::pair<int, int>{victim->first,
+                                          victim->second.back()};
+            if (victim == global_sel.hot.end() ||
+                static_cast<long double>(count) / slab <
+                    static_cast<long double>(victim_count) / victim_slab ||
+                (static_cast<long double>(count) / slab ==
+                     static_cast<long double>(victim_count) / victim_slab &&
+                 current_key > victim_key)) {
+              victim = it;
+              victim_slab = slab;
+              victim_count = count;
+            }
+          }
+          if (victim == global_sel.hot.end())
+            break;
+          covered_count -= std::min(covered_count, victim_count);
+          victim->second.pop_back();
+          selected_bytes -= std::min(selected_bytes, victim_slab);
+          --global_sel.total_hot;
+          ++evicted;
+          if (victim->second.empty())
+            global_sel.hot.erase(victim);
+        }
+        global_sel.pool_coverage =
+            total_count == 0
+                ? 0.0
+                : static_cast<double>(covered_count) /
+                      static_cast<double>(total_count);
+        LOG_INFO("[OPTION-B] phase=prefill hotset admission: selected=%zu "
+                 "evicted=%zu resident=%.2f GiB budget=%.2f GiB workspace="
+                 "%.2f GiB fixed-reserve=%.2f GiB replaceable-prefill-arena="
+                 "%.2f GiB source=%s\n",
+                 global_sel.total_hot, evicted,
+                 static_cast<double>(selected_bytes) / kGiB,
+                 static_cast<double>(expert_budget) / kGiB,
+                 static_cast<double>(workspace) / kGiB,
+                 static_cast<double>(fixed_reserve) / kGiB,
+                 static_cast<double>(replaceable_prefill_arena) / kGiB,
+                 path.c_str());
+        if (global_sel.total_hot == 0) {
+          LOG_INFO("[OPTION-B] phase=prefill: no expert hotset fits alongside "
+                   "the workspace reserve; using CPU/DDR experts\n");
+                    return;
+        }
+      }
+      if (g.decode_mode) {
+        // Whole layers (graph_gpu1_whole_layers) are carried by GPU 1: GPU 0 keeps only its hottest expert there (so the layer stays
+        // in the split machinery) and the budget that freed is re-spent on the other layers.
+        std::vector<char> whole_layer(static_cast<size_t>(c.n_layers), 0);
+        std::istringstream wl(zeromoe::graphsettings::active_settings().tun.gpu1_whole_layers.value);
+        std::string wtok;
+        while (std::getline(wl, wtok, ',')) {
+          const int l = std::atoi(wtok.c_str());
+          if (!wtok.empty() && l >= 0 && l < c.n_layers) whole_layer[static_cast<size_t>(l)] = 1;
+        }
+        std::vector<int> live_rest;
+        size_t freed = 0, n_whole = 0;
+        for (int layer : live_layers) {
+          if (whole_layer[static_cast<size_t>(layer)] && global_sel.hot.count(layer) && !global_sel.hot[layer].empty()) {
+            freed += global_sel.hot[layer].size() - 1;
+            ++n_whole;
+          } else {
+            live_rest.push_back(layer);
+          }
+        }
+        if (n_whole > 0 && !live_rest.empty()) {
+          option_b_global::Result first = std::move(global_sel);
+          global_sel = option_b_global::select(
+              entries, live_rest, c.n_layers, c.n_experts,
+              global_top_k - static_cast<int>(n_whole),  // total stays K: whole layers keep 1 slot each
+              g.engine->qwen4exp_option_b_global_floor_per_layer, option_top_n);
+          for (int layer : live_layers) {
+            if (!whole_layer[static_cast<size_t>(layer)] || !first.hot.count(layer) || first.hot[layer].empty()) continue;
+            global_sel.hot[layer] = {first.hot[layer].front()};
+            ++global_sel.total_hot;
+          }
+          LOG_INFO("[OPTION-B] %zu whole layer(s) moved to GPU 1; %zu GPU 0 slot(s) re-spent on the other layers\n", n_whole, freed);
+        }
+      }
+      if (g.decode_mode && !g.expert_source_graph) {
+        // The bootstrap decode graph allocates a fresh split arena. Admit it
+        // against live free VRAM so a lower free figure than the startup plan
+        // saw trims the tail instead of failing the whole graph build.
+        DecodeHotBudget budget;
+        if (decode_hot_budget(*g.engine, g.kv_capacity,
+                              g.dense_source_graph != nullptr, budget)) {
+          const size_t requested_bytes =
+              selected_hot_bytes(*g.engine, global_sel);
+          if (requested_bytes > budget.expert_bytes) {
+            size_t evicted = 0;
+            const size_t resident = admit_decode_hotset(
+                global_sel, entries, live_layers, *g.engine,
+                budget.expert_bytes, &evicted);
+            LOG_INFO("[OPTION-B] decode hotset admission: selected=%zu "
+                     "evicted=%zu resident=%.2f GiB budget=%.2f GiB "
+                     "available=%.2f GiB dense=%.2f state=%.2f\n",
+                     global_sel.total_hot + evicted, evicted,
+                     static_cast<double>(resident) / kGiB,
+                     static_cast<double>(budget.expert_bytes) / kGiB,
+                     static_cast<double>(budget.available_bytes) / kGiB,
+                     static_cast<double>(budget.dense_bytes) / kGiB,
+                     static_cast<double>(budget.state_bytes) / kGiB);
+          } else if (global_mode && budget.expert_bytes > requested_bytes &&
+                     g.engine->qwen4exp_option_b_global_top_k > 0 &&
+                     !zeromoe::graphcfg::env(
+                         "ZEROMOE_QWEN4EXP_HOTSET_GROW_OFF")) {
+            // The startup plan sizes the state from the configured context; the
+            // live decode graph may use a much smaller prompt+headroom KV
+            // capacity (64K context, 15.6K prompt: 3.11 -> 0.87 GiB). Spend the
+            // freed VRAM on more hot experts instead of leaving it idle.
+            const int base_k = g.engine->qwen4exp_option_b_global_top_k;
+            int grown_k = base_k;
+            option_b_global::Result grown = global_sel;
+            for (;;) {
+              const int next_k = grown_k + 256;
+              auto candidate = option_b_global::select(
+                  entries, live_layers, c.n_layers, c.n_experts, next_k,
+                  g.engine->qwen4exp_option_b_global_floor_per_layer,
+                  option_top_n);
+              if (candidate.total_hot <= grown.total_hot)
+                break;
+              if (selected_hot_bytes(*g.engine, candidate) >
+                  budget.expert_bytes)
+                break;
+              grown = std::move(candidate);
+              grown_k = next_k;
+            }
+            if (grown_k > base_k) {
+              global_sel = std::move(grown);
+              LOG_INFO("[OPTION-B] decode hotset grown: %d -> %d experts "
+                       "resident=%.2f GiB budget=%.2f GiB available=%.2f GiB "
+                       "state=%.2f GiB\n",
+                       base_k, grown_k,
+                       static_cast<double>(
+                           selected_hot_bytes(*g.engine, global_sel)) / kGiB,
+                       static_cast<double>(budget.expert_bytes) / kGiB,
+                       static_cast<double>(budget.available_bytes) / kGiB,
+                       static_cast<double>(budget.state_bytes) / kGiB);
+            }
+          }
+        }
+      }
       LOG_INFO("[OPTION-B] global pool: top-%d over %zu layer(s) -> %zu "
-               "expert(s) in %zu layer(s), pooled coverage=%.2f%%\n",
-               g.engine->qwen4exp_option_b_global_top_k, live_layers.size(),
+               "expert(s) in %zu layer(s), pooled coverage=%.2f%% phase=%s "
+               "source=%s\n",
+               global_top_k, live_layers.size(),
                global_sel.total_hot, global_sel.hot.size(),
-               global_sel.pool_coverage * 100.0);
+               global_sel.pool_coverage * 100.0,
+               option_b_prefill_phase ? "prefill" : "decode", path.c_str());
+      // Second GPU: the hottest experts NOT already on GPU 0, by the same survey counts, until graph_gpu1_hot_gib is spent in
+      // real bytes (each expert costs its own layer's slab). graph_gpu1_min_layer keeps GPU 1's experts in the later layers only,
+      // which bounds the number of per-layer cross-card hops (GLM's recipe does the same).
+      qwen4exp_bind_second_gpu(g);
+      const double gpu1_gib = g.decode_mode
+                                  ? zeromoe::graphsettings::active_settings().tun.gpu1_hot_gib.value
+                                  : 0.0;
+      const int min_layer = static_cast<int>(zeromoe::graphsettings::active_settings().tun.gpu1_min_layer.value);
+      if ((g.gpu1 || g.remote_gpu1) && gpu1_gib > 0.0 && !live_layers.empty()) {
+        std::vector<char> live(static_cast<size_t>(c.n_layers), 0);
+        for (int layer : live_layers)
+          live[static_cast<size_t>(layer)] = 1;
+        std::unordered_map<int, std::vector<char>> on_gpu0;
+        for (const auto &[layer, ids] : global_sel.hot) {
+          auto &mask = on_gpu0[layer];
+          mask.assign(static_cast<size_t>(c.n_experts), 0);
+          for (int e : ids)
+            if (e >= 0 && e < c.n_experts)
+              mask[static_cast<size_t>(e)] = 1;
+        }
+        // Whole layers first: every expert GPU 0 does not hold goes to GPU 1, so those layers have no cold experts.
+        std::vector<char> whole(static_cast<size_t>(c.n_layers), 0);
+        size_t remaining = static_cast<size_t>(gpu1_gib * 1024.0 * 1024.0 * 1024.0), spent = 0, placed = 0;
+        {
+          std::istringstream ws(zeromoe::graphsettings::active_settings().tun.gpu1_whole_layers.value);
+          std::string tok;
+          while (std::getline(ws, tok, ',')) {
+            if (tok.empty()) continue;
+            const int layer = std::atoi(tok.c_str());
+            if (layer < 0 || layer >= c.n_layers || !live[static_cast<size_t>(layer)]) continue;
+            const auto it = on_gpu0.find(layer);
+            if (it == on_gpu0.end()) continue;  // GPU 0 has no set on this layer (stays on the CPU)
+            const size_t cost = g.engine->compute_expert_slab_bytes(layer);
+            std::vector<int> rest;
+            for (int e = 0; e < c.n_experts; ++e)
+              if (!it->second[static_cast<size_t>(e)]) rest.push_back(e);
+            if (cost == 0 || cost * rest.size() > remaining) continue;
+            remaining -= cost * rest.size();
+            spent += cost * rest.size();
+            placed += rest.size();
+            whole[static_cast<size_t>(layer)] = 1;
+            g.split_gpu1_expert_ids[layer] = std::move(rest);
+          }
+        }
+        std::vector<size_t> cand;
+        for (size_t i = 0; i < entries.size(); ++i) {
+          const auto &e = entries[i];
+          if (e.layer >= 0 && e.layer < c.n_layers && whole[static_cast<size_t>(e.layer)]) continue;
+          if (e.layer < std::max(0, min_layer) || e.layer >= c.n_layers || !live[static_cast<size_t>(e.layer)] ||
+              e.expert < 0 || e.expert >= c.n_experts)
+            continue;
+          const auto it = on_gpu0.find(e.layer);
+          if (it == on_gpu0.end() || it->second[static_cast<size_t>(e.expert)])
+            continue;  // GPU 0 has no set on this layer (it stays on the CPU), or already holds this expert
+          cand.push_back(i);
+        }
+        std::stable_sort(cand.begin(), cand.end(), [&](size_t a, size_t b) { return entries[a].count > entries[b].count; });
+        for (size_t i : cand) {
+          const auto &e = entries[i];
+          const size_t cost = g.engine->compute_expert_slab_bytes(e.layer);
+          if (cost == 0 || cost > remaining)
+            continue;
+          g.split_gpu1_expert_ids[e.layer].push_back(e.expert);
+          remaining -= cost;
+          spent += cost;
+          ++placed;
+        }
+        for (auto &[layer, ids] : g.split_gpu1_expert_ids)
+          std::sort(ids.begin(), ids.end());
+        LOG_INFO("[OPTION-B] GPU 1 pool: %zu expert(s) in %zu layer(s) from layer %d up, %.2f of %.2f GiB spent\n", placed,
+                 g.split_gpu1_expert_ids.size(), std::max(0, min_layer), static_cast<double>(spent) / (1024.0 * 1024.0 * 1024.0),
+                 gpu1_gib);
+        if (g.remote_gpu1 && !qwen4exp_remote::set_file_path().empty()) {
+          std::ofstream sf(qwen4exp_remote::set_file_path());
+          for (const auto &[layer, ids] : g.split_gpu1_expert_ids) {
+            sf << layer << ":";
+            for (int e : ids) sf << ' ' << e;
+            sf << '\n';
+          }
+          LOG_INFO("[OPTION-B] remote expert set written to %s\n", qwen4exp_remote::set_file_path().c_str());
+        }
+      }
     }
 
+    // Per-layer top-k mode (global_top_k == 0): GPU 1 takes the next n1 experts of each selected layer's own ranking, where n1
+    // spreads the graph_gpu1_hot_gib budget evenly over the selected layers. (Global mode derives its GPU 1 set above.)
+    int gpu1_per_layer = 0;
+    if (!global_mode) {
+      qwen4exp_bind_second_gpu(g);
+      const double gib = zeromoe::graphsettings::active_settings().tun.gpu1_hot_gib.value;
+      if (g.gpu1 && gib > 0.0) {
+        size_t slab_sum = 0, slab_n = 0;
+        for (int layer : option_layers) {
+          if (layer < 0 || layer >= c.n_layers || is_cpu_affinity_layer(layer) || device_expert_block_covers(g, layer))
+            continue;
+          const size_t s = g.engine->compute_expert_slab_bytes(layer);
+          if (s) { slab_sum += s; ++slab_n; }
+        }
+        if (slab_n)
+          gpu1_per_layer = static_cast<int>(gib * 1024.0 * 1024.0 * 1024.0 / static_cast<double>(slab_sum / slab_n) /
+                                            static_cast<double>(slab_n));
+      }
+    }
     int committed_layers = 0;
     for (int layer : option_layers) {
       if (layer < 0 || layer >= c.n_layers || c.n_experts <= 0) {
@@ -172,6 +846,15 @@ void plan_expert_vram_split(FullGraph &g) {
         hot_ids = it->second;
         hot_count = static_cast<int>(hot_ids.size());
       }
+      if (!global_mode && gpu1_per_layer > 0 && !g.engine->qwen4exp_option_b_fill_vram) {
+        const int lo = hot_count;
+        const int hi = std::min(c.n_experts, hot_count + gpu1_per_layer);
+        if (hi > lo) {
+          std::vector<int> second(ranked.begin() + lo, ranked.begin() + hi);
+          std::sort(second.begin(), second.end());
+          g.split_gpu1_expert_ids[layer] = std::move(second);
+        }
+      }
       uint64_t hot_route_count = 0;
       for (int expert : hot_ids)
         hot_route_count += counts[static_cast<size_t>(expert)];
@@ -189,6 +872,7 @@ void plan_expert_vram_split(FullGraph &g) {
                  "is below %.2f%%\n",
                  layer, hot_count, coverage * 100.0,
                  g.engine->qwen4exp_option_b_min_coverage * 100.0);
+        g.split_gpu1_expert_ids.erase(layer);  // a layer that stays on the CPU keeps nothing on GPU 1 either
         continue;
       }
 
@@ -196,7 +880,7 @@ void plan_expert_vram_split(FullGraph &g) {
       // The staging proof is intentionally still Layer-13-only. Automatic
       // concentrated-layer selection must not silently create active-layer
       // slots or forced routes for every selected layer.
-      if (layer == option_layer) {
+      if (g.decode_mode && layer == option_layer) {
         int stage_seed = g.engine->qwen4exp_option_b_stage_expert;
         const int stage_count = std::min(
             std::max(1, g.engine->qwen4exp_option_b_stage_count), c.topk);
@@ -252,7 +936,7 @@ void plan_expert_vram_split(FullGraph &g) {
       LOG_INFO("[OPTION-B] concentrated-only graph plan committed %d CPU-side "
                "layer(s); baseline GPU block and flat layers were skipped\n",
                committed_layers);
-    return;
+        return;
   }
 
   const double budget_gb = g.engine->qwen4exp_graph_expert_vram_budget_gb;
@@ -479,7 +1163,7 @@ size_t full_expert_source_bytes(const StreamingEngine &engine,
   const int limit = layer_limit > 0 ? std::min(layer_limit, c.n_layers)
                                     : c.n_layers;
   for (int layer = 0; layer < limit; ++layer) {
-    if (engine.qwen_ram_vram_only_layer(layer))
+    if (engine.qwen_ram_vram_only_layer(layer) || engine.cluster_layer_outside_range(layer))
       continue;
     // When main.cpp prepared a complete graph-RAM arena, the three packed
     // expert planes for this layer are already resident in DDR.  The full
@@ -585,6 +1269,70 @@ int device_expert_resident_layer_count(const FullGraph &g) {
   return count;
 }
 
+bool init_gpu1_expert_arena(FullGraph &g) {
+  if (g.remote_gpu1)
+    return true;  // the pool lives in a worker process; nothing to allocate here
+  if (g.gpu1_expert_layers <= 0 && g.split_gpu1_expert_ids.empty())
+    return true;
+  if (!g.gpu1 || g.gpu1_device < 0) {
+    LOG_ERROR("[GGML-QWEN-FULL] gpu1_layers=%d requested but no second CUDA device is available; refusing to run on one GPU\n",
+              g.gpu1_expert_layers);
+    return false;
+  }
+  const auto &engine = *g.engine;
+  const auto &c = engine.model_file.architecture_config;
+  const int first = c.n_layers - g.gpu1_expert_layers;
+  size_t bytes = 0;
+  for (const auto &[layer, ids] : g.split_gpu1_expert_ids)
+    bytes += engine.compute_expert_slab_bytes(layer) * ids.size() + 3 * 512;
+  for (int layer = first; layer < c.n_layers; ++layer) {
+    if (is_cpu_affinity_layer(layer))
+      continue;
+    for (const char *stem : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"}) {
+      const GGUFTensor *m = model_tensor(engine, "blk." + std::to_string(layer) + "." + stem);
+      if (!m || m->size_bytes == 0 || bytes > SIZE_MAX - static_cast<size_t>(m->size_bytes)) {
+        LOG_ERROR("[GGML-QWEN-FULL] gpu1 block: no usable tensor blk.%d.%s\n", layer, stem);
+        return false;
+      }
+      bytes += static_cast<size_t>(m->size_bytes);
+    }
+  }
+  const size_t capacity = bytes + static_cast<size_t>(g.gpu1_expert_layers) * 3 * 512 + (1ull << 20);
+  (void)first;
+  size_t free_bytes = 0, total_bytes = 0;
+  int previous = -1;
+  cudaGetDevice(&previous);
+  cudaSetDevice(g.gpu1_device);
+  const cudaError_t info = cudaMemGetInfo(&free_bytes, &total_bytes);
+  if (previous >= 0)
+    cudaSetDevice(previous);
+  constexpr size_t kFloor = 1ull << 30;  // headroom for the GPU 1 scheduler workspace and activation copies
+  if (info != cudaSuccess || free_bytes < capacity + kFloor) {
+    LOG_ERROR("[GGML-QWEN-FULL] gpu1 block of %d layers needs %.2f GiB on device %d; %.2f GiB free (floor %.2f GiB)\n",
+              g.gpu1_expert_layers, static_cast<double>(capacity) / (1024.0 * 1024.0 * 1024.0), g.gpu1_device,
+              info == cudaSuccess ? static_cast<double>(free_bytes) / (1024.0 * 1024.0 * 1024.0) : -1.0,
+              static_cast<double>(kFloor) / (1024.0 * 1024.0 * 1024.0));
+    return false;
+  }
+  if (previous >= 0)
+    cudaSetDevice(g.gpu1_device);
+  g.expert1.buffer = ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(g.gpu1), capacity);
+  if (previous >= 0)
+    cudaSetDevice(previous);
+  if (!g.expert1.buffer) {
+    LOG_ERROR("[GGML-QWEN-FULL] gpu1 expert arena allocation of %.2f GiB failed\n",
+              static_cast<double>(capacity) / (1024.0 * 1024.0 * 1024.0));
+    return false;
+  }
+  ggml_backend_buffer_set_usage(g.expert1.buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+  g.expert1.base = ggml_backend_buffer_get_base(g.expert1.buffer);
+  g.expert1.capacity = ggml_backend_buffer_get_size(g.expert1.buffer);
+  g.expert1.used = 0;
+  LOG_INFO("[GGML-QWEN-FULL] gpu1 expert arena=%.2f GiB on device %d: layers [%d,%d) routed experts\n",
+           static_cast<double>(g.expert1.capacity) / (1024.0 * 1024.0 * 1024.0), g.gpu1_device, first, c.n_layers);
+  return true;
+}
+
 size_t device_expert_bytes(const FullGraph &g) {
   const auto &engine = *g.engine;
   const auto &c = engine.model_file.architecture_config;
@@ -672,5 +1420,9 @@ size_t device_expert_bytes(const FullGraph &g) {
 }
 
 } // namespace qwen4exp_graph
+
+void qwen4exp_full_graph_fit_global_hot_set(StreamingEngine &engine) {
+  qwen4exp_graph::fit_global_hot_set(engine);
+}
 
 #endif // ZEROMOE_USE_GGML_CUDA

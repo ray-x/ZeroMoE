@@ -423,10 +423,10 @@ void qwen4exp_ple_layer_input(StreamingEngine &engine, int layer_idx, int S,
                                                     : (int32_t)eos;
   const std::string p = "blk." + std::to_string(layer_idx) + ".";
 
-  if ((int)engine.hc_stream_buf.size() < S * hc_dim) {
+  if ((int)engine.hc_stream_elems() < S * hc_dim) {
     LOG_ERROR("[PLE] layer=%d: hc_stream_buf too small (%zu < %d) -- HC "
               "expand must run before the layer loop.\n",
-              layer_idx, engine.hc_stream_buf.size(), S * hc_dim);
+              layer_idx, engine.hc_stream_elems(), S * hc_dim);
     return;
   }
   if (!ple_table_init(engine))
@@ -558,7 +558,7 @@ void qwen4exp_ple_layer_input(StreamingEngine &engine, int layer_idx, int S,
   ple_grouped_norm(key.data(), norm_key_w.data(), key.data(), S, hc_dim, D, c.eps);
   // query: the HC stream state itself, normed
   std::vector<float> query((size_t)S * hc_dim);
-  ple_grouped_norm(engine.hc_stream_buf.data(), norm_query_w.data(),
+  ple_grouped_norm(engine.hc_stream_data(), norm_query_w.data(),
                    query.data(), S, hc_dim, D, c.eps);
   ple_diag_dump("ple_query", layer_idx, pos_base, query.data(), query.size());
 
@@ -658,11 +658,11 @@ void qwen4exp_ple_layer_input(StreamingEngine &engine, int layer_idx, int S,
 
   // ---- 7. res_hc += gated + conv_out ----
   ple_diag_dump("ple_hc_before", layer_idx, pos_base,
-                engine.hc_stream_buf.data(), engine.hc_stream_buf.size());
+                engine.hc_stream_data(), engine.hc_stream_elems());
   for (size_t i = 0; i < (size_t)S * hc_dim; ++i)
-    engine.hc_stream_buf[i] += gated[i] + conv_out[i];
+    engine.hc_stream_data()[i] += gated[i] + conv_out[i];
   ple_diag_dump("ple_hc_after", layer_idx, pos_base,
-                engine.hc_stream_buf.data(), engine.hc_stream_buf.size());
+                engine.hc_stream_data(), engine.hc_stream_elems());
 
   if (trace_gate("PLE")) {
     const size_t off = (size_t)(S - 1) * hc_dim;

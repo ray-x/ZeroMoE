@@ -11,7 +11,7 @@ against the 48-layer, 14.5k placement exists yet. Treat +2.28% in the
 2026-10-04 handoff as early-ready over its 0/44/4 baseline; the later
 contemporaneous three-arm run measured +4.54% with resident route tables and
 +6.36% with asynchronous output added. See
-`docs/handoff-2026-10-05-legacy-cache-and-vram-budget.md` before choosing the
+`~/Projects/ZeroMoE-handoff/handoff-2026-10-05-legacy-cache-and-vram-budget.md` before choosing the
 next production placement.
 
 The user's current architecture rule is full-graph execution for every model

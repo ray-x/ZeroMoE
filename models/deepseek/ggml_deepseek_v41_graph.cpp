@@ -121,20 +121,20 @@ void v41_engram_node(ggml_tensor *dst, const ggml_tensor *src, int ith, int,
   if (!e.family_ops.layer_input_fn || !site.token_ids || !src || !src->data ||
       ggml_nelements(src) != stream_elements ||
       ggml_nelements(dst) != stream_elements ||
-      e.hc_stream_buf.size() < stream_elements)
+      e.hc_stream_elems() < stream_elements)
     throw std::runtime_error("DeepSeek-V4.1 graph Engram hook is not ready");
-  std::memcpy(e.hc_stream_buf.data(), src->data,
+  std::memcpy(e.hc_stream_data(), src->data,
               stream_elements * sizeof(float));
   e.family_ops.layer_input_fn(e, site.layer, site.S, site.pos_base,
                               site.token_ids);
   dsv41_trace::save(
       "post-input-hook", site.layer, site.pos_base,
-      e.hc_stream_buf.data() + (size_t)(site.S - 1) * c.hc_mult * c.hidden,
+      e.hc_stream_data() + (size_t)(site.S - 1) * c.hc_mult * c.hidden,
       c.hidden);
   if (site.S > 1)
     dsv41_trace::save("post-input-hook-seq", site.layer, site.pos_base,
-                      e.hc_stream_buf.data(), stream_elements);
-  std::memcpy(dst->data, e.hc_stream_buf.data(),
+                      e.hc_stream_data(), stream_elements);
+  std::memcpy(dst->data, e.hc_stream_data(),
               stream_elements * sizeof(float));
 }
 
@@ -147,9 +147,9 @@ void v41_hc_pre_node(ggml_tensor *dst, int ith, int, void *ud) {
   const size_t stream_elements = (size_t)site.S * c.hc_mult * c.hidden;
   if (!e.family_ops.hc_pre_fn || !dst->src[0] || !dst->src[0]->data ||
       ggml_nelements(dst->src[0]) != stream_elements ||
-      e.hc_stream_buf.size() < stream_elements)
+      e.hc_stream_elems() < stream_elements)
     throw std::runtime_error("DeepSeek-V4.1 graph HC pre state is not ready");
-  std::memcpy(e.hc_stream_buf.data(), dst->src[0]->data,
+  std::memcpy(e.hc_stream_data(), dst->src[0]->data,
               stream_elements * sizeof(float));
   e.family_ops.hc_pre_fn(e, site.layer, site.sub_block,
                          static_cast<float *>(dst->data), site.S, c.hidden);
@@ -173,9 +173,9 @@ void v41_hc_post_node(ggml_tensor *dst, int ith, int, void *ud) {
       ggml_nelements(dst->src[0]) != hidden_elements ||
       ggml_nelements(dst->src[1]) != stream_elements ||
       ggml_nelements(dst) != stream_elements ||
-      e.hc_stream_buf.size() < stream_elements)
+      e.hc_stream_elems() < stream_elements)
     throw std::runtime_error("DeepSeek-V4.1 graph HC post state is not ready");
-  std::memcpy(e.hc_stream_buf.data(), dst->src[1]->data,
+  std::memcpy(e.hc_stream_data(), dst->src[1]->data,
               stream_elements * sizeof(float));
   e.family_ops.hc_post_fn(
       e, site.layer, site.sub_block, static_cast<float *>(dst->data),
@@ -188,7 +188,7 @@ void v41_hc_post_node(ggml_tensor *dst, int ith, int, void *ud) {
       hidden_label, site.layer, site.pos_base,
       static_cast<const float *>(dst->data) + (size_t)(site.S - 1) * c.hidden,
       c.hidden);
-  std::memcpy(dst->data, e.hc_stream_buf.data(),
+  std::memcpy(dst->data, e.hc_stream_data(),
               stream_elements * sizeof(float));
   dsv41_trace::save(streams_label, site.layer, site.pos_base,
                     static_cast<const float *>(dst->data) +
@@ -2477,10 +2477,10 @@ bool deepseek_v41_full_graph_run(StreamingEngine &engine, float *hidden_states,
     LOG_ERROR("[GGML-DSV41-FULL] refusing run: graph-owned MoE storage found\n");
     return false;
   }
-  if (engine.hc_stream_buf.size() < (size_t)g.D * g.HC * S ||
+  if (engine.hc_stream_elems() < (size_t)g.D * g.HC * S ||
       g.host_inputs.empty())
     return false;
-  std::memcpy(g.host_inputs[0], engine.hc_stream_buf.data(),
+  std::memcpy(g.host_inputs[0], engine.hc_stream_data(),
               (size_t)g.D * g.HC * S * sizeof(float));
   // Use the same live physical-memory floor as host allocations. The former
   // graph-only 8 GiB check admitted compute after the host had lost most of
@@ -2511,7 +2511,7 @@ bool deepseek_v41_full_graph_run(StreamingEngine &engine, float *hidden_states,
     dsv41_trace::save(seq_label.c_str(), trace.layer, 0, values.data(), values.size());
   }
 
-  ggml_backend_tensor_get(g.final_streams, engine.hc_stream_buf.data(), 0,
+  ggml_backend_tensor_get(g.final_streams, engine.hc_stream_data(), 0,
                           (size_t)g.D * g.HC * S * sizeof(float));
   if (g.dsv41_final_pre_mix) {
     const int qh = g.qk_nope + g.qk_rope;
@@ -2557,7 +2557,7 @@ bool deepseek_v41_full_graph_run(StreamingEngine &engine, float *hidden_states,
     return false;
   for (int s = 0; s < S; ++s) {
     float *out = hidden_states + (size_t)s * g.D;
-    const float *streams = engine.hc_stream_buf.data() +
+    const float *streams = engine.hc_stream_data() +
                            (size_t)s * g.HC * g.D;
     const float *mix = engine.hc_final_pre_mix.data() + (size_t)s * g.HC;
     std::fill(out, out + g.D, 0.0f);

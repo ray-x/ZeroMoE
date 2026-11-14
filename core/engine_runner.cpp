@@ -103,6 +103,7 @@ EngineRunner::resolve_cuda_moe_graph_policy(bool final_placement) {
   if (!cuda_moe)
     return {};
 
+  model->adjust_decode_plan_inputs(engine);
   const GraphMemoryPlan plan = model->plan_decode_memory(engine);
   switch (plan.fit) {
   case GraphMemoryFit::Fits:
@@ -208,7 +209,12 @@ std::expected<void, std::string> EngineRunner::run() {
     return result;
   if (auto result = start_workers(); !result)
     return result;
-  auto serve_result = config.serve_api ? run_api() : run_repl();
+  const bool range_driver = !config.cluster_boundary_out.empty() || !config.cluster_boundary_in.empty();
+  auto serve_result = !config.cluster_serve.empty()     ? run_net_worker()
+                      : !config.cluster_connect.empty() ? run_net_master()
+                      : range_driver                    ? run_range_driver()
+                      : config.serve_api                ? run_api()
+                                                        : run_repl();
   if (!serve_result)
     request_failure = serve_result.error();
   if (auto result = shutdown_and_report(); !result)
@@ -260,7 +266,12 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
       config.qwen4exp_option_b_right_size_top_n;
   engine.qwen4exp_option_b_global_top_k =
       config.qwen4exp_option_b_global_top_k;
+  engine.qwen4exp_option_b_global_top_k_auto =
+      config.qwen4exp_option_b_global_top_k_auto;
   engine.prefill_batch_tokens = config.prefill_batch_tokens;
+  engine.cluster_split_layer = config.cluster_split_layer;
+  engine.cluster_layer_lo = config.cluster_layer_lo;
+  engine.cluster_layer_hi = config.cluster_layer_hi;
   engine.capture_prefill_usage =
       !config.prefill_pin_file.empty() && !config.freeze_usage_stats;
   engine.ignore_eos = config.ignore_eos;
@@ -276,6 +287,9 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
   }
   engine.qwen4exp_option_b_global_floor_per_layer =
       config.qwen4exp_option_b_global_floor_per_layer;
+  engine.qwen4exp_option_b_config_layer = config.qwen4exp_option_b_layer;
+  engine.qwen4exp_option_b_config_layers =
+      config.qwen4exp_option_b_selected_layers;
   engine.qwen4exp_option_b_max_layers = config.qwen4exp_option_b_max_layers;
   engine.qwen4exp_option_b_fill_vram = config.qwen4exp_option_b_fill_vram;
   engine.qwen4exp_option_b_concentrated_only =
@@ -368,6 +382,7 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
   engine.qwen4exp_cpu_offload_ring_slots =
       config.qwen4exp_cpu_offload_ring_slots;
   engine.qwen4exp_gpu_stage_enabled = config.qwen4exp_gpu_stage_enabled;
+  engine.qwen4exp_cold_gpu_assist_slots = config.qwen4exp_cold_gpu_assist_slots;
   engine.qwen4exp_gpu_stage_layers = config.qwen4exp_gpu_stage_layers;
   std::sort(engine.qwen4exp_gpu_stage_layers.begin(),
             engine.qwen4exp_gpu_stage_layers.end());
