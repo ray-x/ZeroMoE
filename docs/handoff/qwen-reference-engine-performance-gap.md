@@ -12,8 +12,8 @@ Originally written 2026-11-09 at branch `qwen-launch-hiding`, commit `e0e6316`; 
     125 GB RAM, DDR4 read bandwidth measured at about **63 GB/s** (6 threads).
   * Model: Qwen3.8-Flash-Next **UD-Q2_0**, 3 GGUF shards, 66 GB, in `/home/ray/vllm-workspace/qwen3.8-flash-next/UD-Q2_0`
     (48 layers: 36 GDN + 12 attention; 512 experts, top-10; D=2560). MTP draft: `mtp-Qwen3.8-Flash-Next-shared-Q4_K_M.gguf`.
-  * Prompt: Speedy-style synthetic Python filler, 15,6xx tokens (`bench/make_speedy_prompt.py K SEED OUT`;
-    `bench/prompts/speedy_style/p16k_s1.txt`), cold, 64 generated tokens, plain decode (no MTP).
+  * Prompt: Speedy-style synthetic Python filler, 15,6xx tokens (`bench/make_long_prompt.py K SEED OUT`;
+    `bench/prompts/long_context/p16k_s1.txt`), cold, 64 generated tokens, plain decode (no MTP).
 * Speedy's published numbers (README: 152 tok/s decode, 2,000+ prefill) are on a 3080 10 GB, 32-core 8-channel Threadripper,
   PCIe 4.0, ISTA Q2_0 (37.6 GB) **with MTP**. They are not comparable to our machine. Only the same-machine A/B below counts.
 
@@ -135,7 +135,7 @@ and the 1-minute load average is < 3 before timing. The engine's preflight check
 configure). Config: copy `configs/bench/qwen38_ud_q2_0_two_gpu_whole_layers.toml`, delete the `graph_gpu1_*` lines and the second
 `[[gpus]]` block, set `log_path`, `context_size` (65536 for the 16K/32K tests) and `qwen4exp_option_b_global_top_k = 12000` (use
 10000 if you want to avoid the admission trim). Then
-`CUDA_VISIBLE_DEVICES=0 scripts/run_capped.sh -- <build>/zeromoe bench --config X.toml --bench-prompt bench/prompts/speedy_style/p16k_s1.txt --bench-ngen 64 --bench-reps 1 --bench-warmup 0 --bench-out out.json`.
+`CUDA_VISIBLE_DEVICES=0 scripts/run_capped.sh -- <build>/zeromoe bench --config X.toml --bench-prompt bench/prompts/long_context/p16k_s1.txt --bench-ngen 64 --bench-reps 1 --bench-warmup 0 --bench-out out.json`.
 MTP: `configs/bench/qwen38-flash-q2_0-mtp.toml` with the model and draft paths set. Promotion override must be the TOML key
 `expert_promotion` (the environment override did not take effect).
 

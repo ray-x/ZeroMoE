@@ -43,7 +43,7 @@ Artifacts: [`2026-11-10-qwen38-coldfused-mixed-decode-16k-benchmark`](../../buil
 4. Run the matched llama.cpp performance check on the same GGUF, RTX 3090, active prompt length, generation count, context and thread count; include the 50 tok/s `--minimum-tps` target and report differences in GGML patches/toolchain/native target.
 5. Update this handoff and `qwen4exp-mtp-current.md` after resumed changes or measurements. Do not discard the dirty worktree, benchmark artifacts, or Speedy artifacts needed by the existing reproduction steps.
 
-Detailed comparison and prior experiments: [qwen-vs-speedy-performance-gap.md](qwen-vs-speedy-performance-gap.md). Shared benchmark handoff: [qwen4exp-mtp-current.md](qwen4exp-mtp-current.md).
+Detailed comparison and prior experiments: [qwen-reference-engine-performance-gap.md](qwen-reference-engine-performance-gap.md). Shared benchmark handoff: [qwen4exp-mtp-current.md](qwen4exp-mtp-current.md).
 
 ## Resumed 2026-11-10: positive decode memory plan
 

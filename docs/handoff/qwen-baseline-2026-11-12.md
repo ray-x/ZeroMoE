@@ -1261,7 +1261,7 @@ still verifies every drafted token, so output cannot change; only acceptance can
 **`tools/mtp_gap_report.py`** prints ZeroMoE (nsys NVTX/kernel trace + bench log) and Speedy (`strata generate --stats` log) in the same
 categories. Capture: `nsys profile --trace=cuda,nvtx --cuda-graph-trace=node -o p zeromoe bench ...; nsys export --type sqlite p.nsys-rep`,
 run with `ZEROMOE_QWEN4EXP_COLD_FUSED_TIMING=1` for the cold-expert counts, then
-`tools/mtp_gap_report.py --ours-sqlite p.sqlite --ours-log bench.log --ours-toks <unprofiled tok/s> --speedy-log speedy.log`.
+`tools/mtp_gap_report.py --ours-sqlite p.sqlite --ours-log bench.log --ours-toks <unprofiled tok/s> --ref-log speedy.log`.
 Profiled ZeroMoE times are inflated by node-level tracing (use them for proportions); Speedy's are its own unprofiled counters.
 Output for the 16K configuration above (one 64-token request; ZeroMoE tokens/round 2.21 includes the start-of-request cycles):
 

@@ -58,7 +58,7 @@ VRAM workspace.
   GGML_PREBUILT=<...>/ggml-build scripts/build_with_ggml.sh <worktree>/build-<name>`; check
   `tools/build_provenance.py check` before quoting a rate.
 - **Run:** `CUDA_VISIBLE_DEVICES=0 scripts/run_capped.sh -- <build>/zeromoe bench --config <config> --bench-prompt
-  bench/prompts/speedy_style/p16k_s1.txt --bench-ngen 64 --bench-reps 5 --bench-warmup 1 --bench-out <out>.json`.
+  bench/prompts/long_context/p16k_s1.txt --bench-ngen 64 --bench-reps 5 --bench-warmup 1 --bench-out <out>.json`.
   No environment variables are needed (the prefill expert ring and fused hyper-connection prefill are defaults).
 
 | 16K (15,639-token prompt), one RTX 3090 | decode tok/s | prefill tok/s |

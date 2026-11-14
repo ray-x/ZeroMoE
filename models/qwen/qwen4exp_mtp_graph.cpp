@@ -187,7 +187,7 @@ std::shared_ptr<MtpGraphState> build(
   }
   std::map<std::string, ggml_tensor *> weights;
   std::vector<std::pair<ggml_tensor *, const QuantizedTensor *>> uploads;
-  // Draft vocabulary (the same file format as Speedy's mtp/rt/draft_vocab.bin: ascending little-endian u32 token ids). The
+  // Draft vocabulary (a file of ascending little-endian u32 token ids). The
   // draft head then scores only these rows: the full-vocabulary head is a third of a draft step. The target still verifies
   // every drafted token, so the output cannot change; only the draft's acceptance can.
   if (const char *vocab_path = zeromoe::graphsettings::active_settings().tun.mtp_draft_vocab.value.c_str(); vocab_path[0]) {

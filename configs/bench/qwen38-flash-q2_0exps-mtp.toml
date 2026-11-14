@@ -103,11 +103,11 @@ pin_ram_fraction = 0.9
 spec_type = "draft-mtp"
 spec_draft_model = "/home/ray/vllm-workspace/qwen3.8-flash-next/mtp-Qwen3.8-Flash-Next-shared-Q4_K_M.gguf"
 spec_draft_n_max = 2
-# The draft head scores only the tokens in this list (a little-endian u32 id file; this one is Speedy's default draft vocabulary, 106,299 of the
+# The draft head scores only the tokens in this list (a little-endian u32 id file; this one is a curated draft vocabulary, 106,299 of the
 # 248,320 ids: English/code plus CJK). The full-vocabulary head is a third of a draft step. The target still verifies every token, so the
 # output is unchanged; only draft acceptance can move (identical on the 16K benchmark, within 4 accepted tokens on the 6-prompt suite).
 # 16K MTP, 3 interleaved rounds: +0.7..+7.7% at 64 tokens, +2.2..+4.2% at 400. Remove the line (or point it elsewhere) on a machine without the file.
-graph_mtp_draft_vocab = "/home/ray/github/Speedy/data/draft_vocab.bin"
+graph_mtp_draft_vocab = "/data/sdb/qwen38-q2_0exps/draft_vocab.bin"
 mtp_graph = true
 graph_mtp_prompt_window = 256
 qwen4exp_gpu_stage_enabled = false

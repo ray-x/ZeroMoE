@@ -13,7 +13,7 @@ current recipe and baseline are in `docs/models/qwen38-flash.md`.
 | Model | `/data/sdb/qwen38-q2_0exps/` (62.56 GiB, 3 shards): Qwen3.8-Flash-Next UD-Q2_0 with the routed experts requantised to Q2_0 (`docs/handoff/qwen-q2_0-expert-requant.md`), 48 layers, 512 experts, top-10 |
 | Draft | `mtp-Qwen3.8-Flash-Next-shared-Q4_K_M.gguf` (1.9 GB) scoring Speedy's 106,299-token draft vocabulary, k = 2 (3-token verify window) |
 | Configs | `configs/bench/qwen38-flash-q2_0exps-{plain,mtp}.toml` |
-| Prompts | `bench/prompts/speedy_style/p16k_s1.txt` (15,639 tokens, "16K"); `p_palin.txt` (29 tokens, "short") |
+| Prompts | `bench/prompts/long_context/p16k_s1.txt` (15,639 tokens, "16K"); `p_palin.txt` (29 tokens, "short") |
 | Reference | Speedy (`~/github/Speedy`, binary `strata`) on the same box and model pack |
 
 Execution model that every result below depends on: attention, router and the hot (VRAM-resident) experts run on

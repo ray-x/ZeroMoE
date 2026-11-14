@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Side-by-side MTP round budget: ZeroMoE (nsys NVTX/kernel trace + bench log) against Speedy (`strata generate --stats` log).
+"""Side-by-side MTP round budget: ZeroMoE (nsys NVTX/kernel trace + bench log) against a reference engine's `--stats` log.
 
 ZeroMoE side
   nsys profile --trace=cuda,nvtx --cuda-graph-trace=node -o p  zeromoe bench ... ; nsys export --type sqlite p.nsys-rep
   needs the NVTX ranges mtp.verify_window, mtp.draft_step, mtp.commit_prefix, promo.step (all in the engine).
   Node-level tracing inflates launch cost, so absolute wall times are only for proportions; take tok/s from an unprofiled run.
-Speedy side
-  strata generate ... --stats > log   (the `verify window`, `mtp`, `speculation`, `pcie experts`, `decode` lines)
+Reference side
+  the reference engine run with --stats > log   (the `verify window`, `mtp`, `speculation`, `pcie experts`, `decode` lines)
 
     tools/mtp_gap_report.py --ours-sqlite p.sqlite --ours-log bench.log --ours-toks 82.1 \
-                            --speedy-log speedy.log [--layers 48]
+                            --ref-log ref.log [--layers 48]
 
 Every number is printed with the line it came from, so a surprising figure can be checked against the raw log.
 """
@@ -94,7 +94,7 @@ def ours_from_log(path):
     return o
 
 
-def speedy_from_log(path):
+def ref_from_log(path):
     t = open(path, errors="replace").read()
     s = {}
 
@@ -128,26 +128,26 @@ def main():
     ap.add_argument("--ours-sqlite")
     ap.add_argument("--ours-log")
     ap.add_argument("--ours-toks", type=float, help="unprofiled decode tok/s of the same configuration")
-    ap.add_argument("--speedy-log")
+    ap.add_argument("--ref-log")
     ap.add_argument("--layers", type=int, default=48)
     a = ap.parse_args()
     o = ours_from_sqlite(a.ours_sqlite) if a.ours_sqlite else {}
     ol = ours_from_log(a.ours_log) if a.ours_log else {}
-    s = speedy_from_log(a.speedy_log) if a.speedy_log else {}
+    s = ref_from_log(a.ref_log) if a.ref_log else {}
     L = a.layers
 
     tpc = ol.get("tokens_per_cycle")
     ours_round = None
     if a.ours_toks and tpc:
         ours_round = tpc / a.ours_toks * 1000.0   # unprofiled ms per round
-    sp_round = (s["tokens_per_round"] / s["tok_s"] * 1000.0) if "tok_s" in s and "tokens_per_round" in s else None
+    ref_round = (s["tokens_per_round"] / s["tok_s"] * 1000.0) if "tok_s" in s and "tokens_per_round" in s else None
 
     rows = []
     rows.append(("decode tok/s", fmt(a.ours_toks, 2), fmt(s.get("tok_s"), 2)))
     rows.append(("tokens per round", fmt(tpc, 2), fmt(s.get("tokens_per_round"), 2)))
-    rows.append(("ms per round (unprofiled)", fmt(ours_round, 1), fmt(sp_round, 1)))
+    rows.append(("ms per round (unprofiled)", fmt(ours_round, 1), fmt(ref_round, 1)))
     rows.append(("ms per emitted token", fmt(ours_round / tpc if ours_round and tpc else None, 2), fmt(s.get("ms_per_token"), 2)))
-    rows.append(("-- per round, profiled ZeroMoE (node tracing inflates) vs Speedy --", "", ""))
+    rows.append(("-- per round, profiled ZeroMoE (node tracing inflates) vs reference --", "", ""))
     if o:
         rows.append(("verify window wall", fmt(o["window_ms"], 1), fmt(None)))
         rows.append(("  GPU kernels busy in the window", fmt(o["gpu_busy_ms"], 1), "-"))
@@ -169,9 +169,9 @@ def main():
         rows.append(("-- ZeroMoE GPU kernel groups (per window) --", "calls", "ms"))
         for g, (cnt, ms) in sorted(o["groups"].items(), key=lambda kv: -kv[1][1]):
             rows.append(("  " + g, fmt(cnt, 0), fmt(ms, 2)))
-        rows.append(("per layer: window wall / layer (us)", fmt(o["window_ms"] * 1000 / L, 0), fmt(sp_round * 1000 / L if sp_round else None, 0) + "  (Speedy whole round / layer)"))
+        rows.append(("per layer: window wall / layer (us)", fmt(o["window_ms"] * 1000 / L, 0), fmt(ref_round * 1000 / L if ref_round else None, 0) + "  (reference whole round / layer)"))
     w = max(len(r[0]) for r in rows)
-    print(f"{'':{w}}  {'ZeroMoE':>18}  {'Speedy':>22}")
+    print(f"{'':{w}}  {'ZeroMoE':>18}  {'reference':>22}")
     for r in rows:
         print(f"{r[0]:{w}}  {r[1]:>18}  {r[2]:>22}")
 

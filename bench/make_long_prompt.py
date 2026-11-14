@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Write a cold, unique filler prompt of about K x 1000 tokens, the way Speedy's bench/speedbench.py does
-(synthetic Python helper functions, then a request for a long answer), so prefill rates are comparable.
+"""Write a cold, unique filler prompt of about K x 1000 tokens, (synthetic Python helper functions,
+then a request for a long answer), so prefill rates are comparable across engines and runs.
 
-  bench/make_speedy_prompt.py K SEED OUT_FILE [--tokens-per-line 29]
+  bench/make_long_prompt.py K SEED OUT_FILE [--tokens-per-line 29]
 
 Token count is approximate (about 29 tokens per generated line); the engine's own prompt-token count in the
 bench table is the number to quote.  SEED makes the prompt unique so nothing is served from a prompt cache.

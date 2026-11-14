@@ -95,7 +95,7 @@ expert requantised to Q2_0 (recipe `docs/handoff/qwen-q2_0-expert-requant.md`). 
 **GPU:** one RTX 3090 (`CUDA_VISIBLE_DEVICES=0`); Xeon W-2235, 10 OpenMP threads. **Source:** `qwen-launch-hiding` `6d309d6`
 (provenance PASS `dirty=False`), ggml `8baabd53b` + `patches/ggml` 0001-0020 + `patches/ggml-host-node` 0001-0004 built by
 `scripts/build_ggml.sh`, CUDA 13.4, driver 615.78.08. **Configs:** `configs/bench/qwen38-flash-q2_0exps-{plain,mtp}.toml`.
-**Prompt:** `bench/prompts/speedy_style/p16k_s1.txt` (15,639 tokens). `zeromoe bench`, 1 warmup rep. `--full-fit` gate PASS.
+**Prompt:** `bench/prompts/long_context/p16k_s1.txt` (15,639 tokens). `zeromoe bench`, 1 warmup rep. `--full-fit` gate PASS.
 Raw logs: `build_mtp_results/2026-11-14-merge-check/` (not tracked).
 
 | mode | generated | reps | decode tok/s, median (range) | prefill tok/s |
