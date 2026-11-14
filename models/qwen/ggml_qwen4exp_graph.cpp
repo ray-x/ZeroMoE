@@ -291,9 +291,6 @@ void manage_decode_arena_for_prefill(StreamingEngine &engine, int S) {
   if (prefill_option_b) {
     constexpr size_t kGiB = 1024ull * 1024ull * 1024ull;
     size_t fixed_reserve = 5ull * kGiB;
-    constexpr size_t kQkvCastExtraReserve = 4ull * kGiB;
-    if (zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_GDN_QKV_CAST_F32"))
-      fixed_reserve += kQkvCastExtraReserve;
     // A 1 GiB set is too small to change the streamed-expert lane materially.
     // Leave enough room for a multi-layer prefill hotset before retaining the
     // separate decode arena; decode replans and reloads its own set afterward.
@@ -720,27 +717,11 @@ bool qwen4exp_full_graph_prepare(StreamingEngine &engine, int S, int pos_base,
       qwen4exp_prefill_op_offload_enabled() &&
       engine.qwen4exp_gpu_stage_layers.empty() && !engine.qwen4exp_cpu_offload;
   g_qwen4exp_prefill_op_offload = prefill_op_offload;
-  // Diagnostic: the event/four-copy scheduler mode creates ~3 splits per layer
-  // in decode. Serial mode submits one split per backend transition, which
-  // trades pipeline copies for fewer host submissions.
-  const bool sched_serial =
-      !prefill_op_offload &&
-      zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_SCHED_SERIAL") != nullptr;
-  // Prefill normally runs the scheduler without pipeline_parallel (one copy),
-  // which serialises each layer's host->device expert copy with its compute.
-  // Patch 0005 gives every static weight a single persistent copy, so the
-  // event/pipeline path no longer multiplies the expert buffers; this switch
-  // tests whether it overlaps the copy with the previous layer's compute.
-  const bool sched_parallel_prefill =
-      prefill_op_offload &&
-      zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PREFILL_PARALLEL") != nullptr;
   g->sched =
       ggml_backend_sched_new(backends, sched_bufts_ptr, sched_n, kGraphSize,
                              // one copy with op-offload: the four pipeline copies multiplied the expert input buffers
                              // (measured reserve at 1611 tokens: 44 GiB with four copies, 4.7 GiB with one)
-                             (!prefill_op_offload && !sched_serial) ||
-                                 sched_parallel_prefill,
-                             prefill_op_offload);
+                             !prefill_op_offload, prefill_op_offload);
   if (!g->sched)
     return false;
   LOG_INFO("[GGML-QWEN-FULL] scheduler pipeline_parallel=%s copies=%d\n",

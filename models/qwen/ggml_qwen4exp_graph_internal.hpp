@@ -134,14 +134,9 @@ bool env_layer_timing_verbose();
 std::chrono::milliseconds env_storage_wait_timeout();
 bool env_adaptive_completion_policy_enabled();
 int env_decode_kv_capacity(int max_t, int required);
-// Decode KV cache element type. F16 is the default: flash-attention consumes
-// F16, so an F32 cache only existed to be cast in full on every token. The
-// override keeps the old F32 cache for A/B comparisons.
-inline ggml_type qwen4exp_decode_kv_type() {
-  return zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_DECODE_KV_F32")
-             ? GGML_TYPE_F32
-             : GGML_TYPE_F16;
-}
+// Decode KV cache element type: flash-attention consumes F16, so the cache is
+// stored as F16 rather than cast from F32 on every token.
+inline ggml_type qwen4exp_decode_kv_type() { return GGML_TYPE_F16; }
 
 void pin_host_node_threads(ggml_threadpool_params &p, int n_threads);
 bool graph_cuda_host_buffers();

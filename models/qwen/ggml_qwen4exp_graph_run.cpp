@@ -6,6 +6,7 @@
 #include "ggml_qwen4exp_graph_internal.hpp"
 #if defined(__GNUC__) && !defined(_WIN32)
 extern "C" void zeromoe_ggml_cuda_set_graphs_disabled(int) __attribute__((weak));
+extern "C" void zeromoe_ggml_sched_set_ring_copies(int) __attribute__((weak));
 extern "C" void ggml_backend_sched_ring_release(void) __attribute__((weak));
 #endif
 #include "full_graph_boundary_probe.hpp"
@@ -823,16 +824,14 @@ bool qwen4exp_full_graph_run(StreamingEngine &engine, float *hidden_states,
   }
 
 #if defined(__GNUC__) && !defined(_WIN32)
-  // The prefill graph's host->device expert copies are rewritten to ring slots
-  // per execution. That rewrite is deterministic (same slots every run) and the
-  // slot addresses never move, so capture is expressible; it is opt-in while we
-  // verify that a captured prefill replays bit-identically and that the
-  // capture-free path stays the default.
-  static const bool prefill_cuda_graphs =
-      zeromoe::graphcfg::flag_on("ZEROMOE_QWEN4EXP_PREFILL_CUDA_GRAPHS");
+  // Prefill host expert copies go through the scheduler's device ring (patch
+  // host-node/0004; bit-exact). The ring rewrites the prefill graph's copies on
+  // every execution, so that graph is not captured; a one-shot prefill graph
+  // gains nothing from capture anyway. Decode stays captured.
+  if (zeromoe_ggml_sched_set_ring_copies)
+    zeromoe_ggml_sched_set_ring_copies(1);
   if (zeromoe_ggml_cuda_set_graphs_disabled)
-    zeromoe_ggml_cuda_set_graphs_disabled(
-        g.decode_mode ? 0 : (prefill_cuda_graphs ? 0 : 1));
+    zeromoe_ggml_cuda_set_graphs_disabled(g.decode_mode ? 0 : 1);
 #endif
   const auto t_compute_start = std::chrono::steady_clock::now();
   ggml_status st = ggml_backend_sched_graph_compute_async(g.sched, g.graph);

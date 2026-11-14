@@ -8,6 +8,7 @@
 #include <mutex>
 
 #include "graph_settings_global.hpp"
+#include "logger.hpp"
 #include "cluster_link.hpp"
 #include "cluster_protocol.hpp"
 #include "tcp_socket.hpp"
@@ -33,7 +34,7 @@ struct Client {
     if (ep.empty() || !parse_endpoint(ep, host, port)) return false;
     TcpSocket sock;
     if (tcp_connect(host, port, sock, Clock::now() + std::chrono::seconds(900), &err) != Status::Ok) {
-      std::fprintf(stderr, "[REMOTE-EXPERTS] connect %s failed: %s\n", ep.c_str(), err.c_str());
+      LOG_ERROR("[REMOTE-EXPERTS] connect %s failed: %s\n", ep.c_str(), err.c_str());
       return false;
     }
     link = std::make_unique<ClusterLink>(std::move(sock));
@@ -45,7 +46,7 @@ struct Client {
     return true;
   }
   ~Client() {
-    if (calls)
+    if (calls)  // static teardown: the logger may already be gone
       std::fprintf(stderr, "[REMOTE-EXPERTS] %llu calls, mean wait %.1f us\n", static_cast<unsigned long long>(calls),
                    wait_us / static_cast<double>(calls));
     if (link) link->send(MsgType::SessionEnd, 1, 0, std::vector<std::uint8_t>{}, std::chrono::seconds(1));
@@ -94,12 +95,12 @@ void run(ggml_tensor *dst, int ith, int /*nth*/, void *user) {
   Frame fr;
   if (c.link->send(MsgType::ExpertStep, 1, ++c.seq, c.req, std::chrono::seconds(30)) != Status::Ok ||
       c.link->recv(fr, std::chrono::seconds(30)) != Status::Ok) {
-    std::fprintf(stderr, "[REMOTE-EXPERTS] layer %d: link failed\n", layer);
+    LOG_ERROR("[REMOTE-EXPERTS] layer %d: link failed\n", layer);
     std::abort();
   }
   ExpertResultView rv;
   if (decode_expert_result(fr.payload.data(), fr.payload.size(), rv) != Status::Ok || rv.hidden != D) {
-    std::fprintf(stderr, "[REMOTE-EXPERTS] layer %d: bad reply\n", layer);
+    LOG_ERROR("[REMOTE-EXPERTS] layer %d: bad reply\n", layer);
     std::abort();
   }
   for (int64_t i = 0; i < D; ++i) out[i] = rv.value(static_cast<std::uint32_t>(i));
@@ -136,7 +137,7 @@ void run_send(ggml_tensor *dst, int ith, int, void *user) {
                           static_cast<const float *>(x->data));
   g_pending[layer].t0 = std::chrono::steady_clock::now();
   if (c.link->send(MsgType::ExpertStep, 1, ++c.seq, c.req, std::chrono::seconds(30)) != Status::Ok) {
-    std::fprintf(stderr, "[REMOTE-EXPERTS] layer %d: send failed\n", layer);
+    LOG_ERROR("[REMOTE-EXPERTS] layer %d: send failed\n", layer);
     std::abort();
   }
   g_pending[layer].sent = true;
@@ -156,12 +157,12 @@ void run_recv(ggml_tensor *dst, int ith, int, void *user) {
   Frame fr;
   const auto t1 = std::chrono::steady_clock::now();
   if (c.link->recv(fr, std::chrono::seconds(30)) != Status::Ok) {
-    std::fprintf(stderr, "[REMOTE-EXPERTS] layer %d: recv failed\n", layer);
+    LOG_ERROR("[REMOTE-EXPERTS] layer %d: recv failed\n", layer);
     std::abort();
   }
   ExpertResultView rv;
   if (decode_expert_result(fr.payload.data(), fr.payload.size(), rv) != Status::Ok || rv.hidden != D || rv.layer != static_cast<std::uint32_t>(layer)) {
-    std::fprintf(stderr, "[REMOTE-EXPERTS] layer %d: bad reply\n", layer);
+    LOG_ERROR("[REMOTE-EXPERTS] layer %d: bad reply\n", layer);
     std::abort();
   }
   for (int64_t i = 0; i < D; ++i) out[i] = rv.value(static_cast<std::uint32_t>(i));

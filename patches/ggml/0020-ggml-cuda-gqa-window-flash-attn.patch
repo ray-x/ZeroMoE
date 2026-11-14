@@ -15,33 +15,14 @@ attention to 3.5e-08. In the engine it moves 16K MTP decode 62.58 -> 67.79 tok/s
 (same binary/config A/B, hot set pinned to avoid admission eviction).
 
 Selected only for n_q in [2,4] with head_dim 256 and GQA ratio 12, so the S=1
-decode path and its teacher-forced hashes never reach it. ZM_FA_WINDOW_OFF=1
-disables the path for A/B runs.
+decode path and its teacher-forced hashes never reach it.
 
-diff -ruN a/src/ggml-cuda/fattn.cu b/src/ggml-cuda/fattn.cu
---- a/src/ggml-cuda/fattn.cu	2026-11-12 01:24:59.613130196 +1100
-+++ b/src/ggml-cuda/fattn.cu	2026-11-12 01:24:59.613928701 +1100
-@@ -4,6 +4,7 @@
- #include "fattn-tile.cuh"
- #include "fattn-vec.cuh"
- #include "fattn.cuh"
-+#include "fattn-window-split.cuh"
- 
- #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
- // one list per group of ncols1 queries: a column is selected if any query of the group can see it
-@@ -756,6 +757,8 @@
- 
- void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-     ggml_cuda_set_device(ctx.device);
-+    // ZeroMoE: narrow verify-window attention (2-4 query columns over a long KV).
-+    if (!getenv("ZM_FA_WINDOW_OFF") && ggml_cuda_flash_attn_ext_window(ctx, dst)) return;
-     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
-         case BEST_FATTN_KERNEL_NONE:
-             GGML_ABORT("fatal error");
-diff -ruN a/src/ggml-cuda/fattn-window-split.cuh b/src/ggml-cuda/fattn-window-split.cuh
---- a/src/ggml-cuda/fattn-window-split.cuh	1970-01-01 10:00:00.000000000 +1000
-+++ b/src/ggml-cuda/fattn-window-split.cuh	2026-11-12 01:24:59.614720777 +1100
-@@ -0,0 +1,170 @@
+diff --git a/src/ggml-cuda/fattn-window-split.cuh b/src/ggml-cuda/fattn-window-split.cuh
+new file mode 100644
+index 0000000..cae7652
+--- /dev/null
++++ b/src/ggml-cuda/fattn-window-split.cuh
+@@ -0,0 +1,165 @@
 +// ZeroMoE: GQA-aware verify-window attention.
 +//
 +// The draft-verification window puts only 2-4 query columns against a 16K KV
@@ -195,11 +176,6 @@ diff -ruN a/src/ggml-cuda/fattn-window-split.cuh b/src/ggml-cuda/fattn-window-sp
 +    if (!part) return false;
 +
 +    const cudaStream_t stream = ctx.stream();
-+    static int zm_hits = 0;
-+    if (zm_hits < 3 && getenv("ZM_FA_DEBUG") != nullptr) {
-+        ++zm_hits;
-+        fprintf(stderr, "[ZM-FA] GQA dispatch n_q=%d n_h=%d n_hkv=%d kv=%d\n", n_q, n_h, n_hkv, kv);
-+    }
 +    zm_gqa_split_kernel<<<dim3(ZM_SPLIT, n_q, n_hkv), ZM_THREADS, 0, stream>>>(
 +        (const float *)Q->data, (const char *)K->data, (const char *)V->data, (const char *)mask->data, part,
 +        n_q, kv, ZM_SPLIT,
@@ -212,3 +188,24 @@ diff -ruN a/src/ggml-cuda/fattn-window-split.cuh b/src/ggml-cuda/fattn-window-sp
 +        (int)(dst->nb[1] / sizeof(float)), (int)(dst->nb[2] / sizeof(float)));
 +    return true;
 +}
+diff --git a/src/ggml-cuda/fattn.cu b/src/ggml-cuda/fattn.cu
+index 1515572..ed7e57a 100644
+--- a/src/ggml-cuda/fattn.cu
++++ b/src/ggml-cuda/fattn.cu
+@@ -4,6 +4,7 @@
+ #include "fattn-tile.cuh"
+ #include "fattn-vec.cuh"
+ #include "fattn.cuh"
++#include "fattn-window-split.cuh"
+ 
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+ // one list per group of ncols1 queries: a column is selected if any query of the group can see it
+@@ -756,6 +757,8 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+ 
+ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     ggml_cuda_set_device(ctx.device);
++    // ZeroMoE: narrow verify-window attention (2-4 query columns over a long KV).
++    if (ggml_cuda_flash_attn_ext_window(ctx, dst)) return;
+     switch (ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst)) {
+         case BEST_FATTN_KERNEL_NONE:
+             GGML_ABORT("fatal error");

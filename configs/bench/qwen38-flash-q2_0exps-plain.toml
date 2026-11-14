@@ -23,7 +23,6 @@
 model_path = "/data/sdb/qwen38-q2_0exps"
 
 cpu_affinity_layers = []
-"/home/ray/Projects/ZeroMoE/.worktrees/qwen-launch-hiding/build_mtp_results/2026-11-11-qwen38-mtp-sweep/engine-k2.log"
 log_level = "INFO"
 
 context_size = 16384

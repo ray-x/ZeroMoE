@@ -358,10 +358,8 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
       g.decode_markers_enabled = false;
     }
   }
-  const bool hc_fused_prefill =
-      !g.decode_mode &&
-      zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_HC_FUSED_PREFILL") != nullptr;
-  zeromoe::graph::ZmHcScope zm_hc_scope(g.decode_mode || hc_fused_prefill);
+  // The fused hyper-connection op runs in prefill too (bit-exact, +5.7% 16K prefill).
+  zeromoe::graph::ZmHcScope zm_hc_scope(true);
   // Timing split (2026-09-17): full-graph decode's FIRST call pays a real
   // ~5.3s one-time cost, invisible in any --ngen 400 average (6000/400=
   // 15ms/token) but a genuine multi-second latency cliff for interactive

@@ -7,9 +7,6 @@
 #include "ggml_qwen4exp_graph_internal.hpp"
 #include "full_graph_boundary_probe.hpp"
 
-#include <cstdlib>
-#include <map>
-
 #if defined(ZEROMOE_USE_GGML_CUDA)
 #include "qwen4exp_graph_ops.hpp"
 
@@ -70,48 +67,7 @@ ggml_tensor *build_gdn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
                        ggml_tensor *w_norm, ggml_tensor *w_out,
                        ggml_tensor *hist_in, ggml_tensor *state_in,
                        ggml_tensor **state_out, ggml_tensor **hist_out) {
-  const bool qkv_cast_f32 =
-      !g.decode_mode &&
-      zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_GDN_QKV_CAST_F32");
-  ggml_tensor *qkv_weight = w_qkv;
-  if (qkv_cast_f32) {
-    ggml_tensor *row_ids_f32 =
-        ggml_arange(ctx, 0.0f, static_cast<float>(w_qkv->ne[1]), 1.0f);
-    ggml_tensor *row_ids = row_ids_f32
-                               ? ggml_cast(ctx, row_ids_f32, GGML_TYPE_I32)
-                               : nullptr;
-    if (!row_ids)
-      return nullptr;
-    qkv_weight = ggml_get_rows(ctx, w_qkv, row_ids);
-  }
-  if (!qkv_weight)
-    return nullptr;
-  ggml_tensor *qkv = ggml_mul_mat(ctx, qkv_weight, cur);
-  if (qkv_cast_f32 && !ggml_prec_set_acc(qkv, GGML_PREC_F32))
-    return nullptr;
-  // The Qwen4Exp CUDA MMQ Q5_K path quantizes prefill activations to Q8.
-  // An opt-in F32 precision request routes this one projection through the
-  // CUDA backend's F32 cuBLAS path; keep the default fast MMQ path unchanged.
-  const char *qkv_cpu_prefill =
-      zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_GDN_QKV_CPU_PREFILL");
-  const char *qkv_cpu_max_layer =
-      zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_GDN_QKV_CPU_PREFILL_MAX_LAYER");
-  const bool qkv_cpu_selected =
-      !qkv_cast_f32 && !g.decode_mode && qkv_cpu_prefill && g.sched &&
-      g.cpu &&
-      (!qkv_cpu_max_layer || layer <= std::atoi(qkv_cpu_max_layer));
-  if (qkv_cpu_selected) {
-    ggml_backend_sched_set_tensor_backend(g.sched, qkv, g.cpu);
-  } else {
-    const char *qkv_cublas_f32 =
-        zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_GDN_QKV_CUBLAS_F32");
-    const char *qkv_cublas_max_layer =
-        zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_GDN_QKV_CUBLAS_F32_MAX_LAYER");
-    if (!qkv_cast_f32 && qkv_cublas_f32 &&
-        (!qkv_cublas_max_layer || layer <= std::atoi(qkv_cublas_max_layer))) {
-      ggml_mul_mat_set_prec(qkv, GGML_PREC_F32);
-    }
-  }
+  ggml_tensor *qkv = ggml_mul_mat(ctx, w_qkv, cur);
   auto diag = [&](const char *label, ggml_tensor *value) {
     if (!value || !g.graph || !qwen_probe_dump_enabled_for_layer(layer))
       return;
@@ -415,28 +371,10 @@ ggml_tensor *build_full_attention(FullGraph &g, ggml_context *ctx,
   // The CUDA MMA flash-attention implementation intentionally consumes Q as
   // F32 and converts/loads K and V as F16.  Casting Q to F16 selects the MMA
   // path and then trips its Q-type assertion during graph execution.
-  //
-  // Opt-in int8 K/V (ZEROMOE_QWEN4EXP_PREFILL_KV_Q8=1): ggml's flash-attn has
-  // native Q8_0 K/V vector kernels (fattn.cu: ggml_cuda_fattn_kv_type_supported)
-  // and Speedy's same-box reference runs --kv int8, so this is the like-for-like
-  // dtype. It is a NUMERICS change: attention over a quantised K/V produces
-  // different logits, so it cannot reproduce the F16 reference hashes.
-  static const bool kv_q8 =
-      !g.decode_mode &&
-      zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PREFILL_KV_Q8") != nullptr;
-  if (kv_q8) {
-    ggml_tensor *kq = ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, k->ne[0], k->ne[1], k->ne[2]);
-    ggml_tensor *vq = ggml_new_tensor_3d(ctx, GGML_TYPE_Q8_0, v->ne[0], v->ne[1], v->ne[2]);
-    if (!kq || !vq || !ggml_cpy(ctx, k, kq) || !ggml_cpy(ctx, v, vq))
-      return nullptr;
-    k = kq;
-    v = vq;
-  } else {
-    if (k->type == GGML_TYPE_F32)
-      k = ggml_cast(ctx, k, GGML_TYPE_F16);
-    if (v->type == GGML_TYPE_F32)
-      v = ggml_cast(ctx, v, GGML_TYPE_F16);
-  }
+  if (k->type == GGML_TYPE_F32)
+    k = ggml_cast(ctx, k, GGML_TYPE_F16);
+  if (v->type == GGML_TYPE_F32)
+    v = ggml_cast(ctx, v, GGML_TYPE_F16);
   ggml_tensor *attn = ggml_flash_attn_ext(
       ctx, q, k, v, g.attn_mask, 1.0f / std::sqrt(static_cast<float>(g.hd)),
       0.0f, 0.0f);
@@ -462,59 +400,6 @@ ggml_tensor *build_full_attention(FullGraph &g, ggml_context *ctx,
 // device-resident cache with one set_rows node.  The graph therefore carries
 // the cache update, attention, and output projection in the same scheduler
 // submission; no host K/V readback is needed between tokens.
-namespace {
-// One device tensor holding the [q|k|v] weight rows back to back, so the decode
-// layer issues a single matvec instead of three. Cached per layer: the graph is
-// rebuilt per prompt shape and the copy must not repeat.
-struct FusedQkv {
-  ggml_backend_buffer_t buffer = nullptr;
-  ggml_tensor *host_tensor = nullptr;  // metadata only (bound on use)
-  void *data = nullptr;
-  int64_t rows_q = 0, rows_k = 0, cols = 0;
-};
-FusedQkv *fused_qkv_get(FullGraph &g, int layer, ggml_tensor *w_q,
-                        ggml_tensor *w_k, ggml_tensor *w_v) {
-  static std::map<int, FusedQkv> cache;
-  auto it = cache.find(layer);
-  if (it != cache.end())
-    return it->second.data ? &it->second : nullptr;
-  FusedQkv f;
-  if (!w_q || !w_k || !w_v || !w_q->data || !w_k->data || !w_v->data)
-    return nullptr;
-  if (w_q->type != w_k->type || w_q->type != w_v->type)
-    return nullptr;
-  if (w_q->ne[1] < 1 || w_k->ne[1] != w_v->ne[1] || w_k->ne[0] != w_q->ne[0])
-    return nullptr;
-  const size_t bytes_q = ggml_nbytes(w_q), bytes_k = ggml_nbytes(w_k),
-               bytes_v = ggml_nbytes(w_v);
-  const size_t total = bytes_q + bytes_k + bytes_v;
-  f.buffer = ggml_backend_alloc_buffer(g.cuda, total + 4096);
-  if (!f.buffer)
-    return nullptr;
-  auto *base = static_cast<uint8_t *>(ggml_backend_buffer_get_base(f.buffer));
-  cudaError_t err = cudaMemcpyAsync(base, w_q->data, bytes_q,
-                                    cudaMemcpyDeviceToDevice, nullptr);
-  if (err == cudaSuccess)
-    err = cudaMemcpyAsync(base + bytes_q, w_k->data, bytes_k,
-                          cudaMemcpyDeviceToDevice, nullptr);
-  if (err == cudaSuccess)
-    err = cudaMemcpyAsync(base + bytes_q + bytes_k, w_v->data, bytes_v,
-                          cudaMemcpyDeviceToDevice, nullptr);
-  if (err == cudaSuccess)
-    err = cudaDeviceSynchronize();
-  if (err != cudaSuccess) {
-    ggml_backend_buffer_free(f.buffer);
-    return nullptr;
-  }
-  f.data = base;
-  f.rows_q = w_q->ne[1];
-  f.rows_k = w_k->ne[1];
-  f.cols = w_q->ne[0];
-  cache.emplace(layer, f);
-  return &cache[layer];
-}
-} // namespace
-
 ggml_tensor *build_full_attention_decode(
     FullGraph &g, ggml_context *ctx, ggml_tensor *cur, int layer,
     ggml_tensor *w_q, ggml_tensor *w_k, ggml_tensor *w_v, ggml_tensor *w_qn,
@@ -551,30 +436,10 @@ ggml_tensor *build_full_attention_decode(
     ggml_build_forward_expand(g.graph, value);
     g.gdn_probe_taps.emplace_back(layer, label, value);
   };
-  ggml_tensor *w_qkv = nullptr;
-  int qkv_q_rows = 0, qkv_k_rows = 0;
-  if (zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_FUSE_QKV") != nullptr) {
-    if (auto *f = fused_qkv_get(g, layer, w_q, w_k, w_v)) {
-      w_qkv = ggml_new_tensor_2d(ctx, w_q->type, f->cols,
-                                 f->rows_q + 2 * f->rows_k);
-      if (w_qkv &&
-          ggml_backend_tensor_alloc(f->buffer, w_qkv, f->data) ==
-              GGML_STATUS_SUCCESS) {
-        ggml_set_name(w_qkv, ("qwen_fused_qkv_l" + std::to_string(layer)).c_str());
-        qkv_q_rows = static_cast<int>(f->rows_q);
-        qkv_k_rows = static_cast<int>(f->rows_k);
-        LOG_INFO("[QWEN4EXP-FUSE-QKV] layer=%d rows=%lld+%lld+%lld cols=%lld\n",
-                 layer, (long long)f->rows_q, (long long)f->rows_k,
-                 (long long)f->rows_k, (long long)f->cols);
-      } else {
-        w_qkv = nullptr;
-      }
-    }
-  }
   return qwen4exp_ops::attention_decode(
       attention, ctx, cur, w_q, w_k, w_v, w_qn, w_kn, w_o, k_storage,
       v_storage, g.positions, g.decode_indices, g.attn_mask, nullptr, diag,
-      g.S, w_qkv, qkv_q_rows, qkv_k_rows);
+      g.S);
 }
 
 bool prepare_ple_embedding(FullGraph &g, std::vector<float> &embedding, int S,

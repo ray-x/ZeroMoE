@@ -1,6 +1,35 @@
+ggml scheduler: prefill expert-copy ring and launch-ahead of the GPU split after an early CPU lane
+
+Both parts change ggml_backend_sched in src/ggml-backend.cpp; they are kept in one patch because they edit the
+same file and the second needs host-node/0003.
+
+1. Prefill expert ring (off unless the engine calls zeromoe_ggml_sched_set_ring_copies(1)). Host-resident expert
+   weights (3-D, quantized, contiguous) are copied into a two-slot, per-shape device ring on a dedicated copy
+   stream instead of the scheduler's per-split input copy. The next split's copies are prefetched while the
+   current split computes; per-slot events order each copy after the compute that last read its slot. Same
+   bytes reach the same kernels, so prefill logits are unchanged (64/64 identical teacher-forced hashes at 16K).
+2. Launch-ahead (only when the engine's zeromoe_ggml_sched_early_cpu_pregate accepts; the engine setting
+   graph_early_ready_prelaunch is off by default). Before an early-ready CPU lane runs, the GPU split after it is
+   submitted first behind the lane's gate, so its independent work overlaps the lane. The early-CPU hook is also
+   limited to splits without inputs. Measured slower than the serial order on Qwen 3.8 16K MTP (63.72 vs 67.13
+   tok/s) and kept for the overlap work.
+
+diff --git a/src/ggml-backend.cpp b/src/ggml-backend.cpp
+index 7a6af5f..64225bf 100644
 --- a/src/ggml-backend.cpp
 +++ b/src/ggml-backend.cpp
-@@ -1918,11 +1918,280 @@
+@@ -26,6 +26,10 @@
+ #if defined(__GNUC__) && !defined(_WIN32)
+ extern "C" int zeromoe_ggml_sched_early_cpu(
+     ggml_backend_t, ggml_cgraph *, int64_t *, int64_t *) __attribute__((weak));
++// Optional: asked before the early lane runs, whether the GPU split that follows it may be launched first. Returning 1 means the
++// engine enqueued a stream-side wait that the lane releases after its result copy; the lane then MUST run (early_cpu returns 1).
++extern "C" int zeromoe_ggml_sched_early_cpu_pregate(
++    ggml_backend_t, ggml_cgraph *, ggml_backend_t) __attribute__((weak));
+ extern "C" {
+ GGML_API int ggml_backend_sched_early_cpu_supported();
+ int ggml_backend_sched_early_cpu_supported() {
+@@ -1929,11 +1933,283 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
          ggml_backend_buffer_is_host(t->buffer);
  }
  
@@ -40,7 +69,6 @@
 +    ggml_backend_event_t spare[GGML_SCHED_RING_PREFETCH_MAX];
 +    int n_spare;
 +    int gate_idx;
-+    int prefetch_enabled;                       // defaults on; GGML_SCHED_RING_NO_PREFETCH=1 disables
 +} g_sched_ring;
 +
 +static struct ggml_sched_ring_slot * ggml_sched_ring_slot_for(ggml_backend_t copy_be,
@@ -115,7 +143,7 @@
 +// behind instead of being exposed at its own consumer.
 +static void ggml_backend_sched_ring_prefetch(ggml_backend_sched_t sched,
 +        struct ggml_backend_sched_split * split) {
-+    if (!g_sched_ring.prefetch_enabled || g_sched_ring.copy_be == NULL ||
++    if (g_sched_ring.copy_be == NULL ||
 +        g_sched_ring.n_spare == 0 || sched->splits == NULL) {
 +        return;
 +    }
@@ -178,11 +206,16 @@
 +    }
 +}
 +
++// Off by default; a ZeroMoE graph that wants the ring for its prefill expert
++// copies enables it before computing.
++static int g_zm_sched_ring_enabled = 0;
++extern "C" void zeromoe_ggml_sched_set_ring_copies(int on) { g_zm_sched_ring_enabled = on; }
++
 +// returns true when the copy was handled by the ring
 +static bool ggml_backend_sched_copy_input_ring(ggml_backend_sched_t sched,
 +        struct ggml_backend_sched_split * split, struct ggml_tensor * input,
 +        struct ggml_tensor * input_cpy) {
-+    if (getenv("GGML_SCHED_RING_COPIES") == NULL) return false;
++    if (!g_zm_sched_ring_enabled) return false;
 +    if (!ggml_backend_sched_is_host_weight(input)) return false;
 +    if (input->ne[2] <= 1 || input->type == GGML_TYPE_F32 || input->data == NULL) return false;
 +    // A linear H2D is only valid for a contiguous host tensor; a strided arena
@@ -213,7 +246,6 @@
 +            g_sched_ring.spare[i] = ggml_backend_event_new(dev);
 +        g_sched_ring.n_spare = GGML_SCHED_RING_PREFETCH_MAX;
 +        g_sched_ring.gate_idx = 0;
-+        g_sched_ring.prefetch_enabled = getenv("GGML_SCHED_RING_NO_PREFETCH") == NULL;
 +        g_sched_ring.n_slots = 0;
 +    }
 +
@@ -281,29 +313,103 @@
  
      if (input->flags & GGML_TENSOR_FLAG_INPUT) {
          // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
---- a/src/ggml-cuda/ggml-cuda.cu	2026-11-11 08:27:10.681801479 +1100
-+++ b/src/ggml-cuda/ggml-cuda.cu	2026-11-11 03:30:46.393941184 +1100
-@@ -4863,6 +4863,12 @@
+@@ -1971,13 +2247,48 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+     }
  }
  
- #ifdef USE_CUDA_GRAPH
-+// ZeroMoE: let the engine disable CUDA graphs for one graph build (the prefill
-+// graph, which a host->device ring callback must rewrite per execution) while
-+// leaving the decode graph captured.
-+static int g_zm_graphs_disabled = 0;
-+extern "C" void zeromoe_ggml_cuda_set_graphs_disabled(int v) { g_zm_graphs_disabled = v; }
++// Body of an ordinary (non early-CPU, no callback_eval) split, used to launch a GPU split ahead of the lane that feeds it.
++static enum ggml_status ggml_backend_sched_run_plain_split(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, int prev_backend_id) {
++    const int split_backend_id = split->backend_id;
++    ggml_backend_t split_backend = sched->backends[split_backend_id];
++    if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
++        if (sched->events[prev_backend_id][sched->cur_copy] != NULL) {
++            ggml_backend_event_synchronize(sched->events[prev_backend_id][sched->cur_copy]);
++        } else {
++            ggml_backend_synchronize(sched->backends[prev_backend_id]);
++        }
++    }
++    for (int input_id = 0; input_id < split->n_inputs; input_id++) {
++        if (!ggml_backend_sched_is_host_weight(split->inputs[input_id])) {
++            ggml_backend_sched_copy_input(sched, split, split->inputs[input_id]);
++        }
++    }
++    for (int input_id = 0; input_id < split->n_inputs; input_id++) {
++        if (ggml_backend_sched_is_host_weight(split->inputs[input_id])) {
++            ggml_backend_sched_copy_input(sched, split, split->inputs[input_id]);
++        }
++    }
++    enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
++    if (ec != GGML_STATUS_SUCCESS) {
++        return ec;
++    }
++    if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
++        ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
++    }
++    return GGML_STATUS_SUCCESS;
++}
 +
- static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, const void * graph_key) {
-     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
+     GGML_ASSERT(sched);
+     struct ggml_backend_sched_split * splits = sched->splits;
  
-@@ -5094,7 +5100,9 @@
+     int prev_backend_id = -1;
++    int launched_ahead = -1;
  
- #ifdef USE_CUDA_GRAPH
-     const void * graph_key = ggml_cuda_graph_get_key(cgraph);
--    const bool use_cuda_graph = ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
-+    const bool use_cuda_graph = !g_zm_graphs_disabled &&
-+        getenv("GGML_CUDA_DISABLE_GRAPHS") == nullptr &&
-+        ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
- #else
-     const bool use_cuda_graph = false;
-     GGML_UNUSED(cuda_ctx);
+     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
++        if (split_id == launched_ahead) {
++            continue;  // already launched before the lane that feeds it
++        }
+         struct ggml_backend_sched_split * split = &splits[split_id];
+         int split_backend_id = split->backend_id;
+         ggml_backend_t split_backend = sched->backends[split_backend_id];
+@@ -1988,7 +2299,28 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         int64_t early_wait_us = 0;
+         int64_t early_compute_us = 0;
+ #if defined(__GNUC__) && !defined(_WIN32)
+-        if (!sched->callback_eval &&
++        if (!sched->callback_eval && split->n_inputs == 0 && zeromoe_ggml_sched_early_cpu_pregate != nullptr &&
++            split_id + 1 < sched->n_splits &&
++            ggml_backend_dev_type(ggml_backend_get_device(split_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU) {
++            struct ggml_backend_sched_split * next = &splits[split_id + 1];
++            ggml_backend_t next_backend = sched->backends[next->backend_id];
++            bool next_ok = ggml_backend_dev_type(ggml_backend_get_device(next_backend)) != GGML_BACKEND_DEVICE_TYPE_CPU;
++            for (int i = 0; next_ok && i < next->n_inputs; i++) {
++                // an input produced by this CPU split cannot be copied before the lane has run
++                if (ggml_backend_sched_get_tensor_backend(sched, next->inputs[i]) == split_backend) {
++                    next_ok = false;
++                }
++            }
++            if (next_ok && zeromoe_ggml_sched_early_cpu_pregate(split_backend, &split->graph, next_backend) == 1) {
++                enum ggml_status ec = ggml_backend_sched_run_plain_split(sched, next, split_backend_id);
++                if (ec != GGML_STATUS_SUCCESS) {
++                    return ec;
++                }
++                launched_ahead = split_id + 1;
++                prev_backend_id = next->backend_id;
++            }
++        }
++        if (!sched->callback_eval && split->n_inputs == 0 &&
+             ggml_backend_dev_type(ggml_backend_get_device(split_backend)) ==
+                 GGML_BACKEND_DEVICE_TYPE_CPU &&
+             zeromoe_ggml_sched_early_cpu != nullptr) {
+@@ -1996,6 +2328,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+                 split_backend, &split->graph, &early_wait_us,
+                 &early_compute_us) == 1;
+         }
++        if (launched_ahead == split_id + 1 && !early_cpu) {
++            GGML_ABORT("early-CPU pregate accepted but the lane did not run");
++        }
+ #endif
+ 
+         // ensure the previous split's async work has completed before we start
+@@ -2066,7 +2401,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
+         }
+ 
+-        prev_backend_id = split_backend_id;
++        if (launched_ahead != split_id + 1) {
++            prev_backend_id = split_backend_id;
++        }
+     }
+ 
+     return GGML_STATUS_SUCCESS;

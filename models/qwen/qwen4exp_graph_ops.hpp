@@ -33,8 +33,7 @@ inline ggml_tensor *hc_mix(const HcShape &g, ggml_context *ctx, ggml_tensor *x,
       norm->ne[2] == 1 && norm->ne[3] == 1) {
     // A 4-D ALIAS of the same bytes, not a reshape: a reshape/view would add a
     // node between RMS_NORM and MUL, and ggml's fusion matcher requires those
-    // two op nodes to be adjacent. The alias is a leaf (same trick
-    // fused_qkv_get uses), so the pair stays adjacent and the fused
+    // two op nodes to be adjacent. The alias is a leaf, so the pair stays adjacent and the fused
     // rms_norm+mul kernel engages.
     ggml_tensor *alias = ggml_new_tensor_4d(ctx, norm->type, g.D, g.HC, 1, 1);
     if (alias &&
@@ -123,8 +122,7 @@ inline ggml_tensor *attention_decode(
     ggml_tensor *v_storage, ggml_tensor *positions, ggml_tensor *indices,
     ggml_tensor *mask, std::vector<ggml_tensor *> *norm_nodes = nullptr,
     const std::function<void(const char *, ggml_tensor *)> &probe = {},
-    int n_tokens = 1, ggml_tensor *w_qkv = nullptr, int qkv_q_rows = 0,
-    int qkv_k_rows = 0) {
+    int n_tokens = 1) {
   // n_tokens > 1 is a decode window: positions has n entries, indices has
   // Hkv * n rows (token-major), mask is [capacity, n] with causal rows.
   const int n = n_tokens;
@@ -132,27 +130,9 @@ inline ggml_tensor *attention_decode(
     if (probe && tensor)
       probe(name, tensor);
   };
-  ggml_tensor *qfull = nullptr;
-  ggml_tensor *k = nullptr;
-  ggml_tensor *v = nullptr;
-  if (w_qkv && qkv_q_rows > 0 && qkv_k_rows > 0) {
-    // One matvec over the concatenated [q|k|v] weight rows instead of three
-    // separate launches. Each output row is computed exactly as before, so the
-    // values are identical; only the launch count changes.
-    ggml_tensor *all = ggml_mul_mat(ctx, w_qkv, cur);
-    const size_t row_bytes = all->nb[0];
-    qfull = ggml_view_2d(ctx, all, qkv_q_rows, n, all->nb[1], 0);
-    ggml_tensor *kpart = ggml_view_2d(ctx, all, qkv_k_rows, n, all->nb[1],
-                                      static_cast<size_t>(qkv_q_rows) * row_bytes);
-    ggml_tensor *vpart = ggml_view_2d(ctx, all, qkv_k_rows, n, all->nb[1],
-                                      static_cast<size_t>(qkv_q_rows + qkv_k_rows) * row_bytes);
-    k = ggml_reshape_3d(ctx, kpart, g.hd, g.Hkv, n);
-    v = ggml_reshape_3d(ctx, vpart, g.hd, g.Hkv, n);
-  } else {
-    qfull = ggml_mul_mat(ctx, w_q, cur);
-    k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, w_k, cur), g.hd, g.Hkv, n);
-    v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, w_v, cur), g.hd, g.Hkv, n);
-  }
+  ggml_tensor *qfull = ggml_mul_mat(ctx, w_q, cur);
+  ggml_tensor *k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, w_k, cur), g.hd, g.Hkv, n);
+  ggml_tensor *v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, w_v, cur), g.hd, g.Hkv, n);
   diag("full_qg_proj", qfull);
   ggml_tensor *q = ggml_view_3d(ctx, qfull, g.hd, g.H, n,
                                sizeof(float) * g.hd * 2,

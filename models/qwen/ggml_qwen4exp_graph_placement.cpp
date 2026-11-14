@@ -18,23 +18,6 @@ using namespace qwen4exp_graph;
 
 namespace qwen4exp_graph {
 
-// Keep one prefill hotset for the whole chunked prompt. The available VRAM
-// changes after each graph is released, so recomputing the byte cap per chunk
-// can grow/reallocate the expert arena in the middle of recurrent state
-// handoff. That is unsafe when the graph has additional GDN projection
-// materialization nodes and also wastes the first chunk's admission work.
-struct OptionBPrefillHotsetCache {
-  const StreamingEngine *engine = nullptr;
-  int next_pos = -1;
-  int global_top_k = 0;
-  int option_top_n = 0;
-  std::string pin_path;
-  std::vector<int> layers;
-  std::unordered_map<int, std::vector<int>> split_ids;
-};
-
-static OptionBPrefillHotsetCache g_option_b_prefill_hotset_cache;
-
 namespace {
 
 constexpr size_t kGiB = 1024ull * 1024ull * 1024ull;
@@ -364,10 +347,6 @@ void plan_expert_vram_split(FullGraph &g) {
       option_b_configured &&
       g.engine->qwen4exp_option_b_global_top_k > 0 &&
       !g.engine->qwen4exp_prefill_graph_pin_file.empty();
-  const bool qkv_cast_f32 =
-      zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_GDN_QKV_CAST_F32") != nullptr;
-  const bool stable_prefill_hotset =
-      option_b_prefill_phase && qkv_cast_f32;
   // Prefill op-offload already copies the routed expert planes the batch uses
   // to the device through the scheduler's weight copy. A pinned prefill hot
   // arena then duplicates that H2D traffic and takes VRAM from the graph:
@@ -400,8 +379,6 @@ void plan_expert_vram_split(FullGraph &g) {
                                         ? std::string(".zeromoe_usage")
                                         : g.engine->qwen4exp_graph_pin_file)
                                  : phase_pin;
-    if (stable_prefill_hotset && g.pos_base == 0)
-      g_option_b_prefill_hotset_cache = {};
     auto [entries, maxc] = StreamingEngine::load_usage(path);
     (void)maxc;
     if (entries.empty()) {
@@ -417,41 +394,6 @@ void plan_expert_vram_split(FullGraph &g) {
       option_layers.reserve(static_cast<size_t>(c.n_layers));
       for (int layer = 0; layer < c.n_layers; ++layer)
         option_layers.push_back(layer);
-    }
-
-    auto remember_prefill_hotset = [&]() {
-      if (!stable_prefill_hotset)
-        return;
-      g_option_b_prefill_hotset_cache.engine = g.engine;
-      g_option_b_prefill_hotset_cache.next_pos = g.pos_base + g.S;
-      g_option_b_prefill_hotset_cache.global_top_k =
-          g.engine->qwen4exp_option_b_global_top_k;
-      g_option_b_prefill_hotset_cache.option_top_n = option_top_n;
-      g_option_b_prefill_hotset_cache.pin_path = path;
-      g_option_b_prefill_hotset_cache.layers = option_layers;
-      g_option_b_prefill_hotset_cache.split_ids = g.split_gpu_expert_ids;
-    };
-    const bool reuse_prefill_hotset =
-        stable_prefill_hotset && g.pos_base > 0 &&
-        g_option_b_prefill_hotset_cache.engine == g.engine &&
-        g_option_b_prefill_hotset_cache.next_pos == g.pos_base &&
-        g_option_b_prefill_hotset_cache.global_top_k ==
-            g.engine->qwen4exp_option_b_global_top_k &&
-        g_option_b_prefill_hotset_cache.option_top_n == option_top_n &&
-        g_option_b_prefill_hotset_cache.pin_path == path &&
-        g_option_b_prefill_hotset_cache.layers == option_layers;
-    if (reuse_prefill_hotset) {
-      g.split_gpu_expert_ids =
-          g_option_b_prefill_hotset_cache.split_ids;
-      g_option_b_prefill_hotset_cache.next_pos = g.pos_base + g.S;
-      size_t reused = 0;
-      for (const auto &[layer, ids] : g.split_gpu_expert_ids)
-        reused += ids.size();
-      LOG_INFO("[OPTION-B] phase=prefill hotset reuse: %zu expert(s) across "
-               "%zu layer(s) at pos_base=%d; keeping the first chunk's "
-               "VRAM-admitted set\n",
-               reused, g.split_gpu_expert_ids.size(), g.pos_base);
-      return;
     }
 
     // Global pool mode: one ranking over every eligible layer's experts (the
@@ -505,11 +447,6 @@ void plan_expert_vram_split(FullGraph &g) {
             free_bytes += replaceable_prefill_arena;
         }
         size_t fixed_reserve = 5ull * kGiB;
-        // The graph-owned Q5_K-to-F32 QKV path adds scheduler scratch.
-        // Reserve extra VRAM before admitting its prefill expert set.
-        constexpr size_t kQkvCastExtraReserve = 4ull * kGiB;
-        if (qkv_cast_f32)
-          fixed_reserve += kQkvCastExtraReserve;
         // Probe outputs are explicit graph roots and increase the allocator
         // footprint. Keep their measured headroom out of the expert budget
         // so a diagnostic parity run does not admit a set the graph cannot
@@ -632,8 +569,7 @@ void plan_expert_vram_split(FullGraph &g) {
         if (global_sel.total_hot == 0) {
           LOG_INFO("[OPTION-B] phase=prefill: no expert hotset fits alongside "
                    "the workspace reserve; using CPU/DDR experts\n");
-          remember_prefill_hotset();
-          return;
+                    return;
         }
       }
       if (g.decode_mode) {
@@ -1000,8 +936,7 @@ void plan_expert_vram_split(FullGraph &g) {
       LOG_INFO("[OPTION-B] concentrated-only graph plan committed %d CPU-side "
                "layer(s); baseline GPU block and flat layers were skipped\n",
                committed_layers);
-    remember_prefill_hotset();
-    return;
+        return;
   }
 
   const double budget_gb = g.engine->qwen4exp_graph_expert_vram_budget_gb;

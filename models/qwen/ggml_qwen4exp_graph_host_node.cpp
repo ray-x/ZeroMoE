@@ -600,25 +600,22 @@ extern "C" int zeromoe_ggml_sched_early_cpu(
   return 1;
 }
 
-// Asked by the patched scheduler (patch 0004) before the lane runs: may the GPU split after it be launched first? 1 = yes, the
+// Asked by the patched scheduler (patch host-node/0004) before the lane runs: may the GPU split after it be launched first? 1 = yes, the
 // producer stream now waits on the lane's gate, and the scheduler will run the lane next (this must mirror the checks above).
 extern "C" int zeromoe_ggml_sched_early_cpu_pregate(
     ggml_backend_t backend, ggml_cgraph *graph, ggml_backend_t next_backend) {
-  // Diagnostic (ZEROMOE_QWEN4EXP_PREGATE_TRACE=1): the pregate silently
-  // returning 0 is indistinguishable from the feature being off, so record the
-  // first few decline reasons per session.
-  const bool trace =
-      zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PREGATE_TRACE") != nullptr;
+  if (zeromoe::graphsettings::active_settings().tun.early_ready_prelaunch.value == 0)
+    return 0;
+  // The setting is opt-in, so log the first few decline reasons: a silent 0 is
+  // indistinguishable from the feature being off.
   static int traced_off = 0, traced_ok = 0;
   auto decline = [&](const char *why) {
-    if (trace && traced_off < 8) {
+    if (traced_off < 8) {
       ++traced_off;
       LOG_WARN("[PREGATE] decline: %s\n", why);
     }
     return 0;
   };
-  if (zeromoe::graphsettings::active_settings().tun.early_ready_prelaunch.value == 0)
-    return decline("early_ready_prelaunch disabled");
   EarlyReadyLane *context = nullptr;
   for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
     auto *node = ggml_graph_node(graph, i);
@@ -643,7 +640,7 @@ extern "C" int zeromoe_ggml_sched_early_cpu_pregate(
   if (want != ggml_backend_dev_name(ggml_backend_get_device(next_backend)))
     return decline("next backend is not the lane's CUDA device");
   if (!context->gate_next()) return decline("gate_next refused");
-  if (trace && traced_ok < 4) {
+  if (traced_ok < 4) {
     ++traced_ok;
     LOG_WARN("[PREGATE] accepted (launching the next GPU split ahead of the lane)\n");
   }
