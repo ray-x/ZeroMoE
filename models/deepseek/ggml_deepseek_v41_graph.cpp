@@ -691,6 +691,7 @@ struct V41CacheHold {
   const uint8_t *ptr;
 };
 struct V41CacheMoeSite {
+  V41CacheMoeSite *previous = nullptr;
   FullGraph *g = nullptr;
   int layer = -1;
   const int *tokens = nullptr;
@@ -745,7 +746,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
     throw std::runtime_error("DeepSeek cache graph needs bound VRAM slot pools");
   // This node consumes the next layer's GPU HC output, which depends on
   // every preceding expert kernel. The prior layer's holds can now retire.
-  if (site.layer > 0) v41_sites_for(g)[(size_t)site.layer - 1]->release();
+  if (site.previous) site.previous->release();
   auto *topo = ram->vram_cache;
   topo->prefill_current_layer = site.layer;
   // LayerScratch was sized for this batch before graph execution. Reuse its
@@ -1756,6 +1757,11 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
   }
   const size_t required_bytes = gb + ub + db;
   auto site = std::make_unique<V41CacheMoeSite>();
+  // Site lists may start at a nonzero global layer, and may contain several
+  // graphs. Link only this graph's preceding layer, never index by layer ID.
+  const auto &sites = v41_sites_for(g);
+  if (!sites.empty() && sites.back()->g == &g && sites.back()->layer == layer - 1)
+    site->previous = sites.back().get();
   site->g = &g; site->layer = layer; site->tokens = token_ids;
   site->decode_pos = decode_pos;
   const bool cpu_cold_enabled =
