@@ -42,62 +42,8 @@
 // this separate branch, not just a zeroed coefficient -- caught by deriving
 // the formula by hand before implementing, per this project's own standing
 // "verify before assuming a coefficient reduces the formula" discipline.
-// Per-position cos/sin table for one rope slice. Shared by the host
-// rotation functions and the device rotation kernel so both apply exactly
-// the same mscale/correction ramp values. dim must be <= kRopeTableMaxDim.
+// Maximum inverse-RoPE table dimension used by the device context path.
 constexpr int kRopeTableMaxDim = 512;
-
-inline void rope_yarn_table(float* cos_out, float* sin_out, int dim, int pos,
-                            float theta_base, float rope_ext_factor,
-                            float rope_freq_scale, float rope_attn_factor,
-                            float rope_yarn_log_mul, int rope_n_ctx_orig,
-                            bool dsv4_mscale = false) {
-    int half = dim / 2;
-    float theta_scale = std::pow(theta_base, -2.0f / (float)dim);
-
-    float rope_cache_mscale = rope_attn_factor;
-    float corr_start = 0.0f, corr_end = (float)(dim - 1);
-    if (rope_ext_factor != 0.0f) {
-        float factor = 1.0f / rope_freq_scale;
-        if (dsv4_mscale) {
-            rope_cache_mscale = rope_attn_factor / (1.0f + 0.1f * std::log(factor));
-        } else {
-            auto get_mscale = [](float s, float m) {
-                return s <= 1.0f ? 1.0f : (0.1f * m * std::log(s) + 1.0f);
-            };
-            float yarn_base = (rope_yarn_log_mul != 0.0f)
-                ? get_mscale(factor, 1.0f) / get_mscale(factor, rope_yarn_log_mul)
-                : get_mscale(factor, 1.0f);
-            float attn_factor_org = rope_attn_factor * yarn_base;
-            rope_cache_mscale = attn_factor_org / (1.0f + 0.1f * std::log(factor));
-        }
-
-        auto corr_dim = [&](float n_rot) {
-            return (float)dim * std::log((float)rope_n_ctx_orig / (n_rot * 2.0f * (float)M_PI))
-                 / (2.0f * std::log(theta_base));
-        };
-        corr_start = std::max(0.0f, std::floor(corr_dim(32.0f)));
-        corr_end   = std::min((float)(dim - 1), std::ceil(corr_dim(1.0f)));
-    }
-
-    float theta_extrap = (float)pos;
-    for (int j = 0; j < half; ++j) {
-        float theta_interp = rope_freq_scale * theta_extrap;
-        float t = theta_interp;
-        float mscale = rope_cache_mscale;
-        if (rope_ext_factor != 0.0f) {
-            float y = ((float)j - corr_start) / std::max(0.001f, corr_end - corr_start);
-            float ramp = 1.0f - std::min(1.0f, std::max(0.0f, y));
-            float ramp_mix = ramp * rope_ext_factor;
-            t = theta_interp * (1.0f - ramp_mix) + theta_extrap * ramp_mix;
-            if (!dsv4_mscale)
-                mscale *= 1.0f + 0.1f * std::log(1.0f / rope_freq_scale);
-        }
-        cos_out[j] = std::cos(t) * mscale;
-        sin_out[j] = std::sin(t) * mscale;
-        theta_extrap *= theta_scale;
-    }
-}
 
 inline void rope_yarn_inplace(float* v, int dim, int pos, float theta_base,
                               float rope_ext_factor, float rope_freq_scale,
@@ -256,6 +202,27 @@ inline void rope_yarn_inplace_inverse(float* v, int dim, int pos, float theta_ba
         v[2*j + 1]   = -a * sin_t + b * cos_t;
 
         theta_extrap *= theta_scale;
+    }
+}
+
+// Derive the device coefficients through the unchanged host inverse operation.
+// Repeating its algebra in a separate table builder let the compiler contract
+// the YaRN angle differently, changing near-tie routes. A [0,1] basis row
+// returns [sin,cos] using the reference's exact angle and scale sequence.
+// The caller validates positive even dim <= kRopeTableMaxDim.
+inline void rope_yarn_inverse_table(float *cos_out, float *sin_out, int dim,
+                                    int pos, float theta_base,
+                                    float rope_ext_factor, float rope_freq_scale,
+                                    float rope_attn_factor, float rope_yarn_log_mul,
+                                    int rope_n_ctx_orig, bool dsv4_mscale = false) {
+    float basis[kRopeTableMaxDim] = {};
+    for (int j = 0; j < dim / 2; ++j) basis[2*j + 1] = 1.0f;
+    rope_yarn_inplace_inverse(basis, dim, pos, theta_base, rope_ext_factor,
+                              rope_freq_scale, rope_attn_factor,
+                              rope_yarn_log_mul, rope_n_ctx_orig, dsv4_mscale);
+    for (int j = 0; j < dim / 2; ++j) {
+        sin_out[j] = basis[2*j];
+        cos_out[j] = basis[2*j + 1];
     }
 }
 

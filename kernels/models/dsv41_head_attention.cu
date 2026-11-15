@@ -3,8 +3,9 @@
 // window keys plus the indexer-selected compressed keys, a softmax that also
 // contains the per-head attention-sink logit (no value row), and the weighted
 // sum of the key rows. K == V, matching the CPU loop in attention_layer.cpp
-// (dsv41_attention_impl). The inverse RoPE of the output's rope slice stays
-// on the host. Window and compressed keys are addressed on the device, so only
+// (dsv41_attention_impl). The device-context epilogue uses host-derived inverse
+// RoPE coefficients and the host contraction order. Window and compressed keys
+// are addressed on the device, so only
 // the live window and the compressed rows up to the largest selected block
 // are uploaded per call.
 
@@ -169,7 +170,7 @@ extern "C" void launch_dsv41_head_attention(
 
 // Apply the forward or inverse interleaved RoPE to the rope slice of every
 // head row. cos_t/sin_t are the host-computed per-position table
-// (rope_yarn_table), so this matches the host rotation's values exactly.
+// (rope_yarn_inverse_table), so this matches the host rotation's values exactly.
 __global__ void dsv41_rope_apply_kernel(
     float* __restrict__ v, const float* __restrict__ cos_t,
     const float* __restrict__ sin_t, int n, int qh, int nope, int half,
@@ -183,8 +184,11 @@ __global__ void dsv41_rope_apply_kernel(
     const float a = p[0], b = p[1];
     const float c = cos_t[j], s = sin_t[j];
     if (inverse) {
-        p[0] = a * c + b * s;
-        p[1] = -a * s + b * c;
+        // Match the host inverse's contraction: round a*c and -a*s,
+        // then fuse the b product with each rounded addend. Letting nvcc
+        // choose this contraction changed routes on identical input.
+        p[0] = __fmaf_rn(b, s, __fmul_rn(a, c));
+        p[1] = __fmaf_rn(b, c, __fmul_rn(-a, s));
     } else {
         p[0] = a * c - b * s;
         p[1] = a * s + b * c;

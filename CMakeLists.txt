@@ -1080,6 +1080,17 @@ add_test(NAME vram_dynamic_slot_plan COMMAND vram_dynamic_slot_plan_test)
         endif()
     endif()
 
+    # Bitwise same-input device inverse-RoPE vs the unchanged host sequence.
+    if(ZEROMOE_USE_GGML_CUDA)
+        add_executable(dsv41_device_rope_test EXCLUDE_FROM_ALL
+            tests/test_dsv41_device_rope.cpp
+            kernels/models/dsv41_head_attention.cu)
+        target_include_directories(dsv41_device_rope_test PRIVATE models/base)
+        target_compile_options(dsv41_device_rope_test PRIVATE ${ZEROMOE_AVX512_FLAGS})
+        set_target_properties(dsv41_device_rope_test PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)
+        target_link_libraries(dsv41_device_rope_test PRIVATE CUDA::cudart)
+    endif()
+
     # Accuracy of the GPU single-token head attention against float64.
     if(ZEROMOE_USE_GGML_CUDA)
         add_executable(dsv41_head_attention_test EXCLUDE_FROM_ALL
