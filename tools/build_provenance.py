@@ -141,6 +141,17 @@ def ggml_base_from(root: Path | None, explicit: str | None) -> str:
     return "unknown"
 
 
+def reconcile_ggml_base(selected: str, pinned: str) -> str:
+    """ggml-src.txt often records an abbreviated hash ("@ 8baabd53b") while CMake pins the full one. They name the same
+    commit when one is a prefix of the other (7+ hex characters); return the full form so the manifest records it.
+    Anything else is returned unchanged and the caller reports the mismatch."""
+    a, b = selected.lower(), pinned.lower()
+    hexdigits = set("0123456789abcdef")
+    if len(a) >= 7 and len(b) >= 7 and set(a) <= hexdigits and set(b) <= hexdigits and (a.startswith(b) or b.startswith(a)):
+        return max(selected, pinned, key=len)
+    return selected
+
+
 def patch_manifest(repo: Path) -> tuple[str, list[str]]:
     candidates = [repo / "patches" / "README.md"]
     directories = ["ggml", "ggml-host-node"]
@@ -195,6 +206,8 @@ def stamp(args: argparse.Namespace) -> int:
     else:
         ggml_base = "unknown"
         ggml_base_source = "unknown"
+    if configured_ggml_base:
+        ggml_base = reconcile_ggml_base(ggml_base, configured_ggml_base)
     if configured_ggml_base and ggml_base != configured_ggml_base:
         # ggml-src.txt commonly records a 10-character checkout hash while
         # CMakeCache pins the full 40-character revision. Accept only a

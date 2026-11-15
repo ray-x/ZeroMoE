@@ -905,6 +905,29 @@ struct EngineConfig {
   // prefill to what fits in VRAM and host RAM (see FullGraphModel::max_prefill_tokens and the family's prepare check).
   int prefill_batch_tokens = 0;
 
+  // Two-node pipeline split (docs/design/cluster-pipeline.md). > 0: the DeepSeek-V4.1 decode graph runs as two layer
+  // ranges, [0, N) then [N, n_layers), handing the hyper-connection streams and carry between them. 0 = one graph.
+  // In-process correctness mode: the same results as 0, bit for bit, or the split is wrong.
+  int cluster_split_layer = 0;
+  // Qwen 3.8 (qwen4exp) layer range this process runs: layers [cluster_layer_lo, cluster_layer_hi). hi = 0 means the whole
+  // model. A range that does not start at 0 takes the hyper-connection streams as its input (engine.hc_stream_buf); one that
+  // does not end at the last layer leaves its output streams there instead of computing the head. See cluster-pipeline.md.
+  int cluster_layer_lo = 0;
+  int cluster_layer_hi = 0;
+  // Range-driver files (cluster_range_driver.cpp): with a boundary directory set, the process runs the token files through
+  // its layer range instead of the REPL. `in` holds the previous node's boundary files (required unless the range starts at
+  // layer 0), `out` receives this node's boundary files, or the logits files if the range ends at the head.
+  std::string cluster_boundary_in;
+  std::string cluster_boundary_out;
+  std::string cluster_prompt_tokens;   // whitespace-separated token ids
+  std::string cluster_decode_tokens;   // teacher-forced decode input tokens
+  int cluster_live_steps = 0;          // >0: free-running decode of N tokens; the head node's argmax is fed back
+  int cluster_sim_latency_us = 0;      // test aid: one-way latency of the link shim (net/cluster_link.hpp LinkSim)
+  double cluster_sim_mbps = 0;         // test aid: link bandwidth; a run with the shim on is not a performance result
+  std::string cluster_serve;           // worker: listen on host:port for the master (core/cluster_range_net.cpp)
+  std::string cluster_connect;         // master: host:port of the worker
+  std::string cluster_token_dir;       // live mode: directory the head node writes tok_<step>.txt into (read by the first node)
+
   // Hard ceiling on TOTAL extra RAM (across ALL layers combined) the
   // window above may claim beyond the normal per-layer caps. This is the
   // safety mechanism standing in for the unbuilt P3 trim: nothing lowers
@@ -2567,6 +2590,20 @@ inline bool EngineConfig::load(const std::string &path) {
       doc.root.get_bool("prefill_window_cap", prefill_window_cap);
   prefill_batch_tokens =
       doc.root.get_int("prefill_batch_tokens", prefill_batch_tokens);
+  cluster_split_layer =
+      doc.root.get_int("cluster_split_layer", cluster_split_layer);
+  cluster_layer_lo = doc.root.get_int("cluster_layer_lo", cluster_layer_lo);
+  cluster_layer_hi = doc.root.get_int("cluster_layer_hi", cluster_layer_hi);
+  cluster_boundary_in = doc.root.get_str("cluster_boundary_in", cluster_boundary_in);
+  cluster_boundary_out = doc.root.get_str("cluster_boundary_out", cluster_boundary_out);
+  cluster_prompt_tokens = doc.root.get_str("cluster_prompt_tokens", cluster_prompt_tokens);
+  cluster_decode_tokens = doc.root.get_str("cluster_decode_tokens", cluster_decode_tokens);
+  cluster_live_steps = static_cast<int>(doc.root.get_int("cluster_live_steps", cluster_live_steps));
+  cluster_token_dir = doc.root.get_str("cluster_token_dir", cluster_token_dir);
+  cluster_serve = doc.root.get_str("cluster_serve", cluster_serve);
+  cluster_sim_latency_us = doc.root.get_int("cluster_sim_latency_us", cluster_sim_latency_us);
+  cluster_sim_mbps = doc.root.get_double("cluster_sim_mbps", cluster_sim_mbps);
+  cluster_connect = doc.root.get_str("cluster_connect", cluster_connect);
   prefill_window_extra_gb =
       doc.root.get_double("prefill_window_extra_gb", prefill_window_extra_gb);
   prefill_retention_weight =

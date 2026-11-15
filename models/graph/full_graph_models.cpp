@@ -1069,12 +1069,18 @@ class DeepseekV41GraphModel final
   }
   bool decode_prepare(StreamingEngine &e, const ModelGraphRequest &r) const {
     if (batch_route()) return deepseek_v41_batch_decode_prepare(e, r.pos_base, r.token_ids);
+    if (e.cluster_split_layer > 0)
+      return deepseek_v41_split_decode_prepare(e, e.cluster_split_layer, r.pos_base, r.token_ids);
     return deepseek_v41_full_graph_decode_prepare(e, r.pos_base, r.token_ids);
   }
   bool decode_run(StreamingEngine &e, const ModelGraphRequest &r) const {
     if (batch_route())
       return deepseek_v41_batch_decode_run(e, r.hidden_states, r.pos_base,
           r.token_ids, r.logits ? r.logits : e.qwen4exp_full_graph_logits_target,
+          r.vocab > 0 ? r.vocab : e.qwen4exp_full_graph_logits_target_size);
+    if (e.cluster_split_layer > 0)
+      return deepseek_v41_split_decode_run(e, e.cluster_split_layer, r.hidden_states, r.pos_base, r.token_ids,
+          r.logits ? r.logits : e.qwen4exp_full_graph_logits_target,
           r.vocab > 0 ? r.vocab : e.qwen4exp_full_graph_logits_target_size);
     return deepseek_v41_full_graph_decode_run(e, r.hidden_states, r.pos_base,
         r.token_ids, r.logits ? r.logits : e.qwen4exp_full_graph_logits_target,

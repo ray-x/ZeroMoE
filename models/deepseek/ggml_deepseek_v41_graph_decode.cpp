@@ -63,8 +63,19 @@ struct DecodeGraph : FullGraph {
   struct DsparkTap { int layer; ggml_tensor *value; };
   std::vector<DsparkTap> dspark_taps;
   PerfCounters::Snapshot perf_at_first_run{};
+  // Layers [layer_lo, layer_hi) this graph runs (the whole model by default). A range that does not end at the
+  // last layer exports its streams and carry instead of building the collapse and the vocabulary head.
+  int layer_lo = 0;
+  int layer_hi = 0;
 };
 std::unique_ptr<DecodeGraph> decode;
+// Split-mode graphs (docs/design/cluster-pipeline.md): one per layer range, built next to each other in one engine.
+std::vector<std::unique_ptr<DecodeGraph>> range_graphs;
+DecodeGraph *find_range_graph(const StreamingEngine *e, int lo, int hi) {
+  for (auto &gp : range_graphs)
+    if (gp && gp->engine == e && gp->layer_lo == lo && gp->layer_hi == hi) return gp.get();
+  return nullptr;
+}
 StreamingEngine *cache_moe_graph_failed_engine = nullptr;
 StreamingEngine *runtime_engine = nullptr;
 RAMSafetyManager *runtime_ram = nullptr;
@@ -909,12 +920,34 @@ bool build(DecodeGraph &g) {
   DsvFfn ffn_block(g);
   DsvHcPlan plan(g, c, attention_block, ffn_block, gpu_hc_decode, carry);
   auto *res = g.input;
-  for (int l = 0; l < g.n_layers; ++l) {
+  if ((g.layer_lo != 0 || g.layer_hi != g.n_layers) && !gpu_hc_decode) {
+    LOG_ERROR("[GGML-DSV41-DECODE] a layer range needs GPU hyper-connections (decode_gpu_hc)\n");
+    return false;
+  }
+  for (int l = g.layer_lo; l < g.layer_hi; ++l) {
     res = plan.build_layer(res, l);
     if (!res) return false;
   }
   carry = plan.carry;
   g.final_streams = res;
+  if (g.layer_hi != g.n_layers) {
+    // Not the last range: no collapse and no head. Export the streams after layer hi-1 and the last FFN
+    // pre-gate, which the next range's first attention consumes as its carry.
+    g.dsv41_final_pre_mix = carry;
+    for (auto *t : {g.final_streams, carry}) {
+      ggml_set_output(t);
+      ggml_build_forward_expand(g.graph, t);
+    }
+    if (!graph_alloc_vram_headroom_ok(g, "[GGML-DSV41-DECODE]") ||
+        !ggml_backend_sched_alloc_graph(g.sched, g.graph)) return false;
+    g.graph_workspace_bytes = ggml_backend_sched_get_buffer_size(g.sched, g.cuda);
+    LOG_INFO("[GGML-DSV41-DECODE] built layer range [%d,%d) nodes=%d splits=%d dense=%.3f GiB "
+             "workspace=%.3f GiB; boundary export only (no collapse/head)\n", g.layer_lo, g.layer_hi,
+             ggml_graph_n_nodes(g.graph), ggml_backend_sched_get_n_splits(g.sched),
+             g.dense.used / double(1ull << 30), g.graph_workspace_bytes / double(1ull << 30));
+    g.ready = true;
+    return true;
+  }
   if (gpu_hc_decode) {
     g.output = ggml_dsv4_hc_pre(g.ctx, ggml_cont(g.ctx, res), ggml_cont(g.ctx, carry));
     g.dsv41_final_pre_mix = carry;
@@ -949,6 +982,8 @@ bool build(DecodeGraph &g) {
            ggml_backend_sched_get_n_splits(g.sched), g.dense.used / double(1ull << 30),
            g.dense.capacity / double(1ull << 30),
            g.graph_workspace_bytes / double(1ull << 30));
+  if (g.layer_lo != 0)
+    LOG_INFO("[GGML-DSV41-DECODE] layer range [%d,%d): last range, collapse and head built\n", g.layer_lo, g.layer_hi);
   g.ready = true;
   return true;
 }
@@ -1030,8 +1065,11 @@ void deepseek_v41_full_graph_attention_forward(StreamingEngine &e, int layer,
   e.family_ops.attention_fn(e, layer, input, S, pos_base, output);
 }
 
-bool deepseek_v41_full_graph_decode_prepare(StreamingEngine &e, int pos,
-                                            const int *token_ids) {
+namespace {
+// lo/hi select the layer range; hi < 0 means "to the last layer". The full range is the production graph held in
+// `decode`; any other range is a split-mode graph held in `range_graphs`.
+bool decode_prepare_range(StreamingEngine &e, int lo, int hi, int pos,
+                          const int *token_ids) {
   if (!deepseek_v41_full_graph_decode_enabled() || !token_ids ||
       e.mtp_enabled || e.family_ops.family != ModelFamily::DeepSeek_V41 ||
       pos < 0 || pos >= e.max_t) return false;
@@ -1041,13 +1079,18 @@ bool deepseek_v41_full_graph_decode_prepare(StreamingEngine &e, int pos,
     return false;
   // The caches stay engine-owned, so a new prompt/position does not rebuild
   // either tensor bindings or scheduler workspace. Only input values change.
-  if (decode && decode->ready && decode->engine == &e) return true;
   const auto &c = e.model_file.architecture_config;
+  if (hi < 0) hi = c.n_layers;
+  if (lo < 0 || hi > c.n_layers || lo >= hi) return false;
+  const bool full_range = lo == 0 && hi == c.n_layers;
+  if (full_range ? (decode && decode->ready && decode->engine == &e)
+                 : (find_range_graph(&e, lo, hi) && find_range_graph(&e, lo, hi)->ready)) return true;
   if (c.first_dense != 0 || c.hc_mult <= 1 ||
       c.dsv4_compress_ratios.size() < static_cast<size_t>(c.n_layers))
     return false;
-  decode.reset();
+  if (full_range) decode.reset();
   auto g = std::make_unique<DecodeGraph>();
+  g->layer_lo = lo; g->layer_hi = hi;
   g->engine = &e;
   g->device = e.gpu_device_id >= 0 ? e.gpu_device_id : 0;
   g->S = 1; g->decode_mode = true;
@@ -1061,7 +1104,8 @@ bool deepseek_v41_full_graph_decode_prepare(StreamingEngine &e, int pos,
   if (!g->cuda || !g->cpu) return false;
   g->cache_moe_graph = cache_moe_requested;
   if (g->cache_moe_graph) {
-    v41_cache_moe_sites_reset();
+    // The sites table is shared by every decode graph of the engine; a second range must not wipe the first's.
+    if (full_range || (!decode && range_graphs.empty())) v41_cache_moe_sites_reset();
     if (e.gpu) {
       for (int vi : e.gpu->topology.vault_gpus) {
         const auto &device = e.gpu->topology.devices[(size_t)vi];
@@ -1087,8 +1131,19 @@ bool deepseek_v41_full_graph_decode_prepare(StreamingEngine &e, int pos,
     }
     return false;
   }
-  decode = std::move(g);
+  if (full_range) decode = std::move(g);
+  else range_graphs.push_back(std::move(g));
   return true;
+}
+} // namespace
+
+bool deepseek_v41_full_graph_decode_prepare(StreamingEngine &e, int pos,
+                                            const int *token_ids) {
+  return decode_prepare_range(e, 0, -1, pos, token_ids);
+}
+
+bool deepseek_v41_decode_range_prepare(StreamingEngine &e, int lo, int hi, int pos, const int *token_ids) {
+  return decode_prepare_range(e, lo, hi, pos, token_ids);
 }
 
 bool deepseek_v41_full_graph_decode_run(StreamingEngine &e, float *hidden,
@@ -1196,6 +1251,90 @@ bool deepseek_v41_full_graph_decode_run(StreamingEngine &e, float *hidden,
   return true;
 }
 
+bool deepseek_v41_decode_range_run(StreamingEngine &e, int lo, int hi, int pos, const int *ids,
+                                   const DsvRangeIO &io) {
+  DecodeGraph *gp = find_range_graph(&e, lo, hi);
+  if (!gp || !gp->ready || !ids || !io.streams_in || !io.carry_in || !gp->hc_carry_in ||
+      runtime_engine != &e || !runtime_ram || !runtime_prefetch || !runtime_scratch ||
+      pos < 0 || pos >= e.max_t) return false;
+  auto &g = *gp;
+  if (g.expert.buffer || g.expert.capacity || g.expert_source_base || !g.expert_source_views.empty())
+    throw std::logic_error("DeepSeek decode graph allocated duplicate MoE storage");
+  const bool last = g.layer_hi == g.n_layers;
+  g.pos = pos; g.token = *ids;
+  g.ram = runtime_ram; g.prefetch = runtime_prefetch; g.scratch = runtime_scratch;
+  std::memcpy(g.input->data, io.streams_in, (size_t)g.D * g.HC * sizeof(float));
+  std::memcpy(g.hc_carry_in->data, io.carry_in, (size_t)g.HC * sizeof(float));
+  const auto start = std::chrono::steady_clock::now();
+  const auto status = ggml_backend_sched_graph_compute(g.sched, g.graph);
+  if (g.cache_moe_graph) v41_cache_moe_sites_release_holds();
+  if (status != GGML_STATUS_SUCCESS)
+    throw std::runtime_error("DeepSeek-V4.1 decode range graph compute failed");
+  if (io.streams_out)
+    ggml_backend_tensor_get(g.final_streams, io.streams_out, 0, (size_t)g.D * g.HC * sizeof(float));
+  if (io.carry_out && g.dsv41_final_pre_mix)
+    ggml_backend_tensor_get(g.dsv41_final_pre_mix, io.carry_out, 0, (size_t)g.HC * sizeof(float));
+  if (last && io.hidden) ggml_backend_tensor_get(g.output, io.hidden, 0, (size_t)g.D * sizeof(float));
+  for (const auto &trace : g.traces) {
+    if (!dsv41_trace::enabled(trace.layer, pos)) continue;
+    std::vector<float> values((size_t)ggml_nelements(trace.value));
+    ggml_backend_tensor_get(trace.value, values.data(), 0, values.size() * sizeof(float));
+    dsv41_trace::save(trace.label, trace.layer, pos, values.data(), values.size());
+  }
+  if (last && io.logits && io.vocab == g.logits->ne[0])
+    ggml_backend_tensor_get(g.logits, io.logits, 0, ggml_nbytes(g.logits));
+  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+  if (++g.runs <= 2)
+    LOG_INFO("[GGML-DSV41-DECODE] range [%d,%d) run=%llu pos=%d compute=%.3f ms\n", g.layer_lo, g.layer_hi,
+             static_cast<unsigned long long>(g.runs), pos, ms);
+  return true;
+}
+
+bool deepseek_v41_split_decode_prepare(StreamingEngine &e, int split_layer, int pos, const int *token_ids) {
+  const int n = e.model_file.architecture_config.n_layers;
+  return split_layer > 0 && split_layer < n &&
+         decode_prepare_range(e, 0, split_layer, pos, token_ids) &&
+         decode_prepare_range(e, split_layer, n, pos, token_ids);
+}
+
+bool deepseek_v41_split_decode_run(StreamingEngine &e, int split_layer, float *hidden, int pos,
+                                   const int *ids, float *logits, int vocab) {
+  const auto &c = e.model_file.architecture_config;
+  const int n = c.n_layers;
+  const size_t streams = (size_t)c.hidden * c.hc_mult, hc = (size_t)c.hc_mult;
+  if (split_layer <= 0 || split_layer >= n || !hidden || !ids || e.hc_stream_buf.size() != streams ||
+      e.hc_pending_pre_mix.size() != hc) return false;
+  // The boundary that would cross the network: streams + carry, in explicit buffers.
+  static thread_local std::vector<float> boundary_streams, boundary_carry;
+  boundary_streams.resize(streams);
+  boundary_carry.resize(hc);
+  DsvRangeIO a;
+  a.streams_in = e.hc_stream_buf.data();
+  a.carry_in = e.hc_pending_pre_mix.data();
+  a.streams_out = boundary_streams.data();
+  a.carry_out = boundary_carry.data();
+  if (!deepseek_v41_decode_range_run(e, 0, split_layer, pos, ids, a)) return false;
+  if (dsv41_trace::enabled(split_layer, pos)) {
+    dsv41_trace::save("boundary-streams", split_layer, pos, boundary_streams.data(), streams);
+    dsv41_trace::save("boundary-carry", split_layer, pos, boundary_carry.data(), hc);
+  }
+  e.hc_final_pre_mix.resize(hc);
+  DsvRangeIO b;
+  b.streams_in = boundary_streams.data();
+  b.carry_in = boundary_carry.data();
+  b.streams_out = e.hc_stream_buf.data();
+  b.carry_out = e.hc_final_pre_mix.data();
+  b.hidden = hidden;
+  b.logits = logits;
+  b.vocab = vocab;
+  if (!deepseek_v41_decode_range_run(e, split_layer, n, pos, ids, b)) return false;
+  // Same end-of-token state the unsplit run leaves behind.
+  std::memcpy(e.hc_pending_pre_mix.data(), e.hc_final_pre_mix.data(), hc * sizeof(float));
+  if (logits && vocab == c.vocab) e.qwen4exp_full_graph_logits_ready = true;
+  e.deepseek_v4_full_graph_output_ready = true;
+  return true;
+}
+
 void deepseek_v41_full_graph_decode_shutdown() {
   deepseek_v41_batch_decode_shutdown();
   v41_cache_moe_sites_reset();
@@ -1266,6 +1405,7 @@ void deepseek_v41_full_graph_decode_shutdown() {
              hottest.size() > 4 ? hottest[4].second : -1,
              hottest.size() > 4 ? hottest[4].first : 0.0);
   }
+  range_graphs.clear();
   decode.reset(); runtime_engine = nullptr; runtime_ram = nullptr;
   runtime_prefetch = nullptr; runtime_scratch = nullptr;
 }
@@ -1287,4 +1427,8 @@ bool deepseek_v41_full_graph_decode_prepare(StreamingEngine &, int, const int *)
 bool deepseek_v41_full_graph_decode_run(StreamingEngine &, float *, int,
                                         const int *, float *, int) { return false; }
 void deepseek_v41_full_graph_decode_shutdown() {}
+bool deepseek_v41_decode_range_prepare(StreamingEngine &, int, int, int, const int *) { return false; }
+bool deepseek_v41_decode_range_run(StreamingEngine &, int, int, int, const int *, const DsvRangeIO &) { return false; }
+bool deepseek_v41_split_decode_prepare(StreamingEngine &, int, int, const int *) { return false; }
+bool deepseek_v41_split_decode_run(StreamingEngine &, int, float *, int, const int *, float *, int) { return false; }
 #endif

@@ -511,6 +511,7 @@ set(ZEROMOE_GGML_SRC_DIR "${ZEROMOE_GGML_ROOT}/src")
 # them (checked by layout_map.py).
 set(ZEROMOE_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/core
+    ${CMAKE_CURRENT_SOURCE_DIR}/net
     ${CMAKE_CURRENT_SOURCE_DIR}/memory
     ${CMAKE_CURRENT_SOURCE_DIR}/models/base
     ${CMAKE_CURRENT_SOURCE_DIR}/models/graph
@@ -523,6 +524,54 @@ set(ZEROMOE_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/backends/ggml
     ${CMAKE_CURRENT_SOURCE_DIR}/backends/exl3)
 include_directories(${ZEROMOE_INCLUDE_DIRS})
+
+# ---------------------------------------------------------------------------
+# net/: two-node pipeline cluster transport (docs/design/cluster-pipeline.md).
+# Host-only (POSIX sockets, no CUDA/ggml), so it builds and tests on any Linux host.
+# ---------------------------------------------------------------------------
+add_library(zeromoe_net STATIC
+    net/cluster_protocol.cpp
+    net/tcp_socket.cpp
+    net/cluster_link.cpp
+    net/cluster_session.cpp
+    net/proactor.cpp
+    net/async_link.cpp
+    net/async_worker.cpp
+    net/phase_trace.cpp
+    net/uring.cpp)
+target_include_directories(zeromoe_net PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/net)
+target_link_libraries(zeromoe_net PUBLIC Threads::Threads)
+add_executable(cluster_link_test tools/cluster_link_test.cpp)
+target_link_libraries(cluster_link_test PRIVATE zeromoe_net)
+add_executable(cluster_net_test tests/test_cluster_net.cpp)
+target_link_libraries(cluster_net_test PRIVATE zeromoe_net)
+add_test(NAME cluster_net COMMAND cluster_net_test)
+set_tests_properties(cluster_net PROPERTIES TIMEOUT 120 LABELS "cluster loopback")
+add_executable(cluster_dod_test tests/test_cluster_dod.cpp)
+target_link_libraries(cluster_dod_test PRIVATE zeromoe_net)
+add_test(NAME cluster_dod COMMAND cluster_dod_test)
+set_tests_properties(cluster_dod PROPERTIES TIMEOUT 120 LABELS "cluster loopback")
+# Replaces operator new to count allocations: keep it out of sanitizer builds.
+add_executable(cluster_alloc_test tests/test_cluster_alloc.cpp)
+target_link_libraries(cluster_alloc_test PRIVATE zeromoe_net)
+add_test(NAME cluster_alloc COMMAND cluster_alloc_test)
+set_tests_properties(cluster_alloc PROPERTIES TIMEOUT 120 LABELS "cluster loopback")
+add_executable(cluster_coro_test tests/test_cluster_coro.cpp)
+target_link_libraries(cluster_coro_test PRIVATE zeromoe_net)
+add_test(NAME cluster_coro COMMAND cluster_coro_test)
+set_tests_properties(cluster_coro PROPERTIES TIMEOUT 180 LABELS "cluster loopback")
+add_executable(cluster_virtual_test tests/test_cluster_virtual.cpp)
+target_link_libraries(cluster_virtual_test PRIVATE zeromoe_net)
+add_test(NAME cluster_virtual COMMAND cluster_virtual_test)
+set_tests_properties(cluster_virtual PROPERTIES TIMEOUT 120 LABELS "cluster loopback")
+add_executable(cluster_phase_test tests/test_cluster_phase.cpp)
+target_link_libraries(cluster_phase_test PRIVATE zeromoe_net)
+add_test(NAME cluster_phase COMMAND cluster_phase_test)
+set_tests_properties(cluster_phase PROPERTIES TIMEOUT 120 LABELS "cluster loopback")
+add_executable(cluster_session_test tests/test_cluster_session.cpp)
+target_link_libraries(cluster_session_test PRIVATE zeromoe_net)
+add_test(NAME cluster_session COMMAND cluster_session_test)
+set_tests_properties(cluster_session PROPERTIES TIMEOUT 180 LABELS "cluster loopback")
 
 # ---------------------------------------------------------------------------
 # Full engine build (Linux + CUDA Toolkit)
@@ -631,6 +680,8 @@ if(GGML_CUDA)
         core/engine_runner_ram.cpp
         core/engine_runner_preload.cpp
         core/engine_runner_session.cpp
+        core/cluster_range_driver.cpp
+        core/cluster_range_net.cpp
         core/engine_runner_api.cpp
         core/perf_report_summary.cpp
         core/perf_report_dump_a.cpp
@@ -747,7 +798,7 @@ if(GGML_CUDA)
     if(OpenMP_CXX_FOUND)
         target_link_libraries(zeromoe PRIVATE OpenMP::OpenMP_CXX)
     endif()
-    target_link_libraries(zeromoe PRIVATE ggml)
+    target_link_libraries(zeromoe PRIVATE ggml zeromoe_net)
     if(ZEROMOE_USE_GGML_CUDA)
         target_link_libraries(zeromoe PRIVATE ggml-cuda)
         # Gates backends/ggml/ggml_moe_backend.hpp's real implementation. Without

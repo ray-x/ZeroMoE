@@ -38,6 +38,8 @@ bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
   // with stale host state.
   if (logits && (!g.logits || ggml_nelements(g.logits) < vocab))
     return false;
+  if (g.ranged() && !g.range_last() && logits)
+    return false;   // a range that ends before the head has no logits
 
   const float *graph_input = standard_qwen
                                  ? hidden_states
@@ -383,6 +385,26 @@ bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
   // token embedding replaces it), and reading it back adds a synchronous
   // device-to-host transfer every token. Preserve it for graph modes whose
   // host path consumes hidden states, speculative decoding, or diagnostics.
+  if (g.ranged() && !g.range_last()) {
+    // A pipeline node that stops before the head: its output streams are the next node's input. They go back into
+    // hc_stream_buf, the same buffer a node reads its input from, and nothing else is produced.
+    ggml_backend_tensor_get(g.final_streams, engine.hc_stream_buf.data(), 0,
+                            static_cast<size_t>(g.D) * g.HC * sizeof(float));
+    g.decode_last_pos = pos_base;
+    g.decode_host_state_dirty = false;
+    // The PLE n-gram window advances once per decoded token on whichever node owns the PLE layer (the early return
+    // must not skip it, or the next step hashes a stale window).
+    if (has_ple_layer(engine.model_file.architecture_config)) {
+      auto &hist = engine.qwen4exp_ple_tok_hist;
+      hist.push_back(token_ids[0]);
+      const int keep = std::max(
+          0, engine.model_file.architecture_config.ple_ngram_size - 1);
+      if (static_cast<int>(hist.size()) > keep)
+        hist.erase(hist.begin(), hist.end() - keep);
+      engine.qwen4exp_ple_next_pos = pos_base + 1;
+    }
+    return true;
+  }
   const bool need_host_hidden =
       !standard_qwen || !logits || engine.mtp_enabled ||
       trace_gate("HIDDEN") ||
@@ -621,8 +643,15 @@ bool qwen4exp_full_graph_run(StreamingEngine &engine, float *hidden_states,
   if (!dump_full_graph_boundary_taps(g))
     return fail("boundary probe dump failed");
   const auto t_sync_end = std::chrono::steady_clock::now();
-  ggml_backend_tensor_get(g.output, hidden_states, 0,
-                          static_cast<size_t>(g.D) * S * sizeof(float));
+  if (g.ranged() && !g.range_last()) {
+    // Boundary for the next node: all S rows of streams, in hc_stream_buf (sized D*HC*S, like the input). The state
+    // export below (KV, GDN, PLE history) still runs: decode needs this node's state.
+    ggml_backend_tensor_get(g.final_streams, engine.hc_stream_buf.data(), 0,
+                            static_cast<size_t>(g.D) * g.HC * S * sizeof(float));
+  } else {
+    ggml_backend_tensor_get(g.output, hidden_states, 0,
+                            static_cast<size_t>(g.D) * S * sizeof(float));
+  }
   if (engine.qwen4exp_wide_export &&
       engine.family_ops.family != ModelFamily::Qwen) {
     const size_t wide_n = static_cast<size_t>(g.D) * g.HC * S;

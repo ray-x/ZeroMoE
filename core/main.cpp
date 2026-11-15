@@ -260,6 +260,10 @@ void print_usage(bool all = false) {
          "4096)\n"
       << "  -n, --predict <N>  Maximum new tokens to generate per response "
          "(default: 1024)\n"
+      << "  --cluster-split-layer <N> DeepSeek-V4.1 decode: run layers [0,N) and [N,end) as two graphs (split check)\n"
+      << "  --cluster-layer-range <LO:HI> Qwen 3.8: run only layers [LO,HI) (pipeline node)\n"
+      << "  --cluster-boundary-in/--cluster-boundary-out <dir>, --cluster-prompt-tokens/--cluster-decode-tokens <file>\n"
+      << "                          range driver: run token files through the layer range, exchanging boundary files\n"
       << "  -ub, --ubatch-size <N>  Physical maximum prefill graph batch\n"
       << "  -t, --threads <N>  CPU thread limit (default: auto)\n"
         << " --ignore-eos Continue generation through EOS/stop tokens\n"
@@ -452,6 +456,12 @@ int deepseek_trace_pos_cli = -1;
   int max_ctx = 4096;
   int max_new_tokens = 1024;
 int ubatch_size_cli = -1;
+int cluster_split_layer_cli = 0;
+int cluster_layer_lo_cli = -1, cluster_layer_hi_cli = -1;
+std::string cluster_boundary_in_cli, cluster_boundary_out_cli, cluster_prompt_tokens_cli, cluster_decode_tokens_cli, cluster_token_dir_cli, cluster_serve_cli, cluster_connect_cli;
+int cluster_sim_latency_us_cli = -1;
+double cluster_sim_mbps_cli = -1;
+int cluster_live_steps_cli = 0;
   int gpu_id = 0;
   int threads_cli = -1;
   bool ignore_eos_cli = false;
@@ -556,6 +566,58 @@ int ubatch_size_cli = -1;
     } else if (arg == "--ubatch-size" || arg == "-ub") {
       std::cerr << "Error: --ubatch-size requires a value\n";
       return 1;
+    } else if (arg == "--cluster-split-layer" && i + 1 < argc) {
+      try {
+        size_t end = 0;
+        const std::string value = argv[++i];
+        cluster_split_layer_cli = std::stoi(value, &end);
+        if (end != value.size() || cluster_split_layer_cli <= 0)
+          throw std::invalid_argument("cluster-split-layer");
+      } catch (const std::exception &) {
+        std::cerr << "Error: --cluster-split-layer must be a positive integer\n";
+        return 1;
+      }
+    } else if (arg == "--cluster-split-layer") {
+      std::cerr << "Error: --cluster-split-layer requires a value\n";
+      return 1;
+    } else if (arg == "--cluster-layer-range" && i + 1 < argc) {
+      const std::string value = argv[++i];
+      const auto colon = value.find(':');
+      try {
+        size_t e1 = 0, e2 = 0;
+        if (colon == std::string::npos) throw std::invalid_argument("range");
+        cluster_layer_lo_cli = std::stoi(value.substr(0, colon), &e1);
+        cluster_layer_hi_cli = std::stoi(value.substr(colon + 1), &e2);
+        if (e1 != colon || e2 != value.size() - colon - 1 || cluster_layer_lo_cli < 0 ||
+            cluster_layer_hi_cli <= cluster_layer_lo_cli)
+          throw std::invalid_argument("range");
+      } catch (const std::exception &) {
+        std::cerr << "Error: --cluster-layer-range must be LO:HI with 0 <= LO < HI\n";
+        return 1;
+      }
+    } else if (arg == "--cluster-layer-range") {
+      std::cerr << "Error: --cluster-layer-range requires a value\n";
+      return 1;
+    } else if (arg == "--cluster-boundary-in" && i + 1 < argc) {
+      cluster_boundary_in_cli = argv[++i];
+    } else if (arg == "--cluster-boundary-out" && i + 1 < argc) {
+      cluster_boundary_out_cli = argv[++i];
+    } else if (arg == "--cluster-prompt-tokens" && i + 1 < argc) {
+      cluster_prompt_tokens_cli = argv[++i];
+    } else if (arg == "--cluster-live-steps" && i + 1 < argc) {
+      cluster_live_steps_cli = std::stoi(argv[++i]);
+    } else if (arg == "--cluster-sim-latency-us" && i + 1 < argc) {
+      cluster_sim_latency_us_cli = std::stoi(argv[++i]);
+    } else if (arg == "--cluster-sim-mbps" && i + 1 < argc) {
+      cluster_sim_mbps_cli = std::stod(argv[++i]);
+    } else if (arg == "--cluster-serve" && i + 1 < argc) {
+      cluster_serve_cli = argv[++i];
+    } else if (arg == "--cluster-connect" && i + 1 < argc) {
+      cluster_connect_cli = argv[++i];
+    } else if (arg == "--cluster-token-dir" && i + 1 < argc) {
+      cluster_token_dir_cli = argv[++i];
+    } else if (arg == "--cluster-decode-tokens" && i + 1 < argc) {
+      cluster_decode_tokens_cli = argv[++i];
     } else if (arg == "--main-gpu" && i + 1 < argc) {
       gpu_id = std::stoi(argv[++i]);
       gpu_cli_given = true;
@@ -839,6 +901,22 @@ int ubatch_size_cli = -1;
     config.max_new_tokens = max_new_tokens;
   if (ubatch_size_cli > 0)
     config.prefill_batch_tokens = ubatch_size_cli;
+  if (cluster_split_layer_cli > 0)
+    config.cluster_split_layer = cluster_split_layer_cli;
+  if (!cluster_boundary_in_cli.empty()) config.cluster_boundary_in = cluster_boundary_in_cli;
+  if (!cluster_boundary_out_cli.empty()) config.cluster_boundary_out = cluster_boundary_out_cli;
+  if (!cluster_prompt_tokens_cli.empty()) config.cluster_prompt_tokens = cluster_prompt_tokens_cli;
+  if (!cluster_decode_tokens_cli.empty()) config.cluster_decode_tokens = cluster_decode_tokens_cli;
+  if (cluster_live_steps_cli > 0) config.cluster_live_steps = cluster_live_steps_cli;
+  if (!cluster_token_dir_cli.empty()) config.cluster_token_dir = cluster_token_dir_cli;
+  if (!cluster_serve_cli.empty()) config.cluster_serve = cluster_serve_cli;
+  if (cluster_sim_latency_us_cli >= 0) config.cluster_sim_latency_us = cluster_sim_latency_us_cli;
+  if (cluster_sim_mbps_cli >= 0) config.cluster_sim_mbps = cluster_sim_mbps_cli;
+  if (!cluster_connect_cli.empty()) config.cluster_connect = cluster_connect_cli;
+  if (cluster_layer_hi_cli > 0) {
+    config.cluster_layer_lo = cluster_layer_lo_cli;
+    config.cluster_layer_hi = cluster_layer_hi_cli;
+  }
   if (ignore_eos_cli)
     config.ignore_eos = true;
   if (threads_cli > 0)

@@ -478,6 +478,9 @@ public:
     bool qwen4exp_option_b_right_size_top_n = false;
     int qwen4exp_option_b_global_top_k = 0;
     int prefill_batch_tokens = 0; // EngineConfig::prefill_batch_tokens (0 = family default)
+    int cluster_split_layer = 0;  // EngineConfig::cluster_split_layer (0 = unsplit decode graph)
+    int cluster_layer_lo = 0;     // EngineConfig::cluster_layer_lo / _hi (hi 0 = whole model)
+    int cluster_layer_hi = 0;
     bool capture_prefill_usage = false; // derived from prefill_pin_file and freeze_usage_stats
     int omp_max_threads = 0; // EngineConfig::omp_max_threads; set by -t/--threads
   bool ignore_eos = false; // continue generation past EOS/stop tokens
@@ -2846,6 +2849,11 @@ public:
         for (size_t layer = 0; layer < requested.size(); ++layer) {
             if (!requested[layer] || layers_experts[layer].size() < (size_t)n_experts)
                 continue;
+            // Cluster range node: layers outside [cluster_layer_lo, cluster_layer_hi) belong to the other node and
+            // are never executed here, so they get no DDR arena (about 0.66 GiB each for Qwen 3.8 Flash).
+            if (cluster_layer_hi > 0 &&
+                ((int)layer < cluster_layer_lo || (int)layer >= cluster_layer_hi))
+                continue;
 
             size_t gb = 0, ub = 0, db = 0;
             const GGUFTensor *gM = nullptr, *uM = nullptr, *dM = nullptr;
@@ -3122,6 +3130,12 @@ public:
         }
         arena.ready = true;
         return true;
+    }
+
+    // True for a layer that belongs to the other node of a cluster layer range: this process never runs it, so it needs
+    // no DDR arena, no expert source and no placement.
+    bool cluster_layer_outside_range(int layer) const {
+        return cluster_layer_hi > 0 && (layer < cluster_layer_lo || layer >= cluster_layer_hi);
     }
 
     bool qwen_ram_vram_only_layer(int layer) const {
