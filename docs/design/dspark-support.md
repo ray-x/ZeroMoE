@@ -100,3 +100,90 @@ Consequences:
 - **Rope.** This draft declares YaRN scaling (factor 16, original context 65,536), unlike the BF16 draft's plain rope; the encoder's K rope (WP3) must use `rope_yarn_inplace` with the YaRN parameters and the DSV4 `attn_factor`/mscale convention of the target, not ext_factor 0. Confirm against llama.cpp `dflash.cpp` before WP3.
 - **Quality.** A Q2_K-expert / Q4_K-dense draft will be less accurate than the BF16 one; the acceptance study decides whether the smaller size costs more in acceptance length than it gains in speed.
 - **Performance so far.** There is no speculative loop yet, so neither draft has a speed number. The only measurable effect today is the load check and the target feature taps, which cost nothing (v107).
+
+## Offline acceptance study (2026-11-08) and the V4.1 reference
+
+Tool: `tools/dspark_study/` (torch port of the draft; `study.py` replays a recorded target feature dump from the engine's `--dspark-dump`, greedy; `variants.py` probes alignment variants). Reference for V4.1 drafts: **upstream llama.cpp (ggml-org master, `src/models/dflash.cpp` `graph_dsv41` and `src/models/deepseek41.cpp`)**. The pinned `8baabd53` predates V4.1 (it needs `output_hc_*` tensors the drafts lack and has no `hyper_connection.single_pass`), so do not use it for these drafts; fetch upstream with `GIT_SSL_CAINFO=/etc/ssl/certs/ca-certificates.crt git fetch https://github.com/ggml-org/llama.cpp master` (the environment points the CA variables at a macOS bundle). vllm has a second implementation: `/home/ray/vllm/vllm/models/deepseek_v4/nvidia/dspark.py` (non-causal block via top-k indices), heads in `vllm/model_executor/models/qwen3_dspark.py`, recipe `recipes/models/deepseek-ai/DeepSeek-V4.1-Flash.yaml` (5 tokens per round, probabilistic draft sampling, block rejection sampling, adaptive verification).
+
+Semantics of a V4.1 draft (selected by `dflash.hyper_connection.single_pass`; `dflash.dsv41_semantics` is informational):
+- single-pass mHC: each stage computes its mixes from the current streams; the attention input uses the previous stage's FFN pre-gate (stage 0: copy 0 of the streams), the FFN input uses the attention gate, the final collapse uses the last FFN gate; no `hc_head`.
+- **no per-head q RMS norm** (the V4 attention has one; applying it to a V4.1 draft was the bug behind the first, wrong "poor drafts" finding).
+- ratio-0 layers use plain rope at theta 10000 even though the Lucebox GGUF declares YaRN keys (YaRN applies only to compressed layers).
+- the whole block shares the sliding-window row of its first query (the anchor); block keys are all visible (non-causal).
+- the encoder is `fc` + norm, then per stage `wkv` + `kv_norm` + rope into the ring; taps are the layer *input* reduced by the mean over the 4 streams (`build_hc_mean`), matching ZeroMoE's taps.
+
+Measured (60 steps, record v108 dump, stride 6, ZeroMoE IQ1_M/IQ2_XXS V4.1 target features, greedy, block 5; `build_mtp_results/2026-11-08-dspark-record-v108/dspark_dump.bin`):
+
+| draft | mean accepted of 5 | tokens per verify step | per-position match | confidence >= 0.9 |
+|---|---|---|---|---|
+| before the fix (both) | 0.35-0.38 | 1.35-1.38 | 0.32/0.07/0.08/0.05/0.03 | none |
+| Lucebox Q2_K/Q4_K | 1.73 | 2.73 | 0.75/0.47/0.43/0.22/0.20 | 12% of steps at 94% |
+| BF16 | 1.82 | 2.82 | 0.75/0.48/0.47/0.28/0.25 | 14% of steps at 95% |
+
+The quantised Lucebox draft costs about 0.08 accepted tokens per step. One prompt, 60 steps: treat as indicative. These are draft-quality numbers, not engine speedups. Open decision for the speculation loop: the cost of a 5-token verify pass on the CPU-expert-bound target against 2.7 committed tokens per step, and whether to gate verification on the confidence head (vllm adaptive verification).
+
+## Verify-cost probe (v112, 2026-11-08): the existing S>1 path cannot be the verifier
+
+Run `build_mtp_results/2026-11-08-verify-cost-v112` (binary source 47ca981, config = v104, nine short chat requests, 4 generated tokens each; the first two attempts were stopped by the memory guard during model load, the third ran). Engine `prefill_ms` for a short prompt (warm repeats): 9 tokens 823 ms, 12 tokens 990 ms, 23 tokens 1,360 ms, 44 tokens 1,815 ms, 89 tokens 2,390 ms, 170 tokens 2,970 ms, 332 tokens 4,036 ms (the first request of each size is 1.5-6 s slower: graph build). The cost is mostly fixed per pass (about 0.65 s at a handful of tokens, from per-layer expert staging and the CPU lane) and grows about 10 ms per extra token. Plain decode steps are about 77 ms (13 tok/s).
+
+Consequence: a 5-token verify through the prefill graph costs about 0.8-1.0 s, roughly 10-13 plain decode steps, against 2.7 tokens committed per step. Speculation through that path would be several times slower than plain decode. The verifier has to be a decode-graph pass with S = 5 (resident pins and the CPU lane for misses), not the prefill path.
+
+Back-of-envelope for that pass (not measured): decode routes miss about 4.8% of the time (22% of layer-steps see a miss, about 30 ms per token in the v63 profile). A 5-token block touches up to 30 routes per layer, so about 1.4 expected misses per layer instead of 0.3; at about 2.2 ms per CPU-lane expert that adds roughly 100 ms per step, putting an S = 5 step near 180 ms. At 2.73 committed tokens per step that is 1.17x plain decode before the draft's own cost (about 40 ms per round on a free GPU in the offline study at 0.04 s per step is not representative; the engine draft would need the pins it displaces). With confidence-gated verification (vllm adaptive verification; confidence >= 0.7 keeps about a third of the slots at 80% match) the verified block shrinks and the miss cost with it, but fewer tokens commit. Expected best case is therefore in the 10-25% range, not the 2.7x the acceptance table suggests, and it depends on a batched decode pass with state rollback that does not exist yet.
+
+## T(5)/T(1) from recorded routes (2026-11-08): speculation breaks even at best
+
+Method (`tools/dspark_study/verify_cost_model.py`): replay the 126 recorded decode steps of the v76 route log against a resident set of the 3,566 hottest (layer, expert) pairs of the decode usage file. That set reproduces the measured miss behaviour (4.5% of routes and 23% of layer-steps miss, against the measured 4.8% and 22%). CPU-lane work scales with distinct missed experts, so count them for a 5-token block against one token.
+
+Result: 10.9 missed experts per token (9.0 layers with a miss). Consecutive tokens miss different experts: deduplication inside a block saves only 1-2%, so a block of 2/3/4/5/6 tokens has 1.96/2.88/3.81/4.75/5.68 times the misses of one token (27 of 40 layers see a miss at block 5, against 9 at one token).
+
+Model: T(1) = 77 ms = 59 ms base + 18 ms miss share (the v63 profile put misses at about 24% of a token). T(5) = 59 b + 18 r c, with r = 4.75, b the growth of the non-miss base for five tokens, c the per-expert multi-token cost:
+
+| b | c | T(5) | T(5)/T(1) |
+|---|---|---|---|
+| 1.0 | 1.0 | 144 ms | 1.88 |
+| 1.3 | 1.0 | 162 ms | 2.11 |
+| 1.3 | 1.3 | 188 ms | 2.44 |
+| 1.6 | 1.3 | 205 ms | 2.67 |
+| 2.0 | 1.3 | 229 ms | 2.97 |
+
+Against 2.73 tokens committed per cycle (Lucebox, offline acceptance), and a draft round of about 40 ms (the torch study ran 0.04 s per step on a free 3090), a cycle costs 184-270 ms for 2.73 tokens: 10.1-14.8 tok/s against 13.0 plain, i.e. -22% to +14%, central estimate about 0%. Two things make it worse than this table: the draft needs about 4.9 GB (about 400 resident slots, which raises the miss rate from 4.5% to about 6.6% and the miss share by about 45%), and a rejection (about 85% of cycles at 1.73 mean accepted of 5) needs either per-token state snapshots or a replay pass of about T(2.7).
+
+Verdict: on this placement the verify pass is dominated by CPU-lane expert misses that do not deduplicate, the same shape as the Qwen4Exp CPU-resident recipe in `docs/design/mtp-graph-generic.md`. Do not build the S=5 decode graph and the speculation loop unless the miss rate falls first (more VRAM, or a hotter pin set) or the experts the draft needs fit without displacing pins. This is a model on recorded routes, not a measurement of an S=5 pass; the unknowns are b and c, and the open question of whether V4.1's cross-token HC carry (`hc_pending_pre_mix`, seeded e0 in prefill but carried between decode steps) allows a parallel S>1 decode pass to match sequential decode at all.
+
+## Confidence-scheduled verification, simulated (2026-11-08)
+
+The first estimate above verified a fixed block. DSpark's actual claim (paper, vllm "adaptive verification") is to verify only the leading drafts whose confidence clears a threshold. `tools/dspark_study/schedule_sim.py` combines `study.py --steps-out` (200 steps, stride 3, Lucebox draft: mean accepted prefix 1.97, 2.97 tokens per full cycle; per-position match 0.75/0.57/0.47/0.28/0.18; confidence >= 0.9 keeps 14% of slots at 96.5% match) with the route-replay miss ratios (1 / 1.96 / 2.88 / 3.81 / 4.75 / 5.68 for 1..6 tokens). A cycle verifies the anchor plus the leading drafts above the threshold and commits 1 + the accepted prefix within them; rollback is assumed free (per-token snapshots).
+
+Simulated decode rate (tok/s; plain decode 13.0; `th` = confidence threshold, th 0 = verify every draft):
+
+| scenario | th 0.0 | th 0.3 | th 0.5 | th 0.7 | th 0.9 |
+|---|---|---|---|---|---|
+| optimistic: base x1.0, per-expert cost x1.0, draft 25 ms, pins kept | 15.9 | 17.5 | **18.8** | 17.6 | 14.4 |
+| central: base x1.3, x1.0, draft 40 ms, pins kept | 13.5 | 14.6 | **15.4** | 14.5 | 12.0 |
+| central, pins lost (draft's 4.9 GB displaces ~400 slots: misses x1.45) | 11.2 | 12.3 | **13.4** | 12.9 | 11.0 |
+| pessimistic: base x1.6, x1.3, draft 60 ms, pins lost | 8.5 | 9.4 | **10.3** | 10.1 | 8.9 |
+
+So scheduling is worth +2 to +5 tok/s over verifying everything, and the best threshold is about 0.5. Against plain decode the range is -21% to +45%, central +18% if the draft's weights cost no pins and +3% if they do. The 57-85% production numbers (vs MTP-1, experts resident in HBM, shared across many users) correspond to a verify cost that is nearly flat in the block size; on this placement it is not, which is why the optimistic row is the only one near them. The three assumptions that decide the outcome and are not measured: the S=k+1 decode pass cost (b, c), the engine draft round time (the 40 ms is eager torch on a free 3090), and whether the draft can live somewhere that does not take target pins.
+
+## v113 bench: the existing multi-token path is the wrong proxy (2026-11-08)
+
+Experiment (temporary `ZEROMOE_DSV41_PREFILL_NO_STAGE=1`, reverted): run `zeromoe bench --bench-random-pp 8/16/32 --bench-random-tg 64` with prefill staging disabled, so every expert that is not VRAM-resident goes to the batched CPU lane, to get decode-like placement for a multi-token pass. The run needed `systemd-run --user --scope -p MemorySwapMax=0` to survive model preload on this host (`vm.swappiness` is 150; the three earlier launches were stopped by the memory guard).
+
+Result: pp8 passes took 6,029 ms (first, graph build), 2,569, 2,976 and 2,785 ms for 8 tokens, against about 0.8 s for the same size with normal staging (v112) and 77 ms for a plain decode step. The pp16 request then crashed with `GGML_ASSERT(ids_to_sorted_host.size() == size_t(ne_get_rows))` in `ggml-cuda.cu:2183` (the masked-route `MUL_MAT_ID` path under heavy CPU-lane masking); the memory-guard stop that followed was the crash's aftermath.
+
+Conclusion: the "prefill-batched" CPU lane dequantises whole experts to float before a dense dot, which costs far more per expert than the decode lane's grouped quantised dot, so this path says nothing about how a decode-style S = k+1 pass scales. T(k+1)/T(1) can only be measured on a real S>1 decode pass (decode-mode CPU lane extended to several tokens, with the per-(token, expert) dot cost scaling with token count whether or not experts repeat). The route-replay model (`verify_cost_model.py`, `schedule_sim.py`) therefore remains the only estimate: simulated decode change -21% to +45%, central +3% to +18%. Building the measurement means building most of the verifier; decide on that cost/benefit before starting it.
+
+## Correction: measured CPU-lane share of a decode step (v109 decode log, 2026-11-08)
+
+Summing the `[DSV41-CACHE-MOE-CPU] mode=decode` lines of the 63 decoded tokens of request 2 (v109, 83.6 ms warm mean under nsys): the exposed CPU-lane merge wait is **11.1 ms per token** (p50 9.4, max 43), the CPU worker time 15.8 ms, `route_ms` 3.5 ms, `upload_ms` 1.0 ms; 11.7 cold experts per token (the route replay predicts 10.9, within 7%) on 9.1 layers per token. The earlier cost model assumed an 18 ms miss share from the old v63 profile; the measured share is 11.1 ms (14% of a step). The rest of a step (about 66 ms) is the GPU graph, which is latency-bound (3090 kernels busy about 21% in decode; 281 splits per token), so its growth for a 5-token pass (`b`) is probably near 1.0-1.3, not 1.6-2.0.
+
+Rerun of `schedule_sim.py` with the measured share (tok/s, plain 13.0, Lucebox draft, 200 steps; threshold 0.5 column is the best):
+
+| scenario | th 0.0 | th 0.3 | th 0.5 | th 0.7 | th 0.9 |
+|---|---|---|---|---|---|
+| optimistic (b 1.0, c 1.0, draft 25 ms, pins kept) | 19.3 | 20.5 | **21.1** | 19.0 | 15.0 |
+| central (b 1.3, c 1.0, draft 40 ms, pins kept) | 15.7 | 16.5 | **16.7** | 15.3 | 12.3 |
+| central, pins lost (misses x1.45) | 13.7 | 14.6 | **15.2** | 14.1 | 11.6 |
+| pessimistic (b 1.6, c 1.3, draft 60 ms, pins lost) | 10.4 | 11.2 | **11.6** | 11.1 | 9.4 |
+
+So the central estimate is now +17% (pins lost) to +28% (pins kept) over plain decode, the range -11% to +62%. The earlier "central about 0% to +18%" used the stale miss share. The result still depends on three unmeasured inputs (the S = k+1 pass cost on the GPU graph, the engine draft round time, and where the draft's 4.9 GB lives); the new information is that the CPU lane is a smaller part of the step than assumed, which favours speculation.
