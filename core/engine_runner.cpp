@@ -140,9 +140,12 @@ EngineRunner::resolve_cuda_moe_graph_policy(bool final_placement) {
     }
     const bool strict_graph_preflight =
         zeromoe::graphsettings::active_settings().diag.preflight_strict.value != 0;
-    if (model->graph_only() || strict_graph_preflight) {
-      const std::string policy = model->graph_only()
-          ? " is graph-only and cannot fall back"
+    const bool cluster_requires_graph = engine.cluster_layer_hi > 0 ||
+        engine.cluster_layer_lo != 0 || engine.cluster_split_layer > 0;
+    if (model->graph_only() || strict_graph_preflight || cluster_requires_graph) {
+      const std::string policy = cluster_requires_graph
+          ? " cluster execution requires a graph and cannot fall back"
+          : model->graph_only() ? " is graph-only and cannot fall back"
           : " strict graph preflight forbids layered fallback";
       return std::unexpected(
           std::string(model->name()) + policy +

@@ -1458,6 +1458,7 @@ class DeepseekV41GraphModel final
   bool uses_native_moe_cache() const override { return true; }
 
   bool enabled(const StreamingEngine &e, ModelGraphPhase phase) const override {
+    if (e.cluster_layer_hi > 0 && phase == ModelGraphPhase::Prefill) return false;
     if (phase == ModelGraphPhase::Decode &&
         e.cuda_moe_graph_memory_plan == "insufficient")
       return false;

@@ -72,6 +72,8 @@ std::unique_ptr<DecodeGraph> decode;
 // Split-mode graphs (docs/design/cluster-pipeline.md): one per layer range, built next to each other in one engine.
 std::vector<std::unique_ptr<DecodeGraph>> range_graphs;
 DecodeGraph *find_range_graph(const StreamingEngine *e, int lo, int hi) {
+  if (decode && decode->engine == e && decode->layer_lo == lo && decode->layer_hi == hi)
+    return decode.get();
   for (auto &gp : range_graphs)
     if (gp && gp->engine == e && gp->layer_lo == lo && gp->layer_hi == hi) return gp.get();
   return nullptr;

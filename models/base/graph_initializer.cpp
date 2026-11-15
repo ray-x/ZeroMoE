@@ -1446,8 +1446,12 @@ if (fam == ModelFamily::Qwen4Exp) {
     }
   }
 
-  if (fam == ModelFamily::DeepSeek_V41 && engine.cluster_layer_lo > 0 && engine.cluster_layer_hi == 0)
-    engine.cluster_layer_hi = c.n_layers;
+  const bool cluster_range = engine.cluster_layer_lo != 0 || engine.cluster_layer_hi > 0;
+  if (cluster_range && fam != ModelFamily::Qwen4Exp && fam != ModelFamily::DeepSeek_V41) {
+    LOG_ERROR("[CLUSTER-RANGE] Unsupported: only qwen4exp and deepseek41 have range adapters\n");
+    return false;
+  }
+  if (cluster_range && engine.cluster_layer_hi == 0) engine.cluster_layer_hi = c.n_layers;
   if (fam == ModelFamily::DeepSeek_V41 && engine.cluster_layer_hi > 0) {
     const auto error = dsv41_layer_range_error(c.n_layers, engine.cluster_layer_lo,
         engine.cluster_layer_hi, c.dsv4_compress_ratios,
