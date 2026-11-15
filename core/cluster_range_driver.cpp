@@ -89,6 +89,7 @@ bool write_token(const fs::path &path0, int tok, std::string &err) {
 std::expected<void, std::string> EngineRunner::run_range_driver() {
   const auto &c = engine.model_file.architecture_config;
   const int D = c.hidden, HC = c.hc_mult, V = c.vocab, NL = c.n_layers;
+  const bool dsv41 = engine.family_ops.family == ModelFamily::DeepSeek_V41;
   const int lo = config.cluster_layer_lo;
   const int hi = config.cluster_layer_hi > 0 ? config.cluster_layer_hi : NL;
   const bool first = lo == 0, last = hi == NL;
@@ -140,6 +141,13 @@ std::expected<void, std::string> EngineRunner::run_range_driver() {
       if (live > 0 && !wait_for_file(in_dir / ("b_" + tag + ".f32"), err)) return std::unexpected("range driver: " + err);
       if (!read_f32(in_dir / ("b_" + tag + ".f32"), stream_floats, in, err)) return std::unexpected("range driver: " + err);
       engine.hc_stream_buf = std::move(in);
+      if (dsv41) {
+        std::vector<float> carry;
+        const auto path = in_dir / ("carry_" + tag + ".f32");
+        if (live > 0 && !wait_for_file(path, err)) return std::unexpected("range driver: " + err);
+        if (!read_f32(path, HC, carry, err)) return std::unexpected("range driver: " + err);
+        engine.hc_pending_pre_mix = std::move(carry);
+      }
       io_ms += ms_since(t_io);
     }
     if (last) {
@@ -175,6 +183,9 @@ std::expected<void, std::string> EngineRunner::run_range_driver() {
       const auto t_io = Clock::now();
       if (!write_f32(out_dir / ("b_" + tag + ".f32"), engine.hc_stream_data(), stream_floats, err))
         return std::unexpected("range driver: " + err);
+      if (dsv41 && !write_f32(out_dir / ("carry_" + tag + ".f32"),
+          engine.hc_pending_pre_mix.data(), HC, err))
+        return std::unexpected("range driver: " + err);
       io_ms += ms_since(t_io);
     }
     times.push_back({tag, compute_ms, io_ms});
@@ -184,14 +195,14 @@ std::expected<void, std::string> EngineRunner::run_range_driver() {
   };
 
   const int n = static_cast<int>(prompt.size());
-  const int chunk = engine.prefill_batch_tokens > 0 ? engine.prefill_batch_tokens : n;
+  const int chunk = dsv41 ? 1 : (engine.prefill_batch_tokens > 0 ? engine.prefill_batch_tokens : n);
   int chunk_index = 0;
-  if (live > 0 && chunk < n) return std::unexpected("range driver: live mode needs an unchunked prefill (prefill_batch_tokens >= prompt length)");
+  if (live > 0 && !dsv41 && chunk < n) return std::unexpected("range driver: live mode needs an unchunked prefill (prefill_batch_tokens >= prompt length)");
   for (int pos = 0; pos < n; pos += chunk, ++chunk_index) {
     const int S = std::min(chunk, n - pos);
-    if (S < 2) return std::unexpected("range driver: a prefill chunk of " + std::to_string(S) + " token(s); pick a batch size that leaves 2 or more");
+    if (!dsv41 && S < 2) return std::unexpected("range driver: a prefill chunk of " + std::to_string(S) + " token(s); pick a batch size that leaves 2 or more");
     char tag[32];
-    if (chunk >= n) std::snprintf(tag, sizeof(tag), "prefill");
+    if (pos + S == n) std::snprintf(tag, sizeof(tag), "prefill");
     else std::snprintf(tag, sizeof(tag), "prefill_c%03d", chunk_index);
     if (auto r = step(tag, prompt.data() + pos, S, pos); !r) return r;
   }

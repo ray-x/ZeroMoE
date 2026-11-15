@@ -25,6 +25,7 @@ std::expected<void, std::string> EngineRunner::validate_expert_placement() {
       dst += count * bytes;
   };
   for (int layer = 0; layer < cache_layers; ++layer) {
+    if (engine.cluster_layer_outside_range(layer)) continue;
     const size_t bytes = engine.compute_expert_slab_bytes(layer);
     if (bytes == 0)
       continue;

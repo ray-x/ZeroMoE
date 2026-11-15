@@ -593,3 +593,46 @@ Implemented for the Qwen 3.8 (qwen4exp) graph; DeepSeek V4.1 is not run yet.
 | 40 tok/s target | Parity with single-node full-fit minus hop cost | Single-node baseline is 1.8-3.2 tok/s; the benefit is memory, not speed. |
 | No handshake, rollback, timeouts | Specified in section 5 | Needed for speculation and for failing loudly. |
 | Hardcoded split at 24 | `cluster.split_layer`, Engram-aware | Balance by measured cost. |
+
+
+## Two-host DeepSeek verification, 2026-11-16 (in progress)
+
+Source baseline: ZeroMoE `fb93c91`; llama.cpp reference
+`8baabd53b77d1c48c6ef8d3b620436292f3f6231`,
+`src/models/deepseek4.cpp`. This upstream checkout has no separate
+DeepSeek-V4.1 implementation; exact V4.1 oracle parity remains an open gate.
+The existing `general.architecture=deepseek41` path resolves through
+`detect_model_family`, `resolve_family_ops`, and `full_graph_model` to
+`DeepseekV41GraphModel`. The adapter validates 40 layers, hidden 5120,
+384 experts, top-6, four HC streams, one shared expert, and Engram topology.
+This change preserves each block's existing tensor/op sequence, quantization,
+norms, epsilon, scaling, activation and residual order. Range inputs/outputs
+are the existing `DsvRangeIO` boundaries: F32 `[4,5120]` residual streams
+and F32 `[4]` preceding FFN pre-gate. Only the last range owns collapse/head.
+Compressed KV/indexer and Engram history remain on the owning host; every
+prompt token and decode token must visit both ranges in order.
+
+Verified header SHA-256 on both hosts:
+`f356f198561f56df36f7ab92d7238a926646d76de992c34f15bcb939a5f529b9`.
+GGUF KV sources are `[2,8,14,20]`; indexer sources are
+`[2,8,14,20,24,28,32,36]`. Layers 2..19 use ratio 2, 20..39 ratio 1.
+Initial ranges are `[0,20)` and `[20,40)`. Cuts crossing a source dependency
+must be rejected as Unsupported before graph allocation. The first bring-up
+uses the existing single-token graph for prompt ingestion; it makes no
+batched-prefill performance claim and does not revive the rejected verifier.
+
+Local host ray-arch: 128 GiB RAM, RTX 3090 + RTX 5060 Ti. Peer
+`ray@cachy-2080.local`, transport `10.0.0.2`, source `/home/ray/ZeroMoE`:
+128 GiB RAM, Xeon W-2255 (10 cores/20 threads), RTX 3090 + RTX 2080 Ti.
+Peer model root: `/home/ray/models/DeepSeek-V4.1-Flash-1017-GSQ-RCO`.
+The initial reference profile is the existing DeepSeek full-residency
+profile, adjusted for each owned range and measured hardware; Qwen settings
+are not the DeepSeek comparison reference. No absolute speed target was set.
+
+Real-link diagnostic, no latency shim: 1 GbE, MTU 1500, 200 iterations plus
+20 warm-up. 80 KiB median RTT 1.597 ms, one-way bulk 115.3 MB/s (922 Mb/s).
+Raw artifacts: `build_mtp_results/2026-11-16-two-host-cluster-preflight/`.
+These are transport measurements, not model throughput or correctness
+acceptance. Required next gates are reproducible teacher-forced range traces,
+reference hidden/router parity, full-graph execution evidence on both nodes,
+and repeated matched performance measurements.

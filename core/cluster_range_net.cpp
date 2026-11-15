@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <sstream>
 
 namespace {
 
@@ -30,6 +31,31 @@ using Clock = std::chrono::steady_clock;
 std::string arch_name(const StreamingEngine &e) {
   const auto it = e.model_file.kv_string.find("general.architecture");
   return it != e.model_file.kv_string.end() ? it->second : std::string();
+}
+
+// Inventory identity is independent of mount paths. Preflight must also verify
+// the GGUF header/content hashes; this does not claim a hash of every weight byte.
+std::string model_inventory_id(const StreamingEngine &e) {
+  uint64_t h = 14695981039346656037ull;
+  auto add = [&](const std::string &v) {
+    for (unsigned char c : v) { h ^= c; h *= 1099511628211ull; }
+    h ^= 0xff; h *= 1099511628211ull;
+  };
+  auto file = [&](const GGUFFile &f) {
+    std::vector<std::string> names;
+    for (const auto &[name, tensor] : f.tensors) names.push_back(name);
+    std::sort(names.begin(), names.end());
+    for (const auto &name : names) {
+      const auto &t = f.tensors.at(name);
+      add(name); add(std::to_string(static_cast<unsigned>(t.type)));
+      add(std::to_string(t.size_bytes));
+      for (auto n : t.shape) add(std::to_string(n));
+    }
+  };
+  add(arch_name(e)); file(e.model_file);
+  if (e.has_engram_model) file(e.engram_model_file);
+  std::ostringstream out; out << "inventory-v1-" << std::hex << h;
+  return out.str();
 }
 
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
@@ -64,6 +90,7 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
   const auto &c = engine.model_file.architecture_config;
   const int D = c.hidden, HC = c.hc_mult, V = c.vocab, NL = c.n_layers;
   const int lo = config.cluster_layer_lo, hi = config.cluster_layer_hi > 0 ? config.cluster_layer_hi : NL;
+  const bool dsv41 = arch_name(engine) == "deepseek41";
   if (HC <= 1) return std::unexpected("net worker: needs a hyper-connection model (qwen4exp)");
   if (lo <= 0 || hi != NL) return std::unexpected("net worker: the worker owns the tail range [K, N) with K > 0");
   std::string host, err;
@@ -89,8 +116,8 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
 
   HelloInfo mine;
   mine.role = NodeRole::Worker;
-  mine.build_id = "range-net-1";
-  mine.model_id = config.model_path;
+  mine.build_id = "range-net-2:" ZEROMOE_GIT_COMMIT;
+  mine.model_id = model_inventory_id(engine);
   mine.architecture = arch_name(engine);
   mine.n_layers = static_cast<std::uint32_t>(NL);
   mine.split_layer = static_cast<std::uint32_t>(lo);
@@ -111,8 +138,20 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
       e = "boundary is " + std::to_string(sv.boundary_bytes) + " bytes, expected " + std::to_string(floats * sizeof(float));
       return StepOutcome::Failed;
     }
+    if ((dsv41 && (S != 1 || sv.carry_bytes != static_cast<size_t>(HC) * sizeof(float))) ||
+        (!dsv41 && sv.carry_bytes != 0)) {
+      e = "unexpected token batch or HC carry size for the selected graph adapter";
+      return StepOutcome::Failed;
+    }
+    for (auto id : sv.token_ids) if (id < 0 || id >= V) {
+      e = "token id outside the model vocabulary"; return StepOutcome::Failed;
+    }
     const auto t0 = Clock::now();
     engine.hc_stream_buf.resize(floats);
+    if (dsv41) {
+      engine.hc_pending_pre_mix.resize(HC);
+      std::memcpy(engine.hc_pending_pre_mix.data(), sv.carry, sv.carry_bytes);
+    }
     std::memcpy(engine.hc_stream_data(), sv.boundary, sv.boundary_bytes);
     std::vector<int> ids(sv.token_ids.begin(), sv.token_ids.end());
     std::vector<float> hidden(static_cast<size_t>(S) * D, 0.0f);
@@ -129,10 +168,23 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
     if (!engine.qwen4exp_full_graph_failure.empty()) { e = "graph failed: " + engine.qwen4exp_full_graph_failure; return StepOutcome::Failed; }
     if (!engine.qwen4exp_full_graph_logits_ready) { e = "the graph produced no logits"; return StepOutcome::Failed; }
     engine.qwen4exp_full_graph_logits_ready = false;
+    if (!config.cluster_boundary_out.empty()) {
+      std::error_code ec;
+      fs::create_directories(config.cluster_boundary_out, ec);
+      std::ofstream dump(fs::path(config.cluster_boundary_out) /
+                         ("logits_pos" + std::to_string(sv.pos_base) + ".f32"),
+                         std::ios::binary);
+      dump.write(reinterpret_cast<const char *>(logits.data()), logits.size() * sizeof(float));
+      if (!dump) { e = "cannot write worker logits"; return StepOutcome::Failed; }
+    }
     r.mode = ResultMode::Argmax;
     r.n_tokens = 1;
     r.k = 1;
     r.ids = {static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin())};
+    if (dsv41) {
+      r.carry.resize(static_cast<size_t>(HC) * sizeof(float));
+      std::memcpy(r.carry.data(), engine.hc_pending_pre_mix.data(), r.carry.size());
+    }
     r.us_compute = static_cast<std::uint32_t>(ms_since(t0) * 1000.0);
     LOG_INFO("[NET-WORKER-TIME] pos=%u tokens=%d total_ms=%.3f layers_forward_ms=%.3f other_ms=%.3f\n", sv.pos_base, S,
              ms_since(t0), fwd_ms, ms_since(t0) - fwd_ms);
@@ -150,13 +202,27 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
   const int D = c.hidden, HC = c.hc_mult, NL = c.n_layers;
   const int lo = config.cluster_layer_lo, hi = config.cluster_layer_hi > 0 ? config.cluster_layer_hi : NL;
   const int live = config.cluster_live_steps;
+  const bool dsv41 = arch_name(engine) == "deepseek41";
   if (HC <= 1) return std::unexpected("net master: needs a hyper-connection model (qwen4exp)");
   if (lo != 0 || hi >= NL) return std::unexpected("net master: the master owns the head range [0, K) with K < N");
   if (live <= 0) return std::unexpected("net master: --cluster-live-steps N is required");
   std::vector<int> prompt;
   std::string err;
   if (!read_token_file(config.cluster_prompt_tokens, prompt, err)) return std::unexpected("net master: " + err);
+  for (int id : prompt) if (id < 0 || id >= c.vocab)
+    return std::unexpected("net master: prompt token outside the model vocabulary");
+  if (prompt.size() + static_cast<size_t>(live) > static_cast<size_t>(config.context_size))
+    return std::unexpected("net master: prompt and decode exceed context");
   if (prompt.size() < 2) return std::unexpected("net master: the prompt needs at least 2 tokens");
+  std::vector<int> forced;
+  if (!config.cluster_decode_tokens.empty()) {
+    if (!read_token_file(config.cluster_decode_tokens, forced, err))
+      return std::unexpected("net master: " + err);
+    if (forced.size() < static_cast<size_t>(live))
+      return std::unexpected("net master: not enough teacher-forced decode tokens");
+    for (int id : forced) if (id < 0 || id >= c.vocab)
+      return std::unexpected("net master: decode token outside the model vocabulary");
+  }
   std::string host;
   std::uint16_t port = 0;
   if (!parse_endpoint(config.cluster_connect, host, port)) return std::unexpected("net master: bad --cluster-connect " + config.cluster_connect);
@@ -176,8 +242,8 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
   }
   HelloInfo mine;
   mine.role = NodeRole::Master;
-  mine.build_id = "range-net-1";
-  mine.model_id = config.model_path;
+  mine.build_id = "range-net-2:" ZEROMOE_GIT_COMMIT;
+  mine.model_id = model_inventory_id(engine);
   mine.architecture = arch_name(engine);
   mine.n_layers = static_cast<std::uint32_t>(NL);
   mine.split_layer = static_cast<std::uint32_t>(hi);
@@ -217,11 +283,20 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
     ResultPayload out;
     std::string why;
     const auto t_rtt = Clock::now();
-    const Status st = ms.step(is_prefill, tok.data(), static_cast<std::uint32_t>(S), engine.hc_stream_data(), bytes, nullptr, 0, out, &why);
+    const void *carry = dsv41 ? engine.hc_pending_pre_mix.data() : nullptr;
+    const size_t carry_bytes = dsv41 ? static_cast<size_t>(HC) * sizeof(float) : 0;
+    const Status st = ms.step(is_prefill, tok.data(), static_cast<std::uint32_t>(S),
+                              engine.hc_stream_data(), bytes, carry, carry_bytes, out, &why);
     const double rtt_ms = ms_since(t_rtt);
     if (st != Status::Ok) return std::unexpected(std::string("step: ") + status_name(st) + " " + why);
     if (out.ids.empty()) return std::unexpected("empty result");
-    if (is_prefill) prefill_total_ms = compute_ms + rtt_ms;
+    if (dsv41) {
+      if (out.carry.size() != static_cast<size_t>(HC) * sizeof(float))
+        return std::unexpected("worker returned an invalid HC carry");
+      engine.hc_pending_pre_mix.resize(HC);
+      std::memcpy(engine.hc_pending_pre_mix.data(), out.carry.data(), out.carry.size());
+    } else if (!out.carry.empty()) return std::unexpected("unexpected worker HC carry");
+    if (is_prefill) prefill_total_ms += compute_ms + rtt_ms;
     else times.push_back({compute_ms, rtt_ms, out.us_compute / 1000.0});
     LOG_INFO("[NET-TIME] %s tokens=%d pos=%d a_compute_ms=%.3f rtt_ms=%.3f b_compute_ms=%.3f bytes=%zu\n",
              is_prefill ? "prefill" : "decode", S, pos, compute_ms, rtt_ms, out.us_compute / 1000.0, bytes);
@@ -229,12 +304,20 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
   };
 
   const int n = static_cast<int>(prompt.size());
-  auto first = step(true, prompt.data(), n, 0);
+  // The DeepSeek range is the production S=1 graph. Ingest each prompt token
+  // on both hosts so their local Engram and compressed-attention histories agree.
+  std::expected<int, std::string> first = std::unexpected("no prompt processed");
+  if (dsv41) {
+    for (int pos = 0; pos < n; ++pos) {
+      first = step(true, &prompt[pos], 1, pos);
+      if (!first) break;
+    }
+  } else first = step(true, prompt.data(), n, 0);
   if (!first) return std::unexpected("net master: prefill: " + first.error());
   generated.push_back(*first);
   const auto t_dec = Clock::now();
   for (int i = 0; i < live; ++i) {
-    int tok = generated.back();
+    int tok = forced.empty() ? generated.back() : forced[static_cast<size_t>(i)];
     auto next = step(false, &tok, 1, n + i);
     if (!next) return std::unexpected("net master: decode " + std::to_string(i) + ": " + next.error());
     generated.push_back(*next);

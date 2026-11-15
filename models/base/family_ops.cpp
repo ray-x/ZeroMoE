@@ -217,6 +217,7 @@ static void alloc_dsv4_swa_cache(StreamingEngine &engine,
   int qh = c.qk_nope + c.qk_rope;
   size_t kv_bytes = (size_t)window * qh * sizeof(float);
   for (int i = 0; i < c.n_layers; ++i) {
+    if (engine.cluster_layer_outside_range(i)) continue;
     if (!alloc_zeroed_host(engine, &engine.KVc[i], kv_bytes, "DeepSeek-V4 SWA KV"))
       return;
   }
@@ -319,7 +320,7 @@ static void alloc_dsv41_swa_cache(StreamingEngine &engine,
     const int index_source = source_for(c.dsv41_index_source_layers, l, ratio, c);
     engine.dsv41_kv_source_for_layer[(size_t)l] = kv_source;
     engine.dsv41_index_source_for_layer[(size_t)l] = index_source;
-    if (kv_source == l) {
+    if (kv_source == l && !engine.cluster_layer_outside_range(l)) {
       const size_t cap = (size_t)dsv4_compressed_cache_capacity(max_ctx, ratio);
       compressed_bytes += cap * (size_t)qh * sizeof(float);
       // A KV source owns the index key cache even when a later layer owns
@@ -334,7 +335,8 @@ static void alloc_dsv41_swa_cache(StreamingEngine &engine,
     return;
   }
   for (int l = 0; l < c.n_layers; ++l) {
-    if (engine.dsv41_kv_source_for_layer[(size_t)l] != l) continue;
+    if (engine.cluster_layer_outside_range(l) ||
+        engine.dsv41_kv_source_for_layer[(size_t)l] != l) continue;
     const int ratio = (int)c.dsv4_compress_ratios[(size_t)l];
     const int index_dim = c.dsv4_indexer_key_length;
     engine.dsv41_compressed[(size_t)l].configure(ratio, qh, max_ctx, index_dim);
