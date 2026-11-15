@@ -1445,6 +1445,13 @@ if (fam == ModelFamily::Qwen4Exp) {
     }
   }
 
+  // Distributed ranges are an adapter capability, not a property of HC models.
+  // DeepSeek's two-host adapter is still on its verification branch.
+  if ((engine.cluster_layer_lo != 0 || engine.cluster_layer_hi > 0) &&
+      fam != ModelFamily::Qwen4Exp) {
+    LOG_ERROR("[CLUSTER-RANGE] Unsupported: this build only registers qwen4exp layer ranges\n");
+    return false;
+  }
   engine.family_ops = resolve_family_ops(fam, c);
   c.cache_shape = engine.family_ops.cache_shape;
 
