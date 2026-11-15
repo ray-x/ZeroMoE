@@ -51,6 +51,7 @@ struct MoePipelineContext {
   std::vector<int32_t> gpu_route_ids_ks;
   std::vector<float> gpu_route_weights_ks;
   bool batched_handled = false;
+  int pos_base = 0; // actual position for graph routing diagnostics
 };
 
 namespace moe_pipeline_internal {

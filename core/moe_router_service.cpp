@@ -1257,12 +1257,12 @@ if (moe_ggml_gpu_router() && qwen_prefill_gpu_router &&
         }
       }
       if (engine.family_ops.family == ModelFamily::DeepSeek_V41 &&
-          dsv41_trace::enabled(layer_idx, 0)) {
+          dsv41_trace::enabled(layer_idx, context.pos_base)) {
         const size_t count = (size_t)S * n_experts;
         const float *all_probs = scratch.router_logits.data();
         const float *last_probs = all_probs +
                                   (size_t)(S - 1) * n_experts;
-        dsv41_trace::save("router-probs", layer_idx, 0,
+        dsv41_trace::save("router-probs", layer_idx, context.pos_base,
                           last_probs, (size_t)n_experts);
         std::vector<float> selection_scores(count);
         for (int s = 0; s < S; ++s)
@@ -1270,12 +1270,12 @@ if (moe_ggml_gpu_router() && qwen_prefill_gpu_router &&
             selection_scores[(size_t)s * n_experts + e] =
                 all_probs[(size_t)s * n_experts + e] +
                 (bias_row ? bias_row[e] : 0.0f);
-        dsv41_trace::save("router-select-scores", layer_idx, 0,
+        dsv41_trace::save("router-select-scores", layer_idx, context.pos_base,
                           selection_scores.data() + (size_t)(S - 1) * n_experts,
                           (size_t)n_experts);
         if (S > 1) {
-          dsv41_trace::save("router-probs-seq", layer_idx, 0, all_probs, count);
-          dsv41_trace::save("router-select-scores-seq", layer_idx, 0,
+          dsv41_trace::save("router-probs-seq", layer_idx, context.pos_base, all_probs, count);
+          dsv41_trace::save("router-select-scores-seq", layer_idx, context.pos_base,
                             selection_scores.data(), count);
         }
       }

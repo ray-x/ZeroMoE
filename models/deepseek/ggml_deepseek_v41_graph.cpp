@@ -757,6 +757,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       static_cast<const float *>(src->data), g.S, scratch->moe_out.data(), *scratch,
       site.tokens, e.model_file.architecture_config, g.D, c.topk, c.n_experts,
       c.moe_inter, 0.0f, 0.0f};
+  context.pos_base = site.decode_pos ? *site.decode_pos : 0;
   if (MoeRouterService::route(context))
     throw std::runtime_error("Unexpected integrated router in DeepSeek cache graph");
   const int trace_pos = site.decode_pos ? *site.decode_pos : 0;
