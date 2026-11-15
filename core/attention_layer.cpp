@@ -4203,7 +4203,7 @@ static void dsv41_attention_impl(StreamingEngine &engine, int layer_idx,
             // layer's d_ha_out for the grouped output projection.
             float cos_t[kRopeTableMaxDim / 2];
             float sin_t[kRopeTableMaxDim / 2];
-            rope_yarn_table(cos_t, sin_t, rope, pos, rope_theta_v41,
+            rope_yarn_inverse_table(cos_t, sin_t, rope, pos, rope_theta_v41,
                             c.rope_ext_factor, c.rope_freq_scale,
                             c.rope_attn_factor, c.rope_yarn_log_mul,
                             c.rope_n_ctx_orig, true);
@@ -4273,11 +4273,19 @@ static void dsv41_attention_impl(StreamingEngine &engine, int layer_idx,
   }
   g_diag_dsv41_perhead_ms += std::chrono::duration<double, std::milli>(
       std::chrono::high_resolution_clock::now() - _dsv41_t6).count();
+  const bool trace_device_context = ctx_on_device && dsv41_trace::enabled(layer_idx, pos_base);
+  if (trace_device_context) {
+    // Observe the production device result without changing its execution path.
+    const auto *device_context = engine.gpu->dsv41_context_device(layer_idx);
+    if (!device_context || cudaMemcpy(contexts.data(), device_context,
+          contexts.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
+      throw std::runtime_error("DeepSeek device-context trace readback failed");
+  }
   dsv41_trace::save("attn-ctx", layer_idx, pos_base,
                     contexts.data() + (size_t)(S - 1) * H * qh,
                     (size_t)H * qh);
   if (context_only) {
-    if (!ctx_on_device)
+    if (!ctx_on_device || trace_device_context)
       std::memcpy(out_context, contexts.data(), contexts.size() * sizeof(float));
     return;
   }

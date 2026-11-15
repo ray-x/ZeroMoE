@@ -369,7 +369,7 @@ void compressed_context_node(ggml_tensor *dst, int ith, int, void *ud) {
   auto *in = static_cast<const float *>(norm_ql->data);
   const auto t0 = std::chrono::steady_clock::now();
   bool device_outproj_ok = false;
-  if (e.gpu && !dsv41_trace::enabled(s.layer, g.pos)) {
+  if (e.gpu) {
     const std::string op = "blk." + std::to_string(s.layer) + ".";
     auto wa_it = g.weights.find(op + "attn_output_a.weight");
     auto wb_it = g.weights.find(op + "attn_output_b.weight");
