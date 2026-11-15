@@ -4197,7 +4197,8 @@ static void dsv41_attention_impl(StreamingEngine &engine, int layer_idx,
           max_block = std::max(max_block, b);
         }
         if (valid && engine.KVc[(size_t)layer_idx]) {
-          if (device_context) {
+          if (device_context && rope > 0 && rope <= kRopeTableMaxDim &&
+              rope % 2 == 0) {
             // Host-computed table, device rotation: the context stays in the
             // layer's d_ha_out for the grouped output projection.
             float cos_t[kRopeTableMaxDim / 2];

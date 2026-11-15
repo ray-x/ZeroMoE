@@ -35,7 +35,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--draft", required=True)
     ap.add_argument("--dump", required=True)
-    ap.add_argument("--target-dir", default="/home/ray/vllm-workspace/DeepSeek-V41-Flash/GSQ-RCO-IQ2_XXS")
+    ap.add_argument("--target-dir", required=True)
     ap.add_argument("--stride", type=int, default=6)
     ap.add_argument("--max-steps", type=int, default=0)
     ap.add_argument("--no-markov", action="store_true")

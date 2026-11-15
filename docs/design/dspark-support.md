@@ -1,5 +1,14 @@
 # DSpark (DFlash) speculative-decoding draft for DeepSeek-V4.1 Flash: design and plan
 
+> Integration status (2026-11-16): historical design and study record. The
+> measured T(2), T(4), and T(6) passes all lost to plain decode even with a
+> free draft. The experimental batch executor, its runtime switches, and
+> batch-only kernels are excluded from master. Offline study tools remain
+> available for analysis; the estimates below are historical, not accepted
+> performance results. Single-token scheduler and device-context improvements
+> are retained without a new runtime flag.
+
+
 Status (2026-11-08): WP1 config parser and tensor-topology validator implemented and tested on the real file (`models/deepseek/dspark_config.hpp`, test `ZEROMOE_TEST_ONLY_DSPARK_CONFIG=1 build_dsv41_retry16/zeromoe_tests`); WP2 decode taps implemented (below); WP3-7 not started. Decision recorded: the draft runs on the GPU and the target's expert pins are shrunk by ~590 slots (~9 GB) to make room. File inspected:
 `~/vllm-workspace/DeepSeek-V41-Flash/dspark-DeepSeek-V4.1-Flash-1017-BF16.gguf` (8,506,281,280 bytes, GGUF v3, 78 tensors, 57 KV).
 Reference implementation: `~/Projects/llama.cpp` at the pinned commit `8baabd53`, `src/models/dflash.cpp`

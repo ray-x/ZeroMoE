@@ -455,6 +455,8 @@ void grouped_outproj_node(ggml_tensor *dst, int ith, int, void *ud) {
     g.layer_attention_ms[(size_t)s.layer][2] += ms_ab;
     return;
   }
+  if (e.gpu && e.gpu->dsv41_context_layer() == s.layer)
+    throw std::runtime_error("DeepSeek-V4.1 device-context output projection failed");
   // Fast path: grouped A and B in one device pass when both are resident
   // non-Q2_K quantized weights (no host round trip of the intermediate).
   if (wa_it->second && wa_it->second->data && e.gpu &&

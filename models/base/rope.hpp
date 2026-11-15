@@ -99,21 +99,70 @@ inline void rope_yarn_table(float* cos_out, float* sin_out, int dim, int pos,
     }
 }
 
-// INTERLEAVED pairing (2j, 2j+1) -- NOT (k, k+half).
 inline void rope_yarn_inplace(float* v, int dim, int pos, float theta_base,
                               float rope_ext_factor, float rope_freq_scale,
                               float rope_attn_factor, float rope_yarn_log_mul,
                               int rope_n_ctx_orig, bool dsv4_mscale = false) {
-    float cos_t[kRopeTableMaxDim / 2];
-    float sin_t[kRopeTableMaxDim / 2];
-    rope_yarn_table(cos_t, sin_t, dim, pos, theta_base, rope_ext_factor,
-                    rope_freq_scale, rope_attn_factor, rope_yarn_log_mul,
-                    rope_n_ctx_orig, dsv4_mscale);
     int half = dim / 2;
+    float theta_scale = std::pow(theta_base, -2.0f / (float)dim);
+
+    float rope_cache_mscale = rope_attn_factor;
+    float corr_start = 0.0f, corr_end = (float)(dim - 1);
+    if (rope_ext_factor != 0.0f) {
+        float factor = 1.0f / rope_freq_scale;
+        if (dsv4_mscale) {
+            rope_cache_mscale = rope_attn_factor / (1.0f + 0.1f * std::log(factor));
+        } else {
+            auto get_mscale = [](float s, float m) {
+                return s <= 1.0f ? 1.0f : (0.1f * m * std::log(s) + 1.0f);
+            };
+            float yarn_base = (rope_yarn_log_mul != 0.0f)
+                ? get_mscale(factor, 1.0f) / get_mscale(factor, rope_yarn_log_mul)
+                : get_mscale(factor, 1.0f);
+            float attn_factor_org = rope_attn_factor * yarn_base;
+            rope_cache_mscale = attn_factor_org / (1.0f + 0.1f * std::log(factor));
+        }
+
+        auto corr_dim = [&](float n_rot) {
+            return (float)dim * std::log((float)rope_n_ctx_orig / (n_rot * 2.0f * (float)M_PI))
+                 / (2.0f * std::log(theta_base));
+        };
+        corr_start = std::max(0.0f, std::floor(corr_dim(32.0f))); // beta_fast
+        corr_end   = std::min((float)(dim - 1), std::ceil(corr_dim(1.0f))); // beta_slow
+    }
+
+    float theta_extrap = (float)pos;
     for (int j = 0; j < half; ++j) {
+        float theta_interp = rope_freq_scale * theta_extrap;
+        float t = theta_interp;
+        float mscale = rope_cache_mscale;
+        if (rope_ext_factor != 0.0f) {
+            float y = ((float)j - corr_start) / std::max(0.001f, corr_end - corr_start);
+            float ramp = 1.0f - std::min(1.0f, std::max(0.0f, y));
+            float ramp_mix = ramp * rope_ext_factor;
+            t = theta_interp * (1.0f - ramp_mix) + theta_extrap * ramp_mix;
+            // V3's formula pre-divides rope_cache_mscale by this SAME term
+            // above (attn_factor_org / (1+0.1*log(factor))) specifically so
+            // this multiplication cancels it back out -- net effect
+            // attn_factor_org, by design (matches deepseek2.cpp). V4's
+            // dsv4_mscale branch computes its own COMPLETE final mscale
+            // above already (rope_attn_factor / (1+0.1*log(factor)) IS the
+            // documented formula, no further adjustment) -- applying this
+            // multiplication there too would cancel that division right
+            // back out, silently discarding the whole point of the
+            // dsv4_mscale branch. Skip it for V4.
+            if (!dsv4_mscale)
+                mscale *= 1.0f + 0.1f * std::log(1.0f / rope_freq_scale);
+        }
+        float cos_t = std::cos(t) * mscale;
+        float sin_t = std::sin(t) * mscale;
+
+        // INTERLEAVED pairing (2j, 2j+1) -- NOT (k, k+half).
         float a = v[2*j], b = v[2*j + 1];
-        v[2*j]       = a * cos_t[j] - b * sin_t[j];
-        v[2*j + 1]   = a * sin_t[j] + b * cos_t[j];
+        v[2*j]       = a * cos_t - b * sin_t;
+        v[2*j + 1]   = a * sin_t + b * cos_t;
+
+        theta_extrap *= theta_scale;
     }
 }
 

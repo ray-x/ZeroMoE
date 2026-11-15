@@ -1,5 +1,14 @@
 # DeepSeek V4.1: a multi-token verify pass for speculation (design, 2026-11-08)
 
+> Integration status (2026-11-16): historical design and study record. The
+> measured T(2), T(4), and T(6) passes all lost to plain decode even with a
+> free draft. The experimental batch executor, its runtime switches, and
+> batch-only kernels are excluded from master. Offline study tools remain
+> available for analysis; the estimates below are historical, not accepted
+> performance results. Single-token scheduler and device-context improvements
+> are retained without a new runtime flag.
+
+
 Goal: measure and then use `T(k+1)/T(1)` for a target pass over the anchor plus k drafted tokens, with decode-like expert placement. Context and estimates: `docs/design/dspark-support.md` (central simulated gain +17% to +28%; range -11% to +62%; unmeasured inputs: this pass cost, the engine draft round time, where the draft's weights live).
 
 ## What exists

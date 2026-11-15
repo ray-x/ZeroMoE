@@ -12,7 +12,6 @@ import sys
 import numpy as np
 import torch
 
-sys.path.insert(0, "/home/ray/Projects/llama.cpp/gguf-py")
 from gguf import GGUFReader  # noqa: E402
 
 from dequant import BLOCK, BYTES, FUNCS  # noqa: E402

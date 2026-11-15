@@ -595,6 +595,7 @@ public:
         if (h_is_out) cudaFreeHost(h_is_out);
         if (d_ha_in) cudaFree(d_ha_in);
         if (d_ha_out) cudaFree(d_ha_out);
+        if (d_rope_tab) cudaFree(d_rope_tab);
         if (h_ha_in) cudaFreeHost(h_ha_in);
         if (h_ha_out) cudaFreeHost(h_ha_out);
         if (d_outproj_x) cudaFree(d_outproj_x);
@@ -3628,7 +3629,7 @@ public:
             const float* sin_host, int nope, int rope) {
         if (layer < 0 || layer > 1024 || !q_host || !win_host || !cos_host ||
             !sin_host || H <= 0 || qh <= 0 || qh % 4 != 0 || window <= 0 ||
-            past <= 0 || nsel < 0 || rope <= 0 || nope < 0 || nope + rope > qh ||
+            past <= 0 || nsel < 0 || rope <= 0 || rope % 2 != 0 || nope < 0 || nope + rope > qh ||
             (nsel > 0 && (!sel_host || !comp_host || comp_blocks <= 0)))
             return false;
         if ((size_t)layer >= dsv41_ha_layers.size())
@@ -3808,7 +3809,6 @@ public:
         return cudaMemcpy(out_host, d_qkv_chain, out_n * sizeof(float),
                           cudaMemcpyDeviceToHost) == cudaSuccess;
     }
-
 
 
     // Transfer a small vector between GPUs (expert output → core for residual add)
