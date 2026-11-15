@@ -636,3 +636,34 @@ These are transport measurements, not model throughput or correctness
 acceptance. Required next gates are reproducible teacher-forced range traces,
 reference hidden/router parity, full-graph execution evidence on both nodes,
 and repeated matched performance measurements.
+
+### Two-host DeepSeek bring-up result (2026-11-16)
+
+The `feature/deepseek-two-host` branch at `4cfc152` ran the 1017 GGUF on
+ray-arch `[0,20)` and cachy-2080 `[20,40)` over the 1 GbE link. Both nodes
+reported `memory_plan=fits`, 17 graph replays, 7680/7680 owned experts
+resident, and zero layered or legacy expert dispatches. A split at layer 24
+was rejected before expert preload because its compressed KV source is layer
+20. The tested workload was five prompt tokens and twelve teacher-forced
+decode tokens; the quiet repeat reached 7.49 tok/s over nine steady samples
+(66.77 ms first range, 65.76 ms second range, 1.00 ms link). Prompt ingestion
+runs one token at a time and reached 3.9 tok/s. These are diagnostic rates,
+not a matched llama.cpp acceptance result.
+
+The initial tail range crashed because it indexed a range-local cache-site
+vector with a global layer number. Commit `5efbb34` links each site to its
+predecessor within the graph. Two later successful traces preserved 10,113
+pre-existing tensor outputs byte for byte. A separate device-context A/B
+found a near-tie argmax change from inverse-RoPE rounding; commit `4cfc152`
+matched 8.86 million same-input values bitwise to the unchanged host operation.
+The full model then matched 11,473 saved trace tensors and all 17 logit
+vectors bitwise. Tracing now observes the production device path. Raw logs,
+configs, token files, manifests, comparisons, and timing boundaries are in
+`build_mtp_results/2026-11-16-4cfc152-dsv41-split20-{trace,clean}/`.
+
+Remaining acceptance work: reference-engine hidden/router parity for this
+exact DeepSeek41+Engram format, repeatable matched decode performance over a
+representative prompt/context, and multi-hop relay if more than two hosts are
+used. The pinned upstream llama.cpp `8baabd53` cannot load `deepseek41`; the
+local `ik_llama.cpp` at `91c489e` recognizes the architecture but uses a
+different Engram tensor naming/topology. No 90% reference ratio is claimed.
