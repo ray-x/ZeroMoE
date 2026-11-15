@@ -2803,6 +2803,7 @@ public:
     // tensor constraint already makes it inherently uniform per layer, so
     // there's nothing to scan.
     size_t compute_expert_slab_bytes(int layer_idx) const {
+        if (cluster_layer_outside_range(layer_idx)) return 0;
         std::string base = "blk." + std::to_string(layer_idx) + ".";
         int n_exp = model_file.architecture_config.n_experts;
 
