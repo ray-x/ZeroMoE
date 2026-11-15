@@ -41,6 +41,13 @@
 # the kernel level instead of the application level.
 set -euo pipefail
 
+# A model's anonymous memory image can exceed tens of GiB. Keep crash
+# reporting from writing an unapproved model-sized core file.
+ulimit -c 0
+if [[ -w /proc/self/coredump_filter ]]; then
+  printf '0\n' > /proc/self/coredump_filter
+fi
+
 LIMIT_GB=""
 ARGS=()
 CONFIG_PATH=""
