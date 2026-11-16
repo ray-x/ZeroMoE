@@ -1256,6 +1256,7 @@ bool deepseek_v41_decode_range_run(StreamingEngine &e, int lo, int hi, int pos, 
   const bool last = g.layer_hi == g.n_layers;
   g.pos = pos; g.token = *ids;
   g.ram = runtime_ram; g.prefetch = runtime_prefetch; g.scratch = runtime_scratch;
+  const auto node_ms_before = g.node_ms_total;
   std::memcpy(g.input->data, io.streams_in, (size_t)g.D * g.HC * sizeof(float));
   std::memcpy(g.hc_carry_in->data, io.carry_in, (size_t)g.HC * sizeof(float));
   const auto start = std::chrono::steady_clock::now();
@@ -1277,6 +1278,13 @@ bool deepseek_v41_decode_range_run(StreamingEngine &e, int lo, int hi, int pos, 
   if (last && io.logits && io.vocab == g.logits->ne[0])
     ggml_backend_tensor_get(g.logits, io.logits, 0, ggml_nbytes(g.logits));
   const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+  if (g.runs == 0) g.first_compute_ms = ms;
+  else g.warm_compute_ms += ms;
+  for (size_t i = 0; i < g.node_ms_total.size(); ++i) {
+    const double delta = g.node_ms_total[i] - node_ms_before[i];
+    if (g.runs == 0) g.first_node_ms[i] = delta;
+    else g.warm_node_ms_total[i] += delta;
+  }
   if (++g.runs <= 2)
     LOG_INFO("[GGML-DSV41-DECODE] range [%d,%d) run=%llu pos=%d compute=%.3f ms\n", g.layer_lo, g.layer_hi,
              static_cast<unsigned long long>(g.runs), pos, ms);
@@ -1330,6 +1338,22 @@ bool deepseek_v41_split_decode_run(StreamingEngine &e, int split_layer, float *h
 
 void deepseek_v41_full_graph_decode_shutdown() {
   v41_cache_moe_sites_reset();
+  for (const auto &range : range_graphs) {
+    if (!range || range->runs == 0) continue;
+    const double warm_n = range->runs > 1 ? double(range->runs - 1) : 1.0;
+    LOG_INFO("[GGML-DSV41-RANGE-NODES] layers=[%d,%d) runs=%llu first=%.3f warm_mean=%.3f "
+             "attention_host=%.3f native_qkv=%.3f cache_moe=%.3f hc_engram=%.3f "
+             "router_pilot=%.3f logits_head=%.3f ms/token (node timers may overlap)\n",
+             range->layer_lo, range->layer_hi,
+             static_cast<unsigned long long>(range->runs), range->first_compute_ms,
+             range->warm_compute_ms / warm_n,
+             range->warm_node_ms_total[0] / warm_n,
+             range->warm_node_ms_total[1] / warm_n,
+             range->warm_node_ms_total[2] / warm_n,
+             range->warm_node_ms_total[3] / warm_n,
+             range->warm_node_ms_total[4] / warm_n,
+             range->warm_node_ms_total[5] / warm_n);
+  }
   if (decode && decode->runs > 0)
     LOG_INFO("[GGML-DSV41-DECODE] summary runs=%llu first=%.3f ms "
              "warm_mean=%.3f ms (%llu runs); graph-owned MoE bytes=0\n",

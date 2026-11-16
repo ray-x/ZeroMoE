@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -304,14 +305,79 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
   };
 
   const int n = static_cast<int>(prompt.size());
-  // The DeepSeek range is the production S=1 graph. Ingest each prompt token
-  // on both hosts so their local Engram and compressed-attention histories agree.
+  // The DeepSeek range is the production S=1 graph. A new prompt token's
+  // embedding expansion seeds its HC state independently; it does not read
+  // the previous worker RESULT. Submit up to three known prompt tokens while
+  // the worker runs earlier ones. Each host still processes its own tokens in
+  // order, preserving Engram and compressed-attention history.
   std::expected<int, std::string> first = std::unexpected("no prompt processed");
   if (dsv41) {
+    first = 0;
+    struct InFlight {
+      int pos;
+      double compute_ms;
+      Clock::time_point sent;
+    };
+    std::deque<InFlight> inflight;
+    const auto prefill_start = Clock::now();
+    auto collect_prefill = [&]() -> std::expected<int, std::string> {
+      ResultPayload out;
+      std::string why;
+      const Status st = ms.collect(out, &why);
+      if (st != Status::Ok)
+        return std::unexpected(std::string("collect: ") + status_name(st) + " " + why);
+      const InFlight item = inflight.front();
+      inflight.pop_front();
+      if (out.ids.empty() || out.carry.size() != static_cast<size_t>(HC) * sizeof(float))
+        return std::unexpected("worker returned an invalid prompt result or HC carry");
+      engine.hc_pending_pre_mix.resize(HC);
+      std::memcpy(engine.hc_pending_pre_mix.data(), out.carry.data(), out.carry.size());
+      LOG_INFO("[NET-PREFILL-PIPE] pos=%d a_compute_ms=%.3f submit_to_collect_ms=%.3f b_compute_ms=%.3f bytes=%zu outstanding=%u\n",
+               item.pos, item.compute_ms, ms_since(item.sent), out.us_compute / 1000.0,
+               static_cast<size_t>(HC) * D * sizeof(float), ms.outstanding());
+      return out.ids[0];
+    };
     for (int pos = 0; pos < n; ++pos) {
-      first = step(true, &prompt[pos], 1, pos);
+      if (ms.outstanding() == MasterSession::kWindow) {
+        first = collect_prefill();
+        if (!first) break;
+      }
+      std::vector<float> hidden(static_cast<size_t>(D), 0.0f);
+      embed_token(engine, prompt[pos], D, hidden.data());
+      hc_expand_embedding(engine, hidden.data(), 1, D);
+      const auto compute_start = Clock::now();
+      layers_forward_gguf(engine, ram_mgr, prefetcher, hidden.data(), 1, pos,
+                          &prompt[pos]);
+      const double compute_ms = ms_since(compute_start);
+      engine.full_graph_output_ready = false;
+      engine.qwen4exp_full_graph_output_ready = false;
+      if (!engine.qwen4exp_full_graph_failure.empty()) {
+        first = std::unexpected("graph failed: " + engine.qwen4exp_full_graph_failure);
+        break;
+      }
+      const size_t bytes = static_cast<size_t>(HC) * D * sizeof(float);
+      if (engine.hc_stream_elems() * sizeof(float) < bytes ||
+          engine.hc_pending_pre_mix.size() != static_cast<size_t>(HC)) {
+        first = std::unexpected("prompt range did not produce streams and carry");
+        break;
+      }
+      const std::int32_t token = prompt[pos];
+      std::string why;
+      const auto sent = Clock::now();
+      const Status st = ms.submit(true, &token, 1, engine.hc_stream_data(), bytes,
+                                  engine.hc_pending_pre_mix.data(),
+                                  static_cast<size_t>(HC) * sizeof(float), &why);
+      if (st != Status::Ok) {
+        first = std::unexpected(std::string("submit: ") + status_name(st) + " " + why);
+        break;
+      }
+      inflight.push_back({pos, compute_ms, sent});
+    }
+    if (first) while (!inflight.empty()) {
+      first = collect_prefill();
       if (!first) break;
     }
+    prefill_total_ms = ms_since(prefill_start);
   } else first = step(true, prompt.data(), n, 0);
   if (!first) return std::unexpected("net master: prefill: " + first.error());
   generated.push_back(*first);
