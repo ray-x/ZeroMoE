@@ -43,7 +43,7 @@ pin_topk_per_layer = 0
 pin_vram_lru_fraction = 0.0
 pin_ram_fraction = 1.0
 pin_global_tiers = true
-pinned_vram_capacity = 1600
+pinned_vram_capacity = 2200
 prefetch_worker_threads = 6
 expert_fetch_threads = 10
 use_active_layer_area = false
@@ -59,4 +59,14 @@ vram_gb = 24.0
 dense_gb = 3.2
 kv_cache_gb = 2.0
 moe_cache_gb = 16.0
+active_layer_slots = 0
+
+[[gpus]]
+device_id = 1
+name = "NVIDIA GeForce RTX 2080 Ti"
+role = "moe"
+vram_gb = 11.0
+dense_gb = 0.0
+kv_cache_gb = 0.0
+moe_cache_gb = 8.0
 active_layer_slots = 0
