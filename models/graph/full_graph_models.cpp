@@ -1458,7 +1458,6 @@ class DeepseekV41GraphModel final
   bool uses_native_moe_cache() const override { return true; }
 
   bool enabled(const StreamingEngine &e, ModelGraphPhase phase) const override {
-    if (e.cluster_layer_hi > 0 && phase == ModelGraphPhase::Prefill) return false;
     if (phase == ModelGraphPhase::Decode &&
         e.cuda_moe_graph_memory_plan == "insufficient")
       return false;
@@ -1478,7 +1477,9 @@ class DeepseekV41GraphModel final
   }
 
   bool accepts(const StreamingEngine &e, const ModelGraphRequest &r) const {
-    if (e.cluster_layer_hi > 0 && r.phase != ModelGraphPhase::Decode) return false;
+    if (e.cluster_layer_hi > 0 && r.phase == ModelGraphPhase::Prefill)
+      return supports_architecture(e) && !e.mtp_enabled &&
+             r.pos_base == 0 && r.n_tokens > 1;
     return supports_architecture(e) && !e.mtp_enabled &&
            (r.phase == ModelGraphPhase::Prefill ? r.pos_base == 0
                : r.n_tokens == 1 && r.pos_base >= 0);
@@ -1499,6 +1500,9 @@ class DeepseekV41GraphModel final
     if (e.cluster_split_layer > 0)
       return deepseek_v41_split_decode_prepare(e, e.cluster_split_layer, r.pos_base, r.token_ids);
     return deepseek_v41_full_graph_decode_prepare(e, r.pos_base, r.token_ids);
+  }
+  bool requires_full_graph_prefill(const StreamingEngine &e) const override {
+    return e.cluster_layer_hi > 0;
   }
   bool decode_run(StreamingEngine &e, const ModelGraphRequest &r) const {
     if (e.cluster_layer_hi > 0) {
