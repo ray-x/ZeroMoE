@@ -2997,11 +2997,55 @@ void dsv4_attention_gguf(StreamingEngine &engine, int layer_idx,
   }
   PERF_END(dsv4_preamble, t_attn_preamble);
 
+  // V4.1 raw-SWA decode: run attn_norm -> q_a -> q_a_norm -> q_b and
+  // kv -> kv_a_norm as the compressed layers' single device chain
+  // (dsv41_qkv_chain_host: the same rmsnorm/dense kernels in the same order
+  // as the rmsnorm_proj/dense_proj calls below, one H2D and one D2H instead
+  // of one host round trip per projection). Any weight that is not plainly
+  // device-resident keeps the staged calls.
+  const int q_lora_cfg =
+      engine.model_file.get_config_int("attention.q_lora_rank", 2048);
+  std::vector<float> qkv_chain;
+  bool qkv_chain_ok = false;
+  if (engine.family_ops.family == ModelFamily::DeepSeek_V41 && S == 1 &&
+      !compressed && engine.gpu && !cpu_only_mode()) {
+    auto find = [&](const std::string &n) -> const QuantizedTensor * {
+      auto it = engine.resident_layers.find(n);
+      return it == engine.resident_layers.end() ? nullptr : &it->second;
+    };
+    const auto *an = find(p + "attn_norm.weight");
+    const auto *qa = find(p + "attn_q_a.weight");
+    const auto *qan = find(p + "attn_q_a_norm.weight");
+    const auto *qb = find(p + "attn_q_b.weight");
+    const auto *kvw = find(p + "attn_kv.weight");
+    const auto *kvn = find(p + "attn_kv_a_norm.weight");
+    if (an && qa && qan && qb && kvw && kvn && an->device_ptr &&
+        qa->device_ptr && qan->device_ptr && qb->device_ptr &&
+        kvw->device_ptr && kvn->device_ptr && !qa->gpu_fast_ptr &&
+        !qb->gpu_fast_ptr && !kvw->gpu_fast_ptr &&
+        qa->meta.shape.size() >= 2 &&
+        (int)qa->meta.shape[1] == q_lora_cfg) {
+      qkv_chain.resize((size_t)D + q_lora_cfg + (size_t)H * qh + qh);
+      qkv_chain_ok = engine.gpu->dsv41_qkv_chain_host(
+          hidden_states, D, c.eps, an->device_ptr, qa->meta.type,
+          qa->device_ptr, q_lora_cfg, qan->device_ptr, qb->meta.type,
+          qb->device_ptr, H * qh, kvw->meta.type, kvw->device_ptr, qh,
+          kvn->device_ptr, qkv_chain.data());
+    }
+  }
+  const float *chain_normed = qkv_chain.data();
+  const float *chain_ql = chain_normed + D;
+  const float *chain_query = chain_ql + q_lora_cfg;
+  const float *chain_kv = chain_query + (size_t)H * qh;
+
   // ---- 1. attention input norm (same as V3) ----
   PERF_START(dsv4_norm);
   std::vector<float> normed((size_t)S * D);
-  rmsnorm_proj(engine, p + "attn_norm.weight", hidden_states, normed.data(), S,
-               D, c.eps);
+  if (qkv_chain_ok)
+    std::memcpy(normed.data(), chain_normed, (size_t)D * sizeof(float));
+  else
+    rmsnorm_proj(engine, p + "attn_norm.weight", hidden_states, normed.data(),
+                 S, D, c.eps);
   if (engine.family_ops.family == ModelFamily::DeepSeek_V41) {
     dsv41_trace::save("attn-input", layer_idx, pos_base,
                       hidden_states + (size_t)(S - 1) * D, D);
@@ -3022,21 +3066,28 @@ void dsv4_attention_gguf(StreamingEngine &engine, int layer_idx,
   // rope-half only. Identical code shape to mla_attention_absorbed_gguf's
   // own step 2/2b -- V4 keeps the same low-rank Q decompose pattern. ----
   PERF_START(dsv4_qproj);
-  int q_lora = engine.model_file.get_config_int("attention.q_lora_rank", 2048);
+  int q_lora = q_lora_cfg;
   std::vector<float> Q((size_t)S * H * qh, 0.0f);
   std::vector<float> ql_buf((size_t)S * q_lora);
-  dense_proj(engine, p + "attn_q_a.weight", normed.data(), ql_buf.data(), S, D,
-             q_lora);
-  rmsnorm_proj(engine, p + "attn_q_a_norm.weight", ql_buf.data(), ql_buf.data(),
-               S, q_lora, c.eps);
+  if (qkv_chain_ok) {
+    std::memcpy(ql_buf.data(), chain_ql, (size_t)q_lora * sizeof(float));
+  } else {
+    dense_proj(engine, p + "attn_q_a.weight", normed.data(), ql_buf.data(), S,
+               D, q_lora);
+    rmsnorm_proj(engine, p + "attn_q_a_norm.weight", ql_buf.data(),
+                 ql_buf.data(), S, q_lora, c.eps);
+  }
   if (engine.family_ops.family == ModelFamily::DeepSeek_V41)
     dsv41_trace::save("q-lora", layer_idx, pos_base,
                       ql_buf.data() + (size_t)(S - 1) * q_lora, q_lora);
   if (engine.family_ops.family == ModelFamily::DeepSeek_V41 && S > 1)
     dsv41_trace::save("q-lora-seq", layer_idx, pos_base, ql_buf.data(),
                       ql_buf.size());
-  dense_proj(engine, p + "attn_q_b.weight", ql_buf.data(), Q.data(), S, q_lora,
-             H * qh);
+  if (qkv_chain_ok)
+    std::memcpy(Q.data(), chain_query, (size_t)H * qh * sizeof(float));
+  else
+    dense_proj(engine, p + "attn_q_b.weight", ql_buf.data(), Q.data(), S,
+               q_lora, H * qh);
   // FIX: this was the one stage in this function without a check (every
   // other stage already has one -- confirmed via a real audit) -- the
   // matching V3 path (mla_attention_absorbed_gguf, this file, line 146)
@@ -3086,12 +3137,16 @@ void dsv4_attention_gguf(StreamingEngine &engine, int layer_idx,
   std::vector<float> raw_kv_prefill((size_t)S * qh);
   {
     std::vector<float> &kv = raw_kv_prefill;
-    dense_proj(engine, p + "attn_kv.weight", normed.data(), kv.data(), S, D,
-               qh);
-    check_finite_attn("kv (post attn_kv projection, pre-norm/RoPE)", layer_idx,
-                      kv.data(), kv.size(), qh);
-    rmsnorm_proj(engine, p + "attn_kv_a_norm.weight", kv.data(), kv.data(), S,
-                 qh, c.eps);
+    if (qkv_chain_ok) {
+      std::memcpy(kv.data(), chain_kv, (size_t)qh * sizeof(float));
+    } else {
+      dense_proj(engine, p + "attn_kv.weight", normed.data(), kv.data(), S, D,
+                 qh);
+      check_finite_attn("kv (post attn_kv projection, pre-norm/RoPE)",
+                        layer_idx, kv.data(), kv.size(), qh);
+      rmsnorm_proj(engine, p + "attn_kv_a_norm.weight", kv.data(), kv.data(),
+                   S, qh, c.eps);
+    }
 
     Dsv4CompressorWeights compressor_weights;
     Dsv4CompressorWeights indexer_compressor_weights;
