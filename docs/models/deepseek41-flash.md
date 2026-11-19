@@ -6,6 +6,24 @@
   optimizations below have not been compared with llama.cpp (teacher-forced), and the 90%-of-llama.cpp
   and `check_full_graph_moe_perf.py` gates have not been run. See "Open acceptance gaps".
 
+## Update 2026-11-20 (3): attention device ops and kernels, 16.8 -> 18.8 tok/s
+
+Same profile and workload as update (2). Single-host decode, median of 3 reps:
+- `964c298` raw-SWA window attention on the GPU: 16.95 tok/s.
+- `01f259f`/`19c6229` the compressed layers' QKV chain and grouped out-projection run as device ops inside
+  the ggml graph (`models/graph/cuda_device_op.hpp`, dispatched through the existing host-node hook, no
+  GGML rebuild): 17.30 tok/s, p50 56.6 ms.
+- `68d6650` query RoPE from one cos/sin table per position (explicit `std::fma` form matching the
+  compiler's contraction of `rope_yarn_inplace`; 0 differences over 196.6M values in a production
+  self-check) and `2f0985c` head attention that loads each key once per 4 heads (111 -> 51 us/layer):
+  18.14 tok/s, p50 54.1 ms.
+- `68cc09b` indexer block scores tiled over heads x blocks, same per-(block, head) chains and serial
+  head sum (581 -> 21 us per call on the 3090): **18.82 tok/s** (18.57-18.92), p50 52.8 ms.
+
+Tokens byte-identical to master in every run, full-fit PASS, prefill 90-91 tok/s. Bitwise kernel checks:
+`tests/dsv41_head_attention_check.cu`, `tests/dsv41_indexer_score_check.cu`. Not measured on two hosts.
+Evidence: `build_mtp_results/2026-11-19-dsv41-single-host-decode/` (`phase*`).
+
 ## Update 2026-11-20 (2): decode misses staged to VRAM, 14.1 -> 16.7 tok/s
 
 With `graph_cache_moe_cpu_cold_decode = false` and `deepseek_v41_decode_moe_strategy = "h2d"` (now in

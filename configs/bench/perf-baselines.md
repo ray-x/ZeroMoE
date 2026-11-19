@@ -863,7 +863,17 @@ Cleanup note: after Trial 47 the measurement-only code was removed (evict/lock t
 
 Update (2026-10-20): `ZEROMOE_OFFLOAD_RETARGET` is now on by default whenever SSD offload is active; `=0` disables. See `docs/offload-retarget.md`.
 
-## DeepSeek V4.1 Flash (2026-11-20, baf4119 + h2d decode misses) -- CURRENT BEST (performance only; not parity-validated)
+## DeepSeek V4.1 Flash (2026-11-20, 68cc09b) -- CURRENT BEST (performance only; not parity-validated)
+Same hardware/model/workload/config as the h2d entry below (h2d-nocpu profile); 3 reps per process.
+| Commit | Change | Decode tok/s median (min-max) | p50 ms/token |
+|---|---|---|---|
+| 964c298 | raw-SWA window attention on GPU | 16.95 (16.62-16.97) | - |
+| 19c6229 | in-graph QKV chain + out-projection, 38 layers | 17.30 (17.02-17.32) | 56.6 |
+| 2f0985c | Q RoPE table + head attention grouped by 4 heads | 18.14 (17.14-18.16) | 54.1 |
+| 68cc09b | tiled indexer block scores | 18.82 (18.57-18.92) | 52.8 |
+Prefill 90-91 tok/s. Tokens byte-identical to master a8577b7 in every run; full-fit PASS.
+
+## DeepSeek V4.1 Flash (2026-11-20, baf4119 + h2d decode misses) (performance only; not parity-validated)
 Same hardware/model/workload as below; config adds `graph_cache_moe_cpu_cold_decode = false`, `deepseek_v41_decode_moe_strategy = "h2d"`.
 | Metric | CPU miss lane | h2d, no CPU node |
 |---|---|---|
