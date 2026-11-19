@@ -3449,6 +3449,18 @@ void dsv4_attention_gguf(StreamingEngine &engine, int layer_idx,
 // omp_get_max_threads() (the same value this pragma would have used
 // anyway) when unset, so this is a genuine no-op for any config that
 // doesn't set attn_score_threads.
+  // V4.1 raw-SWA decode: window-only per-head attention on the GPU with the
+  // compressed layers' kernel (no compressed candidates, nsel = 0). It reads
+  // the same KVc ring and sinks; the inverse RoPE below stays on the host.
+  if (!gpu_score_ok && engine.family_ops.family == ModelFamily::DeepSeek_V41 &&
+      S == 1 && !compressed && pos_base > 0 && engine.gpu &&
+      !cpu_only_mode() && engine.KVc[layer_idx]) {
+    gpu_score_ok = engine.gpu->dsv41_head_attention_host(
+        layer_idx, Q.data(), H, qh, engine.KVc[layer_idx], window, pos_base,
+        std::min(pos_base + 1, window), nullptr, 0, nullptr, 0, sinks,
+        attn_scale, head_contexts.data());
+  }
+
 #pragma omp parallel for collapse(2) schedule(dynamic, 1)                      \
     num_threads(attn_score_threads())
   for (int s = 0; s < S; ++s) {
