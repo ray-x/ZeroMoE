@@ -633,7 +633,12 @@ void plan_device_attention(DecodeGraph &g, DecodeSite &s) {
     d.qkv = true;
   }
   // Same conditions as compressed_context_node's device_outproj_ok and the
-  // device-context branch of grouped_outproj_node.
+  // device-context branch of grouped_outproj_node. Bind the weights first:
+  // attention() binds them only after this plan runs.
+  if (v41_grouped_outproj_gpu_enabled()) {
+    weight(g, p + "attn_output_a.weight");
+    weight(g, p + "attn_output_b.weight");
+  }
   const auto wa_it = g.weights.find(p + "attn_output_a.weight");
   const auto wb_it = g.weights.find(p + "attn_output_b.weight");
   const auto *wa = resident(e, p + "attn_output_a.weight");
@@ -660,6 +665,11 @@ void plan_device_attention(DecodeGraph &g, DecodeSite &s) {
   if ((d.qkv || d.outproj) && !e.gpu->dsv41_stream_ops_prepare(scratch)) {
     d.qkv = d.outproj = false;
     return;
+  }
+  if (s.layer == g.n_layers - 1 || s.layer == g.layer_hi - 1) {
+    int nq = 0, no = 0;
+    for (const auto &site : g.sites) { nq += site.dev.qkv; no += site.dev.outproj; }
+    LOG_INFO("[DSV41-DEVICE-ATTN] in-graph device ops: qkv=%d outproj=%d layers\n", nq, no);
   }
   d.qkv_op.enqueue = qkv_device_enqueue;  d.qkv_op.user = &s;
   d.outproj_op.enqueue = outproj_device_enqueue;  d.outproj_op.user = &s;
