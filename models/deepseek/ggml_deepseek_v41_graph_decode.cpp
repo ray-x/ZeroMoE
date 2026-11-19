@@ -607,7 +607,7 @@ void plan_device_attention(DecodeGraph &g, DecodeSite &s) {
   auto &d = s.dev;
   const auto &c = e.model_file.architecture_config;
   if (!e.gpu || e.gpu->device_id != g.device || cpu_only_mode() ||
-      dsv41_trace::directory()[0] != '\0')
+      dsv41_trace::directory() != nullptr)
     return;
   const std::string p = "blk." + std::to_string(s.layer) + ".";
   const auto *an = resident(e, p + "attn_norm.weight");
