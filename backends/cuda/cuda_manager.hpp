@@ -40,6 +40,12 @@ extern "C" void launch_q4_K_matmul(float* y, const float* x, const void* weights
 extern "C" void launch_q5_K_matmul(float* y, const float* x, const void* weights, int S, int I, int O);
 extern "C" bool launch_dsv41_indexer_score(const float* iq, const float* iw, const float* keys, int visible, int heads, int klen, float scale, float* out, cudaStream_t stream);
 extern "C" bool launch_q5_K_matmul_grouped(float* y, const float* x, const void* weights, int groups, size_t group_stride_bytes, int I, int O);
+// Stream-ordered variants (same kernels; the plain launchers pass the legacy default stream).
+extern "C" bool launch_q5_K_matmul_grouped_stream(float* y, const float* x, const void* weights, int groups, size_t group_stride_bytes, int I, int O, cudaStream_t stream);
+extern "C" void launch_q4_K_matmul_stream(float* y, const float* x, const void* weights, int S, int I, int O, cudaStream_t stream);
+extern "C" void launch_q5_K_matmul_stream(float* y, const float* x, const void* weights, int S, int I, int O, cudaStream_t stream);
+extern "C" void launch_q6_K_matmul_stream(float* y, const float* x, const void* weights, int S, int I, int O, cudaStream_t stream);
+extern "C" void launch_q8_0_matmul_stream(float* y, const float* x, const void* weights, int S, int I, int O, cudaStream_t stream);
 extern "C" void launch_q6_K_matmul(float* y, const float* x, const void* weights, int S, int I, int O);
 extern "C" void launch_iq2_xxs_matmul(float* y, const float* x, const void* weights, int S, int I, int O);
 extern "C" void launch_iq2_xs_matmul(float* y, const float* x, const void* weights, int S, int I, int O);
@@ -74,6 +80,7 @@ extern "C" void launch_iq1m_matmul(float* y, const float* x, const void* weights
 // reached once gpu_type_supported() itself has already gated the type.
 extern "C" void launch_mxfp4_matmul(float* y, const float* x, const void* weights, int S, int I, int O);
 extern "C" void launch_rmsnorm(float* y, const float* x, const float* w, int S, int D, float eps);
+extern "C" void launch_rmsnorm_stream(float* y, const float* x, const float* w, int S, int D, float eps, cudaStream_t stream);
 // GPU-side scatter-accumulation of routed-expert outputs. See cuda/expert_accum.cu.
 extern "C" void launch_expert_scatter_accum(const float* src, const int* tok, const float* w,
                                             float* dst, int n, int D, int S, cudaStream_t stream);
@@ -149,6 +156,13 @@ public:
     size_t d_outproj_y_cap = 0;
     // DeepSeek-V4.1 single-token head attention scratch (dsv41_head_attention.cu).
     float* d_qkv_chain = nullptr; size_t d_qkv_chain_cap = 0;
+    // Graph-stream (in-graph device op) scratch for the DeepSeek-V4.1 decode
+    // Q/KV chain and grouped out-projection. Allocated at graph build so the
+    // enqueue path never allocates (it may run under CUDA-graph capture).
+    float* d_dsv41_stream_scratch = nullptr; size_t d_dsv41_stream_scratch_cap = 0;
+    // Recorded on the legacy stream after the context node leaves a fresh
+    // context in d_ha_out; the graph-stream out-projection waits on it.
+    cudaEvent_t dsv41_ctx_ready = nullptr;
     void* d_ha_in = nullptr; void* h_ha_in = nullptr; size_t d_ha_in_cap = 0;
     float* d_ha_out = nullptr; float* h_ha_out = nullptr; size_t d_ha_out_cap = 0;
 
@@ -589,6 +603,8 @@ public:
             if (l.d_comp) cudaFree(l.d_comp);
         }
         if (d_qkv_chain) cudaFree(d_qkv_chain);
+        if (d_dsv41_stream_scratch) cudaFree(d_dsv41_stream_scratch);
+        if (dsv41_ctx_ready) cudaEventDestroy(dsv41_ctx_ready);
         if (d_is_in) cudaFree(d_is_in);
         if (h_is_in) cudaFreeHost(h_is_in);
         if (d_is_out) cudaFree(d_is_out);
@@ -3810,6 +3826,115 @@ public:
                           cudaMemcpyDeviceToHost) == cudaSuccess;
     }
 
+
+    // ---- DeepSeek-V4.1 decode attention as in-graph device ops ----
+    // The QKV chain and the grouped out-projection run on the ggml CUDA
+    // stream with the same kernels, in the same order, as
+    // dsv41_qkv_chain_host and grouped_output_proj_ab_device, so the decode
+    // graph needs no CPU split (and no host copy of the activations) for them.
+    static bool dsv41_stream_type_ok(GGUFType t) {
+        return t == GGUFType::Q8_0 || t == GGUFType::Q4_K ||
+               t == GGUFType::Q5_K || t == GGUFType::Q6_K;
+    }
+    static bool dense_matmul_device_stream(GGUFType wtype, const void* d_W, const float* d_X,
+                                           float* d_Y, int S, int I, int O, cudaStream_t st) {
+        if (!d_W || !d_X || !d_Y || S <= 0 || I <= 0 || O <= 0) return false;
+        switch (wtype) {
+            case GGUFType::Q8_0: launch_q8_0_matmul_stream(d_Y, d_X, d_W, S, I, O, st); return true;
+            case GGUFType::Q4_K: launch_q4_K_matmul_stream(d_Y, d_X, d_W, S, I, O, st); return true;
+            case GGUFType::Q5_K: launch_q5_K_matmul_stream(d_Y, d_X, d_W, S, I, O, st); return true;
+            case GGUFType::Q6_K: launch_q6_K_matmul_stream(d_Y, d_X, d_W, S, I, O, st); return true;
+            default: return false;
+        }
+    }
+    // Build-time: scratch (q_a and kv pre-norm rows, out-projection middle)
+    // and the context-ready event. Called before the graph first runs.
+    bool dsv41_stream_ops_prepare(size_t scratch_floats) {
+        cudaSetDevice(device_id);
+        if (!dsv41_ctx_ready &&
+            cudaEventCreateWithFlags(&dsv41_ctx_ready, cudaEventDisableTiming) != cudaSuccess) {
+            dsv41_ctx_ready = nullptr; cudaGetLastError(); return false;
+        }
+        const size_t want = scratch_floats * sizeof(float);
+        if (want <= d_dsv41_stream_scratch_cap) return true;
+        if (d_dsv41_stream_scratch) cudaFree(d_dsv41_stream_scratch);
+        d_dsv41_stream_scratch = nullptr; d_dsv41_stream_scratch_cap = 0;
+        if (cudaMalloc((void**)&d_dsv41_stream_scratch, want) != cudaSuccess) {
+            cudaGetLastError(); return false;
+        }
+        d_dsv41_stream_scratch_cap = want;
+        return true;
+    }
+    // out = [normed D | q_lora ql | query query_n | raw_kv qh], all device.
+    bool dsv41_qkv_chain_stream(const float* d_x, int D, float eps, const void* d_an,
+                                GGUFType qa_t, const void* d_qa, int ql, const void* d_qan,
+                                GGUFType qb_t, const void* d_qb, int query_n,
+                                GGUFType kv_t, const void* d_kv, int qh, const void* d_kvn,
+                                float* d_out, cudaStream_t st) {
+        if (!d_x || !d_out || !d_an || !d_qa || !d_qan || !d_qb || !d_kv || !d_kvn ||
+            (size_t)(ql + qh) * sizeof(float) > d_dsv41_stream_scratch_cap)
+            return false;
+        float* d_normed = d_out;
+        float* d_ql = d_normed + D;
+        float* d_query = d_ql + ql;
+        float* d_rawkv = d_query + query_n;
+        float* d_qa_raw = d_dsv41_stream_scratch;
+        float* d_kv_raw = d_qa_raw + ql;
+        launch_rmsnorm_stream(d_normed, d_x, (const float*)d_an, 1, D, eps, st);
+        if (!dense_matmul_device_stream(qa_t, d_qa, d_normed, d_qa_raw, 1, D, ql, st)) return false;
+        launch_rmsnorm_stream(d_ql, d_qa_raw, (const float*)d_qan, 1, ql, eps, st);
+        if (!dense_matmul_device_stream(qb_t, d_qb, d_ql, d_query, 1, ql, query_n, st)) return false;
+        if (!dense_matmul_device_stream(kv_t, d_kv, d_normed, d_kv_raw, 1, D, qh, st)) return false;
+        launch_rmsnorm_stream(d_rawkv, d_kv_raw, (const float*)d_kvn, 1, qh, eps, st);
+        return cudaPeekAtLastError() == cudaSuccess;
+    }
+    // Context node side: mark d_ha_out ready for `layer`. When the device
+    // head attention did not run (host fallback), upload the host context
+    // first so the graph-stream out-projection always reads this layer's.
+    bool dsv41_context_publish(int layer, const float* host_ctx, size_t n) {
+        if (!dsv41_ctx_ready) return false;
+        cudaSetDevice(device_id);
+        if (dsv41_context_layer_ != layer) {
+            const size_t bytes = n * sizeof(float);
+            if (!host_ctx || bytes > d_ha_out_cap || !d_ha_out) return false;
+            if (cudaMemcpyAsync(d_ha_out, host_ctx, bytes, cudaMemcpyHostToDevice, 0) != cudaSuccess)
+                return false;
+            dsv41_context_layer_ = layer;
+        }
+        return cudaEventRecord(dsv41_ctx_ready, 0) == cudaSuccess;
+    }
+    // Graph-stream grouped out-projection reading d_ha_out (after the
+    // context-ready event) and writing the graph tensor d_out.
+    bool grouped_output_proj_ab_stream(GGUFType wtype_a, const void* d_WOA,
+                                       size_t group_stride_bytes, int o_groups, int o_rank,
+                                       int group_in, GGUFType wtype_b, const void* d_WOB,
+                                       int out_dim, float* d_out, cudaStream_t st) {
+        if (!d_WOA || !d_WOB || !d_out || !d_ha_out || !dsv41_ctx_ready ||
+            (size_t)o_groups * o_rank * sizeof(float) > d_dsv41_stream_scratch_cap)
+            return false;
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(st, &cap) != cudaSuccess) return false;
+        if (cudaStreamWaitEvent(st, dsv41_ctx_ready,
+                                cap == cudaStreamCaptureStatusNone ? 0 : cudaEventWaitExternal) !=
+            cudaSuccess)
+            return false;
+        float* d_mid = d_dsv41_stream_scratch;
+        const float* d_x = d_ha_out;
+        bool batched = false;
+        if (wtype_a == GGUFType::Q5_K)
+            batched = launch_q5_K_matmul_grouped_stream(d_mid, d_x, d_WOA, o_groups,
+                                                        group_stride_bytes, group_in, o_rank, st);
+        for (int g = 0; !batched && g < o_groups; ++g) {
+            if (!dense_matmul_device_stream(
+                    wtype_a, static_cast<const uint8_t*>(d_WOA) + (size_t)g * group_stride_bytes,
+                    d_x + (size_t)g * group_in, d_mid + (size_t)g * o_rank, 1, group_in, o_rank, st))
+                return false;
+        }
+        if (!dense_matmul_device_stream(wtype_b, d_WOB, d_mid, d_out, 1, o_groups * o_rank,
+                                        out_dim, st))
+            return false;
+        return cudaPeekAtLastError() == cudaSuccess;
+    }
 
     // Transfer a small vector between GPUs (expert output → core for residual add)
     // Uses P2P if available, otherwise bounces through pinned host buffer

@@ -4,6 +4,7 @@
 // Split out of the former single-file ggml_qwen4exp_graph.cpp; shared
 // declarations live in ggml_qwen4exp_graph_internal.hpp.
 
+#include "cuda_device_op.hpp"
 #include <algorithm>
 #include <cstdio>
 #include "ggml_qwen4exp_graph_internal.hpp"
@@ -651,6 +652,14 @@ extern "C" bool zeromoe_qwen4exp_cuda_host_node_enqueue(
     const ggml_tensor *node, cudaStream_t stream) {
   if (!node || node->op != GGML_OP_CPY || !node->extra || !stream)
     return false;
+  {
+    // Engine device operation (models/graph/cuda_device_op.hpp): launches
+    // the engine's own kernels on this split's stream.
+    const auto *op =
+        static_cast<const zeromoe::graph::CudaDeviceOpContext *>(node->extra);
+    if (op->magic == zeromoe::graph::CudaDeviceOpContext::kMagic)
+      return op->enqueue && op->enqueue(node, stream, op->user);
+  }
   auto *early = static_cast<EarlyReadyLane *>(node->extra);
   if (early->magic == EarlyReadyLane::kMagic) {
     GGML_ASSERT(early->enqueue(node, stream));

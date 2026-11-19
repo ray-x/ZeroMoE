@@ -72,7 +72,11 @@ __global__ void rmsnorm_kernel_float4(
     }
 }
 
-extern "C" void launch_rmsnorm(float* y, const float* x, const float* w, int S, int D, float eps) {
+extern "C" void launch_rmsnorm_stream(float* y, const float* x, const float* w, int S, int D,
+                                      float eps, cudaStream_t stream) {
     // Note: This optimization requires D to be a multiple of 4.
-    rmsnorm_kernel_float4<<<S, 256>>>(y, x, w, D, eps);
+    rmsnorm_kernel_float4<<<S, 256, 0, stream>>>(y, x, w, D, eps);
+}
+extern "C" void launch_rmsnorm(float* y, const float* x, const float* w, int S, int D, float eps) {
+    launch_rmsnorm_stream(y, x, w, S, D, eps, 0);
 }

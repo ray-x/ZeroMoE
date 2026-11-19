@@ -597,35 +597,52 @@ extern "C" void launch_q3_K_matmul_stream(float* y, const float* x, const void* 
 extern "C" void launch_q3_K_matmul(float* y, const float* x, const void* w, int S, int I, int O) {
     launch_q3_K_matmul_stream(y, x, w, S, I, O, nullptr);
 }
-extern "C" void launch_q4_K_matmul(float* y, const float* x, const void* w, int S, int I, int O) {
+extern "C" void launch_q4_K_matmul_stream(float* y, const float* x, const void* w, int S, int I, int O,
+                                          cudaStream_t stream) {
     if (kquant_lane8_ok(I))
-        q4_K_kquant_matmul_kernel_lane8<<<dim3(O, S), 256>>>(y, x, (const block_q4_K_cu*)w, S, I, O);
+        q4_K_kquant_matmul_kernel_lane8<<<dim3(O, S), 256, 0, stream>>>(y, x, (const block_q4_K_cu*)w, S, I, O);
     else
-        q4_K_kquant_matmul_kernel<<<dim3(O, S), 256>>>(y, x, (const block_q4_K_cu*)w, S, I, O);
+        q4_K_kquant_matmul_kernel<<<dim3(O, S), 256, 0, stream>>>(y, x, (const block_q4_K_cu*)w, S, I, O);
+}
+extern "C" void launch_q4_K_matmul(float* y, const float* x, const void* w, int S, int I, int O) {
+    launch_q4_K_matmul_stream(y, x, w, S, I, O, nullptr);
 }
 // Returns false when the shape does not take the lane8 kernel (caller loops per group).
-extern "C" bool launch_q5_K_matmul_grouped(float* y, const float* x, const void* w,
-                                           int groups, size_t group_stride_bytes, int I, int O) {
+extern "C" bool launch_q5_K_matmul_grouped_stream(float* y, const float* x, const void* w,
+                                                  int groups, size_t group_stride_bytes, int I, int O,
+                                                  cudaStream_t stream) {
     if (!(kquant_lane8_ok(I) || ((I / 256) >= 4 && (I % 4) == 0))) return false;
     if (group_stride_bytes % sizeof(block_q5_K_cu) != 0 || groups <= 0) return false;
-    q5_K_kquant_matmul_kernel_lane8_grouped<<<dim3(O, groups), 256>>>(
+    q5_K_kquant_matmul_kernel_lane8_grouped<<<dim3(O, groups), 256, 0, stream>>>(
         y, x, (const block_q5_K_cu*)w, I, O, group_stride_bytes / sizeof(block_q5_K_cu));
     return true;
 }
-extern "C" void launch_q5_K_matmul(float* y, const float* x, const void* w, int S, int I, int O) {
+extern "C" bool launch_q5_K_matmul_grouped(float* y, const float* x, const void* w,
+                                           int groups, size_t group_stride_bytes, int I, int O) {
+    return launch_q5_K_matmul_grouped_stream(y, x, w, groups, group_stride_bytes, I, O, nullptr);
+}
+extern "C" void launch_q5_K_matmul_stream(float* y, const float* x, const void* w, int S, int I, int O,
+                                          cudaStream_t stream) {
     // Q5_K also takes the lane8 kernel for 4-7 blocks per row (DeepSeek attn_q_b,
     // I=1024: the per-element kernel ran 250 us/call at ~10% of memory bandwidth,
     // nsys 2026-11-07). Different reduction tree than the per-element kernel.
     if (kquant_lane8_ok(I) || ((I / 256) >= 4 && (I % 4) == 0))
-        q5_K_kquant_matmul_kernel_lane8<<<dim3(O, S), 256>>>(y, x, (const block_q5_K_cu*)w, S, I, O);
+        q5_K_kquant_matmul_kernel_lane8<<<dim3(O, S), 256, 0, stream>>>(y, x, (const block_q5_K_cu*)w, S, I, O);
     else
-        q5_K_kquant_matmul_kernel<<<dim3(O, S), 256>>>(y, x, (const block_q5_K_cu*)w, S, I, O);
+        q5_K_kquant_matmul_kernel<<<dim3(O, S), 256, 0, stream>>>(y, x, (const block_q5_K_cu*)w, S, I, O);
+}
+extern "C" void launch_q5_K_matmul(float* y, const float* x, const void* w, int S, int I, int O) {
+    launch_q5_K_matmul_stream(y, x, w, S, I, O, nullptr);
+}
+extern "C" void launch_q6_K_matmul_stream(float* y, const float* x, const void* w, int S, int I, int O,
+                                          cudaStream_t stream) {
+    if (kquant_lane8_ok(I))
+        q6_K_kquant_matmul_kernel_lane8<<<dim3(O, S), 256, 0, stream>>>(y, x, (const block_q6_K_cu*)w, S, I, O);
+    else
+        q6_K_kquant_matmul_kernel<<<dim3(O, S), 256, 0, stream>>>(y, x, (const block_q6_K_cu*)w, S, I, O);
 }
 extern "C" void launch_q6_K_matmul(float* y, const float* x, const void* w, int S, int I, int O) {
-    if (kquant_lane8_ok(I))
-        q6_K_kquant_matmul_kernel_lane8<<<dim3(O, S), 256>>>(y, x, (const block_q6_K_cu*)w, S, I, O);
-    else
-        q6_K_kquant_matmul_kernel<<<dim3(O, S), 256>>>(y, x, (const block_q6_K_cu*)w, S, I, O);
+    launch_q6_K_matmul_stream(y, x, w, S, I, O, nullptr);
 }
 
 #if defined(ZEROMOE_USE_GGML_CUDA)
