@@ -863,6 +863,15 @@ Cleanup note: after Trial 47 the measurement-only code was removed (evict/lock t
 
 Update (2026-10-20): `ZEROMOE_OFFLOAD_RETARGET` is now on by default whenever SSD offload is active; `=0` disables. See `docs/offload-retarget.md`.
 
+## DeepSeek V4.1 Flash (2026-11-20, baf4119) -- raw-SWA layers on the device (performance only; not parity-validated)
+Same hardware/model/workload/config as v104 below; `zeromoe bench`, 3 reps per process, two processes.
+| Metric | master a8577b7 | baf4119 |
+|---|---|---|
+| Decode tok/s (req 1/2/3) | 12.38 / 13.01 / 12.94 | 13.80 / 14.16 / 14.10; repeat 13.87 / 14.27 / 14.09 |
+| Warm decode ms/token | 77.1 / 77.5 | 70.3-71.3 |
+| Prefill tok/s | 90.0 / 92.5 / 92.2 | 90.1 / 92.3 / 92.0 |
+Details: `docs/models/deepseek41-flash.md`, `build_mtp_results/2026-11-19-dsv41-single-host-decode/`.
+
 ## DeepSeek V4.1 Flash (2026-11-08, v104) -- CURRENT BASELINE (performance only; not parity-validated)
 RTX 3090 (PCIe Gen3 x16) + RTX 5060 Ti (Gen3 x8), Xeon W-2235, 131.6 GB DDR, Release, CUDA 13.3.73, GGML 8baabd53, source `fcaca95` (clean tree).
 Model: DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS (5 shards, IQ2_XXS mix) + Engram IQ4_NL sidecar, on the local NVMe (`direct_io = true`; server start to /health about 62 s; the USB SSD gives the same throughput within 2-3% but about 324 s). Config `configs/bench/deepseek_v41_iq2xxs_fullres_dual_gpu.toml` (host_ram_startup_margin_gib 3.0 for this run); workload `bench/deepseek41/workload_959tok_prompt.txt` (959 prompt, 64 generated, temp 0), three requests.

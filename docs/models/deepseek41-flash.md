@@ -6,6 +6,20 @@
   optimizations below have not been compared with llama.cpp (teacher-forced), and the 90%-of-llama.cpp
   and `check_full_graph_moe_perf.py` gates have not been run. See "Open acceptance gaps".
 
+## Update 2026-11-20: raw-SWA layers on the device (+8.9% decode)
+
+Same hardware, model, workload and config as v104 (NVMe paths, `direct_io = true`), measured with
+`zeromoe bench` (3 reps in one process). Master `a8577b7`: decode 12.38 / 13.01 / 12.94 tok/s
+(warm 77.1-77.5 ms/token). Branch `perf/deepseek-decode-fast-path` (`baf4119`): **13.80 / 14.16 / 14.10**
+and repeat 13.87 / 14.27 / 14.09 tok/s (warm 70.3-71.3 ms/token); prefill unchanged at 90-92 tok/s.
+The two `ratio == 0` layers now run their S=1 Q/KV projections through `dsv41_qkv_chain_host` and their
+grouped out-projection A+B through `grouped_output_proj_ab_host` on the resident Q5_K weights (no extra
+VRAM); their attention cost fell from 7.8 to 2.1-2.5 ms/token. Generated tokens byte-identical to master
+on this workload; full-fit gate PASS. The out-projection change alters reduction order (no llama.cpp
+comparison). `dsv4_outproj_gpu=true` is rejected on one host: its F32 mirror leaves GPU 0 below the
+1 GiB graph-reserve floor and the next request's prefill graph fails.
+Evidence: `build_mtp_results/2026-11-19-dsv41-single-host-decode/` (`summary.md`).
+
 ## Current baseline (2026-11-08, v104)
 
 Hardware: RTX 3090 24 GB (PCIe Gen3 x16) + RTX 5060 Ti 16 GB (Gen3 x8), Xeon W-2235 (6C/12T), 131.6 GB DDR.
