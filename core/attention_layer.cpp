@@ -3998,7 +3998,21 @@ static void dsv41_attention_impl(StreamingEngine &engine, int layer_idx,
                     ql.data() + (size_t)(S - 1) * q_lora, q_lora);
   dsv41_trace::save("query", layer_idx, pos_base,
                     Q.data() + (size_t)(S - 1) * H * qh, (size_t)H * qh);
+  // One cos/sin table per position, applied to every head: bit-identical
+  // to calling rope_yarn_inplace per head (see rope_yarn_forward_table).
   for (int s = 0; s < S; ++s) {
+    if (rope > 0 && rope <= kRopeTableMaxDim && rope % 2 == 0) {
+      float cos_t[kRopeTableMaxDim / 2];
+      float sin_t[kRopeTableMaxDim / 2];
+      rope_yarn_forward_table(cos_t, sin_t, rope, pos_base + s, rope_theta_v41,
+                              c.rope_ext_factor, c.rope_freq_scale,
+                              c.rope_attn_factor, c.rope_yarn_log_mul,
+                              c.rope_n_ctx_orig, true);
+      for (int h = 0; h < H; ++h)
+        rope_yarn_apply_table(Q.data() + ((size_t)s * H + h) * qh + nope, rope,
+                              cos_t, sin_t);
+      continue;
+    }
     for (int h = 0; h < H; ++h) {
       float *qrow = Q.data() + ((size_t)s * H + h) * qh;
       rope_yarn_inplace(qrow + nope, rope, pos_base + s, rope_theta_v41,

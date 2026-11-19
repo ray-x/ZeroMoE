@@ -228,6 +228,40 @@ inline void rope_yarn_inverse_table(float *cos_out, float *sin_out, int dim,
 
 // Attention-score temperature scale for YaRN, matching deepseek2.cpp's kq_scale
 // derivation. Reduces to plain 1/sqrt(qh) when rope_ext_factor==0 (no YaRN).
+// Forward-rotation cos/sin per pair, the exact values rope_yarn_inplace
+// uses: rotating the basis (1, 0) yields (1*cos - 0*sin, 1*sin + 0*cos) =
+// (cos, sin) exactly. Pair with rope_yarn_apply_table, which evaluates the
+// rotation as rope_yarn_inplace in its compiled (FMA-contracted) form, so
+// applying the table to many heads at one position matches calling
+// rope_yarn_inplace per head bit for bit.
+inline void rope_yarn_forward_table(float *cos_out, float *sin_out, int dim,
+                                    int pos, float theta_base,
+                                    float rope_ext_factor, float rope_freq_scale,
+                                    float rope_attn_factor, float rope_yarn_log_mul,
+                                    int rope_n_ctx_orig, bool dsv4_mscale = false) {
+    float basis[kRopeTableMaxDim] = {};
+    for (int j = 0; j < dim / 2; ++j) basis[2*j] = 1.0f;
+    rope_yarn_inplace(basis, dim, pos, theta_base, rope_ext_factor,
+                      rope_freq_scale, rope_attn_factor, rope_yarn_log_mul,
+                      rope_n_ctx_orig, dsv4_mscale);
+    for (int j = 0; j < dim / 2; ++j) {
+        cos_out[j] = basis[2*j];
+        sin_out[j] = basis[2*j + 1];
+    }
+}
+
+inline void rope_yarn_apply_table(float *v, int dim, const float *cos_t,
+                                  const float *sin_t) {
+    for (int j = 0; j < dim / 2; ++j) {
+        float a = v[2*j], b = v[2*j + 1];
+        // Explicit form of the FMA contraction GCC emits for
+        // rope_yarn_inplace's rotation (verified bitwise); spelled out so the
+        // result does not depend on how this call site gets contracted.
+        v[2*j]       = std::fma(a, cos_t[j], -(b * sin_t[j]));
+        v[2*j + 1]   = std::fma(a, sin_t[j], b * cos_t[j]);
+    }
+}
+
 inline float yarn_kq_scale(float rope_ext_factor, float rope_freq_scale,
                            float rope_attn_factor, float rope_yarn_log_mul, int qh) {
     if (rope_ext_factor == 0.0f) return 1.0f / std::sqrt((float)qh);
