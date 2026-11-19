@@ -157,7 +157,215 @@ __global__ void dsv41_head_attn_kernel(
     }
 }
 
-extern "C" void launch_dsv41_head_attention(
+// ---- Head-grouped variant (same results, bit for bit) ----------------------
+// dsv41_head_attn_kernel runs one block per head, so every head re-reads all
+// n key rows twice (scores, then weighted sum): ~2*H*n*qh floats of L2
+// traffic for n*qh distinct floats. The three kernels below load each key
+// element once per group of kGroup heads and feed kGroup independent
+// per-head accumulators, each in exactly the original per-output order:
+//   scores:  per key, lane-strided float4 FMA chain + the same shuffle tree;
+//            keys are independent, so splitting them across blocks is exact.
+//   softmax: one 256-thread block per head running the original code.
+//   sum:     per output element, keys added in order i = 0..n-1 with fmaf.
+constexpr int kDsv41HaGroup = 4;
+
+__device__ __forceinline__ const float* dsv41_key_row(
+    const float* win, const float* comp, const int* sel, int i, int past,
+    int pos, int window, int qh) {
+    if (i < past) return win + (size_t)((pos - past + 1 + i) % window) * qh;
+    return comp + (size_t)sel[i - past] * qh;
+}
+
+__global__ void dsv41_ha_scores_kernel(
+    const float* __restrict__ q, const float* __restrict__ win,
+    const float* __restrict__ comp, const int* __restrict__ sel, int nsel,
+    const float* __restrict__ sinks, int pos, int past, int window, int qh,
+    float scale, float* __restrict__ scores, int keys_per_block)
+{
+    constexpr int G = kDsv41HaGroup;
+    extern __shared__ float qs[];          // [G][qh]
+    const int h0 = blockIdx.y * G;
+    const int n = past + nsel;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int nwarps = blockDim.x >> 5;
+    for (int t = threadIdx.x; t < G * qh; t += blockDim.x)
+        qs[t] = q[(size_t)h0 * qh + t];
+    __syncthreads();
+    const int k0 = blockIdx.x * keys_per_block;
+    const int k1 = min(n, k0 + keys_per_block);
+    // Two keys per warp iteration (independent chains) so their loads overlap;
+    // each (head, key) chain keeps the original lane/j/FMA order.
+    for (int base = k0 + warp; base < k1; base += 2 * nwarps) {
+        const int idx[2] = {base, base + nwarps};
+        const float* key[2];
+        #pragma unroll
+        for (int u = 0; u < 2; ++u)
+            key[u] = dsv41_key_row(win, comp, sel, idx[u] < k1 ? idx[u] : base, past,
+                                   pos, window, qh);
+        float acc[2][G];
+        #pragma unroll
+        for (int u = 0; u < 2; ++u)
+            #pragma unroll
+            for (int g = 0; g < G; ++g) acc[u][g] = 0.f;
+        for (int j = lane * 4; j < qh; j += 128) {
+            float4 kv[2];
+            #pragma unroll
+            for (int u = 0; u < 2; ++u) kv[u] = *reinterpret_cast<const float4*>(key[u] + j);
+            #pragma unroll
+            for (int u = 0; u < 2; ++u)
+            #pragma unroll
+            for (int g = 0; g < G; ++g) {
+                const float* qg = qs + g * qh;
+                acc[u][g] = fmaf(qg[j], kv[u].x, acc[u][g]);
+                acc[u][g] = fmaf(qg[j + 1], kv[u].y, acc[u][g]);
+                acc[u][g] = fmaf(qg[j + 2], kv[u].z, acc[u][g]);
+                acc[u][g] = fmaf(qg[j + 3], kv[u].w, acc[u][g]);
+            }
+        }
+        #pragma unroll
+        for (int u = 0; u < 2; ++u)
+        #pragma unroll
+        for (int g = 0; g < G; ++g) {
+            float a = acc[u][g];
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) a += __shfl_down_sync(0xffffffffu, a, o);
+            if (lane == 0 && idx[u] < k1) scores[(size_t)(h0 + g) * (n + 1) + idx[u]] = a * scale;
+        }
+    }
+    if (blockIdx.x == 0 && threadIdx.x < G)
+        scores[(size_t)(h0 + threadIdx.x) * (n + 1) + n] =
+            sinks ? sinks[h0 + threadIdx.x] : -1e30f;  // sink is unscaled
+}
+
+// Exactly the softmax section of dsv41_head_attn_kernel (blockDim 256).
+__global__ void dsv41_ha_softmax_kernel(float* __restrict__ scores_all, int n)
+{
+    extern __shared__ float sm[];
+    float* scores = sm;                    // [n + 1]
+    float* red = sm + n + 1;               // [32]
+    float* row = scores_all + (size_t)blockIdx.x * (n + 1);
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int nwarps = blockDim.x >> 5;
+    for (int i = tid; i <= n; i += blockDim.x) scores[i] = row[i];
+    __syncthreads();
+    float m = -1e30f;
+    for (int i = tid; i <= n; i += blockDim.x) m = fmaxf(m, scores[i]);
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_down_sync(0xffffffffu, m, o));
+    if (lane == 0) red[warp] = m;
+    __syncthreads();
+    m = red[0];
+    for (int w = 1; w < nwarps; ++w) m = fmaxf(m, red[w]);
+    __syncthreads();
+    float s = 0.0f;
+    for (int i = tid; i <= n; i += blockDim.x) {
+        const float e = expf(scores[i] - m);
+        scores[i] = e;
+        s += e;
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_down_sync(0xffffffffu, s, o);
+    if (lane == 0) red[warp] = s;
+    __syncthreads();
+    s = 0.0f;
+    for (int w = 0; w < nwarps; ++w) s += red[w];
+    const float inv = 1.0f / s;
+    __syncthreads();
+    for (int i = tid; i < n; i += blockDim.x) row[i] = scores[i] * inv;
+}
+
+__global__ void dsv41_ha_sum_kernel(
+    const float* __restrict__ win, const float* __restrict__ comp,
+    const int* __restrict__ sel, int nsel, int pos, int past, int window,
+    int qh, const float* __restrict__ probs, float* __restrict__ out)
+{
+    constexpr int G = kDsv41HaGroup;
+    extern __shared__ float ps[];          // [G][n], then row pointers [n]
+    const int n = past + nsel;
+    const float** rows = reinterpret_cast<const float**>(ps + (((size_t)G * n + 1) & ~(size_t)1));
+    const int h0 = blockIdx.y * G;
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    for (int t = threadIdx.x; t < G * n; t += blockDim.x) {
+        const int g = t / n, i = t - g * n;
+        ps[t] = probs[(size_t)(h0 + g) * (n + 1) + i];
+    }
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+        rows[i] = dsv41_key_row(win, comp, sel, i, past, pos, window, qh);
+    __syncthreads();
+    if (d >= qh) return;
+    float a[G];
+    #pragma unroll
+    for (int g = 0; g < G; ++g) a[g] = 0.0f;
+    // Issue kSumUnroll key loads before the dependent FMAs; each head still
+    // adds the keys in order i = 0..n-1.
+    constexpr int kSumUnroll = 32;
+    int i = 0;
+    for (; i + kSumUnroll <= n; i += kSumUnroll) {
+        float k[kSumUnroll];
+        #pragma unroll
+        for (int u = 0; u < kSumUnroll; ++u)
+            k[u] = rows[i + u][d];
+        #pragma unroll
+        for (int u = 0; u < kSumUnroll; ++u) {
+            #pragma unroll
+            for (int g = 0; g < G; ++g) a[g] = fmaf(ps[g * n + i + u], k[u], a[g]);
+        }
+    }
+    for (; i < n; ++i) {
+        const float k = rows[i][d];
+        #pragma unroll
+        for (int g = 0; g < G; ++g) a[g] = fmaf(ps[g * n + i], k, a[g]);
+    }
+    #pragma unroll
+    for (int g = 0; g < G; ++g) out[(size_t)(h0 + g) * qh + d] = a[g];
+}
+
+// Grow-only per-device scratch for the [H][n+1] score rows (the head
+// attention runs from host code, outside any CUDA-graph capture).
+static float* dsv41_ha_scratch(size_t floats) {
+    constexpr int kMaxDevices = 16;
+    static float* buf[kMaxDevices] = {};
+    static size_t cap[kMaxDevices] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevices) return nullptr;
+    if (floats > cap[dev]) {
+        if (buf[dev]) cudaFree(buf[dev]);
+        buf[dev] = nullptr; cap[dev] = 0;
+        if (cudaMalloc((void**)&buf[dev], floats * sizeof(float)) != cudaSuccess) {
+            cudaGetLastError(); return nullptr;
+        }
+        cap[dev] = floats;
+    }
+    return buf[dev];
+}
+
+extern "C" bool launch_dsv41_head_attention_grouped(
+    const float* q, const float* win, const float* comp, const int* sel,
+    int nsel, const float* sinks, int pos, int past, int window, int qh,
+    int H, float scale, float* out, cudaStream_t stream)
+{
+    constexpr int G = kDsv41HaGroup;
+    const int n = past + nsel;
+    if (n <= 0 || H % G != 0 || qh % 128 != 0) return false;
+    const size_t q_smem = (size_t)G * qh * sizeof(float);
+    const size_t p_smem = (((size_t)G * n + 1) & ~(size_t)1) * sizeof(float) +
+                          (size_t)n * sizeof(const float*);
+    const size_t s_smem = ((size_t)n + 1 + 32) * sizeof(float);
+    if (q_smem > 48 * 1024 || p_smem > 48 * 1024 || s_smem > 48 * 1024) return false;
+    float* scores = dsv41_ha_scratch((size_t)H * (n + 1));
+    if (!scores) return false;
+    const int keys_per_block = 32;
+    dsv41_ha_scores_kernel<<<dim3((n + keys_per_block - 1) / keys_per_block, H / G), 256,
+                             q_smem, stream>>>(q, win, comp, sel, nsel, sinks, pos, past,
+                                               window, qh, scale, scores, keys_per_block);
+    dsv41_ha_softmax_kernel<<<H, 256, s_smem, stream>>>(scores, n);
+    const int threads = 64;
+    dsv41_ha_sum_kernel<<<dim3((qh + threads - 1) / threads, H / G), threads, p_smem, stream>>>(
+        win, comp, sel, nsel, pos, past, window, qh, scores, out);
+    return cudaPeekAtLastError() == cudaSuccess;
+}
+
+extern "C" void launch_dsv41_head_attention_reference(
     const float* q, const float* win, const float* comp, const int* sel,
     int nsel, const float* sinks, int pos, int past, int window, int qh,
     int H, float scale, float* out, cudaStream_t stream)
@@ -166,6 +374,18 @@ extern "C" void launch_dsv41_head_attention(
     const size_t shared = ((size_t)qh + (size_t)n + 1 + (size_t)n + 32) * sizeof(float);
     dsv41_head_attn_kernel<<<H, 256, shared, stream>>>(
         q, win, comp, sel, nsel, sinks, pos, past, window, qh, scale, out);
+}
+
+extern "C" void launch_dsv41_head_attention(
+    const float* q, const float* win, const float* comp, const int* sel,
+    int nsel, const float* sinks, int pos, int past, int window, int qh,
+    int H, float scale, float* out, cudaStream_t stream)
+{
+    if (launch_dsv41_head_attention_grouped(q, win, comp, sel, nsel, sinks, pos,
+                                            past, window, qh, H, scale, out, stream))
+        return;
+    launch_dsv41_head_attention_reference(q, win, comp, sel, nsel, sinks, pos, past,
+                                          window, qh, H, scale, out, stream);
 }
 
 // Apply the forward or inverse interleaved RoPE to the rope slice of every
