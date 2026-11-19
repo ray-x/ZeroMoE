@@ -6,6 +6,17 @@
   optimizations below have not been compared with llama.cpp (teacher-forced), and the 90%-of-llama.cpp
   and `check_full_graph_moe_perf.py` gates have not been run. See "Open acceptance gaps".
 
+## Update 2026-11-20 (2): decode misses staged to VRAM, 14.1 -> 16.7 tok/s
+
+With `graph_cache_moe_cpu_cold_decode = false` and `deepseek_v41_decode_moe_strategy = "h2d"` (now in
+`configs/bench/deepseek_v41_iq2xxs_fullres_dual_gpu.toml`; prefill keeps `graph_cache_moe_cpu_cold = true`),
+the ~5% of routed experts that miss VRAM are uploaded from pinned DDR into the 160 dynamic slots instead of
+running on the CPU lane, and the CPU merge node leaves the decode graph. Same binary (`baf4119`) and workload:
+CPU lane 13.80 / 14.16 / 14.10 tok/s; h2d without the CPU node **16.48 / 16.82 / 16.78**, repeat
+16.47 / 16.87 / 16.65 (warm 59.4-61.2 ms/token); h2d with the CPU node still in the graph 16.10 / 16.56 / 16.39;
+`split` 14.01 / 14.19 / 14.42. Prefill unchanged (90-92 tok/s). Tokens byte-identical to master in every run;
+full-fit gate PASS. Evidence: `build_mtp_results/2026-11-19-dsv41-single-host-decode/` (`miss-*`).
+
 ## Update 2026-11-20: raw-SWA layers on the device (+8.9% decode)
 
 Same hardware, model, workload and config as v104 (NVMe paths, `direct_io = true`), measured with

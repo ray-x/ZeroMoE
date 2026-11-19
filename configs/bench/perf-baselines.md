@@ -863,6 +863,15 @@ Cleanup note: after Trial 47 the measurement-only code was removed (evict/lock t
 
 Update (2026-10-20): `ZEROMOE_OFFLOAD_RETARGET` is now on by default whenever SSD offload is active; `=0` disables. See `docs/offload-retarget.md`.
 
+## DeepSeek V4.1 Flash (2026-11-20, baf4119 + h2d decode misses) -- CURRENT BEST (performance only; not parity-validated)
+Same hardware/model/workload as below; config adds `graph_cache_moe_cpu_cold_decode = false`, `deepseek_v41_decode_moe_strategy = "h2d"`.
+| Metric | CPU miss lane | h2d, no CPU node |
+|---|---|---|
+| Decode tok/s (req 1/2/3) | 13.80 / 14.16 / 14.10 | 16.48 / 16.82 / 16.78; repeat 16.47 / 16.87 / 16.65 |
+| Warm decode ms/token | 70.3-71.3 | 59.4-61.2 |
+| Prefill tok/s | 90-92 | 90-92 |
+Rejected: `split` (14.0-14.4), h2d keeping the CPU merge node (16.1-16.6).
+
 ## DeepSeek V4.1 Flash (2026-11-20, baf4119) -- raw-SWA layers on the device (performance only; not parity-validated)
 Same hardware/model/workload/config as v104 below; `zeromoe bench`, 3 reps per process, two processes.
 | Metric | master a8577b7 | baf4119 |
