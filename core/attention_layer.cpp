@@ -3596,6 +3596,39 @@ void dsv4_attention_gguf(StreamingEngine &engine, int layer_idx,
     std::memset(out_context, 0, (size_t)S * D * sizeof(float));
     return;
   }
+  // V4.1 raw-SWA decode: grouped attn_output_a and attn_output_b in one
+  // device pass over the resident quantized weights, the path the
+  // compressed layers' grouped_outproj_node uses. The CPU fallback below
+  // streams a 134 MB F32 copy of attn_output_a from DDR per layer per token;
+  // the dsv4_outproj_gpu F32 VRAM mirror does not fit beside the
+  // single-host expert pool.
+  if (engine.family_ops.family == ModelFamily::DeepSeek_V41 && S == 1 &&
+      engine.gpu && !cpu_only_mode() && woa_it->second.device_ptr &&
+      (woa_it->second.meta.type == GGUFType::Q5_K ||
+       woa_it->second.meta.type == GGUFType::Q4_K ||
+       woa_it->second.meta.type == GGUFType::Q6_K) &&
+      group_in * o_groups == H * qh) {
+    auto wob_it = engine.resident_layers.find(p + "attn_output_b.weight");
+    if (wob_it != engine.resident_layers.end() &&
+        wob_it->second.device_ptr && !wob_it->second.gpu_fast_ptr &&
+        wob_it->second.meta.type != GGUFType::BF16 &&
+        engine.gpu->grouped_output_proj_ab_host(
+            woa_it->second.meta.type, woa_it->second.device_ptr,
+            (size_t)row_bytes(woa_it->second.meta.type, group_in) * o_rank,
+            o_groups, o_rank, group_in, wob_it->second.meta.type,
+            wob_it->second.device_ptr, D, head_contexts.data(),
+            out_context)) {
+      check_finite_attn("out_context (device grouped attn_output_a+b)",
+                        layer_idx, out_context, (size_t)D, D);
+      static std::atomic<bool> logged{false};
+      if (!logged.exchange(true))
+        LOG_INFO("[DSV41-SWA-OUTPROJ] raw-SWA decode out-projection on the "
+                 "device (layer %d, A=%s)\n", layer_idx,
+                 gpu_type_name(woa_it->second.meta.type));
+      PERF_END(dsv4_outproj, t_attn_outproj);
+      return;
+    }
+  }
   // Dequantize once per layer, cached -- same pattern as V3's WUK/WUV
   // (attn_output_a is a static model weight, identical on every call for
   // this layer_idx). (b) layout interpretation -- see this function's
