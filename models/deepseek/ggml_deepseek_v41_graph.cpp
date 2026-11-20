@@ -567,11 +567,6 @@ ggml_tensor *build_v41_attention(
       auto *iw = ggml_scale(ctx, v41_matmul(ctx, ww, cur),
                            1.0f / std::sqrt(float(idim * ih)));
       auto *k = ggml_permute(ctx, ik->second, 0, 2, 1, 3);
-      auto *score = v41_matmul(ctx, k, ggml_permute(ctx, iq, 0, 2, 1, 3));
-      score = ggml_cont(ctx, ggml_permute(ctx, score, 2, 1, 0, 3));
-      score = ggml_sum_rows(ctx, ggml_mul(ctx, ggml_relu(ctx, score), iw));
-      score = ggml_cont_2d(ctx, ggml_permute(ctx, score, 2, 1, 0, 3),
-                           ncompressed, g.S);
       float *causal_data = nullptr;
       auto *causal = v41_host_f32(g, ctx, {ncompressed, g.S},
                                   "dsv41_indexer_causal", &causal_data);
@@ -580,19 +575,28 @@ ggml_tensor *build_v41_attention(
         for (int kpos = 0; kpos < ncompressed; ++kpos)
           causal_data[(size_t)t * ncompressed + kpos] =
               kpos < (t + 1) / ratio ? 0.0f : -INFINITY;
-      score = ggml_add(ctx, score, causal);
       const int topk = c.dsv4_indexer_top_k;
-      auto *ids = ggml_cont(ctx, ggml_top_k(ctx, score, topk));
-      // Keep the top-k I32 indices. ggml_set_rows accepts I32 directly;
-      // converting them to I64 creates a GGML_OP_CPY that the CPU backend
-      // cannot execute when a long-prompt graph split places it on CPU.
-      auto *all = ggml_fill(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32,
-                                                   1, ncompressed, g.S), -INFINITY);
-      auto *zeros = ggml_fill(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32,
-                                                     1, topk, g.S), 0.0f);
-      compressed_mask = ggml_set_rows(ctx, all, zeros, ids);
-      compressed_mask = ggml_reshape_2d(ctx, compressed_mask, ncompressed, g.S);
-      compressed_mask = ggml_add(ctx, compressed_mask, causal);
+      // The score tensor is [ncompressed, heads, tokens]: quadratic in the
+      // prompt. Build it per chunk of query tokens so long prompts fit; each
+      // token's scores, top-k and mask row are computed exactly as before.
+      constexpr int kChunk = 256;
+      for (int t0 = 0; t0 < g.S; t0 += kChunk) {
+        const int n = std::min(kChunk, g.S - t0);
+        auto *iqc = ggml_view_3d(ctx, iq, idim, ih, n, iq->nb[1], iq->nb[2], (size_t)t0 * iq->nb[2]);
+        auto *iwc = ggml_view_2d(ctx, iw, iw->ne[0], n, iw->nb[1], (size_t)t0 * iw->nb[1]);
+        auto *score = v41_matmul(ctx, k, ggml_permute(ctx, iqc, 0, 2, 1, 3));
+        score = ggml_cont(ctx, ggml_permute(ctx, score, 2, 1, 0, 3));
+        score = ggml_sum_rows(ctx, ggml_mul(ctx, ggml_relu(ctx, score), iwc));
+        score = ggml_cont_2d(ctx, ggml_permute(ctx, score, 2, 1, 0, 3), ncompressed, n);
+        auto *causal_c = ggml_view_2d(ctx, causal, ncompressed, n, causal->nb[1], (size_t)t0 * causal->nb[1]);
+        score = ggml_add(ctx, score, causal_c);
+        auto *ids = ggml_cont(ctx, ggml_top_k(ctx, score, topk));
+        auto *all = ggml_fill(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, ncompressed, n), -INFINITY);
+        auto *zeros = ggml_fill(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, topk, n), 0.0f);
+        auto *mc = ggml_reshape_2d(ctx, ggml_set_rows(ctx, all, zeros, ids), ncompressed, n);
+        mc = ggml_add(ctx, mc, causal_c);
+        compressed_mask = compressed_mask ? ggml_concat(ctx, compressed_mask, mc, 1) : mc;
+      }
       index_masks[layer] = compressed_mask;
     } else {
       auto it = index_masks.find(index_source);
