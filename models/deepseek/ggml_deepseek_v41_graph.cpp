@@ -1946,6 +1946,12 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
     }
     auto *weighted = ggml_mul(g.ctx, ffn.down, weights);
     auto *branch = moe_routed::sum_topk(g.ctx, weighted, g.D, g.S, c.topk);
+    // Pin the expert matmuls to the pool's GPU too. Unpinned, their backend
+    // comes from the scheduler's expansion from neighbouring nodes, which can
+    // place a second pool's experts on the first GPU and copy the slot pool
+    // across every token.
+    for (ggml_tensor *t : {ffn.gate_up, ffn.gate, ffn.up, ffn.act, ffn.down})
+      if (t) ggml_backend_sched_set_tensor_backend(g.sched, t, pool.backend);
     ggml_backend_sched_set_tensor_backend(g.sched, weighted, pool.backend);
     ggml_backend_sched_set_tensor_backend(g.sched, branch, pool.backend);
     sum = sum ? ggml_add(g.ctx, sum, branch) : branch;
