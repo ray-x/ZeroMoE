@@ -785,16 +785,20 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
     std::fill(scratch->expert_freq.begin(), scratch->expert_freq.end(), 0);
     std::fill(scratch->first_needed_by_token.begin(),
               scratch->first_needed_by_token.end(), INT_MAX);
-    for (int k = 0; k < c.topk; ++k) {
-      const int id = ids[k];
-      if (id < 0 || id >= c.n_experts)
-        throw std::runtime_error("DeepSeek GPU router returned an invalid expert id");
-      scratch->tok_topk_ids[(size_t)k] = id;
-      scratch->tok_topk_weights[(size_t)k] = weights[k];
-      scratch->expert_freq[(size_t)id]++;
-      scratch->first_needed_by_token[(size_t)id] = 0;
-      e.bump_route_freq(site.layer, id);
-    }
+    for (int t = 0; t < g.S; ++t)
+      for (int k = 0; k < c.topk; ++k) {
+        const size_t i = (size_t)t * c.topk + k;
+        const int id = ids[i];
+        if (id < 0 || id >= c.n_experts)
+          throw std::runtime_error("DeepSeek GPU router returned an invalid expert id");
+        scratch->tok_topk_ids[i] = id;
+        scratch->tok_topk_weights[i] = weights[i];
+        scratch->expert_freq[(size_t)id]++;
+        if (scratch->first_needed_by_token[(size_t)id] == INT_MAX)
+          scratch->first_needed_by_token[(size_t)id] = t;
+        e.bump_route_freq(site.layer, id);
+        if (g.S > 1) e.bump_route_freq_prefill(site.layer, id);
+      }
   } else {
     MoePipelineContext context{e, *ram, *prefetch, site.layer,
         static_cast<const float *>(src->data), g.S, scratch->moe_out.data(), *scratch,
@@ -1849,7 +1853,8 @@ ggml_tensor *v41_xfer_marker(FullGraph &g, zeromoe::graph::CudaDeviceOpContext &
 bool v41_decode_gpu_router_ok(const FullGraph &g) {
   const auto &c = g.engine->model_file.architecture_config;
   const auto &tun = zeromoe::graphsettings::active_settings().tun;
-  return g.decode_mode && g.S == 1 &&
+  // Prefill too (any S) when no CPU expert lane is configured for it.
+  return (g.decode_mode ? g.S == 1 : g.S >= 1) &&
          !zeromoe::deepseek_graph::use_cpu_cold_graph(
              g.decode_mode, g.S, tun.cache_moe_cpu_cold.value != 0,
              tun.cache_moe_cpu_cold_decode.value != 0) &&
