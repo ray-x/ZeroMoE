@@ -1098,6 +1098,13 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
             loc = topo->upload_expert_async(site.layer, expert, block->slab_buffer,
                                             bytes, preferred, block->slab_pinned,
                                             prefer_bounce_upload);
+            // The preferred GPU often has no free slot for this layer. Try any
+            // GPU asynchronously before the synchronous fallback below, which
+            // registers the source, copies and blocks the host for the DMA.
+            if (!loc && g.decode_mode)
+              loc = topo->upload_expert_async(site.layer, expert, block->slab_buffer,
+                                              bytes, -1, block->slab_pinned,
+                                              prefer_bounce_upload);
             if (loc) {
               // Protect the slot before another cache worker can observe its
               // completed event and evict it. The graph will not read the data
