@@ -863,6 +863,19 @@ Cleanup note: after Trial 47 the measurement-only code was removed (evict/lock t
 
 Update (2026-10-20): `ZEROMOE_OFFLOAD_RETARGET` is now on by default whenever SSD offload is active; `=0` disables. See `docs/offload-retarget.md`.
 
+## DeepSeek V4.1 Flash batch prefill (2026-11-21, f2e13be) -- CURRENT BEST PREFILL (performance only; not parity-validated)
+Profile `configs/bench/deepseek_v41_iq2xxs_batch_prefill_dual_gpu.toml` (400 dynamic slots, no prefill CPU lane, 3090/5060 Ti
+caches 15.5/14.3 GB, host_ram_gb 121.5); same hardware/model as below. One full-graph prefill pass, 3 reps per process.
+| Prompt | Prefill tok/s (rep 1/2/3) |
+|---|---|
+| 944 tokens (shipped decode profile, for reference) | 92.5 |
+| 2,053 tokens | 164.2 / 171.2 / - |
+| 3,316 tokens | 207.3 / 214.7 / 215.1 |
+Changes: GPU router for prefill (no CPU lane), next-layer GPU-pilot prefetch into free dynamic slots, indexer scores built per
+256-token query chunk (workspace at 2,053 tokens 2.44 -> 1.33 GiB; 3,316 tokens fit at 2.24 GiB). Full-fit PASS; 2k output
+token-identical to the unchunked and host-router runs. Decode in this profile has fewer pinned experts (2,874 vs 3,566).
+Shipped decode profile re-checked on f2e13be: decode 31.10 tok/s, 0/64 disagreements, prefill 92.5.
+
 ## DeepSeek V4.1 Flash (2026-11-20, 4b88537) -- CURRENT BEST (performance only; not parity-validated)
 Same hardware/model/workload/config as the 68cc09b entry (h2d-nocpu profile, RTX 3090 + RTX 5060 Ti,
 DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS + Engram IQ4_NL, 959-token prompt, 64 tokens); 3 reps per process,

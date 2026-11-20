@@ -6,6 +6,21 @@
   optimizations below have not been compared with llama.cpp (teacher-forced), and the 90%-of-llama.cpp
   and `check_full_graph_moe_perf.py` gates have not been run. See "Open acceptance gaps".
 
+## Update 2026-11-21: batch prefill > 200 tok/s
+
+Prefill of the 944-token prompt is PCIe-bound (~63 GB of staged expert uploads, 5.2 s of 10.7 s; GPU kernels ~2.4 s), so
+it cannot pass ~180 tok/s; longer prompts amortize the uploads (a 2k-token batch already routes to 80-95% of each layer's
+experts). What blocked them, and the fixes (profile `configs/bench/deepseek_v41_iq2xxs_batch_prefill_dual_gpu.toml`):
+- 160 shared dynamic slots < one layer's misses (273 at layer 0 for 2,053 tokens): the overflow ran on the CPU lane
+  (killed after 15 min). The batch profile has 400 slots and no prefill CPU lane.
+- The GPU router now also serves prefill when no CPU lane is configured (routing 1.9 s -> 0.01 s per 2k prefill).
+- The cache step prefetches the next layer's experts predicted by a GPU pilot (next layer's router on this layer's
+  FFN input) into the dynamic slots left free, asynchronously.
+- The compressed-attention indexer score tensor is quadratic in the prompt; it is now built per 256-token query chunk
+  (workspace at 2,053 tokens 2.44 -> 1.33 GiB).
+Result: 3,316 tokens 207.3 / 214.7 / 215.1 tok/s; 2,053 tokens 171 tok/s. Prefetching every non-resident expert (560
+slots) was slower (141 tok/s: 30% more upload volume). Chunked prefill (`-ub 1024`) drops to 12 tok/s (not the graph path).
+
 ## Update 2026-11-20 (4): stock ggml ops for projections, attention and router, 18.8 -> 31.1 tok/s
 
 Same profile and workload as update (2). Single-host decode, median of 3 reps, decode tokens forced to the
