@@ -2072,6 +2072,11 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
     auto *weights = ggml_cont(g.ctx, ggml_view_2d(g.ctx, payload, c.topk, g.S,
                           payload->nb[1], offset + c.topk * sizeof(float)));
     weights = ggml_reshape_3d(g.ctx, weights, 1, c.topk, g.S);
+    // Keep each pool's route inputs on its own GPU; otherwise the scheduler can
+    // place them on the other GPU and add a cross-GPU copy in front of a split.
+    for (ggml_tensor *t : {ids, weights, ids->src[0], weights->src[0]})
+      if (t && t->op != GGML_OP_VIEW && t->op != GGML_OP_RESHAPE && t->op != GGML_OP_NONE)
+        ggml_backend_sched_set_tensor_backend(g.sched, t, pool.backend);
     const float clamp = layer < (int)c.swiglu_clamp_exp.size() ? c.swiglu_clamp_exp[layer] : 0.0f;
     auto ffn = moe_routed::expert_ffn(g.ctx, ew, x3, ids, clamp, swiglu_clamp_fused());
     if (!ffn.down) {
