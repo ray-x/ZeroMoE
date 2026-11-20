@@ -1776,13 +1776,19 @@ void v41_cache_cpu_merge_node(ggml_tensor *dst, int ith, int, void *ud) {
 bool v41_xfer_send(const ggml_tensor *node, void *stream, void *user) {
   auto &x = *static_cast<V41CacheMoeSite::Xfer *>(user);
   auto s = static_cast<cudaStream_t>(stream);
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  cudaStreamIsCapturing(s, &cap);
   return cudaMemcpyAsync(x.host, node->src[2]->data, x.bytes, cudaMemcpyDeviceToHost, s) == cudaSuccess &&
-         cudaEventRecordWithFlags(x.ev, s, cudaEventRecordExternal) == cudaSuccess;
+         cudaEventRecordWithFlags(x.ev, s, cap == cudaStreamCaptureStatusActive
+                                              ? cudaEventRecordExternal : cudaEventRecordDefault) == cudaSuccess;
 }
 bool v41_xfer_recv(const ggml_tensor *node, void *stream, void *user) {
   auto &x = *static_cast<V41CacheMoeSite::Xfer *>(user);
   auto s = static_cast<cudaStream_t>(stream);
-  return cudaStreamWaitEvent(s, x.ev, cudaEventWaitExternal) == cudaSuccess &&
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  cudaStreamIsCapturing(s, &cap);
+  return cudaStreamWaitEvent(s, x.ev, cap == cudaStreamCaptureStatusActive
+                                          ? cudaEventWaitExternal : cudaEventWaitDefault) == cudaSuccess &&
          cudaMemcpyAsync(node->data, x.host, x.bytes, cudaMemcpyHostToDevice, s) == cudaSuccess;
 }
 // A CUDA-backend marker (patches/ggml-host-node/0001): CPY of a dummy leaf into
