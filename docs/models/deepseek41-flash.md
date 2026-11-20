@@ -18,7 +18,8 @@ experts). What blocked them, and the fixes (profile `configs/bench/deepseek_v41_
   FFN input) into the dynamic slots left free, asynchronously.
 - The compressed-attention indexer score tensor is quadratic in the prompt; it is now built per 256-token query chunk
   (workspace at 2,053 tokens 2.44 -> 1.33 GiB).
-Result: 3,316 tokens 207.3 / 214.7 / 215.1 tok/s; 2,053 tokens 171 tok/s. Prefetching every non-resident expert (560
+Result: 3,316 tokens 207.3 / 214.7 / 215.1 tok/s; 2,053 tokens 171 tok/s. Decode in the batch profile: 26.7 tok/s
+(fewer pinned experts; the decode profile keeps 31.1), and its 944-token prefill 110.9 tok/s. Prefetching every non-resident expert (560
 slots) was slower (141 tok/s: 30% more upload volume). Chunked prefill (`-ub 1024`) drops to 12 tok/s (not the graph path).
 
 ## Update 2026-11-20 (4): stock ggml ops for projections, attention and router, 18.8 -> 31.1 tok/s

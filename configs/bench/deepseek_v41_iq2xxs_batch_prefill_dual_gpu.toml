@@ -2,7 +2,7 @@
 # Differs from deepseek_v41_iq2xxs_fullres_dual_gpu.toml only in: 400 dynamic VRAM slots (stage a whole layer's
 # misses, no CPU spill), no CPU cold lane in prefill (GPU router + next-layer prefetch), 3090/5060 Ti caches 15.5/14.3 GB
 # (prefill workspace and ggml pool room), host_ram_gb 121.5 and 1 GB request headroom (larger DDR complement).
-# Measured: 3316 tokens 207-215 tok/s (f2e13be). Fewer pinned experts (2874 vs 3566): decode is slower than the decode profile.
+# Measured: 3316 tokens 207-215 tok/s (f2e13be). Fewer pinned experts (2874 vs 3566): decode 26.7 tok/s vs 31.1 in the decode profile.
 # DeepSeek V4.1 decode-ranked CPU/split profile from observed route logs.
 # Loads only the route union observed in the exact CPU/split test workload.
 # 160 dynamic VRAM slots remain for prefill staging and decode cache use; decode misses use CPU.

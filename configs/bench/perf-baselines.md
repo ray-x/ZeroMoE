@@ -875,6 +875,8 @@ Changes: GPU router for prefill (no CPU lane), next-layer GPU-pilot prefetch int
 256-token query chunk (workspace at 2,053 tokens 2.44 -> 1.33 GiB; 3,316 tokens fit at 2.24 GiB). Full-fit PASS; 2k output
 token-identical to the unchunked and host-router runs. Decode in this profile has fewer pinned experts (2,874 vs 3,566).
 Shipped decode profile re-checked on f2e13be: decode 31.10 tok/s, 0/64 disagreements, prefill 92.5.
+Decode in the batch profile (944-token prompt, 64 forced tokens, step11-batchprofile-decode-tf): 26.70 (26.14-27.47) tok/s,
+p50 36.8 ms, 0/64 disagreements, full-fit PASS; its 944-token prefill is 110.9 tok/s.
 
 ## DeepSeek V4.1 Flash (2026-11-20, 4b88537) -- CURRENT BEST (performance only; not parity-validated)
 Same hardware/model/workload/config as the 68cc09b entry (h2d-nocpu profile, RTX 3090 + RTX 5060 Ti,
