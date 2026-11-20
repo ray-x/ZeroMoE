@@ -20,6 +20,7 @@
 #include "vram_dynamic_slot_plan.hpp"
 #include "prefill_warmup_manager.hpp"
 #include "cpu_expert_executor.hpp"
+#include "cuda_device_op.hpp"
 #include <algorithm>
 #include <omp.h>
 #include <thread>
@@ -703,6 +704,18 @@ struct V41CacheMoeSite {
   // top-k ids (src[0], I32) and weights (src[1], F32) and the payload carries
   // no copy of the normed input.
   bool gpu_routes = false;
+  // Decode: the other GPU's expert branch reaches the graph GPU through two
+  // device-op markers instead of a scheduler input, so the graph GPU's split
+  // (its own experts, the shared expert) does not wait for that GPU at its
+  // start. send: other GPU's stream, D2H into xfer_host, record xfer_ev.
+  // recv: graph GPU's stream, wait xfer_ev, H2D into the marker's output.
+  struct Xfer {
+    zeromoe::graph::CudaDeviceOpContext send, recv;
+    cudaEvent_t ev = nullptr;
+    float *host = nullptr;
+    size_t bytes = 0;
+  };
+  std::vector<std::unique_ptr<Xfer>> xfers;
   std::vector<V41CachePool> pools;
   std::vector<V41CacheHold> holds;
   std::future<void> cpu_job;
@@ -720,7 +733,13 @@ struct V41CacheMoeSite {
     for (auto &h : holds) h.topo->release_hold(h.layer, h.expert, h.ptr, false);
     holds.clear();
   }
-  ~V41CacheMoeSite() { release(); }
+  ~V41CacheMoeSite() {
+    release();
+    for (auto &x : xfers) {
+      if (x->ev) cudaEventDestroy(x->ev);
+      if (x->host) cudaFreeHost(x->host);
+    }
+  }
 };
 // Prefill and decode graphs own separate site lists: the decode graph is shut
 // down and rebuilt around each prefill, and must not free the sites of a
@@ -1754,6 +1773,31 @@ void v41_cache_cpu_merge_node(ggml_tensor *dst, int ith, int, void *ud) {
            released_holds);
 }
 
+bool v41_xfer_send(const ggml_tensor *node, void *stream, void *user) {
+  auto &x = *static_cast<V41CacheMoeSite::Xfer *>(user);
+  auto s = static_cast<cudaStream_t>(stream);
+  return cudaMemcpyAsync(x.host, node->src[2]->data, x.bytes, cudaMemcpyDeviceToHost, s) == cudaSuccess &&
+         cudaEventRecordWithFlags(x.ev, s, cudaEventRecordExternal) == cudaSuccess;
+}
+bool v41_xfer_recv(const ggml_tensor *node, void *stream, void *user) {
+  auto &x = *static_cast<V41CacheMoeSite::Xfer *>(user);
+  auto s = static_cast<cudaStream_t>(stream);
+  return cudaStreamWaitEvent(s, x.ev, cudaEventWaitExternal) == cudaSuccess &&
+         cudaMemcpyAsync(node->data, x.host, x.bytes, cudaMemcpyHostToDevice, s) == cudaSuccess;
+}
+// A CUDA-backend marker (patches/ggml-host-node/0001): CPY of a dummy leaf into
+// a graph-allocated output; `dep` is a formal source that orders it.
+ggml_tensor *v41_xfer_marker(FullGraph &g, zeromoe::graph::CudaDeviceOpContext &op,
+                             ggml_tensor *dep, ggml_backend_t backend, const char *name, int layer) {
+  auto *dst = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, g.D, g.S);
+  auto *m = ggml_cpy(g.ctx, ggml_dup_tensor(g.ctx, dst), dst);
+  m->extra = &op;
+  m->src[2] = dep;
+  ggml_set_name(m, (std::string(name) + std::to_string(layer)).c_str());
+  ggml_backend_sched_set_tensor_backend(g.sched, m, backend);
+  return m;
+}
+
 // The decode router runs on the GPU unless something needs the host router:
 // a CPU expert lane (needs the normed input on the host), hash/group
 // routing, another gating function, or the pilot predictors that live in
@@ -1967,6 +2011,7 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
   if (!x) x = ggml_cont(g.ctx, ggml_view_2d(g.ctx, payload, g.D, g.S, payload->nb[1], 0));
   auto *x3 = ggml_reshape_3d(g.ctx, x, g.D, 1, g.S);
   ggml_tensor *sum = nullptr;
+  std::vector<std::pair<ggml_tensor *, V41CachePool>> remote;
   for (size_t b = 0; b < ptr->pools.size(); ++b) {
     const auto &pool = ptr->pools[b];
     auto tensor = [&](const GGUFTensor *m, size_t offset, int ne0, int ne1) {
@@ -2038,6 +2083,10 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
       if (t) ggml_backend_sched_set_tensor_backend(g.sched, t, pool.backend);
     ggml_backend_sched_set_tensor_backend(g.sched, weighted, pool.backend);
     ggml_backend_sched_set_tensor_backend(g.sched, branch, pool.backend);
+    if (g.decode_mode && g.S == 1 && pool.backend != g.cuda) {
+      remote.push_back({branch, pool});
+      continue;
+    }
     sum = sum ? ggml_add(g.ctx, sum, branch) : branch;
   }
   auto *sg = v41_weight(g, g.ctx, p + "ffn_gate_shexp.weight");
@@ -2061,7 +2110,28 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
   else
     shared_act = ggml_swiglu_split(g.ctx, gate, up);
   auto *shared = v41_matmul(g.ctx, sd, shared_act);
-  auto *combined = ggml_add(g.ctx, sum, shared);
+  auto *combined = sum ? ggml_add(g.ctx, sum, shared) : shared;
+  for (auto &[branch, pool] : remote) {
+    auto x = std::make_unique<V41CacheMoeSite::Xfer>();
+    x->bytes = (size_t)g.D * g.S * sizeof(float);
+    int prev = 0;
+    cudaGetDevice(&prev);
+    cudaSetDevice(pool.device);
+    const bool ok = cudaEventCreateWithFlags(&x->ev, cudaEventDisableTiming) == cudaSuccess &&
+                    cudaHostAlloc(reinterpret_cast<void **>(&x->host), x->bytes, cudaHostAllocPortable) == cudaSuccess;
+    cudaSetDevice(prev);
+    if (!ok) { LOG_ERROR("[DSV41-CACHE-MOE] layer=%d cross-GPU transfer setup failed\n", layer); return nullptr; }
+    x->send.enqueue = v41_xfer_send; x->send.user = x.get();
+    x->recv.enqueue = v41_xfer_recv; x->recv.user = x.get();
+    auto *send = v41_xfer_marker(g, x->send, branch, pool.backend, "dsv41_xfer_send_l", layer);
+    // Put the other GPU's branch (and its send) into the graph now, ahead of
+    // the graph GPU's remaining work of this layer.
+    ggml_build_forward_expand(g.graph, send);
+    auto *recv = v41_xfer_marker(g, x->recv, combined, g.cuda, "dsv41_xfer_recv_l", layer);
+    combined = ggml_add(g.ctx, combined, recv);
+    ggml_backend_sched_set_tensor_backend(g.sched, combined, g.cuda);
+    ptr->xfers.push_back(std::move(x));
+  }
   if (!ptr->cpu_cold_graph) return combined;
   ggml_tensor *merge_args[] = {combined};
   auto *merged = ggml_custom_4d(g.ctx, GGML_TYPE_F32, g.D, g.S, 1, 1,
