@@ -57,6 +57,16 @@ bool deepseek_v41_decode_range_run(StreamingEngine &engine, int lo, int hi, int 
 bool deepseek_v41_split_decode_prepare(StreamingEngine &engine, int split_layer, int pos, const int *token_ids);
 bool deepseek_v41_split_decode_run(StreamingEngine &engine, int split_layer, float *hidden, int pos,
                                    const int *token_ids, float *logits, int vocab);
+// ---- multi-token decode ("verify") passes, for speculative decoding ----------------------------------------------
+// One graph decodes S tokens (2 <= S <= 8) at positions pos..pos+S-1 over layers [lo, hi) (hi < 0: to the last
+// layer), on the committed state at `pos`. Every DsvRangeIO buffer holds S tokens (streams D*HC*S, carry HC*S,
+// hidden D*S, logits vocab*S, token-major). The pass leaves the persistent attention and Engram state untouched;
+// deepseek_v41_verify_commit keeps its first `accepted` tokens (1 <= accepted <= S), and the next pass then starts at
+// pos + accepted. A pass must be committed before the next pass of the same graph runs.
+bool deepseek_v41_verify_prepare(StreamingEngine &engine, int lo, int hi, int S);
+bool deepseek_v41_verify_run(StreamingEngine &engine, int lo, int hi, int pos, int S, const int *token_ids,
+                             const DsvRangeIO &io, double *compute_ms = nullptr);
+bool deepseek_v41_verify_commit(StreamingEngine &engine, int lo, int hi, int S, int accepted);
 int deepseek_v41_full_graph_device_expert_layers();
 bool deepseek_v41_rebalance_prefill_dynamic_cache(
     StreamingEngine &engine, RAMSafetyManager &ram,

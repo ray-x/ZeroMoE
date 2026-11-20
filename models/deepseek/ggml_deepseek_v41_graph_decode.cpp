@@ -102,6 +102,7 @@ struct DecodeGraph : FullGraph {
     ggml_tensor *keys_cur = nullptr, *ikeys_cur = nullptr;  // after this token's commit
     ggml_tensor *commit_row = nullptr, *pend_slot = nullptr, *commit_pos = nullptr,
                 *vis_mask = nullptr;
+    ggml_tensor *pair_idx = nullptr;  // verify graphs, ratio > 1: I32 [ratio * S]
     int wb_key = -1, wb_ikey = -1, wb_pkv = -1, wb_psc = -1;  // write-back rows
   };
   std::map<int, CompSource> comp_src;
@@ -118,6 +119,20 @@ struct DecodeGraph : FullGraph {
   // Engram layers on the GPU: per layer, the hashed table rows for this token
   // (host input, filled before compute); projection and gate are graph ops.
   std::vector<std::pair<int, ggml_tensor *>> engram_rows;
+  // ---- multi-token decode (verify) graphs, S > 1 ----
+  // A verify pass decodes S tokens at positions pos..pos+S-1 in one graph. It
+  // never writes the persistent device state: query j attends a per-query copy
+  // of the window ring holding the batch rows t <= j (ring_idx), and the
+  // compressed/indexer keys of the batch go into per-pass copies. The caller
+  // keeps the first `accepted` tokens with verify_commit, which writes their
+  // staged rows to the host state and the device copies.
+  std::vector<int> tok_buf;           // the S input token ids
+  ggml_tensor *ring_idx = nullptr;    // I64 [S, 1, S]: ring row of batch token t in query j's copy
+  int state_pos = -1;                 // device attention state holds positions < state_pos
+  int verify_pos = -1;                // position of the last uncommitted verify pass (-1: none)
+  bool engram_saved = false;          // Engram token history before that pass
+  std::vector<int32_t> engram_hist;
+  int64_t engram_next_pos = 0;
   ~DecodeGraph() {
     if (raw_buffer) ggml_backend_buffer_free(raw_buffer);
     if (raw_ctx) ggml_free(raw_ctx);
@@ -147,7 +162,7 @@ bool v41_grouped_outproj_gpu_enabled() {
 
 void mark_trace(DecodeGraph &g, const char *label, int layer,
                 ggml_tensor *value) {
-  if (!value || !dsv41_trace::directory() ||
+  if (!value || g.S > 1 || !dsv41_trace::directory() ||
       (dsv41_trace::selected_layer() >= 0 &&
        dsv41_trace::selected_layer() != layer))
     return;
@@ -590,7 +605,7 @@ bool build_qkv(DecodeGraph &g, ggml_tensor *cur, const std::string &p, QkvNodes 
   auto rms = [&](ggml_tensor *x, ggml_tensor *w) {
     return ggml_mul(g.ctx, ggml_rms_norm(g.ctx, x, c.eps), w);
   };
-  auto *x = ggml_reshape_2d(g.ctx, ggml_cont(g.ctx, cur), g.D, 1);
+  auto *x = ggml_reshape_2d(g.ctx, ggml_cont(g.ctx, cur), g.D, g.S);
   n.normed = rms(x, an);
   n.qlr = rms(ggml_mul_mat(g.ctx, qaw, n.normed), qan);
   n.q = ggml_mul_mat(g.ctx, qbw, n.qlr);
@@ -614,6 +629,13 @@ ggml_tensor *build_grouped_outproj(DecodeGraph &g, ggml_tensor *context,
       ggml_nelements(wa) != (int64_t)group_in * rank * groups)
     return nullptr;
   auto *wa3 = ggml_reshape_3d(g.ctx, wa, group_in, rank, groups);
+  if (g.S > 1) {
+    // Same as the prefill graph: [group_in, groups, S] -> [group_in, S, groups].
+    auto *in = ggml_permute(g.ctx, ggml_reshape_3d(g.ctx, ggml_cont(g.ctx, context), group_in, groups, g.S),
+                            0, 2, 1, 3);
+    auto *ga = ggml_permute(g.ctx, ggml_mul_mat(g.ctx, wa3, in), 0, 2, 1, 3);  // [rank, groups, S]
+    return ggml_mul_mat(g.ctx, wb, ggml_cont_2d(g.ctx, ga, (int64_t)rank * groups, g.S));  // [D, S]
+  }
   auto *ctx3 = ggml_reshape_3d(g.ctx, ggml_cont(g.ctx, context), group_in, 1, groups);
   auto *ga = ggml_mul_mat(g.ctx, wa3, ctx3);  // [rank, 1, groups]
   auto *out = ggml_mul_mat(g.ctx, wb, ggml_reshape_2d(g.ctx, ga, (int64_t)rank * groups, 1));
@@ -797,7 +819,170 @@ ggml_tensor *build_comp_attention(DecodeGraph &g, const QkvNodes &n, const std::
   return ggml_reshape_1d(g.ctx, out, (int64_t)qh * g.H);
 }
 
+// ---- multi-token decode (verify) attention, S > 1 ----
+// Each query j (position pos+j) must see exactly the state a sequential S=1
+// decode would: the window ring after tokens 0..j were written, and the
+// compressed keys committed up to its own position. The persistent device
+// state is read only; verify_commit writes the accepted rows afterwards.
+
+// Copy token t's rows [ne0, S] into rows [row*S, row*S+S) of a staging buffer.
+void wb_stage_n(DecodeGraph &g, ggml_tensor *src, ggml_tensor *stage, int row) {
+  auto *s2 = ggml_reshape_2d(g.ctx, ggml_cont(g.ctx, src), src->ne[0], g.S);
+  auto *dst = ggml_view_2d(g.ctx, stage, s2->ne[0], g.S, stage->nb[1], (size_t)row * g.S * stage->nb[1]);
+  ggml_build_forward_expand(g.graph, ggml_cpy(g.ctx, s2, dst));
+}
+
+// Per-query keys [qh, rows, 1, S]: S copies of `keys` (a ring of W rows first)
+// with batch token t's roped key written into copy j for t <= j (ring_idx).
+ggml_tensor *verify_window_keys(DecodeGraph &g, ggml_tensor *keys, ggml_tensor *kv) {
+  const int qh = g.qk_nope + g.qk_rope;
+  auto *base = ggml_repeat_4d(g.ctx, keys, keys->ne[0], keys->ne[1], 1, g.S);
+  auto *rows = ggml_repeat_4d(g.ctx, ggml_reshape_4d(g.ctx, ggml_cont(g.ctx, kv), qh, g.S, 1, 1), qh, g.S, 1, g.S);
+  return ggml_set_rows(g.ctx, base, rows, g.ring_idx);
+}
+
+ggml_tensor *build_raw_swa_attention_n(DecodeGraph &g, const QkvNodes &n, const std::string &p, int layer) {
+  auto it = g.raw_k.find(layer);
+  auto *sinks = weight(g, p + "attn_sinks.weight");
+  if (it == g.raw_k.end() || !sinks || !g.raw_pos || !g.raw_mask || !g.ring_idx) return nullptr;
+  const int qh = g.qk_nope + g.qk_rope;
+  const float freq_base = g.engine->model_file.get_config_float("rope.freq_base", 10000.0f);
+  auto rope = [&](ggml_tensor *t, bool back) {
+    t = back ? ggml_rope_ext_back(g.ctx, t, g.raw_pos, nullptr, g.qk_rope, GGML_ROPE_TYPE_NORMAL, 0, freq_base,
+                                  1.0f, 0.0f, 1.0f, 0.0f, 0.0f)
+             : ggml_rope_ext(g.ctx, t, g.raw_pos, nullptr, g.qk_rope, GGML_ROPE_TYPE_NORMAL, 0, freq_base, 1.0f,
+                             0.0f, 1.0f, 0.0f, 0.0f);
+    return ggml_rope_set_offset(t, g.qk_nope);
+  };
+  auto *q = rope(ggml_reshape_3d(g.ctx, n.q, qh, g.H, g.S), false);
+  auto *kv = rope(ggml_reshape_3d(g.ctx, n.kv, qh, 1, g.S), false);
+  wb_stage_n(g, kv, g.wb16, g.wb_win.at(layer));
+  auto *k = verify_window_keys(g, it->second, kv);                                   // [qh, rows, 1, S]
+  auto *qp = ggml_permute(g.ctx, ggml_reshape_4d(g.ctx, q, qh, g.H, 1, g.S), 0, 2, 1, 3);  // [qh, 1, H, S]
+  auto *out = ggml_flash_attn_ext(g.ctx, qp, k, k, g.raw_mask, 1.0f / std::sqrt((float)qh), 0.0f, 0.0f);
+  ggml_flash_attn_ext_add_sinks(out, sinks);
+  ggml_prec_set_acc(out, GGML_PREC_F32);
+  out = rope(ggml_reshape_3d(g.ctx, out, qh, g.H, g.S), true);
+  return ggml_reshape_2d(g.ctx, out, (int64_t)qh * g.H, g.S);
+}
+
+bool build_comp_commit_n(DecodeGraph &g, const QkvNodes &n, const std::string &p, int layer) {
+  const auto &c = g.engine->model_file.architecture_config;
+  auto &cs = g.comp_src.at(layer);
+  const int qh = g.qk_nope + g.qk_rope, ikd = c.dsv4_indexer_key_length, S = g.S;
+  auto *wkv = weight(g, p + "attn_compressor_kv.weight");
+  auto *wnorm = weight(g, p + "attn_compressor_norm.weight");
+  auto *wik = weight(g, p + "indexer.attn_k.weight");
+  auto *wikn = weight(g, p + "indexer.k_norm.weight");
+  if (!wkv || !wnorm || !wik || !wikn) return false;
+  auto *ckv = ggml_mul_mat(g.ctx, wkv, n.normed);  // [qh, S]
+  ggml_tensor *latent = ckv;
+  if (cs.ratio > 1) {
+    auto *wgate = weight(g, p + "attn_compressor_gate.weight");
+    if (!wgate || !cs.pair_idx) return false;
+    auto *cg = ggml_mul_mat(g.ctx, wgate, n.normed);
+    wb_stage_n(g, ckv, g.wb32, cs.wb_pkv);
+    wb_stage_n(g, cg, g.wb32, cs.wb_psc);
+    // Rows by position: the persistent pending rows (slot p % r for positions
+    // before the pass), then the batch rows; pair_idx picks each completing
+    // token's r rows in slot order, as the S=1 pending buffer holds them.
+    auto *pkv = ggml_get_rows(g.ctx, ggml_concat(g.ctx, cs.pend_kv, ckv, 1), cs.pair_idx);   // [qh, r*S]
+    auto *psc = ggml_get_rows(g.ctx, ggml_concat(g.ctx, cs.pend_score, cg, 1), cs.pair_idx);
+    auto *kvT = ggml_cont(g.ctx, ggml_permute(g.ctx, ggml_reshape_3d(g.ctx, pkv, qh, cs.ratio, S), 1, 0, 2, 3));
+    auto *w = ggml_soft_max(g.ctx,
+        ggml_cont(g.ctx, ggml_permute(g.ctx, ggml_reshape_3d(g.ctx, psc, qh, cs.ratio, S), 1, 0, 2, 3)));
+    latent = ggml_reshape_2d(g.ctx, ggml_sum_rows(g.ctx, ggml_mul(g.ctx, kvT, w)), qh, S);  // [ratio,qh,S] -> [qh,S]
+  }
+  latent = ggml_mul(g.ctx, ggml_rms_norm(g.ctx, latent, c.eps), wnorm);
+  auto *ik = ggml_mul(g.ctx, ggml_rms_norm(g.ctx, ggml_mul_mat(g.ctx, wik, latent), c.eps), wikn);
+  ik = comp_rope(g, ggml_reshape_3d(g.ctx, ik, ikd, 1, S), cs.commit_pos, ikd - g.qk_rope, false);
+  auto *key = comp_rope(g, ggml_reshape_3d(g.ctx, latent, qh, 1, S), cs.commit_pos, g.qk_nope, false);
+  // Per-pass copies: later queries see earlier batch keys; visibility masks
+  // keep every query from seeing blocks completed after its own position.
+  auto *ikeys = ggml_cpy(g.ctx, cs.ikeys, ggml_dup_tensor(g.ctx, cs.ikeys));
+  auto *keys = ggml_cpy(g.ctx, cs.keys, ggml_dup_tensor(g.ctx, cs.keys));
+  cs.ikeys_cur = ggml_set_rows(g.ctx, ikeys, ggml_reshape_2d(g.ctx, ik, ikd, S), cs.commit_row);
+  cs.keys_cur = ggml_set_rows(g.ctx, keys, ggml_reshape_2d(g.ctx, key, qh, S), cs.commit_row);
+  wb_stage_n(g, ik, g.wb32, cs.wb_ikey);
+  wb_stage_n(g, key, g.wb16, cs.wb_key);
+  return true;
+}
+
+bool build_indexer_n(DecodeGraph &g, const QkvNodes &n, const std::string &p, int layer) {
+  const auto &c = g.engine->model_file.architecture_config;
+  auto &cs = g.comp_src.at(g.engine->dsv41_kv_source_for_layer[(size_t)layer]);
+  const int ikd = c.dsv4_indexer_key_length, ih = c.dsv4_indexer_head_count, S = g.S;
+  auto *wq = weight(g, p + "indexer.attn_q_b.weight");
+  auto *ww = weight(g, p + "indexer.proj.weight");
+  if (!wq || !ww || !cs.ikeys_cur) return false;
+  auto *iq = comp_rope(g, ggml_reshape_3d(g.ctx, ggml_mul_mat(g.ctx, wq, n.qlr), ikd, ih, S), g.raw_pos,
+                       ikd - g.qk_rope, false);                                   // [ikd, ih, S]
+  auto *iw = ggml_reshape_3d(g.ctx, ggml_mul_mat(g.ctx, ww, n.normed), 1, ih, S);
+  auto *sc = ggml_mul_mat(g.ctx, cs.ikeys_cur, ggml_reshape_2d(g.ctx, iq, ikd, (int64_t)ih * S));
+  sc = ggml_mul(g.ctx, ggml_relu(g.ctx, ggml_reshape_3d(g.ctx, sc, cs.cap + 1, ih, S)), iw);
+  sc = ggml_sum_rows(g.ctx, ggml_cont(g.ctx, ggml_permute(g.ctx, sc, 1, 0, 2, 3)));  // [1, cap+1, S]
+  sc = ggml_scale(g.ctx, ggml_reshape_2d(g.ctx, sc, cs.cap + 1, S), 1.0f / std::sqrt((float)(ikd * ih)));
+  sc = ggml_add(g.ctx, sc, cs.vis_mask);
+  auto *sel = ggml_top_k(g.ctx, sc, g.comp_topk);  // I32 [topk, S]
+  g.sel_of_index[layer] = sel;
+  g.selmask_of_index[layer] = ggml_reshape_2d(g.ctx,
+      ggml_get_rows(g.ctx, ggml_reshape_3d(g.ctx, cs.vis_mask, 1, cs.cap + 1, S), sel), g.comp_topk, S);
+  return true;
+}
+
+ggml_tensor *build_comp_attention_n(DecodeGraph &g, const QkvNodes &n, const std::string &p, int layer) {
+  const int ks = g.engine->dsv41_kv_source_for_layer[(size_t)layer];
+  const int is = g.engine->dsv41_index_source_for_layer[(size_t)layer];
+  auto &cs = g.comp_src.at(ks);
+  auto sel_it = g.sel_of_index.find(is);
+  auto *sinks = weight(g, p + "attn_sinks.weight");
+  if (sel_it == g.sel_of_index.end() || !sinks || !cs.keys_cur) return nullptr;
+  const int qh = g.qk_nope + g.qk_rope, K = g.comp_topk, S = g.S;
+  ggml_tensor *kall = g.comp_kall.at(layer);
+  auto *q = comp_rope(g, ggml_reshape_3d(g.ctx, n.q, qh, g.H, S), g.raw_pos, g.qk_nope, false);
+  auto *kv = comp_rope(g, ggml_reshape_3d(g.ctx, n.kv, qh, 1, S), g.raw_pos, g.qk_nope, false);
+  wb_stage_n(g, kv, g.wb16, g.wb_win.at(layer));
+  auto *k = verify_window_keys(g, kall, kv);  // window rows; the scratch row W is overwritten below
+  auto *gathered = ggml_get_rows(g.ctx, cs.keys_cur, ggml_reshape_1d(g.ctx, sel_it->second, (int64_t)K * S));
+  k = ggml_set_rows(g.ctx, k, ggml_reshape_4d(g.ctx, gathered, qh, K, 1, S), g.sel_rows);
+  const int64_t nkv = kall->ne[1];
+  auto *mf = ggml_concat(g.ctx, g.win_mask_f32, g.selmask_of_index.at(is), 0);  // [W + K, S]
+  if (g.comp_pad_mask) mf = ggml_concat(g.ctx, mf, g.comp_pad_mask, 0);
+  auto *mask = ggml_cast(g.ctx, ggml_reshape_4d(g.ctx, mf, nkv, 1, 1, S), GGML_TYPE_F16);
+  auto *qp = ggml_permute(g.ctx, ggml_reshape_4d(g.ctx, q, qh, g.H, 1, S), 0, 2, 1, 3);
+  auto *out = ggml_flash_attn_ext(g.ctx, qp, k, k, mask, 1.0f / std::sqrt((float)qh), 0.0f, 0.0f);
+  ggml_flash_attn_ext_add_sinks(out, sinks);
+  ggml_prec_set_acc(out, GGML_PREC_F32);
+  out = comp_rope(g, ggml_reshape_3d(g.ctx, out, qh, g.H, S), g.raw_pos, g.qk_nope, true);
+  return ggml_reshape_2d(g.ctx, out, (int64_t)qh * g.H, S);
+}
+
+ggml_tensor *attention_n(DecodeGraph &g, ggml_tensor *cur, int layer) {
+  const auto &c = g.engine->model_file.architecture_config;
+  const auto &eng = *g.engine;
+  const std::string p = "blk." + std::to_string(layer) + ".";
+  QkvNodes n;
+  if (!build_qkv(g, cur, p, n)) return nullptr;
+  ggml_tensor *context = nullptr;
+  if (c.dsv4_compress_ratios[(size_t)layer] == 0) {
+    if (g.raw_k.count(layer)) context = build_raw_swa_attention_n(g, n, p, layer);
+  } else if (g.comp_kall.count(layer)) {
+    if (eng.dsv41_kv_source_for_layer[(size_t)layer] == layer && !build_comp_commit_n(g, n, p, layer))
+      return nullptr;
+    if (eng.dsv41_index_source_for_layer[(size_t)layer] == layer && !build_indexer_n(g, n, p, layer))
+      return nullptr;
+    context = build_comp_attention_n(g, n, p, layer);
+  }
+  if (!context) {
+    LOG_ERROR("[GGML-DSV41-VERIFY] layer %d has no device attention state; a verify graph needs it on every layer\n",
+              layer);
+    return nullptr;
+  }
+  return build_grouped_outproj(g, context, p);
+}
+
 ggml_tensor *attention(DecodeGraph &g, ggml_tensor *cur, int layer) {
+  if (g.S > 1) return attention_n(g, cur, layer);
   auto *site = &g.sites[layer];
   const auto &c = g.engine->model_file.architecture_config;
   const int ratio = (int)c.dsv4_compress_ratios[(size_t)layer];
@@ -949,8 +1134,8 @@ bool build(DecodeGraph &g) {
   if (!g.sched) return false;
   LOG_INFO("[GGML-DSV41-DECODE] scheduler pipeline_parallel=true copies=%d\n",
            ggml_backend_sched_get_n_copies(g.sched));
-  g.input = host_input(g, g.ctx, GGML_TYPE_F32, {g.D, g.HC, 1},
-                        g.D * g.HC * sizeof(float), "dsv41_decode_streams");
+  g.input = host_input(g, g.ctx, GGML_TYPE_F32, {g.D, g.HC, g.S},
+                        (size_t)g.D * g.HC * g.S * sizeof(float), "dsv41_decode_streams");
   if (!g.input) return false;
   g.hc_hidden_scratch.resize((size_t)g.D);
   g.logits_normed.resize((size_t)g.D);
@@ -978,8 +1163,11 @@ bool build(DecodeGraph &g) {
     if ((!raw_layers.empty() || !comp_layers.empty()) && window > 0) {
       g.raw_ctx = ggml_init({ggml_tensor_overhead() * (raw_layers.size() + comp_layers.size() + 64),
                              nullptr, true});
+      // A verify graph's per-query ring copies send not-yet-visible batch rows
+      // to row `window`, so its rings keep at least one masked padding row.
+      const int raw_rows = fattn_kv_pad(g.S > 1 ? window + 1 : window);
       for (int l : raw_layers) {
-        auto *t = ggml_new_tensor_2d(g.raw_ctx, GGML_TYPE_F16, qh, fattn_kv_pad(window));
+        auto *t = ggml_new_tensor_2d(g.raw_ctx, GGML_TYPE_F16, qh, raw_rows);
         ggml_set_name(t, ("dsv41_raw_k_l" + std::to_string(l)).c_str());
         g.raw_k[l] = t;
       }
@@ -1014,8 +1202,9 @@ bool build(DecodeGraph &g) {
           cs.wb_ikey = n32++;
           if (cs.pend_kv) { cs.wb_pkv = n32++; cs.wb_psc = n32++; }
         }
-        g.wb16 = ggml_new_tensor_2d(g.raw_ctx, GGML_TYPE_F16, qh, std::max(n16, 1));
-        g.wb32 = ggml_new_tensor_2d(g.raw_ctx, GGML_TYPE_F32, std::max(qh, ikd), std::max(n32, 1));
+        // One staging row per kept row and token (row r of token t at r*S + t).
+        g.wb16 = ggml_new_tensor_2d(g.raw_ctx, GGML_TYPE_F16, qh, std::max(n16, 1) * g.S);
+        g.wb32 = ggml_new_tensor_2d(g.raw_ctx, GGML_TYPE_F32, std::max(qh, ikd), std::max(n32, 1) * g.S);
       }
       g.raw_buffer = ggml_backend_alloc_ctx_tensors(g.raw_ctx, g.cuda);
       if (!g.raw_buffer) {
@@ -1024,17 +1213,27 @@ bool build(DecodeGraph &g) {
       } else {
         ggml_backend_buffer_clear(g.raw_buffer, 0);  // masked rows must not hold NaN
         g.raw_window = window;
-        g.raw_pos = host_input(g, g.ctx, GGML_TYPE_I32, {1}, sizeof(int32_t), "dsv41_raw_pos");
-        g.raw_slot = host_input(g, g.ctx, GGML_TYPE_I64, {1}, sizeof(int64_t), "dsv41_raw_slot");
-        g.raw_mask = host_input(g, g.ctx, GGML_TYPE_F16, {fattn_kv_pad(window), 1},
-                                (size_t)fattn_kv_pad(window) * sizeof(ggml_fp16_t), "dsv41_raw_mask");
-        for (int i = window; i < fattn_kv_pad(window); ++i)
-          static_cast<ggml_fp16_t *>(g.raw_mask->data)[i] = ggml_fp32_to_fp16(-INFINITY);
-        if (!g.raw_pos || !g.raw_slot || !g.raw_mask) return false;
+        const int S = g.S;
+        g.raw_pos = host_input(g, g.ctx, GGML_TYPE_I32, {S}, S * sizeof(int32_t), "dsv41_raw_pos");
+        if (S == 1) {
+          g.raw_slot = host_input(g, g.ctx, GGML_TYPE_I64, {1}, sizeof(int64_t), "dsv41_raw_slot");
+          g.raw_mask = host_input(g, g.ctx, GGML_TYPE_F16, {raw_rows, 1},
+                                  (size_t)raw_rows * sizeof(ggml_fp16_t), "dsv41_raw_mask");
+        } else {
+          g.ring_idx = host_input(g, g.ctx, GGML_TYPE_I64, {S, 1, S}, (size_t)S * S * sizeof(int64_t),
+                                  "dsv41_ring_idx");
+          g.raw_mask = host_input(g, g.ctx, GGML_TYPE_F16, {raw_rows, 1, 1, S},
+                                  (size_t)raw_rows * S * sizeof(ggml_fp16_t), "dsv41_raw_mask");
+          if (!g.ring_idx) return false;
+        }
+        if (!g.raw_pos || !g.raw_mask || (S == 1 && !g.raw_slot)) return false;
+        for (int t = 0; t < S; ++t)
+          for (int i = window; i < raw_rows; ++i)
+            static_cast<ggml_fp16_t *>(g.raw_mask->data)[(size_t)t * raw_rows + i] = ggml_fp32_to_fp16(-INFINITY);
         size_t stage = (size_t)window * qh;
         if (!g.comp_kall.empty()) {
-          g.win_mask_f32 = host_input(g, g.ctx, GGML_TYPE_F32, {window, 1},
-                                      (size_t)window * sizeof(float), "dsv41_win_mask");
+          g.win_mask_f32 = host_input(g, g.ctx, GGML_TYPE_F32, {window, S},
+                                      (size_t)window * S * sizeof(float), "dsv41_win_mask");
           g.sel_rows = host_input(g, g.ctx, GGML_TYPE_I64, {g.comp_topk},
                                   (size_t)g.comp_topk * sizeof(int64_t), "dsv41_sel_rows");
           if (!g.win_mask_f32 || !g.sel_rows) return false;
@@ -1042,22 +1241,29 @@ bool build(DecodeGraph &g) {
             static_cast<int64_t *>(g.sel_rows->data)[i] = window + i;
           const int pad = fattn_kv_pad(window + g.comp_topk) - window - g.comp_topk;
           if (pad > 0) {
-            g.comp_pad_mask = host_input(g, g.ctx, GGML_TYPE_F32, {pad, 1}, (size_t)pad * sizeof(float),
+            g.comp_pad_mask = host_input(g, g.ctx, GGML_TYPE_F32, {pad, S}, (size_t)pad * S * sizeof(float),
                                          "dsv41_comp_pad_mask");
             if (!g.comp_pad_mask) return false;
-            for (int i = 0; i < pad; ++i) static_cast<float *>(g.comp_pad_mask->data)[i] = -INFINITY;
+            for (int i = 0; i < pad * S; ++i) static_cast<float *>(g.comp_pad_mask->data)[i] = -INFINITY;
           }
           for (auto &[ks, cs] : g.comp_src) {
             const std::string n = std::to_string(ks);
-            cs.commit_row = host_input(g, g.ctx, GGML_TYPE_I64, {1}, sizeof(int64_t), ("dsv41_commit_row_l" + n).c_str());
-            cs.pend_slot = host_input(g, g.ctx, GGML_TYPE_I64, {1}, sizeof(int64_t), ("dsv41_pend_slot_l" + n).c_str());
-            cs.commit_pos = host_input(g, g.ctx, GGML_TYPE_I32, {1}, sizeof(int32_t), ("dsv41_commit_pos_l" + n).c_str());
-            cs.vis_mask = host_input(g, g.ctx, GGML_TYPE_F32, {cs.cap + 1, 1},
-                                     (size_t)(cs.cap + 1) * sizeof(float), ("dsv41_vis_mask_l" + n).c_str());
-            if (!cs.commit_row || !cs.pend_slot || !cs.commit_pos || !cs.vis_mask) return false;
+            cs.commit_row = host_input(g, g.ctx, GGML_TYPE_I64, {S}, S * sizeof(int64_t), ("dsv41_commit_row_l" + n).c_str());
+            cs.commit_pos = host_input(g, g.ctx, GGML_TYPE_I32, {S}, S * sizeof(int32_t), ("dsv41_commit_pos_l" + n).c_str());
+            cs.vis_mask = host_input(g, g.ctx, GGML_TYPE_F32, {cs.cap + 1, S},
+                                     (size_t)(cs.cap + 1) * S * sizeof(float), ("dsv41_vis_mask_l" + n).c_str());
+            if (S == 1)
+              cs.pend_slot = host_input(g, g.ctx, GGML_TYPE_I64, {1}, sizeof(int64_t), ("dsv41_pend_slot_l" + n).c_str());
+            else if (cs.ratio > 1)
+              cs.pair_idx = host_input(g, g.ctx, GGML_TYPE_I32, {cs.ratio * S}, (size_t)cs.ratio * S * sizeof(int32_t),
+                                       ("dsv41_pair_idx_l" + n).c_str());
+            if (!cs.commit_row || !cs.commit_pos || !cs.vis_mask || (S == 1 && !cs.pend_slot) ||
+                (S > 1 && cs.ratio > 1 && !cs.pair_idx))
+              return false;
             stage = std::max(stage, (size_t)(cs.cap + 1) * std::max(qh, ikd));
           }
         }
+        stage = std::max(stage, std::max((size_t)ggml_nelements(g.wb16), (size_t)ggml_nelements(g.wb32)));
         g.raw_stage.resize(stage);
         g.comp_stage_f32.resize(stage);
         LOG_INFO("[GGML-DSV41-DECODE] device attention: raw-SWA layers=%zu compressed layers=%zu "
@@ -1078,9 +1284,13 @@ bool build(DecodeGraph &g) {
   const bool gpu_hc_decode =
       zeromoe::graphsettings::active_settings().tun.decode_gpu_hc.value != 0;
   ggml_tensor *carry = nullptr;
+  if (g.S > 1 && (!gpu_hc_decode || (g.raw_k.empty() && g.comp_kall.empty()))) {
+    LOG_ERROR("[GGML-DSV41-VERIFY] a verify graph needs GPU hyper-connections and device attention state\n");
+    return false;
+  }
   if (gpu_hc_decode) {
-    g.hc_carry_in = host_input(g, g.ctx, GGML_TYPE_F32, {g.HC, 1},
-                               g.HC * sizeof(float), "dsv41_decode_hc_carry");
+    g.hc_carry_in = host_input(g, g.ctx, GGML_TYPE_F32, {g.HC, g.S},
+                               (size_t)g.HC * g.S * sizeof(float), "dsv41_decode_hc_carry");
     if (!g.hc_carry_in) return false;
     carry = g.hc_carry_in;
     LOG_INFO("[GGML-DSV41-DECODE] hyper-connections on GPU\n");
@@ -1102,12 +1312,13 @@ bool build(DecodeGraph &g) {
       mark_trace(g, "hc-ffn-pre", l, cur);
       ggml_tensor *ffn = nullptr;
       if (g.cache_moe_graph) {
-        ffn = v41_build_cache_moe(g, cur, l, &g.token, &g.pos);
+        ffn = v41_build_cache_moe(g, cur, l, g.S > 1 ? g.tok_buf.data() : &g.token, &g.pos);
         if (!ffn) {
           LOG_ERROR("[GGML-DSV41-DECODE] cache-backed MoE graph build failed at layer %d\n", l);
           return nullptr;
         }
       } else {
+        if (g.S > 1) return nullptr;  // the host MoE node handles one token
         ffn = ggml_map_custom1(g.ctx, cur, moe_node, 1, &g.sites[l]);
         ggml_backend_sched_set_tensor_backend(g.sched, ffn, g.cpu);
       }
@@ -1130,10 +1341,10 @@ bool build(DecodeGraph &g) {
     if (g.engine->has_dspark_model) {
       const auto &tl = g.engine->dspark_config.target_layers;
       if (std::find(tl.begin(), tl.end(), l) != tl.end()) {
-        // Same reduction as llama.cpp's build_hc_mean: sum the HC streams, scale by 1/HC.
-        ggml_tensor *acc = ggml_view_2d(g.ctx, res, g.D, 1, res->nb[2], 0);
+        // Same reduction as llama.cpp's build_hc_mean: sum the HC streams, scale by 1/HC ([D, S]).
+        ggml_tensor *acc = ggml_view_2d(g.ctx, res, g.D, g.S, res->nb[2], 0);
         for (int hcs = 1; hcs < g.HC; ++hcs)
-          acc = ggml_add(g.ctx, acc, ggml_view_2d(g.ctx, res, g.D, 1, res->nb[2],
+          acc = ggml_add(g.ctx, acc, ggml_view_2d(g.ctx, res, g.D, g.S, res->nb[2],
                                                   (size_t)hcs * res->nb[1]));
         acc = ggml_scale(g.ctx, acc, 1.0f / (float)g.HC);
         ggml_set_output(acc);
@@ -1141,8 +1352,8 @@ bool build(DecodeGraph &g) {
         g.dspark_taps.push_back({l, acc});
       }
     }
-    mark_trace(g, "input", l,
-               ggml_view_2d(g.ctx, res, g.D, 1, res->nb[2], 0));
+    if (g.S == 1)
+      mark_trace(g, "input", l, ggml_view_2d(g.ctx, res, g.D, 1, res->nb[2], 0));
     if (std::find(c.dsv41_engram_layer_ids.begin(),
                   c.dsv41_engram_layer_ids.end(), l) !=
         c.dsv41_engram_layer_ids.end()) {
@@ -1150,7 +1361,7 @@ bool build(DecodeGraph &g) {
         const auto &ec = g.engine->model_file.architecture_config;
         const int64_t n = (int64_t)(ec.dsv41_engram_max_ngram_size - 1) *
                           ec.dsv41_engram_n_heads * ec.dsv41_engram_head_dim;
-        auto *rows = host_input(g, g.ctx, GGML_TYPE_F32, {n, 1}, (size_t)n * sizeof(float),
+        auto *rows = host_input(g, g.ctx, GGML_TYPE_F32, {n, g.S}, (size_t)n * g.S * sizeof(float),
                                 ("dsv41_engram_rows_l" + std::to_string(l)).c_str());
         if (!rows) return nullptr;
         g.engram_rows.emplace_back(l, rows);
@@ -1161,8 +1372,8 @@ bool build(DecodeGraph &g) {
         ggml_backend_sched_set_tensor_backend(g.sched, res, g.cpu);
       }
     }
-    mark_trace(g, "post-input-hook", l,
-               ggml_view_2d(g.ctx, res, g.D, 1, res->nb[2], 0));
+    if (g.S == 1)
+      mark_trace(g, "post-input-hook", l, ggml_view_2d(g.ctx, res, g.D, 1, res->nb[2], 0));
     ggml_tensor *cur = nullptr, *attn_out = nullptr;
     ggml_tensor *gpu_post = nullptr, *gpu_comb = nullptr, *gpu_attn_pre = nullptr;
     // GPU hyper-connections (same ops as the prefill trunk): the host nodes
@@ -1277,11 +1488,12 @@ bool build(DecodeGraph &g) {
   auto *out_w = weight(g, "output.weight");
   if (out_norm && out_w && resident(*g.engine, "output.weight")->device_ptr) {
     // Output head as ggml MUL_MAT on the resident weight.
-    auto *h = ggml_reshape_2d(g.ctx, ggml_cont(g.ctx, g.output), g.D, 1);
+    auto *h = ggml_reshape_2d(g.ctx, ggml_cont(g.ctx, g.output), g.D, g.S);
     g.logits = ggml_mul_mat(g.ctx, out_w,
                             ggml_mul(g.ctx, ggml_rms_norm(g.ctx, h, c.eps), out_norm));
     if (!g.logits) return false;
   } else {
+    if (g.S > 1) return false;  // the host head node handles one token
     ggml_tensor *logits_args[] = {g.output};
     g.logits = ggml_custom_4d(g.ctx, GGML_TYPE_F32, c.vocab, 1, 1, 1,
                               logits_args, 1, logits_node, 1, &g);
@@ -1404,12 +1616,52 @@ void engram_before_compute(DecodeGraph &g, int pos) {
   }
 }
 
+// Per layer, the decode graph whose device attention state matches the
+// engine's host state. Each graph keeps its own device copy; another graph
+// that advanced the host state of its layers in between forces a full upload.
+std::vector<const DecodeGraph *> g_attention_state_owner;
+bool owns_attention_state(const DecodeGraph &g) {
+  for (int l = g.layer_lo; l < g.layer_hi; ++l)
+    if (l >= (int)g_attention_state_owner.size() || g_attention_state_owner[(size_t)l] != &g) return false;
+  return true;
+}
+void claim_attention_state(const DecodeGraph &g) {
+  if ((int)g_attention_state_owner.size() < g.n_layers) g_attention_state_owner.resize((size_t)g.n_layers, nullptr);
+  for (int l = g.layer_lo; l < g.layer_hi; ++l) g_attention_state_owner[(size_t)l] = &g;
+}
+
+// Upload the engine's host attention state (windows, compressed keys, indexer
+// keys, pending compressor rows) into this graph's device copy.
+void upload_attention_state(DecodeGraph &g) {
+  auto &e = *g.engine;
+  const int W = g.raw_window, qh = g.qk_nope + g.qk_rope;
+  const int ikd = e.model_file.architecture_config.dsv4_indexer_key_length;
+  for (auto &[layer, t] : g.raw_k) {
+    ggml_fp32_to_fp16_row(e.KVc[layer], g.raw_stage.data(), (int64_t)W * qh);
+    ggml_backend_tensor_set(t, g.raw_stage.data(), 0, (size_t)W * qh * sizeof(ggml_fp16_t));
+  }
+  for (auto &[layer, t] : g.comp_kall) {
+    ggml_fp32_to_fp16_row(e.KVc[layer], g.raw_stage.data(), (int64_t)W * qh);
+    ggml_backend_tensor_set(t, g.raw_stage.data(), 0, (size_t)W * qh * sizeof(ggml_fp16_t));
+  }
+  for (auto &[ks, cs] : g.comp_src) {
+    const auto &st = e.dsv41_compressed[(size_t)ks];
+    ggml_fp32_to_fp16_row(st.keys.data(), g.raw_stage.data(), (int64_t)cs.cap * qh);
+    ggml_backend_tensor_set(cs.keys, g.raw_stage.data(), 0, (size_t)cs.cap * qh * sizeof(ggml_fp16_t));
+    ggml_backend_tensor_set(cs.ikeys, st.indexer_keys.data(), 0, (size_t)cs.cap * ikd * sizeof(float));
+    if (cs.pend_kv) {
+      ggml_backend_tensor_set(cs.pend_kv, st.pending_kv.data(), 0, (size_t)cs.ratio * qh * sizeof(float));
+      ggml_backend_tensor_set(cs.pend_score, st.pending_score.data(), 0, (size_t)cs.ratio * qh * sizeof(float));
+    }
+  }
+  claim_attention_state(g);
+}
+
 void raw_swa_before_compute(DecodeGraph &g, int pos) {
   engram_before_compute(g, pos);
   if (g.raw_k.empty() && g.comp_kall.empty()) return;
   auto &e = *g.engine;
   const int W = g.raw_window, qh = g.qk_nope + g.qk_rope;
-  const int ikd = e.model_file.architecture_config.dsv4_indexer_key_length;
   *static_cast<int32_t *>(g.raw_pos->data) = pos;
   *static_cast<int64_t *>(g.raw_slot->data) = pos % W;
   auto *mask = static_cast<ggml_fp16_t *>(g.raw_mask->data);
@@ -1432,25 +1684,8 @@ void raw_swa_before_compute(DecodeGraph &g, int pos) {
     auto *vm = static_cast<float *>(cs.vis_mask->data);
     for (int b = 0; b <= cs.cap; ++b) vm[b] = b < visible ? 0.0f : -INFINITY;
   }
-  if (g.raw_last_pos + 1 == pos) return;
-  for (auto &[layer, t] : g.raw_k) {
-    ggml_fp32_to_fp16_row(e.KVc[layer], g.raw_stage.data(), (int64_t)W * qh);
-    ggml_backend_tensor_set(t, g.raw_stage.data(), 0, (size_t)W * qh * sizeof(ggml_fp16_t));
-  }
-  for (auto &[layer, t] : g.comp_kall) {
-    ggml_fp32_to_fp16_row(e.KVc[layer], g.raw_stage.data(), (int64_t)W * qh);
-    ggml_backend_tensor_set(t, g.raw_stage.data(), 0, (size_t)W * qh * sizeof(ggml_fp16_t));
-  }
-  for (auto &[ks, cs] : g.comp_src) {
-    const auto &st = e.dsv41_compressed[(size_t)ks];
-    ggml_fp32_to_fp16_row(st.keys.data(), g.raw_stage.data(), (int64_t)cs.cap * qh);
-    ggml_backend_tensor_set(cs.keys, g.raw_stage.data(), 0, (size_t)cs.cap * qh * sizeof(ggml_fp16_t));
-    ggml_backend_tensor_set(cs.ikeys, st.indexer_keys.data(), 0, (size_t)cs.cap * ikd * sizeof(float));
-    if (cs.pend_kv) {
-      ggml_backend_tensor_set(cs.pend_kv, st.pending_kv.data(), 0, (size_t)cs.ratio * qh * sizeof(float));
-      ggml_backend_tensor_set(cs.pend_score, st.pending_score.data(), 0, (size_t)cs.ratio * qh * sizeof(float));
-    }
-  }
+  if (g.raw_last_pos + 1 == pos && owns_attention_state(g)) return;
+  upload_attention_state(g);
 }
 // After compute: return this token's rows to the engine's host state so a
 // following prefill sees them, and remember the position.
@@ -1481,10 +1716,133 @@ void raw_swa_after_compute(DecodeGraph &g, int pos) {
     }
   }
   g.raw_last_pos = pos;
+  claim_attention_state(g);
+}
+
+// ---- verify (S > 1) runtime ----
+// Inputs of a pass over positions pos..pos+S-1. Query j is set up exactly as
+// raw_swa_before_compute sets up an S=1 step at position pos+j.
+void verify_before_compute(DecodeGraph &g, int pos) {
+  auto &e = *g.engine;
+  const int S = g.S;
+  if (!g.engram_rows.empty()) {
+    // The pass advances the Engram token history by S tokens; verify_commit
+    // restores it and replays only the accepted ones.
+    g.engram_hist = e.dsv41_engram_tok_hist;
+    g.engram_next_pos = e.dsv41_engram_next_pos;
+    g.engram_saved = true;
+    std::vector<float> rows;
+    for (auto &[layer, t] : g.engram_rows) {
+      if (!deepseek41_engram_embedding_rows(e, layer, S, pos, g.tok_buf.data(), rows) ||
+          rows.size() != (size_t)ggml_nelements(t))
+        throw std::runtime_error("DeepSeek-V4.1 verify Engram rows unavailable");
+      std::memcpy(t->data, rows.data(), rows.size() * sizeof(float));
+    }
+  }
+  const int W = g.raw_window;
+  auto *rp = static_cast<int32_t *>(g.raw_pos->data);
+  auto *ri = static_cast<int64_t *>(g.ring_idx->data);  // [t, 1, j] -> t + j * S
+  const int rows = (int)g.raw_mask->ne[0];
+  auto *mask = static_cast<ggml_fp16_t *>(g.raw_mask->data);
+  auto *maskf = g.win_mask_f32 ? static_cast<float *>(g.win_mask_f32->data) : nullptr;
+  for (int j = 0; j < S; ++j) {
+    const int p = pos + j;
+    rp[j] = p;
+    for (int t = 0; t < S; ++t) ri[(size_t)j * S + t] = t <= j ? (pos + t) % W : W;
+    for (int slot = 0; slot < W; ++slot) {
+      const int back = ((p % W) - slot + W) % W;
+      const bool vis = back <= p;
+      mask[(size_t)j * rows + slot] = ggml_fp32_to_fp16(vis ? 0.0f : -INFINITY);
+      if (maskf) maskf[(size_t)j * W + slot] = vis ? 0.0f : -INFINITY;
+    }
+  }
+  for (auto &[ks, cs] : g.comp_src) {
+    const int r = cs.ratio;
+    auto *row = static_cast<int64_t *>(cs.commit_row->data);
+    auto *cp = static_cast<int32_t *>(cs.commit_pos->data);
+    auto *vm = static_cast<float *>(cs.vis_mask->data);
+    auto *pair = cs.pair_idx ? static_cast<int32_t *>(cs.pair_idx->data) : nullptr;
+    for (int t = 0; t < S; ++t) {
+      const int p = pos + t, block = p / r;
+      const bool complete = (p + 1) % r == 0;
+      row[t] = complete && block < cs.cap ? block : cs.cap;
+      cp[t] = p + 1 - r;
+      const int visible = std::min(dsv4_completed_compressed_blocks(p, r), cs.cap);
+      for (int b = 0; b <= cs.cap; ++b) vm[(size_t)t * (cs.cap + 1) + b] = b < visible ? 0.0f : -INFINITY;
+      if (!pair) continue;
+      // Rows of [pending (r) | batch (S)]: position q < pos sits in pending
+      // slot q % r, position q >= pos in row r + (q - pos).
+      for (int i = 0; i < r; ++i) {
+        const int q = p - (r - 1) + i;
+        pair[(size_t)t * r + i] = !complete ? r + t : q >= pos ? r + (q - pos) : q % r;
+      }
+    }
+  }
+  if (g.state_pos != pos || !owns_attention_state(g)) upload_attention_state(g);
+}
+
+// Keep the first `accepted` tokens of the last pass: return their staged rows
+// to the engine's host state (as raw_swa_after_compute does for one token) and
+// to this graph's device copy. Rejected tokens left no persistent trace.
+void verify_commit_graph(DecodeGraph &g, int accepted) {
+  auto &e = *g.engine;
+  const int S = g.S, pos = g.verify_pos, W = g.raw_window, qh = g.qk_nope + g.qk_rope;
+  const int ikd = e.model_file.architecture_config.dsv4_indexer_key_length;
+  const size_t w32 = (size_t)g.wb32->ne[0];
+  auto row16 = [&](int row, int t) { return g.raw_stage.data() + ((size_t)row * S + t) * qh; };
+  auto row32 = [&](int row, int t) { return g.comp_stage_f32.data() + ((size_t)row * S + t) * w32; };
+  for (int t = 0; t < accepted; ++t) {
+    const int p = pos + t, slot = p % W;
+    for (auto &[layer, row] : g.wb_win) {
+      ggml_fp16_to_fp32_row(row16(row, t), e.KVc[layer] + (size_t)slot * qh, qh);
+      auto it = g.raw_k.find(layer);
+      ggml_tensor *ring = it != g.raw_k.end() ? it->second : g.comp_kall.at(layer);
+      ggml_backend_tensor_set(ring, row16(row, t), (size_t)slot * ring->nb[1], (size_t)qh * sizeof(ggml_fp16_t));
+    }
+    for (auto &[ks, cs] : g.comp_src) {
+      auto &st = e.dsv41_compressed[(size_t)ks];
+      const int r = cs.ratio, block = p / r, ps = p % r;
+      if ((p + 1) % r == 0 && block < cs.cap) {
+        ggml_fp16_to_fp32_row(row16(cs.wb_key, t), st.keys.data() + (size_t)block * qh, qh);
+        std::memcpy(st.indexer_keys.data() + (size_t)block * ikd, row32(cs.wb_ikey, t), (size_t)ikd * sizeof(float));
+        ggml_backend_tensor_set(cs.keys, row16(cs.wb_key, t), (size_t)block * cs.keys->nb[1],
+                                (size_t)qh * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(cs.ikeys, row32(cs.wb_ikey, t), (size_t)block * cs.ikeys->nb[1],
+                                (size_t)ikd * sizeof(float));
+      }
+      if (cs.pend_kv) {
+        std::memcpy(st.pending_kv.data() + (size_t)ps * qh, row32(cs.wb_pkv, t), (size_t)qh * sizeof(float));
+        std::memcpy(st.pending_score.data() + (size_t)ps * qh, row32(cs.wb_psc, t), (size_t)qh * sizeof(float));
+        st.pending_count = std::max(st.pending_count, ps + 1);
+        ggml_backend_tensor_set(cs.pend_kv, row32(cs.wb_pkv, t), (size_t)ps * cs.pend_kv->nb[1],
+                                (size_t)qh * sizeof(float));
+        ggml_backend_tensor_set(cs.pend_score, row32(cs.wb_psc, t), (size_t)ps * cs.pend_score->nb[1],
+                                (size_t)qh * sizeof(float));
+      }
+    }
+  }
+  if (g.engram_saved) {
+    e.dsv41_engram_tok_hist = g.engram_hist;
+    e.dsv41_engram_next_pos = g.engram_next_pos;
+    if (!deepseek41_engram_advance(e, accepted, pos, g.tok_buf.data()))
+      throw std::runtime_error("DeepSeek-V4.1 verify commit could not advance the Engram history");
+    g.engram_saved = false;
+  }
+  g.state_pos = pos + accepted;
+  g.raw_last_pos = pos + accepted - 1;
+  g.verify_pos = -1;
+  claim_attention_state(g);
+}
+
+std::vector<std::unique_ptr<DecodeGraph>> verify_graphs;
+DecodeGraph *find_verify_graph(const StreamingEngine *e, int lo, int hi, int S) {
+  for (auto &gp : verify_graphs)
+    if (gp && gp->engine == e && gp->layer_lo == lo && gp->layer_hi == hi && gp->S == S) return gp.get();
+  return nullptr;
 }
 
 bool decode_prepare_range(StreamingEngine &e, int lo, int hi, int pos,
-                          const int *token_ids) {
+                          const int *token_ids, int S = 1) {
   if (!deepseek_v41_full_graph_decode_enabled() || !token_ids ||
       e.mtp_enabled || e.family_ops.family != ModelFamily::DeepSeek_V41 ||
       pos < 0 || pos >= e.max_t) return false;
@@ -1496,19 +1854,28 @@ bool decode_prepare_range(StreamingEngine &e, int lo, int hi, int pos,
   // either tensor bindings or scheduler workspace. Only input values change.
   const auto &c = e.model_file.architecture_config;
   if (hi < 0) hi = c.n_layers;
-  if (lo < 0 || hi > c.n_layers || lo >= hi) return false;
+  if (lo < 0 || hi > c.n_layers || lo >= hi || S < 1 || S > kV41MaxVerifyTokens) return false;
+  if (S > 1 && !cache_moe_requested) return false;  // a verify graph needs the cache-backed MoE graph
   const bool full_range = lo == 0 && hi == c.n_layers;
-  if (full_range ? (decode && decode->ready && decode->engine == &e)
-                 : (find_range_graph(&e, lo, hi) && find_range_graph(&e, lo, hi)->ready)) return true;
+  if (S > 1) {
+    if (auto *vg = find_verify_graph(&e, lo, hi, S); vg && vg->ready) return true;
+  } else if (full_range ? (decode && decode->ready && decode->engine == &e)
+                        : (find_range_graph(&e, lo, hi) && find_range_graph(&e, lo, hi)->ready)) {
+    return true;
+  }
   if (c.first_dense != 0 || c.hc_mult <= 1 ||
       c.dsv4_compress_ratios.size() < static_cast<size_t>(c.n_layers))
     return false;
-  if (full_range) decode.reset();
+  if (S == 1 && full_range && decode) {
+    v41_cache_moe_sites_drop(decode.get());
+    decode.reset();
+  }
   auto g = std::make_unique<DecodeGraph>();
   g->layer_lo = lo; g->layer_hi = hi;
   g->engine = &e;
   g->device = e.gpu_device_id >= 0 ? e.gpu_device_id : 0;
-  g->S = 1; g->decode_mode = true;
+  g->S = S; g->decode_mode = true;
+  g->tok_buf.assign((size_t)S, 0);
   g->D = c.hidden; g->HC = c.hc_mult;
   g->n_layers = c.n_layers;
   g->H = c.n_heads;
@@ -1519,8 +1886,7 @@ bool decode_prepare_range(StreamingEngine &e, int lo, int hi, int pos,
   if (!g->cuda || !g->cpu) return false;
   g->cache_moe_graph = cache_moe_requested;
   if (g->cache_moe_graph) {
-    // The sites table is shared by every decode graph of the engine; a second range must not wipe the first's.
-    if (full_range || (!decode && range_graphs.empty())) v41_cache_moe_sites_reset();
+    // The sites table is shared by every decode graph of the engine; each graph drops only its own sites.
     if (e.gpu) {
       for (int vi : e.gpu->topology.vault_gpus) {
         const auto &device = e.gpu->topology.devices[(size_t)vi];
@@ -1541,13 +1907,22 @@ bool decode_prepare_range(StreamingEngine &e, int lo, int hi, int pos,
   ggml_backend_cpu_set_n_threads(g->cpu, 1);
   if (!build(*g)) {
     if (g->cache_moe_graph) {
-      v41_cache_moe_sites_reset();
-      cache_moe_graph_failed_engine = &e;
+      v41_cache_moe_sites_drop(g.get());
+      // A failed verify graph leaves plain decode usable.
+      if (S == 1) cache_moe_graph_failed_engine = &e;
     }
     return false;
   }
-  if (full_range) decode = std::move(g);
-  else range_graphs.push_back(std::move(g));
+  if (S > 1) {
+    LOG_INFO("[GGML-DSV41-VERIFY] built verify graph S=%d layers [%d,%d) nodes=%d splits=%d workspace=%.3f GiB\n",
+             S, lo, hi, ggml_graph_n_nodes(g->graph), ggml_backend_sched_get_n_splits(g->sched),
+             g->graph_workspace_bytes / double(1ull << 30));
+    verify_graphs.push_back(std::move(g));
+  } else if (full_range) {
+    decode = std::move(g);
+  } else {
+    range_graphs.push_back(std::move(g));
+  }
   return true;
 }
 } // namespace
@@ -1709,6 +2084,63 @@ bool deepseek_v41_decode_range_run(StreamingEngine &e, int lo, int hi, int pos, 
   return true;
 }
 
+bool deepseek_v41_verify_prepare(StreamingEngine &e, int lo, int hi, int S) {
+  static const int no_tokens[kV41MaxVerifyTokens] = {};
+  return S > 1 && decode_prepare_range(e, lo, hi, 0, no_tokens, S);
+}
+
+bool deepseek_v41_verify_run(StreamingEngine &e, int lo, int hi, int pos, int S, const int *ids,
+                             const DsvRangeIO &io, double *compute_ms) {
+  if (hi < 0) hi = e.model_file.architecture_config.n_layers;
+  DecodeGraph *gp = find_verify_graph(&e, lo, hi, S);
+  if (!gp || !gp->ready || !ids || !io.streams_in || !io.carry_in || !gp->hc_carry_in ||
+      runtime_engine != &e || !runtime_ram || !runtime_prefetch || !runtime_scratch ||
+      pos < 0 || pos + S > e.max_t) return false;
+  auto &g = *gp;
+  if (g.verify_pos >= 0)
+    throw std::logic_error("DeepSeek-V4.1 verify pass started before the previous one was committed");
+  if (g.expert.buffer || g.expert.capacity || g.expert_source_base || !g.expert_source_views.empty())
+    throw std::logic_error("DeepSeek decode graph allocated duplicate MoE storage");
+  const bool last = g.layer_hi == g.n_layers;
+  g.pos = pos; g.token = ids[0];
+  std::copy(ids, ids + S, g.tok_buf.begin());
+  g.ram = runtime_ram; g.prefetch = runtime_prefetch; g.scratch = runtime_scratch;
+  std::memcpy(g.input->data, io.streams_in, (size_t)g.D * g.HC * S * sizeof(float));
+  std::memcpy(g.hc_carry_in->data, io.carry_in, (size_t)g.HC * S * sizeof(float));
+  verify_before_compute(g, pos);
+  const auto start = std::chrono::steady_clock::now();
+  const auto status = ggml_backend_sched_graph_compute(g.sched, g.graph);
+  if (status == GGML_STATUS_SUCCESS) {
+    ggml_backend_tensor_get(g.wb16, g.raw_stage.data(), 0, ggml_nbytes(g.wb16));
+    ggml_backend_tensor_get(g.wb32, g.comp_stage_f32.data(), 0, ggml_nbytes(g.wb32));
+  }
+  v41_cache_moe_sites_release_holds();
+  if (status != GGML_STATUS_SUCCESS)
+    throw std::runtime_error("DeepSeek-V4.1 verify graph compute failed");
+  g.verify_pos = pos;
+  if (io.streams_out)
+    ggml_backend_tensor_get(g.final_streams, io.streams_out, 0, (size_t)g.D * g.HC * S * sizeof(float));
+  if (io.carry_out && g.dsv41_final_pre_mix)
+    ggml_backend_tensor_get(g.dsv41_final_pre_mix, io.carry_out, 0, (size_t)g.HC * S * sizeof(float));
+  if (last && io.hidden) ggml_backend_tensor_get(g.output, io.hidden, 0, (size_t)g.D * S * sizeof(float));
+  if (last && io.logits && io.vocab == g.logits->ne[0])
+    ggml_backend_tensor_get(g.logits, io.logits, 0, ggml_nbytes(g.logits));
+  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+  if (compute_ms) *compute_ms = ms;
+  if (++g.runs <= 2)
+    LOG_INFO("[GGML-DSV41-VERIFY] S=%d layers [%d,%d) run=%llu pos=%d compute=%.3f ms\n", S, g.layer_lo,
+             g.layer_hi, static_cast<unsigned long long>(g.runs), pos, ms);
+  return true;
+}
+
+bool deepseek_v41_verify_commit(StreamingEngine &e, int lo, int hi, int S, int accepted) {
+  if (hi < 0) hi = e.model_file.architecture_config.n_layers;
+  DecodeGraph *gp = find_verify_graph(&e, lo, hi, S);
+  if (!gp || gp->verify_pos < 0 || accepted < 1 || accepted > S) return false;
+  verify_commit_graph(*gp, accepted);
+  return true;
+}
+
 bool deepseek_v41_split_decode_prepare(StreamingEngine &e, int split_layer, int pos, const int *token_ids) {
   const int n = e.model_file.architecture_config.n_layers;
   return split_layer > 0 && split_layer < n &&
@@ -1823,6 +2255,8 @@ void deepseek_v41_full_graph_decode_shutdown() {
              hottest.size() > 4 ? hottest[4].first : 0.0);
   }
   range_graphs.clear();
+  verify_graphs.clear();
+  g_attention_state_owner.clear();
   decode.reset(); runtime_engine = nullptr; runtime_ram = nullptr;
   runtime_prefetch = nullptr; runtime_scratch = nullptr;
 }
@@ -1848,4 +2282,9 @@ bool deepseek_v41_decode_range_prepare(StreamingEngine &, int, int, int, const i
 bool deepseek_v41_decode_range_run(StreamingEngine &, int, int, int, const int *, const DsvRangeIO &) { return false; }
 bool deepseek_v41_split_decode_prepare(StreamingEngine &, int, int, const int *) { return false; }
 bool deepseek_v41_split_decode_run(StreamingEngine &, int, float *, int, const int *, float *, int) { return false; }
+bool deepseek_v41_verify_prepare(StreamingEngine &, int, int, int) { return false; }
+bool deepseek_v41_verify_run(StreamingEngine &, int, int, int, int, const int *, const DsvRangeIO &, double *) {
+  return false;
+}
+bool deepseek_v41_verify_commit(StreamingEngine &, int, int, int, int) { return false; }
 #endif

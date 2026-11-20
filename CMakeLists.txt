@@ -683,6 +683,7 @@ if(GGML_CUDA)
         core/engine_runner_preload.cpp
         core/engine_runner_session.cpp
         core/cluster_range_driver.cpp
+        core/dsv41_verify_driver.cpp
         core/cluster_range_net.cpp
         core/engine_runner_api.cpp
         core/perf_report_summary.cpp

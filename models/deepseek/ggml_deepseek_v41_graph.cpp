@@ -699,6 +699,10 @@ struct V41CacheHold {
 struct V41CacheMoeSite {
   FullGraph *g = nullptr;
   int layer = -1;
+  // The previous layer's site of the same graph (null for the graph's first
+  // layer). Several decode graphs (S=1, layer ranges, multi-token verify)
+  // share one site list, so it cannot be indexed by layer.
+  V41CacheMoeSite *prev = nullptr;
   const int *tokens = nullptr;
   const int *decode_pos = nullptr;
   bool cpu_cold_graph = false;
@@ -774,7 +778,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
     throw std::runtime_error("DeepSeek cache graph needs bound VRAM slot pools");
   // This node consumes the next layer's GPU HC output, which depends on
   // every preceding expert kernel. The prior layer's holds can now retire.
-  if (site.layer > 0) v41_sites_for(g)[(size_t)site.layer - 1]->release();
+  if (site.prev) site.prev->release();
   auto *topo = ram->vram_cache;
   topo->prefill_current_layer = site.layer;
   // LayerScratch was sized for this batch before graph execution. Reuse its
@@ -801,7 +805,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
         if (scratch->first_needed_by_token[(size_t)id] == INT_MAX)
           scratch->first_needed_by_token[(size_t)id] = t;
         e.bump_route_freq(site.layer, id);
-        if (g.S > 1) e.bump_route_freq_prefill(site.layer, id);
+        if (!g.decode_mode && g.S > 1) e.bump_route_freq_prefill(site.layer, id);
       }
   } else {
     MoePipelineContext context{e, *ram, *prefetch, site.layer,
@@ -1262,8 +1266,14 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   // ownership of the pinned DDR spill table. If a GPU has no resident
   // same-layer entry, temporarily stage one of its pinned DDR spill experts
   // into that GPU's already-allocated dynamic cache slot.
+  // Multi-token decode (verify, S <= 8): MUL_MAT_ID runs the MMVQ MoE kernel
+  // (negative-id skip, patches/ggml/0002) for every type whose MMVQ batch
+  // limit covers S, else MMQ (skip from patches/ggml/0006). A masked route
+  // then needs no same-layer dummy, which the shared dynamic pool lacks.
   const bool skip_masked_routes = v41_native_f32() ||
-      (g.S == 1 && mmid_negative_skip_available());
+      (g.S == 1 && mmid_negative_skip_available()) ||
+      (g.decode_mode && g.S <= kV41MaxVerifyTokens && mmid_negative_skip_available() &&
+       mmid_negative_skip_batched_available());
   std::vector<std::vector<int>> dummy(site.pools.size());
   if (!skip_masked_routes) {
     for (size_t b = 0; b < site.pools.size(); ++b) {
@@ -1861,8 +1871,9 @@ ggml_tensor *v41_xfer_marker(FullGraph &g, zeromoe::graph::CudaDeviceOpContext &
 bool v41_decode_gpu_router_ok(const FullGraph &g) {
   const auto &c = g.engine->model_file.architecture_config;
   const auto &tun = zeromoe::graphsettings::active_settings().tun;
-  // Prefill too (any S) when no CPU expert lane is configured for it.
-  return (g.decode_mode ? g.S == 1 : g.S >= 1) &&
+  // Prefill too (any S) when no CPU expert lane is configured for it, and
+  // multi-token decode (verify) passes of up to kV41MaxVerifyTokens tokens.
+  return (g.decode_mode ? g.S >= 1 && g.S <= kV41MaxVerifyTokens : g.S >= 1) &&
          !zeromoe::deepseek_graph::use_cpu_cold_graph(
              g.decode_mode, g.S, tun.cache_moe_cpu_cold.value != 0,
              tun.cache_moe_cpu_cold_decode.value != 0) &&
@@ -2021,7 +2032,10 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
     return nullptr;
   }
   auto *ptr = site.get();
-  v41_sites_for(g).push_back(std::move(site));
+  auto &sites = v41_sites_for(g);
+  for (auto it = sites.rbegin(); it != sites.rend(); ++it)
+    if (*it && (*it)->g == &g) { ptr->prev = it->get(); break; }
+  sites.push_back(std::move(site));
   const std::string p = "blk." + std::to_string(layer) + ".";
   ggml_tensor *x = nullptr;
   ggml_tensor *route_args[3] = {cur, nullptr, nullptr};
@@ -2161,7 +2175,7 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
       if (t) ggml_backend_sched_set_tensor_backend(g.sched, t, pool.backend);
     ggml_backend_sched_set_tensor_backend(g.sched, weighted, pool.backend);
     ggml_backend_sched_set_tensor_backend(g.sched, branch, pool.backend);
-    if (g.decode_mode && g.S == 1 && pool.backend != g.cuda) {
+    if (g.decode_mode && pool.backend != g.cuda) {
       remote.push_back({branch, pool});
       continue;
     }
@@ -2458,6 +2472,15 @@ void v41_cache_moe_sites_reset() {
     if (site)
       site->release();
   g_v41_decode_cache_sites.clear();
+}
+
+void v41_cache_moe_sites_drop(const FullGraph *g) {
+  auto &sites = g_v41_decode_cache_sites;
+  for (auto &site : sites)
+    if (site && site->g == g) site->release();
+  sites.erase(std::remove_if(sites.begin(), sites.end(),
+                             [g](const auto &site) { return !site || site->g == g; }),
+              sites.end());
 }
 
 void v41_cache_moe_sites_release_holds() {

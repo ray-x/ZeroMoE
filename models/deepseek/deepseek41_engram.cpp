@@ -451,6 +451,13 @@ void deepseek41_engram_layer_input(StreamingEngine &engine, int layer_idx,
   }
 }
 
+bool deepseek41_engram_advance(StreamingEngine &engine, int S, int pos_base,
+                               const int *token_ids) {
+  engine.dsv41_engram_hash_pos_base = -1;  // the cached batch belongs to the discarded pass
+  std::vector<int64_t> hashes;
+  return S <= 0 || hash_batch(engine, S, pos_base, token_ids, hashes);
+}
+
 bool deepseek41_engram_embedding_rows(StreamingEngine &engine, int layer_idx,
                                       int S, int pos_base,
                                       const int *token_ids,

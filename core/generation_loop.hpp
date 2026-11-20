@@ -292,6 +292,9 @@ extern double diag_get_dsv41_woa_dequant_calls();
 // comment). Gated on architecture_config.hc_mult > 1 at each call site --
 // a strict no-op (not even called) for every other family.
 extern void hc_expand_embedding(StreamingEngine& engine, const float* hidden_states, int S, int D);
+// core/dsv41_verify_driver.cpp: teacher-forced DeepSeek-V4.1 multi-token decode diagnostic.
+int dsv41_verify_selftest_tokens();
+bool dsv41_verify_selftest(StreamingEngine &e, int pos0, const std::vector<int> &forced, int max_new);
 extern void hc_collapse_output(StreamingEngine& engine, float* hidden_states, int S, int D);
 // Frees the expert-FFN GPU scratch pool's device buffers back to empty --
 // see execution_layer.cpp's definition for why this reclaims little in
@@ -1503,6 +1506,13 @@ const bool token_loop_diag_enabled =
             control->stopped = is_stop_now;
         }
 
+        // Diagnostic: decode the forced tokens in multi-token verify passes, then end the request.
+        if (step == 0 && has_teacher_token && engine.family_ops.family == ModelFamily::DeepSeek_V41 &&
+            dsv41_verify_selftest_tokens() > 0) {
+            if (!dsv41_verify_selftest(engine, static_cast<int>(prompt_ids.size()), teacher_tokens, max_new_tokens))
+                engine.qwen4exp_full_graph_failure = "DeepSeek-V4.1 verify diagnostic failed";
+            break;
+        }
         if (step == 0 && !is_stop_now && max_new_tokens > 1 &&
             engine.family_ops.family == ModelFamily::Qwen4Exp &&
             graph_model &&
