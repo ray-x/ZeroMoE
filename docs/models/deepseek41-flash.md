@@ -6,7 +6,7 @@
   optimizations below have not been compared with llama.cpp (teacher-forced), and the 90%-of-llama.cpp
   and `check_full_graph_moe_perf.py` gates have not been run. See "Open acceptance gaps".
 
-## Update 2026-11-20 (4): stock ggml ops for projections, attention and router, 18.8 -> 26.9 tok/s
+## Update 2026-11-20 (4): stock ggml ops for projections, attention and router, 18.8 -> 31.1 tok/s
 
 Same profile and workload as update (2). Single-host decode, median of 3 reps, decode tokens forced to the
 68cc09b baseline output (`ZEROMOE_TEACHER_FORCE_TOKEN_FILE`):
@@ -18,7 +18,9 @@ Same profile and workload as update (2). Single-host decode, median of 3 reps, d
 | `44a9a99` | compressed-layer attention as graph ops: compressor commit, indexer top-512, window + selected keys, flash attention | 24.68 (23.78-24.86) | 39.9 |
 | `5cfeeb0` | MoE router on the GPU (rms_norm, gate, sqrt(softplus), bias, `argsort_top_k`, norm, x1.5); the cache node only does holds/uploads | 26.20 (25.32-26.34) | 37.2 |
 | `cc236c3` | attention write-back rows copied into two staging buffers in the graph; 2 host reads per token instead of ~50 (bit-identical, 3210 rows checked) | 26.40 (26.34-26.65); repeat 26.51 | 36.7-36.8 |
-| `276d1fd` | Engram on the GPU: hashed rows filled before compute, projection (ggml `MUL_MAT`, was the engine Q5_K kernel) and fused gate as the prefill graph's ops; 2 CPU nodes and 4 splits fewer | **26.92** (26.86-26.93); repeat 26.80 | 35.9-36.1 |
+| `276d1fd` | Engram on the GPU: hashed rows filled before compute, projection (ggml `MUL_MAT`, was the engine Q5_K kernel) and fused gate as the prefill graph's ops; 2 CPU nodes and 4 splits fewer | 26.92 (26.86-26.93); repeat 26.80 | 35.9-36.1 |
+| `1e641fd` | misses retry the async upload on any GPU before the synchronous fallback (host stops blocking on the DMA) | 27.01 (26.87-27.09) | 35.7 |
+| `4b88537` | the 5060 Ti's expert branch reaches the 3090 through two device-op markers (D2H + event on the 5060 Ti, event wait + H2D on the 3090) instead of a scheduler input, and each pool's route ops are pinned to its GPU; the 3090's own experts and shared expert now run while the 5060 Ti computes (nsys: the GPUs overlapped 0.10 of 5.65 ms/token before) | **31.10** (31.09-31.16); repeat 31.15 (31.06-31.41) | 30.8-31.2 |
 
 Every run: 0/64 next-token disagreements with the forced tokens, full-fit PASS, provenance PASS, prefill
 90.8-91.4 tok/s. GPU-only projection timing (`tests/dsv41_proj_kernel_bench.cu`): ggml 1.6-2x faster than
