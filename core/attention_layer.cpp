@@ -3899,7 +3899,8 @@ static void dsv41_attention_impl(StreamingEngine &engine, int layer_idx,
                           float *out_context, const float *projected_normed,
                           const float *projected_ql, const float *projected_q,
                           const float *projected_kv,
-                          bool context_only, bool device_context) {
+                          bool context_only, bool device_context,
+                          const Dsv41PrecomputedProjections *pre = nullptr) {
   const auto &c = engine.model_file.architecture_config;
   const int D = c.hidden;
   const int ratio =
@@ -4063,13 +4064,19 @@ static void dsv41_attention_impl(StreamingEngine &engine, int layer_idx,
   if (owns_kv) {
     g_diag_dsv41_ownskv_calls += 1.0;
     std::vector<float> comp_kv((size_t)S * qh);
-    dense_proj(engine, p + "attn_compressor_kv.weight", normed.data(),
-               comp_kv.data(), S, D, qh);
+    if (pre && pre->compressor_kv && S == 1)
+      std::memcpy(comp_kv.data(), pre->compressor_kv, (size_t)qh * sizeof(float));
+    else
+      dense_proj(engine, p + "attn_compressor_kv.weight", normed.data(),
+                 comp_kv.data(), S, D, qh);
     std::vector<float> comp_gate;
     if (ratio > 1) {
       comp_gate.resize((size_t)S * qh);
-      dense_proj(engine, p + "attn_compressor_gate.weight", normed.data(),
-                 comp_gate.data(), S, D, qh);
+      if (pre && pre->compressor_gate && S == 1)
+        std::memcpy(comp_gate.data(), pre->compressor_gate, (size_t)qh * sizeof(float));
+      else
+        dense_proj(engine, p + "attn_compressor_gate.weight", normed.data(),
+                   comp_gate.data(), S, D, qh);
     }
     std::vector<float> comp_norm;
     if (!dsv41_load_f32(engine, p + "attn_compressor_norm.weight", qh,
@@ -4166,10 +4173,15 @@ static void dsv41_attention_impl(StreamingEngine &engine, int layer_idx,
                           c.dsv4_indexer_key_length);
     std::vector<float> iw((size_t)S * c.dsv4_indexer_head_count);
     const auto _dsv41_t3 = std::chrono::high_resolution_clock::now();
-    dense_proj(engine, p + "indexer.attn_q_b.weight", ql.data(), iq.data(), S,
-               q_lora, c.dsv4_indexer_head_count * c.dsv4_indexer_key_length);
-    dense_proj(engine, p + "indexer.proj.weight", normed.data(), iw.data(), S,
-               D, c.dsv4_indexer_head_count);
+    if (pre && pre->indexer_q && pre->indexer_w && S == 1) {
+      std::memcpy(iq.data(), pre->indexer_q, iq.size() * sizeof(float));
+      std::memcpy(iw.data(), pre->indexer_w, iw.size() * sizeof(float));
+    } else {
+      dense_proj(engine, p + "indexer.attn_q_b.weight", ql.data(), iq.data(), S,
+                 q_lora, c.dsv4_indexer_head_count * c.dsv4_indexer_key_length);
+      dense_proj(engine, p + "indexer.proj.weight", normed.data(), iw.data(), S,
+                 D, c.dsv4_indexer_head_count);
+    }
     g_diag_dsv41_indexer_qk_ms += std::chrono::duration<double, std::milli>(
         std::chrono::high_resolution_clock::now() - _dsv41_t3).count();
     for (int s = 0; s < S; ++s) {
@@ -4498,9 +4510,9 @@ void deepseek41_attention_projected(StreamingEngine &engine, int layer,
 void deepseek41_attention_projected_context(
     StreamingEngine &engine, int layer, int pos, const float *normed,
     const float *q_lora, const float *query, const float *raw_kv,
-    float *contexts) {
+    float *contexts, const Dsv41PrecomputedProjections *pre) {
   dsv41_attention_impl(engine, layer, nullptr, 1, pos, contexts,
-                       normed, q_lora, query, raw_kv, true, false);
+                       normed, q_lora, query, raw_kv, true, false, pre);
 }
 
 // Device-context variant: the post-RoPE context is left in the layer's

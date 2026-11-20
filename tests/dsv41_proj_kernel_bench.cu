@@ -18,9 +18,7 @@
 #include "ggml-cuda.h"
 
 extern "C" void launch_q5_K_matmul_stream(float*, const float*, const void*, int, int, int, cudaStream_t);
-extern "C" void launch_q5_K_lane8_cta_reference(float*, const float*, const void*, int, int, int, cudaStream_t);
 extern "C" bool launch_q5_K_matmul_grouped_stream(float*, const float*, const void*, int, size_t, int, int, cudaStream_t);
-extern "C" void launch_q5_K_lane8_grouped_cta_reference(float*, const float*, const void*, int, size_t, int, int, cudaStream_t);
 extern "C" void launch_q8_0_matmul_stream(float*, const float*, const void*, int, int, int, cudaStream_t);
 
 constexpr int kReps = 64;
@@ -86,7 +84,7 @@ int main() {
       {"indexer.proj    BF16 5120->32", GGML_TYPE_BF16, 5120, 32, 1},
       {"output (head)   Q5_K 5120->129280", GGML_TYPE_Q5_K, 5120, 129280, 1},
   };
-  printf("%-38s %10s %12s %12s %10s\n", "projection", "MB", "native old", "native new", "ggml");
+  printf("%-38s %10s %12s %10s\n", "projection", "MB", "engine", "ggml");
   for (const Shape& sh : shapes) {
     auto w = make_weights(sh.type, sh.I, sh.O * sh.groups, rng);
     std::vector<float> x((size_t)sh.I * sh.groups);
@@ -95,21 +93,19 @@ int main() {
     cudaMalloc(&dw, w.size()); cudaMalloc(&dx, x.size() * 4); cudaMalloc(&dy, (size_t)sh.O * sh.groups * 4);
     cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice);
     cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
-    double old_us = -1, new_us = -1;
+    double old_us = -1;
     const size_t stride = ggml_row_size(sh.type, sh.I) * sh.O;
     if (sh.type == GGML_TYPE_Q5_K && sh.groups == 1) {
-      old_us = native_us([&] { launch_q5_K_lane8_cta_reference(dy, dx, dw, 1, sh.I, sh.O, 0); });
-      new_us = native_us([&] { launch_q5_K_matmul_stream(dy, dx, dw, 1, sh.I, sh.O, 0); });
+      old_us = native_us([&] { launch_q5_K_matmul_stream(dy, dx, dw, 1, sh.I, sh.O, 0); });
     } else if (sh.type == GGML_TYPE_Q5_K) {
-      old_us = native_us([&] { launch_q5_K_lane8_grouped_cta_reference(dy, dx, dw, sh.groups, stride, sh.I, sh.O, 0); });
-      new_us = native_us([&] { launch_q5_K_matmul_grouped_stream(dy, dx, dw, sh.groups, stride, sh.I, sh.O, 0); });
+      old_us = native_us([&] { (void)launch_q5_K_matmul_grouped_stream(dy, dx, dw, sh.groups, stride, sh.I, sh.O, 0); });
     } else if (sh.type == GGML_TYPE_Q8_0) {
-      old_us = new_us = native_us([&] { launch_q8_0_matmul_stream(dy, dx, dw, 1, sh.I, sh.O, 0); });
+      old_us = native_us([&] { launch_q8_0_matmul_stream(dy, dx, dw, 1, sh.I, sh.O, 0); });
     }
     cudaDeviceSynchronize();
     const double g = ggml_us(be, sh, w, x);
     auto fmt = [](double v) { static char b[2][16]; static int k; k ^= 1; if (v < 0) snprintf(b[k], 16, "-"); else snprintf(b[k], 16, "%.1f us", v); return b[k]; };
-    printf("%-38s %10.1f %12s %12s %7.1f us\n", sh.name, w.size() / 1e6, fmt(old_us), fmt(new_us), g);
+    printf("%-38s %10.1f %12s %7.1f us\n", sh.name, w.size() / 1e6, fmt(old_us), g);
     cudaFree(dw); cudaFree(dx); cudaFree(dy);
   }
   ggml_backend_free(be);

@@ -501,90 +501,6 @@ __global__ void q5_K_kquant_matmul_kernel_lane8_grouped(
 }
 KQUANT_MATMUL_KERNEL_LANE8(q6_K, block_q6_K_cu, dequant_q6_K_lane8)
 
-// DEPRECATED (2026-11-20): ggml MUL_MAT (MMVQ) runs these DeepSeek V4.1
-// projections 1.6-2x faster (tests/dsv41_proj_kernel_bench.cu). Remove this
-// kernel, its vector dequant and the reference launchers once the V4.1 decode
-// graph uses ggml for its projections.
-//
-// Warp-per-row form of the Q5_K lane8 kernels (plain and grouped). The CTA
-// kernel above gives each output row 8 warps; warp w accumulates super-blocks
-// b = w, w+8, ... with the same 8-term expression per lane, reduces over its
-// 32 lanes with a shuffle-down tree, and warp 0 reduces the 8 warp sums with a
-// second shuffle-down tree (lanes 8..31 contribute 0). Here one warp owns the
-// row and keeps the 8 per-warp accumulators itself: same expression, same
-// per-accumulator super-block order, the same two trees, so every output is
-// bit-identical (tests/kquant_lane8_rows_check.cu). Rows with bpr < 8 no
-// longer leave warps idle, and a CTA covers 8 rows instead of one.
-// dequant_q5_K_lane8 with the lane's 8 qs and 8 qh bytes read as one 8-byte
-// load each (both are 8-byte aligned: block_q5_K is 176 bytes, qh sits at
-// offset 16 and qs at 48). The per-element arithmetic is unchanged.
-__device__ inline void dequant_q5_K_lane8_vec(const block_q5_K_cu* xb, int lane, float* w) {
-    const float d = __half2float(xb->d), mn = __half2float(xb->dmin);
-    int is = lane >> 2, chunk = is >> 1, hi = is & 1;
-    uint8_t sc, m;
-    get_scale_min_k4_d(is, xb->scales, &sc, &m);
-    const float ds = d * sc, dm = mn * m;
-    const uint2 qv2 = *reinterpret_cast<const uint2*>(xb->qs + chunk * 32 + (lane & 3) * 8);
-    const uint2 hv2 = *reinterpret_cast<const uint2*>(xb->qh + (lane & 3) * 8);
-    const uint8_t u = (uint8_t)(1 << is);
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const uint8_t b = (uint8_t)(((i < 4 ? qv2.x : qv2.y) >> (8 * (i & 3))) & 0xFF);
-        const uint8_t h = (uint8_t)(((i < 4 ? hv2.x : hv2.y) >> (8 * (i & 3))) & 0xFF);
-        int qv = (hi ? (b >> 4) : (b & 0xF)) + ((h & u) ? 16 : 0);
-        w[i] = ds * (float)qv - dm;
-    }
-}
-
-template <bool GROUPED>
-__global__ void __launch_bounds__(256) q5_K_lane8_rows_kernel(
-    float* __restrict__ y, const float* __restrict__ x, const block_q5_K_cu* __restrict__ W,
-    int I, int O, size_t group_stride_blocks)
-{
-    const int lane = threadIdx.x & 31;
-    const int o = blockIdx.x * 8 + (threadIdx.x >> 5);
-    const int sg = blockIdx.y;  // token row (plain) or group (grouped)
-    if (o >= O) return;
-    const int bpr = I / 256;
-    const block_q5_K_cu* w_row = W + (GROUPED ? (size_t)sg * group_stride_blocks : 0) + (size_t)o * bpr;
-    const float* x_row = x + (size_t)sg * I;
-    float acc[8];
-    #pragma unroll
-    for (int w = 0; w < 8; ++w) acc[w] = 0.0f;
-    // Super-block b feeds accumulator b % 8, in ascending b: the same order
-    // as warp (b % 8) of the CTA kernel, with 8 independent loads in flight.
-    for (int b0 = 0; b0 < bpr; b0 += 8) {
-        #pragma unroll
-        for (int w = 0; w < 8; ++w) {
-            const int b = b0 + w;
-            if (b >= bpr) break;
-            float wv[8];
-            dequant_q5_K_lane8_vec(&w_row[b], lane, wv);
-            const float* xp = x_row + (size_t)b * 256 + lane * 8;
-            float4 x0 = *reinterpret_cast<const float4*>(xp);
-            float4 x1 = *reinterpret_cast<const float4*>(xp + 4);
-            acc[w] += wv[0]*x0.x + wv[1]*x0.y + wv[2]*x0.z + wv[3]*x0.w
-                    + wv[4]*x1.x + wv[5]*x1.y + wv[6]*x1.z + wv[7]*x1.w;
-        }
-    }
-    float mine = 0.0f;  // lane w (< 8) ends up holding warp w's sum
-    #pragma unroll
-    for (int w = 0; w < 8; ++w) {
-        // Accumulators with no super-block stay +0.0f, the sum the CTA
-        // kernel's idle warps contribute; their tree is skipped.
-        if (w >= bpr) break;
-        float a = acc[w];
-        #pragma unroll
-        for (int off = 16; off > 0; off /= 2) a += __shfl_down_sync(0xffffffff, a, off);
-        const float pw = __shfl_sync(0xffffffff, a, 0);
-        if (lane == w) mine = pw;
-    }
-    float v = (lane < 8) ? mine : 0.0f;
-    #pragma unroll
-    for (int off = 16; off > 0; off /= 2) v += __shfl_down_sync(0xffffffff, v, off);
-    if (lane == 0) y[(size_t)sg * O + o] = v;
-}
-
 // Gate for the lane8 path. Two real requirements, not style choices:
 //   bpr >= 8  -- the loop strides super-blocks by 8 warps; with fewer than 8
 //                super-blocks some warps contribute nothing (still correct,
@@ -697,7 +613,7 @@ extern "C" bool launch_q5_K_matmul_grouped_stream(float* y, const float* x, cons
                                                   cudaStream_t stream) {
     if (!(kquant_lane8_ok(I) || ((I / 256) >= 4 && (I % 4) == 0))) return false;
     if (group_stride_bytes % sizeof(block_q5_K_cu) != 0 || groups <= 0) return false;
-    q5_K_lane8_rows_kernel<true><<<dim3((O + 7) / 8, groups), 256, 0, stream>>>(
+    q5_K_kquant_matmul_kernel_lane8_grouped<<<dim3(O, groups), 256, 0, stream>>>(
         y, x, (const block_q5_K_cu*)w, I, O, group_stride_bytes / sizeof(block_q5_K_cu));
     return true;
 }
@@ -711,7 +627,7 @@ extern "C" void launch_q5_K_matmul_stream(float* y, const float* x, const void* 
     // I=1024: the per-element kernel ran 250 us/call at ~10% of memory bandwidth,
     // nsys 2026-11-07). Different reduction tree than the per-element kernel.
     if (kquant_lane8_ok(I) || ((I / 256) >= 4 && (I % 4) == 0))
-        q5_K_lane8_rows_kernel<false><<<dim3((O + 7) / 8, S), 256, 0, stream>>>(y, x, (const block_q5_K_cu*)w, I, O, 0);
+        q5_K_kquant_matmul_kernel_lane8<<<dim3(O, S), 256, 0, stream>>>(y, x, (const block_q5_K_cu*)w, S, I, O);
     else
         q5_K_kquant_matmul_kernel<<<dim3(O, S), 256, 0, stream>>>(y, x, (const block_q5_K_cu*)w, S, I, O);
 }
@@ -864,14 +780,3 @@ extern "C" uint64_t zeromoe_f32_quant_graph_launches() {
     return f32_quant_graph_launches.load(std::memory_order_relaxed);
 }
 #endif
-
-// Reference launchers for the bitwise check of q5_K_lane8_rows_kernel.
-extern "C" void launch_q5_K_lane8_cta_reference(float* y, const float* x, const void* w, int S, int I, int O,
-                                                cudaStream_t stream) {
-    q5_K_kquant_matmul_kernel_lane8<<<dim3(O, S), 256, 0, stream>>>(y, x, (const block_q5_K_cu*)w, S, I, O);
-}
-extern "C" void launch_q5_K_lane8_grouped_cta_reference(float* y, const float* x, const void* w, int groups,
-                                                        size_t group_stride_bytes, int I, int O, cudaStream_t stream) {
-    q5_K_kquant_matmul_kernel_lane8_grouped<<<dim3(O, groups), 256, 0, stream>>>(
-        y, x, (const block_q5_K_cu*)w, I, O, group_stride_bytes / sizeof(block_q5_K_cu));
-}

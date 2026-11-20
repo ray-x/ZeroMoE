@@ -15,7 +15,6 @@
 #include "layer_plan.hpp"
 #include "dense_dispatch.hpp"
 #include "moe_router.hpp"
-#include "cuda_device_op.hpp"
 #include <cstdlib>
 #include <stdexcept>
 
@@ -34,22 +33,13 @@ enum DecodeTimer : size_t {
 };
 
 struct DecodeGraph;
-// Build-time parameters of the in-graph device attention ops of one layer
-// (see qkv_device_enqueue / outproj_device_enqueue).
-struct DsvDeviceAttn {
-  zeromoe::graph::CudaDeviceOpContext qkv_op, outproj_op;
-  bool qkv = false, outproj = false;
-  int D = 0, ql = 0, query_n = 0, qh = 0;
-  float eps = 0.0f;
-  const void *an = nullptr, *qa = nullptr, *qan = nullptr, *qb = nullptr,
-             *kv = nullptr, *kvn = nullptr;
-  GGUFType qa_t = GGUFType::F32, qb_t = GGUFType::F32, kv_t = GGUFType::F32;
-  const void *wa = nullptr, *wb = nullptr;
-  GGUFType wa_t = GGUFType::F32, wb_t = GGUFType::F32;
-  size_t wa_stride = 0;
-  int groups = 0, rank = 0, group_in = 0;
+// Offsets (floats) of the graph-computed per-token projections in the
+// context node's fourth source; -1 when the host projects it.
+struct DecodeSite {
+  DecodeGraph *owner;
+  int layer;
+  int pre_comp_kv = -1, pre_comp_gate = -1, pre_iq = -1, pre_iw = -1;
 };
-struct DecodeSite { DecodeGraph *owner; int layer; DsvDeviceAttn dev{}; };
 struct DecodeHcSite { DecodeGraph *owner; int layer; int sub_block; };
 struct DecodeGraph : FullGraph {
   // GPU hyper-connections: previous FFN pre-gate fed to the first attention
@@ -105,18 +95,6 @@ bool v41_grouped_outproj_gpu_enabled() {
     return zeromoe::graphsettings::active_settings().tun.outproj_gpu.value != 0;
   }();
   return enabled;
-}
-
-// TEMPORARY A/B (2026-11-20): ZEROMOE_DSV41_GGML_ATTN_PROJ=1 builds the
-// compressed layers' Q/KV and grouped output projections from ggml MUL_MAT
-// (llama.cpp's MMVQ: Q8_1-rounded activations) instead of the engine's F32
-// kernels. Remove once the parity/speed A/B has a conclusion.
-bool dsv41_ggml_attn_proj() {
-  static const bool on = [] {
-    const char *v = std::getenv("ZEROMOE_DSV41_GGML_ATTN_PROJ");
-    return v && v[0] == '1';
-  }();
-  return on;
 }
 
 void mark_trace(DecodeGraph &g, const char *label, int layer,
@@ -397,39 +375,18 @@ void compressed_context_node(ggml_tensor *dst, int ith, int, void *ud) {
   auto &e = *g.engine;
   auto *in = static_cast<const float *>(norm_ql->data);
   const auto t0 = std::chrono::steady_clock::now();
-  bool device_outproj_ok = false;
-  if (e.gpu) {
-    const std::string op = "blk." + std::to_string(s.layer) + ".";
-    auto wa_it = g.weights.find(op + "attn_output_a.weight");
-    auto wb_it = g.weights.find(op + "attn_output_b.weight");
-    const auto *wa = resident(e, op + "attn_output_a.weight");
-    const auto *wb = resident(e, op + "attn_output_b.weight");
-    device_outproj_ok = wa && wb && wa_it != g.weights.end() &&
-        wb_it != g.weights.end() && wa_it->second && wa_it->second->data &&
-        wa->device_ptr == wa_it->second->data &&
-        (wa_it->second->type == GGML_TYPE_Q5_K ||
-         wa_it->second->type == GGML_TYPE_Q4_K ||
-         wa_it->second->type == GGML_TYPE_Q6_K) &&
-        wb_it->second && wb_it->second->data &&
-        wb->meta.type != GGUFType::BF16;
+  Dsv41PrecomputedProjections pre;
+  if (const ggml_tensor *ext = dst->src[3]; ext && ext->data) {
+    const auto *base = static_cast<const float *>(ext->data);
+    if (s.pre_comp_kv >= 0) pre.compressor_kv = base + s.pre_comp_kv;
+    if (s.pre_comp_gate >= 0) pre.compressor_gate = base + s.pre_comp_gate;
+    if (s.pre_iq >= 0) pre.indexer_q = base + s.pre_iq;
+    if (s.pre_iw >= 0) pre.indexer_w = base + s.pre_iw;
   }
-  if (device_outproj_ok) {
-    deepseek41_attention_projected_context_device(
-        *g.engine, s.layer, g.pos, in, in + g.D,
-        static_cast<const float *>(query->data),
-        static_cast<const float *>(kv->data), static_cast<float *>(dst->data));
-    // The in-graph out-projection reads d_ha_out on the ggml stream: make it
-    // hold this layer's context (uploading the host result if the device head
-    // attention fell back) and order it with an event.
-    if (s.dev.outproj &&
-        !e.gpu->dsv41_context_publish(s.layer, static_cast<const float *>(dst->data),
-                                      (size_t)ggml_nelements(dst)))
-      throw std::runtime_error("DeepSeek-V4.1 device context publish failed");
-  } else
-    deepseek41_attention_projected_context(
-        *g.engine, s.layer, g.pos, in, in + g.D,
-        static_cast<const float *>(query->data),
-        static_cast<const float *>(kv->data), static_cast<float *>(dst->data));
+  deepseek41_attention_projected_context(
+      *g.engine, s.layer, g.pos, in, in + g.D,
+      static_cast<const float *>(query->data),
+      static_cast<const float *>(kv->data), static_cast<float *>(dst->data), &pre);
   const double ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - t0).count();
   g.node_ms_total[kAttentionHost] += ms;
@@ -570,122 +527,6 @@ void grouped_outproj_node(ggml_tensor *dst, int ith, int, void *ud) {
   g.node_ms_total[kAttentionHost] += ms;
   g.layer_attention_ms[(size_t)s.layer][0] += ms;
   g.layer_attention_ms[(size_t)s.layer][2] += ms;
-}
-
-// In-graph device ops (CUDA backend markers). Same kernels and order as
-// qkv_source_node's dsv41_qkv_chain_host and grouped_outproj_node's
-// grouped_output_proj_ab_device, but on the ggml stream with device inputs
-// and outputs, so neither needs a CPU split or a host copy.
-bool qkv_device_enqueue(const ggml_tensor *node, void *stream, void *user) {
-  auto &s = *static_cast<DecodeSite *>(user);
-  const auto &d = s.dev;
-  auto &e = *s.owner->engine;
-  const ggml_tensor *x = node->src[2];
-  if (!x || !x->data || !node->data || !e.gpu) return false;
-  return e.gpu->dsv41_qkv_chain_stream(
-      static_cast<const float *>(x->data), d.D, d.eps, d.an, d.qa_t, d.qa, d.ql,
-      d.qan, d.qb_t, d.qb, d.query_n, d.kv_t, d.kv, d.qh, d.kvn,
-      static_cast<float *>(node->data), static_cast<cudaStream_t>(stream));
-}
-bool outproj_device_enqueue(const ggml_tensor *node, void *stream, void *user) {
-  auto &s = *static_cast<DecodeSite *>(user);
-  const auto &d = s.dev;
-  auto &e = *s.owner->engine;
-  if (!node->data || !e.gpu) return false;
-  return e.gpu->grouped_output_proj_ab_stream(
-      d.wa_t, d.wa, d.wa_stride, d.groups, d.rank, d.group_in, d.wb_t, d.wb, d.D,
-      static_cast<float *>(node->data), static_cast<cudaStream_t>(stream));
-}
-
-// A CUDA-backend marker: dst is graph-allocated, the formal CPY source is a
-// dummy leaf of the same shape, and the real inputs are dependency sources.
-ggml_tensor *device_op_marker(DecodeGraph &g, zeromoe::graph::CudaDeviceOpContext &op,
-                              int64_t n, ggml_tensor *dep0, const char *name, int layer) {
-  auto *dst = ggml_new_tensor_1d(g.ctx, GGML_TYPE_F32, n);
-  auto *dummy = dst ? ggml_dup_tensor(g.ctx, dst) : nullptr;
-  auto *marker = dummy ? ggml_cpy(g.ctx, dummy, dst) : nullptr;
-  if (!marker) return nullptr;
-  marker->extra = &op;
-  marker->src[2] = dep0;
-  ggml_set_name(marker, (std::string(name) + std::to_string(layer)).c_str());
-  ggml_backend_sched_set_tensor_backend(g.sched, marker, g.cuda);
-  return marker;
-}
-
-// Decide (at build time) whether this layer's QKV chain and grouped
-// out-projection can run as in-graph device ops. Off while tracing, which
-// reads the intermediate host buffers of the CPU nodes.
-void plan_device_attention(DecodeGraph &g, DecodeSite &s) {
-  auto &e = *g.engine;
-  auto &d = s.dev;
-  const auto &c = e.model_file.architecture_config;
-  if (!e.gpu || e.gpu->device_id != g.device || cpu_only_mode() ||
-      dsv41_trace::directory() != nullptr)
-    return;
-  const std::string p = "blk." + std::to_string(s.layer) + ".";
-  const auto *an = resident(e, p + "attn_norm.weight");
-  const auto *qa = resident(e, p + "attn_q_a.weight");
-  const auto *qan = resident(e, p + "attn_q_a_norm.weight");
-  const auto *qb = resident(e, p + "attn_q_b.weight");
-  const auto *kvw = resident(e, p + "attn_kv.weight");
-  const auto *kvn = resident(e, p + "attn_kv_a_norm.weight");
-  d.D = g.D;
-  d.qh = g.qk_nope + g.qk_rope;
-  d.query_n = g.H * d.qh;
-  d.eps = c.eps;
-  if (an && qa && qan && qb && kvw && kvn && qa->meta.shape.size() >= 2 &&
-      an->device_ptr && qa->device_ptr && qan->device_ptr && qb->device_ptr &&
-      kvw->device_ptr && kvn->device_ptr && !qa->gpu_fast_ptr && !qb->gpu_fast_ptr &&
-      !kvw->gpu_fast_ptr && CudaManager::dsv41_stream_type_ok(qa->meta.type) &&
-      CudaManager::dsv41_stream_type_ok(qb->meta.type) &&
-      CudaManager::dsv41_stream_type_ok(kvw->meta.type)) {
-    d.ql = (int)qa->meta.shape[1];
-    d.an = an->device_ptr; d.qa = qa->device_ptr; d.qan = qan->device_ptr;
-    d.qb = qb->device_ptr; d.kv = kvw->device_ptr; d.kvn = kvn->device_ptr;
-    d.qa_t = qa->meta.type; d.qb_t = qb->meta.type; d.kv_t = kvw->meta.type;
-    d.qkv = true;
-  }
-  // Same conditions as compressed_context_node's device_outproj_ok and the
-  // device-context branch of grouped_outproj_node. Bind the weights first:
-  // attention() binds them only after this plan runs.
-  if (v41_grouped_outproj_gpu_enabled()) {
-    weight(g, p + "attn_output_a.weight");
-    weight(g, p + "attn_output_b.weight");
-  }
-  const auto wa_it = g.weights.find(p + "attn_output_a.weight");
-  const auto wb_it = g.weights.find(p + "attn_output_b.weight");
-  const auto *wa = resident(e, p + "attn_output_a.weight");
-  const auto *wb = resident(e, p + "attn_output_b.weight");
-  d.groups = std::max(1, c.o_group_count);
-  d.rank = c.o_lora_rank;
-  d.group_in = (g.H * d.qh) / d.groups;
-  if (v41_grouped_outproj_gpu_enabled() && wa && wb && wa_it != g.weights.end() &&
-      wb_it != g.weights.end() && wa_it->second && wa_it->second->data &&
-      wa->device_ptr == wa_it->second->data &&
-      (wa_it->second->type == GGML_TYPE_Q5_K || wa_it->second->type == GGML_TYPE_Q4_K ||
-       wa_it->second->type == GGML_TYPE_Q6_K) &&
-      wb_it->second && wb_it->second->data && wb->meta.type != GGUFType::BF16 &&
-      CudaManager::dsv41_stream_type_ok(wb->meta.type) && d.rank > 0 &&
-      d.group_in * d.groups == g.H * d.qh) {
-    d.wa_t = static_cast<GGUFType>(wa_it->second->type);
-    d.wa = wa_it->second->data;
-    d.wa_stride = ggml_row_size(wa_it->second->type, d.group_in) * (size_t)d.rank;
-    d.wb_t = wb->meta.type;
-    d.wb = wb_it->second->data;
-    d.outproj = true;
-  }
-  const size_t scratch = std::max<size_t>((size_t)d.ql + d.qh, (size_t)d.groups * d.rank);
-  if ((d.qkv || d.outproj) && !e.gpu->dsv41_stream_ops_prepare(scratch)) {
-    d.qkv = d.outproj = false;
-    return;
-  }
-  if (s.layer == g.n_layers - 1 || s.layer == g.layer_hi - 1) {
-    int nq = 0, no = 0;
-    for (const auto &site : g.sites) { nq += site.dev.qkv; no += site.dev.outproj; }
-    LOG_INFO("[DSV41-DEVICE-ATTN] in-graph device ops: qkv=%d outproj=%d layers\n", nq, no);
-  }
-  d.qkv_op.enqueue = qkv_device_enqueue;  d.qkv_op.user = &s;
-  d.outproj_op.enqueue = outproj_device_enqueue;  d.outproj_op.user = &s;
 }
 
 // Preserve the legacy Q2_K F32-activation projection here. ggml-cuda
@@ -843,13 +684,14 @@ ggml_tensor *attention(DecodeGraph &g, ggml_tensor *cur, int layer) {
   const int query_n = g.H * qh;
   const int64_t qkv_n = (int64_t)g.D + ql + query_n + qh;
   if (!weight(g, p + "attn_q_b.weight")) return nullptr;
-  const bool ggml_proj = dsv41_ggml_attn_proj() && v41_grouped_outproj_gpu_enabled();
-  if (!ggml_proj) plan_device_attention(g, *site);
-  if (site->dev.qkv && site->dev.ql != ql) site->dev.qkv = false;
+  // Projections are ggml MUL_MAT on the resident weights (as the other model
+  // graphs do); the host node keeps only the stateful cache/indexer work.
+  const bool ggml_proj = v41_grouped_outproj_gpu_enabled();
   ggml_tensor *qkv = nullptr;
+  ggml_tensor *pre = nullptr;  // compressor / indexer projections for the context node
   if (ggml_proj) {
     if (layer == g.layer_hi - 1 || layer == g.n_layers - 1)
-      LOG_INFO("[DSV41-GGML-ATTN-PROJ] A/B: compressed-layer Q/KV and output projections use ggml MUL_MAT\n");
+      LOG_INFO("[GGML-DSV41-DECODE] compressed-layer projections use ggml MUL_MAT\n");
     auto *an = weight(g, p + "attn_norm.weight");
     auto *qaw = weight(g, p + "attn_q_a.weight");
     auto *qan = weight(g, p + "attn_q_a_norm.weight");
@@ -867,9 +709,35 @@ ggml_tensor *attention(DecodeGraph &g, ggml_tensor *cur, int layer) {
     auto *kvr = rms(ggml_mul_mat(g.ctx, kvw, normed), kvn);
     qkv = ggml_concat(g.ctx, ggml_concat(g.ctx, ggml_concat(g.ctx, normed, qlr, 0), q, 0), kvr, 0);
     if (qkv) qkv = ggml_reshape_1d(g.ctx, qkv, qkv_n);
-  } else if (site->dev.qkv) {
-    qkv = device_op_marker(g, site->dev.qkv_op, qkv_n, ggml_cont(g.ctx, cur),
-                           "dsv41_qkv_device_l", layer);
+    // Per-token compressor and indexer projections, consumed by the context
+    // node instead of projecting on the host.
+    const auto &eng = *g.engine;
+    const bool owns_kv = layer < (int)eng.dsv41_kv_source_for_layer.size() &&
+                         eng.dsv41_kv_source_for_layer[(size_t)layer] == layer;
+    const bool owns_index = layer < (int)eng.dsv41_index_source_for_layer.size() &&
+                            eng.dsv41_index_source_for_layer[(size_t)layer] == layer;
+    std::vector<ggml_tensor *> parts;
+    int off = 0;
+    auto add = [&](ggml_tensor *t, int &slot) {
+      slot = off; off += (int)ggml_nelements(t);
+      parts.push_back(ggml_reshape_2d(g.ctx, t, ggml_nelements(t), 1));
+    };
+    if (owns_kv) {
+      if (auto *w = weight(g, p + "attn_compressor_kv.weight"))
+        add(ggml_mul_mat(g.ctx, w, normed), site->pre_comp_kv);
+      if (ratio > 1)
+        if (auto *w = weight(g, p + "attn_compressor_gate.weight"))
+          add(ggml_mul_mat(g.ctx, w, normed), site->pre_comp_gate);
+    }
+    if (owns_index) {
+      auto *wq = weight(g, p + "indexer.attn_q_b.weight");
+      auto *ww = weight(g, p + "indexer.proj.weight");
+      if (wq && ww) {
+        add(ggml_mul_mat(g.ctx, wq, qlr), site->pre_iq);
+        add(ggml_mul_mat(g.ctx, ww, normed), site->pre_iw);
+      }
+    }
+    for (auto *t : parts) pre = pre ? ggml_concat(g.ctx, pre, t, 0) : t;
   } else {
     ggml_tensor *qkv_src[] = {cur};
     qkv = ggml_custom_4d(g.ctx, GGML_TYPE_F32, qkv_n, 1, 1, 1,
@@ -888,8 +756,9 @@ ggml_tensor *attention(DecodeGraph &g, ggml_tensor *cur, int layer) {
     if (!weight(g, p + "attn_output_a.weight") ||
         !weight(g, p + "attn_output_b.weight"))
       return nullptr;
+    ggml_tensor *ctx_args[] = {query, kv, norm_ql, pre};
     auto *context = ggml_custom_4d(
-        g.ctx, GGML_TYPE_F32, g.H * qh, 1, 1, 1, attn_args, 3,
+        g.ctx, GGML_TYPE_F32, g.H * qh, 1, 1, 1, ctx_args, pre ? 4 : 3,
         compressed_context_node, 1, site);
     if (!context) return nullptr;
     ggml_backend_sched_set_tensor_backend(g.sched, context, g.cpu);
@@ -908,15 +777,6 @@ ggml_tensor *attention(DecodeGraph &g, ggml_tensor *cur, int layer) {
       out = ggml_mul_mat(g.ctx, wb, ggml_reshape_2d(g.ctx, ga, (int64_t)rank * groups, 1));
       if (!out) return nullptr;
       out = ggml_reshape_1d(g.ctx, out, g.D);
-      mark_trace(g, "attn-out-projected", layer, out);
-      return out;
-    }
-    if (site->dev.outproj) {
-      // Dependency only (one element): the op reads d_ha_out on the device.
-      out = device_op_marker(g, site->dev.outproj_op, g.D,
-                             ggml_view_1d(g.ctx, context, 1, 0),
-                             "dsv41_outproj_device_l", layer);
-      if (!out) return nullptr;
       mark_trace(g, "attn-out-projected", layer, out);
       return out;
     }
@@ -1162,11 +1022,21 @@ bool build(DecodeGraph &g) {
   mark_trace(g, "final-hidden", -1, g.output);
   if (!resident(*g.engine, "output_norm.weight") ||
       !resident(*g.engine, "output.weight")) return false;
-  ggml_tensor *logits_args[] = {g.output};
-  g.logits = ggml_custom_4d(g.ctx, GGML_TYPE_F32, c.vocab, 1, 1, 1,
-                            logits_args, 1, logits_node, 1, &g);
-  if (!g.logits) return false;
-  ggml_backend_sched_set_tensor_backend(g.sched, g.logits, g.cpu);
+  auto *out_norm = weight(g, "output_norm.weight");
+  auto *out_w = weight(g, "output.weight");
+  if (out_norm && out_w && resident(*g.engine, "output.weight")->device_ptr) {
+    // Output head as ggml MUL_MAT on the resident weight.
+    auto *h = ggml_reshape_2d(g.ctx, ggml_cont(g.ctx, g.output), g.D, 1);
+    g.logits = ggml_mul_mat(g.ctx, out_w,
+                            ggml_mul(g.ctx, ggml_rms_norm(g.ctx, h, c.eps), out_norm));
+    if (!g.logits) return false;
+  } else {
+    ggml_tensor *logits_args[] = {g.output};
+    g.logits = ggml_custom_4d(g.ctx, GGML_TYPE_F32, c.vocab, 1, 1, 1,
+                              logits_args, 1, logits_node, 1, &g);
+    if (!g.logits) return false;
+    ggml_backend_sched_set_tensor_backend(g.sched, g.logits, g.cpu);
+  }
   for (auto *t : {g.final_streams, g.output, g.logits}) {
     ggml_set_output(t);
     ggml_build_forward_expand(g.graph, t);
