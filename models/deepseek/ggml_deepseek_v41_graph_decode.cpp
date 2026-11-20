@@ -2045,6 +2045,20 @@ bool deepseek_v41_full_graph_decode_run(StreamingEngine &e, float *hidden,
   return true;
 }
 
+// DSpark taps of the last run, token-major: dst[t][tap][D] for t < S (tap order = target_layers order).
+// Returns the number of taps copied (0 if this range has none).
+int read_dspark_taps(const DecodeGraph &g, float *dst, int S) {
+  if (!dst || g.dspark_taps.empty()) return 0;
+  const size_t ntap = g.dspark_taps.size();
+  std::vector<float> col((size_t)g.D * S);
+  for (size_t k = 0; k < ntap; ++k) {
+    ggml_backend_tensor_get(g.dspark_taps[k].value, col.data(), 0, col.size() * sizeof(float));
+    for (int t = 0; t < S; ++t)
+      std::memcpy(dst + ((size_t)t * ntap + k) * g.D, col.data() + (size_t)t * g.D, (size_t)g.D * sizeof(float));
+  }
+  return (int)ntap;
+}
+
 bool deepseek_v41_decode_range_run(StreamingEngine &e, int lo, int hi, int pos, const int *ids,
                                    const DsvRangeIO &io) {
   DecodeGraph *gp = find_range_graph(&e, lo, hi);
@@ -2080,6 +2094,7 @@ bool deepseek_v41_decode_range_run(StreamingEngine &e, int lo, int hi, int pos, 
   }
   if (last && io.logits && io.vocab == g.logits->ne[0])
     ggml_backend_tensor_get(g.logits, io.logits, 0, ggml_nbytes(g.logits));
+  read_dspark_taps(g, io.dspark_features, 1);
   const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
   if (g.runs == 0) g.first_compute_ms = ms;
   else g.warm_compute_ms += ms;
@@ -2135,6 +2150,7 @@ bool deepseek_v41_verify_run(StreamingEngine &e, int lo, int hi, int pos, int S,
   if (last && io.hidden) ggml_backend_tensor_get(g.output, io.hidden, 0, (size_t)g.D * S * sizeof(float));
   if (last && io.logits && io.vocab == g.logits->ne[0])
     ggml_backend_tensor_get(g.logits, io.logits, 0, ggml_nbytes(g.logits));
+  read_dspark_taps(g, io.dspark_features, S);
   const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
   if (compute_ms) *compute_ms = ms;
   if (++g.runs <= 2)

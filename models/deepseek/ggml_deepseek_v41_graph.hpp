@@ -48,6 +48,7 @@ struct DsvRangeIO {
   float *hidden = nullptr;            // D collapsed final hidden (last range only; may be null)
   float *logits = nullptr;            // vocab logits (last range only; may be null)
   int vocab = 0;
+  float *dspark_features = nullptr;   // DSpark taps owned by this range, [token][tap][D] (may be null)
 };
 bool deepseek_v41_decode_range_prepare(StreamingEngine &engine, int lo, int hi, int pos, const int *token_ids);
 bool deepseek_v41_decode_range_run(StreamingEngine &engine, int lo, int hi, int pos, const int *token_ids,

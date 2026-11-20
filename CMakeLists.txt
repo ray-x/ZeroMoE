@@ -689,6 +689,7 @@ if(GGML_CUDA)
         core/cluster_range_driver.cpp
         core/dsv41_verify_driver.cpp
         core/cluster_range_net.cpp
+        models/deepseek/dspark_draft.cpp
         core/engine_runner_api.cpp
         core/perf_report_summary.cpp
         core/perf_report_dump_a.cpp

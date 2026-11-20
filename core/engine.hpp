@@ -363,6 +363,10 @@ public:
     zeromoe::dspark::Config dspark_config;
     std::vector<float> dspark_features;
     int dspark_features_pos = -1;
+    // Prompt taps of the last prefill on this range: [rows][taps][n_embd] for positions
+    // dspark_prefill_pos0 .. dspark_prefill_pos0 + rows - 1 (at most the draft window).
+    std::vector<float> dspark_prefill_features;
+    int dspark_prefill_pos0 = -1, dspark_prefill_rows = 0;
     std::unique_ptr<std::FILE, int (*)(std::FILE *)> dspark_dump{nullptr, &std::fclose};
     bool has_engram_model = false;
     GGUFFile dense_model_file;      // separate dense GGUF (config.dense_model_path); optional

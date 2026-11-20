@@ -2257,8 +2257,26 @@ bool build_v41_gpu_trunk(FullGraph &g, const int *token_ids) {
     std::memcpy(seed_data, g.engine->hc_pending_pre_mix.data(),
                 carry_elements * sizeof(float));
   }
+  g.dsv41_dspark_taps.clear();
+  g.dsv41_dspark_rows = 0;
   for (int l = g.dsv41_layer_lo; l < g.dsv41_layer_hi; ++l) {
     const std::string p = "blk." + std::to_string(l) + ".";
+    if (g.engine->has_dspark_model) {
+      const auto &tl = g.engine->dspark_config.target_layers;
+      if (std::find(tl.begin(), tl.end(), l) != tl.end()) {
+        // The draft ring needs the last `swa` prompt positions: HC mean of this layer's input (build_hc_mean).
+        const int rows = std::min(g.S, std::max(1, g.engine->dspark_config.swa));
+        const size_t off = (size_t)(g.S - rows) * res->nb[2];
+        ggml_tensor *acc = ggml_view_2d(g.ctx, res, g.D, rows, res->nb[2], off);
+        for (int h = 1; h < g.HC; ++h)
+          acc = ggml_add(g.ctx, acc, ggml_view_2d(g.ctx, res, g.D, rows, res->nb[2], off + (size_t)h * res->nb[1]));
+        acc = ggml_scale(g.ctx, acc, 1.0f / (float)g.HC);
+        ggml_set_output(acc);
+        ggml_build_forward_expand(g.graph, acc);
+        g.dsv41_dspark_taps.push_back(acc);
+        g.dsv41_dspark_rows = rows;
+      }
+    }
     g_v41_prefill_sites.push_back({g.engine, l, g.S, 0, token_ids});
     auto *site = &g_v41_prefill_sites.back();
     if (std::find(c.dsv41_engram_layer_ids.begin(), c.dsv41_engram_layer_ids.end(), l)
@@ -2830,6 +2848,19 @@ bool deepseek_v41_full_graph_run(StreamingEngine &engine, float *hidden_states,
     engine.hc_final_pre_mix.resize((size_t)S * g.HC);
     ggml_backend_tensor_get(g.dsv41_final_pre_mix, engine.hc_final_pre_mix.data(), 0,
                             engine.hc_final_pre_mix.size() * sizeof(float));
+    if (!g.dsv41_dspark_taps.empty()) {
+      const size_t ntap = g.dsv41_dspark_taps.size(), rows = (size_t)g.dsv41_dspark_rows;
+      std::vector<float> col(rows * g.D);
+      engine.dspark_prefill_features.assign(rows * ntap * g.D, 0.0f);
+      for (size_t k = 0; k < ntap; ++k) {
+        ggml_backend_tensor_get(g.dsv41_dspark_taps[k], col.data(), 0, col.size() * sizeof(float));
+        for (size_t t = 0; t < rows; ++t)
+          std::memcpy(engine.dspark_prefill_features.data() + (t * ntap + k) * g.D, col.data() + t * g.D,
+                      (size_t)g.D * sizeof(float));
+      }
+      engine.dspark_prefill_rows = (int)rows;
+      engine.dspark_prefill_pos0 = pos_base + S - (int)rows;
+    }
     if (g.output)
       ggml_backend_tensor_get(g.output, hidden_states, 0, (size_t)S * g.D * sizeof(float));
     engine.deepseek_v4_full_graph_output_ready = g.output != nullptr;

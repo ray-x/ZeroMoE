@@ -224,6 +224,9 @@ struct FullGraph : zeromoe::graph::GraphCore {
   // DeepSeek V4.1 prefill range (layer bounds are global model indices).
   int dsv41_layer_lo = 0;
   int dsv41_layer_hi = 0;
+  // DSpark taps of the prompt (HC mean of each target_layers layer input), last `dsv41_dspark_rows` tokens.
+  std::vector<ggml_tensor *> dsv41_dspark_taps;
+  int dsv41_dspark_rows = 0;
 
   bool native_moe_cache = false;
   std::vector<NativeMoeSite> native_moe_sites;
