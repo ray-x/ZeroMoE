@@ -1707,6 +1707,44 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       }
     }
   }
+  // Batch prefill: a long prompt routes to most experts of every layer, so
+  // upload the next layer's non-resident experts into the dynamic slots this
+  // layer left free, asynchronously; the copies run while this layer and the
+  // next layer's attention compute. The next layer's cache step finds them in
+  // flight and waits only for the rest.
+  int prefetched = 0;
+  if (!g.decode_mode && g.S >= 512 && async_upload && site.layer + 1 < c.n_layers &&
+      topo->expert_compact_layout) {
+    const int next = site.layer + 1;
+    const int budget = topo->expert_compact_shared_dynamic_slots - misses - 16;
+    std::vector<std::pair<uint64_t, int>> cand;
+    for (int expert = 0; expert < c.n_experts; ++expert) {
+      const size_t idx = (size_t)next * (size_t)c.n_experts + (size_t)expert;
+      const uint64_t f = idx < e.route_freq_prefill.size()
+                             ? e.route_freq_prefill[idx].load(std::memory_order_relaxed) : 0;
+      cand.push_back({f, expert});
+    }
+    std::stable_sort(cand.begin(), cand.end(), [](auto &a, auto &b) { return a.first > b.first; });
+    for (const auto &[f, expert] : cand) {
+      if (prefetched >= budget) break;
+      {
+        std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
+        if (topo->find_expert(next, expert)) continue;
+      }
+      MoEExpertBlock *block = ram->get_expert(e, next, expert);
+      if (!block || !block->slab_buffer) continue;
+      const size_t bytes = block->gate_proj.meta.size_bytes + block->up_proj.meta.size_bytes +
+                           block->down_proj.meta.size_bytes;
+      ExpertLocation *loc = nullptr;
+      {
+        std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
+        loc = topo->upload_expert_async(next, expert, block->slab_buffer, bytes, -1,
+                                        block->slab_pinned, prefer_bounce_upload);
+      }
+      if (!loc) break;  // no evictable slot left
+      ++prefetched;
+    }
+  }
   // Preserve the native prefill-to-decode retention signal without cleaning
   // the unrelated active-layer pool while graph weights are in flight.
   ram->stamp_prefill_demand(e, site.layer, scratch->expert_freq);
@@ -1716,11 +1754,11 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   };
   LOG_INFO("[DSV41-CACHE-MOE] layer=%d tokens=%d held=%zu misses=%d "
            "staged=%d cpu_spill=%zu "
-           "route_ms=%.3f upload_ms=%.3f payload_ms=%.3f "
+           "route_ms=%.3f upload_ms=%.3f payload_ms=%.3f prefetched=%d "
            "graph-owned expert bytes=0\n",
            site.layer, g.S, site.holds.size(), misses, staged_misses,
            site.cpu_experts.size(),
-           ms(start, routed), ms(routed, uploaded), ms(uploaded, done));
+           ms(start, routed), ms(routed, uploaded), ms(uploaded, done), prefetched);
 }
 
 void v41_cache_cpu_merge_node(ggml_tensor *dst, int ith, int, void *ud) {
