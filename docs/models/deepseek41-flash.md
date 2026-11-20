@@ -6,7 +6,7 @@
   optimizations below have not been compared with llama.cpp (teacher-forced), and the 90%-of-llama.cpp
   and `check_full_graph_moe_perf.py` gates have not been run. See "Open acceptance gaps".
 
-## Update 2026-11-20 (4): stock ggml ops for projections, attention and router, 18.8 -> 26.4 tok/s
+## Update 2026-11-20 (4): stock ggml ops for projections, attention and router, 18.8 -> 26.9 tok/s
 
 Same profile and workload as update (2). Single-host decode, median of 3 reps, decode tokens forced to the
 68cc09b baseline output (`ZEROMOE_TEACHER_FORCE_TOKEN_FILE`):
@@ -17,7 +17,8 @@ Same profile and workload as update (2). Single-host decode, median of 3 reps, d
 | `fdcffe3` | raw-SWA attention as graph ops (rope, `set_rows` F16 ring, `flash_attn_ext` + sinks, `rope_ext_back`) | 19.48 (19.03-19.59) | 50.1 |
 | `44a9a99` | compressed-layer attention as graph ops: compressor commit, indexer top-512, window + selected keys, flash attention | 24.68 (23.78-24.86) | 39.9 |
 | `5cfeeb0` | MoE router on the GPU (rms_norm, gate, sqrt(softplus), bias, `argsort_top_k`, norm, x1.5); the cache node only does holds/uploads | 26.20 (25.32-26.34) | 37.2 |
-| `cc236c3` | attention write-back rows copied into two staging buffers in the graph; 2 host reads per token instead of ~50 (bit-identical, 3210 rows checked) | **26.40** (26.34-26.65); repeat 26.51 | 36.7-36.8 |
+| `cc236c3` | attention write-back rows copied into two staging buffers in the graph; 2 host reads per token instead of ~50 (bit-identical, 3210 rows checked) | 26.40 (26.34-26.65); repeat 26.51 | 36.7-36.8 |
+| `276d1fd` | Engram on the GPU: hashed rows filled before compute, projection (ggml `MUL_MAT`, was the engine Q5_K kernel) and fused gate as the prefill graph's ops; 2 CPU nodes and 4 splits fewer | **26.92** (26.86-26.93); repeat 26.80 | 35.9-36.1 |
 
 Every run: 0/64 next-token disagreements with the forced tokens, full-fit PASS, provenance PASS, prefill
 90.8-91.4 tok/s. GPU-only projection timing (`tests/dsv41_proj_kernel_bench.cu`): ggml 1.6-2x faster than

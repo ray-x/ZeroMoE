@@ -863,7 +863,7 @@ Cleanup note: after Trial 47 the measurement-only code was removed (evict/lock t
 
 Update (2026-10-20): `ZEROMOE_OFFLOAD_RETARGET` is now on by default whenever SSD offload is active; `=0` disables. See `docs/offload-retarget.md`.
 
-## DeepSeek V4.1 Flash (2026-11-20, cc236c3) -- CURRENT BEST (performance only; not parity-validated)
+## DeepSeek V4.1 Flash (2026-11-20, 276d1fd) -- CURRENT BEST (performance only; not parity-validated)
 Same hardware/model/workload/config as the 68cc09b entry (h2d-nocpu profile, RTX 3090 + RTX 5060 Ti,
 DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS + Engram IQ4_NL, 959-token prompt, 64 tokens); 3 reps per process,
 decode tokens forced to the 68cc09b output. GGML 8baabd53.
@@ -874,6 +874,7 @@ decode tokens forced to the 68cc09b output. GGML 8baabd53.
 | 44a9a99 | compressed-layer attention as graph ops | 24.68 (23.78-24.86) | 39.9 |
 | 5cfeeb0 | MoE router on the GPU | 26.20 (25.32-26.34) | 37.2 |
 | cc236c3 | attention write-back staged in the graph, 2 reads/token | 26.40 (26.34-26.65); repeat 26.51 | 36.7-36.8 |
+| 276d1fd | Engram projection + gate as graph ops (splits 125 -> 121) | 26.92 (26.86-26.93); repeat 26.80 | 35.9-36.1 |
 Prefill 90.8-91.4 tok/s. 0/64 next-token disagreements with the forced tokens; full-fit PASS; provenance PASS.
 
 ## DeepSeek V4.1 Flash (2026-11-20, 68cc09b) (performance only; not parity-validated)
