@@ -6,6 +6,11 @@
 //   master  (layers [0, K), embed): --cluster-layer-range 0:K --cluster-connect 127.0.0.1:7600
 //                                   --cluster-prompt-tokens P.txt --cluster-live-steps N [--cluster-boundary-out DIR]
 //
+// DeepSeek V4.1 verify passes (speculative decoding, ZEROMOE_DSV41_VERIFY_N=n on the master): a DECODE_STEP of n > 1
+// tokens runs one multi-token decode graph per range. The boundary carries n token rows and n HC carries; the RESULT
+// carries one argmax per position. The master keeps the first `a` tokens and sends ROLLBACK(pos + a) when a < n; the
+// worker commits the pending pass on that ROLLBACK, or commits all n when the next step arrives without one.
+//
 // Blocking sessions, one step in flight (serial decode: node B needs node A's output for the same token). One session
 // per worker process: the worker's KV/recurrent state is not reset between sessions yet, so a second begin is refused.
 #include "engine_runner.hpp"
@@ -13,9 +18,11 @@
 
 #include "cluster_link.hpp"
 #include "cluster_session.hpp"
+#include "ggml_deepseek_v41_graph.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -81,7 +88,12 @@ class LambdaHandler final : public WorkerHandler {
   StepOutcome step(MsgType kind, const StepView &sv, const std::atomic<bool> &, ResultPayload &r, std::string &error) override {
     return on_step(kind, sv, r, error);
   }
-  bool rollback(std::uint32_t, std::string &reason) override { reason = "rollback is not supported by the range worker yet"; return false; }
+  std::function<bool(std::uint32_t, std::string &)> on_rollback;
+  bool rollback(std::uint32_t pos, std::string &reason) override {
+    if (on_rollback) return on_rollback(pos, reason);
+    reason = "rollback is not supported by the range worker for this model";
+    return false;
+  }
   void end_session() override {}
 };
 
@@ -132,9 +144,79 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
 
   std::vector<float> logits(static_cast<size_t>(V));
   LambdaHandler handler;
+  // The verify pass whose acceptance the master has not told us yet (pending_S == 0: none).
+  int pending_pos = -1, pending_S = 0, prepared_mask = 0;
+  auto commit_pending = [&](int accepted, std::string &why) {
+    if (pending_S == 0) return true;
+    if (!deepseek_v41_verify_commit(engine, lo, NL, pending_S, accepted)) {
+      why = "verify commit failed";
+      return false;
+    }
+    pending_S = 0;
+    pending_pos = -1;
+    return true;
+  };
+  handler.on_rollback = [&](std::uint32_t pos, std::string &why) {
+    if (!dsv41) { why = "rollback is only implemented for DeepSeek V4.1 verify passes"; return false; }
+    if (pending_S == 0 || static_cast<int>(pos) <= pending_pos || static_cast<int>(pos) > pending_pos + pending_S) {
+      why = "rollback to " + std::to_string(pos) + " is outside the pending verify pass";
+      return false;
+    }
+    return commit_pending(static_cast<int>(pos) - pending_pos, why);
+  };
+  std::vector<float> v_streams, v_carry, v_logits, v_hidden;
+  auto verify_step = [&](const StepView &sv, ResultPayload &r, std::string &e) -> StepOutcome {
+    const int S = static_cast<int>(sv.n_tokens);
+    const size_t floats = static_cast<size_t>(S) * HC * D;
+    if (S > 8 || sv.boundary_bytes != floats * sizeof(float) ||
+        sv.carry_bytes != static_cast<size_t>(S) * HC * sizeof(float)) {
+      e = "verify step: bad token count, boundary or carry size";
+      return StepOutcome::Failed;
+    }
+    if (!(prepared_mask & (1 << S))) {
+      if (!deepseek_v41_verify_prepare(engine, lo, NL, S)) { e = "verify graph S=" + std::to_string(S) + " build failed"; return StepOutcome::Failed; }
+      prepared_mask |= 1 << S;
+    }
+    const auto t0 = Clock::now();
+    v_streams.resize(floats);
+    v_carry.resize(static_cast<size_t>(S) * HC);
+    v_logits.resize(static_cast<size_t>(S) * V);
+    v_hidden.resize(static_cast<size_t>(S) * D);
+    std::memcpy(v_streams.data(), sv.boundary, sv.boundary_bytes);
+    std::memcpy(v_carry.data(), sv.carry, sv.carry_bytes);
+    std::vector<int> ids(sv.token_ids.begin(), sv.token_ids.end());
+    DsvRangeIO io;
+    io.streams_in = v_streams.data();
+    io.carry_in = v_carry.data();
+    io.hidden = v_hidden.data();
+    io.logits = v_logits.data();
+    io.vocab = V;
+    double graph_ms = 0.0;
+    if (!deepseek_v41_verify_run(engine, lo, NL, static_cast<int>(sv.pos_base), S, ids.data(), io, &graph_ms)) {
+      e = "verify pass at pos " + std::to_string(sv.pos_base) + " failed";
+      return StepOutcome::Failed;
+    }
+    pending_pos = static_cast<int>(sv.pos_base);
+    pending_S = S;
+    r.mode = ResultMode::Argmax;
+    r.n_tokens = static_cast<std::uint32_t>(S);
+    r.k = 1;
+    r.ids.resize(static_cast<size_t>(S));
+    for (int t = 0; t < S; ++t) {
+      const float *row = v_logits.data() + static_cast<size_t>(t) * V;
+      r.ids[static_cast<size_t>(t)] = static_cast<std::int32_t>(std::max_element(row, row + V) - row);
+    }
+    r.carry.clear();
+    r.us_compute = static_cast<std::uint32_t>(ms_since(t0) * 1000.0);
+    LOG_INFO("[NET-WORKER-VERIFY] pos=%u tokens=%d total_ms=%.3f graph_ms=%.3f\n", sv.pos_base, S, ms_since(t0), graph_ms);
+    return StepOutcome::Ok;
+  };
   handler.on_step = [&](MsgType kind, const StepView &sv, ResultPayload &r, std::string &e) -> StepOutcome {
     const int S = static_cast<int>(sv.n_tokens);
     const bool is_prefill = kind == MsgType::PrefillChunk;
+    // No ROLLBACK since the last verify pass: the master kept all of it.
+    if (pending_S && !commit_pending(pending_S, e)) return StepOutcome::Failed;
+    if (dsv41 && !is_prefill && S > 1) return verify_step(sv, r, e);
     const size_t floats = static_cast<size_t>(S) * HC * D;
     if (sv.boundary_bytes != floats * sizeof(float)) {
       e = "boundary is " + std::to_string(sv.boundary_bytes) + " bytes, expected " + std::to_string(floats * sizeof(float));
@@ -343,6 +425,93 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
   auto first = step(true, prompt.data(), n, 0);
   if (!first) return std::unexpected("net master: prefill: " + first.error());
   generated.push_back(*first);
+  if (const int vn = dsv41_verify_selftest_tokens(); vn > 0 && dsv41) {
+    // Verify passes of vn tokens; the forced decode tokens play the draft (same accept modes as dsv41_verify_driver).
+    if (forced.size() < static_cast<size_t>(live) || live < vn + 1)
+      return std::unexpected("net master: verify passes need --cluster-decode-tokens with at least n+1 tokens");
+    if (!deepseek_v41_verify_prepare(engine, 0, hi, vn))
+      return std::unexpected("net master: verify graph S=" + std::to_string(vn) + " build failed");
+    const char *mode_env = std::getenv("ZEROMOE_DSV41_VERIFY_ACCEPT");
+    const std::string mode = mode_env && mode_env[0] ? mode_env : "greedy";
+    const size_t row = static_cast<size_t>(D) * HC;
+    std::vector<float> hidden(static_cast<size_t>(vn) * D), boundary(row * vn), carry(static_cast<size_t>(HC) * vn);
+    int i = 0, pos = n, passes = 0, disagree = 0, committed = 0;
+    double w_a = 0, w_rtt = 0, w_b = 0, w_rb = 0, w_wall = 0;
+    int w_passes = 0, w_committed = 0;
+    while (i + vn < live) {
+      const auto t_pass = Clock::now();
+      const int *ids = forced.data() + i;
+      for (int t = 0; t < vn; ++t) embed_token(engine, ids[t], D, hidden.data() + static_cast<size_t>(t) * D);
+      hc_expand_embedding(engine, hidden.data(), vn, D);
+      DsvRangeIO io;
+      io.streams_in = engine.hc_stream_data();
+      io.carry_in = engine.hc_pending_pre_mix.data();
+      io.streams_out = boundary.data();
+      io.carry_out = carry.data();
+      double a_ms = 0.0;
+      if (!deepseek_v41_verify_run(engine, 0, hi, pos, vn, ids, io, &a_ms))
+        return std::unexpected("net master: verify pass at pos " + std::to_string(pos) + " failed");
+      const double a_wall = ms_since(t_pass);
+      std::vector<std::int32_t> tok(ids, ids + vn);
+      ResultPayload out;
+      std::string why;
+      const auto t_rtt = Clock::now();
+      const Status st = ms.step(false, tok.data(), static_cast<std::uint32_t>(vn), boundary.data(),
+                                boundary.size() * sizeof(float), carry.data(), carry.size() * sizeof(float), out, &why);
+      const double rtt_ms = ms_since(t_rtt);
+      if (st != Status::Ok) return std::unexpected(std::string("net master: verify step: ") + status_name(st) + " " + why);
+      if (out.ids.size() != static_cast<size_t>(vn)) return std::unexpected("net master: verify result has the wrong row count");
+      int accepted = vn;
+      if (mode == "cycle") accepted = 1 + passes % vn;
+      else if (mode != "all") {
+        accepted = 1;
+        while (accepted < vn && out.ids[static_cast<size_t>(accepted) - 1] == ids[accepted]) ++accepted;
+      }
+      int pass_disagree = 0;
+      for (int t = 0; t < accepted; ++t)
+        if (out.ids[static_cast<size_t>(t)] != forced[static_cast<size_t>(i + t + 1)]) {
+          ++pass_disagree;
+          LOG_INFO("[NET-VERIFY-DISAGREE] pos=%d row=%d predicted=%d forced=%d\n", pos + t, t,
+                   out.ids[static_cast<size_t>(t)], forced[static_cast<size_t>(i + t + 1)]);
+        }
+      if (!deepseek_v41_verify_commit(engine, 0, hi, vn, accepted))
+        return std::unexpected("net master: verify commit failed");
+      double rb_ms = 0.0;
+      if (accepted < vn) {
+        const auto t_rb = Clock::now();
+        if (ms.rollback(static_cast<std::uint32_t>(pos + accepted), why) != Status::Ok)
+          return std::unexpected("net master: rollback: " + why);
+        rb_ms = ms_since(t_rb);
+      }
+      const double wall = ms_since(t_pass);
+      LOG_INFO("[NET-VERIFY-PASS] pass=%d pos=%d n=%d accepted=%d disagree=%d a_compute_ms=%.3f a_wall_ms=%.3f "
+               "rtt_ms=%.3f b_compute_ms=%.3f rollback_ms=%.3f wall_ms=%.3f\n",
+               passes, pos, vn, accepted, pass_disagree, a_ms, a_wall, rtt_ms, out.us_compute / 1000.0, rb_ms, wall);
+      if (passes > 0) {  // the first pass includes graph warm-up
+        w_a += a_wall; w_rtt += rtt_ms; w_b += out.us_compute / 1000.0; w_rb += rb_ms; w_wall += wall;
+        ++w_passes; w_committed += accepted;
+      }
+      for (int t = 0; t < accepted; ++t) generated.push_back(out.ids[static_cast<size_t>(t)]);
+      disagree += pass_disagree;
+      committed += accepted;
+      i += accepted;
+      pos += accepted;
+      ++passes;
+    }
+    ms.end(&reason);
+    const double wp = std::max(1, w_passes);
+    LOG_INFO("[NET-VERIFY-SUMMARY] split %d n=%d accept=%s passes=%d committed=%d disagree=%d warm per pass: A %.2f ms + "
+             "B %.2f ms + link %.2f ms + rollback %.2f ms = wall %.2f ms; tokens/pass %.3f -> %.2f tok/s\n",
+             hi, vn, mode.c_str(), passes, committed, disagree, w_a / wp, w_b / wp, (w_rtt - w_b) / wp, w_rb / wp,
+             w_wall / wp, w_committed / wp, w_wall > 0 ? 1000.0 * w_committed / w_wall : 0.0);
+    if (!config.cluster_boundary_out.empty()) {
+      std::error_code ec;
+      fs::create_directories(config.cluster_boundary_out, ec);
+      std::ofstream g(fs::path(config.cluster_boundary_out) / "generated.txt");
+      for (int t : generated) g << t << "\n";
+    }
+    return {};
+  }
   const auto t_dec = Clock::now();
   for (int i = 0; i < live; ++i) {
     int tok = forced.empty() ? generated.back() : forced[static_cast<size_t>(i)];
