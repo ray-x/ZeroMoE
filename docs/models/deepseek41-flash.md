@@ -6,6 +6,31 @@
   optimizations below have not been compared with llama.cpp (teacher-forced), and the 90%-of-llama.cpp
   and `check_full_graph_moe_perf.py` gates have not been run. See "Open acceptance gaps".
 
+## Update 2026-11-20 (4): stock ggml ops for projections, attention and router, 18.8 -> 26.2 tok/s
+
+Same profile and workload as update (2). Single-host decode, median of 3 reps, decode tokens forced to the
+68cc09b baseline output (`ZEROMOE_TEACHER_FORCE_TOKEN_FILE`):
+
+| Commit | Change | Decode tok/s median (min-max) | p50 ms/token |
+|---|---|---|---|
+| `4c6026c` | ggml `MUL_MAT` (MMVQ) for every compressed-layer projection and the output head; replaces the update (3) device ops and the engine Q5_K/Q8_0 kernels | 19.68 (18.73-19.79) | 50.4 |
+| `fdcffe3` | raw-SWA attention as graph ops (rope, `set_rows` F16 ring, `flash_attn_ext` + sinks, `rope_ext_back`) | 19.48 (19.03-19.59) | 50.1 |
+| `44a9a99` | compressed-layer attention as graph ops: compressor commit, indexer top-512, window + selected keys, flash attention | 24.68 (23.78-24.86) | 39.9 |
+| `5cfeeb0` | MoE router on the GPU (rms_norm, gate, sqrt(softplus), bias, `argsort_top_k`, norm, x1.5); the cache node only does holds/uploads | **26.20** (25.32-26.34) | 37.2 |
+
+Every run: 0/64 next-token disagreements with the forced tokens, full-fit PASS, provenance PASS, prefill
+90.8-91.4 tok/s. GPU-only projection timing (`tests/dsv41_proj_kernel_bench.cu`): ggml 1.6-2x faster than
+the engine kernels on every shape. nsys (last 59 tokens, under the profiler): union GPU idle 25.2 (step 1)
+-> 17.1 (`44a9a99`) -> 14.2 ms/token (`5cfeeb0`); flash attention 0.79 ms/token.
+
+Pitfall: ggml-cuda flash attention with head size 512 needs a KV length that is a multiple of 256, or the
+scheduler silently runs it on the CPU (6.6 tok/s). The KV buffers are padded to 256 rows with -inf masks.
+
+Remaining idle is the per-layer route round trip (cache holds, miss uploads, slot ids on the host; ~0.33
+ms/layer including the restart). Removing it needs a device expert->slot table and a policy for misses
+(24% of layer-steps miss at least one expert). Not measured on two hosts.
+Evidence: `build_mtp_results/2026-11-19-dsv41-single-host-decode/` (`step*`, `nsys-step*`).
+
 ## Update 2026-11-20 (3): attention device ops and kernels, 16.8 -> 18.8 tok/s
 
 Same profile and workload as update (2). Single-host decode, median of 3 reps:
@@ -112,6 +137,9 @@ regenerate for other workloads). Rejected settings: `OMP_WAIT_POLICY=active`, gl
   previous build. No teacher-forced comparison against llama.cpp (`scripts/validate_vs_llama.sh`) has been run.
 - No matched llama.cpp performance run (90% bar) and no `check_full_graph_moe_perf.py --minimum-tps`.
 - One machine, one workload, three requests; memory margin is tight (~127.9 GB gate on 131.6 GB).
+- Compressed-layer RoPE magnitude: ZeroMoE scales the rotated dims by `1/(1+0.1 ln 16)` = 0.783 (prefill
+  and decode; the device path reproduces it), pinned llama.cpp deepseek4 and the Betelgeuse V4.1 port use
+  1.0. Needs a teacher-forced comparison against a reference.
 
 ## Older recipe (superseded; cache-backed graph, 2026-10-21)
 
