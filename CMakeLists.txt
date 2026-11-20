@@ -834,6 +834,11 @@ if(GGML_CUDA)
         set_target_properties(exl3_upstream_parity PROPERTIES CUDA_STANDARD 17)
     endif()
 
+    # Engine DSpark draft replayed over a target feature dump (acceptance + per-pass timing).
+    add_executable(dspark_replay tools/dspark_replay.cpp models/deepseek/dspark_draft.cpp)
+    target_include_directories(dspark_replay PRIVATE models/deepseek models/graph ${ZEROMOE_GGML_SRC_DIR})
+    target_link_libraries(dspark_replay PRIVATE ggml ggml-cuda)
+
     # Native test harness
     add_executable(zeromoe_tests
         tests/native/main_test.cpp
