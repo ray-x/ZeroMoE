@@ -1721,14 +1721,18 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       topo->expert_compact_layout) {
     const int next = site.layer + 1;
     const int budget = topo->expert_compact_shared_dynamic_slots - misses - 16;
+    // Candidates: experts the GPU pilot predicts for the next layer (src[2],
+    // [topk, S]), most-predicted first; experts it never predicts are skipped.
     std::vector<std::pair<uint64_t, int>> cand;
-    for (int expert = 0; expert < c.n_experts; ++expert) {
-      const size_t idx = (size_t)next * (size_t)c.n_experts + (size_t)expert;
-      const uint64_t f = idx < e.route_freq_prefill.size()
-                             ? e.route_freq_prefill[idx].load(std::memory_order_relaxed) : 0;
-      cand.push_back({f, expert});
+    if (dst->src[2]) {
+      std::vector<uint64_t> votes((size_t)c.n_experts, 0);
+      const auto *pid = static_cast<const int32_t *>(dst->src[2]->data);
+      for (size_t i = 0; i < (size_t)g.S * c.topk; ++i)
+        if (pid[i] >= 0 && pid[i] < c.n_experts) ++votes[(size_t)pid[i]];
+      for (int expert = 0; expert < c.n_experts; ++expert)
+        if (votes[(size_t)expert]) cand.push_back({votes[(size_t)expert], expert});
+      std::stable_sort(cand.begin(), cand.end(), [](auto &a, auto &b) { return a.first > b.first; });
     }
-    std::stable_sort(cand.begin(), cand.end(), [](auto &a, auto &b) { return a.first > b.first; });
     for (const auto &[f, expert] : cand) {
       if (prefetched >= budget) break;
       {
@@ -2016,7 +2020,7 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
   v41_sites_for(g).push_back(std::move(site));
   const std::string p = "blk." + std::to_string(layer) + ".";
   ggml_tensor *x = nullptr;
-  ggml_tensor *route_args[2] = {cur, nullptr};
+  ggml_tensor *route_args[3] = {cur, nullptr, nullptr};
   int n_route_args = 1;
   if (v41_decode_gpu_router_ok(g)) {
     // Same steps as MoeRouterService::route for DeepSeek V4.1 (no hash or
@@ -2042,6 +2046,22 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
     route_args[0] = ggml_cont(g.ctx, ids);
     route_args[1] = ggml_cont(g.ctx, w);
     n_route_args = 2;
+    // Batch prefill: the next layer's router on this layer's FFN input
+    // predicts which experts it will need; the cache step prefetches those.
+    if (!g.decode_mode && g.S >= 512 && layer + 1 < (int)c.n_layers) {
+      const std::string q = "blk." + std::to_string(layer + 1) + ".";
+      auto *nw1 = v41_weight(g, g.ctx, q + "ffn_norm.weight");
+      auto *rw1 = v41_weight(g, g.ctx, q + "ffn_gate_inp.weight");
+      ggml_tensor *b1 = resident(*g.engine, q + "exp_probs_b.bias")
+                            ? v41_weight(g, g.ctx, q + "exp_probs_b.bias") : nullptr;
+      if (nw1 && rw1) {
+        auto *px = ggml_mul(g.ctx, ggml_rms_norm(g.ctx, cur, c.eps), nw1);
+        auto *pp = ggml_sqrt(g.ctx, ggml_softplus(g.ctx, ggml_mul_mat(g.ctx, rw1, px)));
+        if (b1) pp = ggml_add(g.ctx, pp, b1);
+        route_args[2] = ggml_cont(g.ctx, ggml_argsort_top_k(g.ctx, pp, c.topk));
+        n_route_args = 3;
+      }
+    }
     ptr->gpu_routes = true;
   }
   const int x_width = ptr->gpu_routes ? 0 : g.D;
