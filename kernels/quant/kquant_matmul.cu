@@ -501,6 +501,11 @@ __global__ void q5_K_kquant_matmul_kernel_lane8_grouped(
 }
 KQUANT_MATMUL_KERNEL_LANE8(q6_K, block_q6_K_cu, dequant_q6_K_lane8)
 
+// DEPRECATED (2026-11-20): ggml MUL_MAT (MMVQ) runs these DeepSeek V4.1
+// projections 1.6-2x faster (tests/dsv41_proj_kernel_bench.cu). Remove this
+// kernel, its vector dequant and the reference launchers once the V4.1 decode
+// graph uses ggml for its projections.
+//
 // Warp-per-row form of the Q5_K lane8 kernels (plain and grouped). The CTA
 // kernel above gives each output row 8 warps; warp w accumulates super-blocks
 // b = w, w+8, ... with the same 8-term expression per lane, reduces over its
