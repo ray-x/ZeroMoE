@@ -2248,9 +2248,16 @@ bool build_v41_gpu_trunk(FullGraph &g, const int *token_ids) {
   float *seed_data = nullptr;
   auto *carry = v41_host_f32(g, g.ctx, {g.HC, g.S}, "dsv41_hc_seed", &seed_data);
   if (!carry) return false;
-  std::fill(seed_data, seed_data + (size_t)g.HC * g.S, 0.0f);
-  for (int t = 0; t < g.S; ++t) seed_data[(size_t)t * g.HC] = 1.0f;
-  for (int l = 0; l < g.n_layers; ++l) {
+  const size_t carry_elements = (size_t)g.HC * g.S;
+  if (g.dsv41_layer_lo == 0) {
+    std::fill(seed_data, seed_data + carry_elements, 0.0f);
+    for (int t = 0; t < g.S; ++t) seed_data[(size_t)t * g.HC] = 1.0f;
+  } else {
+    if (g.engine->hc_pending_pre_mix.size() != carry_elements) return false;
+    std::memcpy(seed_data, g.engine->hc_pending_pre_mix.data(),
+                carry_elements * sizeof(float));
+  }
+  for (int l = g.dsv41_layer_lo; l < g.dsv41_layer_hi; ++l) {
     const std::string p = "blk." + std::to_string(l) + ".";
     g_v41_prefill_sites.push_back({g.engine, l, g.S, 0, token_ids});
     auto *site = &g_v41_prefill_sites.back();
@@ -2305,12 +2312,18 @@ bool build_v41_gpu_trunk(FullGraph &g, const int *token_ids) {
   }
   g.final_streams = res;
   g.dsv41_final_pre_mix = carry;
-  g.output = ggml_dsv4_hc_pre(g.ctx, ggml_cont(g.ctx, res), ggml_cont(g.ctx, carry));
-  return g.output != nullptr;
+  g.output = g.dsv41_layer_hi == g.n_layers
+      ? ggml_dsv4_hc_pre(g.ctx, ggml_cont(g.ctx, res), ggml_cont(g.ctx, carry))
+      : nullptr;
+  return g.dsv41_layer_hi != g.n_layers || g.output != nullptr;
 }
 
 bool build_v41_graph(FullGraph &g, const int *token_ids) {
   const auto &c = g.engine->model_file.architecture_config;
+  if (g.dsv41_layer_hi <= g.dsv41_layer_lo ||
+      ((g.dsv41_layer_lo != 0 || g.dsv41_layer_hi != g.n_layers) &&
+       !v41_gpu_prefill_enabled()))
+    return false;
   ggml_init_params ip = {};
   ip.mem_size = kTensorContextBytes;
   ip.no_alloc = true;
@@ -2344,7 +2357,7 @@ bool build_v41_graph(FullGraph &g, const int *token_ids) {
   g_v41_prefill_sites.reserve((size_t)g.n_layers);
   g_v41_hc_sites.reserve((size_t)g.n_layers * 2);
   ggml_tensor *res = g.input;
-  for (int l = 0; l < g.n_layers; ++l) {
+  for (int l = g.dsv41_layer_lo; l < g.dsv41_layer_hi; ++l) {
     if (MemoryGuard::allocation_blocked())
       return false;
     g_v41_prefill_sites.push_back({g.engine, l, g.S, 0, token_ids});
@@ -2412,8 +2425,10 @@ bool build_v41_graph(FullGraph &g, const int *token_ids) {
   }
   ggml_set_output(g.final_streams);
   ggml_build_forward_expand(g.graph, g.final_streams);
-  ggml_set_output(g.output);
-  ggml_build_forward_expand(g.graph, g.output);
+  if (g.output) {
+    ggml_set_output(g.output);
+    ggml_build_forward_expand(g.graph, g.output);
+  }
   if (g.dsv41_final_pre_mix) {
     ggml_set_output(g.dsv41_final_pre_mix);
     ggml_build_forward_expand(g.graph, g.dsv41_final_pre_mix);
@@ -2661,6 +2676,8 @@ bool deepseek_v41_full_graph_prepare(StreamingEngine &engine, int S,
   g->D = c.hidden;
   g->HC = std::max(1, c.hc_mult);
   g->n_layers = c.n_layers;
+  g->dsv41_layer_lo = engine.cluster_layer_hi > 0 ? engine.cluster_layer_lo : 0;
+  g->dsv41_layer_hi = engine.cluster_layer_hi > 0 ? engine.cluster_layer_hi : c.n_layers;
   g->H = c.n_heads;
   g->qk_nope = c.qk_nope;
   g->qk_rope = c.qk_rope;
@@ -2813,14 +2830,20 @@ bool deepseek_v41_full_graph_run(StreamingEngine &engine, float *hidden_states,
     engine.hc_final_pre_mix.resize((size_t)S * g.HC);
     ggml_backend_tensor_get(g.dsv41_final_pre_mix, engine.hc_final_pre_mix.data(), 0,
                             engine.hc_final_pre_mix.size() * sizeof(float));
-    ggml_backend_tensor_get(g.output, hidden_states, 0, (size_t)S * g.D * sizeof(float));
-    engine.deepseek_v4_full_graph_output_ready = true;
+    if (g.output)
+      ggml_backend_tensor_get(g.output, hidden_states, 0, (size_t)S * g.D * sizeof(float));
+    engine.deepseek_v4_full_graph_output_ready = g.output != nullptr;
     failure.done = true;
     return true;
   }
   const size_t final_mix_n = (size_t)S * g.HC;
   if (engine.hc_final_pre_mix.size() != final_mix_n)
     return false;
+  if (!g.output) {
+    engine.deepseek_v4_full_graph_output_ready = false;
+    failure.done = true;
+    return true;
+  }
   for (int s = 0; s < S; ++s) {
     float *out = hidden_states + (size_t)s * g.D;
     const float *streams = engine.hc_stream_data() +

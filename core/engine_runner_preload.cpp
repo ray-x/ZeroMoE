@@ -175,6 +175,10 @@ std::vector<StreamingEngine::UsageEntry> EngineRunner::sanitize_usage_entries(
           const auto &entry = raw[record];
           const bool layer_valid =
               entry.layer >= 0 && (size_t)entry.layer < model_layer_count;
+          // Valid records for another cluster node are outside this process's
+          // placement scope, not corrupt usage records.
+          if (layer_valid && entry.expert >= 0 && entry.expert < model_expert_count &&
+              engine.cluster_layer_outside_range(entry.layer)) continue;
           const size_t layer_slot_count =
               layer_valid ? engine.layers_experts[(size_t)entry.layer].size()
                           : 0;

@@ -221,6 +221,10 @@ struct FullGraph : zeromoe::graph::GraphCore {
   ggml_backend_buffer_t expert1_buffer = nullptr; // 1 MiB descriptor only
   FullGraph() { mem_tag = "GGML-GLM5NEXT-FULL-MEM"; }
 
+  // DeepSeek V4.1 prefill range (layer bounds are global model indices).
+  int dsv41_layer_lo = 0;
+  int dsv41_layer_hi = 0;
+
   bool native_moe_cache = false;
   std::vector<NativeMoeSite> native_moe_sites;
   GpuTopology *topology = nullptr;

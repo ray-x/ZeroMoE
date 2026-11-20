@@ -5,6 +5,7 @@
 // state.  Request validation and prefill/decode dispatch live in
 // FullGraphModelBase.
 #include "full_graph_model.hpp"
+#include "dsv41_layer_range.hpp"
 
 #include "engine.hpp"
 #include "dense_dispatch.hpp"
@@ -1358,6 +1359,16 @@ class DeepseekV41GraphModel final
       plan.reason = "DeepSeek-V4.1 Engram tensor topology does not match the registered 1017 graph adapter";
       return plan;
     }
+    if (e.cluster_layer_hi > 0 || e.cluster_layer_lo != 0) {
+      const int hi = e.cluster_layer_hi > 0 ? e.cluster_layer_hi : c.n_layers;
+      const auto error = dsv41_layer_range_error(c.n_layers, e.cluster_layer_lo, hi,
+          c.dsv4_compress_ratios, c.dsv41_kv_source_layers, c.dsv41_index_source_layers);
+      if (!error.empty() || e.cluster_split_layer > 0) {
+        plan.fit = GraphMemoryFit::Unsupported;
+        plan.reason = error.empty() ? "in-process split and distributed range cannot be combined" : error;
+        return plan;
+      }
+    }
     // Dense weights and the engine-owned DDR/VRAM expert caches are already
     // allocated when this final plan runs. Their bytes therefore reduce the
     // live free-VRAM estimates below. Account the graph's scheduler workspace
@@ -1466,6 +1477,9 @@ class DeepseekV41GraphModel final
   }
 
   bool accepts(const StreamingEngine &e, const ModelGraphRequest &r) const {
+    if (e.cluster_layer_hi > 0 && r.phase == ModelGraphPhase::Prefill)
+      return supports_architecture(e) && !e.mtp_enabled &&
+             r.pos_base == 0 && r.n_tokens > 1;
     return supports_architecture(e) && !e.mtp_enabled &&
            (r.phase == ModelGraphPhase::Prefill ? r.pos_base == 0
                : r.n_tokens == 1 && r.pos_base >= 0);
@@ -1480,11 +1494,37 @@ class DeepseekV41GraphModel final
                                        r.pos_base, r.token_ids);
   }
   bool decode_prepare(StreamingEngine &e, const ModelGraphRequest &r) const {
+    if (e.cluster_layer_hi > 0)
+      return deepseek_v41_decode_range_prepare(e, e.cluster_layer_lo, e.cluster_layer_hi,
+                                               r.pos_base, r.token_ids);
     if (e.cluster_split_layer > 0)
       return deepseek_v41_split_decode_prepare(e, e.cluster_split_layer, r.pos_base, r.token_ids);
     return deepseek_v41_full_graph_decode_prepare(e, r.pos_base, r.token_ids);
   }
+  bool requires_full_graph_prefill(const StreamingEngine &e) const override {
+    return e.cluster_layer_hi > 0;
+  }
   bool decode_run(StreamingEngine &e, const ModelGraphRequest &r) const {
+    if (e.cluster_layer_hi > 0) {
+      const auto &c = e.model_file.architecture_config;
+      if (e.hc_stream_elems() != static_cast<size_t>(c.hidden * c.hc_mult) ||
+          e.hc_pending_pre_mix.size() != static_cast<size_t>(c.hc_mult)) return false;
+      e.hc_final_pre_mix.resize(c.hc_mult);
+      DsvRangeIO io;
+      io.streams_in = e.hc_stream_data();
+      io.carry_in = e.hc_pending_pre_mix.data();
+      io.streams_out = e.hc_stream_data();
+      io.carry_out = e.hc_final_pre_mix.data();
+      io.hidden = r.hidden_states;
+      io.logits = r.logits ? r.logits : e.qwen4exp_full_graph_logits_target;
+      io.vocab = r.vocab > 0 ? r.vocab : e.qwen4exp_full_graph_logits_target_size;
+      if (!deepseek_v41_decode_range_run(e, e.cluster_layer_lo, e.cluster_layer_hi,
+                                         r.pos_base, r.token_ids, io)) return false;
+      e.hc_pending_pre_mix = e.hc_final_pre_mix;
+      e.qwen4exp_full_graph_logits_ready = e.cluster_layer_hi == c.n_layers && io.logits && io.vocab == c.vocab;
+      e.deepseek_v4_full_graph_output_ready = true;
+      return true;
+    }
     if (e.cluster_split_layer > 0)
       return deepseek_v41_split_decode_run(e, e.cluster_split_layer, r.hidden_states, r.pos_base, r.token_ids,
           r.logits ? r.logits : e.qwen4exp_full_graph_logits_target,

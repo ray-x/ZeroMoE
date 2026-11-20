@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "dsv41_layer_range.hpp"
 #include "kquant_dequant.hpp" // gpu_type_supported
 #include "dense_dispatch.hpp" // set_swiglu_clamp_fused (GLM5Next)
 #include "logger.hpp"
@@ -1445,12 +1446,21 @@ if (fam == ModelFamily::Qwen4Exp) {
     }
   }
 
-  // Distributed ranges are an adapter capability, not a property of HC models.
-  // DeepSeek's two-host adapter is still on its verification branch.
-  if ((engine.cluster_layer_lo != 0 || engine.cluster_layer_hi > 0) &&
-      fam != ModelFamily::Qwen4Exp) {
-    LOG_ERROR("[CLUSTER-RANGE] Unsupported: this build only registers qwen4exp layer ranges\n");
+  const bool cluster_range = engine.cluster_layer_lo != 0 || engine.cluster_layer_hi > 0;
+  if (cluster_range && fam != ModelFamily::Qwen4Exp && fam != ModelFamily::DeepSeek_V41) {
+    LOG_ERROR("[CLUSTER-RANGE] Unsupported: only qwen4exp and deepseek41 have range adapters\n");
     return false;
+  }
+  if (cluster_range && engine.cluster_layer_hi == 0) engine.cluster_layer_hi = c.n_layers;
+  if (fam == ModelFamily::DeepSeek_V41 && engine.cluster_layer_hi > 0) {
+    const auto error = dsv41_layer_range_error(c.n_layers, engine.cluster_layer_lo,
+        engine.cluster_layer_hi, c.dsv4_compress_ratios,
+        c.dsv41_kv_source_layers, c.dsv41_index_source_layers);
+    if (!error.empty() || engine.cluster_split_layer > 0) {
+      LOG_ERROR("[DSV41-RANGE] Unsupported: %s\n", error.empty()
+          ? "in-process split and distributed range cannot be combined" : error.c_str());
+      return false;
+    }
   }
   engine.family_ops = resolve_family_ops(fam, c);
   c.cache_shape = engine.family_ops.cache_shape;
@@ -1910,6 +1920,7 @@ if (fam == ModelFamily::Qwen4Exp) {
                     << "  (arch=\"" << arch0 << "\")\n";
 
   for (int l = 0; l < c.n_layers; ++l) {
+    if (engine.cluster_layer_outside_range(l)) continue;
     std::string p = "blk." + std::to_string(l) + ".";
 
     // Norms (always present -- EXCEPT qwen4exp, whose low-rank
