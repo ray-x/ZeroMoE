@@ -9,6 +9,14 @@
 > are retained without a new runtime flag.
 
 
+> Feasibility re-check (2026-11-21, plain decode now 31.1 tok/s at `4b88537`): verify-pass expert misses from the
+> logged decode routes (`build_mtp_results/2026-11-19-dsv41-single-host-decode/routelog/`) against the decode pin set:
+> block 1/3/5 -> 240/530/767 distinct experts, 11.7/33.6/54.8 misses per pass (22.4/64.6/105.7 if the draft's 7.2 GB
+> of experts take VRAM from the pins). At 0.67 ms per miss over PCIe Gen3 x16 the block-5 verify spends ~37 ms on
+> uploads alone; with the offline acceptance (2.25 tokens/step at block 3, 2.73 at block 5) the best case with a free,
+> off-GPU draft is ~35-39 tok/s, and ~28 tok/s with the draft on the GPU. A >40 tok/s DSpark decode is not reachable
+> on the 3090 + 5060 Ti with this GGUF; it needs more VRAM (fewer misses) or a faster host link.
+
 Status (2026-11-08): WP1 config parser and tensor-topology validator implemented and tested on the real file (`models/deepseek/dspark_config.hpp`, test `ZEROMOE_TEST_ONLY_DSPARK_CONFIG=1 build_dsv41_retry16/zeromoe_tests`); WP2 decode taps implemented (below); WP3-7 not started. Decision recorded: the draft runs on the GPU and the target's expert pins are shrunk by ~590 slots (~9 GB) to make room. File inspected:
 `~/vllm-workspace/DeepSeek-V41-Flash/dspark-DeepSeek-V4.1-Flash-1017-BF16.gguf` (8,506,281,280 bytes, GGUF v3, 78 tensors, 57 KV).
 Reference implementation: `~/Projects/llama.cpp` at the pinned commit `8baabd53`, `src/models/dflash.cpp`
