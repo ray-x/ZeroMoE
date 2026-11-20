@@ -25,6 +25,7 @@
 #include <thread>
 #include <cstdlib>
 #include <chrono>
+#include <climits>
 #include <cstring>
 #include <future>
 #include <stdexcept>
@@ -697,6 +698,11 @@ struct V41CacheMoeSite {
   const int *decode_pos = nullptr;
   bool cpu_cold_graph = false;
   bool cpu_cold_prefill = false;
+  // Decode: the router (ffn_norm, gate, sqrt-softplus, bias, top-k, weight
+  // normalization) runs as graph ops on the GPU. The node receives only the
+  // top-k ids (src[0], I32) and weights (src[1], F32) and the payload carries
+  // no copy of the normed input.
+  bool gpu_routes = false;
   std::vector<V41CachePool> pools;
   std::vector<V41CacheHold> holds;
   std::future<void> cpu_job;
@@ -753,13 +759,32 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   // the actual MoE output separately on the GPUs.
   if (scratch->moe_out.size() < (size_t)g.D * g.S)
     throw std::runtime_error("DeepSeek cache graph MoE scratch is too small");
-  MoePipelineContext context{e, *ram, *prefetch, site.layer,
-      static_cast<const float *>(src->data), g.S, scratch->moe_out.data(), *scratch,
-      site.tokens, e.model_file.architecture_config, g.D, c.topk, c.n_experts,
-      c.moe_inter, 0.0f, 0.0f};
-  context.pos_base = site.decode_pos ? *site.decode_pos : 0;
-  if (MoeRouterService::route(context))
-    throw std::runtime_error("Unexpected integrated router in DeepSeek cache graph");
+  if (site.gpu_routes) {
+    // Same bookkeeping as MoeRouterService::route's record_pick for S == 1.
+    const auto *ids = static_cast<const int32_t *>(dst->src[0]->data);
+    const auto *weights = static_cast<const float *>(dst->src[1]->data);
+    std::fill(scratch->expert_freq.begin(), scratch->expert_freq.end(), 0);
+    std::fill(scratch->first_needed_by_token.begin(),
+              scratch->first_needed_by_token.end(), INT_MAX);
+    for (int k = 0; k < c.topk; ++k) {
+      const int id = ids[k];
+      if (id < 0 || id >= c.n_experts)
+        throw std::runtime_error("DeepSeek GPU router returned an invalid expert id");
+      scratch->tok_topk_ids[(size_t)k] = id;
+      scratch->tok_topk_weights[(size_t)k] = weights[k];
+      scratch->expert_freq[(size_t)id]++;
+      scratch->first_needed_by_token[(size_t)id] = 0;
+      e.bump_route_freq(site.layer, id);
+    }
+  } else {
+    MoePipelineContext context{e, *ram, *prefetch, site.layer,
+        static_cast<const float *>(src->data), g.S, scratch->moe_out.data(), *scratch,
+        site.tokens, e.model_file.architecture_config, g.D, c.topk, c.n_experts,
+        c.moe_inter, 0.0f, 0.0f};
+    context.pos_base = site.decode_pos ? *site.decode_pos : 0;
+    if (MoeRouterService::route(context))
+      throw std::runtime_error("Unexpected integrated router in DeepSeek cache graph");
+  }
   const int trace_pos = site.decode_pos ? *site.decode_pos : 0;
   if (dsv41_trace::enabled(site.layer, trace_pos)) {
     const size_t count = (size_t)g.S * c.topk;
@@ -1619,12 +1644,14 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   }
   const auto uploaded = std::chrono::steady_clock::now();
   auto *data = static_cast<float *>(dst->data);
-  const int width = g.D + int(site.pools.size()) * 2 * c.topk;
+  const int x_width = site.gpu_routes ? 0 : g.D;
+  const int width = x_width + int(site.pools.size()) * 2 * c.topk;
   for (int t = 0; t < g.S; ++t) {
     float *row = data + (size_t)t * width;
-    std::memcpy(row, scratch->normed.data() + (size_t)t * g.D, g.D * sizeof(float));
+    if (x_width)
+      std::memcpy(row, scratch->normed.data() + (size_t)t * g.D, g.D * sizeof(float));
     for (size_t b = 0; b < site.pools.size(); ++b) {
-      float *ids = row + g.D + b * 2 * c.topk;
+      float *ids = row + x_width + b * 2 * c.topk;
       float *weights = ids + c.topk;
       // The ordinary backend receives distinct held dummy IDs for masked
       // routes. The native F32 backend skips their matmuls entirely.
@@ -1718,6 +1745,24 @@ void v41_cache_cpu_merge_node(ggml_tensor *dst, int ith, int, void *ud) {
   LOG_INFO("[DSV41-CACHE-MOE-RELEASE] layer=%d cpu_prefill=%d merge_elements=%zu released=%zu slot holds after merged output; shared dynamic slots are reusable\n",
            site.layer, site.cpu_cold_prefill ? 1 : 0, merge_elements,
            released_holds);
+}
+
+// The decode router runs on the GPU unless something needs the host router:
+// a CPU expert lane (needs the normed input on the host), hash/group
+// routing, another gating function, or the pilot predictors that live in
+// MoeRouterService::route.
+bool v41_decode_gpu_router_ok(const FullGraph &g) {
+  const auto &c = g.engine->model_file.architecture_config;
+  const auto &tun = zeromoe::graphsettings::active_settings().tun;
+  return g.decode_mode && g.S == 1 &&
+         !zeromoe::deepseek_graph::use_cpu_cold_graph(
+             g.decode_mode, g.S, tun.cache_moe_cpu_cold.value != 0,
+             tun.cache_moe_cpu_cold_decode.value != 0) &&
+         c.gating_func == GatingFunc::SqrtSoftplus && c.hash_layer_count == 0 &&
+         c.expert_group_count <= 1 && tun.pilot_k.value == 0 &&
+         tun.pilot_cold_k.value == 0 && !v41_native_f32() &&
+         !zeromoe::graphcfg::env("ZEROMOE_ROUTE_LOG") &&
+         !zeromoe::graphcfg::env("ZEROMOE_ROUTER_IN_LOG");
 }
 
 ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
@@ -1869,9 +1914,41 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
   }
   auto *ptr = site.get();
   v41_sites_for(g).push_back(std::move(site));
-  const int width = g.D + int(ptr->pools.size()) * 2 * c.topk;
+  const std::string p = "blk." + std::to_string(layer) + ".";
+  ggml_tensor *x = nullptr;
+  ggml_tensor *route_args[2] = {cur, nullptr};
+  int n_route_args = 1;
+  if (v41_decode_gpu_router_ok(g)) {
+    // Same steps as MoeRouterService::route for DeepSeek V4.1 (no hash or
+    // group routing): rmsnorm * ffn_norm, gate matmul, sqrt(softplus),
+    // + exp_probs_b for selection only, top-k, unbiased weights, sum-norm
+    // (floor 6.103515625e-5), * expert_weights_scale.
+    auto *nw = v41_weight(g, g.ctx, p + "ffn_norm.weight");
+    auto *rw = v41_weight(g, g.ctx, p + "ffn_gate_inp.weight");
+    ggml_tensor *bias = resident(*g.engine, p + "exp_probs_b.bias")
+                            ? v41_weight(g, g.ctx, p + "exp_probs_b.bias") : nullptr;
+    if (!nw || !rw) return nullptr;
+    x = ggml_mul(g.ctx, ggml_rms_norm(g.ctx, cur, c.eps), nw);
+    auto *probs = ggml_sqrt(g.ctx, ggml_softplus(g.ctx, ggml_mul_mat(g.ctx, rw, x)));
+    auto *sel = bias ? ggml_add(g.ctx, probs, bias) : probs;
+    auto *ids = ggml_argsort_top_k(g.ctx, sel, c.topk);
+    auto *w = ggml_get_rows(g.ctx, ggml_reshape_3d(g.ctx, probs, 1, c.n_experts, g.S), ids);
+    w = ggml_reshape_2d(g.ctx, w, c.topk, g.S);
+    if (c.expert_weights_norm)
+      w = ggml_div(g.ctx, w, ggml_clamp(g.ctx, ggml_sum_rows(g.ctx, w),
+                                        6.103515625e-5f, INFINITY));
+    if (c.expert_weights_scale != 0.0f)
+      w = ggml_scale(g.ctx, w, c.expert_weights_scale);
+    route_args[0] = ggml_cont(g.ctx, ids);
+    route_args[1] = ggml_cont(g.ctx, w);
+    n_route_args = 2;
+    ptr->gpu_routes = true;
+  }
+  const int x_width = ptr->gpu_routes ? 0 : g.D;
+  const int width = x_width + int(ptr->pools.size()) * 2 * c.topk;
   auto *payload = ggml_custom_4d(g.ctx, GGML_TYPE_F32, width, g.S, 1, 1,
-                                 &cur, 1, [](ggml_tensor *dst, int ith, int nth, void *ud) {
+                                 route_args, n_route_args,
+                                 [](ggml_tensor *dst, int ith, int nth, void *ud) {
     v41_cache_routes_node(dst, dst->src[0], ith, nth, ud);
   }, 1, ptr);
   if (!payload) {
@@ -1880,7 +1957,7 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
     return nullptr;
   }
   ggml_backend_sched_set_tensor_backend(g.sched, payload, g.cpu);
-  auto *x = ggml_cont(g.ctx, ggml_view_2d(g.ctx, payload, g.D, g.S, payload->nb[1], 0));
+  if (!x) x = ggml_cont(g.ctx, ggml_view_2d(g.ctx, payload, g.D, g.S, payload->nb[1], 0));
   auto *x3 = ggml_reshape_3d(g.ctx, x, g.D, 1, g.S);
   ggml_tensor *sum = nullptr;
   for (size_t b = 0; b < ptr->pools.size(); ++b) {
@@ -1931,7 +2008,7 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
                 (void *)ew.down, pool.stride, pool.slots, gb, ub, db);
       return nullptr;
     }
-    const size_t offset = (size_t)(g.D + b * 2 * c.topk) * sizeof(float);
+    const size_t offset = (size_t)(x_width + b * 2 * c.topk) * sizeof(float);
     auto *ids = ggml_cont(g.ctx, ggml_view_2d(g.ctx, payload, c.topk, g.S, payload->nb[1], offset));
     ids = ggml_cast(g.ctx, ids, GGML_TYPE_I32);
     auto *weights = ggml_cont(g.ctx, ggml_view_2d(g.ctx, payload, c.topk, g.S,
@@ -1956,7 +2033,6 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
     ggml_backend_sched_set_tensor_backend(g.sched, branch, pool.backend);
     sum = sum ? ggml_add(g.ctx, sum, branch) : branch;
   }
-  const std::string p = "blk." + std::to_string(layer) + ".";
   auto *sg = v41_weight(g, g.ctx, p + "ffn_gate_shexp.weight");
   auto *su = v41_weight(g, g.ctx, p + "ffn_up_shexp.weight");
   auto *sd = v41_weight(g, g.ctx, p + "ffn_down_shexp.weight");
