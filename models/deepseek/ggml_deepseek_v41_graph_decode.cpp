@@ -16,6 +16,7 @@
 #include "dense_dispatch.hpp"
 #include "moe_router.hpp"
 #include "cuda_device_op.hpp"
+#include <cstdlib>
 #include <stdexcept>
 
 #if defined(ZEROMOE_USE_GGML_CUDA)
@@ -104,6 +105,18 @@ bool v41_grouped_outproj_gpu_enabled() {
     return zeromoe::graphsettings::active_settings().tun.outproj_gpu.value != 0;
   }();
   return enabled;
+}
+
+// TEMPORARY A/B (2026-11-20): ZEROMOE_DSV41_GGML_ATTN_PROJ=1 builds the
+// compressed layers' Q/KV and grouped output projections from ggml MUL_MAT
+// (llama.cpp's MMVQ: Q8_1-rounded activations) instead of the engine's F32
+// kernels. Remove once the parity/speed A/B has a conclusion.
+bool dsv41_ggml_attn_proj() {
+  static const bool on = [] {
+    const char *v = std::getenv("ZEROMOE_DSV41_GGML_ATTN_PROJ");
+    return v && v[0] == '1';
+  }();
+  return on;
 }
 
 void mark_trace(DecodeGraph &g, const char *label, int layer,
@@ -830,10 +843,31 @@ ggml_tensor *attention(DecodeGraph &g, ggml_tensor *cur, int layer) {
   const int query_n = g.H * qh;
   const int64_t qkv_n = (int64_t)g.D + ql + query_n + qh;
   if (!weight(g, p + "attn_q_b.weight")) return nullptr;
-  plan_device_attention(g, *site);
+  const bool ggml_proj = dsv41_ggml_attn_proj() && v41_grouped_outproj_gpu_enabled();
+  if (!ggml_proj) plan_device_attention(g, *site);
   if (site->dev.qkv && site->dev.ql != ql) site->dev.qkv = false;
   ggml_tensor *qkv = nullptr;
-  if (site->dev.qkv) {
+  if (ggml_proj) {
+    if (layer == g.layer_hi - 1 || layer == g.n_layers - 1)
+      LOG_INFO("[DSV41-GGML-ATTN-PROJ] A/B: compressed-layer Q/KV and output projections use ggml MUL_MAT\n");
+    auto *an = weight(g, p + "attn_norm.weight");
+    auto *qaw = weight(g, p + "attn_q_a.weight");
+    auto *qan = weight(g, p + "attn_q_a_norm.weight");
+    auto *qbw = weight(g, p + "attn_q_b.weight");
+    auto *kvw = weight(g, p + "attn_kv.weight");
+    auto *kvn = weight(g, p + "attn_kv_a_norm.weight");
+    if (!an || !qaw || !qan || !qbw || !kvw || !kvn) return nullptr;
+    auto rms = [&](ggml_tensor *x, ggml_tensor *w) {
+      return ggml_mul(g.ctx, ggml_rms_norm(g.ctx, x, c.eps), w);
+    };
+    auto *x = ggml_reshape_2d(g.ctx, ggml_cont(g.ctx, cur), g.D, 1);
+    auto *normed = rms(x, an);
+    auto *qlr = rms(ggml_mul_mat(g.ctx, qaw, normed), qan);
+    auto *q = ggml_mul_mat(g.ctx, qbw, qlr);
+    auto *kvr = rms(ggml_mul_mat(g.ctx, kvw, normed), kvn);
+    qkv = ggml_concat(g.ctx, ggml_concat(g.ctx, ggml_concat(g.ctx, normed, qlr, 0), q, 0), kvr, 0);
+    if (qkv) qkv = ggml_reshape_1d(g.ctx, qkv, qkv_n);
+  } else if (site->dev.qkv) {
     qkv = device_op_marker(g, site->dev.qkv_op, qkv_n, ggml_cont(g.ctx, cur),
                            "dsv41_qkv_device_l", layer);
   } else {
@@ -859,6 +893,24 @@ ggml_tensor *attention(DecodeGraph &g, ggml_tensor *cur, int layer) {
         compressed_context_node, 1, site);
     if (!context) return nullptr;
     ggml_backend_sched_set_tensor_backend(g.sched, context, g.cpu);
+    if (ggml_proj) {
+      auto *wa = g.weights.at(p + "attn_output_a.weight");
+      auto *wb = g.weights.at(p + "attn_output_b.weight");
+      const int groups = std::max(1, c.o_group_count);
+      const int rank = c.o_lora_rank;
+      const int group_in = (g.H * qh) / groups;
+      if (rank <= 0 || group_in * groups != g.H * qh ||
+          ggml_nelements(wa) != (int64_t)group_in * rank * groups)
+        return nullptr;
+      auto *wa3 = ggml_reshape_3d(g.ctx, wa, group_in, rank, groups);
+      auto *ctx3 = ggml_reshape_3d(g.ctx, context, group_in, 1, groups);
+      auto *ga = ggml_mul_mat(g.ctx, wa3, ctx3);  // [rank, 1, groups]
+      out = ggml_mul_mat(g.ctx, wb, ggml_reshape_2d(g.ctx, ga, (int64_t)rank * groups, 1));
+      if (!out) return nullptr;
+      out = ggml_reshape_1d(g.ctx, out, g.D);
+      mark_trace(g, "attn-out-projected", layer, out);
+      return out;
+    }
     if (site->dev.outproj) {
       // Dependency only (one element): the op reads d_ha_out on the device.
       out = device_op_marker(g, site->dev.outproj_op, g.D,
