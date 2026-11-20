@@ -2317,6 +2317,11 @@ ggml_tensor *v41_build_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
   return build_v41_cache_moe(g, cur, layer, token_ids, decode_pos);
 }
 
+ggml_tensor *v41_build_engram(FullGraph &g, ggml_context *ctx, ggml_tensor *res,
+                              int layer, ggml_tensor *embedding) {
+  return build_v41_engram(g, ctx, res, layer, embedding);
+}
+
 } // namespace glm5next_graph
 
 using namespace glm5next_graph;

@@ -661,6 +661,10 @@ void v41_cache_moe_sites_release_holds();
 ggml_tensor *v41_build_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
                                  const int *token_ids,
                                  const int *decode_pos = nullptr);
+// DeepSeek V4.1 Engram block as graph ops (projection, fused gate, residual add);
+// `embedding` holds the hashed table rows for the batch, [n_hash_cols * head_dim, S].
+ggml_tensor *v41_build_engram(FullGraph &g, ggml_context *ctx, ggml_tensor *res,
+                              int layer, ggml_tensor *embedding);
 ggml_tensor *hc_pre(FullGraph &g, ggml_context *ctx, ggml_tensor *x,
                     ggml_tensor *fn, ggml_tensor *scale, ggml_tensor *base,
                     ggml_tensor **post, ggml_tensor **comb,

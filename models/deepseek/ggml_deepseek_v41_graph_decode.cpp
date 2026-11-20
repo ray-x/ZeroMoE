@@ -16,6 +16,7 @@
 #include "layer_plan.hpp"
 #include "dense_dispatch.hpp"
 #include "moe_router.hpp"
+#include "dsv41_engram.hpp"
 #include <cstdlib>
 #include <map>
 #include <stdexcept>
@@ -114,6 +115,9 @@ struct DecodeGraph : FullGraph {
   // these two buffers, so the host reads them with two copies per token.
   ggml_tensor *wb16 = nullptr, *wb32 = nullptr;
   std::unordered_map<int, int> wb_win;  // layer -> wb16 row
+  // Engram layers on the GPU: per layer, the hashed table rows for this token
+  // (host input, filled before compute); projection and gate are graph ops.
+  std::vector<std::pair<int, ggml_tensor *>> engram_rows;
   ~DecodeGraph() {
     if (raw_buffer) ggml_backend_buffer_free(raw_buffer);
     if (raw_ctx) ggml_free(raw_ctx);
@@ -1142,8 +1146,20 @@ bool build(DecodeGraph &g) {
     if (std::find(c.dsv41_engram_layer_ids.begin(),
                   c.dsv41_engram_layer_ids.end(), l) !=
         c.dsv41_engram_layer_ids.end()) {
-      res = ggml_map_custom1(g.ctx, res, engram_node, 1, &g.sites[l]);
-      ggml_backend_sched_set_tensor_backend(g.sched, res, g.cpu);
+      if (gpu_hc_decode) {
+        const auto &ec = g.engine->model_file.architecture_config;
+        const int64_t n = (int64_t)(ec.dsv41_engram_max_ngram_size - 1) *
+                          ec.dsv41_engram_n_heads * ec.dsv41_engram_head_dim;
+        auto *rows = host_input(g, g.ctx, GGML_TYPE_F32, {n, 1}, (size_t)n * sizeof(float),
+                                ("dsv41_engram_rows_l" + std::to_string(l)).c_str());
+        if (!rows) return nullptr;
+        g.engram_rows.emplace_back(l, rows);
+        res = v41_build_engram(g, g.ctx, res, l, rows);
+        if (!res) return nullptr;
+      } else {
+        res = ggml_map_custom1(g.ctx, res, engram_node, 1, &g.sites[l]);
+        ggml_backend_sched_set_tensor_backend(g.sched, res, g.cpu);
+      }
     }
     mark_trace(g, "post-input-hook", l,
                ggml_view_2d(g.ctx, res, g.D, 1, res->nb[2], 0));
@@ -1376,7 +1392,20 @@ namespace {
 // continue from the previous decoded position (new prompt, prefill in
 // between), upload the engine's host state (windows, compressed keys,
 // indexer keys, pending compressor rows). Called before each compute.
+// Engram rows depend only on the token history; fill them before compute in
+// layer order, as the per-layer host node did.
+void engram_before_compute(DecodeGraph &g, int pos) {
+  std::vector<float> rows;
+  for (auto &[layer, t] : g.engram_rows) {
+    if (!deepseek41_engram_embedding_rows(*g.engine, layer, 1, pos, &g.token, rows) ||
+        rows.size() != (size_t)ggml_nelements(t))
+      throw std::runtime_error("DeepSeek-V4.1 decode Engram rows unavailable");
+    std::memcpy(t->data, rows.data(), rows.size() * sizeof(float));
+  }
+}
+
 void raw_swa_before_compute(DecodeGraph &g, int pos) {
+  engram_before_compute(g, pos);
   if (g.raw_k.empty() && g.comp_kall.empty()) return;
   auto &e = *g.engine;
   const int W = g.raw_window, qh = g.qk_nope + g.qk_rope;
