@@ -6,6 +6,7 @@
 #include "graph_config.hpp"
 #include "graph_settings_global.hpp"
 #include "dsv41_attention.hpp"
+#include "dsv4_compressed_attention.hpp"
 #include "glm5next_graph_internal.hpp"
 #include "cache_backed_moe.hpp"
 #include "ram_manager.hpp"
@@ -16,6 +17,7 @@
 #include "dense_dispatch.hpp"
 #include "moe_router.hpp"
 #include <cstdlib>
+#include <map>
 #include <stdexcept>
 
 #if defined(ZEROMOE_USE_GGML_CUDA)
@@ -86,6 +88,26 @@ struct DecodeGraph : FullGraph {
   int raw_window = 0;
   int raw_last_pos = -2;
   std::vector<ggml_fp16_t> raw_stage;
+  // Compressed layers on the device. A compressed-KV source layer (owns_kv)
+  // keeps its compressed keys (F16), indexer keys (F32) and, for ratio > 1,
+  // the pending compressor rows on the device; row `cap` of each cache is a
+  // scratch row that incomplete blocks write to, so the graph never changes
+  // shape. Every compressed layer attends over one F16 buffer holding its
+  // window ring (rows [0, W)) followed by the gathered top-k keys.
+  struct CompSource {
+    int layer = -1, ratio = 0, cap = 0;
+    ggml_tensor *keys = nullptr, *ikeys = nullptr;
+    ggml_tensor *pend_kv = nullptr, *pend_score = nullptr;
+    ggml_tensor *keys_cur = nullptr, *ikeys_cur = nullptr;  // after this token's commit
+    ggml_tensor *commit_row = nullptr, *pend_slot = nullptr, *commit_pos = nullptr,
+                *vis_mask = nullptr;
+  };
+  std::map<int, CompSource> comp_src;
+  std::unordered_map<int, ggml_tensor *> comp_kall;  // per compressed layer
+  std::unordered_map<int, ggml_tensor *> sel_of_index, selmask_of_index;
+  ggml_tensor *sel_rows = nullptr, *win_mask_f32 = nullptr, *comp_pad_mask = nullptr;
+  int comp_topk = 0;
+  std::vector<float> comp_stage_f32;
   ~DecodeGraph() {
     if (raw_buffer) ggml_backend_buffer_free(raw_buffer);
     if (raw_ctx) ggml_free(raw_ctx);
@@ -611,8 +633,8 @@ ggml_tensor *build_raw_swa_attention(DecodeGraph &g, const QkvNodes &n,
   auto *kv = rope(ggml_reshape_3d(g.ctx, n.kv, qh, 1, 1));
   auto *write = ggml_set_rows(g.ctx, k_cache, ggml_reshape_2d(g.ctx, kv, qh, 1), g.raw_slot);
   ggml_build_forward_expand(g.graph, write);
-  const int64_t window = k_cache->ne[1];
-  auto *k = ggml_view_3d(g.ctx, write, qh, window, 1, write->nb[1], write->nb[1] * window, 0);
+  const int64_t nkv = k_cache->ne[1];  // window padded for flash attention
+  auto *k = ggml_view_3d(g.ctx, write, qh, nkv, 1, write->nb[1], write->nb[1] * nkv, 0);
   auto *qp = ggml_permute(g.ctx, q, 0, 2, 1, 3);  // [qh, 1 token, H]
   auto *out = ggml_flash_attn_ext(g.ctx, qp, k, k, g.raw_mask, 1.0f / std::sqrt((float)qh), 0.0f, 0.0f);
   ggml_flash_attn_ext_add_sinks(out, sinks);
@@ -622,6 +644,134 @@ ggml_tensor *build_raw_swa_attention(DecodeGraph &g, const QkvNodes &n,
                            freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
   out = ggml_rope_set_offset(out, g.qk_nope);
   (void)c;
+  return ggml_reshape_1d(g.ctx, out, (int64_t)qh * g.H);
+}
+
+// ggml's CUDA flash attention takes head size 512 only with a KV length that
+// is a multiple of 256 (else the scheduler runs it on the CPU). KV buffers
+// are padded to that; padding rows stay zero and are masked with -inf.
+inline int fattn_kv_pad(int n) { return (n + 255) / 256 * 256; }
+
+// RoPE on the tail of every row with the compressed layers' YaRN settings.
+// The engine's host RoPE (rope_yarn_inplace, dsv4_mscale) scales the rotated
+// pair by attn_factor / (1 + 0.1 ln(1/freq_scale)); ggml multiplies its
+// attn_factor by (1 + 0.1 ln(1/freq_scale)) itself, so it is divided twice
+// here to keep the device caches identical in convention to the host
+// prefill state.
+ggml_tensor *comp_rope(DecodeGraph &g, ggml_tensor *t, ggml_tensor *pos, int n_offs, bool back) {
+  const auto &c = g.engine->model_file.architecture_config;
+  float attn = c.rope_attn_factor;
+  if (c.rope_ext_factor != 0.0f) {
+    const float m = 1.0f + 0.1f * std::log(1.0f / c.rope_freq_scale);
+    attn /= m * m;
+  }
+  const float bf = c.rope_ext_factor != 0.0f ? 32.0f : 0.0f;
+  const float bs = c.rope_ext_factor != 0.0f ? 1.0f : 0.0f;
+  t = back ? ggml_rope_ext_back(g.ctx, t, pos, nullptr, g.qk_rope, GGML_ROPE_TYPE_NORMAL,
+                                c.rope_n_ctx_orig, c.dsv4_compress_rope_freq_base,
+                                c.rope_freq_scale, c.rope_ext_factor, attn, bf, bs)
+           : ggml_rope_ext(g.ctx, t, pos, nullptr, g.qk_rope, GGML_ROPE_TYPE_NORMAL,
+                           c.rope_n_ctx_orig, c.dsv4_compress_rope_freq_base,
+                           c.rope_freq_scale, c.rope_ext_factor, attn, bf, bs);
+  return ggml_rope_set_offset(t, n_offs);
+}
+
+// KV-source layer: this token's compressor rows, the pooled latent once a
+// block completes, and its indexer key and compressed key (row `cap` when
+// the block is still open) -- the owns_kv branch of dsv41_attention_impl.
+bool build_comp_commit(DecodeGraph &g, const QkvNodes &n, const std::string &p, int layer) {
+  const auto &c = g.engine->model_file.architecture_config;
+  auto &cs = g.comp_src.at(layer);
+  const int qh = g.qk_nope + g.qk_rope, ikd = c.dsv4_indexer_key_length;
+  auto *wkv = weight(g, p + "attn_compressor_kv.weight");
+  auto *wnorm = weight(g, p + "attn_compressor_norm.weight");
+  auto *wik = weight(g, p + "indexer.attn_k.weight");
+  auto *wikn = weight(g, p + "indexer.k_norm.weight");
+  if (!wkv || !wnorm || !wik || !wikn) return false;
+  auto *ckv = ggml_mul_mat(g.ctx, wkv, n.normed);  // [qh, 1]
+  ggml_tensor *latent = nullptr;
+  if (cs.ratio == 1) {
+    latent = ckv;
+  } else {
+    auto *wgate = weight(g, p + "attn_compressor_gate.weight");
+    if (!wgate) return false;
+    auto *cg = ggml_mul_mat(g.ctx, wgate, n.normed);
+    auto *pkv = ggml_set_rows(g.ctx, cs.pend_kv, ckv, cs.pend_slot);
+    auto *psc = ggml_set_rows(g.ctx, cs.pend_score, cg, cs.pend_slot);
+    // softmax over the ratio slots per dimension, then the weighted sum
+    auto *kvT = ggml_cont(g.ctx, ggml_transpose(g.ctx, pkv));  // [ratio, qh]
+    auto *w = ggml_soft_max(g.ctx, ggml_cont(g.ctx, ggml_transpose(g.ctx, psc)));
+    latent = ggml_sum_rows(g.ctx, ggml_mul(g.ctx, kvT, w));  // [1, qh]
+    latent = ggml_reshape_2d(g.ctx, latent, qh, 1);
+  }
+  latent = ggml_mul(g.ctx, ggml_rms_norm(g.ctx, latent, c.eps), wnorm);
+  // indexer key: RoPE-free latent -> attn_k -> k_norm -> RoPE on its tail
+  auto *ik = ggml_mul(g.ctx, ggml_rms_norm(g.ctx, ggml_mul_mat(g.ctx, wik, latent), c.eps), wikn);
+  ik = comp_rope(g, ggml_reshape_3d(g.ctx, ik, ikd, 1, 1), cs.commit_pos, ikd - g.qk_rope, false);
+  cs.ikeys_cur = ggml_set_rows(g.ctx, cs.ikeys, ggml_reshape_2d(g.ctx, ik, ikd, 1), cs.commit_row);
+  auto *key = comp_rope(g, ggml_reshape_3d(g.ctx, latent, qh, 1, 1), cs.commit_pos, g.qk_nope, false);
+  cs.keys_cur = ggml_set_rows(g.ctx, cs.keys, ggml_reshape_2d(g.ctx, key, qh, 1), cs.commit_row);
+  ggml_build_forward_expand(g.graph, cs.ikeys_cur);
+  ggml_build_forward_expand(g.graph, cs.keys_cur);
+  return true;
+}
+
+// Index-source layer: Lightning-indexer scores over the source's visible
+// indexer keys, sum_h relu(q_h . k) * w_h * scale, and the top-k blocks
+// (shared by the following layers until the next index source).
+bool build_indexer(DecodeGraph &g, const QkvNodes &n, const std::string &p, int layer) {
+  const auto &c = g.engine->model_file.architecture_config;
+  const int ks = g.engine->dsv41_kv_source_for_layer[(size_t)layer];
+  auto &cs = g.comp_src.at(ks);
+  const int ikd = c.dsv4_indexer_key_length, ih = c.dsv4_indexer_head_count;
+  auto *wq = weight(g, p + "indexer.attn_q_b.weight");
+  auto *ww = weight(g, p + "indexer.proj.weight");
+  if (!wq || !ww || !cs.ikeys_cur) return false;
+  auto *iq = ggml_reshape_3d(g.ctx, ggml_mul_mat(g.ctx, wq, n.qlr), ikd, ih, 1);
+  iq = ggml_reshape_2d(g.ctx, comp_rope(g, iq, g.raw_pos, ikd - g.qk_rope, false), ikd, ih);
+  auto *iw = ggml_reshape_2d(g.ctx, ggml_mul_mat(g.ctx, ww, n.normed), 1, ih);
+  auto *sc = ggml_mul_mat(g.ctx, cs.ikeys_cur, iq);         // [cap+1, ih]
+  sc = ggml_mul(g.ctx, ggml_relu(g.ctx, sc), ggml_reshape_2d(g.ctx, iw, 1, ih));
+  sc = ggml_sum_rows(g.ctx, ggml_cont(g.ctx, ggml_transpose(g.ctx, sc)));  // [1, cap+1]
+  sc = ggml_scale(g.ctx, ggml_reshape_2d(g.ctx, sc, cs.cap + 1, 1),
+                  1.0f / std::sqrt((float)(ikd * ih)));
+  sc = ggml_add(g.ctx, sc, cs.vis_mask);
+  auto *sel = ggml_top_k(g.ctx, sc, g.comp_topk);            // I32 [topk, 1]
+  g.sel_of_index[layer] = sel;
+  g.selmask_of_index[layer] = ggml_reshape_2d(g.ctx,
+      ggml_get_rows(g.ctx, ggml_reshape_2d(g.ctx, cs.vis_mask, 1, cs.cap + 1), sel),
+      g.comp_topk, 1);
+  return true;
+}
+
+// Compressed-layer attention: window K (ring rows) followed by the gathered
+// top-k compressed keys in one F16 buffer, flash attention with sinks, and
+// the inverse RoPE -- the device form of dsv41_attention_impl's head loop.
+ggml_tensor *build_comp_attention(DecodeGraph &g, const QkvNodes &n, const std::string &p, int layer) {
+  const int ks = g.engine->dsv41_kv_source_for_layer[(size_t)layer];
+  const int is = g.engine->dsv41_index_source_for_layer[(size_t)layer];
+  auto &cs = g.comp_src.at(ks);
+  auto sel_it = g.sel_of_index.find(is);
+  auto *sinks = weight(g, p + "attn_sinks.weight");
+  if (sel_it == g.sel_of_index.end() || !sinks || !cs.keys_cur) return nullptr;
+  const int qh = g.qk_nope + g.qk_rope, W = g.raw_window, K = g.comp_topk;
+  ggml_tensor *kall = g.comp_kall.at(layer);
+  auto *q = comp_rope(g, ggml_reshape_3d(g.ctx, n.q, qh, g.H, 1), g.raw_pos, g.qk_nope, false);
+  auto *kv = comp_rope(g, ggml_reshape_3d(g.ctx, n.kv, qh, 1, 1), g.raw_pos, g.qk_nope, false);
+  auto *w1 = ggml_set_rows(g.ctx, kall, ggml_reshape_2d(g.ctx, kv, qh, 1), g.raw_slot);
+  auto *gathered = ggml_get_rows(g.ctx, cs.keys_cur, sel_it->second);  // F32 [qh, K]
+  auto *w2 = ggml_set_rows(g.ctx, w1, gathered, g.sel_rows);
+  ggml_build_forward_expand(g.graph, w2);
+  const int64_t nkv = kall->ne[1];  // W + K padded for flash attention
+  auto *k = ggml_view_3d(g.ctx, w2, qh, nkv, 1, w2->nb[1], w2->nb[1] * nkv, 0);
+  auto *mf = ggml_concat(g.ctx, g.win_mask_f32, g.selmask_of_index.at(is), 0);
+  if (g.comp_pad_mask) mf = ggml_concat(g.ctx, mf, g.comp_pad_mask, 0);
+  auto *mask = ggml_cast(g.ctx, mf, GGML_TYPE_F16);
+  auto *qp = ggml_permute(g.ctx, q, 0, 2, 1, 3);
+  auto *out = ggml_flash_attn_ext(g.ctx, qp, k, k, mask, 1.0f / std::sqrt((float)qh), 0.0f, 0.0f);
+  ggml_flash_attn_ext_add_sinks(out, sinks);
+  ggml_prec_set_acc(out, GGML_PREC_F32);
+  out = comp_rope(g, ggml_reshape_3d(g.ctx, out, qh, g.H, 1), g.raw_pos, g.qk_nope, true);
   return ggml_reshape_1d(g.ctx, out, (int64_t)qh * g.H);
 }
 
@@ -646,6 +796,21 @@ ggml_tensor *attention(DecodeGraph &g, ggml_tensor *cur, int layer) {
     auto *out = ggml_map_custom1(g.ctx, cur, swa_node, 1, site);
     if (!out) return nullptr;
     ggml_backend_sched_set_tensor_backend(g.sched, out, g.cpu);
+    mark_trace(g, "attn-out-projected", layer, out);
+    return out;
+  }
+
+  if (ggml_proj && g.comp_kall.count(layer)) {
+    QkvNodes n;
+    if (!build_qkv(g, cur, p, n)) return nullptr;
+    const auto &eng = *g.engine;
+    if (eng.dsv41_kv_source_for_layer[(size_t)layer] == layer &&
+        !build_comp_commit(g, n, p, layer)) return nullptr;
+    if (eng.dsv41_index_source_for_layer[(size_t)layer] == layer &&
+        !build_indexer(g, n, p, layer)) return nullptr;
+    auto *context = build_comp_attention(g, n, p, layer);
+    auto *out = context ? build_grouped_outproj(g, context, p) : nullptr;
+    if (!out) return nullptr;
     mark_trace(g, "attn-out-projected", layer, out);
     return out;
   }
@@ -767,34 +932,104 @@ bool build(DecodeGraph &g) {
   if (!g.input) return false;
   g.hc_hidden_scratch.resize((size_t)g.D);
   g.logits_normed.resize((size_t)g.D);
-  // Raw-SWA layers' device window caches (see DecodeGraph::raw_k).
+  // Device attention state (see DecodeGraph::raw_k / comp_src).
   if (v41_grouped_outproj_gpu_enabled() && !dsv41_trace::directory() && !cpu_only_mode()) {
     auto &e = *g.engine;
     const int window = e.sliding_window > 0 ? e.sliding_window : e.max_t;
     const int qh = g.qk_nope + g.qk_rope;
-    std::vector<int> layers;
-    for (int l = std::max(0, g.layer_lo); l < g.layer_hi; ++l)
-      if (c.dsv4_compress_ratios[(size_t)l] == 0 && l < (int)e.KVc.size() && e.KVc[l])
-        layers.push_back(l);
-    if (!layers.empty() && window > 0) {
-      g.raw_ctx = ggml_init({ggml_tensor_overhead() * (layers.size() + 1), nullptr, true});
-      for (int l : layers) {
-        auto *t = ggml_new_tensor_2d(g.raw_ctx, GGML_TYPE_F16, qh, window);
+    const int ikd = c.dsv4_indexer_key_length;
+    const int lo = std::max(0, g.layer_lo), hi = g.layer_hi;
+    std::vector<int> raw_layers, comp_layers;
+    bool comp_ok = window > 0 && ikd > 0 && c.dsv4_indexer_top_k > 0;
+    for (int l = lo; l < hi; ++l) {
+      if (l >= (int)e.KVc.size() || !e.KVc[l]) { comp_ok = false; continue; }
+      if (c.dsv4_compress_ratios[(size_t)l] == 0) { raw_layers.push_back(l); continue; }
+      comp_layers.push_back(l);
+      const int ks = l < (int)e.dsv41_kv_source_for_layer.size() ? e.dsv41_kv_source_for_layer[(size_t)l] : -1;
+      const int is = l < (int)e.dsv41_index_source_for_layer.size() ? e.dsv41_index_source_for_layer[(size_t)l] : -1;
+      if (ks < lo || ks >= hi || is < lo || is >= hi || ks >= (int)e.dsv41_compressed.size() ||
+          !e.dsv41_compressed[(size_t)ks].enabled() ||
+          e.dsv41_kv_source_for_layer[(size_t)is] != ks)
+        comp_ok = false;
+    }
+    if (!comp_ok) comp_layers.clear();
+    if ((!raw_layers.empty() || !comp_layers.empty()) && window > 0) {
+      g.raw_ctx = ggml_init({ggml_tensor_overhead() * (raw_layers.size() + comp_layers.size() + 64),
+                             nullptr, true});
+      for (int l : raw_layers) {
+        auto *t = ggml_new_tensor_2d(g.raw_ctx, GGML_TYPE_F16, qh, fattn_kv_pad(window));
         ggml_set_name(t, ("dsv41_raw_k_l" + std::to_string(l)).c_str());
         g.raw_k[l] = t;
       }
+      g.comp_topk = c.dsv4_indexer_top_k;
+      for (int l : comp_layers) {
+        const int ks = e.dsv41_kv_source_for_layer[(size_t)l];
+        if (!g.comp_src.count(ks)) {
+          const auto &st = e.dsv41_compressed[(size_t)ks];
+          DecodeGraph::CompSource cs;
+          cs.layer = ks; cs.ratio = st.ratio; cs.cap = st.cache_capacity;
+          cs.keys = ggml_new_tensor_2d(g.raw_ctx, GGML_TYPE_F16, qh, cs.cap + 1);
+          cs.ikeys = ggml_new_tensor_2d(g.raw_ctx, GGML_TYPE_F32, ikd, cs.cap + 1);
+          if (cs.ratio > 1) {
+            cs.pend_kv = ggml_new_tensor_2d(g.raw_ctx, GGML_TYPE_F32, qh, cs.ratio);
+            cs.pend_score = ggml_new_tensor_2d(g.raw_ctx, GGML_TYPE_F32, qh, cs.ratio);
+          }
+          g.comp_topk = std::min(g.comp_topk, cs.cap + 1);
+          g.comp_src[ks] = cs;
+        }
+      }
+      for (int l : comp_layers) {
+        auto *t = ggml_new_tensor_2d(g.raw_ctx, GGML_TYPE_F16, qh, fattn_kv_pad(window + g.comp_topk));
+        ggml_set_name(t, ("dsv41_comp_kall_l" + std::to_string(l)).c_str());
+        g.comp_kall[l] = t;
+      }
       g.raw_buffer = ggml_backend_alloc_ctx_tensors(g.raw_ctx, g.cuda);
       if (!g.raw_buffer) {
-        LOG_WARN("[GGML-DSV41-DECODE] raw-SWA device window cache allocation failed; host path\n");
-        g.raw_k.clear();
+        LOG_WARN("[GGML-DSV41-DECODE] device attention state allocation failed; host attention\n");
+        g.raw_k.clear(); g.comp_src.clear(); g.comp_kall.clear();
       } else {
+        ggml_backend_buffer_clear(g.raw_buffer, 0);  // masked rows must not hold NaN
         g.raw_window = window;
         g.raw_pos = host_input(g, g.ctx, GGML_TYPE_I32, {1}, sizeof(int32_t), "dsv41_raw_pos");
         g.raw_slot = host_input(g, g.ctx, GGML_TYPE_I64, {1}, sizeof(int64_t), "dsv41_raw_slot");
-        g.raw_mask = host_input(g, g.ctx, GGML_TYPE_F16, {window, 1},
-                                (size_t)window * sizeof(ggml_fp16_t), "dsv41_raw_mask");
+        g.raw_mask = host_input(g, g.ctx, GGML_TYPE_F16, {fattn_kv_pad(window), 1},
+                                (size_t)fattn_kv_pad(window) * sizeof(ggml_fp16_t), "dsv41_raw_mask");
+        for (int i = window; i < fattn_kv_pad(window); ++i)
+          static_cast<ggml_fp16_t *>(g.raw_mask->data)[i] = ggml_fp32_to_fp16(-INFINITY);
         if (!g.raw_pos || !g.raw_slot || !g.raw_mask) return false;
-        g.raw_stage.resize((size_t)window * qh);
+        size_t stage = (size_t)window * qh;
+        if (!g.comp_kall.empty()) {
+          g.win_mask_f32 = host_input(g, g.ctx, GGML_TYPE_F32, {window, 1},
+                                      (size_t)window * sizeof(float), "dsv41_win_mask");
+          g.sel_rows = host_input(g, g.ctx, GGML_TYPE_I64, {g.comp_topk},
+                                  (size_t)g.comp_topk * sizeof(int64_t), "dsv41_sel_rows");
+          if (!g.win_mask_f32 || !g.sel_rows) return false;
+          for (int i = 0; i < g.comp_topk; ++i)
+            static_cast<int64_t *>(g.sel_rows->data)[i] = window + i;
+          const int pad = fattn_kv_pad(window + g.comp_topk) - window - g.comp_topk;
+          if (pad > 0) {
+            g.comp_pad_mask = host_input(g, g.ctx, GGML_TYPE_F32, {pad, 1}, (size_t)pad * sizeof(float),
+                                         "dsv41_comp_pad_mask");
+            if (!g.comp_pad_mask) return false;
+            for (int i = 0; i < pad; ++i) static_cast<float *>(g.comp_pad_mask->data)[i] = -INFINITY;
+          }
+          for (auto &[ks, cs] : g.comp_src) {
+            const std::string n = std::to_string(ks);
+            cs.commit_row = host_input(g, g.ctx, GGML_TYPE_I64, {1}, sizeof(int64_t), ("dsv41_commit_row_l" + n).c_str());
+            cs.pend_slot = host_input(g, g.ctx, GGML_TYPE_I64, {1}, sizeof(int64_t), ("dsv41_pend_slot_l" + n).c_str());
+            cs.commit_pos = host_input(g, g.ctx, GGML_TYPE_I32, {1}, sizeof(int32_t), ("dsv41_commit_pos_l" + n).c_str());
+            cs.vis_mask = host_input(g, g.ctx, GGML_TYPE_F32, {cs.cap + 1, 1},
+                                     (size_t)(cs.cap + 1) * sizeof(float), ("dsv41_vis_mask_l" + n).c_str());
+            if (!cs.commit_row || !cs.pend_slot || !cs.commit_pos || !cs.vis_mask) return false;
+            stage = std::max(stage, (size_t)(cs.cap + 1) * std::max(qh, ikd));
+          }
+        }
+        g.raw_stage.resize(stage);
+        g.comp_stage_f32.resize(stage);
+        LOG_INFO("[GGML-DSV41-DECODE] device attention: raw-SWA layers=%zu compressed layers=%zu "
+                 "sources=%zu top_k=%d window=%d (%.1f MiB)\n", g.raw_k.size(), g.comp_kall.size(),
+                 g.comp_src.size(), g.comp_topk, window,
+                 ggml_backend_buffer_get_size(g.raw_buffer) / 1048576.0);
       }
     }
   }
@@ -1107,39 +1342,86 @@ void deepseek_v41_full_graph_attention_forward(StreamingEngine &e, int layer,
 namespace {
 // lo/hi select the layer range; hi < 0 means "to the last layer". The full range is the production graph held in
 // `decode`; any other range is a split-mode graph held in `range_graphs`.
-// Raw-SWA device window: set this token's inputs and, when decode does not
+// Device attention state: set this token's inputs and, when decode does not
 // continue from the previous decoded position (new prompt, prefill in
-// between), upload the engine's host window. Called before each compute.
+// between), upload the engine's host state (windows, compressed keys,
+// indexer keys, pending compressor rows). Called before each compute.
 void raw_swa_before_compute(DecodeGraph &g, int pos) {
-  if (g.raw_k.empty()) return;
+  if (g.raw_k.empty() && g.comp_kall.empty()) return;
   auto &e = *g.engine;
   const int W = g.raw_window, qh = g.qk_nope + g.qk_rope;
+  const int ikd = e.model_file.architecture_config.dsv4_indexer_key_length;
   *static_cast<int32_t *>(g.raw_pos->data) = pos;
   *static_cast<int64_t *>(g.raw_slot->data) = pos % W;
   auto *mask = static_cast<ggml_fp16_t *>(g.raw_mask->data);
-  const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f), ninf = ggml_fp32_to_fp16(-INFINITY);
+  auto *maskf = g.win_mask_f32 ? static_cast<float *>(g.win_mask_f32->data) : nullptr;
   for (int slot = 0; slot < W; ++slot) {
     // Slot holds absolute position p with p % W == slot and p <= pos; it is
     // visible when that p is within the window (always once pos >= W - 1).
     const int back = ((pos % W) - slot + W) % W;
-    mask[slot] = back <= pos ? zero : ninf;
+    const bool vis = back <= pos;
+    mask[slot] = ggml_fp32_to_fp16(vis ? 0.0f : -INFINITY);
+    if (maskf) maskf[slot] = vis ? 0.0f : -INFINITY;
+  }
+  for (auto &[ks, cs] : g.comp_src) {
+    const int r = cs.ratio, block = pos / r;
+    const bool complete = (pos + 1) % r == 0;
+    *static_cast<int64_t *>(cs.commit_row->data) = complete && block < cs.cap ? block : cs.cap;
+    *static_cast<int64_t *>(cs.pend_slot->data) = pos % r;
+    *static_cast<int32_t *>(cs.commit_pos->data) = pos + 1 - r;
+    const int visible = std::min(dsv4_completed_compressed_blocks(pos, r), cs.cap);
+    auto *vm = static_cast<float *>(cs.vis_mask->data);
+    for (int b = 0; b <= cs.cap; ++b) vm[b] = b < visible ? 0.0f : -INFINITY;
   }
   if (g.raw_last_pos + 1 == pos) return;
   for (auto &[layer, t] : g.raw_k) {
     ggml_fp32_to_fp16_row(e.KVc[layer], g.raw_stage.data(), (int64_t)W * qh);
-    ggml_backend_tensor_set(t, g.raw_stage.data(), 0, ggml_nbytes(t));
+    ggml_backend_tensor_set(t, g.raw_stage.data(), 0, (size_t)W * qh * sizeof(ggml_fp16_t));
+  }
+  for (auto &[layer, t] : g.comp_kall) {
+    ggml_fp32_to_fp16_row(e.KVc[layer], g.raw_stage.data(), (int64_t)W * qh);
+    ggml_backend_tensor_set(t, g.raw_stage.data(), 0, (size_t)W * qh * sizeof(ggml_fp16_t));
+  }
+  for (auto &[ks, cs] : g.comp_src) {
+    const auto &st = e.dsv41_compressed[(size_t)ks];
+    ggml_fp32_to_fp16_row(st.keys.data(), g.raw_stage.data(), (int64_t)cs.cap * qh);
+    ggml_backend_tensor_set(cs.keys, g.raw_stage.data(), 0, (size_t)cs.cap * qh * sizeof(ggml_fp16_t));
+    ggml_backend_tensor_set(cs.ikeys, st.indexer_keys.data(), 0, (size_t)cs.cap * ikd * sizeof(float));
+    if (cs.pend_kv) {
+      ggml_backend_tensor_set(cs.pend_kv, st.pending_kv.data(), 0, (size_t)cs.ratio * qh * sizeof(float));
+      ggml_backend_tensor_set(cs.pend_score, st.pending_score.data(), 0, (size_t)cs.ratio * qh * sizeof(float));
+    }
   }
 }
-// After compute: return this token's window row to the engine's host window
-// so a following prefill sees it, and remember the position.
+// After compute: return this token's rows to the engine's host state so a
+// following prefill sees them, and remember the position.
 void raw_swa_after_compute(DecodeGraph &g, int pos) {
-  if (g.raw_k.empty()) return;
+  if (g.raw_k.empty() && g.comp_kall.empty()) return;
   auto &e = *g.engine;
   const int W = g.raw_window, qh = g.qk_nope + g.qk_rope, slot = pos % W;
-  for (auto &[layer, t] : g.raw_k) {
-    ggml_backend_tensor_get(t, g.raw_stage.data(), (size_t)slot * qh * sizeof(ggml_fp16_t),
+  const int ikd = e.model_file.architecture_config.dsv4_indexer_key_length;
+  auto row_back = [&](ggml_tensor *t, int row, float *dst) {
+    ggml_backend_tensor_get(t, g.raw_stage.data(), (size_t)row * qh * sizeof(ggml_fp16_t),
                             (size_t)qh * sizeof(ggml_fp16_t));
-    ggml_fp16_to_fp32_row(g.raw_stage.data(), e.KVc[layer] + (size_t)slot * qh, qh);
+    ggml_fp16_to_fp32_row(g.raw_stage.data(), dst, qh);
+  };
+  for (auto &[layer, t] : g.raw_k) row_back(t, slot, e.KVc[layer] + (size_t)slot * qh);
+  for (auto &[layer, t] : g.comp_kall) row_back(t, slot, e.KVc[layer] + (size_t)slot * qh);
+  for (auto &[ks, cs] : g.comp_src) {
+    auto &st = e.dsv41_compressed[(size_t)ks];
+    const int r = cs.ratio, block = pos / r, ps = pos % r;
+    if ((pos + 1) % r == 0 && block < cs.cap) {
+      row_back(cs.keys, block, st.keys.data() + (size_t)block * qh);
+      ggml_backend_tensor_get(cs.ikeys, st.indexer_keys.data() + (size_t)block * ikd,
+                              (size_t)block * ikd * sizeof(float), (size_t)ikd * sizeof(float));
+    }
+    if (cs.pend_kv) {
+      ggml_backend_tensor_get(cs.pend_kv, st.pending_kv.data() + (size_t)ps * qh,
+                              (size_t)ps * qh * sizeof(float), (size_t)qh * sizeof(float));
+      ggml_backend_tensor_get(cs.pend_score, st.pending_score.data() + (size_t)ps * qh,
+                              (size_t)ps * qh * sizeof(float), (size_t)qh * sizeof(float));
+      st.pending_count = std::max(st.pending_count, ps + 1);
+    }
   }
   g.raw_last_pos = pos;
 }
