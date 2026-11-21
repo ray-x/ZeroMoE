@@ -402,9 +402,17 @@ struct ExpertLocation {
     // expert resists eviction even after a burst of newer accesses touches
     // other slots (plain LRU would evict a hot-but-not-most-recent expert).
     uint64_t eviction_score() const {
-        return last_used_clock + (uint64_t)hit_count * FREQ_BONUS_TICKS;
+        return last_used_clock + (uint64_t)hit_count * freq_bonus_ticks();
     }
     static constexpr uint64_t FREQ_BONUS_TICKS = 64;
+    // TEMPORARY A/B: ZEROMOE_EVICT_FREQ_BONUS overrides the per-hit bonus (cyclic long-session access patterns).
+    static uint64_t freq_bonus_ticks() {
+        static const uint64_t v = [] {
+            const char *e = std::getenv("ZEROMOE_EVICT_FREQ_BONUS");
+            return e && e[0] ? (uint64_t)std::strtoull(e, nullptr, 10) : FREQ_BONUS_TICKS;
+        }();
+        return v;
+    }
 
     // 2026-08-26 (user-requested): a speculative pilot fill (pilot_
     // speculative_fill=true) that has NEVER yet been confirmed by a real
