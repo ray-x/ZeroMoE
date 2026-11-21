@@ -1703,6 +1703,24 @@ void upload_attention_state(DecodeGraph &g) {
       ggml_backend_tensor_set(cs.pend_kv, st.pending_kv.data(), 0, (size_t)cs.ratio * qh * sizeof(float));
       ggml_backend_tensor_set(cs.pend_score, st.pending_score.data(), 0, (size_t)cs.ratio * qh * sizeof(float));
     }
+    if (std::getenv("ZEROMOE_NET_HASH_DIAG")) {  // TEMPORARY determinism diagnostic
+      auto fnv = [](const void *p, size_t n) { uint64_t h = 1469598103934665603ull; auto *b = static_cast<const unsigned char *>(p);
+        for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; } return h; };
+      LOG_INFO("[DSV41-HASH-STATE] S=%d src=%d ratio=%d cap=%d keys=%016llx ikeys=%016llx pkv=%016llx psc=%016llx pcount=%d\n",
+               g.S, (int)ks, cs.ratio, cs.cap, (unsigned long long)fnv(st.keys.data(), (size_t)cs.cap * qh * sizeof(float)),
+               (unsigned long long)fnv(st.indexer_keys.data(), (size_t)cs.cap * ikd * sizeof(float)),
+               (unsigned long long)(cs.pend_kv ? fnv(st.pending_kv.data(), (size_t)cs.ratio * qh * sizeof(float)) : 0),
+               (unsigned long long)(cs.pend_kv ? fnv(st.pending_score.data(), (size_t)cs.ratio * qh * sizeof(float)) : 0),
+               st.pending_count);
+    }
+  }
+  if (std::getenv("ZEROMOE_NET_HASH_DIAG")) {
+    auto fnv = [](const void *p, size_t n) { uint64_t h = 1469598103934665603ull; auto *b = static_cast<const unsigned char *>(p);
+      for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; } return h; };
+    for (auto &[layer, t] : g.raw_k)
+      LOG_INFO("[DSV41-HASH-STATE] S=%d raw layer=%d kv=%016llx\n", g.S, layer, (unsigned long long)fnv(e.KVc[layer], (size_t)W * qh * sizeof(float)));
+    for (auto &[layer, t] : g.comp_kall)
+      LOG_INFO("[DSV41-HASH-STATE] S=%d kall layer=%d kv=%016llx\n", g.S, layer, (unsigned long long)fnv(e.KVc[layer], (size_t)W * qh * sizeof(float)));
   }
   claim_attention_state(g);
 }
