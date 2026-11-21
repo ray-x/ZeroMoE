@@ -1649,7 +1649,7 @@ bool d2d_prefix(ggml_tensor *dst, const ggml_tensor *src, size_t bytes) {
 // device tensors (window ring, compressed keys, indexer keys, pending rows) instead of re-uploading the host state.
 bool transfer_attention_state(DecodeGraph &g, int pos) {
   if (g_attention_state_owner.size() < (size_t)g.layer_hi) return false;
-  DecodeGraph *src = g_attention_state_owner[(size_t)g.layer_lo];
+  const DecodeGraph *src = g_attention_state_owner[(size_t)g.layer_lo];
   if (!src || src == &g || src->layer_lo != g.layer_lo || src->layer_hi != g.layer_hi || src->device != g.device ||
       device_state_end(*src) != pos)
     return false;
