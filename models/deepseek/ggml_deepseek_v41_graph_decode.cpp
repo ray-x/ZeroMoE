@@ -1634,6 +1634,54 @@ void claim_attention_state(const DecodeGraph &g) {
 
 // Upload the engine's host attention state (windows, compressed keys, indexer
 // keys, pending compressor rows) into this graph's device copy.
+// Device attention state of `g` holds positions < this.
+int device_state_end(const DecodeGraph &g) { return g.S == 1 ? g.raw_last_pos + 1 : g.state_pos; }
+void set_device_state_end(DecodeGraph &g, int end) {
+  if (g.S == 1) g.raw_last_pos = end - 1;
+  else g.state_pos = end;
+}
+// Copy the first `bytes` of src's device data into dst's (same GPU). false if either is missing.
+bool d2d_prefix(ggml_tensor *dst, const ggml_tensor *src, size_t bytes) {
+  if (!dst || !src || !dst->data || !src->data || ggml_nbytes(dst) < bytes || ggml_nbytes(src) < bytes) return false;
+  return cudaMemcpy(dst->data, src->data, bytes, cudaMemcpyDeviceToDevice) == cudaSuccess;
+}
+// When another decode graph of the same layer range owns the device state and is current at `pos`, copy its
+// device tensors (window ring, compressed keys, indexer keys, pending rows) instead of re-uploading the host state.
+bool transfer_attention_state(DecodeGraph &g, int pos) {
+  if (g_attention_state_owner.size() < (size_t)g.layer_hi) return false;
+  DecodeGraph *src = g_attention_state_owner[(size_t)g.layer_lo];
+  if (!src || src == &g || src->layer_lo != g.layer_lo || src->layer_hi != g.layer_hi || src->device != g.device ||
+      device_state_end(*src) != pos)
+    return false;
+  for (int l = g.layer_lo; l < g.layer_hi; ++l)
+    if (g_attention_state_owner[(size_t)l] != src) return false;
+  const int W = g.raw_window, qh = g.qk_nope + g.qk_rope;
+  const int ikd = g.engine->model_file.architecture_config.dsv4_indexer_key_length;
+  if (src->raw_window != W) return false;
+  const size_t ring = (size_t)W * qh * sizeof(ggml_fp16_t);
+  for (auto &[layer, t] : g.raw_k) {
+    auto it = src->raw_k.find(layer);
+    if (it == src->raw_k.end() || !d2d_prefix(t, it->second, ring)) return false;
+  }
+  for (auto &[layer, t] : g.comp_kall) {
+    auto it = src->comp_kall.find(layer);
+    if (it == src->comp_kall.end() || !d2d_prefix(t, it->second, ring)) return false;
+  }
+  for (auto &[ks, cs] : g.comp_src) {
+    auto it = src->comp_src.find(ks);
+    if (it == src->comp_src.end() || it->second.cap != cs.cap) return false;
+    const auto &sc = it->second;
+    if (!d2d_prefix(cs.keys, sc.keys, (size_t)cs.cap * qh * sizeof(ggml_fp16_t)) ||
+        !d2d_prefix(cs.ikeys, sc.ikeys, (size_t)cs.cap * ikd * sizeof(float)))
+      return false;
+    if (cs.pend_kv && (!d2d_prefix(cs.pend_kv, sc.pend_kv, (size_t)cs.ratio * qh * sizeof(float)) ||
+                       !d2d_prefix(cs.pend_score, sc.pend_score, (size_t)cs.ratio * qh * sizeof(float))))
+      return false;
+  }
+  set_device_state_end(g, pos);
+  claim_attention_state(g);
+  return true;
+}
 void upload_attention_state(DecodeGraph &g) {
   auto &e = *g.engine;
   const int W = g.raw_window, qh = g.qk_nope + g.qk_rope;
@@ -1687,6 +1735,7 @@ void raw_swa_before_compute(DecodeGraph &g, int pos) {
     for (int b = 0; b <= cs.cap; ++b) vm[b] = b < visible ? 0.0f : -INFINITY;
   }
   if (g.raw_last_pos + 1 == pos && owns_attention_state(g)) return;
+  if (transfer_attention_state(g, pos)) return;
   upload_attention_state(g);
 }
 // After compute: return this token's rows to the engine's host state so a
@@ -1780,7 +1829,8 @@ void verify_before_compute(DecodeGraph &g, int pos) {
       }
     }
   }
-  if (g.state_pos != pos || !owns_attention_state(g)) upload_attention_state(g);
+  if (g.state_pos != pos || !owns_attention_state(g))
+    if (!transfer_attention_state(g, pos)) upload_attention_state(g);
 }
 
 // Keep the first `accepted` tokens of the last pass: return their staged rows
