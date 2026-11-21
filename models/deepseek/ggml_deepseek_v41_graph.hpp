@@ -68,6 +68,10 @@ bool deepseek_v41_verify_prepare(StreamingEngine &engine, int lo, int hi, int S)
 bool deepseek_v41_verify_run(StreamingEngine &engine, int lo, int hi, int pos, int S, const int *token_ids,
                              const DsvRangeIO &io, double *compute_ms = nullptr);
 bool deepseek_v41_verify_commit(StreamingEngine &engine, int lo, int hi, int S, int accepted);
+// Speculative one-token decode: forget a decoded position `pos` (and later) of the one-token decode graphs, so the
+// next step at `pos` continues from the device state of pos - 1 instead of re-uploading it. The rows a step writes are
+// indexed by position and rewritten by the redo; the caller restores the Engram token history it saved.
+bool deepseek_v41_decode_rewind(StreamingEngine &engine, int pos);
 int deepseek_v41_full_graph_device_expert_layers();
 bool deepseek_v41_rebalance_prefill_dynamic_cache(
     StreamingEngine &engine, RAMSafetyManager &ram,

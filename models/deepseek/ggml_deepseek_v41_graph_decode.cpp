@@ -2227,6 +2227,15 @@ bool deepseek_v41_verify_run(StreamingEngine &e, int lo, int hi, int pos, int S,
   return true;
 }
 
+bool deepseek_v41_decode_rewind(StreamingEngine &e, int pos) {
+  bool any = false;
+  auto rewind = [&](DecodeGraph *g) {
+    if (g && g->engine == &e && g->S == 1 && g->raw_last_pos >= pos) { g->raw_last_pos = pos - 1; any = true; }
+  };
+  rewind(decode.get());
+  for (auto &gp : range_graphs) rewind(gp.get());
+  return any;
+}
 bool deepseek_v41_verify_commit(StreamingEngine &e, int lo, int hi, int S, int accepted) {
   if (hi < 0) hi = e.model_file.architecture_config.n_layers;
   DecodeGraph *gp = find_verify_graph(&e, lo, hi, S);
@@ -2397,4 +2406,5 @@ bool deepseek_v41_verify_run(StreamingEngine &, int, int, int, int, const int *,
   return false;
 }
 bool deepseek_v41_verify_commit(StreamingEngine &, int, int, int, int) { return false; }
+bool deepseek_v41_decode_rewind(StreamingEngine &, int) { return false; }
 #endif

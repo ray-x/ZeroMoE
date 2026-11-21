@@ -683,6 +683,110 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
     std::vector<int> drafts;
     std::vector<float> conf;
     if (!parse(last_out, 1, static_cast<size_t>(HC) * sizeof(float), acc, drafts, conf)) return std::unexpected("net master: the worker returned no DSpark draft (ZEROMOE_DSPARK_DRAFT unset?)");
+    if (const char *pp = std::getenv("ZEROMOE_DSPARK_PIPE"); pp && pp[0] == '1') {
+      // Pipelined one-token decode. While the worker computes position p, this host runs its layers for the
+      // draft's guess of the token at p + 1. When the worker's token equals the guess, that boundary goes out at
+      // once (this host's range overlaps the worker's); otherwise the Engram history and the one-token graph's
+      // device state are rewound and position p + 1 is computed again with the real token. The worker only ever
+      // sees real tokens; every token is the worker's argmax, as in a plain decode.
+      if (!mdraft) return std::unexpected("net master: ZEROMOE_DSPARK_PIPE needs ZEROMOE_DSPARK_MASTER_DRAFT");
+      const size_t prow = static_cast<size_t>(D) * HC;
+      std::vector<float> phid(static_cast<size_t>(D)), bnd_cur(prow), car_cur(HC), bnd_spec(prow), car_spec(HC);
+      auto a_pass = [&](int tok, int p, std::vector<float> &bnd, std::vector<float> &car) -> std::expected<void, std::string> {
+        embed_token(engine, tok, D, phid.data());
+        hc_expand_embedding(engine, phid.data(), 1, D);
+        layers_forward_gguf(engine, ram_mgr, prefetcher, phid.data(), 1, p, &tok);
+        engine.full_graph_output_ready = false;
+        engine.qwen4exp_full_graph_output_ready = false;
+        if (!engine.qwen4exp_full_graph_failure.empty()) return std::unexpected("graph failed: " + engine.qwen4exp_full_graph_failure);
+        if (engine.hc_stream_elems() < prow || engine.hc_pending_pre_mix.size() < static_cast<size_t>(HC))
+          return std::unexpected("no boundary streams were produced");
+        std::memcpy(bnd.data(), engine.hc_stream_data(), prow * sizeof(float));
+        std::memcpy(car.data(), engine.hc_pending_pre_mix.data(), static_cast<size_t>(HC) * sizeof(float));
+        return {};
+      };
+      int ppos = n, cur = generated.back(), guess = drafts.empty() ? -1 : drafts[0];
+      bool cur_ready = false, have_guess = true;
+      ResultPayload prev;
+      long hits = 0, misses = 0, steps = 0, w_steps = 0;
+      double w_ms = 0, w_redo = 0, w_spec = 0, w_wait = 0;
+      const auto t_dec = Clock::now();
+      std::string why;
+      while (static_cast<int>(generated.size()) < live + 1) {
+        const auto t_step = Clock::now();
+        double redo_ms = 0, spec_ms = 0, wait_ms = 0;
+        if (!cur_ready) {
+          const auto t0 = Clock::now();
+          if (auto r = a_pass(cur, ppos, bnd_cur, car_cur); !r) return std::unexpected("net master: pipe pass: " + r.error());
+          redo_ms = ms_since(t0);
+        }
+        const std::int32_t t32 = cur;
+        keep_gpus_warm();
+        if (ms.submit(false, &t32, 1, bnd_cur.data(), prow * sizeof(float), car_cur.data(),
+                      static_cast<size_t>(HC) * sizeof(float), &why) != Status::Ok)
+          return std::unexpected("net master: pipe submit: " + why);
+        const auto t_spec = Clock::now();
+        if (!have_guess) {
+          if (!parse(prev, 1, static_cast<size_t>(HC) * sizeof(float), acc, drafts, conf))
+            return std::unexpected("net master: bad DSpark result (pipe)");
+          guess = drafts[0];
+        }
+        const bool spec = static_cast<int>(generated.size()) + 1 < live + 1 && guess >= 0;
+        const auto engram_hist = engine.dsv41_engram_tok_hist;
+        const auto engram_next = engine.dsv41_engram_next_pos;
+        if (spec)
+          if (auto r = a_pass(guess, ppos + 1, bnd_spec, car_spec); !r) return std::unexpected("net master: pipe spec pass: " + r.error());
+        spec_ms = ms_since(t_spec);
+        const auto t_wait = Clock::now();
+        if (ms.collect(prev, &why) != Status::Ok) return std::unexpected("net master: pipe collect: " + why);
+        wait_ms = ms_since(t_wait);
+        if (prev.ids.empty()) return std::unexpected("net master: empty result");
+        const int x = prev.ids[0];
+        generated.push_back(x);
+        if (spec && x == guess) {
+          ++hits;
+          std::swap(bnd_cur, bnd_spec);
+          std::swap(car_cur, car_spec);
+          cur_ready = true;
+        } else {
+          if (spec) {
+            ++misses;
+            engine.dsv41_engram_tok_hist = engram_hist;
+            engine.dsv41_engram_next_pos = engram_next;
+            deepseek_v41_decode_rewind(engine, ppos + 1);
+          }
+          cur_ready = false;
+        }
+        ++ppos;
+        cur = x;
+        have_guess = false;
+        const double step_ms = ms_since(t_step);
+        LOG_INFO("[NET-DSPARK-PIPE] step=%ld pos=%d hit=%d redo_ms=%.3f spec_ms=%.3f wait_ms=%.3f step_ms=%.3f\n", steps,
+                 ppos - 1, spec && x == guess ? 1 : 0, redo_ms, spec_ms, wait_ms, step_ms);
+        if (steps >= 8) { w_ms += step_ms; w_redo += redo_ms; w_spec += spec_ms; w_wait += wait_ms; ++w_steps; }
+        ++steps;
+      }
+      const double dec_wall = ms_since(t_dec);
+      ms.end(&reason);
+      generated.resize(static_cast<size_t>(live) + 1);
+      const double ws = std::max<long>(1, w_steps);
+      LOG_INFO("[NET-DSPARK-PIPE-SUMMARY] split %d: %d tokens, guesses %ld hit / %ld miss (%.1f%%); warm per token: "
+               "redo %.2f + submit-to-collect (draft + spec %.2f, wait %.2f) = %.2f ms -> %.2f tok/s; decode wall %.1f ms "
+               "(%.2f tok/s incl. warm-up)\n",
+               hi, live, hits, misses, hits + misses ? 100.0 * hits / (hits + misses) : 0.0, w_redo / ws, w_spec / ws,
+               w_wait / ws, w_ms / ws, w_ms > 0 ? 1000.0 * w_steps / w_ms : 0.0, dec_wall,
+               dec_wall > 0 ? 1000.0 * live / dec_wall : 0.0);
+      if (m_calls)
+        LOG_INFO("[NET-MASTER-DSPARK] %ld draft passes: draft %.3f ms/pass, inject %.3f ms/pass\n", m_calls,
+                 m_draft_ms / m_calls, m_inject_ms / m_calls);
+      if (!config.cluster_boundary_out.empty()) {
+        std::error_code ec;
+        fs::create_directories(config.cluster_boundary_out, ec);
+        std::ofstream g(fs::path(config.cluster_boundary_out) / "generated.txt");
+        for (int t : generated) g << t << "\n";
+      }
+      return {};
+    }
     int pos = n, anchor = generated.back(), passes = 0, plain_steps = 0, mismatch = 0;
     unsigned prepared = 0;
     for (int S = 2; S <= kmax + 1; ++S) {  // build every verify graph before timing starts
