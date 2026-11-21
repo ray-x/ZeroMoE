@@ -18,12 +18,23 @@ __device__ __forceinline__ int ld_volatile(const int *p) { return *reinterpret_c
 
 __global__ void dsv41_route_map_kernel(const int32_t *ids, const float *weights, int n_routes, int topk, int layer,
                                        int n_experts, const int32_t *fwd, const Dsv41RouteTags tags, int n_pools,
-                                       Dsv41MissRing *ring, int32_t *seq_counter, float *out, int width) {
+                                       Dsv41MissRing *ring, int32_t *seq_counter, Dsv41UseLog *use_log,
+                                       unsigned long long *use_counter, float *out, int width) {
   __shared__ int miss_n;
   __shared__ int need_retry;
+  __shared__ unsigned long long use_base;
   const int t = threadIdx.x;
-  if (t == 0) { miss_n = 0; need_retry = 0; }
+  if (t == 0) {
+    miss_n = 0;
+    need_retry = 0;
+    use_base = atomicAdd(use_counter, (unsigned long long)n_routes);
+  }
   __syncthreads();
+  if (t < n_routes)
+    use_log->keys[(use_base + t) & (DSV41_USE_LOG_SIZE - 1)] = layer * n_experts + ids[t];
+  __threadfence_system();
+  __syncthreads();
+  if (t == 0) *reinterpret_cast<volatile long long *>(&use_log->head) = (long long)(use_base + n_routes);
   int pool = -1, slot = -1, expert = -1;
   if (t < n_routes) {
     expert = ids[t];
@@ -81,10 +92,11 @@ __global__ void dsv41_route_map_kernel(const int32_t *ids, const float *weights,
 
 extern "C" bool dsv41_route_map_launch(const int32_t *ids, const float *weights, int n_routes, int topk, int layer,
                                        int n_experts, const int32_t *fwd, Dsv41RouteTags tags, int n_pools,
-                                       Dsv41MissRing *ring_device, int32_t *seq_counter, float *out, int width,
-                                       void *stream) {
+                                       Dsv41MissRing *ring_device, int32_t *seq_counter, Dsv41UseLog *use_log_device,
+                                       unsigned long long *use_counter, float *out, int width, void *stream) {
   if (n_routes <= 0 || n_routes > DSV41_MISS_RING_MAX || n_pools <= 0 || n_pools > DSV41_ROUTE_MAX_POOLS) return false;
   dsv41_route_map_kernel<<<1, DSV41_MISS_RING_MAX, 0, static_cast<cudaStream_t>(stream)>>>(
-      ids, weights, n_routes, topk, layer, n_experts, fwd, tags, n_pools, ring_device, seq_counter, out, width);
+      ids, weights, n_routes, topk, layer, n_experts, fwd, tags, n_pools, ring_device, seq_counter, use_log_device,
+      use_counter, out, width);
   return cudaGetLastError() == cudaSuccess;
 }

@@ -1895,6 +1895,9 @@ struct V41DeviceRoutes {
   std::vector<std::vector<int>> layer_pools; // per layer: registry ids in the site's pool order
   Dsv41MissRing *ring = nullptr, *ring_dev = nullptr;
   int32_t *d_seq = nullptr;
+  Dsv41UseLog *use_log = nullptr, *use_log_dev = nullptr;
+  unsigned long long *d_use = nullptr;
+  int64_t use_tail = 0;
   std::atomic<bool> dirty{true};
   std::atomic<bool> stop{false};
   std::thread server;
@@ -1931,8 +1934,15 @@ bool v41_dr_register_site(FullGraph &g, V41CacheMoeSite &site) {
               cudaMemcpy(d.d_fwd, d.h_fwd.data(), nf * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess &&
               cudaHostAlloc(reinterpret_cast<void **>(&d.ring), sizeof(Dsv41MissRing), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
               cudaHostGetDevicePointer(reinterpret_cast<void **>(&d.ring_dev), d.ring, 0) == cudaSuccess &&
-              cudaMalloc(&d.d_seq, sizeof(int32_t)) == cudaSuccess && cudaMemset(d.d_seq, 0, sizeof(int32_t)) == cudaSuccess;
-    if (ok) std::memset(d.ring, 0, sizeof(Dsv41MissRing));
+              cudaMalloc(&d.d_seq, sizeof(int32_t)) == cudaSuccess && cudaMemset(d.d_seq, 0, sizeof(int32_t)) == cudaSuccess &&
+              cudaHostAlloc(reinterpret_cast<void **>(&d.use_log), sizeof(Dsv41UseLog), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+              cudaHostGetDevicePointer(reinterpret_cast<void **>(&d.use_log_dev), d.use_log, 0) == cudaSuccess &&
+              cudaMalloc(&d.d_use, sizeof(unsigned long long)) == cudaSuccess &&
+              cudaMemset(d.d_use, 0, sizeof(unsigned long long)) == cudaSuccess;
+    if (ok) {
+      std::memset(d.ring, 0, sizeof(Dsv41MissRing));
+      d.use_log->head = 0;
+    }
     cudaSetDevice(prev);
     if (!ok) { LOG_ERROR("[DSV41-DEVICE-ROUTES] allocation failed\n"); d.engine = nullptr; return false; }
     d.layer_pools.assign((size_t)d.n_layers, {});
@@ -1999,9 +2009,23 @@ void v41_dr_rebuild(GpuTopology *topo) {
   cudaSetDevice(prev);
 }
 
+// Refresh the topology's LRU recency for every route the kernel logged (device hits never call find_expert).
+void v41_dr_drain_uses(GpuTopology *topo) {
+  auto &d = g_v41_dr;
+  const int64_t head = d.use_log->head;
+  if (head == d.use_tail) return;
+  std::atomic_thread_fence(std::memory_order_acquire);
+  if (head - d.use_tail > DSV41_USE_LOG_SIZE) d.use_tail = head - DSV41_USE_LOG_SIZE;  // overrun: keep the newest
+  for (; d.use_tail < head; ++d.use_tail) {
+    const int32_t key = d.use_log->keys[d.use_tail & (DSV41_USE_LOG_SIZE - 1)];
+    topo->find_expert(key / d.n_experts, key % d.n_experts);
+  }
+}
+
 // Serve one request: hold the layer's resident experts, upload the misses, rewrite both tables.
 void v41_dr_serve(RAMSafetyManager *ram, GpuTopology *topo) {
   auto &d = g_v41_dr;
+  v41_dr_drain_uses(topo);  // recency of this pass's hits must count before any victim is chosen
   auto &e = *d.engine;
   const auto t0 = std::chrono::steady_clock::now();
   for (auto &h : d.holds) h.topo->release_hold(h.layer, h.expert, h.ptr, false);
@@ -2085,6 +2109,10 @@ void v41_dr_server_loop(RAMSafetyManager *ram, GpuTopology *topo) {
   while (!d.stop.load(std::memory_order_relaxed)) {
     const int32_t seq = d.ring->seq;
     if (seq == last) {
+      if (d.use_log->head != d.use_tail) {
+        std::lock_guard<std::mutex> lock(d.mu);
+        v41_dr_drain_uses(topo);
+      }
 #if defined(__x86_64__)
       __builtin_ia32_pause();
 #endif
@@ -2137,7 +2165,8 @@ bool v41_route_map_enqueue(const ggml_tensor *node, void *stream, void *user) {
   return dsv41_route_map_launch(static_cast<const int32_t *>(node->src[2]->data),
                                 static_cast<const float *>(node->src[3]->data), g.S * c.topk, c.topk, site.layer,
                                 c.n_experts, g_v41_dr.d_fwd, site.route_tags, (int)site.pools.size(),
-                                g_v41_dr.ring_dev, g_v41_dr.d_seq, static_cast<float *>(node->data), width, stream);
+                                g_v41_dr.ring_dev, g_v41_dr.d_seq, g_v41_dr.use_log_dev, g_v41_dr.d_use,
+                                static_cast<float *>(node->data), width, stream);
 }
 
 // The decode router runs on the GPU unless something needs the host router:
