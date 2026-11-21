@@ -183,6 +183,13 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
   // verify pass at once, feeds the committed positions' taps to the draft and drafts the next block. Every RESULT
   // then carries, in its carry bytes after the HC carry: accepted count, block_size drafts, block_size confidences.
   std::unique_ptr<zeromoe::dspark::Draft> draft;
+  // ZEROMOE_DSPARK_SEND_TAPS=1 (no worker draft): the master drafts. The worker still decides acceptance and commits,
+  // and appends the committed rows' DSpark taps to each RESULT: int32 accepted, int32 rows, int32 pos0,
+  // float taps[rows][n_taps][D].
+  const bool send_taps = dsv41 && std::getenv("ZEROMOE_DSPARK_SEND_TAPS") && std::getenv("ZEROMOE_DSPARK_SEND_TAPS")[0] == '1';
+  if (send_taps && !engine.has_dspark_model)
+    return std::unexpected("net worker: ZEROMOE_DSPARK_SEND_TAPS needs dspark_model_path (target taps) in the config");
+  const int n_taps = engine.has_dspark_model ? static_cast<int>(engine.dspark_config.target_layers.size()) : 0;
   int committed_end = -1;  // position after the last committed token (draft mode)
   double draft_ms_sum = 0.0, inject_ms_sum = 0.0;
   long draft_calls = 0;
@@ -235,12 +242,20 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
   };
   handler.on_rollback = [&](std::uint32_t pos, std::string &why) {
     if (!dsv41) { why = "rollback is only implemented for DeepSeek V4.1 verify passes"; return false; }
-    if (draft && pending_S == 0 && static_cast<int>(pos) == committed_end) return true;  // already committed
+    if ((draft || send_taps) && pending_S == 0 && static_cast<int>(pos) == committed_end) return true;  // already committed
     if (pending_S == 0 || static_cast<int>(pos) <= pending_pos || static_cast<int>(pos) > pending_pos + pending_S) {
       why = "rollback to " + std::to_string(pos) + " is outside the pending verify pass";
       return false;
     }
     return commit_pending(static_cast<int>(pos) - pending_pos, why);
+  };
+  auto taps_after = [&](const float *feat, int rows, int pos0, int accepted, ResultPayload &r) {
+    committed_end = pos0 + rows;
+    const size_t at = r.carry.size(), fbytes = static_cast<size_t>(rows) * n_taps * D * sizeof(float);
+    r.carry.resize(at + 12 + fbytes);
+    const std::int32_t hdr[3] = {accepted, rows, pos0};
+    std::memcpy(r.carry.data() + at, hdr, 12);
+    std::memcpy(r.carry.data() + at + 12, feat, fbytes);
   };
   std::vector<float> v_streams, v_carry, v_logits, v_hidden;
   auto verify_step = [&](const StepView &sv, ResultPayload &r, std::string &e) -> StepOutcome {
@@ -270,8 +285,8 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
     io.logits = v_logits.data();
     io.vocab = V;
     std::vector<float> v_feat;
-    if (draft) {
-      v_feat.resize(static_cast<size_t>(S) * draft->n_taps() * D);
+    if (draft || send_taps) {
+      v_feat.resize(static_cast<size_t>(S) * n_taps * D);
       io.dspark_features = v_feat.data();
     }
     double graph_ms = 0.0;
@@ -297,7 +312,12 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
       }
     }
     r.carry.clear();
-    if (draft) {
+    if (send_taps) {
+      int a = 1;
+      while (a < S && r.ids[static_cast<size_t>(a) - 1] == ids[static_cast<size_t>(a)]) ++a;
+      if (!commit_pending(a, e)) return StepOutcome::Failed;
+      taps_after(v_feat.data(), a, static_cast<int>(sv.pos_base), a, r);
+    } else if (draft) {
       int a = 1;
       while (a < S && r.ids[static_cast<size_t>(a) - 1] == ids[static_cast<size_t>(a)]) ++a;
       if (!commit_pending(a, e)) return StepOutcome::Failed;
@@ -393,7 +413,22 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
           : engine.hc_pending_pre_mix.data();
       std::memcpy(r.carry.data(), carry_out, r.carry.size());
     }
-    if (draft) {
+    if (send_taps) {
+      const int base = static_cast<int>(sv.pos_base);
+      if (is_prefill) {
+        if (engine.dspark_prefill_rows <= 0) { e = "prefill produced no DSpark taps"; return StepOutcome::Failed; }
+        for (int vs = 2; vs <= 6; ++vs)  // build every verify graph now, not mid-decode
+          if (!(prepared_mask & (1 << vs))) {
+            if (!deepseek_v41_verify_prepare(engine, lo, NL, vs)) { e = "verify graph build failed"; return StepOutcome::Failed; }
+            prepared_mask |= 1 << vs;
+          }
+        taps_after(engine.dspark_prefill_features.data(), engine.dspark_prefill_rows, engine.dspark_prefill_pos0, 1, r);
+        committed_end = base + S;
+      } else {
+        if (engine.dspark_features_pos != base) { e = "decode step produced no DSpark taps"; return StepOutcome::Failed; }
+        taps_after(engine.dspark_features.data(), 1, base, 1, r);
+      }
+    } else if (draft) {
       const int base = static_cast<int>(sv.pos_base);
       if (is_prefill) {
         if (engine.dspark_prefill_rows <= 0) { e = "prefill produced no DSpark taps"; return StepOutcome::Failed; }
@@ -544,8 +579,8 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
     if (out.ids.empty()) return std::unexpected("empty result");
     if (dsv41) {
       // A DSpark worker appends its draft block after the HC carry (see run_net_worker).
-      if (out.carry.size() != static_cast<size_t>(HC) * sizeof(float) &&
-          out.carry.size() != static_cast<size_t>(HC) * sizeof(float) + 4 * (1 + 2 * 5))
+      // A DSpark worker appends its draft block, or its taps, after the HC carry (see run_net_worker).
+      if (out.carry.size() < static_cast<size_t>(HC) * sizeof(float))
         return std::unexpected("worker returned an invalid HC carry");
       engine.hc_pending_pre_mix.resize(HC);
       std::memcpy(engine.hc_pending_pre_mix.data(), out.carry.data(), static_cast<size_t>(HC) * sizeof(float));
@@ -583,7 +618,44 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
     const char *dm = std::getenv("ZEROMOE_DSPARK_DRAFT_MS");
     const double cost_draft = dm && dm[0] ? std::atof(dm) : 6.0;
     constexpr int B = 5;
-    auto parse = [&](const ResultPayload &o, int rows, int &acc, std::vector<int> &dr, std::vector<float> &cf) {
+    // ZEROMOE_DSPARK_MASTER_DRAFT=<draft.gguf> (+ ZEROMOE_DSPARK_TARGET shard, ZEROMOE_DSPARK_DEVICE): the draft runs
+    // on this host; the worker (ZEROMOE_DSPARK_SEND_TAPS=1) returns the committed rows' taps instead of drafts.
+    std::unique_ptr<zeromoe::dspark::Draft> mdraft;
+    double m_draft_ms = 0, m_inject_ms = 0;
+    long m_calls = 0;
+    if (const char *dp = std::getenv("ZEROMOE_DSPARK_MASTER_DRAFT"); dp && dp[0]) {
+      const char *tp = std::getenv("ZEROMOE_DSPARK_TARGET");
+      const char *dv = std::getenv("ZEROMOE_DSPARK_DEVICE");
+      std::string why;
+      mdraft = zeromoe::dspark::Draft::load(dp, tp ? tp : "", dv ? std::atoi(dv) : 1, why);
+      if (!mdraft) return std::unexpected("net master: DSpark draft: " + why);
+      LOG_INFO("[NET-MASTER-DSPARK] draft %s on CUDA%d (taps from the worker)\n", dp, dv ? std::atoi(dv) : 1);
+    }
+    // `prefix`: bytes of HC carry ahead of the DSpark block (plain/prefill steps carry the HC gate first).
+    auto parse = [&](const ResultPayload &o, int rows, size_t prefix, int &acc, std::vector<int> &dr,
+                     std::vector<float> &cf) {
+      if (mdraft) {
+        if (o.ids.size() != static_cast<size_t>(rows) || o.carry.size() < prefix + 12) return false;
+        std::int32_t hdr[3];
+        std::memcpy(hdr, o.carry.data() + prefix, 12);
+        const size_t row_floats = static_cast<size_t>(mdraft->n_taps()) * D;
+        if (hdr[0] < 1 || hdr[0] > rows || hdr[1] < 1 ||
+            o.carry.size() != prefix + 12 + static_cast<size_t>(hdr[1]) * row_floats * sizeof(float))
+          return false;
+        acc = hdr[0];
+        const float *feat = reinterpret_cast<const float *>(o.carry.data() + prefix + 12);
+        const auto t_i = Clock::now();
+        for (int t = 0; t < hdr[1]; ++t)
+          if (!mdraft->inject(feat + static_cast<size_t>(t) * row_floats, hdr[2] + t)) return false;
+        m_inject_ms += ms_since(t_i);
+        zeromoe::dspark::DraftResult res;
+        if (!mdraft->draft(o.ids[static_cast<size_t>(acc) - 1], hdr[2] + hdr[1], res)) return false;
+        m_draft_ms += res.ms;
+        ++m_calls;
+        dr = res.tokens;
+        cf = res.confidence;
+        return true;
+      }
       const size_t tail = 4 * (1 + 2 * B);
       if (o.ids.size() != static_cast<size_t>(rows) || o.carry.size() < tail) return false;
       const std::uint8_t *q = o.carry.data() + o.carry.size() - tail;
@@ -599,7 +671,7 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
     int acc = 0;
     std::vector<int> drafts;
     std::vector<float> conf;
-    if (!parse(last_out, 1, acc, drafts, conf)) return std::unexpected("net master: the worker returned no DSpark draft (ZEROMOE_DSPARK_DRAFT unset?)");
+    if (!parse(last_out, 1, static_cast<size_t>(HC) * sizeof(float), acc, drafts, conf)) return std::unexpected("net master: the worker returned no DSpark draft (ZEROMOE_DSPARK_DRAFT unset?)");
     int pos = n, anchor = generated.back(), passes = 0, plain_steps = 0, mismatch = 0;
     unsigned prepared = 0;
     for (int S = 2; S <= kmax + 1; ++S) {  // build every verify graph before timing starts
@@ -635,7 +707,7 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
       if (k == 0) {
         auto next = step(false, &anchor, 1, pos);
         if (!next) return std::unexpected("net master: dspark plain step: " + next.error());
-        if (!parse(last_out, 1, acc, drafts, conf)) return std::unexpected("net master: bad DSpark result (plain step)");
+        if (!parse(last_out, 1, static_cast<size_t>(HC) * sizeof(float), acc, drafts, conf)) return std::unexpected("net master: bad DSpark result (plain step)");
         preds = {*next};
         a_ms = last_compute_ms; rtt_ms = last_rtt_ms; b_ms = last_out.us_compute / 1000.0;
         ++plain_steps;
@@ -670,7 +742,7 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
                                   boundary.size() * sizeof(float), carry.data(), carry.size() * sizeof(float), out, &why);
         rtt_ms = ms_since(t_rtt);
         if (st != Status::Ok) return std::unexpected(std::string("net master: dspark verify step: ") + status_name(st) + " " + why);
-        if (!parse(out, S, acc, drafts, conf)) return std::unexpected("net master: bad DSpark result (verify)");
+        if (!parse(out, S, 0, acc, drafts, conf)) return std::unexpected("net master: bad DSpark result (verify)");
         b_ms = out.us_compute / 1000.0;
         preds.assign(out.ids.begin(), out.ids.begin() + S);
         a = 1;
@@ -710,6 +782,9 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
              passes - plain_steps > 0 ? static_cast<double>(verified) / (passes - plain_steps) : 1.0,
              w_a / wp, w_b / wp, (w_rtt - w_b) / wp, w_rb / wp, w_wall / wp,
              w_wall > 0 ? 1000.0 * w_tokens / w_wall : 0.0, dec_wall, dec_wall > 0 ? 1000.0 * live / dec_wall : 0.0, mismatch);
+    if (mdraft && m_calls)
+      LOG_INFO("[NET-MASTER-DSPARK] %ld draft passes: draft %.3f ms/pass, inject %.3f ms/pass\n", m_calls,
+               m_draft_ms / m_calls, m_inject_ms / m_calls);
     std::string h;
     for (size_t i = 1; i < acc_hist.size(); ++i) h += " " + std::to_string(acc_hist[i]);
     LOG_INFO("[NET-DSPARK-SUMMARY] accepted-per-pass histogram (1..%d):%s\n", B + 1, h.c_str());
