@@ -18,7 +18,7 @@
 #include <vector>
 
 int main(int argc, char **argv) {
-  std::string draft, target, dump, out;
+  std::string draft, target, dump, out, hist_out;
   int device = 0, gap_ms = 0;
   bool warm = false;
   for (int i = 1; i + 1 < argc; i += 2) {
@@ -30,6 +30,7 @@ int main(int argc, char **argv) {
     else if (k == "--out") out = argv[i + 1];
     else if (k == "--gap-ms") gap_ms = std::atoi(argv[i + 1]);  // idle time before each draft (decode-loop cadence)
     else if (k == "--warm") warm = std::atoi(argv[i + 1]) != 0;  // keep the GPU warm during the gap
+    else if (k == "--hist-out") hist_out = argv[i + 1];  // "stage expert count" lines (needs ZEROMOE_DSPARK_EXPERT_STATS=1)
     else { std::fprintf(stderr, "unknown option %s\n", k.c_str()); return 2; }
   }
   if (draft.empty() || target.empty() || dump.empty()) {
@@ -124,6 +125,12 @@ int main(int argc, char **argv) {
   stats(draft_ms, "draft pass (block, host embed + graph + readback)");
   stats(inject_ms, "inject (one position)");
   auto ehist = d->expert_histogram();
+  if (!hist_out.empty()) {
+    FILE *hf = std::fopen(hist_out.c_str(), "w");
+    for (size_t st = 0; hf && st < ehist.size(); ++st)
+      for (size_t e = 0; e < ehist[st].size(); ++e) std::fprintf(hf, "%zu %zu %ld\n", st, e, ehist[st][e]);
+    if (hf) std::fclose(hf);
+  }
   for (size_t st = 0; st < ehist.size(); ++st) {
     auto h = ehist[st];
     std::sort(h.begin(), h.end(), std::greater<long>());

@@ -135,6 +135,10 @@ struct Draft::Impl {
   std::vector<ggml_tensor *> d_tok, d_conf;
   std::vector<ggml_tensor *> d_route_ids;            // per stage [topk, T] I32 (expert usage stats)
   std::vector<std::vector<long>> route_hist;         // per stage [n_exp]
+  // ZEROMOE_DSPARK_RESIDENT_EXPERTS=<file of "stage expert" lines>: only those experts are kept on the device; a
+  // route to any other expert is dropped (id -1, skipped by the patched MUL_MAT_ID). Draft-only approximation.
+  std::vector<std::vector<int>> keep;                // per stage, empty = all
+  std::vector<ggml_tensor *> remap;                  // per stage F32 [1, n_exp]: new index or -1
   int device = 0;
   cudaStream_t warm_stream = nullptr;
 
@@ -237,6 +241,11 @@ struct Draft::Impl {
     ggml_set_output(ids);
     const_cast<Impl *>(this)->d_route_ids.push_back(ids);
     auto *wts = moe_routed::route_weights(c, spec, probs, ids);
+    if (il < (int)remap.size() && remap[(size_t)il]) {
+      auto *flat = ggml_reshape_1d(c, ggml_cont(c, ids), (int64_t)topk * T);
+      auto *mapped = ggml_get_rows(c, remap[(size_t)il], flat);                        // [1, topk * T]
+      ids = ggml_cast(c, ggml_reshape_2d(c, mapped, topk, T), GGML_TYPE_I32);
+    }
     moe_routed::ExpertWeights ew;
     ew.gate = W(p + "ffn_gate_exps.weight");
     ew.up = W(p + "ffn_up_exps.weight");
@@ -381,18 +390,49 @@ std::unique_ptr<Draft> Draft::load(const std::string &draft_path, const std::str
   m->be = ggml_backend_cuda_init(device);
   if (!m->be) { err = "CUDA backend init failed for device " + std::to_string(device); return nullptr; }
 
+  if (const char *kf = std::getenv("ZEROMOE_DSPARK_RESIDENT_EXPERTS"); kf && kf[0]) {
+    FILE *f = std::fopen(kf, "r");
+    if (!f) { err = std::string("cannot open ") + kf; return nullptr; }
+    m->keep.assign((size_t)m->n_layer, {});
+    int st = 0, ex = 0;
+    while (std::fscanf(f, "%d %d", &st, &ex) == 2)
+      if (st >= 0 && st < m->n_layer && ex >= 0 && ex < m->n_exp) m->keep[(size_t)st].push_back(ex);
+    std::fclose(f);
+    for (auto &k : m->keep) { std::sort(k.begin(), k.end()); k.erase(std::unique(k.begin(), k.end()), k.end()); }
+  }
   // Weights context: every draft tensor plus the target's output.weight, and the rings.
   const int64_t n_draft = gguf_get_n_tensors(df.g);
-  ggml_init_params ip = {(size_t)(n_draft + 8 + m->n_layer) * ggml_tensor_overhead(), nullptr, true};
+  ggml_init_params ip = {(size_t)(n_draft + 8 + 2 * m->n_layer) * ggml_tensor_overhead(), nullptr, true};
   m->wctx = ggml_init(ip);
   std::vector<std::pair<ggml_tensor *, std::pair<const GgufFile *, std::string>>> loads;
+  struct Slices { ggml_tensor *t; std::string name; std::vector<int> experts; };
+  std::vector<Slices> sliced;
   for (int64_t i = 0; i < n_draft; ++i) {
     const char *name = gguf_get_tensor_name(df.g, i);
     auto *src = df.tensor(name);
+    const std::string nm = name;
+    int stage = -1;
+    if (!m->keep.empty() && nm.rfind("blk.", 0) == 0 && nm.find("_exps.weight") != std::string::npos)
+      stage = std::atoi(nm.c_str() + 4);
+    if (stage >= 0 && stage < (int)m->keep.size() && !m->keep[(size_t)stage].empty()) {
+      auto *t = ggml_new_tensor_3d(m->wctx, src->type, src->ne[0], src->ne[1], (int64_t)m->keep[(size_t)stage].size());
+      ggml_set_name(t, name);
+      m->w[name] = t;
+      sliced.push_back({t, nm, m->keep[(size_t)stage]});
+      continue;
+    }
     auto *t = ggml_dup_tensor(m->wctx, src);
     ggml_set_name(t, name);
     m->w[name] = t;
     loads.push_back({t, {&df, name}});
+  }
+  if (!m->keep.empty()) {
+    m->remap.assign((size_t)m->n_layer, nullptr);
+    for (int il = 0; il < m->n_layer; ++il)
+      if (!m->keep[(size_t)il].empty()) {
+        m->remap[(size_t)il] = ggml_new_tensor_2d(m->wctx, GGML_TYPE_F32, 1, m->n_exp);
+        ggml_set_name(m->remap[(size_t)il], ("dspark_remap." + std::to_string(il)).c_str());
+      }
   }
   {
     auto *t = ggml_dup_tensor(m->wctx, lm);
@@ -410,6 +450,23 @@ std::unique_ptr<Draft> Draft::load(const std::string &draft_path, const std::str
   m->wbuf = ggml_backend_alloc_ctx_tensors(m->wctx, m->be);
   if (!m->wbuf) { err = "device allocation of the draft weights failed"; return nullptr; }
   std::vector<uint8_t> stage;
+  for (auto &sl : sliced) {  // resident subset: copy the kept experts' planes
+    const size_t plane = sl.t->nb[2], off = df.offset(sl.name);
+    stage.resize(plane);
+    for (size_t j = 0; j < sl.experts.size(); ++j) {
+      if (off == SIZE_MAX || !read_at(df.path, off + (size_t)sl.experts[j] * plane, stage.data(), plane)) {
+        err = "cannot read tensor " + sl.name;
+        return nullptr;
+      }
+      ggml_backend_tensor_set(sl.t, stage.data(), j * plane, plane);
+    }
+  }
+  for (size_t il = 0; il < m->remap.size(); ++il)
+    if (m->remap[il]) {
+      std::vector<float> r((size_t)m->n_exp, -1.0f);
+      for (size_t j = 0; j < m->keep[il].size(); ++j) r[(size_t)m->keep[il][j]] = (float)j;
+      ggml_backend_tensor_set(m->remap[il], r.data(), 0, r.size() * sizeof(float));
+    }
   for (auto &[t, src] : loads) {
     const size_t n = ggml_nbytes(t);
     stage.resize(n);
