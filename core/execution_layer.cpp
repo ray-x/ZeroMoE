@@ -1031,7 +1031,9 @@ void layers_forward_gguf(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
   }
   if (S == 1 && engine.family_ops.family == ModelFamily::DeepSeek_V41 &&
       deepseek_v41_full_graph_decode_enabled()) {
-    if (!g_layer_scratch.resize(1, D, c.n_experts, c.moe_inter, c.topk,
+    // Keep a larger scratch (multi-token verify passes share it); only grow.
+    if (g_layer_scratch.moe_out.size() < (size_t)D &&
+        !g_layer_scratch.resize(1, D, c.n_experts, c.moe_inter, c.topk,
                                 c.n_expert_shared, c.dense_inter))
       return;
     deepseek_v41_bind_graph_runtime(engine, ram_mgr, async_io_queue,

@@ -355,6 +355,11 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
       if (is_prefill) {
         if (engine.dspark_prefill_rows <= 0) { e = "prefill produced no DSpark taps"; return StepOutcome::Failed; }
         draft->reset();
+        for (int vs = 2; vs <= draft->block_size() + 1; ++vs)  // build every verify graph now, not mid-decode
+          if (!(prepared_mask & (1 << vs))) {
+            if (!deepseek_v41_verify_prepare(engine, lo, NL, vs)) { e = "verify graph build failed"; return StepOutcome::Failed; }
+            prepared_mask |= 1 << vs;
+          }
         if (!dspark_after(engine.dspark_prefill_features.data(), engine.dspark_prefill_rows, engine.dspark_prefill_pos0,
                           1, r.ids[0], base + S, r, e))
           return StepOutcome::Failed;
@@ -534,6 +539,10 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
     if (!parse(last_out, 1, acc, drafts, conf)) return std::unexpected("net master: the worker returned no DSpark draft (ZEROMOE_DSPARK_DRAFT unset?)");
     int pos = n, anchor = generated.back(), passes = 0, plain_steps = 0, mismatch = 0;
     unsigned prepared = 0;
+    for (int S = 2; S <= kmax + 1; ++S) {  // build every verify graph before timing starts
+      if (!deepseek_v41_verify_prepare(engine, 0, hi, S)) return std::unexpected("net master: verify graph S=" + std::to_string(S));
+      prepared |= 1u << S;
+    }
     const size_t row = static_cast<size_t>(D) * HC;
     std::vector<float> hidden, boundary, carry;
     double w_wall = 0, w_a = 0, w_rtt = 0, w_b = 0, w_rb = 0;
@@ -607,7 +616,7 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
       const double wall = ms_since(t_pass);
       LOG_INFO("[NET-DSPARK-PASS] pass=%d pos=%d verified=%d accepted=%d a_ms=%.3f rtt_ms=%.3f b_ms=%.3f rollback_ms=%.3f wall_ms=%.3f\n",
                passes, pos - a, k + 1, a, a_ms, rtt_ms, b_ms, rb_ms, wall);
-      if (passes >= 2) {
+      if (passes >= 8) {  // first passes run each graph for the first time (CUDA graph capture)
         w_wall += wall; w_a += a_ms; w_rtt += rtt_ms; w_b += b_ms; w_rb += rb_ms;
         w_tokens += a; ++w_passes;
       }

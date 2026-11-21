@@ -2134,6 +2134,13 @@ bool deepseek_v41_verify_run(StreamingEngine &e, int lo, int hi, int pos, int S,
   const bool last = g.layer_hi == g.n_layers;
   g.pos = pos; g.token = ids[0];
   std::copy(ids, ids + S, g.tok_buf.begin());
+  if (runtime_scratch->moe_out.size() < (size_t)g.D * S) {
+    // A plain step may have sized the shared scratch for one token.
+    const auto &c = e.model_file.architecture_config;
+    if (!runtime_scratch->resize(kV41MaxVerifyTokens, g.D, c.n_experts, c.moe_inter, c.topk, c.n_expert_shared,
+                                 c.dense_inter))
+      return false;
+  }
   g.ram = runtime_ram; g.prefetch = runtime_prefetch; g.scratch = runtime_scratch;
   std::memcpy(g.input->data, io.streams_in, (size_t)g.D * g.HC * S * sizeof(float));
   std::memcpy(g.hc_carry_in->data, io.carry_in, (size_t)g.HC * S * sizeof(float));
