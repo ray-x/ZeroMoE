@@ -1890,7 +1890,7 @@ struct V41DeviceRoutes {
   int device = -1, n_layers = 0, n_experts = 0;
   int32_t *d_fwd = nullptr;
   std::vector<int32_t> h_fwd;
-  struct Pool { V41CachePool pool; int32_t *d_tag = nullptr; std::vector<int32_t> h_tag; };
+  struct Pool { V41CachePool pool; int32_t *d_tag = nullptr; std::vector<int32_t> h_tag; std::vector<uint8_t> mark; };
   std::vector<Pool> pools;                   // registry, keyed by pool.base
   std::vector<std::vector<int>> layer_pools; // per layer: registry ids in the site's pool order
   Dsv41MissRing *ring = nullptr, *ring_dev = nullptr;
@@ -1910,7 +1910,7 @@ struct V41DeviceRoutes {
   std::thread server;
   std::vector<V41CacheHold> holds;          // the last request's experts (released by the next request)
   // stats
-  std::atomic<long> requests{0}, uploads{0}, unresolved{0};
+  std::atomic<long> requests{0}, uploads{0}, unresolved{0}, resynced{0};
   std::atomic<double> server_ms{0.0};
 };
 V41DeviceRoutes g_v41_dr;
@@ -2120,6 +2120,49 @@ void v41_dr_serve(RAMSafetyManager *ram, GpuTopology *topo, int32_t seq) {
     d.unpin_later.push_back(p.block);
     if (!place(p.ex, p.loc)) ++d.unresolved;
   }
+  // Re-sync every reverse tag with the topology's own slot table: any slot whose occupant changed outside this
+  // server (moves, evictions inside the topology) must not keep a tag that still names the old occupant.
+  {
+    std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
+    for (auto &P : d.pools) P.mark.assign(P.h_tag.size(), 0);
+    for (const auto &loc : topo->expert_vram_cache) {
+      if (!loc.device_ptr || loc.layer_idx < 0 || loc.layer_idx >= d.n_layers || loc.expert_id < 0) continue;
+      const auto &lpl = d.layer_pools[(size_t)loc.layer_idx];
+      for (size_t b = 0; b < lpl.size(); ++b) {
+        auto &P = d.pools[(size_t)lpl[b]];
+        int slot = -1;
+        if (!v41_cache_pool_matches_location(P.pool, loc, loc.layer_idx, topo->expert_compact_layout) ||
+            !v41_cache_pool_slot(P.pool, loc.device_ptr, slot))
+          continue;
+        P.mark[(size_t)slot] = 1;
+        const int32_t key = loc.layer_idx * d.n_experts + loc.expert_id;
+        // In-flight uploads that are not this server's are not usable yet; ours were placed above and waited on.
+        const bool usable = loc.upload_ready ||
+            (loc.layer_idx == L && std::find(seen.begin(), seen.end(), loc.expert_id) != seen.end());
+        const int32_t want = usable ? key : -1;
+        if (P.h_tag[(size_t)slot] != want) {
+          P.h_tag[(size_t)slot] = want;
+          if (staged < 2 * DSV41_MISS_RING_MAX) {
+            int32_t *st = d.staging + 2 * staged++;
+            st[0] = want;
+            cudaMemcpyAsync(P.d_tag + slot, st, sizeof(int32_t), cudaMemcpyHostToDevice, d.stream);
+          } else {
+            cudaMemcpy(P.d_tag + slot, &want, sizeof(int32_t), cudaMemcpyHostToDevice);
+          }
+          ++d.resynced;
+        }
+        break;
+      }
+    }
+    for (auto &P : d.pools)
+      for (size_t slot = 0; slot < P.h_tag.size(); ++slot)
+        if (!P.mark[slot] && P.h_tag[slot] != -1) {
+          P.h_tag[slot] = -1;
+          const int32_t none = -1;
+          cudaMemcpy(P.d_tag + slot, &none, sizeof(int32_t), cudaMemcpyHostToDevice);
+          ++d.resynced;
+        }
+  }
   // Release the kernel when the queued uploads and table writes have landed.
   const unsigned long long done_dev =
       reinterpret_cast<unsigned long long>(&d.ring_dev->done);
@@ -2178,8 +2221,8 @@ void v41_dr_shutdown() {
   auto &d = g_v41_dr;
   if (d.server.joinable()) { d.stop = true; d.server.join(); d.stop = false; }
   if (d.requests)
-    LOG_INFO("[DSV41-DEVICE-ROUTES] requests=%ld uploads=%ld unresolved=%ld server=%.1f ms (%.3f ms/request)\n",
-             d.requests.load(), d.uploads.load(), d.unresolved.load(), d.server_ms.load(),
+    LOG_INFO("[DSV41-DEVICE-ROUTES] requests=%ld uploads=%ld unresolved=%ld resynced=%ld server=%.1f ms (%.3f ms/request)\n",
+             d.requests.load(), d.uploads.load(), d.unresolved.load(), d.resynced.load(), d.server_ms.load(),
              d.server_ms.load() / std::max<long>(1, d.requests.load()));
   for (auto &h : d.holds) h.topo->release_hold(h.layer, h.expert, h.ptr, false);
   d.holds.clear();
