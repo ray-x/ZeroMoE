@@ -1896,6 +1896,13 @@ struct V41DeviceRoutes {
   Dsv41MissRing *ring = nullptr, *ring_dev = nullptr;
   int32_t *d_seq = nullptr;
   Dsv41UseLog *use_log = nullptr, *use_log_dev = nullptr;
+  // Async completion: table writes and the done flag are queued on this stream behind the uploads
+  // (cuStreamWriteValue32 into the mapped ring), so the kernel resumes when the last DMA lands.
+  cudaStream_t stream = nullptr;
+  int32_t *staging = nullptr;  // pinned: [2 * DSV41_MISS_RING_MAX] (code, key) per placement
+  std::vector<MoEExpertBlock *> unpin_later;
+  using WriteValueFn = int (*)(cudaStream_t, unsigned long long, unsigned int, unsigned int);
+  WriteValueFn write_value = nullptr;
   unsigned long long *d_use = nullptr;
   int64_t use_tail = 0;
   std::atomic<bool> dirty{true};
@@ -1939,9 +1946,16 @@ bool v41_dr_register_site(FullGraph &g, V41CacheMoeSite &site) {
               cudaHostGetDevicePointer(reinterpret_cast<void **>(&d.use_log_dev), d.use_log, 0) == cudaSuccess &&
               cudaMalloc(&d.d_use, sizeof(unsigned long long)) == cudaSuccess &&
               cudaMemset(d.d_use, 0, sizeof(unsigned long long)) == cudaSuccess;
+    ok = ok && cudaStreamCreateWithFlags(&d.stream, cudaStreamNonBlocking) == cudaSuccess &&
+         cudaHostAlloc(reinterpret_cast<void **>(&d.staging), 4 * DSV41_MISS_RING_MAX * sizeof(int32_t), cudaHostAllocPortable) == cudaSuccess;
     if (ok) {
       std::memset(d.ring, 0, sizeof(Dsv41MissRing));
       d.use_log->head = 0;
+      void *fn = nullptr;
+      cudaDriverEntryPointQueryResult q{};
+      if (cudaGetDriverEntryPoint("cuStreamWriteValue32", &fn, cudaEnableDefault, &q) == cudaSuccess &&
+          q == cudaDriverEntryPointSuccess)
+        d.write_value = reinterpret_cast<V41DeviceRoutes::WriteValueFn>(fn);
     }
     cudaSetDevice(prev);
     if (!ok) { LOG_ERROR("[DSV41-DEVICE-ROUTES] allocation failed\n"); d.engine = nullptr; return false; }
@@ -2023,16 +2037,20 @@ void v41_dr_drain_uses(GpuTopology *topo) {
 }
 
 // Serve one request: hold the layer's resident experts, upload the misses, rewrite both tables.
-void v41_dr_serve(RAMSafetyManager *ram, GpuTopology *topo) {
+void v41_dr_serve(RAMSafetyManager *ram, GpuTopology *topo, int32_t seq) {
   auto &d = g_v41_dr;
   v41_dr_drain_uses(topo);  // recency of this pass's hits must count before any victim is chosen
   auto &e = *d.engine;
   const auto t0 = std::chrono::steady_clock::now();
   for (auto &h : d.holds) h.topo->release_hold(h.layer, h.expert, h.ptr, false);
   d.holds.clear();
+  // The previous request's stream work (uploads, table writes) is complete: the kernel saw its done flag.
+  for (auto *b : d.unpin_later) ram->ram_unpin(*b);
+  d.unpin_later.clear();
   const int L = d.ring->layer, n = std::min<int>(d.ring->n, DSV41_MISS_RING_MAX);
   const auto &lp = d.layer_pools[(size_t)L];
   std::vector<int> seen;
+  int staged = 0;
   auto place = [&](int ex, ExpertLocation *loc) {
     for (size_t b = 0; b < lp.size(); ++b) {
       auto &P = d.pools[(size_t)lp[b]];
@@ -2043,8 +2061,12 @@ void v41_dr_serve(RAMSafetyManager *ram, GpuTopology *topo) {
       const int32_t code = ((int32_t)b << 24) | slot, key = L * d.n_experts + ex;
       d.h_fwd[(size_t)key] = code;
       P.h_tag[(size_t)slot] = key;
-      cudaMemcpy(d.d_fwd + key, &code, sizeof(int32_t), cudaMemcpyHostToDevice);
-      cudaMemcpy(P.d_tag + slot, &key, sizeof(int32_t), cudaMemcpyHostToDevice);
+      if (staged >= 2 * DSV41_MISS_RING_MAX) return false;
+      int32_t *st = d.staging + 2 * staged++;
+      st[0] = code;
+      st[1] = key;
+      cudaMemcpyAsync(d.d_fwd + key, st, sizeof(int32_t), cudaMemcpyHostToDevice, d.stream);
+      cudaMemcpyAsync(P.d_tag + slot, st + 1, sizeof(int32_t), cudaMemcpyHostToDevice, d.stream);
       return true;
     }
     return false;
@@ -2094,9 +2116,17 @@ void v41_dr_serve(RAMSafetyManager *ram, GpuTopology *topo) {
     ++d.uploads;
   }
   for (auto &p : pend) {
-    if (!p.loc->upload_ready && p.loc->upload_event) cudaEventSynchronize(p.loc->upload_event);
-    ram->ram_unpin(*p.block);
+    if (!p.loc->upload_ready && p.loc->upload_event) cudaStreamWaitEvent(d.stream, p.loc->upload_event, 0);
+    d.unpin_later.push_back(p.block);
     if (!place(p.ex, p.loc)) ++d.unresolved;
+  }
+  // Release the kernel when the queued uploads and table writes have landed.
+  const unsigned long long done_dev =
+      reinterpret_cast<unsigned long long>(&d.ring_dev->done);
+  if (!d.write_value || d.write_value(d.stream, done_dev, (unsigned int)seq, 0) != 0) {
+    cudaStreamSynchronize(d.stream);
+    std::atomic_thread_fence(std::memory_order_release);
+    d.ring->done = seq;
   }
   d.server_ms = d.server_ms + std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   ++d.requests;
@@ -2121,10 +2151,8 @@ void v41_dr_server_loop(RAMSafetyManager *ram, GpuTopology *topo) {
     std::atomic_thread_fence(std::memory_order_acquire);
     {
       std::lock_guard<std::mutex> lock(d.mu);
-      v41_dr_serve(ram, topo);
+      v41_dr_serve(ram, topo, seq);
     }
-    std::atomic_thread_fence(std::memory_order_release);
-    d.ring->done = seq;
     last = seq;
   }
 }
