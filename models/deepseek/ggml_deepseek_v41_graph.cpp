@@ -2097,12 +2097,6 @@ void v41_dr_serve(RAMSafetyManager *ram, GpuTopology *topo, int32_t seq) {
              L, n, flagged, stale, notfound, notready, holdfail, unplaced, missing.size());
   struct Pending { int ex; ExpertLocation *loc; MoEExpertBlock *block; };
   std::vector<Pending> pend;
-  // Spread uploads over the layer's pool GPUs (as the host routes node does): each GPU has its own PCIe link.
-  std::vector<int> devices;
-  for (int id : lp)
-    if (std::find(devices.begin(), devices.end(), d.pools[(size_t)id].pool.device) == devices.end())
-      devices.push_back(d.pools[(size_t)id].pool.device);
-  static size_t rr = 0;
   for (int ex : missing) {
     MoEExpertBlock *block = ram->get_expert(e, L, ex);
     if (!block || !block->slab_buffer) { ++d.unresolved; continue; }
@@ -2111,8 +2105,7 @@ void v41_dr_serve(RAMSafetyManager *ram, GpuTopology *topo, int32_t seq) {
     ExpertLocation *loc = nullptr;
     {
       std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
-      const int preferred = devices.empty() ? d.device : devices[rr++ % devices.size()];
-      loc = topo->upload_expert_async(L, ex, block->slab_buffer, bytes, preferred, block->slab_pinned, false);
+      loc = topo->upload_expert_async(L, ex, block->slab_buffer, bytes, d.device, block->slab_pinned, false);
       if (!loc) loc = topo->upload_expert_async(L, ex, block->slab_buffer, bytes, -1, block->slab_pinned, false);
       if (!loc) loc = topo->upload_expert(L, ex, block->slab_buffer, bytes);
       if (loc && loc->device_ptr && topo->hold_for_compute(L, ex, loc->device_ptr, false))
