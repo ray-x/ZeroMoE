@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -254,9 +255,16 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
     r.n_tokens = static_cast<std::uint32_t>(S);
     r.k = 1;
     r.ids.resize(static_cast<size_t>(S));
+    static const bool log_margin = std::getenv("ZEROMOE_DSV41_LOG_MARGIN") != nullptr;
     for (int t = 0; t < S; ++t) {
       const float *row = v_logits.data() + static_cast<size_t>(t) * V;
       r.ids[static_cast<size_t>(t)] = static_cast<std::int32_t>(std::max_element(row, row + V) - row);
+      if (log_margin) {
+        float b1 = -INFINITY, b2 = -INFINITY;
+        for (int v = 0; v < V; ++v) { if (row[v] > b1) { b2 = b1; b1 = row[v]; } else if (row[v] > b2) b2 = row[v]; }
+        LOG_INFO("[NET-WORKER-MARGIN] pos=%d S=%d row=%d top=%d margin=%.4f\n", static_cast<int>(sv.pos_base) + t + 1, S, t,
+                 r.ids[static_cast<size_t>(t)], b1 - b2);
+      }
     }
     r.carry.clear();
     if (draft) {
@@ -342,6 +350,11 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
     r.n_tokens = 1;
     r.k = 1;
     r.ids = {static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin())};
+    if (std::getenv("ZEROMOE_DSV41_LOG_MARGIN") && !is_prefill) {
+      float b1 = -INFINITY, b2 = -INFINITY;
+      for (float x : logits) { if (x > b1) { b2 = b1; b1 = x; } else if (x > b2) b2 = x; }
+      LOG_INFO("[NET-WORKER-MARGIN] pos=%d S=1 row=0 top=%d margin=%.4f\n", static_cast<int>(sv.pos_base) + 1, r.ids[0], b1 - b2);
+    }
     if (dsv41) {
       r.carry.resize(static_cast<size_t>(HC) * sizeof(float));
       const float *carry_out = is_prefill && S > 1 &&
