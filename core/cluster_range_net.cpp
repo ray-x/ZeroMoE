@@ -17,6 +17,7 @@
 #include "generation_loop.hpp"
 
 #include "cluster_link.hpp"
+#include <cuda_runtime.h>
 #include "cluster_session.hpp"
 #include "dspark_draft.hpp"
 #include "ggml_deepseek_v41_graph.hpp"
@@ -32,9 +33,34 @@
 #include <functional>
 #include <sstream>
 
+extern "C" bool dspark_keep_warm_launch(void *stream, int microseconds);
+
 namespace {
 
 using namespace zeromoe::net;
+
+// TEMPORARY A/B (ZEROMOE_GPU_KEEP_WARM_US=<us>): while this host waits for the other one, keep every visible GPU at
+// working clocks with one spinning thread per GPU (an idle GPU drops clocks within the ~40 ms wait and the next pass
+// starts slower). Remove once the A/B is decided.
+int keep_warm_us() {
+  static const int us = [] { const char *v = std::getenv("ZEROMOE_GPU_KEEP_WARM_US"); return v ? std::atoi(v) : 0; }();
+  return us;
+}
+void keep_gpus_warm() {
+  const int us = keep_warm_us();
+  if (us <= 0) return;
+  static std::vector<cudaStream_t> streams;
+  int n = 0, prev = 0;
+  if (cudaGetDeviceCount(&n) != cudaSuccess) return;
+  cudaGetDevice(&prev);
+  streams.resize(static_cast<size_t>(n), nullptr);
+  for (int d = 0; d < n; ++d) {
+    cudaSetDevice(d);
+    if (!streams[static_cast<size_t>(d)]) cudaStreamCreateWithFlags(&streams[static_cast<size_t>(d)], cudaStreamNonBlocking);
+    if (streams[static_cast<size_t>(d)]) dspark_keep_warm_launch(streams[static_cast<size_t>(d)], us);
+  }
+  cudaSetDevice(prev);
+}
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 
@@ -386,6 +412,14 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
              ms_since(t0), fwd_ms, ms_since(t0) - fwd_ms);
     return StepOutcome::Ok;
   };
+  {
+    auto inner = handler.on_step;
+    handler.on_step = [inner](MsgType kind, const StepView &sv, ResultPayload &r, std::string &e) {
+      const StepOutcome o = inner(kind, sv, r, e);
+      keep_gpus_warm();  // the next step arrives after the master's range and the link
+      return o;
+    };
+  }
   WorkerSession ws(link, handler);
   const Status st = ws.serve(&reason);
   if (draft && draft_calls)
@@ -483,6 +517,7 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
     std::vector<std::int32_t> tok(ids, ids + S);
     ResultPayload out;
     std::string why;
+    keep_gpus_warm();
     const auto t_rtt = Clock::now();
     const void *carry = nullptr;
     size_t carry_bytes = 0;
@@ -602,6 +637,7 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
         std::vector<std::int32_t> tok32(toks.begin(), toks.end());
         ResultPayload out;
         std::string why;
+        keep_gpus_warm();
         const auto t_rtt = Clock::now();
         const Status st = ms.step(false, tok32.data(), static_cast<std::uint32_t>(S), boundary.data(),
                                   boundary.size() * sizeof(float), carry.data(), carry.size() * sizeof(float), out, &why);
