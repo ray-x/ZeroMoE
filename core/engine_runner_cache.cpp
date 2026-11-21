@@ -1,4 +1,3 @@
-#include <cstdlib>
 // EngineRunner phases: plan_expert_cache, setup_vram_expert_cache.
 // Split from the former run_engine() in src/main.cpp; bodies are unchanged except where
 // a former local became an EngineRunner member of the same name.
@@ -712,12 +711,8 @@ std::expected<void, std::string> EngineRunner::setup_vram_expert_cache() {
     const int compact_shared_dynamic_slots = dsv41_shared_dynamic_pool
         ? std::max(0, config.full_moe_vram_dynamic_slots)
         : 0;
-    // TEMPORARY A/B (ZEROMOE_DSV41_DYNAMIC_SPLIT=1): split the shared dynamic slots over every expert GPU in
-    // proportion to its pool instead of placing them all on the core GPU, so decode misses can upload over each
-    // GPU's own PCIe link. Remove once decided.
-    const bool split_dynamic = [] { const char *v = std::getenv("ZEROMOE_DSV41_DYNAMIC_SPLIT"); return v && v[0] == '1'; }();
     const int compact_shared_dynamic_gpu_id =
-        dsv41_shared_dynamic_pool && gpu.topology.core_gpu >= 0 && !split_dynamic
+        dsv41_shared_dynamic_pool && gpu.topology.core_gpu >= 0
             ? gpu.topology.devices[(size_t)gpu.topology.core_gpu].id
             : -1;
     gpu.setup_expert_cache(expert_slab_bytes, cfg.n_experts, fallback_config,
