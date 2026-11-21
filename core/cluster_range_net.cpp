@@ -150,7 +150,7 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
   // DSpark draft on this host (ZEROMOE_DSPARK_DRAFT, ZEROMOE_DSPARK_TARGET = target shard with token_embd/output,
   // ZEROMOE_DSPARK_DEVICE = CUDA ordinal). With a draft the worker decides acceptance itself: it commits each
   // verify pass at once, feeds the committed positions' taps to the draft and drafts the next block. Every RESULT
-  // then carries, after the per-row argmaxes: accepted count, block_size drafts, block_size confidences (float bits).
+  // then carries, in its carry bytes after the HC carry: accepted count, block_size drafts, block_size confidences.
   std::unique_ptr<zeromoe::dspark::Draft> draft;
   int committed_end = -1;  // position after the last committed token (draft mode)
   double draft_ms_sum = 0.0, inject_ms_sum = 0.0;
@@ -181,13 +181,15 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
     draft_ms_sum += dr.ms;
     ++draft_calls;
     committed_end = anchor_pos;
-    r.ids.push_back(accepted);
-    for (int32_t t : dr.tokens) r.ids.push_back(t);
-    for (float cf : dr.confidence) {
-      std::int32_t bits;
-      std::memcpy(&bits, &cf, sizeof(bits));
-      r.ids.push_back(bits);
-    }
+    // Appended to the RESULT carry bytes (after the HC carry of a plain step): int32 accepted, int32 drafts[B],
+    // float confidences[B]. The argmax rows stay one id per position.
+    const size_t at = r.carry.size();
+    r.carry.resize(at + 4 * (1 + 2 * dr.tokens.size()));
+    std::uint8_t *q = r.carry.data() + at;
+    const std::int32_t a32 = accepted;
+    std::memcpy(q, &a32, 4);
+    std::memcpy(q + 4, dr.tokens.data(), 4 * dr.tokens.size());
+    std::memcpy(q + 4 + 4 * dr.tokens.size(), dr.confidence.data(), 4 * dr.confidence.size());
     return true;
   };
   auto commit_pending = [&](int accepted, std::string &why) {
@@ -483,10 +485,12 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
     if (st != Status::Ok) return std::unexpected(std::string("step: ") + status_name(st) + " " + why);
     if (out.ids.empty()) return std::unexpected("empty result");
     if (dsv41) {
-      if (out.carry.size() != static_cast<size_t>(HC) * sizeof(float))
+      // A DSpark worker appends its draft block after the HC carry (see run_net_worker).
+      if (out.carry.size() != static_cast<size_t>(HC) * sizeof(float) &&
+          out.carry.size() != static_cast<size_t>(HC) * sizeof(float) + 4 * (1 + 2 * 5))
         return std::unexpected("worker returned an invalid HC carry");
       engine.hc_pending_pre_mix.resize(HC);
-      std::memcpy(engine.hc_pending_pre_mix.data(), out.carry.data(), out.carry.size());
+      std::memcpy(engine.hc_pending_pre_mix.data(), out.carry.data(), static_cast<size_t>(HC) * sizeof(float));
     } else if (!out.carry.empty()) return std::unexpected("unexpected worker HC carry");
     if (is_prefill) prefill_total_ms += compute_ms + rtt_ms;
     else times.push_back({compute_ms, rtt_ms, out.us_compute / 1000.0});
@@ -512,11 +516,16 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
     const int kmax = std::clamp(mx && mx[0] ? std::atoi(mx) : 5, 0, 7);
     constexpr int B = 5;
     auto parse = [&](const ResultPayload &o, int rows, int &acc, std::vector<int> &dr, std::vector<float> &cf) {
-      if (o.ids.size() != static_cast<size_t>(rows + 1 + 2 * B)) return false;
-      acc = o.ids[static_cast<size_t>(rows)];
-      dr.assign(o.ids.begin() + rows + 1, o.ids.begin() + rows + 1 + B);
+      const size_t tail = 4 * (1 + 2 * B);
+      if (o.ids.size() != static_cast<size_t>(rows) || o.carry.size() < tail) return false;
+      const std::uint8_t *q = o.carry.data() + o.carry.size() - tail;
+      std::int32_t a32 = 0;
+      std::memcpy(&a32, q, 4);
+      acc = a32;
+      dr.resize(B);
       cf.resize(B);
-      for (int k = 0; k < B; ++k) std::memcpy(&cf[static_cast<size_t>(k)], &o.ids[static_cast<size_t>(rows + 1 + B + k)], 4);
+      std::memcpy(dr.data(), q + 4, 4 * B);
+      std::memcpy(cf.data(), q + 4 + 4 * B, 4 * B);
       return acc >= 1 && acc <= rows;
     };
     int acc = 0;
