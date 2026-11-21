@@ -764,17 +764,6 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
         std::string why;
         keep_gpus_warm();
         const auto t_rtt = Clock::now();
-        if (std::getenv("ZEROMOE_NET_HASH_DIAG")) {  // TEMPORARY diagnostic
-          auto fnv = [](const void *p, size_t n) { std::uint64_t h = 1469598103934665603ull; auto *b = static_cast<const unsigned char *>(p);
-            for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; } return h; };
-          std::string rows;
-          const size_t rb = boundary.size() * sizeof(float) / (size_t)S;
-          for (int t = 0; t < S; ++t)
-            rows += std::to_string((unsigned long long)(fnv(reinterpret_cast<const char *>(boundary.data()) + t * rb, rb) & 0xffff)) + ",";
-          LOG_INFO("[NET-HASH] vsend pos=%d S=%d boundary=%016llx carry=%016llx rows=%s\n", pos, S,
-                   (unsigned long long)fnv(boundary.data(), boundary.size() * sizeof(float)),
-                   (unsigned long long)fnv(carry.data(), carry.size() * sizeof(float)), rows.c_str());
-        }
         const Status st = ms.step(false, tok32.data(), static_cast<std::uint32_t>(S), boundary.data(),
                                   boundary.size() * sizeof(float), carry.data(), carry.size() * sizeof(float), out, &why);
         rtt_ms = ms_since(t_rtt);
