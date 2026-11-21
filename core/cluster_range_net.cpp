@@ -630,6 +630,10 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
     std::unique_ptr<zeromoe::dspark::Draft> mdraft;
     double m_draft_ms = 0, m_inject_ms = 0;
     std::vector<float> tap_buf;
+    const char *skm = std::getenv("ZEROMOE_DSPARK_SKIP_MAX");
+    const int skip_max = skm && skm[0] ? std::atoi(skm) : 4;
+    int skip_left = 0, skip_run = 0;
+    long m_skipped = 0;
     long m_calls = 0;
     if (const char *dp = std::getenv("ZEROMOE_DSPARK_MASTER_DRAFT"); dp && dp[0]) {
       const char *tp = std::getenv("ZEROMOE_DSPARK_TARGET");
@@ -659,12 +663,26 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
         for (int t = 0; t < hdr[1]; ++t)
           if (!mdraft->inject(feat + static_cast<size_t>(t) * row_floats, hdr[2] + t)) return false;
         m_inject_ms += ms_since(t_i);
+        // Adaptive skip (ZEROMOE_DSPARK_SKIP_MAX, default 4; 0 disables): after a draft with no confident slot, skip
+        // the draft for 1, 2, ... up to SKIP_MAX steps (the ring is still fed), so miss-light stretches where plain
+        // steps win do not pay the serial draft on every token.
+        if (skip_left > 0) {
+          --skip_left;
+          ++m_skipped;
+          dr.assign(B, 0);
+          cf.assign(B, 0.0f);
+          return true;
+        }
         zeromoe::dspark::DraftResult res;
         if (!mdraft->draft(o.ids[static_cast<size_t>(acc) - 1], hdr[2] + hdr[1], res)) return false;
         m_draft_ms += res.ms;
         ++m_calls;
         dr = res.tokens;
         cf = res.confidence;
+        if (skip_max > 0) {
+          if (cf[0] < th) { skip_left = skip_run = std::min(skip_max, skip_run + 1); }
+          else skip_run = 0;
+        }
         return true;
       }
       const size_t tail = 4 * (1 + 2 * B);
@@ -794,8 +812,8 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
              w_a / wp, w_b / wp, (w_rtt - w_b) / wp, w_rb / wp, w_wall / wp,
              w_wall > 0 ? 1000.0 * w_tokens / w_wall : 0.0, dec_wall, dec_wall > 0 ? 1000.0 * live / dec_wall : 0.0, mismatch);
     if (mdraft && m_calls)
-      LOG_INFO("[NET-MASTER-DSPARK] %ld draft passes: draft %.3f ms/pass, inject %.3f ms/pass\n", m_calls,
-               m_draft_ms / m_calls, m_inject_ms / m_calls);
+      LOG_INFO("[NET-MASTER-DSPARK] %ld draft passes (%ld skipped): draft %.3f ms/pass, inject %.3f ms/pass\n", m_calls,
+               m_skipped, m_draft_ms / m_calls, m_inject_ms / m_calls);
     std::string h;
     for (size_t i = 1; i < acc_hist.size(); ++i) h += " " + std::to_string(acc_hist[i]);
     LOG_INFO("[NET-DSPARK-SUMMARY] accepted-per-pass histogram (1..%d):%s\n", B + 1, h.c_str());
