@@ -2027,19 +2027,28 @@ void v41_dr_serve(RAMSafetyManager *ram, GpuTopology *topo) {
   };
   // Hold every routed expert that is resident first, so the uploads below cannot evict them.
   std::vector<int> missing;
+  int flagged = 0, stale = 0, notfound = 0, notready = 0, holdfail = 0, unplaced = 0;
   for (int i = 0; i < n; ++i) {
     const int ex = d.ring->experts[i];
     if (ex < 0 || ex >= d.n_experts || std::find(seen.begin(), seen.end(), ex) != seen.end()) continue;
     seen.push_back(ex);
+    flagged += d.ring->miss[i] ? 1 : 0;
     std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
     auto *loc = topo->find_expert(L, ex);
-    if (loc && loc->device_ptr && loc->upload_ready && topo->hold_for_compute(L, ex, loc->device_ptr, false)) {
+    if (!loc || !loc->device_ptr) { ++notfound; if (d.ring->miss[i]) missing.push_back(ex); continue; }
+    if (!loc->upload_ready) ++notready;
+    if (topo->hold_for_compute(L, ex, loc->device_ptr, false)) {
       d.holds.push_back({topo, L, ex, loc->device_ptr});
-      if (d.ring->miss[i]) place(ex, loc);  // resident but the tables were stale
+      if (d.ring->miss[i]) { ++stale; if (!place(ex, loc)) ++unplaced; }  // resident but the tables were stale
     } else {
-      missing.push_back(ex);
+      ++holdfail;
+      if (d.ring->miss[i]) missing.push_back(ex);
     }
   }
+  static int dbg = 0;
+  if (std::getenv("ZEROMOE_DSV41_DEVICE_ROUTES_DEBUG") && dbg++ < 400)
+    LOG_INFO("[DSV41-DEVICE-ROUTES-REQ] layer=%d routes=%d flagged=%d stale=%d notfound=%d notready=%d holdfail=%d unplaced=%d upload=%zu\n",
+             L, n, flagged, stale, notfound, notready, holdfail, unplaced, missing.size());
   struct Pending { int ex; ExpertLocation *loc; MoEExpertBlock *block; };
   std::vector<Pending> pend;
   for (int ex : missing) {
