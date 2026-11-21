@@ -422,9 +422,10 @@ std::unique_ptr<Draft> Draft::load(const std::string &draft_path, const std::str
       sliced.push_back({t, nm, m->keep[(size_t)stage]});
       continue;
     }
-    if (nm == "markov_w2.weight" && src->type == GGML_TYPE_F16 && src->ne[0] % 32 == 0 &&
-        std::getenv("ZEROMOE_DSPARK_MARKOV_Q8") && std::getenv("ZEROMOE_DSPARK_MARKOV_Q8")[0] == '1') {
-      // TEMPORARY A/B: the Markov head as Q8_0 (read 5x per pass; proposals are verified exactly).
+    if (nm == "markov_w2.weight" && src->type == GGML_TYPE_F16 && src->ne[0] % 32 == 0) {
+      // The Markov head runs once per slot (5 single-column matvecs per pass); the F16 kernel reads it at ~160 GB/s
+      // on the 5060 Ti. As Q8_0 the draft pass is 5.7 -> 4.6 ms (replay) with the same acceptance (3.005 vs 3.011
+      // tokens/verify); proposals are verified exactly, so the target's output does not depend on it.
       auto *t = ggml_new_tensor_2d(m->wctx, GGML_TYPE_Q8_0, src->ne[0], src->ne[1]);
       ggml_set_name(t, name);
       m->w[name] = t;
