@@ -2229,24 +2229,7 @@ bool deepseek_v41_verify_run(StreamingEngine &e, int lo, int hi, int pos, int S,
   verify_before_compute(g, pos);
   const auto start = std::chrono::steady_clock::now();
   v41_device_routes_before_decode(*g.engine);
-  static int diag_runs = 0;  // TEMPORARY determinism diagnostic: hash every node of the first verify pass
-  const bool diag = std::getenv("ZEROMOE_NET_HASH_DIAG") && diag_runs++ == 0;
-  struct DiagState { int idx = 0; std::vector<uint8_t> buf; } diag_state;
-  if (diag)
-    ggml_backend_sched_set_eval_callback(g.sched, [](ggml_tensor *t, bool ask, void *ud) -> bool {
-      if (ask) return true;
-      auto &st = *static_cast<DiagState *>(ud);
-      const size_t n = ggml_nbytes(t);
-      st.buf.resize(n);
-      if (t->buffer) ggml_backend_tensor_get(t, st.buf.data(), 0, n); else if (t->data) std::memcpy(st.buf.data(), t->data, n);
-      uint64_t h = 1469598103934665603ull;
-      for (size_t i = 0; i < n; ++i) { h ^= st.buf[i]; h *= 1099511628211ull; }
-      LOG_INFO("[DSV41-HASH-NODE] %d %s %s [%lld,%lld,%lld,%lld] %016llx\n", st.idx++, ggml_op_desc(t), t->name,
-               (long long)t->ne[0], (long long)t->ne[1], (long long)t->ne[2], (long long)t->ne[3], (unsigned long long)h);
-      return true;
-    }, &diag_state);
   const auto status = ggml_backend_sched_graph_compute(g.sched, g.graph);
-  if (diag) ggml_backend_sched_set_eval_callback(g.sched, nullptr, nullptr);
   if (status == GGML_STATUS_SUCCESS) {
     ggml_backend_tensor_get(g.wb16, g.raw_stage.data(), 0, ggml_nbytes(g.wb16));
     ggml_backend_tensor_get(g.wb32, g.comp_stage_f32.data(), 0, ggml_nbytes(g.wb32));
