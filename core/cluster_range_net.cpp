@@ -572,6 +572,16 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
     const float th = static_cast<float>(std::atof(th_env));
     const char *mx = std::getenv("ZEROMOE_DSPARK_MAX_DRAFTS");
     const int kmax = std::clamp(mx && mx[0] ? std::atoi(mx) : 5, 0, 7);
+    // ZEROMOE_DSPARK_COST="c1,c2,...": measured ms of a pass that verifies 1, 2, ... positions (both ranges + link,
+    // without the draft); ZEROMOE_DSPARK_DRAFT_MS: the draft's time per pass. Set: expected-rate policy instead of
+    // the fixed threshold.
+    std::vector<double> cost_ms;
+    if (const char *cs = std::getenv("ZEROMOE_DSPARK_COST"); cs && cs[0]) {
+      std::stringstream ss(cs);
+      for (std::string item; std::getline(ss, item, ',');) cost_ms.push_back(std::atof(item.c_str()));
+    }
+    const char *dm = std::getenv("ZEROMOE_DSPARK_DRAFT_MS");
+    const double cost_draft = dm && dm[0] ? std::atof(dm) : 6.0;
     constexpr int B = 5;
     auto parse = [&](const ResultPayload &o, int rows, int &acc, std::vector<int> &dr, std::vector<float> &cf) {
       const size_t tail = 4 * (1 + 2 * B);
@@ -605,7 +615,19 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
     while (static_cast<int>(generated.size()) < live + 1) {
       const auto t_pass = Clock::now();
       int k = 0;
-      while (k < kmax && k < B && conf[static_cast<size_t>(k)] >= th) ++k;
+      if (!cost_ms.empty()) {
+        // Expected-rate policy: confidence ~ acceptance probability; pick k maximising
+        // (1 + sum_j prod_{i<=j} conf_i) / (cost(1 + k) + draft) over the measured pass costs.
+        double best = 1.0 / (cost_ms[0] + cost_draft), run = 1.0, expect = 1.0;
+        for (int j = 0; j < std::min(kmax, B) && j + 1 < static_cast<int>(cost_ms.size()); ++j) {
+          run *= conf[static_cast<size_t>(j)];
+          expect += run;
+          const double rate = expect / (cost_ms[static_cast<size_t>(j) + 1] + cost_draft);
+          if (rate > best) { best = rate; k = j + 1; }
+        }
+      } else {
+        while (k < kmax && k < B && conf[static_cast<size_t>(k)] >= th) ++k;
+      }
       k = std::min(k, live + 1 - static_cast<int>(generated.size()) - 1 + 1);
       int a = 1;
       std::vector<int> preds;
