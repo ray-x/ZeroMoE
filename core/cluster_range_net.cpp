@@ -578,12 +578,6 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
         carry_bytes = static_cast<size_t>(HC) * sizeof(float);
       }
     }
-    if (std::getenv("ZEROMOE_NET_HASH_DIAG")) {  // TEMPORARY diagnostic: run-to-run determinism of host A's range
-      auto fnv = [](const void *p, size_t n) { std::uint64_t h = 1469598103934665603ull; auto *b = static_cast<const unsigned char *>(p);
-        for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; } return h; };
-      LOG_INFO("[NET-HASH] send pos=%d S=%d boundary=%016llx carry=%016llx\n", pos, S,
-               (unsigned long long)fnv(engine.hc_stream_data(), bytes), (unsigned long long)fnv(carry, carry_bytes));
-    }
     const Status st = ms.step(is_prefill, tok.data(), static_cast<std::uint32_t>(S),
                               engine.hc_stream_data(), bytes, carry, carry_bytes, out, &why);
     const double rtt_ms = ms_since(t_rtt);
@@ -657,15 +651,6 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
             o.carry.size() != prefix + 12 + static_cast<size_t>(hdr[1]) * row_floats * sizeof(ggml_fp16_t))
           return false;
         acc = hdr[0];
-        if (std::getenv("ZEROMOE_NET_HASH_DIAG")) {  // TEMPORARY diagnostic
-          std::uint64_t h = 1469598103934665603ull;
-          const auto *b = reinterpret_cast<const unsigned char *>(o.carry.data());
-          for (size_t i = 0; i < o.carry.size(); ++i) { h ^= b[i]; h *= 1099511628211ull; }
-          std::string ids;
-          for (auto id : o.ids) ids += std::to_string(id) + ",";
-          LOG_INFO("[NET-HASH] recv pos0=%d rows=%d acc=%d carry+taps=%016llx ids=%s\n", hdr[2], hdr[1], acc,
-                   (unsigned long long)h, ids.c_str());
-        }
         tap_buf.resize(static_cast<size_t>(hdr[1]) * row_floats);
         ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(o.carry.data() + prefix + 12), tap_buf.data(),
                               static_cast<int64_t>(tap_buf.size()));
