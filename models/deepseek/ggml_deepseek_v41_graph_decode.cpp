@@ -781,7 +781,10 @@ bool build_indexer(DecodeGraph &g, const QkvNodes &n, const std::string &p, int 
   sc = ggml_scale(g.ctx, ggml_reshape_2d(g.ctx, sc, cs.cap + 1, 1),
                   1.0f / std::sqrt((float)(ikd * ih)));
   sc = ggml_add(g.ctx, sc, cs.vis_mask);
-  auto *sel = ggml_top_k(g.ctx, sc, g.comp_topk);            // I32 [topk, 1]
+  // ggml_top_k returns the selected set in an order that varies run to run (the multi-row radix path places entries
+  // with atomics); the keys are gathered in this order, so flash attention's sum order (and its bits) followed it.
+  // argsort_top_k (bitonic, then the first k) gives the same set in a fixed order. Same op for S=1 and verify.
+  auto *sel = ggml_cont(g.ctx, ggml_argsort_top_k(g.ctx, sc, g.comp_topk));  // I32 [topk, 1]
   g.sel_of_index[layer] = sel;
   g.selmask_of_index[layer] = ggml_reshape_2d(g.ctx,
       ggml_get_rows(g.ctx, ggml_reshape_2d(g.ctx, cs.vis_mask, 1, cs.cap + 1), sel),
@@ -925,7 +928,7 @@ bool build_indexer_n(DecodeGraph &g, const QkvNodes &n, const std::string &p, in
   sc = ggml_sum_rows(g.ctx, ggml_cont(g.ctx, ggml_permute(g.ctx, sc, 1, 0, 2, 3)));  // [1, cap+1, S]
   sc = ggml_scale(g.ctx, ggml_reshape_2d(g.ctx, sc, cs.cap + 1, S), 1.0f / std::sqrt((float)(ikd * ih)));
   sc = ggml_add(g.ctx, sc, cs.vis_mask);
-  auto *sel = ggml_top_k(g.ctx, sc, g.comp_topk);  // I32 [topk, S]
+  auto *sel = ggml_cont(g.ctx, ggml_argsort_top_k(g.ctx, sc, g.comp_topk));  // I32 [topk, S], fixed order (see the S=1 indexer)
   g.sel_of_index[layer] = sel;
   g.selmask_of_index[layer] = ggml_reshape_2d(g.ctx,
       ggml_get_rows(g.ctx, ggml_reshape_3d(g.ctx, cs.vis_mask, 1, cs.cap + 1, S), sel), g.comp_topk, S);
