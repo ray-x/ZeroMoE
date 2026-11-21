@@ -1781,6 +1781,21 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   const auto ms = [](auto a, auto b) {
     return std::chrono::duration<double, std::milli>(b - a).count();
   };
+  if (g.decode_mode && g.S > 1 && std::getenv("ZEROMOE_NET_HASH_DIAG")) {  // TEMPORARY determinism diagnostic
+    auto fnv = [](const void *p, size_t n) { uint64_t h = 1469598103934665603ull; auto *b = static_cast<const unsigned char *>(p);
+      for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; } return h; };
+    const size_t cnt = (size_t)g.S * c.topk;
+    std::string place;
+    for (size_t i = 0; i < cnt; ++i) {
+      const int ex = scratch->tok_topk_ids[i];
+      const int b = owner[(size_t)ex];
+      place += std::to_string(ex) + "@" + (b >= 0 ? std::to_string(site.pools[(size_t)b].device) : std::string("c")) + ":" +
+               std::to_string(physical[(size_t)ex]) + " ";
+    }
+    LOG_INFO("[DSV41-HASH] pos=%d layer=%d S=%d ids=%016llx w=%016llx place=%s\n", trace_pos, site.layer, g.S,
+             (unsigned long long)fnv(scratch->tok_topk_ids.data(), cnt * sizeof(int)),
+             (unsigned long long)fnv(scratch->tok_topk_weights.data(), cnt * sizeof(float)), place.c_str());
+  }
   LOG_INFO("[DSV41-CACHE-MOE] layer=%d tokens=%d held=%zu misses=%d "
            "staged=%d cpu_spill=%zu "
            "route_ms=%.3f upload_ms=%.3f payload_ms=%.3f prefetched=%d "
