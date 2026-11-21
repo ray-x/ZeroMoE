@@ -758,14 +758,6 @@ std::vector<std::unique_ptr<V41CacheMoeSite>> &v41_sites_for(const FullGraph &g)
   return g.decode_mode ? g_v41_decode_cache_sites : g_v41_cache_sites;
 }
 
-// TEMPORARY A/B (ZEROMOE_DSV41_DECODE_PILOT=1): the batch-prefill next-layer pilot prefetch in decode and verify
-// passes too. Remove once the A/B is decided.
-bool v41_decode_pilot_prefetch() {
-  static const bool on = [] { const char *v = std::getenv("ZEROMOE_DSV41_DECODE_PILOT"); return v && v[0] == '1'; }();
-  return on;
-}
-bool v41_pilot_prefetch(const FullGraph &g) { return g.decode_mode ? v41_decode_pilot_prefetch() : g.S >= 512; }
-
 void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
                             int ith, int, void *ud) {
   if (ith) return;
@@ -1739,7 +1731,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   // next layer's attention compute. The next layer's cache step finds them in
   // flight and waits only for the rest.
   int prefetched = 0;
-  if (v41_pilot_prefetch(g) && async_upload && site.layer + 1 < c.n_layers &&
+  if (!g.decode_mode && g.S >= 512 && async_upload && site.layer + 1 < c.n_layers &&
       topo->expert_compact_layout) {
     const int next = site.layer + 1;
     const int budget = topo->expert_compact_shared_dynamic_slots - misses - 16;
@@ -2074,7 +2066,7 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
     n_route_args = 2;
     // Batch prefill: the next layer's router on this layer's FFN input
     // predicts which experts it will need; the cache step prefetches those.
-    if (v41_pilot_prefetch(g) && layer + 1 < (int)c.n_layers) {
+    if (!g.decode_mode && g.S >= 512 && layer + 1 < (int)c.n_layers) {
       const std::string q = "blk." + std::to_string(layer + 1) + ".";
       auto *nw1 = v41_weight(g, g.ctx, q + "ffn_norm.weight");
       auto *rw1 = v41_weight(g, g.ctx, q + "ffn_gate_inp.weight");
