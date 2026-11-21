@@ -1788,6 +1788,15 @@ void verify_before_compute(DecodeGraph &g, int pos) {
           rows.size() != (size_t)ggml_nelements(t))
         throw std::runtime_error("DeepSeek-V4.1 verify Engram rows unavailable");
       std::memcpy(t->data, rows.data(), rows.size() * sizeof(float));
+      if (std::getenv("ZEROMOE_NET_HASH_DIAG")) {  // TEMPORARY determinism diagnostic
+        auto fnv = [](const void *p, size_t n) { uint64_t h = 1469598103934665603ull; auto *b = static_cast<const unsigned char *>(p);
+          for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; } return h; };
+        LOG_INFO("[DSV41-HASH-ENGRAM] pos=%d layer=%d S=%d rows=%016llx toks=%016llx hist=%016llx next=%d\n", pos, layer, S,
+                 (unsigned long long)fnv(rows.data(), rows.size() * sizeof(float)),
+                 (unsigned long long)fnv(g.tok_buf.data(), (size_t)S * sizeof(g.tok_buf[0])),
+                 (unsigned long long)fnv(g.engram_hist.data(), g.engram_hist.size() * sizeof(g.engram_hist[0])),
+                 (int)g.engram_next_pos);
+      }
     }
   }
   const int W = g.raw_window;
