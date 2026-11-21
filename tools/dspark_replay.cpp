@@ -19,6 +19,7 @@
 int main(int argc, char **argv) {
   std::string draft, target, dump, out;
   int device = 0, gap_ms = 0;
+  bool warm = false;
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string k = argv[i];
     if (k == "--draft") draft = argv[i + 1];
@@ -27,6 +28,7 @@ int main(int argc, char **argv) {
     else if (k == "--device") device = std::atoi(argv[i + 1]);
     else if (k == "--out") out = argv[i + 1];
     else if (k == "--gap-ms") gap_ms = std::atoi(argv[i + 1]);  // idle time before each draft (decode-loop cadence)
+    else if (k == "--warm") warm = std::atoi(argv[i + 1]) != 0;  // keep the GPU warm during the gap
     else { std::fprintf(stderr, "unknown option %s\n", k.c_str()); return 2; }
   }
   if (draft.empty() || target.empty() || dump.empty()) {
@@ -76,7 +78,10 @@ int main(int argc, char **argv) {
     for (size_t i = s; i < e; ++i) {
       if (i >= s + (size_t)W && i + (size_t)B + 1 < e) {
         zeromoe::dspark::DraftResult r;
-        if (gap_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(gap_ms));
+        if (gap_ms > 0) {
+          if (warm) d->keep_warm(gap_ms * 1000);
+          std::this_thread::sleep_for(std::chrono::milliseconds(gap_ms));
+        }
         if (!d->draft(tok[i], pos[i], r)) { std::fprintf(stderr, "draft failed at %zu\n", i); return 1; }
         int m = 0;
         while (m < B && r.tokens[(size_t)m] == tok[i + 1 + (size_t)m]) ++m;

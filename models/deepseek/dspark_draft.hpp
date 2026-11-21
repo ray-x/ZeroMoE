@@ -45,6 +45,9 @@ class Draft {
   // Forget the ring (new request).
   void reset();
   bool draft(int anchor_token, int anchor_pos, DraftResult &out);
+  // Keep the draft GPU at working clocks for about `microseconds` (one spinning thread on a side stream), so the
+  // next draft() after an idle gap does not start at idle clocks. Cheap; call when the target pass starts.
+  void keep_warm(int microseconds);
 
   struct Impl;
 

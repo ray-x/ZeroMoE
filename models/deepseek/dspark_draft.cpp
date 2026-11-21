@@ -16,6 +16,10 @@
 #include <cstring>
 #include <map>
 
+#include <cuda_runtime.h>
+
+extern "C" bool dspark_keep_warm_launch(void *stream, int microseconds);
+
 namespace zeromoe::dspark {
 
 namespace {
@@ -129,8 +133,15 @@ struct Draft::Impl {
   ggml_gallocr_t dalloc = nullptr;
   ggml_tensor *d_x = nullptr, *d_pos = nullptr, *d_mask = nullptr, *d_anchor = nullptr;
   std::vector<ggml_tensor *> d_tok, d_conf;
+  int device = 0;
+  cudaStream_t warm_stream = nullptr;
 
   ~Impl() {
+    if (warm_stream) {
+      cudaSetDevice(device);
+      cudaStreamSynchronize(warm_stream);
+      cudaStreamDestroy(warm_stream);
+    }
     if (ialloc) ggml_gallocr_free(ialloc);
     if (dalloc) ggml_gallocr_free(dalloc);
     if (ictx) ggml_free(ictx);
@@ -362,6 +373,7 @@ std::unique_ptr<Draft> Draft::load(const std::string &draft_path, const std::str
     return nullptr;
   }
 
+  m->device = device;
   m->be = ggml_backend_cuda_init(device);
   if (!m->be) { err = "CUDA backend init failed for device " + std::to_string(device); return nullptr; }
 
@@ -427,6 +439,16 @@ std::unique_ptr<Draft> Draft::load(const std::string &draft_path, const std::str
   }
   if (!m->build_inject(err) || !m->build_draft(err)) return nullptr;
   return std::unique_ptr<Draft>(new Draft(std::move(m)));
+}
+
+void Draft::keep_warm(int microseconds) {
+  auto &m = *impl_;
+  int prev = 0;
+  cudaGetDevice(&prev);
+  cudaSetDevice(m.device);
+  if (!m.warm_stream) cudaStreamCreateWithPriority(&m.warm_stream, cudaStreamNonBlocking, 0);
+  if (m.warm_stream) dspark_keep_warm_launch(m.warm_stream, microseconds);
+  cudaSetDevice(prev);
 }
 
 void Draft::reset() { impl_->ring_pos.assign((size_t)impl_->swa, INT_MIN); }

@@ -626,6 +626,7 @@ if(GGML_CUDA)
         kernels/math/attn_score_softmax.cu
         kernels/models/dsv4_score_softmax.cu
         kernels/models/dsv41_head_attention.cu
+        kernels/models/dspark_keep_warm.cu
         kernels/models/dsv41_indexer_score.cu
         kernels/quant/dequant_bf16.cu
         kernels/math/expert_accum.cu
@@ -836,9 +837,10 @@ if(GGML_CUDA)
     endif()
 
     # Engine DSpark draft replayed over a target feature dump (acceptance + per-pass timing).
-    add_executable(dspark_replay tools/dspark_replay.cpp models/deepseek/dspark_draft.cpp)
+    add_executable(dspark_replay tools/dspark_replay.cpp models/deepseek/dspark_draft.cpp
+        kernels/models/dspark_keep_warm.cu)
     target_include_directories(dspark_replay PRIVATE models/deepseek models/graph ${ZEROMOE_GGML_SRC_DIR})
-    target_link_libraries(dspark_replay PRIVATE ggml ggml-cuda)
+    target_link_libraries(dspark_replay PRIVATE ggml ggml-cuda CUDA::cudart)
 
     # Native test harness
     add_executable(zeromoe_tests
