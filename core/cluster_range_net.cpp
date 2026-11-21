@@ -31,7 +31,9 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <mutex>
 #include <sstream>
+#include <thread>
 
 extern "C" bool dspark_keep_warm_launch(void *stream, int microseconds);
 
@@ -49,6 +51,8 @@ int keep_warm_us() {
 void keep_gpus_warm() {
   const int us = keep_warm_us();
   if (us <= 0) return;
+  static std::mutex mu;
+  std::lock_guard<std::mutex> lock(mu);
   static std::vector<cudaStream_t> streams;
   int n = 0, prev = 0;
   if (cudaGetDeviceCount(&n) != cudaSuccess) return;
@@ -416,7 +420,8 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
     auto inner = handler.on_step;
     handler.on_step = [inner](MsgType kind, const StepView &sv, ResultPayload &r, std::string &e) {
       const StepOutcome o = inner(kind, sv, r, e);
-      keep_gpus_warm();  // the next step arrives after the master's range and the link
+      // The next step arrives after the master's range and the link; launch off the reply path.
+      if (keep_warm_us() > 0) std::thread([] { keep_gpus_warm(); }).detach();
       return o;
     };
   }
