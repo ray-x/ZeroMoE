@@ -407,6 +407,7 @@ std::unique_ptr<Draft> Draft::load(const std::string &draft_path, const std::str
   std::vector<std::pair<ggml_tensor *, std::pair<const GgufFile *, std::string>>> loads;
   struct Slices { ggml_tensor *t; std::string name; std::vector<int> experts; };
   std::vector<Slices> sliced;
+  std::vector<std::pair<ggml_tensor *, std::string>> requant;
   for (int64_t i = 0; i < n_draft; ++i) {
     const char *name = gguf_get_tensor_name(df.g, i);
     auto *src = df.tensor(name);
@@ -419,6 +420,15 @@ std::unique_ptr<Draft> Draft::load(const std::string &draft_path, const std::str
       ggml_set_name(t, name);
       m->w[name] = t;
       sliced.push_back({t, nm, m->keep[(size_t)stage]});
+      continue;
+    }
+    if (nm == "markov_w2.weight" && src->type == GGML_TYPE_F16 && src->ne[0] % 32 == 0 &&
+        std::getenv("ZEROMOE_DSPARK_MARKOV_Q8") && std::getenv("ZEROMOE_DSPARK_MARKOV_Q8")[0] == '1') {
+      // TEMPORARY A/B: the Markov head as Q8_0 (read 5x per pass; proposals are verified exactly).
+      auto *t = ggml_new_tensor_2d(m->wctx, GGML_TYPE_Q8_0, src->ne[0], src->ne[1]);
+      ggml_set_name(t, name);
+      m->w[name] = t;
+      requant.push_back({t, nm});
       continue;
     }
     auto *t = ggml_dup_tensor(m->wctx, src);
@@ -467,6 +477,21 @@ std::unique_ptr<Draft> Draft::load(const std::string &draft_path, const std::str
       for (size_t j = 0; j < m->keep[il].size(); ++j) r[(size_t)m->keep[il][j]] = (float)j;
       ggml_backend_tensor_set(m->remap[il], r.data(), 0, r.size() * sizeof(float));
     }
+  for (auto &[t, nm] : requant) {
+    const int64_t n0 = t->ne[0], n1 = t->ne[1];
+    std::vector<ggml_fp16_t> h((size_t)(n0 * n1));
+    const size_t off = df.offset(nm);
+    if (off == SIZE_MAX || !read_at(df.path, off, h.data(), h.size() * sizeof(ggml_fp16_t))) {
+      err = "cannot read tensor " + nm;
+      return nullptr;
+    }
+    std::vector<float> f(h.size());
+    ggml_fp16_to_fp32_row(h.data(), f.data(), (int64_t)h.size());
+    std::vector<uint8_t> q(ggml_nbytes(t));
+    ggml_quantize_chunk(GGML_TYPE_Q8_0, f.data(), q.data(), 0, n1, n0, nullptr);
+    ggml_backend_tensor_set(t, q.data(), 0, q.size());
+    std::fprintf(stderr, "[DSPARK] %s requantised F16 -> Q8_0 [%lld x %lld]\n", nm.c_str(), (long long)n0, (long long)n1);
+  }
   for (auto &[t, src] : loads) {
     const size_t n = ggml_nbytes(t);
     stage.resize(n);
