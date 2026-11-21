@@ -2009,6 +2009,7 @@ bool deepseek_v41_full_graph_decode_run(StreamingEngine &e, float *hidden,
     std::memcpy(g.hc_carry_in->data, e.hc_pending_pre_mix.data(), g.HC * sizeof(float));
   raw_swa_before_compute(g, pos);
   const auto start = std::chrono::steady_clock::now();
+  v41_device_routes_before_decode(*g.engine);
   const auto status = ggml_backend_sched_graph_compute(g.sched, g.graph);
   if (status == GGML_STATUS_SUCCESS) raw_swa_after_compute(g, pos);
   if (g.cache_moe_graph)
@@ -2126,6 +2127,7 @@ bool deepseek_v41_decode_range_run(StreamingEngine &e, int lo, int hi, int pos, 
   std::memcpy(g.hc_carry_in->data, io.carry_in, (size_t)g.HC * sizeof(float));
   raw_swa_before_compute(g, pos);
   const auto start = std::chrono::steady_clock::now();
+  v41_device_routes_before_decode(*g.engine);
   const auto status = ggml_backend_sched_graph_compute(g.sched, g.graph);
   if (status == GGML_STATUS_SUCCESS) raw_swa_after_compute(g, pos);
   if (g.cache_moe_graph) v41_cache_moe_sites_release_holds();
@@ -2196,6 +2198,7 @@ bool deepseek_v41_verify_run(StreamingEngine &e, int lo, int hi, int pos, int S,
   std::memcpy(g.hc_carry_in->data, io.carry_in, (size_t)g.HC * S * sizeof(float));
   verify_before_compute(g, pos);
   const auto start = std::chrono::steady_clock::now();
+  v41_device_routes_before_decode(*g.engine);
   const auto status = ggml_backend_sched_graph_compute(g.sched, g.graph);
   if (status == GGML_STATUS_SUCCESS) {
     ggml_backend_tensor_get(g.wb16, g.raw_stage.data(), 0, ggml_nbytes(g.wb16));

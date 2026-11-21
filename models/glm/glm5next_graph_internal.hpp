@@ -664,6 +664,8 @@ bool graph_alloc_vram_headroom_ok(const FullGraph &g, const char *log_tag);
 ggml_tensor *resident_tensor(FullGraph &g, ggml_context *ctx, const std::string &name);
 ggml_tensor *build_ffn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur, int layer, ggml_tensor *forced_ids);
 void v41_cache_moe_sites_reset();
+// Device route tables (ZEROMOE_DSV41_DEVICE_ROUTES): rebuild if dirty and start the miss server.
+void v41_device_routes_before_decode(StreamingEngine &e);
 // Drop the decode sites built by one graph (before that graph is destroyed).
 void v41_cache_moe_sites_drop(const FullGraph *g);
 // Largest S of a multi-token decode (verify) graph.

@@ -21,6 +21,7 @@
 #include "prefill_warmup_manager.hpp"
 #include "cpu_expert_executor.hpp"
 #include "cuda_device_op.hpp"
+#include "dsv41_device_routes.h"
 #include <algorithm>
 #include <omp.h>
 #include <thread>
@@ -724,6 +725,10 @@ struct V41CacheMoeSite {
     size_t bytes = 0;
   };
   std::vector<std::unique_ptr<Xfer>> xfers;
+  // Device routing (ZEROMOE_DSV41_DEVICE_ROUTES=1, decode/verify graphs): the payload comes from a device-op
+  // marker that maps the GPU router's ids through the device route tables (dsv41_device_routes.cu).
+  zeromoe::graph::CudaDeviceOpContext route_op;
+  Dsv41RouteTags route_tags{};
   std::vector<V41CachePool> pools;
   std::vector<V41CacheHold> holds;
   std::future<void> cpu_job;
@@ -758,6 +763,7 @@ std::vector<std::unique_ptr<V41CacheMoeSite>> &v41_sites_for(const FullGraph &g)
   return g.decode_mode ? g_v41_decode_cache_sites : g_v41_cache_sites;
 }
 
+void v41_dr_mark_dirty();
 void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
                             int ith, int, void *ud) {
   if (ith) return;
@@ -768,6 +774,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   auto &e = *g.engine;
   const auto &c = e.model_file.architecture_config;
   if (site.cpu_job.valid()) site.cpu_job.get();
+  v41_dr_mark_dirty();  // the host path may change the cache; device route tables are rebuilt before decode
   RAMSafetyManager *ram = nullptr;
   LockFreePrefetcher *prefetch = nullptr;
   LayerScratch *scratch = nullptr;
@@ -1864,6 +1871,266 @@ ggml_tensor *v41_xfer_marker(FullGraph &g, zeromoe::graph::CudaDeviceOpContext &
   return m;
 }
 
+// ---- device routing (TEMPORARY A/B: ZEROMOE_DSV41_DEVICE_ROUTES=1) -----------------------------------------------
+// Decode/verify graphs map the GPU router's ids to cache slots on the device (kernels/models/dsv41_device_routes.cu)
+// instead of a host node per layer, so a layer needs no CPU split. Two device tables on the graph GPU:
+//   fwd[layer * n_experts + expert] = (pool << 24) | slot (pool = registry index), -1 = unknown
+//   tag[pool][slot] = layer * n_experts + expert, -1 = empty
+// A route hits only when both agree. Misses go to one request ring in mapped host memory; the miss server thread
+// below uploads them through the topology, rewrites both tables and releases the kernel. The tables are rebuilt
+// from the topology whenever the host routes node (prefill, or decode with the switch off) may have changed the cache.
+bool v41_device_routes_enabled() {
+  static const bool on = [] { const char *v = std::getenv("ZEROMOE_DSV41_DEVICE_ROUTES"); return v && v[0] == '1'; }();
+  return on;
+}
+
+struct V41DeviceRoutes {
+  std::mutex mu;  // registry/table build vs. the server
+  StreamingEngine *engine = nullptr;
+  int device = -1, n_layers = 0, n_experts = 0;
+  int32_t *d_fwd = nullptr;
+  std::vector<int32_t> h_fwd;
+  struct Pool { V41CachePool pool; int32_t *d_tag = nullptr; std::vector<int32_t> h_tag; };
+  std::vector<Pool> pools;                   // registry, keyed by pool.base
+  std::vector<std::vector<int>> layer_pools; // per layer: registry ids in the site's pool order
+  Dsv41MissRing *ring = nullptr, *ring_dev = nullptr;
+  int32_t *d_seq = nullptr;
+  std::atomic<bool> dirty{true};
+  std::atomic<bool> stop{false};
+  std::thread server;
+  std::vector<V41CacheHold> holds;          // the last request's experts (released by the next request)
+  // stats
+  std::atomic<long> requests{0}, uploads{0}, unresolved{0};
+  std::atomic<double> server_ms{0.0};
+};
+V41DeviceRoutes g_v41_dr;
+void v41_dr_mark_dirty() { g_v41_dr.dirty = true; }
+
+int v41_dr_pool_id(const V41CachePool &p) {
+  for (size_t i = 0; i < g_v41_dr.pools.size(); ++i)
+    if (g_v41_dr.pools[i].pool.base == p.base && g_v41_dr.pools[i].pool.device == p.device) return (int)i;
+  return -1;
+}
+
+// Called while building a decode site: registers its pools and allocates the shared state once.
+bool v41_dr_register_site(FullGraph &g, V41CacheMoeSite &site) {
+  auto &d = g_v41_dr;
+  std::lock_guard<std::mutex> lock(d.mu);
+  const auto &c = g.engine->model_file.architecture_config;
+  if (!d.engine) {
+    d.engine = g.engine;
+    d.device = g.device;
+    d.n_layers = (int)c.n_layers;
+    d.n_experts = (int)c.n_experts;
+    int prev = 0;
+    cudaGetDevice(&prev);
+    cudaSetDevice(d.device);
+    const size_t nf = (size_t)d.n_layers * d.n_experts;
+    d.h_fwd.assign(nf, -1);
+    bool ok = cudaMalloc(&d.d_fwd, nf * sizeof(int32_t)) == cudaSuccess &&
+              cudaMemcpy(d.d_fwd, d.h_fwd.data(), nf * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaHostAlloc(reinterpret_cast<void **>(&d.ring), sizeof(Dsv41MissRing), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+              cudaHostGetDevicePointer(reinterpret_cast<void **>(&d.ring_dev), d.ring, 0) == cudaSuccess &&
+              cudaMalloc(&d.d_seq, sizeof(int32_t)) == cudaSuccess && cudaMemset(d.d_seq, 0, sizeof(int32_t)) == cudaSuccess;
+    if (ok) std::memset(d.ring, 0, sizeof(Dsv41MissRing));
+    cudaSetDevice(prev);
+    if (!ok) { LOG_ERROR("[DSV41-DEVICE-ROUTES] allocation failed\n"); d.engine = nullptr; return false; }
+    d.layer_pools.assign((size_t)d.n_layers, {});
+  }
+  if (site.pools.size() > DSV41_ROUTE_MAX_POOLS) return false;
+  std::vector<int> ids;
+  for (const auto &p : site.pools) {
+    int id = v41_dr_pool_id(p);
+    if (id < 0) {
+      V41DeviceRoutes::Pool np;
+      np.pool = p;
+      np.h_tag.assign((size_t)p.slots, -1);
+      int prev = 0;
+      cudaGetDevice(&prev);
+      cudaSetDevice(d.device);
+      const bool ok = cudaMalloc(&np.d_tag, (size_t)p.slots * sizeof(int32_t)) == cudaSuccess &&
+                      cudaMemcpy(np.d_tag, np.h_tag.data(), (size_t)p.slots * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess;
+      cudaSetDevice(prev);
+      if (!ok) return false;
+      d.pools.push_back(std::move(np));
+      id = (int)d.pools.size() - 1;
+    }
+    ids.push_back(id);
+  }
+  auto &lp = d.layer_pools[(size_t)site.layer];
+  if (lp.empty()) lp = ids;
+  else if (lp != ids) { LOG_ERROR("[DSV41-DEVICE-ROUTES] layer %d pools differ between graphs\n", site.layer); return false; }
+  for (size_t b = 0; b < ids.size(); ++b) site.route_tags.tag[b] = d.pools[(size_t)ids[b]].d_tag;
+  d.dirty = true;
+  return true;
+}
+
+// Rebuild both tables from the topology (all registered layers).
+void v41_dr_rebuild(GpuTopology *topo) {
+  auto &d = g_v41_dr;
+  std::fill(d.h_fwd.begin(), d.h_fwd.end(), -1);
+  for (auto &p : d.pools) std::fill(p.h_tag.begin(), p.h_tag.end(), -1);
+  {
+    std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
+    for (int L = 0; L < d.n_layers; ++L) {
+      const auto &lp = d.layer_pools[(size_t)L];
+      if (lp.empty()) continue;
+      for (int ex = 0; ex < d.n_experts; ++ex) {
+        auto *loc = topo->find_expert(L, ex);
+        if (!loc || !loc->device_ptr || !loc->upload_ready) continue;
+        for (size_t b = 0; b < lp.size(); ++b) {
+          auto &P = d.pools[(size_t)lp[b]];
+          int slot = -1;
+          if (!v41_cache_pool_matches_location(P.pool, *loc, L, topo->expert_compact_layout) ||
+              !v41_cache_pool_slot(P.pool, loc->device_ptr, slot))
+            continue;
+          d.h_fwd[(size_t)L * d.n_experts + ex] = ((int32_t)b << 24) | slot;
+          P.h_tag[(size_t)slot] = L * d.n_experts + ex;
+          break;
+        }
+      }
+    }
+  }
+  int prev = 0;
+  cudaGetDevice(&prev);
+  cudaSetDevice(d.device);
+  cudaMemcpy(d.d_fwd, d.h_fwd.data(), d.h_fwd.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+  for (auto &p : d.pools) cudaMemcpy(p.d_tag, p.h_tag.data(), p.h_tag.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+  cudaSetDevice(prev);
+}
+
+// Serve one request: hold the layer's resident experts, upload the misses, rewrite both tables.
+void v41_dr_serve(RAMSafetyManager *ram, GpuTopology *topo) {
+  auto &d = g_v41_dr;
+  auto &e = *d.engine;
+  const auto t0 = std::chrono::steady_clock::now();
+  for (auto &h : d.holds) h.topo->release_hold(h.layer, h.expert, h.ptr, false);
+  d.holds.clear();
+  const int L = d.ring->layer, n = std::min<int>(d.ring->n, DSV41_MISS_RING_MAX);
+  const auto &lp = d.layer_pools[(size_t)L];
+  std::vector<int> seen;
+  auto place = [&](int ex, ExpertLocation *loc) {
+    for (size_t b = 0; b < lp.size(); ++b) {
+      auto &P = d.pools[(size_t)lp[b]];
+      int slot = -1;
+      if (!v41_cache_pool_matches_location(P.pool, *loc, L, topo->expert_compact_layout) ||
+          !v41_cache_pool_slot(P.pool, loc->device_ptr, slot))
+        continue;
+      const int32_t code = ((int32_t)b << 24) | slot, key = L * d.n_experts + ex;
+      d.h_fwd[(size_t)key] = code;
+      P.h_tag[(size_t)slot] = key;
+      cudaMemcpy(d.d_fwd + key, &code, sizeof(int32_t), cudaMemcpyHostToDevice);
+      cudaMemcpy(P.d_tag + slot, &key, sizeof(int32_t), cudaMemcpyHostToDevice);
+      return true;
+    }
+    return false;
+  };
+  // Hold every routed expert that is resident first, so the uploads below cannot evict them.
+  std::vector<int> missing;
+  for (int i = 0; i < n; ++i) {
+    const int ex = d.ring->experts[i];
+    if (ex < 0 || ex >= d.n_experts || std::find(seen.begin(), seen.end(), ex) != seen.end()) continue;
+    seen.push_back(ex);
+    std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
+    auto *loc = topo->find_expert(L, ex);
+    if (loc && loc->device_ptr && loc->upload_ready && topo->hold_for_compute(L, ex, loc->device_ptr, false)) {
+      d.holds.push_back({topo, L, ex, loc->device_ptr});
+      if (d.ring->miss[i]) place(ex, loc);  // resident but the tables were stale
+    } else {
+      missing.push_back(ex);
+    }
+  }
+  struct Pending { int ex; ExpertLocation *loc; MoEExpertBlock *block; };
+  std::vector<Pending> pend;
+  for (int ex : missing) {
+    MoEExpertBlock *block = ram->get_expert(e, L, ex);
+    if (!block || !block->slab_buffer) { ++d.unresolved; continue; }
+    ram->ram_pin(*block);
+    const size_t bytes = block->gate_proj.meta.size_bytes + block->up_proj.meta.size_bytes + block->down_proj.meta.size_bytes;
+    ExpertLocation *loc = nullptr;
+    {
+      std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
+      loc = topo->upload_expert_async(L, ex, block->slab_buffer, bytes, d.device, block->slab_pinned, false);
+      if (!loc) loc = topo->upload_expert_async(L, ex, block->slab_buffer, bytes, -1, block->slab_pinned, false);
+      if (!loc) loc = topo->upload_expert(L, ex, block->slab_buffer, bytes);
+      if (loc && loc->device_ptr && topo->hold_for_compute(L, ex, loc->device_ptr, false))
+        d.holds.push_back({topo, L, ex, loc->device_ptr});
+    }
+    if (!loc || !loc->device_ptr) { ram->ram_unpin(*block); ++d.unresolved; continue; }
+    pend.push_back({ex, loc, block});
+    ++d.uploads;
+  }
+  for (auto &p : pend) {
+    if (!p.loc->upload_ready && p.loc->upload_event) cudaEventSynchronize(p.loc->upload_event);
+    ram->ram_unpin(*p.block);
+    if (!place(p.ex, p.loc)) ++d.unresolved;
+  }
+  d.server_ms = d.server_ms + std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  ++d.requests;
+}
+
+void v41_dr_server_loop(RAMSafetyManager *ram, GpuTopology *topo) {
+  auto &d = g_v41_dr;
+  cudaSetDevice(d.device);
+  int32_t last = d.ring->seq;
+  while (!d.stop.load(std::memory_order_relaxed)) {
+    const int32_t seq = d.ring->seq;
+    if (seq == last) {
+#if defined(__x86_64__)
+      __builtin_ia32_pause();
+#endif
+      continue;
+    }
+    std::atomic_thread_fence(std::memory_order_acquire);
+    {
+      std::lock_guard<std::mutex> lock(d.mu);
+      v41_dr_serve(ram, topo);
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+    d.ring->done = seq;
+    last = seq;
+  }
+}
+
+// Before a decode/verify graph runs: start the server, and rebuild the tables if the host path touched the cache.
+void v41_dr_before_decode(StreamingEngine &e) {
+  auto &d = g_v41_dr;
+  if (!v41_device_routes_enabled() || !d.engine) return;
+  RAMSafetyManager *ram = nullptr;
+  LockFreePrefetcher *prefetch = nullptr;
+  LayerScratch *scratch = nullptr;
+  if (!deepseek_v41_graph_runtime(e, ram, prefetch, scratch) || !ram->vram_cache) return;
+  if (d.dirty.exchange(false)) {
+    std::lock_guard<std::mutex> lock(d.mu);
+    for (auto &h : d.holds) h.topo->release_hold(h.layer, h.expert, h.ptr, false);
+    d.holds.clear();
+    v41_dr_rebuild(ram->vram_cache);
+  }
+  if (!d.server.joinable()) d.server = std::thread(v41_dr_server_loop, ram, ram->vram_cache);
+}
+
+void v41_dr_shutdown() {
+  auto &d = g_v41_dr;
+  if (d.server.joinable()) { d.stop = true; d.server.join(); d.stop = false; }
+  if (d.requests)
+    LOG_INFO("[DSV41-DEVICE-ROUTES] requests=%ld uploads=%ld unresolved=%ld server=%.1f ms (%.3f ms/request)\n",
+             d.requests.load(), d.uploads.load(), d.unresolved.load(), d.server_ms.load(),
+             d.server_ms.load() / std::max<long>(1, d.requests.load()));
+  for (auto &h : d.holds) h.topo->release_hold(h.layer, h.expert, h.ptr, false);
+  d.holds.clear();
+}
+
+bool v41_route_map_enqueue(const ggml_tensor *node, void *stream, void *user) {
+  auto &site = *static_cast<V41CacheMoeSite *>(user);
+  auto &g = *site.g;
+  const auto &c = g.engine->model_file.architecture_config;
+  const int width = int(site.pools.size()) * 2 * c.topk;
+  return dsv41_route_map_launch(static_cast<const int32_t *>(node->src[2]->data),
+                                static_cast<const float *>(node->src[3]->data), g.S * c.topk, c.topk, site.layer,
+                                c.n_experts, g_v41_dr.d_fwd, site.route_tags, (int)site.pools.size(),
+                                g_v41_dr.ring_dev, g_v41_dr.d_seq, static_cast<float *>(node->data), width, stream);
+}
+
 // The decode router runs on the GPU unless something needs the host router:
 // a CPU expert lane (needs the normed input on the host), hash/group
 // routing, another gating function, or the pilot predictors that live in
@@ -2084,17 +2351,36 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
   }
   const int x_width = ptr->gpu_routes ? 0 : g.D;
   const int width = x_width + int(ptr->pools.size()) * 2 * c.topk;
-  auto *payload = ggml_custom_4d(g.ctx, GGML_TYPE_F32, width, g.S, 1, 1,
-                                 route_args, n_route_args,
-                                 [](ggml_tensor *dst, int ith, int nth, void *ud) {
-    v41_cache_routes_node(dst, dst->src[0], ith, nth, ud);
-  }, 1, ptr);
-  if (!payload) {
-    LOG_ERROR("[DSV41-CACHE-MOE] layer=%d route payload node allocation failed\n",
-              layer);
-    return nullptr;
+  ggml_tensor *payload = nullptr;
+  const bool device_routes = v41_device_routes_enabled() && g.decode_mode && ptr->gpu_routes &&
+      g.S * c.topk <= DSV41_MISS_RING_MAX && ptr->pools.size() <= DSV41_ROUTE_MAX_POOLS &&
+      mmid_negative_skip_available() && (g.S == 1 || mmid_negative_skip_batched_available()) &&
+      !ptr->cpu_cold_graph;
+  if (device_routes) {
+    // Same payload layout as the host node (per pool: slot ids then weights), produced on the graph GPU.
+    if (!v41_dr_register_site(g, *ptr)) return nullptr;
+    ptr->route_op.enqueue = v41_route_map_enqueue;
+    ptr->route_op.user = ptr;
+    auto *out = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, width, g.S);
+    payload = ggml_cpy(g.ctx, ggml_dup_tensor(g.ctx, out), out);
+    payload->extra = &ptr->route_op;
+    payload->src[2] = route_args[0];
+    payload->src[3] = route_args[1];
+    ggml_set_name(payload, ("dsv41_route_map_l" + std::to_string(layer)).c_str());
+    ggml_backend_sched_set_tensor_backend(g.sched, payload, g.cuda);
+  } else {
+    payload = ggml_custom_4d(g.ctx, GGML_TYPE_F32, width, g.S, 1, 1,
+                             route_args, n_route_args,
+                             [](ggml_tensor *dst, int ith, int nth, void *ud) {
+      v41_cache_routes_node(dst, dst->src[0], ith, nth, ud);
+    }, 1, ptr);
+    if (!payload) {
+      LOG_ERROR("[DSV41-CACHE-MOE] layer=%d route payload node allocation failed\n",
+                layer);
+      return nullptr;
+    }
+    ggml_backend_sched_set_tensor_backend(g.sched, payload, g.cpu);
   }
-  ggml_backend_sched_set_tensor_backend(g.sched, payload, g.cpu);
   if (!x) x = ggml_cont(g.ctx, ggml_view_2d(g.ctx, payload, g.D, g.S, payload->nb[1], 0));
   auto *x3 = ggml_reshape_3d(g.ctx, x, g.D, 1, g.S);
   ggml_tensor *sum = nullptr;
@@ -2500,7 +2786,10 @@ bool build_v41_graph(FullGraph &g, const int *token_ids) {
 
 } // namespace
 
+void v41_device_routes_before_decode(StreamingEngine &e) { v41_dr_before_decode(e); }
+
 void v41_cache_moe_sites_reset() {
+  v41_dr_shutdown();
   for (auto &site : g_v41_decode_cache_sites)
     if (site)
       site->release();
