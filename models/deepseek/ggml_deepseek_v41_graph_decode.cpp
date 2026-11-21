@@ -2095,6 +2095,11 @@ bool deepseek_v41_decode_range_run(StreamingEngine &e, int lo, int hi, int pos, 
   if (last && io.logits && io.vocab == g.logits->ne[0])
     ggml_backend_tensor_get(g.logits, io.logits, 0, ggml_nbytes(g.logits));
   read_dspark_taps(g, io.dspark_features, 1);
+  if (!g.dspark_taps.empty()) {  // same publication as deepseek_v41_full_graph_decode_run
+    e.dspark_features.resize((size_t)g.D * g.dspark_taps.size());
+    read_dspark_taps(g, e.dspark_features.data(), 1);
+    e.dspark_features_pos = pos;
+  }
   const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
   if (g.runs == 0) g.first_compute_ms = ms;
   else g.warm_compute_ms += ms;
