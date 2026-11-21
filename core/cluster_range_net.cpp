@@ -20,6 +20,7 @@
 #include <cuda_runtime.h>
 #include "cluster_session.hpp"
 #include "dspark_draft.hpp"
+#include "ggml.h"
 #include "ggml_deepseek_v41_graph.hpp"
 
 #include <algorithm>
@@ -185,7 +186,7 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
   std::unique_ptr<zeromoe::dspark::Draft> draft;
   // ZEROMOE_DSPARK_SEND_TAPS=1 (no worker draft): the master drafts. The worker still decides acceptance and commits,
   // and appends the committed rows' DSpark taps to each RESULT: int32 accepted, int32 rows, int32 pos0,
-  // float taps[rows][n_taps][D].
+  // f16 taps[rows][n_taps][D].
   const bool send_taps = dsv41 && std::getenv("ZEROMOE_DSPARK_SEND_TAPS") && std::getenv("ZEROMOE_DSPARK_SEND_TAPS")[0] == '1';
   if (send_taps && !engine.has_dspark_model)
     return std::unexpected("net worker: ZEROMOE_DSPARK_SEND_TAPS needs dspark_model_path (target taps) in the config");
@@ -251,11 +252,13 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
   };
   auto taps_after = [&](const float *feat, int rows, int pos0, int accepted, ResultPayload &r) {
     committed_end = pos0 + rows;
-    const size_t at = r.carry.size(), fbytes = static_cast<size_t>(rows) * n_taps * D * sizeof(float);
-    r.carry.resize(at + 12 + fbytes);
+    // F16 on the wire: the taps only feed the draft (its proposals are verified exactly), half the link bytes.
+    const size_t n = static_cast<size_t>(rows) * n_taps * D;
+    const size_t at = r.carry.size();
+    r.carry.resize(at + 12 + n * sizeof(ggml_fp16_t));
     const std::int32_t hdr[3] = {accepted, rows, pos0};
     std::memcpy(r.carry.data() + at, hdr, 12);
-    std::memcpy(r.carry.data() + at + 12, feat, fbytes);
+    ggml_fp32_to_fp16_row(feat, reinterpret_cast<ggml_fp16_t *>(r.carry.data() + at + 12), static_cast<int64_t>(n));
   };
   std::vector<float> v_streams, v_carry, v_logits, v_hidden;
   auto verify_step = [&](const StepView &sv, ResultPayload &r, std::string &e) -> StepOutcome {
@@ -622,6 +625,7 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
     // on this host; the worker (ZEROMOE_DSPARK_SEND_TAPS=1) returns the committed rows' taps instead of drafts.
     std::unique_ptr<zeromoe::dspark::Draft> mdraft;
     double m_draft_ms = 0, m_inject_ms = 0;
+    std::vector<float> tap_buf;
     long m_calls = 0;
     if (const char *dp = std::getenv("ZEROMOE_DSPARK_MASTER_DRAFT"); dp && dp[0]) {
       const char *tp = std::getenv("ZEROMOE_DSPARK_TARGET");
@@ -640,10 +644,13 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
         std::memcpy(hdr, o.carry.data() + prefix, 12);
         const size_t row_floats = static_cast<size_t>(mdraft->n_taps()) * D;
         if (hdr[0] < 1 || hdr[0] > rows || hdr[1] < 1 ||
-            o.carry.size() != prefix + 12 + static_cast<size_t>(hdr[1]) * row_floats * sizeof(float))
+            o.carry.size() != prefix + 12 + static_cast<size_t>(hdr[1]) * row_floats * sizeof(ggml_fp16_t))
           return false;
         acc = hdr[0];
-        const float *feat = reinterpret_cast<const float *>(o.carry.data() + prefix + 12);
+        tap_buf.resize(static_cast<size_t>(hdr[1]) * row_floats);
+        ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(o.carry.data() + prefix + 12), tap_buf.data(),
+                              static_cast<int64_t>(tap_buf.size()));
+        const float *feat = tap_buf.data();
         const auto t_i = Clock::now();
         for (int t = 0; t < hdr[1]; ++t)
           if (!mdraft->inject(feat + static_cast<size_t>(t) * row_floats, hdr[2] + t)) return false;
