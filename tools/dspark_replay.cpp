@@ -8,6 +8,7 @@
 #include "dspark_draft.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <chrono>
 #include <thread>
 #include <cstdio>
@@ -122,5 +123,15 @@ int main(int argc, char **argv) {
   std::printf("\n");
   stats(draft_ms, "draft pass (block, host embed + graph + readback)");
   stats(inject_ms, "inject (one position)");
+  auto ehist = d->expert_histogram();
+  for (size_t st = 0; st < ehist.size(); ++st) {
+    auto h = ehist[st];
+    std::sort(h.begin(), h.end(), std::greater<long>());
+    long tot = 0, used = 0;
+    for (long x : h) { tot += x; used += x > 0; }
+    auto cover = [&](double f) { long acc = 0; int k = 0; for (long x : h) { acc += x; ++k; if (acc >= f * tot) break; } return k; };
+    std::printf("draft stage %zu: %ld of %zu experts used; experts covering 90/95/99%% of routes: %d / %d / %d\n", st, used,
+                h.size(), cover(0.90), cover(0.95), cover(0.99));
+  }
   return 0;
 }

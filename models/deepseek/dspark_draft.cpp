@@ -133,6 +133,8 @@ struct Draft::Impl {
   ggml_gallocr_t dalloc = nullptr;
   ggml_tensor *d_x = nullptr, *d_pos = nullptr, *d_mask = nullptr, *d_anchor = nullptr;
   std::vector<ggml_tensor *> d_tok, d_conf;
+  std::vector<ggml_tensor *> d_route_ids;            // per stage [topk, T] I32 (expert usage stats)
+  std::vector<std::vector<long>> route_hist;         // per stage [n_exp]
   int device = 0;
   cudaStream_t warm_stream = nullptr;
 
@@ -232,6 +234,8 @@ struct Draft::Impl {
     spec.weights_scale = exp_scale;
     auto *probs = moe_routed::gate_probs(c, spec, W(p + "ffn_gate_inp.weight"), cur);
     auto *ids = moe_routed::select_ids(c, spec, probs, W(p + "exp_probs_b.bias"));
+    ggml_set_output(ids);
+    const_cast<Impl *>(this)->d_route_ids.push_back(ids);
     auto *wts = moe_routed::route_weights(c, spec, probs, ids);
     moe_routed::ExpertWeights ew;
     ew.gate = W(p + "ffn_gate_exps.weight");
@@ -502,7 +506,18 @@ bool Draft::draft(int anchor, int anchor_pos, DraftResult &out) {
     ggml_backend_tensor_get(m.d_conf[(size_t)t], &out.confidence[(size_t)t], 0, sizeof(float));
   }
   out.ms = ms_since(t0);
+  static const bool stats = std::getenv("ZEROMOE_DSPARK_EXPERT_STATS") != nullptr;
+  if (stats) {
+    if (m.route_hist.empty()) m.route_hist.assign(m.d_route_ids.size(), std::vector<long>((size_t)m.n_exp, 0));
+    std::vector<int32_t> ids((size_t)m.topk * T);
+    for (size_t st = 0; st < m.d_route_ids.size(); ++st) {
+      ggml_backend_tensor_get(m.d_route_ids[st], ids.data(), 0, ids.size() * sizeof(int32_t));
+      for (int32_t e : ids) if (e >= 0 && e < m.n_exp) ++m.route_hist[st][(size_t)e];
+    }
+  }
   return true;
 }
+
+std::vector<std::vector<long>> Draft::expert_histogram() const { return impl_->route_hist; }
 
 }  // namespace zeromoe::dspark

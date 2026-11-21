@@ -48,6 +48,8 @@ class Draft {
   // Keep the draft GPU at working clocks for about `microseconds` (one spinning thread on a side stream), so the
   // next draft() after an idle gap does not start at idle clocks. Cheap; call when the target pass starts.
   void keep_warm(int microseconds);
+  // Per-stage routed-expert counts (only with ZEROMOE_DSPARK_EXPERT_STATS=1).
+  std::vector<std::vector<long>> expert_histogram() const;
 
   struct Impl;
 
