@@ -42,12 +42,14 @@ namespace {
 
 using namespace zeromoe::net;
 
-// TEMPORARY A/B (ZEROMOE_GPU_KEEP_WARM_US=<us>): while this host waits for the other one, keep every visible GPU at
-// working clocks with one spinning thread per GPU (an idle GPU drops clocks within the ~40 ms wait and the next pass
-// starts slower). Remove once the A/B is decided.
+// While this host waits for the other one during DSpark decode, keep every visible GPU at working clocks with one
+// spinning thread per GPU: an idle GPU drops its clocks within the ~40 ms wait and the next pass (and the draft,
+// 8.0 -> 6.0 ms on the 2080 Ti) starts slower. On by default for DSpark; ZEROMOE_GPU_KEEP_WARM_US overrides the span
+// (0 disables).
+bool g_dspark_active = false;
 int keep_warm_us() {
-  static const int us = [] { const char *v = std::getenv("ZEROMOE_GPU_KEEP_WARM_US"); return v ? std::atoi(v) : 0; }();
-  return us;
+  static const int override_us = [] { const char *v = std::getenv("ZEROMOE_GPU_KEEP_WARM_US"); return v && v[0] ? std::atoi(v) : -1; }();
+  return override_us >= 0 ? override_us : (g_dspark_active ? 50000 : 0);
 }
 void keep_gpus_warm() {
   const int us = keep_warm_us();
@@ -191,6 +193,7 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
   if (send_taps && !engine.has_dspark_model)
     return std::unexpected("net worker: ZEROMOE_DSPARK_SEND_TAPS needs dspark_model_path (target taps) in the config");
   const int n_taps = engine.has_dspark_model ? static_cast<int>(engine.dspark_config.target_layers.size()) : 0;
+  g_dspark_active = draft || send_taps;
   int committed_end = -1;  // position after the last committed token (draft mode)
   double draft_ms_sum = 0.0, inject_ms_sum = 0.0;
   long draft_calls = 0;
@@ -608,6 +611,7 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
     // Speculative decode with the worker's DSpark draft. Each pass sends the anchor plus the leading drafts whose
     // confidence is >= threshold (at most ZEROMOE_DSPARK_MAX_DRAFTS, default 5); no draft above it = a plain step.
     const float th = static_cast<float>(std::atof(th_env));
+    g_dspark_active = true;
     const char *mx = std::getenv("ZEROMOE_DSPARK_MAX_DRAFTS");
     const int kmax = std::clamp(mx && mx[0] ? std::atoi(mx) : 5, 0, 7);
     // ZEROMOE_DSPARK_COST="c1,c2,...": measured ms of a pass that verifies 1, 2, ... positions (both ranges + link,
