@@ -1991,6 +1991,7 @@ bool deepseek_v41_decode_range_prepare(StreamingEngine &e, int lo, int hi, int p
   return decode_prepare_range(e, lo, hi, pos, token_ids);
 }
 
+void v41_repin_after_pass();
 bool deepseek_v41_full_graph_decode_run(StreamingEngine &e, float *hidden,
                                         int pos, const int *ids,
                                         float *logits, int vocab) {
@@ -2017,6 +2018,7 @@ bool deepseek_v41_full_graph_decode_run(StreamingEngine &e, float *hidden,
   if (status == GGML_STATUS_SUCCESS) raw_swa_after_compute(g, pos);
   if (g.cache_moe_graph)
     v41_cache_moe_sites_release_holds();
+  v41_repin_after_pass();
   if (status != GGML_STATUS_SUCCESS) {
     // Host cache nodes may already have published this token. Replaying a
     // legacy forward would apply state transitions twice: fail the request.
@@ -2134,6 +2136,7 @@ bool deepseek_v41_decode_range_run(StreamingEngine &e, int lo, int hi, int pos, 
   const auto status = ggml_backend_sched_graph_compute(g.sched, g.graph);
   if (status == GGML_STATUS_SUCCESS) raw_swa_after_compute(g, pos);
   if (g.cache_moe_graph) v41_cache_moe_sites_release_holds();
+  v41_repin_after_pass();
   if (status != GGML_STATUS_SUCCESS)
     throw std::runtime_error("DeepSeek-V4.1 decode range graph compute failed");
   if (io.streams_out)
@@ -2208,6 +2211,7 @@ bool deepseek_v41_verify_run(StreamingEngine &e, int lo, int hi, int pos, int S,
     ggml_backend_tensor_get(g.wb32, g.comp_stage_f32.data(), 0, ggml_nbytes(g.wb32));
   }
   v41_cache_moe_sites_release_holds();
+  v41_repin_after_pass();
   if (status != GGML_STATUS_SUCCESS)
     throw std::runtime_error("DeepSeek-V4.1 verify graph compute failed");
   g.verify_pos = pos;
@@ -2227,6 +2231,15 @@ bool deepseek_v41_verify_run(StreamingEngine &e, int lo, int hi, int pos, int S,
   return true;
 }
 
+// TEMPORARY A/B (ZEROMOE_REPIN=1, ZEROMOE_REPIN_SWAPS default 2, ZEROMOE_REPIN_MIN_HITS default 4): a few gradual
+// re-pin swaps after each decode/verify pass, while this host waits for the other one.
+void v41_repin_after_pass() {
+  static const bool on = [] { const char *v = std::getenv("ZEROMOE_REPIN"); return v && v[0] == '1'; }();
+  if (!on || !runtime_ram || !runtime_ram->vram_cache) return;
+  static const int swaps = [] { const char *v = std::getenv("ZEROMOE_REPIN_SWAPS"); return v && v[0] ? std::atoi(v) : 2; }();
+  static const int hits = [] { const char *v = std::getenv("ZEROMOE_REPIN_MIN_HITS"); return v && v[0] ? std::atoi(v) : 4; }();
+  runtime_ram->vram_cache->repin_step(swaps, (uint32_t)hits);
+}
 bool deepseek_v41_decode_rewind(StreamingEngine &e, int pos) {
   bool any = false;
   auto rewind = [&](DecodeGraph *g) {

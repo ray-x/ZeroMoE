@@ -2319,6 +2319,62 @@ public:
     // hot-set preload from a usage-file profile (cross-conversation).
     // Deliberately does NOT bump hit_count/last_used_clock the way
     // find_expert does -- pinning is a policy action, not a real access.
+    // TEMPORARY A/B (ZEROMOE_REPIN=1): gradual decode-time re-pinning. A hot expert in the shared dynamic pool
+    // (decayed hit_count >= min_hits) takes the slot of the coldest pinned expert of the same layer on the same GPU
+    // when that pin's hit_count is under half of it: one device-to-device copy into the pinned region slot (readers
+    // wait on the slot's upload_event like any async upload), identities swapped, the dynamic slot freed once the
+    // copy lands. The dropped pin keeps its DDR copy (ZEROMOE_REPIN keeps every expert in DDR). Call between passes.
+    int repin_step(int max_swaps, uint32_t min_hits) {
+        GPU_TOPO_TIMED_LOCK(lock);
+        if (!expert_compact_layout || max_swaps <= 0) return 0;
+        std::vector<size_t> hot;
+        for (size_t i : unpinned_slot_indices) {
+            const auto &x = expert_vram_cache[i];
+            if (x.pool_layer != -1 || x.layer_idx < 0 || !x.upload_ready || x.temp_pin_count > 0 ||
+                x.memcpy_broken || !x.device_ptr || x.hit_count < min_hits)
+                continue;
+            hot.push_back(i);
+        }
+        std::sort(hot.begin(), hot.end(), [&](size_t a, size_t b) {
+            return expert_vram_cache[a].hit_count > expert_vram_cache[b].hit_count;
+        });
+        int swaps = 0;
+        for (size_t xi : hot) {
+            if (swaps >= max_swaps) break;
+            auto &x = expert_vram_cache[xi];
+            ExpertLocation *y = nullptr;
+            for (auto &c : expert_vram_cache) {
+                if (!c.pinned || c.layer_idx != x.layer_idx || c.pool_layer != x.layer_idx || c.gpu_id != x.gpu_id ||
+                    c.temp_pin_count > 0 || !c.upload_ready || !c.device_ptr || c.memcpy_broken)
+                    continue;
+                if (!y || c.eviction_score() < y->eviction_score()) y = &c;
+            }
+            if (!y || (uint64_t)y->hit_count * 2 >= x.hit_count) continue;
+            GpuDevice &dev = devices[x.gpu_id];
+            cudaSetDevice(dev.id);
+            for (ExpertLocation *l : {y, &x})
+                if (!l->upload_event && cudaEventCreateWithFlags(&l->upload_event, cudaEventDisableTiming) != cudaSuccess)
+                    return swaps;
+            if (cudaMemcpyAsync(y->device_ptr, x.device_ptr, y->size, cudaMemcpyDeviceToDevice, dev.copy_stream) !=
+                cudaSuccess)
+                return swaps;
+            cudaEventRecord(y->upload_event, dev.copy_stream);
+            cudaEventRecord(x.upload_event, dev.copy_stream);
+            expert_index.erase(swap_key(y->layer_idx, y->expert_id));
+            const int L = x.layer_idx, E = x.expert_id;
+            y->layer_idx = L; y->expert_id = E;
+            y->hit_count = x.hit_count; y->last_used_clock = x.last_used_clock;
+            y->upload_ready = false;
+            expert_index[swap_key(L, E)] = (size_t)(y - expert_vram_cache.data());
+            x.layer_idx = -1; x.expert_id = -1; x.hit_count = 0; x.last_used_clock = 0;
+            x.upload_ready = false;  // reusable once the copy that reads it has landed (evict_lru polls the event)
+            ++repin_swaps_total;
+            ++swaps;
+        }
+        return swaps;
+    }
+    uint64_t repin_swaps_total = 0;
+
     bool pin_expert(int layer, int expert_id) {
         GPU_TOPO_TIMED_LOCK(lock);
         for (auto& loc : expert_vram_cache) {
@@ -3185,6 +3241,15 @@ public:
             else perf().n_predict_gpu1_fresh_upload.fetch_add(1, std::memory_order_relaxed);
         }
         if (existing) return existing;
+        // find_expert returns nullptr while an earlier async copy of this expert is still in flight (an upload, or a
+        // re-pin copy); return that slot (the caller orders its stream on upload_event) instead of a second upload.
+        if (auto it = expert_index.find(swap_key(layer, expert_id)); it != expert_index.end() &&
+                                                                   it->second < expert_vram_cache.size()) {
+            ExpertLocation& inflight = expert_vram_cache[it->second];
+            if (inflight.layer_idx == layer && inflight.expert_id == expert_id && inflight.device_ptr &&
+                !inflight.upload_ready && inflight.upload_event)
+                return &inflight;
+        }
 
         ExpertLocation* slot = evict_lru(bytes, nullptr, nullptr, target_gpu_id, layer);
         if (!slot || !slot->device_ptr) return nullptr;
