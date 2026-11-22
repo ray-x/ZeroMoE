@@ -1136,7 +1136,19 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
         }
         const size_t bytes = block->gate_proj.meta.size_bytes + block->up_proj.meta.size_bytes +
                              block->down_proj.meta.size_bytes;
-        const int preferred = site.pools[(size_t)(gpu_misses++ % site.pools.size())].device;
+        int preferred = site.pools[(size_t)(gpu_misses % site.pools.size())].device;
+        // TEMPORARY A/B (ZEROMOE_DSV41_DYNAMIC_SECONDARY_FRAC): a layer's first miss goes to the core GPU's
+        // dynamic slots, its 2nd+ misses to the other GPU(s), so they copy in parallel over separate links.
+        static const bool secondary_frac = std::getenv("ZEROMOE_DSV41_DYNAMIC_SECONDARY_FRAC") != nullptr;
+        if (secondary_frac && site.pools.size() > 1 && topo->core_gpu >= 0) {
+          const int core_dev = topo->devices[(size_t)topo->core_gpu].id;
+          std::vector<int> other;
+          for (const auto &pl : site.pools)
+            if (pl.device != core_dev) other.push_back(pl.device);
+          preferred = (gpu_misses == 0 || other.empty()) ? core_dev
+                                                         : other[(size_t)(gpu_misses - 1) % other.size()];
+        }
+        ++gpu_misses;
         if (async_upload && (!loc || !loc->device_ptr)) {
           bool upload_was_already_ready = false;
           {
