@@ -23,6 +23,7 @@
 #include "cuda_device_op.hpp"
 #include "dsv41_device_routes.h"
 #include <algorithm>
+#include <map>
 #include <omp.h>
 #include <thread>
 #include <cstdlib>
@@ -1931,6 +1932,11 @@ ggml_tensor *v41_xfer_marker(FullGraph &g, zeromoe::graph::CudaDeviceOpContext &
 // A route hits only when both agree. Misses go to one request ring in mapped host memory; the miss server thread
 // below uploads them through the topology, rewrites both tables and releases the kernel. The tables are rebuilt
 // from the topology whenever the host routes node (prefill, or decode with the switch off) may have changed the cache.
+bool v41_payload_one_copy() {
+  static const bool on = [] { const char *v = std::getenv("ZEROMOE_DSV41_PAYLOAD_ONE_COPY"); return v && v[0] == '1'; }();
+  return on;
+}
+
 bool v41_device_routes_enabled() {
   static const bool on = [] { const char *v = std::getenv("ZEROMOE_DSV41_DEVICE_ROUTES"); return v && v[0] == '1'; }();
   return on;
@@ -2557,6 +2563,7 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
   auto *x3 = ggml_reshape_3d(g.ctx, x, g.D, 1, g.S);
   ggml_tensor *sum = nullptr;
   std::vector<std::pair<ggml_tensor *, V41CachePool>> remote;
+  std::map<ggml_backend_t, ggml_tensor *> payload_copy;
   for (size_t b = 0; b < ptr->pools.size(); ++b) {
     const auto &pool = ptr->pools[b];
     auto tensor = [&](const GGUFTensor *m, size_t offset, int ne0, int ne1) {
@@ -2606,10 +2613,22 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
       return nullptr;
     }
     const size_t offset = (size_t)(x_width + b * 2 * c.topk) * sizeof(float);
-    auto *ids = ggml_cont(g.ctx, ggml_view_2d(g.ctx, payload, c.topk, g.S, payload->nb[1], offset));
+    // A host-built payload reaches each GPU as one copy of the whole row (TEMPORARY A/B: ZEROMOE_DSV41_PAYLOAD_ONE_COPY=1),
+    // sliced there, instead of the scheduler copying every pool's ids and weights views separately (2 x 24 B, each with
+    // a stream sync, per pool per layer).
+    ggml_tensor *src = payload;
+    if (v41_payload_one_copy() && !device_routes) {
+      auto &pc = payload_copy[pool.backend];
+      if (!pc) {
+        pc = ggml_cont(g.ctx, payload);
+        ggml_backend_sched_set_tensor_backend(g.sched, pc, pool.backend);
+      }
+      src = pc;
+    }
+    auto *ids = ggml_cont(g.ctx, ggml_view_2d(g.ctx, src, c.topk, g.S, src->nb[1], offset));
     ids = ggml_cast(g.ctx, ids, GGML_TYPE_I32);
-    auto *weights = ggml_cont(g.ctx, ggml_view_2d(g.ctx, payload, c.topk, g.S,
-                          payload->nb[1], offset + c.topk * sizeof(float)));
+    auto *weights = ggml_cont(g.ctx, ggml_view_2d(g.ctx, src, c.topk, g.S,
+                          src->nb[1], offset + c.topk * sizeof(float)));
     weights = ggml_reshape_3d(g.ctx, weights, 1, c.topk, g.S);
     // Keep each pool's route inputs on its own GPU; otherwise the scheduler can
     // place them on the other GPU and add a cross-GPU copy in front of a split.
