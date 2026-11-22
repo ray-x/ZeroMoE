@@ -43,6 +43,9 @@ zeromoe_ggml_backend_cuda_get_stream(ggml_backend_t backend);
 
 namespace glm5next_graph {
 
+std::vector<uint32_t> &v41_prompt_route_counts() { static std::vector<uint32_t> v; return v; }
+bool &v41_prompt_route_pending() { static bool b = false; return b; }
+
 namespace {
 
 std::unique_ptr<FullGraph> g_dsv41_graph;
@@ -872,6 +875,16 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
     context.pos_base = site.decode_pos ? *site.decode_pos : 0;
     if (MoeRouterService::route(context))
       throw std::runtime_error("Unexpected integrated router in DeepSeek cache graph");
+  }
+  if (!g.decode_mode && g.S > 1) {  // this prompt's routes, consumed by the first decode pass (prompt re-pinning)
+    auto &pc = v41_prompt_route_counts();
+    const size_t need = (size_t)c.n_layers * (size_t)c.n_experts;
+    if (!v41_prompt_route_pending() || pc.size() != need) pc.assign(need, 0);
+    v41_prompt_route_pending() = true;
+    for (size_t i = 0; i < (size_t)g.S * c.topk; ++i) {
+      const int id = scratch->tok_topk_ids[i];
+      if (id >= 0 && id < c.n_experts) ++pc[(size_t)site.layer * (size_t)c.n_experts + (size_t)id];
+    }
   }
   const int trace_pos = site.decode_pos ? *site.decode_pos : 0;
   if (dsv41_trace::enabled(site.layer, trace_pos)) {

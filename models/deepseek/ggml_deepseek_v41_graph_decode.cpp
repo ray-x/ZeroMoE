@@ -1992,6 +1992,8 @@ bool deepseek_v41_decode_range_prepare(StreamingEngine &e, int lo, int hi, int p
 }
 
 void v41_repin_after_pass();
+std::vector<uint32_t> &v41_prompt_route_counts();
+bool &v41_prompt_route_pending();
 bool deepseek_v41_full_graph_decode_run(StreamingEngine &e, float *hidden,
                                         int pos, const int *ids,
                                         float *logits, int vocab) {
@@ -2238,6 +2240,25 @@ void v41_repin_after_pass() {
   if (!on || !runtime_ram || !runtime_ram->vram_cache) return;
   static const int swaps = [] { const char *v = std::getenv("ZEROMOE_REPIN_SWAPS"); return v && v[0] ? std::atoi(v) : 2; }();
   static const int hits = [] { const char *v = std::getenv("ZEROMOE_REPIN_MIN_HITS"); return v && v[0] ? std::atoi(v) : 4; }();
+  // TEMPORARY A/B: ZEROMOE_PROMPT_REPIN=N (swaps per layer, 0 = off), ZEROMOE_PROMPT_REPIN_MIN (min prompt count).
+  static const int prompt_n = [] { const char *v = std::getenv("ZEROMOE_PROMPT_REPIN"); return v && v[0] ? std::atoi(v) : 0; }();
+  static const int prompt_min = [] { const char *v = std::getenv("ZEROMOE_PROMPT_REPIN_MIN"); return v && v[0] ? std::atoi(v) : 8; }();
+  if (prompt_n > 0 && v41_prompt_route_pending() && runtime_engine) {
+    v41_prompt_route_pending() = false;
+    auto &e = *runtime_engine;
+    const auto t0 = std::chrono::steady_clock::now();
+    const int n = runtime_ram->vram_cache->prompt_repin(
+        v41_prompt_route_counts(), e.model_file.architecture_config.n_experts, prompt_n, (uint32_t)prompt_min,
+        [&](int L, int E, size_t *bytes) -> const void * {
+          auto *b = runtime_ram->get_expert(e, L, E);
+          if (!b || !b->slab_buffer) return nullptr;
+          *bytes = b->gate_proj.meta.size_bytes + b->up_proj.meta.size_bytes + b->down_proj.meta.size_bytes;
+          return b->slab_buffer;
+        });
+    LOG_INFO("[DSV41-PROMPT-REPIN] %d swaps in %.1f ms (up to %d per layer, prompt count >= %d)\n", n,
+             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), prompt_n,
+             prompt_min);
+  }
   runtime_ram->vram_cache->repin_step(swaps, (uint32_t)hits);
 }
 bool deepseek_v41_decode_rewind(StreamingEngine &e, int pos) {
