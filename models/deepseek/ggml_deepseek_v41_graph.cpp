@@ -2503,11 +2503,9 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
                                         6.103515625e-5f, INFINITY));
     if (c.expert_weights_scale != 0.0f)
       w = ggml_scale(g.ctx, w, c.expert_weights_scale);
-    if (g.decode_mode && !v41_device_routes_enabled()) {
-      // Ids are < 2^24, exact in F32. TEMPORARY A/B: ZEROMOE_DSV41_PACK_ROUTES=0 keeps two tensors.
-      static const bool pack = [] { const char *v = std::getenv("ZEROMOE_DSV41_PACK_ROUTES"); return !v || v[0] != '0'; }();
-      ptr->routes_packed = pack;
-    }
+    // Decode: ids (< 2^24, exact in F32) and weights in one tensor, one device-to-host copy per layer.
+    // A/B 2026-11-23 (plain, 512 tokens, same tokens): 28.9 -> 29.3 / 29.2 tok/s.
+    ptr->routes_packed = g.decode_mode && !v41_device_routes_enabled();
     if (ptr->routes_packed) {
       route_args[0] = ggml_concat(g.ctx, ggml_cast(g.ctx, ggml_cont(g.ctx, ids), GGML_TYPE_F32), ggml_cont(g.ctx, w), 0);
       n_route_args = 1;
