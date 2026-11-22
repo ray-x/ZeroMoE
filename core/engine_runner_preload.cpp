@@ -1601,9 +1601,7 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
             const bool aff = is_cpu_affinity_layer(layer);
             const int vram_count =
                 aff ? 0 : std::min(n, pin_start[layer] + global_lru_count[layer]);
-            // TEMPORARY A/B (ZEROMOE_SOFT_PINS=1): VRAM residents can be evicted, so DDR keeps every expert.
-            const char *soft_ddr = std::getenv("ZEROMOE_SOFT_PINS");
-            const int ddr_count = (soft_ddr && soft_ddr[0] == '1') ? n : n - vram_count;
+            const int ddr_count = n - vram_count;
             const size_t slab_bytes = engine.compute_expert_slab_bytes(layer);
             if (slab_bytes == 0 ||
                 (size_t)ddr_count >
@@ -1661,9 +1659,7 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
         for (int layer : layers) {
           const int n = (int)by_layer[layer].size();
           const bool aff = is_cpu_affinity_layer(layer);
-          const char *soft_s0 = std::getenv("ZEROMOE_SOFT_PINS");  // TEMPORARY A/B: DDR holds every expert
-          const int s0 = (aff || (soft_s0 && soft_s0[0] == '1')) ? 0
-                                                                 : std::min(n, pin_start[layer] + global_lru_count[layer]);
+          const int s0 = aff ? 0 : std::min(n, pin_start[layer] + global_lru_count[layer]);
           ram_start[layer] = s0;
           const int limit = config.require_full_moe_residency
                                 ? ram_mgr.full_residency_cap_by_layer[(size_t)layer]
@@ -2007,8 +2003,7 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
         // proven-safe pattern to every layer, unconditionally,
         // instead of only the cpu_affinity case.
         int ram_start_i = 0;
-        const char *soft_ri = std::getenv("ZEROMOE_SOFT_PINS");  // TEMPORARY A/B: DDR holds every expert
-        if (global_tiers && !cpu_affinity && !(soft_ri && soft_ri[0] == '1'))
+        if (global_tiers && !cpu_affinity)
           ram_start_i = std::min(n, layer_max + layer_vram_lru_n);
         int ram_count = std::min(std::max(0, n - ram_start_i), ram_cap);
         for (int off = 0; off < ram_count;) {
