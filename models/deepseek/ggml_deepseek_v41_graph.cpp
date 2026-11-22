@@ -41,10 +41,11 @@
 extern "C" cudaStream_t
 zeromoe_ggml_backend_cuda_get_stream(ggml_backend_t backend);
 
-namespace glm5next_graph {
-
+// Prompt re-pinning: this prompt's per-(layer, expert) route counts, read by the first decode pass.
 std::vector<uint32_t> &v41_prompt_route_counts() { static std::vector<uint32_t> v; return v; }
 bool &v41_prompt_route_pending() { static bool b = false; return b; }
+
+namespace glm5next_graph {
 
 namespace {
 
