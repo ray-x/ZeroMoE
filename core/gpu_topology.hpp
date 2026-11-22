@@ -1355,29 +1355,6 @@ public:
         size_t slot_stride, int preferred_pool_index = -1) {
         std::vector<size_t> counts(pool_bytes.size(), 0);
         if (!requested || !slot_stride) return counts;
-        // TEMPORARY A/B (ZEROMOE_DSV41_DYNAMIC_SECONDARY_FRAC=f): put fraction f of the shared dynamic slots on the
-        // other expert GPUs (decode overflow misses upload over their own PCIe links), the rest on the preferred GPU.
-        if (const char *fe = std::getenv("ZEROMOE_DSV41_DYNAMIC_SECONDARY_FRAC");
-            fe && fe[0] && preferred_pool_index >= 0 && (size_t)preferred_pool_index < pool_bytes.size() &&
-            pool_bytes.size() > 1) {
-            const double f = std::clamp(std::atof(fe), 0.0, 1.0);
-            size_t rest = (size_t)std::llround((double)requested * f);
-            size_t others = 0;
-            for (size_t i = 0; i < pool_bytes.size(); ++i)
-                if ((int)i != preferred_pool_index) ++others;
-            for (size_t i = 0; i < pool_bytes.size() && rest; ++i) {
-                if ((int)i == preferred_pool_index) continue;
-                const size_t want = (rest + others - 1) / others;
-                counts[i] = std::min(want, pool_bytes[i] / slot_stride);
-                rest -= std::min(rest, counts[i]);
-                --others;
-            }
-            size_t placed = 0;
-            for (size_t c : counts) placed += c;
-            counts[(size_t)preferred_pool_index] =
-                std::min(requested - placed, pool_bytes[(size_t)preferred_pool_index] / slot_stride);
-            return counts;
-        }
         if (preferred_pool_index >= 0 &&
             (size_t)preferred_pool_index < pool_bytes.size() &&
             requested <= pool_bytes[(size_t)preferred_pool_index] / slot_stride) {
