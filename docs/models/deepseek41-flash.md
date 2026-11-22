@@ -6,6 +6,26 @@
   optimizations below have not been compared with llama.cpp (teacher-forced), and the 90%-of-llama.cpp
   and `check_full_graph_moe_perf.py` gates have not been run. See "Open acceptance gaps".
 
+## Update 2026-11-22: two-host cluster, lossless pipelined DSpark decode 39-40 tok/s
+
+Host A RTX 3090 + RTX 5060 Ti (layers [0,20), DSpark draft on the 5060 Ti), host B RTX 3090 + RTX 2080 Ti (layers
+[20,40)), 1 GbE. Recipe, configs and driver: `bench/deepseek41/cluster/README.md`, `configs/cluster/deepseek41_split20_best_*`.
+- Deterministic decode: the indexer's multi-row radix `top_k` wrote indices through atomics; `ggml_argsort_top_k`
+  (bitonic) gives a fixed order (6353826).
+- Pipelined speculative decode (`ZEROMOE_DSPARK_PIPE=1`): host A computes its range for the draft's guess while host B
+  computes the current token; a miss restores the Engram history and rewinds. Same tokens as plain decode. The draft
+  chain (default, confidence gate 0.5) reuses the draft block's next slot instead of a new draft pass.
+- Long sessions: eviction frequency bonus 4,096 (`ZEROMOE_EVICT_FREQ_BONUS`, temporary toggle) stops host B's LRU
+  thrash; gradual re-pinning (`ZEROMOE_REPIN=1`, N=4 swaps/pass, min 2 hits, DDR keeps every expert) moves hot dynamic
+  experts into cold pins' slots. Long document plain 19.2 -> 27.0 tok/s.
+- CPU expert lane: one persistent worker thread (was a std::async thread per layer), the decode lane keeps the GPU
+  router. CPU-only and CPU-first-use hybrid strategies stay slower than async uploads on PCIe 3.0 (best 25.2 vs 26.1).
+- Rejected: pilot top-K prefetch, dynamic slots on the second GPU, soft pins, prompt re-pinning (+1%), layer split
+  other than 20/20 (impossible: layer 20 is the ratio-1 compressed-KV source of layers 20-39).
+- Plain decode floor ~30.5 ms/token at zero misses (A ~13 + B ~16.5 + link ~1); long-session plain stays ~26-27 tok/s
+  with 6-7 misses/token/host. Prompts above ~2,000 tokens need smaller expert caches (prefill workspace grows with S,
+  the memory plan does not count it); chunked prefill (continuation at pos > 0) is not implemented.
+
 ## Update 2026-11-21: batch prefill > 200 tok/s
 
 Prefill of the 944-token prompt is PCIe-bound (~63 GB of staged expert uploads, 5.2 s of 10.7 s; GPU kernels ~2.4 s), so

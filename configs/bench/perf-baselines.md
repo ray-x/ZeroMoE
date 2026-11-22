@@ -863,6 +863,19 @@ Cleanup note: after Trial 47 the measurement-only code was removed (evict/lock t
 
 Update (2026-10-20): `ZEROMOE_OFFLOAD_RETARGET` is now on by default whenever SSD offload is active; `=0` disables. See `docs/offload-retarget.md`.
 
+## DeepSeek V4.1 Flash two-host cluster (2026-11-22, 865bc7b) -- CURRENT BEST DECODE (performance only; not parity-validated)
+Host A RTX 3090 + RTX 5060 Ti (layers 0-19, master, DSpark draft Lucebox Q2K/Q4K on the 5060 Ti), host B RTX 3090 + RTX
+2080 Ti (layers 20-39), 1 GbE; DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS + Engram IQ4_NL. Configs
+`configs/cluster/deepseek41_split20_best_*`, driver and prompts `bench/deepseek41/cluster/` (EFB=4096 REPIN=1 RPS=4 RPH=2).
+| Workload | tok/s |
+|---|---|
+| pipelined DSpark (lossless), 959-token prompt, 512 tokens | 39.28 / 40.33 |
+| pipelined DSpark, 1,338-token document, 1,536 tokens | 39.00 / 39.73 (real-text windows ~35) |
+| plain, 959-token prompt, 512 tokens | 26.4-27.7 |
+| plain, 1,338-token document, 1,536 tokens | 27.0 |
+| prefill 1,338 / 2,406 tokens (2,406 needs the longprompt configs) | 88 / 104 |
+Details: `docs/models/deepseek41-flash.md`, `bench/deepseek41/cluster/README.md`.
+
 ## DeepSeek V4.1 Flash batch prefill (2026-11-21, f2e13be) -- CURRENT BEST PREFILL (performance only; not parity-validated)
 Profile `configs/bench/deepseek_v41_iq2xxs_batch_prefill_dual_gpu.toml` (400 dynamic slots, no prefill CPU lane, 3090/5060 Ti
 caches 15.5/14.3 GB, host_ram_gb 121.5); same hardware/model as below. One full-graph prefill pass, 3 reps per process.
