@@ -962,6 +962,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   }
   int misses = 0;
   int gpu_misses = 0;
+  std::vector<int> miss_ids;  // decode upload misses, logged with ZEROMOE_DSV41_LOG_MISS_IDS=1 (measurement)
   size_t decode_ddr_miss_ordinal = 0;
   int staged_misses = 0;
   // CPU-selected DDR misses have no VRAM location by design. Keep them out
@@ -1178,6 +1179,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
           continue;
         }
         ++misses;
+        if (g.decode_mode) miss_ids.push_back(expert);
         auto* block = batch_blocks[(size_t)expert];
         if (!block) {
           block = ram->get_expert(e, site.layer, expert);
@@ -1847,6 +1849,12 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
            site.layer, g.S, site.holds.size(), misses, staged_misses,
            site.cpu_experts.size(),
            ms(start, routed), ms(routed, uploaded), ms(uploaded, done), prefetched);
+  static const bool log_ids = [] { const char *v = std::getenv("ZEROMOE_DSV41_LOG_MISS_IDS"); return v && v[0] == '1'; }();
+  if (log_ids && !miss_ids.empty()) {
+    std::string l;
+    for (int id : miss_ids) l += " " + std::to_string(id);
+    LOG_INFO("[DSV41-MISS-IDS] layer=%d pos=%d ids%s\n", site.layer, site.decode_pos ? *site.decode_pos : -1, l.c_str());
+  }
 }
 
 void v41_cache_cpu_merge_node(ggml_tensor *dst, int ith, int, void *ud) {
