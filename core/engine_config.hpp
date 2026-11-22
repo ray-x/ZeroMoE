@@ -3088,8 +3088,9 @@ gdn_proj_ggml = doc.root.get_bool("gdn_proj_ggml", gdn_proj_ggml);
 inline bool EngineConfig::validate() {
   if (deepseek_v41_decode_moe_strategy != "h2d" &&
       deepseek_v41_decode_moe_strategy != "cpu" &&
-      deepseek_v41_decode_moe_strategy != "split") {
-    std::cerr << "[CONFIG] deepseek_v41_decode_moe_strategy must be h2d, cpu, or split\n";
+      deepseek_v41_decode_moe_strategy != "split" &&
+      deepseek_v41_decode_moe_strategy != "hybrid") {
+    std::cerr << "[CONFIG] deepseek_v41_decode_moe_strategy must be h2d, cpu, split, or hybrid\n";
     return false;
   }
   if (deepseek_v41_strategy_test_isolation &&

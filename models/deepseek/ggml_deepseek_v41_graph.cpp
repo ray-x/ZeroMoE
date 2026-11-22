@@ -953,6 +953,26 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   int misses = 0;
   int gpu_misses = 0;
   size_t decode_ddr_miss_ordinal = 0;
+  // Hybrid miss strategy: per-layer pass clock and the pass of each expert's last miss (process-wide; the host owns
+  // a contiguous layer range). TEMPORARY A/B knobs: ZEROMOE_DSV41_HYBRID_CPU_MAX (CPU misses per layer pass, default
+  // 1) and ZEROMOE_DSV41_HYBRID_WINDOW (an expert that missed within this many passes is uploaded, default 64).
+  static std::vector<uint64_t> hybrid_last_miss, hybrid_clock;
+  static const int hybrid_cpu_max = [] { const char *v = std::getenv("ZEROMOE_DSV41_HYBRID_CPU_MAX"); return v && v[0] ? std::atoi(v) : 1; }();
+  static const uint64_t hybrid_window = [] { const char *v = std::getenv("ZEROMOE_DSV41_HYBRID_WINDOW"); return v && v[0] ? (uint64_t)std::atoll(v) : 64ULL; }();
+  const bool hybrid = g.decode_mode && site.cpu_cold_graph &&
+      static_cast<zeromoe::deepseek_graph::DecodeMissStrategy>(
+          e.dsv41_decode_moe_miss_strategy.load(std::memory_order_relaxed)) ==
+          zeromoe::deepseek_graph::DecodeMissStrategy::Hybrid;
+  int hybrid_cpu = 0;
+  uint64_t hybrid_now = 0;
+  if (hybrid) {
+    const size_t n_layers = (size_t)c.n_layers, n_exp = (size_t)c.n_experts;
+    if (hybrid_clock.size() != n_layers) {
+      hybrid_clock.assign(n_layers, 0);
+      hybrid_last_miss.assign(n_layers * n_exp, 0);
+    }
+    hybrid_now = ++hybrid_clock[(size_t)site.layer];
+  }
   int staged_misses = 0;
   // CPU-selected DDR misses have no VRAM location by design. Keep them out
   // of the async-upload completion validation below; their pinned DDR blocks
@@ -1132,6 +1152,12 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
               e.dsv41_decode_moe_miss_strategy.load(std::memory_order_relaxed));
           cpu_miss = zeromoe::deepseek_graph::decode_miss_uses_cpu(
               strategy, decode_ddr_miss_ordinal++);
+          if (hybrid) {
+            uint64_t &last = hybrid_last_miss[(size_t)site.layer * (size_t)c.n_experts + (size_t)expert];
+            cpu_miss = hybrid_cpu < hybrid_cpu_max && (last == 0 || hybrid_now - last > hybrid_window);
+            hybrid_cpu += cpu_miss ? 1 : 0;
+            last = hybrid_now;
+          }
         }
         if (cpu_miss) {
           ++misses;

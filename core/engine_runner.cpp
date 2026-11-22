@@ -336,7 +336,8 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
   engine.decode_async_prewarm_nonblocking = mode == "async";
   engine.dsv41_decode_moe_miss_strategy.store(
       config.deepseek_v41_decode_moe_strategy == "cpu" ? 1 :
-      config.deepseek_v41_decode_moe_strategy == "split" ? 2 : 0,
+      config.deepseek_v41_decode_moe_strategy == "split" ? 2 :
+      config.deepseek_v41_decode_moe_strategy == "hybrid" ? 3 : 0,
       std::memory_order_relaxed);
   engine.dsv41_strategy_test_isolation =
       config.deepseek_v41_strategy_test_isolation;

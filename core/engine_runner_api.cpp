@@ -26,10 +26,10 @@ public:
                 const std::string mode = doc.root.get_str(
                     "deepseek_v41_decode_moe_strategy", "h2d");
                 const int strategy = mode == "h2d" ? 0 : mode == "cpu" ? 1 :
-                                     mode == "split" ? 2 : -1;
+                                     mode == "split" ? 2 : mode == "hybrid" ? 3 : -1;
                 if (strategy < 0)
                     throw ApiError(400,
-                        "deepseek_v41_decode_moe_strategy must be h2d, cpu, or split");
+                        "deepseek_v41_decode_moe_strategy must be h2d, cpu, split, or hybrid");
                 if (strategy != 0 &&
                     zeromoe::graphsettings::active_settings().tun.cache_moe_cpu_cold_decode.value == 0)
                     throw ApiError(400,

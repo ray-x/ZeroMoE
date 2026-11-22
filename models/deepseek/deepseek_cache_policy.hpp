@@ -10,6 +10,9 @@ enum class DecodeMissStrategy : int {
   H2D = 0,
   Cpu = 1,
   Split = 2,
+  // First use on the CPU, later uses uploaded: a miss goes to the CPU lane only when the expert has not missed in
+  // this layer within the last hybrid window, and at most hybrid_cpu_max misses per layer pass go there.
+  Hybrid = 3,
 };
 
 inline std::optional<DecodeMissStrategy>
@@ -17,6 +20,7 @@ parse_decode_miss_strategy(std::string_view value) {
   if (value == "h2d") return DecodeMissStrategy::H2D;
   if (value == "cpu") return DecodeMissStrategy::Cpu;
   if (value == "split") return DecodeMissStrategy::Split;
+  if (value == "hybrid") return DecodeMissStrategy::Hybrid;
   return std::nullopt;
 }
 
@@ -26,6 +30,7 @@ inline bool decode_miss_uses_cpu(DecodeMissStrategy strategy,
   case DecodeMissStrategy::H2D: return false;
   case DecodeMissStrategy::Cpu: return true;
   case DecodeMissStrategy::Split: return (ddr_miss_ordinal & 1U) == 0;
+  case DecodeMissStrategy::Hybrid: return false;  // decided per expert by the graph (needs miss history)
   }
   return false;
 }
