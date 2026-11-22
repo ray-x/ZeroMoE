@@ -767,6 +767,10 @@ struct V41CacheMoeSite {
   // Decode: the GPU router's ids (as floats) and weights arrive packed in one [2 * topk, S] tensor (src[0]), one
   // device-to-host copy per layer instead of two; an optional CPU-lane input is then src[1].
   bool routes_packed = false;
+  // Decode pilot (TEMPORARY A/B, ZEROMOE_DSV41_DECODE_PILOT=K): the next layer's router on this layer's FFN input
+  // predicts its top-k; those ids follow the packed routes ([3 * topk, S]) and the cache step uploads up to K
+  // predicted non-resident experts of the next layer asynchronously, one layer ahead of their route node.
+  bool decode_pilot = false;
   // Decode: the other GPU's expert branch reaches the graph GPU through two
   // device-op markers instead of a scheduler input, so the graph GPU's split
   // (its own experts, the shared expert) does not wait for that GPU at its
@@ -818,6 +822,35 @@ std::vector<std::unique_ptr<V41CacheMoeSite>> &v41_sites_for(const FullGraph &g)
 }
 
 void v41_dr_mark_dirty();
+
+// Decode pilot prefetch (TEMPORARY A/B: ZEROMOE_DSV41_DECODE_PILOT=K, K = max uploads per layer, 0 = off).
+int v41_decode_pilot_k() {
+  static const int k = [] { const char *v = std::getenv("ZEROMOE_DSV41_DECODE_PILOT"); return v ? std::atoi(v) : 0; }();
+  return k;
+}
+struct V41PilotStats {
+  std::vector<std::vector<int>> sent;  // per layer: experts the previous layer's pilot uploaded
+  long issued = 0, used = 0, routed = 0, tokens = 0;
+} g_v41_pilot;
+// At a decode route node: count how many of the experts uploaded for this layer by the pilot were routed.
+void v41_pilot_account(int layer, const int *ids, int topk) {
+  if (!v41_decode_pilot_k()) return;
+  auto &p = g_v41_pilot;
+  if ((int)p.sent.size() <= layer) p.sent.resize((size_t)layer + 1);
+  auto &s = p.sent[(size_t)layer];
+  for (int k = 0; k < topk; ++k)
+    if (std::find(s.begin(), s.end(), ids[k]) != s.end()) ++p.used;
+  p.routed += topk;
+  s.clear();
+}
+void v41_pilot_log() {
+  const auto &p = g_v41_pilot;
+  if (p.issued)
+    LOG_INFO("[DSV41-DECODE-PILOT] k=%d layer passes=%ld uploads issued=%ld used=%ld (precision %.1f%%, %.3f per pass)\n",
+             v41_decode_pilot_k(), p.tokens, p.issued, p.used, 100.0 * p.used / std::max(1L, p.issued),
+             (double)p.issued / std::max(1L, p.tokens));
+}
+
 void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
                             int ith, int, void *ud) {
   if (ith) return;
@@ -855,10 +888,11 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
     std::fill(scratch->expert_freq.begin(), scratch->expert_freq.end(), 0);
     std::fill(scratch->first_needed_by_token.begin(),
               scratch->first_needed_by_token.end(), INT_MAX);
+    const size_t packed_width = (size_t)(site.decode_pilot ? 3 : 2) * c.topk;
     for (int t = 0; t < g.S; ++t)
       for (int k = 0; k < c.topk; ++k) {
         const size_t i = (size_t)t * c.topk + k;
-        const size_t pk = (size_t)t * 2 * c.topk + k;
+        const size_t pk = (size_t)t * packed_width + k;
         const int id = packed ? (int)packed[pk] : ids32[i];
         if (id < 0 || id >= c.n_experts)
           throw std::runtime_error("DeepSeek GPU router returned an invalid expert id");
@@ -870,6 +904,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
         e.bump_route_freq(site.layer, id);
         if (!g.decode_mode && g.S > 1) e.bump_route_freq_prefill(site.layer, id);
       }
+    if (g.decode_mode && g.S == 1) v41_pilot_account(site.layer, scratch->tok_topk_ids.data(), c.topk);
   } else {
     MoePipelineContext context{e, *ram, *prefetch, site.layer,
         static_cast<const float *>(src->data), g.S, scratch->moe_out.data(), *scratch,
@@ -1799,7 +1834,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   // next layer's attention compute. The next layer's cache step finds them in
   // flight and waits only for the rest.
   int prefetched = 0;
-  if (!g.decode_mode && g.S >= 512 && async_upload && site.layer + 1 < c.n_layers &&
+  if (!g.decode_mode && g.S >= 512 && async_upload && site.layer + 1 < g.dsv41_layer_hi &&
       topo->expert_compact_layout) {
     const int next = site.layer + 1;
     const int budget = topo->expert_compact_shared_dynamic_slots - misses - 16;
@@ -1811,8 +1846,10 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       const auto *pid = static_cast<const int32_t *>(dst->src[2]->data);
       for (size_t i = 0; i < (size_t)g.S * c.topk; ++i)
         if (pid[i] >= 0 && pid[i] < c.n_experts) ++votes[(size_t)pid[i]];
+      // TEMPORARY A/B: ZEROMOE_DSV41_PREFILL_PILOT_MINVOTES (default 1) skips experts the pilot predicts for fewer tokens.
+      static const uint64_t min_votes = [] { const char *v = std::getenv("ZEROMOE_DSV41_PREFILL_PILOT_MINVOTES"); return v ? (uint64_t)std::max(1, std::atoi(v)) : (uint64_t)1; }();
       for (int expert = 0; expert < c.n_experts; ++expert)
-        if (votes[(size_t)expert]) cand.push_back({votes[(size_t)expert], expert});
+        if (votes[(size_t)expert] >= min_votes) cand.push_back({votes[(size_t)expert], expert});
       std::stable_sort(cand.begin(), cand.end(), [](auto &a, auto &b) { return a.first > b.first; });
     }
     for (const auto &[f, expert] : cand) {
@@ -1834,6 +1871,46 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       if (!loc) break;  // no evictable slot left
       ++prefetched;
     }
+  }
+  // Decode pilot: upload the next layer's predicted non-resident experts now, behind this layer's misses on the copy
+  // stream, so they land while this layer's experts and the next layer's attention compute.
+  if (site.decode_pilot && g.S == 1 && async_upload) {
+    const int next = site.layer + 1;
+    const auto *packed = static_cast<const float *>(dst->src[0]->data);
+    auto &p = g_v41_pilot;
+    if ((int)p.sent.size() <= next) p.sent.resize((size_t)next + 1);
+    auto &sent = p.sent[(size_t)next];
+    sent.clear();
+    ++p.tokens;
+    for (int k = 0; k < c.topk && (int)sent.size() < v41_decode_pilot_k(); ++k) {
+      const int expert = (int)packed[2 * c.topk + k];
+      if (expert < 0 || expert >= c.n_experts) continue;
+      bool known = false;
+      {
+        std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
+        if (topo->find_expert(next, expert)) known = true;
+        else if (auto it = topo->expert_index.find(topo->swap_key(next, expert));
+                 it != topo->expert_index.end() && it->second < topo->expert_vram_cache.size()) {
+          const auto &inflight = topo->expert_vram_cache[it->second];
+          known = inflight.layer_idx == next && inflight.expert_id == expert && !inflight.upload_ready;
+        }
+      }
+      if (known) continue;
+      MoEExpertBlock *block = ram->get_expert(e, next, expert);
+      if (!block || !block->slab_buffer) continue;
+      const size_t bytes = block->gate_proj.meta.size_bytes + block->up_proj.meta.size_bytes +
+                           block->down_proj.meta.size_bytes;
+      ExpertLocation *loc = nullptr;
+      {
+        std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
+        loc = topo->upload_expert_async(next, expert, block->slab_buffer, bytes, -1,
+                                        block->slab_pinned, prefer_bounce_upload);
+      }
+      if (!loc) break;
+      sent.push_back(expert);
+      ++p.issued;
+    }
+    if (p.tokens % 10240 == 0) v41_pilot_log();
   }
   // Preserve the native prefill-to-decode retention signal without cleaning
   // the unrelated active-layer pool while graph weights are in flight.
@@ -2514,8 +2591,24 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
     // Decode: ids (< 2^24, exact in F32) and weights in one tensor, one device-to-host copy per layer.
     // A/B 2026-11-23 (plain, 512 tokens, same tokens): 28.9 -> 29.3 / 29.2 tok/s.
     ptr->routes_packed = g.decode_mode && !v41_device_routes_enabled();
+    ggml_tensor *pilot_ids = nullptr;
+    if (ptr->routes_packed && g.S == 1 && v41_decode_pilot_k() > 0 && layer + 1 < g.dsv41_layer_hi) {
+      const std::string q = "blk." + std::to_string(layer + 1) + ".";
+      auto *nw1 = v41_weight(g, g.ctx, q + "ffn_norm.weight");
+      auto *rw1 = v41_weight(g, g.ctx, q + "ffn_gate_inp.weight");
+      ggml_tensor *b1 = resident(*g.engine, q + "exp_probs_b.bias")
+                            ? v41_weight(g, g.ctx, q + "exp_probs_b.bias") : nullptr;
+      if (nw1 && rw1) {
+        auto *px = ggml_mul(g.ctx, ggml_rms_norm(g.ctx, cur, c.eps), nw1);
+        auto *pp = ggml_sqrt(g.ctx, ggml_softplus(g.ctx, ggml_mul_mat(g.ctx, rw1, px)));
+        if (b1) pp = ggml_add(g.ctx, pp, b1);
+        pilot_ids = ggml_cast(g.ctx, ggml_cont(g.ctx, ggml_argsort_top_k(g.ctx, pp, c.topk)), GGML_TYPE_F32);
+      }
+    }
+    ptr->decode_pilot = pilot_ids != nullptr;
     if (ptr->routes_packed) {
       route_args[0] = ggml_concat(g.ctx, ggml_cast(g.ctx, ggml_cont(g.ctx, ids), GGML_TYPE_F32), ggml_cont(g.ctx, w), 0);
+      if (pilot_ids) route_args[0] = ggml_concat(g.ctx, route_args[0], pilot_ids, 0);
       n_route_args = 1;
     } else {
       route_args[0] = ggml_cont(g.ctx, ids);
@@ -2528,7 +2621,7 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
     }
     // Batch prefill: the next layer's router on this layer's FFN input
     // predicts which experts it will need; the cache step prefetches those.
-    if (!g.decode_mode && g.S >= 512 && layer + 1 < (int)c.n_layers) {
+    if (!g.decode_mode && g.S >= 512 && layer + 1 < g.dsv41_layer_hi) {
       const std::string q = "blk." + std::to_string(layer + 1) + ".";
       auto *nw1 = v41_weight(g, g.ctx, q + "ffn_norm.weight");
       auto *rw1 = v41_weight(g, g.ctx, q + "ffn_gate_inp.weight");
@@ -2999,6 +3092,7 @@ void v41_device_routes_mark_dirty() { if (v41_device_routes_enabled()) v41_dr_ma
 
 void v41_cache_moe_sites_reset() {
   v41_dr_shutdown();
+  v41_pilot_log();
   for (auto &site : g_v41_decode_cache_sites)
     if (site)
       site->release();
