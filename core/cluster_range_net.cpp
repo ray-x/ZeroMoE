@@ -709,13 +709,13 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
       };
       int ppos = n, cur = generated.back(), guess = drafts.empty() ? -1 : drafts[0];
       bool cur_ready = false, have_guess = true;
-      // ZEROMOE_DSPARK_PIPE_CHAIN=1: walk the draft block. Its slots predict positions chain_pos0.. ; while every
-      // token so far matched, the next slot is the next guess and the draft is not run (taps are still injected).
-      static const bool chain_mode = [] { const char *v = std::getenv("ZEROMOE_DSPARK_PIPE_CHAIN"); return v && v[0] == '1'; }();
+      // Draft chain: walk the draft block. Its slots predict positions chain_pos0.. ; while every token so far
+      // matched and the draft's confidence for the next slot is >= kChainConf, that slot is the next guess and the
+      // draft is not run (taps are still injected). A/B 2026-11-22: 0.5 beats no chain (+3.8% benchmark prompt,
+      // equal on long-document text, faster in loops), 0.7 and 0.3.
+      constexpr float kChainConf = 0.5f;
       std::vector<int> chain = drafts;
       std::vector<float> chain_conf = conf;
-      // ZEROMOE_DSPARK_PIPE_CHAIN_CONF=c: use a chain slot only when the draft's confidence for it is >= c.
-      static const float chain_cth = [] { const char *v = std::getenv("ZEROMOE_DSPARK_PIPE_CHAIN_CONF"); return v && v[0] ? (float)std::atof(v) : 0.0f; }();
       int chain_pos0 = n + 1;
       long chained = 0;
       ResultPayload prev;
@@ -739,10 +739,10 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
         const auto t_spec = Clock::now();
         if (!have_guess) {
           const int q = ppos + 1;  // position the guessed pass computes
-          const bool from_chain = chain_mode && !chain.empty() && q >= chain_pos0 &&
+          const bool from_chain = !chain.empty() && q >= chain_pos0 &&
                                   q < chain_pos0 + static_cast<int>(chain.size()) &&
                                   (static_cast<size_t>(q - chain_pos0) >= chain_conf.size() ||
-                                   chain_conf[static_cast<size_t>(q - chain_pos0)] >= chain_cth);
+                                   chain_conf[static_cast<size_t>(q - chain_pos0)] >= kChainConf);
           parse_skip_draft = from_chain;
           if (!parse(prev, 1, static_cast<size_t>(HC) * sizeof(float), acc, drafts, conf))
             return std::unexpected("net master: bad DSpark result (pipe)");
