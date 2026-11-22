@@ -639,6 +639,7 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
       if (!mdraft) return std::unexpected("net master: DSpark draft: " + why);
       LOG_INFO("[NET-MASTER-DSPARK] draft %s on CUDA%d (taps from the worker)\n", dp, dv ? std::atoi(dv) : 1);
     }
+    bool parse_skip_draft = false;
     // `prefix`: bytes of HC carry ahead of the DSpark block (plain/prefill steps carry the HC gate first).
     auto parse = [&](const ResultPayload &o, int rows, size_t prefix, int &acc, std::vector<int> &dr,
                      std::vector<float> &cf) {
@@ -659,6 +660,7 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
         for (int t = 0; t < hdr[1]; ++t)
           if (!mdraft->inject(feat + static_cast<size_t>(t) * row_floats, hdr[2] + t)) return false;
         m_inject_ms += ms_since(t_i);
+        if (parse_skip_draft) return true;  // pipe chain: taps injected, the guess comes from the previous block
         zeromoe::dspark::DraftResult res;
         if (!mdraft->draft(o.ids[static_cast<size_t>(acc) - 1], hdr[2] + hdr[1], res)) return false;
         m_draft_ms += res.ms;
@@ -707,6 +709,12 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
       };
       int ppos = n, cur = generated.back(), guess = drafts.empty() ? -1 : drafts[0];
       bool cur_ready = false, have_guess = true;
+      // ZEROMOE_DSPARK_PIPE_CHAIN=1: walk the draft block. Its slots predict positions chain_pos0.. ; while every
+      // token so far matched, the next slot is the next guess and the draft is not run (taps are still injected).
+      static const bool chain_mode = [] { const char *v = std::getenv("ZEROMOE_DSPARK_PIPE_CHAIN"); return v && v[0] == '1'; }();
+      std::vector<int> chain = drafts;
+      int chain_pos0 = n + 1;
+      long chained = 0;
       ResultPayload prev;
       long hits = 0, misses = 0, steps = 0, w_steps = 0;
       double w_ms = 0, w_redo = 0, w_spec = 0, w_wait = 0;
@@ -727,9 +735,21 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
           return std::unexpected("net master: pipe submit: " + why);
         const auto t_spec = Clock::now();
         if (!have_guess) {
+          const int q = ppos + 1;  // position the guessed pass computes
+          const bool from_chain = chain_mode && !chain.empty() && q >= chain_pos0 &&
+                                  q < chain_pos0 + static_cast<int>(chain.size());
+          parse_skip_draft = from_chain;
           if (!parse(prev, 1, static_cast<size_t>(HC) * sizeof(float), acc, drafts, conf))
             return std::unexpected("net master: bad DSpark result (pipe)");
-          guess = drafts[0];
+          parse_skip_draft = false;
+          if (from_chain) {
+            guess = chain[static_cast<size_t>(q - chain_pos0)];
+            ++chained;
+          } else {
+            chain = drafts;
+            chain_pos0 = q;
+            guess = drafts[0];
+          }
         }
         const bool spec = static_cast<int>(generated.size()) + 1 < live + 1 && guess >= 0;
         const auto engram_hist = engine.dsv41_engram_tok_hist;
@@ -743,6 +763,12 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
         if (prev.ids.empty()) return std::unexpected("net master: empty result");
         const int x = prev.ids[0];
         generated.push_back(x);
+        if (!chain.empty()) {  // keep the chain only while every token it covers matched
+          const int r = ppos + 1;
+          if (r < chain_pos0 || r >= chain_pos0 + static_cast<int>(chain.size()) ||
+              chain[static_cast<size_t>(r - chain_pos0)] != x)
+            chain.clear();
+        }
         if (spec && x == guess) {
           ++hits;
           std::swap(bnd_cur, bnd_spec);
@@ -777,8 +803,8 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
                w_wait / ws, w_ms / ws, w_ms > 0 ? 1000.0 * w_steps / w_ms : 0.0, dec_wall,
                dec_wall > 0 ? 1000.0 * live / dec_wall : 0.0);
       if (m_calls)
-        LOG_INFO("[NET-MASTER-DSPARK] %ld draft passes: draft %.3f ms/pass, inject %.3f ms/pass\n", m_calls,
-                 m_draft_ms / m_calls, m_inject_ms / m_calls);
+        LOG_INFO("[NET-MASTER-DSPARK] %ld draft passes: draft %.3f ms/pass, inject %.3f ms/pass; %ld guesses from "
+                 "the draft chain\n", m_calls, m_draft_ms / m_calls, m_inject_ms / m_calls, chained);
       if (!config.cluster_boundary_out.empty()) {
         std::error_code ec;
         fs::create_directories(config.cluster_boundary_out, ec);
