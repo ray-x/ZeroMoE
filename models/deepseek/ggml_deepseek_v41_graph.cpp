@@ -30,6 +30,9 @@
 #include <climits>
 #include <cstring>
 #include <future>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
 #include <stdexcept>
 #include <unordered_set>
 
@@ -43,6 +46,53 @@ namespace glm5next_graph {
 namespace {
 
 std::unique_ptr<FullGraph> g_dsv41_graph;
+
+// One long-lived thread runs every CPU cold-lane job. A fresh std::async thread per layer made libgomp build and
+// tear down a new OpenMP team for each job (bench: +0.26 ms per expert at 10 threads; 1.47 ms per expert in the
+// engine vs 0.54-0.65 ms for the same ggml kernel on a warm team). Jobs never wait on each other, so one queue is
+// enough. Leaked on purpose: the thread outlives static destruction.
+class V41CpuLaneWorker {
+public:
+  static V41CpuLaneWorker &instance() {
+    static auto *w = new V41CpuLaneWorker();
+    return *w;
+  }
+  int default_threads() const { return default_threads_; }
+  template <class F> std::future<void> submit(F &&f) {
+    std::packaged_task<void()> task(std::forward<F>(f));
+    auto fut = task.get_future();
+    {
+      std::lock_guard<std::mutex> lk(m_);
+      q_.push_back(std::move(task));
+    }
+    cv_.notify_one();
+    return fut;
+  }
+
+private:
+  V41CpuLaneWorker() {
+    std::promise<int> ready;
+    auto got = ready.get_future();
+    std::thread([this, &ready] {
+      ready.set_value(omp_get_max_threads());
+      for (;;) {
+        std::packaged_task<void()> task;
+        {
+          std::unique_lock<std::mutex> lk(m_);
+          cv_.wait(lk, [this] { return !q_.empty(); });
+          task = std::move(q_.front());
+          q_.pop_front();
+        }
+        task();
+      }
+    }).detach();
+    default_threads_ = got.get();
+  }
+  std::mutex m_;
+  std::condition_variable cv_;
+  std::deque<std::packaged_task<void()>> q_;
+  int default_threads_ = 1;
+};
 
 struct V41PrefillSite {
   StreamingEngine *engine = nullptr;
@@ -1517,22 +1567,21 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
     float *cpu_output_data = site.cpu_output_data;
     const float clamp = layer < (int)c.swiglu_clamp_exp.size()
         ? c.swiglu_clamp_exp[(size_t)layer] : 0.0f;
-    site.cpu_job = std::async(std::launch::async, [&site, ram, &e, layer,
+    site.cpu_job = V41CpuLaneWorker::instance().submit([&site, ram, &e, layer,
         dim, inter, token_count, topk, route_ids, route_weights,
         cpu_input_data, cpu_output_data, cpu_prefill, cpu_expert_count,
         cpu_expert_ids = std::move(cpu_expert_ids),
         cpu_spill_ids_match,
         cpu_spill_pins = std::move(cpu_spill_pins), clamp]() mutable {
       const auto cpu_begin = std::chrono::steady_clock::now();
-      if (!cpu_prefill) {
-        // Decode misses are bandwidth-bound single-token dots. SMT siblings
-        // only add contention, so use one OpenMP thread per physical core.
-        // This worker is a fresh std::async thread, so the setting applies
-        // to its own team only (measured: decode +3.5%, prefill unchanged).
-        static const int decode_threads =
-            std::max(1, (int)std::thread::hardware_concurrency() / 2);
-        omp_set_num_threads(decode_threads);
-      }
+      // Decode misses are bandwidth-bound single-token dots. SMT siblings
+      // only add contention, so use one OpenMP thread per physical core
+      // (measured: decode +3.5%, prefill unchanged). The worker thread is
+      // shared, so every job sets its own team size.
+      static const int decode_threads =
+          std::max(1, (int)std::thread::hardware_concurrency() / 2);
+      omp_set_num_threads(cpu_prefill ? V41CpuLaneWorker::instance().default_threads()
+                                      : decode_threads);
       std::vector<int> worker_expert_ids;
       std::vector<MoEExpertBlock *> blocks;
       if (cpu_prefill) {
