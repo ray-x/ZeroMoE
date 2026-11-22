@@ -944,7 +944,10 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       if (site.cpu_output.size() != (size_t)g.D * g.S)
         site.cpu_output.resize((size_t)g.D * g.S);
       std::fill(site.cpu_output.begin(), site.cpu_output.end(), 0.0f);
-      const float *normed = scratch->normed.data();
+      const float *normed = site.gpu_routes
+          ? static_cast<const float *>(dst->src[2] ? dst->src[2]->data : nullptr)
+          : scratch->normed.data();
+      if (!normed) throw std::runtime_error("DeepSeek CPU decode lane has no normed input");
       site.cpu_input.assign(normed, normed + (size_t)g.D * g.S);
       site.cpu_output_data = site.cpu_output.data();
       site.cpu_output_elements = site.cpu_output.size();
@@ -2325,9 +2328,11 @@ bool v41_decode_gpu_router_ok(const FullGraph &g) {
   // Prefill too (any S) when no CPU expert lane is configured for it, and
   // multi-token decode (verify) passes of up to kV41MaxVerifyTokens tokens.
   return (g.decode_mode ? g.S >= 1 && g.S <= kV41MaxVerifyTokens : g.S >= 1) &&
-         !zeromoe::deepseek_graph::use_cpu_cold_graph(
+         // A prefill CPU lane reads the host router's scratch. A decode CPU lane (S=1) takes the GPU-normed
+         // input from the route node's third argument instead.
+         (g.decode_mode || !zeromoe::deepseek_graph::use_cpu_cold_graph(
              g.decode_mode, g.S, tun.cache_moe_cpu_cold.value != 0,
-             tun.cache_moe_cpu_cold_decode.value != 0) &&
+             tun.cache_moe_cpu_cold_decode.value != 0)) &&
          c.gating_func == GatingFunc::SqrtSoftplus && c.hash_layer_count == 0 &&
          c.expert_group_count <= 1 && tun.pilot_k.value == 0 &&
          tun.pilot_cold_k.value == 0 && !v41_native_f32() &&
@@ -2515,6 +2520,10 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
     route_args[0] = ggml_cont(g.ctx, ids);
     route_args[1] = ggml_cont(g.ctx, w);
     n_route_args = 2;
+    if (g.decode_mode && ptr->cpu_cold_graph) {  // the CPU lane needs the normed FFN input on the host
+      route_args[2] = ggml_cont(g.ctx, x);
+      n_route_args = 3;
+    }
     // Batch prefill: the next layer's router on this layer's FFN input
     // predicts which experts it will need; the cache step prefetches those.
     if (!g.decode_mode && g.S >= 512 && layer + 1 < (int)c.n_layers) {
