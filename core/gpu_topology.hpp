@@ -3185,16 +3185,6 @@ public:
             else perf().n_predict_gpu1_fresh_upload.fetch_add(1, std::memory_order_relaxed);
         }
         if (existing) return existing;
-        // find_expert returns nullptr while an earlier async upload of this expert is still copying; return that
-        // in-flight slot (the caller orders its stream on upload_event) instead of uploading a second copy into
-        // another slot. A prefetch issued one layer ahead is often still in flight when the routed lookup comes.
-        if (auto it = expert_index.find(swap_key(layer, expert_id)); it != expert_index.end() &&
-                                                                   it->second < expert_vram_cache.size()) {
-            ExpertLocation& inflight = expert_vram_cache[it->second];
-            if (inflight.layer_idx == layer && inflight.expert_id == expert_id && inflight.device_ptr &&
-                !inflight.upload_ready && inflight.upload_event)
-                return &inflight;
-        }
 
         ExpertLocation* slot = evict_lru(bytes, nullptr, nullptr, target_gpu_id, layer);
         if (!slot || !slot->device_ptr) return nullptr;

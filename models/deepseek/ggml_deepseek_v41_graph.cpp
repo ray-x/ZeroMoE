@@ -763,14 +763,6 @@ std::vector<std::unique_ptr<V41CacheMoeSite>> &v41_sites_for(const FullGraph &g)
   return g.decode_mode ? g_v41_decode_cache_sites : g_v41_cache_sites;
 }
 
-// TEMPORARY A/B (ZEROMOE_DSV41_DECODE_PILOT=1): the batch-prefill next-layer pilot prefetch in decode and verify
-// passes too. Remove once the A/B is decided.
-bool v41_decode_pilot_prefetch() {
-  static const bool on = [] { const char *v = std::getenv("ZEROMOE_DSV41_DECODE_PILOT"); return v && v[0] == '1'; }();
-  return on;
-}
-bool v41_pilot_prefetch(const FullGraph &g) { return g.decode_mode ? v41_decode_pilot_prefetch() : g.S >= 512; }
-
 void v41_dr_mark_dirty();
 void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
                             int ith, int, void *ud) {
@@ -1746,17 +1738,10 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   // next layer's attention compute. The next layer's cache step finds them in
   // flight and waits only for the rest.
   int prefetched = 0;
-  if (v41_pilot_prefetch(g) && async_upload && site.layer + 1 < c.n_layers &&
+  if (!g.decode_mode && g.S >= 512 && async_upload && site.layer + 1 < c.n_layers &&
       topo->expert_compact_layout) {
     const int next = site.layer + 1;
-    int budget = topo->expert_compact_shared_dynamic_slots - misses - 16;
-    // Decode: cap the uploads per layer (ZEROMOE_DSV41_DECODE_PILOT_MAX, default 2). An unbounded prefetch floods
-    // PCIe and evicts useful dynamic slots (measured: 22.9 vs 30.1 tok/s); the pilot's top-6 holds ~61% of the
-    // non-pinned routes of the next layer with ~48% precision (2026-11-21-dsv41-expert-predict).
-    if (g.decode_mode) {
-      static const int cap = [] { const char *v = std::getenv("ZEROMOE_DSV41_DECODE_PILOT_MAX"); return v && v[0] ? std::atoi(v) : 64; }();
-      budget = std::min(budget, cap);
-    }
+    const int budget = topo->expert_compact_shared_dynamic_slots - misses - 16;
     // Candidates: experts the GPU pilot predicts for the next layer (src[2],
     // [topk, S]), most-predicted first; experts it never predicts are skipped.
     std::vector<std::pair<uint64_t, int>> cand;
@@ -1765,16 +1750,8 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       const auto *pid = static_cast<const int32_t *>(dst->src[2]->data);
       for (size_t i = 0; i < (size_t)g.S * c.topk; ++i)
         if (pid[i] >= 0 && pid[i] < c.n_experts) ++votes[(size_t)pid[i]];
-      // Most-voted first; ties keep the pilot's own rank order (first appearance in the top-k lists).
-      std::vector<uint8_t> added((size_t)c.n_experts, 0);
-      // ZEROMOE_DSV41_DECODE_PILOT_TOPN=K (decode only): candidates are the pilot's first K ranks of each token
-      // (its top-1 is a real route 96% of the time, ranks 4-6 much less), instead of every rank.
-      static const int topn = [] { const char *v = std::getenv("ZEROMOE_DSV41_DECODE_PILOT_TOPN"); return v && v[0] ? std::atoi(v) : 0; }();
-      for (size_t i = 0; i < (size_t)g.S * c.topk; ++i) {
-        if (g.decode_mode && topn > 0 && (int)(i % (size_t)c.topk) >= topn) continue;
-        const int ex = pid[i];
-        if (ex >= 0 && ex < c.n_experts && !added[(size_t)ex]) { added[(size_t)ex] = 1; cand.push_back({votes[(size_t)ex], ex}); }
-      }
+      for (int expert = 0; expert < c.n_experts; ++expert)
+        if (votes[(size_t)expert]) cand.push_back({votes[(size_t)expert], expert});
       std::stable_sort(cand.begin(), cand.end(), [](auto &a, auto &b) { return a.first > b.first; });
     }
     for (const auto &[f, expert] : cand) {
@@ -2465,7 +2442,7 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
     n_route_args = 2;
     // Batch prefill: the next layer's router on this layer's FFN input
     // predicts which experts it will need; the cache step prefetches those.
-    if (v41_pilot_prefetch(g) && layer + 1 < (int)c.n_layers) {
+    if (!g.decode_mode && g.S >= 512 && layer + 1 < (int)c.n_layers) {
       const std::string q = "blk." + std::to_string(layer + 1) + ".";
       auto *nw1 = v41_weight(g, g.ctx, q + "ffn_norm.weight");
       auto *rw1 = v41_weight(g, g.ctx, q + "ffn_gate_inp.weight");
