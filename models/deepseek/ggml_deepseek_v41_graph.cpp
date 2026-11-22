@@ -764,6 +764,9 @@ struct V41CacheMoeSite {
   // top-k ids (src[0], I32) and weights (src[1], F32) and the payload carries
   // no copy of the normed input.
   bool gpu_routes = false;
+  // Decode: the GPU router's ids (as floats) and weights arrive packed in one [2 * topk, S] tensor (src[0]), one
+  // device-to-host copy per layer instead of two; an optional CPU-lane input is then src[1].
+  bool routes_packed = false;
   // Decode: the other GPU's expert branch reaches the graph GPU through two
   // device-op markers instead of a scheduler input, so the graph GPU's split
   // (its own experts, the shared expert) does not wait for that GPU at its
@@ -846,19 +849,21 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
     throw std::runtime_error("DeepSeek cache graph MoE scratch is too small");
   if (site.gpu_routes) {
     // Same bookkeeping as MoeRouterService::route's record_pick for S == 1.
-    const auto *ids = static_cast<const int32_t *>(dst->src[0]->data);
-    const auto *weights = static_cast<const float *>(dst->src[1]->data);
+    const int32_t *ids32 = site.routes_packed ? nullptr : static_cast<const int32_t *>(dst->src[0]->data);
+    const float *packed = site.routes_packed ? static_cast<const float *>(dst->src[0]->data) : nullptr;
+    const float *weights = site.routes_packed ? nullptr : static_cast<const float *>(dst->src[1]->data);
     std::fill(scratch->expert_freq.begin(), scratch->expert_freq.end(), 0);
     std::fill(scratch->first_needed_by_token.begin(),
               scratch->first_needed_by_token.end(), INT_MAX);
     for (int t = 0; t < g.S; ++t)
       for (int k = 0; k < c.topk; ++k) {
         const size_t i = (size_t)t * c.topk + k;
-        const int id = ids[i];
+        const size_t pk = (size_t)t * 2 * c.topk + k;
+        const int id = packed ? (int)packed[pk] : ids32[i];
         if (id < 0 || id >= c.n_experts)
           throw std::runtime_error("DeepSeek GPU router returned an invalid expert id");
         scratch->tok_topk_ids[i] = id;
-        scratch->tok_topk_weights[i] = weights[i];
+        scratch->tok_topk_weights[i] = packed ? packed[pk + c.topk] : weights[i];
         scratch->expert_freq[(size_t)id]++;
         if (scratch->first_needed_by_token[(size_t)id] == INT_MAX)
           scratch->first_needed_by_token[(size_t)id] = t;
@@ -946,7 +951,8 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
         site.cpu_output.resize((size_t)g.D * g.S);
       std::fill(site.cpu_output.begin(), site.cpu_output.end(), 0.0f);
       const float *normed = site.gpu_routes
-          ? static_cast<const float *>(dst->src[2] ? dst->src[2]->data : nullptr)
+          ? static_cast<const float *>(dst->src[site.routes_packed ? 1 : 2]
+                                           ? dst->src[site.routes_packed ? 1 : 2]->data : nullptr)
           : scratch->normed.data();
       if (!normed) throw std::runtime_error("DeepSeek CPU decode lane has no normed input");
       site.cpu_input.assign(normed, normed + (size_t)g.D * g.S);
@@ -2497,12 +2503,22 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
                                         6.103515625e-5f, INFINITY));
     if (c.expert_weights_scale != 0.0f)
       w = ggml_scale(g.ctx, w, c.expert_weights_scale);
-    route_args[0] = ggml_cont(g.ctx, ids);
-    route_args[1] = ggml_cont(g.ctx, w);
-    n_route_args = 2;
+    if (g.decode_mode && !v41_device_routes_enabled()) {
+      // Ids are < 2^24, exact in F32. TEMPORARY A/B: ZEROMOE_DSV41_PACK_ROUTES=0 keeps two tensors.
+      static const bool pack = [] { const char *v = std::getenv("ZEROMOE_DSV41_PACK_ROUTES"); return !v || v[0] != '0'; }();
+      ptr->routes_packed = pack;
+    }
+    if (ptr->routes_packed) {
+      route_args[0] = ggml_concat(g.ctx, ggml_cast(g.ctx, ggml_cont(g.ctx, ids), GGML_TYPE_F32), ggml_cont(g.ctx, w), 0);
+      n_route_args = 1;
+    } else {
+      route_args[0] = ggml_cont(g.ctx, ids);
+      route_args[1] = ggml_cont(g.ctx, w);
+      n_route_args = 2;
+    }
     if (g.decode_mode && ptr->cpu_cold_graph) {  // the CPU lane needs the normed FFN input on the host
-      route_args[2] = ggml_cont(g.ctx, x);
-      n_route_args = 3;
+      route_args[n_route_args] = ggml_cont(g.ctx, x);
+      ++n_route_args;
     }
     // Batch prefill: the next layer's router on this layer's FFN input
     // predicts which experts it will need; the cache step prefetches those.
