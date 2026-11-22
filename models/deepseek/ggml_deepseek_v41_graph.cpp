@@ -1962,7 +1962,8 @@ struct V41DeviceRoutes {
   std::thread server;
   std::vector<V41CacheHold> holds;          // the last request's experts (released by the next request)
   // stats
-  std::atomic<long> requests{0}, uploads{0}, unresolved{0}, resynced{0};
+  std::atomic<long> requests{0}, uploads{0}, unresolved{0}, resynced{0}, rebuilds{0};
+  std::atomic<double> rebuild_ms{0.0};
   std::atomic<double> server_ms{0.0};
 };
 V41DeviceRoutes g_v41_dr;
@@ -2261,10 +2262,13 @@ void v41_dr_before_decode(StreamingEngine &e) {
   LayerScratch *scratch = nullptr;
   if (!deepseek_v41_graph_runtime(e, ram, prefetch, scratch) || !ram->vram_cache) return;
   if (d.dirty.exchange(false)) {
+    const auto t0 = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lock(d.mu);
     for (auto &h : d.holds) h.topo->release_hold(h.layer, h.expert, h.ptr, false);
     d.holds.clear();
     v41_dr_rebuild(ram->vram_cache);
+    ++d.rebuilds;
+    d.rebuild_ms = d.rebuild_ms.load() + std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   }
   if (!d.server.joinable()) d.server = std::thread(v41_dr_server_loop, ram, ram->vram_cache);
 }
@@ -2273,9 +2277,10 @@ void v41_dr_shutdown() {
   auto &d = g_v41_dr;
   if (d.server.joinable()) { d.stop = true; d.server.join(); d.stop = false; }
   if (d.requests)
-    LOG_INFO("[DSV41-DEVICE-ROUTES] requests=%ld uploads=%ld unresolved=%ld resynced=%ld server=%.1f ms (%.3f ms/request)\n",
+    LOG_INFO("[DSV41-DEVICE-ROUTES] requests=%ld uploads=%ld unresolved=%ld resynced=%ld server=%.1f ms (%.3f ms/request) "
+             "table rebuilds=%ld (%.1f ms)\n",
              d.requests.load(), d.uploads.load(), d.unresolved.load(), d.resynced.load(), d.server_ms.load(),
-             d.server_ms.load() / std::max<long>(1, d.requests.load()));
+             d.server_ms.load() / std::max<long>(1, d.requests.load()), d.rebuilds.load(), d.rebuild_ms.load());
   for (auto &h : d.holds) h.topo->release_hold(h.layer, h.expert, h.ptr, false);
   d.holds.clear();
 }
@@ -2954,6 +2959,7 @@ bool build_v41_graph(FullGraph &g, const int *token_ids) {
 } // namespace
 
 void v41_device_routes_before_decode(StreamingEngine &e) { v41_dr_before_decode(e); }
+void v41_device_routes_mark_dirty() { if (v41_device_routes_enabled()) v41_dr_mark_dirty(); }
 
 void v41_cache_moe_sites_reset() {
   v41_dr_shutdown();

@@ -2238,7 +2238,7 @@ void v41_repin_after_pass() {
   if (!on || !runtime_ram || !runtime_ram->vram_cache) return;
   static const int swaps = [] { const char *v = std::getenv("ZEROMOE_REPIN_SWAPS"); return v && v[0] ? std::atoi(v) : 2; }();
   static const int hits = [] { const char *v = std::getenv("ZEROMOE_REPIN_MIN_HITS"); return v && v[0] ? std::atoi(v) : 4; }();
-  runtime_ram->vram_cache->repin_step(swaps, (uint32_t)hits);
+  if (runtime_ram->vram_cache->repin_step(swaps, (uint32_t)hits) > 0) v41_device_routes_mark_dirty();
 }
 bool deepseek_v41_decode_rewind(StreamingEngine &e, int pos) {
   bool any = false;

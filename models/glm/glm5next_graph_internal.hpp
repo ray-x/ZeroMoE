@@ -666,6 +666,7 @@ ggml_tensor *build_ffn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur, int la
 void v41_cache_moe_sites_reset();
 // Device route tables (ZEROMOE_DSV41_DEVICE_ROUTES): rebuild if dirty and start the miss server.
 void v41_device_routes_before_decode(StreamingEngine &e);
+void v41_device_routes_mark_dirty();  // re-pinning moved experts between slots
 // Drop the decode sites built by one graph (before that graph is destroyed).
 void v41_cache_moe_sites_drop(const FullGraph *g);
 // Largest S of a multi-token decode (verify) graph.
