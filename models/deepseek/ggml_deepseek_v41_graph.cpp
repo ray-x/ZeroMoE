@@ -851,6 +851,97 @@ void v41_pilot_log() {
              (double)p.issued / std::max(1L, p.tokens));
 }
 
+// Prefill prefetch feeder (TEMPORARY A/B: ZEROMOE_DSV41_PREFILL_FEEDER=N, N experts per batch, 0 = inline).
+// Queuing a layer's whole prefetch (~100 experts, ~65 ms of H2D) at once puts every later host-to-device copy of the
+// layer (route payload, the second GPU's expert output) behind it on the copy engine, so the graph GPU idles until the
+// prefetch drains. The feeder thread issues the prefetch N experts at a time and issues the next batch only after the
+// previous one landed; the next layer's route node cancels what is left (its demand path uploads those itself).
+int v41_prefill_feed_batch() {
+  static const int n = [] { const char *v = std::getenv("ZEROMOE_DSV41_PREFILL_FEEDER"); return v ? std::max(0, std::atoi(v)) : 0; }();
+  return n;
+}
+struct V41PrefillFeeder {
+  std::mutex mu;
+  std::condition_variable cv, idle_cv;
+  uint64_t gen = 0;
+  bool has_job = false, busy = false;
+  StreamingEngine *e = nullptr;
+  RAMSafetyManager *ram = nullptr;
+  GpuTopology *topo = nullptr;
+  int layer = -1, budget = 0;
+  bool bounce = false;
+  std::vector<int> experts;
+  long issued = 0, cancelled = 0;
+  std::thread th;
+  void cancel() {
+    std::unique_lock<std::mutex> lock(mu);
+    ++gen;
+    if (has_job) { cancelled += (long)experts.size(); has_job = false; }
+    idle_cv.wait(lock, [&] { return !busy; });
+  }
+  void submit(StreamingEngine &en, RAMSafetyManager &r, GpuTopology &t, int l, std::vector<int> ex, int b, bool bb) {
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      ++gen;
+      e = &en; ram = &r; topo = &t; layer = l; experts = std::move(ex); budget = b; bounce = bb; has_job = true;
+      if (!th.joinable()) th = std::thread([this] { run(); });
+    }
+    cv.notify_one();
+  }
+  void run() {
+    const int batch = v41_prefill_feed_batch();
+    for (;;) {
+      std::unique_lock<std::mutex> lock(mu);
+      cv.wait(lock, [&] { return has_job; });
+      has_job = false;
+      busy = true;
+      const uint64_t my = gen;
+      auto ex = std::move(experts);
+      auto *en = e; auto *r = ram; auto *t = topo;
+      const int l = layer, b = budget; const bool bb = bounce;
+      lock.unlock();
+      int sent = 0;
+      size_t i = 0;
+      while (i < ex.size() && sent < b) {
+        {
+          std::lock_guard<std::mutex> g(mu);
+          if (gen != my) { cancelled += (long)(ex.size() - i); break; }
+        }
+        cudaEvent_t last = nullptr;
+        int in_batch = 0;
+        for (; i < ex.size() && in_batch < batch && sent < b; ++i) {
+          const int expert = ex[i];
+          {
+            std::lock_guard<std::recursive_mutex> cache_lock(t->cache_mutex);
+            if (t->find_expert(l, expert)) continue;
+          }
+          MoEExpertBlock *block = r->get_expert(*en, l, expert);
+          if (!block || !block->slab_buffer) continue;
+          const size_t bytes = block->gate_proj.meta.size_bytes + block->up_proj.meta.size_bytes +
+                               block->down_proj.meta.size_bytes;
+          ExpertLocation *loc = nullptr;
+          {
+            std::lock_guard<std::recursive_mutex> cache_lock(t->cache_mutex);
+            loc = t->upload_expert_async(l, expert, block->slab_buffer, bytes, -1, block->slab_pinned, bb);
+            if (loc && !loc->upload_ready) last = loc->upload_event;
+          }
+          if (!loc) { sent = b; break; }  // no evictable slot left
+          ++sent; ++in_batch;
+        }
+        if (last) cudaEventSynchronize(last);
+      }
+      lock.lock();
+      issued += sent;
+      busy = false;
+      idle_cv.notify_all();
+    }
+  }
+};
+V41PrefillFeeder &v41_prefill_feeder() {
+  static auto *f = new V41PrefillFeeder();  // never destroyed: the worker may still wait on cv at exit
+  return *f;
+}
+
 void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
                             int ith, int, void *ud) {
   if (ith) return;
@@ -861,6 +952,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   auto &e = *g.engine;
   const auto &c = e.model_file.architecture_config;
   if (site.cpu_job.valid()) site.cpu_job.get();
+  if (!g.decode_mode && v41_prefill_feed_batch() > 0) v41_prefill_feeder().cancel();
   v41_dr_mark_dirty();  // the host path may change the cache; device route tables are rebuilt before decode
   RAMSafetyManager *ram = nullptr;
   LockFreePrefetcher *prefetch = nullptr;
@@ -1851,6 +1943,14 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       for (int expert = 0; expert < c.n_experts; ++expert)
         if (votes[(size_t)expert] >= min_votes) cand.push_back({votes[(size_t)expert], expert});
       std::stable_sort(cand.begin(), cand.end(), [](auto &a, auto &b) { return a.first > b.first; });
+    }
+    if (v41_prefill_feed_batch() > 0) {
+      std::vector<int> ex;
+      ex.reserve(cand.size());
+      for (const auto &[f, expert] : cand) ex.push_back(expert);
+      prefetched = (int)std::min<size_t>(ex.size(), (size_t)std::max(0, budget));
+      v41_prefill_feeder().submit(e, *ram, *topo, next, std::move(ex), budget, prefer_bounce_upload);
+      cand.clear();
     }
     for (const auto &[f, expert] : cand) {
       if (prefetched >= budget) break;
@@ -3093,6 +3193,11 @@ void v41_device_routes_mark_dirty() { if (v41_device_routes_enabled()) v41_dr_ma
 void v41_cache_moe_sites_reset() {
   v41_dr_shutdown();
   v41_pilot_log();
+  if (v41_prefill_feed_batch() > 0) {
+    auto &f = v41_prefill_feeder();
+    f.cancel();
+    LOG_INFO("[DSV41-PREFILL-FEEDER] batch=%d issued=%ld cancelled=%ld\n", v41_prefill_feed_batch(), f.issued, f.cancelled);
+  }
   for (auto &site : g_v41_decode_cache_sites)
     if (site)
       site->release();
