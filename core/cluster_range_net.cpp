@@ -713,6 +713,9 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
       // token so far matched, the next slot is the next guess and the draft is not run (taps are still injected).
       static const bool chain_mode = [] { const char *v = std::getenv("ZEROMOE_DSPARK_PIPE_CHAIN"); return v && v[0] == '1'; }();
       std::vector<int> chain = drafts;
+      std::vector<float> chain_conf = conf;
+      // ZEROMOE_DSPARK_PIPE_CHAIN_CONF=c: use a chain slot only when the draft's confidence for it is >= c.
+      static const float chain_cth = [] { const char *v = std::getenv("ZEROMOE_DSPARK_PIPE_CHAIN_CONF"); return v && v[0] ? (float)std::atof(v) : 0.0f; }();
       int chain_pos0 = n + 1;
       long chained = 0;
       ResultPayload prev;
@@ -737,7 +740,9 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
         if (!have_guess) {
           const int q = ppos + 1;  // position the guessed pass computes
           const bool from_chain = chain_mode && !chain.empty() && q >= chain_pos0 &&
-                                  q < chain_pos0 + static_cast<int>(chain.size());
+                                  q < chain_pos0 + static_cast<int>(chain.size()) &&
+                                  (static_cast<size_t>(q - chain_pos0) >= chain_conf.size() ||
+                                   chain_conf[static_cast<size_t>(q - chain_pos0)] >= chain_cth);
           parse_skip_draft = from_chain;
           if (!parse(prev, 1, static_cast<size_t>(HC) * sizeof(float), acc, drafts, conf))
             return std::unexpected("net master: bad DSpark result (pipe)");
@@ -747,6 +752,7 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
             ++chained;
           } else {
             chain = drafts;
+            chain_conf = conf;
             chain_pos0 = q;
             guess = drafts[0];
           }
