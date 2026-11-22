@@ -28,7 +28,6 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
-#include <future>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -641,7 +640,6 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
       LOG_INFO("[NET-MASTER-DSPARK] draft %s on CUDA%d (taps from the worker)\n", dp, dv ? std::atoi(dv) : 1);
     }
     bool parse_skip_draft = false;
-    int skip_anchor = -1, skip_pos = -1;  // the draft call parse skipped (pipe chain), for the overlapped draft
     // `prefix`: bytes of HC carry ahead of the DSpark block (plain/prefill steps carry the HC gate first).
     auto parse = [&](const ResultPayload &o, int rows, size_t prefix, int &acc, std::vector<int> &dr,
                      std::vector<float> &cf) {
@@ -662,8 +660,6 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
         for (int t = 0; t < hdr[1]; ++t)
           if (!mdraft->inject(feat + static_cast<size_t>(t) * row_floats, hdr[2] + t)) return false;
         m_inject_ms += ms_since(t_i);
-        skip_anchor = o.ids[static_cast<size_t>(acc) - 1];
-        skip_pos = hdr[2] + hdr[1];
         if (parse_skip_draft) return true;  // pipe chain: taps injected, the guess comes from the previous block
         zeromoe::dspark::DraftResult res;
         if (!mdraft->draft(o.ids[static_cast<size_t>(acc) - 1], hdr[2] + hdr[1], res)) return false;
@@ -721,10 +717,7 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
       std::vector<int> chain = drafts;
       std::vector<float> chain_conf = conf;
       int chain_pos0 = n + 1;
-      long chained = 0, overlapped = 0;
-      static const bool overlap = [] { const char *v = std::getenv("ZEROMOE_DSPARK_PIPE_OVERLAP"); return v && v[0] == '1'; }();
-      std::future<zeromoe::dspark::DraftResult> pending;
-      int pending_q = -1;
+      long chained = 0;
       ResultPayload prev;
       long hits = 0, misses = 0, steps = 0, w_steps = 0;
       double w_ms = 0, w_redo = 0, w_spec = 0, w_wait = 0;
@@ -757,16 +750,6 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
           if (from_chain) {
             guess = chain[static_cast<size_t>(q - chain_pos0)];
             ++chained;
-            // Overlapped draft (TEMPORARY A/B, ZEROMOE_DSPARK_PIPE_OVERLAP=1): draft the block for the same anchor
-            // on the draft GPU while this host's range runs for the chain's guess; after the collect the fresh block
-            // replaces the chain, so later guesses come from a one-step-old block instead of an aging one.
-            if (overlap && skip_anchor >= 0)
-              pending = std::async(std::launch::async, [&mdraft, a = skip_anchor, p = skip_pos] {
-                zeromoe::dspark::DraftResult res;
-                if (!mdraft->draft(a, p, res)) res.tokens.clear();
-                return res;
-              });
-            pending_q = q;
           } else {
             chain = drafts;
             chain_conf = conf;
@@ -786,17 +769,6 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
         if (prev.ids.empty()) return std::unexpected("net master: empty result");
         const int x = prev.ids[0];
         generated.push_back(x);
-        if (pending.valid()) {
-          auto res = pending.get();
-          if (!res.tokens.empty()) {
-            m_draft_ms += res.ms;
-            ++m_calls;
-            ++overlapped;
-            chain = std::move(res.tokens);
-            chain_conf = std::move(res.confidence);
-            chain_pos0 = pending_q;
-          }
-        }
         if (!chain.empty()) {  // keep the chain only while every token it covers matched
           const int r = ppos + 1;
           if (r < chain_pos0 || r >= chain_pos0 + static_cast<int>(chain.size()) ||
@@ -838,8 +810,7 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
                dec_wall > 0 ? 1000.0 * live / dec_wall : 0.0);
       if (m_calls)
         LOG_INFO("[NET-MASTER-DSPARK] %ld draft passes: draft %.3f ms/pass, inject %.3f ms/pass; %ld guesses from "
-                 "the draft chain (%ld drafts overlapped)\n", m_calls, m_draft_ms / m_calls, m_inject_ms / m_calls, chained,
-                 overlapped);
+                 "the draft chain\n", m_calls, m_draft_ms / m_calls, m_inject_ms / m_calls, chained);
       if (!config.cluster_boundary_out.empty()) {
         std::error_code ec;
         fs::create_directories(config.cluster_boundary_out, ec);
