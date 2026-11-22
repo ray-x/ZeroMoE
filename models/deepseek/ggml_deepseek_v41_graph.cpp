@@ -1932,11 +1932,6 @@ ggml_tensor *v41_xfer_marker(FullGraph &g, zeromoe::graph::CudaDeviceOpContext &
 // A route hits only when both agree. Misses go to one request ring in mapped host memory; the miss server thread
 // below uploads them through the topology, rewrites both tables and releases the kernel. The tables are rebuilt
 // from the topology whenever the host routes node (prefill, or decode with the switch off) may have changed the cache.
-bool v41_payload_one_copy() {
-  static const bool on = [] { const char *v = std::getenv("ZEROMOE_DSV41_PAYLOAD_ONE_COPY"); return v && v[0] == '1'; }();
-  return on;
-}
-
 bool v41_device_routes_enabled() {
   static const bool on = [] { const char *v = std::getenv("ZEROMOE_DSV41_DEVICE_ROUTES"); return v && v[0] == '1'; }();
   return on;
@@ -2613,11 +2608,11 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
       return nullptr;
     }
     const size_t offset = (size_t)(x_width + b * 2 * c.topk) * sizeof(float);
-    // A host-built payload reaches each GPU as one copy of the whole row (TEMPORARY A/B: ZEROMOE_DSV41_PAYLOAD_ONE_COPY=1),
-    // sliced there, instead of the scheduler copying every pool's ids and weights views separately (2 x 24 B, each with
-    // a stream sync, per pool per layer).
+    // A host-built payload reaches each GPU as one copy of the whole row, sliced there, instead of the scheduler copying
+    // every pool's ids and weights views separately (2 x 24 B, each with a stream sync, per pool per layer).
+    // A/B 2026-11-23 (plain, 512 tokens): 28.4 / 28.4 -> 28.8 / 28.8 tok/s, prefill 88.7 -> 91.4 tok/s.
     ggml_tensor *src = payload;
-    if (v41_payload_one_copy() && !device_routes) {
+    if (!device_routes) {
       auto &pc = payload_copy[pool.backend];
       if (!pc) {
         pc = ggml_cont(g.ctx, payload);
