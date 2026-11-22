@@ -1843,7 +1843,10 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
               ExpertLocation* loc = gpu.topology.upload_expert(
                   v[i + j].layer, v[i + j].expert, s.slab_buffer,
                   s.slab_capacity, target_gpu, true);
-              if (loc && gpu.topology.pin_expert(v[i + j].layer, v[i + j].expert)) {
+              // TEMPORARY A/B: ZEROMOE_SOFT_PINS=1 preloads the same experts but leaves them evictable
+              // (frequency/recency scored like any other slot), so a long session can replace cold pins.
+              static const bool soft_pins = [] { const char *e = std::getenv("ZEROMOE_SOFT_PINS"); return e && e[0] == '1'; }();
+              if (loc && (soft_pins || gpu.topology.pin_expert(v[i + j].layer, v[i + j].expert))) {
                 gpu.topology.mark_startup_preloaded(v[i + j].layer, v[i + j].expert);
                 ++pinned;
                 ++total_pinned;  // Three-tier: track global pinned count
@@ -1900,7 +1903,8 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
                 gpu.topology.mark_startup_preloaded(v[i + j].layer,
                                                     v[i + j].expert);
                 ++vram_lru;
-                if (config.require_full_moe_residency) {
+                const char *soft_env = std::getenv("ZEROMOE_SOFT_PINS");  // TEMPORARY A/B (see tier 1)
+                if (config.require_full_moe_residency && !(soft_env && soft_env[0] == '1')) {
                   if (gpu.topology.pin_expert(v[i + j].layer,
                                               v[i + j].expert)) {
                     ++strict_vram_pinned;
