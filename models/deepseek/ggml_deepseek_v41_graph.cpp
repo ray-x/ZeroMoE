@@ -1222,8 +1222,12 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
                                             prefer_bounce_upload);
             // The preferred GPU often has no free slot for this layer. Try any
             // GPU asynchronously before the synchronous fallback below, which
-            // registers the source, copies and blocks the host for the DMA.
-            if (!loc && g.decode_mode)
+            // copies on the copy stream and blocks the host until everything
+            // queued there (the next layer's prefetch included) has landed.
+            // Prefill too: host A's 5060 Ti has no dynamic slots, so every
+            // second prefill miss took the synchronous path (613 copy-stream
+            // syncs, 1.18 s on host A at 2,406 tokens).
+            if (!loc)
               loc = topo->upload_expert_async(site.layer, expert, block->slab_buffer,
                                               bytes, -1, block->slab_pinned,
                                               prefer_bounce_upload);
