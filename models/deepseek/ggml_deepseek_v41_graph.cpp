@@ -945,6 +945,10 @@ V41DeferredPrefetch &v41_deferred_prefetch() {
 // Measurement (ZEROMOE_DSV41_PILOT_EVAL=1): the prefill pilot ranks 12 experts per token instead of 6 (prefetch still
 // counts the first 6); per layer, the pilot's top-6 and top-12 votes and residency when predicted are kept, and the
 // next layer's route node logs them with the real routed token counts ([DSV41-PILOT-EVAL]).
+int v41_prefill_pilot_top12() {
+  static const int n = [] { const char *v = std::getenv("ZEROMOE_DSV41_PREFILL_PILOT_TOP12"); return v ? std::atoi(v) : 0; }();
+  return n;
+}
 bool v41_pilot_eval() {
   static const bool on = [] { const char *v = std::getenv("ZEROMOE_DSV41_PILOT_EVAL"); return v && v[0] == '1'; }();
   return on;
@@ -1990,8 +1994,13 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       // non-resident need 3,207), 1,338-token prefill 120.7 -> 127.5 tok/s (min 1 / 3 / 8: 120.7 / 125.6 / 127.5;
       // with the IQ1_M MMQ patch min 2 / 4 / 8: 130.2 / 132.8 / 133.9).
       constexpr uint64_t min_votes = 8;
-      for (int expert = 0; expert < c.n_experts; ++expert)
-        if (votes[(size_t)expert] >= min_votes) cand.push_back({votes[(size_t)expert], expert});
+      // TEMPORARY A/B: ZEROMOE_DSV41_PREFILL_PILOT_TOP12=N ranks 12 experts per token and prefetches those with at
+      // least N top-12 votes (pilot evaluation: top-12 >= 1 recalls 97-98% of the needed experts, 17-22% waste).
+      const int top12_min = v41_prefill_pilot_top12();
+      for (int expert = 0; expert < c.n_experts; ++expert) {
+        const uint64_t v = top12_min > 0 ? v12[(size_t)expert] : votes[(size_t)expert];
+        if (v >= (top12_min > 0 ? (uint64_t)top12_min : min_votes)) cand.push_back({v, expert});
+      }
       std::stable_sort(cand.begin(), cand.end(), [](auto &a, auto &b) { return a.first > b.first; });
     }
     if (v41_prefill_defer()) {
@@ -2740,7 +2749,7 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
         auto *px = ggml_mul(g.ctx, ggml_rms_norm(g.ctx, cur, c.eps), nw1);
         auto *pp = ggml_sqrt(g.ctx, ggml_softplus(g.ctx, ggml_mul_mat(g.ctx, rw1, px)));
         if (b1) pp = ggml_add(g.ctx, pp, b1);
-        route_args[2] = ggml_cont(g.ctx, ggml_argsort_top_k(g.ctx, pp, v41_pilot_eval() ? 12 : c.topk));
+        route_args[2] = ggml_cont(g.ctx, ggml_argsort_top_k(g.ctx, pp, v41_pilot_eval() || v41_prefill_pilot_top12() > 0 ? 12 : c.topk));
         n_route_args = 3;
       }
     }
