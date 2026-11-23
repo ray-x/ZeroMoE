@@ -34,6 +34,7 @@ struct Dsv41UseLog {
   int32_t keys[DSV41_USE_LOG_SIZE];
 };
 
+#include <stddef.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -41,6 +42,7 @@ bool dsv41_route_map_launch(const int32_t *ids, const float *weights, int n_rout
                             int n_experts, const int32_t *fwd, Dsv41RouteTags tags, int n_pools,
                             Dsv41MissRing *ring_device, int32_t *seq_counter, Dsv41UseLog *use_log_device,
                             unsigned long long *use_counter, float *out, int width, void *stream);
+bool dsv41_copy_mapped_launch(const float *mapped_src, float *dst, size_t n, void *stream);
 #ifdef __cplusplus
 }
 #endif

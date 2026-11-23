@@ -8,6 +8,7 @@
 // uploaded the experts and rewritten both tables, then the tables are read again. The output is the payload the
 // host routes node used to produce: per pool, topk slot ids (as float, -1 = not this pool) then topk weights.
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <cstdint>
 
 #include "dsv41_device_routes.h"
@@ -98,5 +99,22 @@ extern "C" bool dsv41_route_map_launch(const int32_t *ids, const float *weights,
   dsv41_route_map_kernel<<<1, DSV41_MISS_RING_MAX, 0, static_cast<cudaStream_t>(stream)>>>(
       ids, weights, n_routes, topk, layer, n_experts, fwd, tags, n_pools, ring_device, seq_counter, use_log_device,
       use_counter, out, width);
+  return cudaGetLastError() == cudaSuccess;
+}
+
+// Copies n floats from mapped pinned host memory into device memory with a kernel (no copy engine): used for the
+// prefill route payload, which must not queue behind the next layer's expert prefetch on the copy engine.
+namespace {
+__global__ void dsv41_copy_mapped_kernel(const float *src, float *dst, size_t n) {
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x)
+    dst[i] = src[i];
+}
+}  // namespace
+
+extern "C" bool dsv41_copy_mapped_launch(const float *mapped_src, float *dst, size_t n, void *stream) {
+  if (!n) return true;
+  const int threads = 256;
+  const int blocks = (int)std::min<size_t>(256, (n + threads - 1) / threads);
+  dsv41_copy_mapped_kernel<<<blocks, threads, 0, static_cast<cudaStream_t>(stream)>>>(mapped_src, dst, n);
   return cudaGetLastError() == cudaSuccess;
 }

@@ -782,6 +782,14 @@ struct V41CacheMoeSite {
   // Device routing (ZEROMOE_DSV41_DEVICE_ROUTES=1, decode/verify graphs): the payload comes from a device-op
   // marker that maps the GPU router's ids through the device route tables (dsv41_device_routes.cu).
   zeromoe::graph::CudaDeviceOpContext route_op;
+  // Prefill payload delivery (TEMPORARY A/B: ZEROMOE_DSV41_PREFILL_MAPPED_PAYLOAD=1): the route node also writes the
+  // payload into mapped pinned memory, and a device-op marker on each pool GPU copies it in with a kernel, so it does
+  // not wait behind the next layer's prefetch on that GPU's copy engine (as the scheduler's input copy does).
+  float *payload_host = nullptr;
+  size_t payload_floats = 0;
+  struct PayloadOp { zeromoe::graph::CudaDeviceOpContext op; V41CacheMoeSite *site = nullptr; ggml_tensor *marker = nullptr; };
+  ggml_tensor *payload_node = nullptr;
+  std::vector<std::unique_ptr<PayloadOp>> payload_ops;
   Dsv41RouteTags route_tags{};
   std::vector<V41CachePool> pools;
   std::vector<V41CacheHold> holds;
@@ -806,6 +814,7 @@ struct V41CacheMoeSite {
       if (x->ev) cudaEventDestroy(x->ev);
       if (x->host) cudaFreeHost(x->host);
     }
+    if (payload_host) cudaFreeHost(payload_host);
   }
 };
 // Prefill and decode graphs own separate site lists: the decode graph is shut
@@ -1921,6 +1930,8 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   // layer left free, asynchronously; the copies run while this layer and the
   // next layer's attention compute. The next layer's cache step finds them in
   // flight and waits only for the rest.
+  if (site.payload_host && (size_t)g.S * width <= site.payload_floats)
+    std::memcpy(site.payload_host, data, (size_t)g.S * width * sizeof(float));
   int prefetched = 0;
   if (!g.decode_mode && g.S >= 512 && async_upload && site.layer + 1 < g.dsv41_layer_hi &&
       topo->expert_compact_layout) {
@@ -2059,6 +2070,15 @@ void v41_cache_cpu_merge_node(ggml_tensor *dst, int ith, int, void *ud) {
            released_holds);
 }
 
+bool v41_prefill_mapped_payload() {
+  static const bool on = [] { const char *v = std::getenv("ZEROMOE_DSV41_PREFILL_MAPPED_PAYLOAD"); return v && v[0] == '1'; }();
+  return on;
+}
+bool v41_payload_mapped_copy(const ggml_tensor *node, void *stream, void *user) {
+  auto &po = *static_cast<V41CacheMoeSite::PayloadOp *>(user);
+  return po.site && po.site->payload_host &&
+         dsv41_copy_mapped_launch(po.site->payload_host, static_cast<float *>(node->data), po.site->payload_floats, stream);
+}
 bool v41_xfer_send(const ggml_tensor *node, void *stream, void *user) {
   auto &x = *static_cast<V41CacheMoeSite::Xfer *>(user);
   auto s = static_cast<cudaStream_t>(stream);
@@ -2792,6 +2812,33 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
     ggml_tensor *src = payload;
     if (!device_routes) {
       auto &pc = payload_copy[pool.backend];
+      if (!pc && !g.decode_mode && v41_prefill_mapped_payload()) {
+        if (!ptr->payload_host) {
+          ptr->payload_floats = (size_t)width * g.S;
+          if (cudaHostAlloc(reinterpret_cast<void **>(&ptr->payload_host), ptr->payload_floats * sizeof(float),
+                            cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) {
+            ptr->payload_host = nullptr;
+            LOG_ERROR("[DSV41-CACHE-MOE] layer=%d mapped payload allocation failed\n", layer);
+            return nullptr;
+          }
+          // The marker below has no data dependency on the route node; it only runs after it because it comes
+          // later in graph order (splits run in order, a CPU split completes before the next one launches).
+          ggml_build_forward_expand(g.graph, payload);
+          ptr->payload_node = payload;
+        }
+        auto po = std::make_unique<V41CacheMoeSite::PayloadOp>();
+        po->site = ptr;
+        po->op.enqueue = v41_payload_mapped_copy;
+        po->op.user = po.get();
+        auto *dst = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, width, g.S);
+        auto *m = ggml_cpy(g.ctx, ggml_dup_tensor(g.ctx, dst), dst);
+        m->extra = &po->op;
+        ggml_set_name(m, ("dsv41_payload_mapped_l" + std::to_string(layer) + "_gpu" + std::to_string(pool.device)).c_str());
+        ggml_backend_sched_set_tensor_backend(g.sched, m, pool.backend);
+        po->marker = m;
+        ptr->payload_ops.push_back(std::move(po));
+        pc = m;
+      }
       if (!pc) {
         pc = ggml_cont(g.ctx, payload);
         ggml_backend_sched_set_tensor_backend(g.sched, pc, pool.backend);
@@ -3128,6 +3175,22 @@ bool build_v41_graph(FullGraph &g, const int *token_ids) {
       ggml_build_forward_expand(g.graph, lt.keys);
       ggml_set_output(lt.indexer_keys);
       ggml_build_forward_expand(g.graph, lt.indexer_keys);
+    }
+  }
+  {
+    // Mapped payload markers have no data dependency on their route node: check the graph order they rely on.
+    std::unordered_map<const ggml_tensor *, int> at;
+    for (int i = 0; i < ggml_graph_n_nodes(g.graph); ++i) at[ggml_graph_node(g.graph, i)] = i;
+    for (const auto &site : g_v41_cache_sites) {
+      if (!site || !site->payload_node) continue;
+      for (const auto &po : site->payload_ops) {
+        const auto r = at.find(site->payload_node), m = at.find(po->marker);
+        if (r == at.end() || m == at.end() || r->second >= m->second) {
+          LOG_ERROR("[GGML-DSV41-FULL] layer=%d mapped payload marker is not after its route node in graph order\n",
+                    site->layer);
+          return false;
+        }
+      }
     }
   }
   if (!graph_alloc_vram_headroom_ok(g, "[GGML-DSV41-FULL]")) {
