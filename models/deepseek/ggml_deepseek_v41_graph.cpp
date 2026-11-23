@@ -806,7 +806,7 @@ struct V41CacheMoeSite {
   // Device routing (ZEROMOE_DSV41_DEVICE_ROUTES=1, decode/verify graphs): the payload comes from a device-op
   // marker that maps the GPU router's ids through the device route tables (dsv41_device_routes.cu).
   zeromoe::graph::CudaDeviceOpContext route_op;
-  // Prefill payload delivery (TEMPORARY A/B: ZEROMOE_DSV41_PREFILL_MAPPED_PAYLOAD=1): the route node also writes the
+  // Prefill payload delivery: the route node also writes the
   // payload into mapped pinned memory, and a device-op marker on each pool GPU copies it in with a kernel, so it does
   // not wait behind the next layer's prefetch on that GPU's copy engine (as the scheduler's input copy does).
   float *payload_host = nullptr;
@@ -852,109 +852,6 @@ std::vector<std::unique_ptr<V41CacheMoeSite>> &v41_sites_for(const FullGraph &g)
 }
 
 void v41_dr_mark_dirty();
-// Deferred prefill prefetch (TEMPORARY A/B: ZEROMOE_DSV41_PREFILL_DEFER=1, ZEROMOE_DSV41_PREFILL_DEFER_US delay, default
-// 300). The route node used to queue the next layer's prefetch right behind this layer's demand uploads; the scheduler
-// copies the route payload to the graph GPU only after that, so the payload (a few KB) waited behind ~70 ms of prefetch
-// on the copy engine while the graph GPU idled. The worker waits for the last demand upload, then the delay (the
-// scheduler queues the payload as soon as its sync on those uploads returns), then issues the prefetch.
-bool v41_prefill_defer() {
-  static const bool on = [] { const char *v = std::getenv("ZEROMOE_DSV41_PREFILL_DEFER"); return v && v[0] == '1'; }();
-  return on;
-}
-struct V41DeferredPrefetch {
-  std::mutex mu;
-  std::condition_variable cv, idle_cv;
-  bool has_job = false, busy = false;
-  uint64_t gen = 0;
-  StreamingEngine *e = nullptr;
-  RAMSafetyManager *ram = nullptr;
-  GpuTopology *topo = nullptr;
-  int layer = -1, budget = 0;
-  bool bounce = false;
-  cudaEvent_t gate = nullptr;
-  int gate_device = 0;
-  std::vector<int> experts;
-  long issued = 0, jobs = 0, cancelled = 0;
-  std::thread th;
-  void cancel() {
-    std::unique_lock<std::mutex> lock(mu);
-    ++gen;
-    if (has_job) { cancelled += (long)experts.size(); has_job = false; }
-    idle_cv.wait(lock, [&] { return !busy; });
-  }
-  void submit(StreamingEngine &en, RAMSafetyManager &r, GpuTopology &t, int l, std::vector<int> ex, int b, bool bb,
-              cudaEvent_t g, int gd) {
-    {
-      std::lock_guard<std::mutex> lock(mu);
-      ++gen;
-      e = &en; ram = &r; topo = &t; layer = l; experts = std::move(ex); budget = b; bounce = bb;
-      gate = g; gate_device = gd; has_job = true; ++jobs;
-      if (!th.joinable()) th = std::thread([this] { run(); });
-    }
-    cv.notify_one();
-  }
-  void run() {
-    static const int delay_us = [] { const char *v = std::getenv("ZEROMOE_DSV41_PREFILL_DEFER_US"); return v ? std::atoi(v) : 300; }();
-    for (;;) {
-      std::unique_lock<std::mutex> lock(mu);
-      cv.wait(lock, [&] { return has_job; });
-      has_job = false;
-      busy = true;
-      const uint64_t my = gen;
-      auto ex = std::move(experts);
-      auto *en = e; auto *r = ram; auto *t = topo;
-      const int l = layer, b = budget; const bool bb = bounce;
-      const cudaEvent_t g = gate; const int gd = gate_device;
-      lock.unlock();
-      if (g) { cudaSetDevice(gd); cudaEventSynchronize(g); }
-      if (delay_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(delay_us));
-      int sent = 0;
-      for (size_t i = 0; i < ex.size() && sent < b; ++i) {
-        if ((i & 15) == 0) {
-          std::lock_guard<std::mutex> gl(mu);
-          if (gen != my) { cancelled += (long)(ex.size() - i); break; }
-        }
-        const int expert = ex[i];
-        {
-          std::lock_guard<std::recursive_mutex> cache_lock(t->cache_mutex);
-          if (t->find_expert(l, expert)) continue;
-        }
-        MoEExpertBlock *block = r->get_expert(*en, l, expert);
-        if (!block || !block->slab_buffer) continue;
-        const size_t bytes = block->gate_proj.meta.size_bytes + block->up_proj.meta.size_bytes +
-                             block->down_proj.meta.size_bytes;
-        ExpertLocation *loc = nullptr;
-        {
-          std::lock_guard<std::recursive_mutex> cache_lock(t->cache_mutex);
-          loc = t->upload_expert_async(l, expert, block->slab_buffer, bytes, -1, block->slab_pinned, bb);
-        }
-        if (!loc) break;  // no evictable slot left
-        ++sent;
-      }
-      lock.lock();
-      issued += sent;
-      busy = false;
-      idle_cv.notify_all();
-    }
-  }
-};
-V41DeferredPrefetch &v41_deferred_prefetch() {
-  static auto *d = new V41DeferredPrefetch();  // never destroyed: the worker may still wait on cv at exit
-  return *d;
-}
-// Measurement (ZEROMOE_DSV41_PILOT_EVAL=1): the prefill pilot ranks 12 experts per token instead of 6 (prefetch still
-// counts the first 6); per layer, the pilot's top-6 and top-12 votes and residency when predicted are kept, and the
-// next layer's route node logs them with the real routed token counts ([DSV41-PILOT-EVAL]).
-int v41_prefill_pilot_top12() {
-  static const int n = [] { const char *v = std::getenv("ZEROMOE_DSV41_PREFILL_PILOT_TOP12"); return v ? std::atoi(v) : 0; }();
-  return n;
-}
-bool v41_pilot_eval() {
-  static const bool on = [] { const char *v = std::getenv("ZEROMOE_DSV41_PILOT_EVAL"); return v && v[0] == '1'; }();
-  return on;
-}
-struct V41PilotEval { std::vector<uint32_t> v6, v12; std::vector<uint8_t> res; };
-std::vector<V41PilotEval> g_v41_pilot_eval;
 void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
                             int ith, int, void *ud) {
   if (ith) return;
@@ -965,7 +862,6 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   auto &e = *g.engine;
   const auto &c = e.model_file.architecture_config;
   if (site.cpu_job.valid()) site.cpu_job.get();
-  if (!g.decode_mode && v41_prefill_defer()) v41_deferred_prefetch().cancel();
   v41_dr_mark_dirty();  // the host path may change the cache; device route tables are rebuilt before decode
   RAMSafetyManager *ram = nullptr;
   LockFreePrefetcher *prefetch = nullptr;
@@ -1039,19 +935,6 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   // Stage the routed GPU subset here; when enabled, DDR CPU work handles any
   // prefill overflow that cannot obtain a safe cache victim.
   const auto routed = std::chrono::steady_clock::now();
-  if (v41_pilot_eval() && !g.decode_mode && g.S >= 512 && site.layer < (int)g_v41_pilot_eval.size() &&
-      !g_v41_pilot_eval[(size_t)site.layer].v6.empty()) {
-    auto &pe = g_v41_pilot_eval[(size_t)site.layer];
-    std::string l;
-    for (int x = 0; x < c.n_experts; ++x) {
-      const int f = scratch->expert_freq[(size_t)x];
-      if (!f && !pe.v12[(size_t)x]) continue;
-      l += " " + std::to_string(x) + ":" + std::to_string(pe.v6[(size_t)x]) + ":" + std::to_string(pe.v12[(size_t)x]) +
-           ":" + std::to_string(f) + ":" + std::to_string((int)pe.res[(size_t)x]);
-    }
-    LOG_INFO("[DSV41-PILOT-EVAL] layer=%d tokens=%d e:v6:v12:freq:resident%s\n", site.layer, g.S, l.c_str());
-    pe.v6.clear();
-  }
   std::vector<int> owner((size_t)c.n_experts, -1), physical(owner.size(), -1);
   struct RamPinGuard {
     RAMSafetyManager &ram;
@@ -1112,8 +995,6 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
     }
   }
   int misses = 0;
-  cudaEvent_t last_demand_event = nullptr;  // deferred prefill prefetch gate
-  int last_demand_device = 0;
   int gpu_misses = 0;
   std::vector<int> miss_ids;  // decode upload misses, logged with ZEROMOE_DSV41_LOG_MISS_IDS=1 (measurement)
   size_t decode_ddr_miss_ordinal = 0;
@@ -1372,11 +1253,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
               site.holds.push_back({topo, site.layer, expert, loc->device_ptr});
               held_locations[(size_t)expert] = loc;
               upload_was_already_ready = loc->upload_ready;
-              if (!upload_was_already_ready) {
-                pending_locations[(size_t)expert] = loc;
-                last_demand_event = loc->upload_event;
-                last_demand_device = loc->gpu_id;
-              }
+              if (!upload_was_already_ready) pending_locations[(size_t)expert] = loc;
             }
           }
           if (loc && upload_was_already_ready) ram_pins.release((size_t)expert);
@@ -1981,36 +1858,16 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
           if (r < c.topk) ++votes[(size_t)x];
           ++v12[(size_t)x];
         }
-      if (v41_pilot_eval()) {
-        if ((int)g_v41_pilot_eval.size() <= next) g_v41_pilot_eval.resize((size_t)next + 1);
-        auto &pe = g_v41_pilot_eval[(size_t)next];
-        pe.v6.assign(votes.begin(), votes.end());
-        pe.v12 = v12;
-        pe.res.assign((size_t)c.n_experts, 0);
-        std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
-        for (int x = 0; x < c.n_experts; ++x) pe.res[(size_t)x] = topo->find_expert(next, x) != nullptr;
-      }
       // Only experts the pilot predicts for at least 8 tokens: uploads per prompt 3,846 -> 3,299 on host A (true
       // non-resident need 3,207), 1,338-token prefill 120.7 -> 127.5 tok/s (min 1 / 3 / 8: 120.7 / 125.6 / 127.5;
       // with the IQ1_M MMQ patch min 2 / 4 / 8: 130.2 / 132.8 / 133.9).
-      constexpr uint64_t min_votes = 8;
-      // TEMPORARY A/B: ZEROMOE_DSV41_PREFILL_PILOT_TOP12=N ranks 12 experts per token and prefetches those with at
-      // least N top-12 votes (pilot evaluation: top-12 >= 1 recalls 97-98% of the needed experts, 17-22% waste).
-      const int top12_min = v41_prefill_pilot_top12();
-      for (int expert = 0; expert < c.n_experts; ++expert) {
-        const uint64_t v = top12_min > 0 ? v12[(size_t)expert] : votes[(size_t)expert];
-        if (v >= (top12_min > 0 ? (uint64_t)top12_min : min_votes)) cand.push_back({v, expert});
-      }
+      // Experts the pilot ranks in its top 12 for at least 6 tokens (2,406-token prefill with the overlap below:
+      // top-6 >= 8: 196.2; top-12 >= 1 / 2 / 4 / 6 / 8: 204.5 / 210.9 / 216.1 / 218.1 / 217.5 tok/s). The pilot
+      // evaluation (1,338 / 2,406 tokens) found top-12 >= 1 recalls 97-98% of the needed experts, top-6 >= 8 49-59%.
+      constexpr uint64_t min_votes = 6;
+      for (int expert = 0; expert < c.n_experts; ++expert)
+        if (v12[(size_t)expert] >= min_votes) cand.push_back({v12[(size_t)expert], expert});
       std::stable_sort(cand.begin(), cand.end(), [](auto &a, auto &b) { return a.first > b.first; });
-    }
-    if (v41_prefill_defer()) {
-      std::vector<int> ex;
-      ex.reserve(cand.size());
-      for (const auto &[f, expert] : cand) ex.push_back(expert);
-      prefetched = (int)std::min<size_t>(ex.size(), (size_t)std::max(0, budget));
-      v41_deferred_prefetch().submit(e, *ram, *topo, next, std::move(ex), budget, prefer_bounce_upload,
-                                     last_demand_event, last_demand_device);
-      cand.clear();
     }
     for (const auto &[f, expert] : cand) {
       if (prefetched >= budget) break;
@@ -2104,10 +1961,6 @@ void v41_cache_cpu_merge_node(ggml_tensor *dst, int ith, int, void *ud) {
            released_holds);
 }
 
-bool v41_prefill_mapped_payload() {
-  static const bool on = [] { const char *v = std::getenv("ZEROMOE_DSV41_PREFILL_MAPPED_PAYLOAD"); return v && v[0] == '1'; }();
-  return on;
-}
 bool v41_payload_mapped_copy(const ggml_tensor *node, void *stream, void *user) {
   auto &po = *static_cast<V41CacheMoeSite::PayloadOp *>(user);
   return po.site && po.site->payload_host &&
@@ -2749,7 +2602,7 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
         auto *px = ggml_mul(g.ctx, ggml_rms_norm(g.ctx, cur, c.eps), nw1);
         auto *pp = ggml_sqrt(g.ctx, ggml_softplus(g.ctx, ggml_mul_mat(g.ctx, rw1, px)));
         if (b1) pp = ggml_add(g.ctx, pp, b1);
-        route_args[2] = ggml_cont(g.ctx, ggml_argsort_top_k(g.ctx, pp, v41_pilot_eval() || v41_prefill_pilot_top12() > 0 ? 12 : c.topk));
+        route_args[2] = ggml_cont(g.ctx, ggml_argsort_top_k(g.ctx, pp, 12));
         n_route_args = 3;
       }
     }
@@ -2847,7 +2700,7 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
     ggml_tensor *src = payload;
     if (!device_routes) {
       auto &pc = payload_copy[pool.backend];
-      if (!pc && !g.decode_mode && v41_prefill_mapped_payload()) {
+      if (!pc && !g.decode_mode) {
         if (!ptr->payload_host) {
           ptr->payload_floats = (size_t)width * g.S;
           if (cudaHostAlloc(reinterpret_cast<void **>(&ptr->payload_host), ptr->payload_floats * sizeof(float),
@@ -2907,11 +2760,10 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
       if (t) ggml_backend_sched_set_tensor_backend(g.sched, t, pool.backend);
     ggml_backend_sched_set_tensor_backend(g.sched, weighted, pool.backend);
     ggml_backend_sched_set_tensor_backend(g.sched, branch, pool.backend);
-    // TEMPORARY A/B (ZEROMOE_DSV41_PREFILL_XFER=1): prefill uses the same send/recv markers, so the graph GPU's own
+    // Prefill uses the same send/recv markers as decode, so the graph GPU's own
     // experts and shared expert need not wait for the other GPU's branch to cross (a scheduler input is copied before
     // its split starts, and behind the next layer's prefetch on the graph GPU's copy engine).
-    static const bool prefill_xfer = [] { const char *v = std::getenv("ZEROMOE_DSV41_PREFILL_XFER"); return v && v[0] == '1'; }();
-    if ((g.decode_mode || prefill_xfer) && pool.backend != g.cuda) {
+    if (pool.backend != g.cuda) {
       remote.push_back({branch, pool});
       continue;
     }
@@ -3281,11 +3133,6 @@ void v41_device_routes_mark_dirty() { if (v41_device_routes_enabled()) v41_dr_ma
 
 void v41_cache_moe_sites_reset() {
   v41_dr_shutdown();
-  if (v41_prefill_defer()) {
-    auto &d = v41_deferred_prefetch();
-    d.cancel();
-    LOG_INFO("[DSV41-PREFILL-DEFER] jobs=%ld issued=%ld cancelled=%ld\n", d.jobs, d.issued, d.cancelled);
-  }
   for (auto &site : g_v41_decode_cache_sites)
     if (site)
       site->release();
