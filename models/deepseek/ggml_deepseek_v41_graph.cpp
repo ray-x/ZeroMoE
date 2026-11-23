@@ -818,6 +818,96 @@ std::vector<std::unique_ptr<V41CacheMoeSite>> &v41_sites_for(const FullGraph &g)
 }
 
 void v41_dr_mark_dirty();
+// Deferred prefill prefetch (TEMPORARY A/B: ZEROMOE_DSV41_PREFILL_DEFER=1, ZEROMOE_DSV41_PREFILL_DEFER_US delay, default
+// 300). The route node used to queue the next layer's prefetch right behind this layer's demand uploads; the scheduler
+// copies the route payload to the graph GPU only after that, so the payload (a few KB) waited behind ~70 ms of prefetch
+// on the copy engine while the graph GPU idled. The worker waits for the last demand upload, then the delay (the
+// scheduler queues the payload as soon as its sync on those uploads returns), then issues the prefetch.
+bool v41_prefill_defer() {
+  static const bool on = [] { const char *v = std::getenv("ZEROMOE_DSV41_PREFILL_DEFER"); return v && v[0] == '1'; }();
+  return on;
+}
+struct V41DeferredPrefetch {
+  std::mutex mu;
+  std::condition_variable cv, idle_cv;
+  bool has_job = false, busy = false;
+  uint64_t gen = 0;
+  StreamingEngine *e = nullptr;
+  RAMSafetyManager *ram = nullptr;
+  GpuTopology *topo = nullptr;
+  int layer = -1, budget = 0;
+  bool bounce = false;
+  cudaEvent_t gate = nullptr;
+  int gate_device = 0;
+  std::vector<int> experts;
+  long issued = 0, jobs = 0, cancelled = 0;
+  std::thread th;
+  void cancel() {
+    std::unique_lock<std::mutex> lock(mu);
+    ++gen;
+    if (has_job) { cancelled += (long)experts.size(); has_job = false; }
+    idle_cv.wait(lock, [&] { return !busy; });
+  }
+  void submit(StreamingEngine &en, RAMSafetyManager &r, GpuTopology &t, int l, std::vector<int> ex, int b, bool bb,
+              cudaEvent_t g, int gd) {
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      ++gen;
+      e = &en; ram = &r; topo = &t; layer = l; experts = std::move(ex); budget = b; bounce = bb;
+      gate = g; gate_device = gd; has_job = true; ++jobs;
+      if (!th.joinable()) th = std::thread([this] { run(); });
+    }
+    cv.notify_one();
+  }
+  void run() {
+    static const int delay_us = [] { const char *v = std::getenv("ZEROMOE_DSV41_PREFILL_DEFER_US"); return v ? std::atoi(v) : 300; }();
+    for (;;) {
+      std::unique_lock<std::mutex> lock(mu);
+      cv.wait(lock, [&] { return has_job; });
+      has_job = false;
+      busy = true;
+      const uint64_t my = gen;
+      auto ex = std::move(experts);
+      auto *en = e; auto *r = ram; auto *t = topo;
+      const int l = layer, b = budget; const bool bb = bounce;
+      const cudaEvent_t g = gate; const int gd = gate_device;
+      lock.unlock();
+      if (g) { cudaSetDevice(gd); cudaEventSynchronize(g); }
+      if (delay_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(delay_us));
+      int sent = 0;
+      for (size_t i = 0; i < ex.size() && sent < b; ++i) {
+        if ((i & 15) == 0) {
+          std::lock_guard<std::mutex> gl(mu);
+          if (gen != my) { cancelled += (long)(ex.size() - i); break; }
+        }
+        const int expert = ex[i];
+        {
+          std::lock_guard<std::recursive_mutex> cache_lock(t->cache_mutex);
+          if (t->find_expert(l, expert)) continue;
+        }
+        MoEExpertBlock *block = r->get_expert(*en, l, expert);
+        if (!block || !block->slab_buffer) continue;
+        const size_t bytes = block->gate_proj.meta.size_bytes + block->up_proj.meta.size_bytes +
+                             block->down_proj.meta.size_bytes;
+        ExpertLocation *loc = nullptr;
+        {
+          std::lock_guard<std::recursive_mutex> cache_lock(t->cache_mutex);
+          loc = t->upload_expert_async(l, expert, block->slab_buffer, bytes, -1, block->slab_pinned, bb);
+        }
+        if (!loc) break;  // no evictable slot left
+        ++sent;
+      }
+      lock.lock();
+      issued += sent;
+      busy = false;
+      idle_cv.notify_all();
+    }
+  }
+};
+V41DeferredPrefetch &v41_deferred_prefetch() {
+  static auto *d = new V41DeferredPrefetch();  // never destroyed: the worker may still wait on cv at exit
+  return *d;
+}
 // Measurement (ZEROMOE_DSV41_PILOT_EVAL=1): the prefill pilot ranks 12 experts per token instead of 6 (prefetch still
 // counts the first 6); per layer, the pilot's top-6 and top-12 votes and residency when predicted are kept, and the
 // next layer's route node logs them with the real routed token counts ([DSV41-PILOT-EVAL]).
@@ -837,6 +927,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   auto &e = *g.engine;
   const auto &c = e.model_file.architecture_config;
   if (site.cpu_job.valid()) site.cpu_job.get();
+  if (!g.decode_mode && v41_prefill_defer()) v41_deferred_prefetch().cancel();
   v41_dr_mark_dirty();  // the host path may change the cache; device route tables are rebuilt before decode
   RAMSafetyManager *ram = nullptr;
   LockFreePrefetcher *prefetch = nullptr;
@@ -983,6 +1074,8 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
     }
   }
   int misses = 0;
+  cudaEvent_t last_demand_event = nullptr;  // deferred prefill prefetch gate
+  int last_demand_device = 0;
   int gpu_misses = 0;
   std::vector<int> miss_ids;  // decode upload misses, logged with ZEROMOE_DSV41_LOG_MISS_IDS=1 (measurement)
   size_t decode_ddr_miss_ordinal = 0;
@@ -1241,7 +1334,11 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
               site.holds.push_back({topo, site.layer, expert, loc->device_ptr});
               held_locations[(size_t)expert] = loc;
               upload_was_already_ready = loc->upload_ready;
-              if (!upload_was_already_ready) pending_locations[(size_t)expert] = loc;
+              if (!upload_was_already_ready) {
+                pending_locations[(size_t)expert] = loc;
+                last_demand_event = loc->upload_event;
+                last_demand_device = loc->gpu_id;
+              }
             }
           }
           if (loc && upload_was_already_ready) ram_pins.release((size_t)expert);
@@ -1860,6 +1957,15 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       for (int expert = 0; expert < c.n_experts; ++expert)
         if (votes[(size_t)expert] >= min_votes) cand.push_back({votes[(size_t)expert], expert});
       std::stable_sort(cand.begin(), cand.end(), [](auto &a, auto &b) { return a.first > b.first; });
+    }
+    if (v41_prefill_defer()) {
+      std::vector<int> ex;
+      ex.reserve(cand.size());
+      for (const auto &[f, expert] : cand) ex.push_back(expert);
+      prefetched = (int)std::min<size_t>(ex.size(), (size_t)std::max(0, budget));
+      v41_deferred_prefetch().submit(e, *ram, *topo, next, std::move(ex), budget, prefer_bounce_upload,
+                                     last_demand_event, last_demand_device);
+      cand.clear();
     }
     for (const auto &[f, expert] : cand) {
       if (prefetched >= budget) break;
@@ -3066,6 +3172,11 @@ void v41_device_routes_mark_dirty() { if (v41_device_routes_enabled()) v41_dr_ma
 
 void v41_cache_moe_sites_reset() {
   v41_dr_shutdown();
+  if (v41_prefill_defer()) {
+    auto &d = v41_deferred_prefetch();
+    d.cancel();
+    LOG_INFO("[DSV41-PREFILL-DEFER] jobs=%ld issued=%ld cancelled=%ld\n", d.jobs, d.issued, d.cancelled);
+  }
   for (auto &site : g_v41_decode_cache_sites)
     if (site)
       site->release();
