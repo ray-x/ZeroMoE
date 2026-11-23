@@ -2791,13 +2791,13 @@ bool build_v41_gpu_trunk(FullGraph &g, const int *token_ids) {
   // Its first collapse selects the embedding's stream zero.
   float *seed_data = nullptr;
   auto *carry = v41_host_f32(g, g.ctx, {g.HC, g.S}, "dsv41_hc_seed", &seed_data);
-  if (!carry) return false;
+  if (!carry) { LOG_ERROR("[DSV41-GPU-PREFILL] trunk build failed at line %d\n", __LINE__); return false; }
   const size_t carry_elements = (size_t)g.HC * g.S;
   if (g.dsv41_layer_lo == 0) {
     std::fill(seed_data, seed_data + carry_elements, 0.0f);
     for (int t = 0; t < g.S; ++t) seed_data[(size_t)t * g.HC] = 1.0f;
   } else {
-    if (g.engine->hc_pending_pre_mix.size() != carry_elements) return false;
+    if (g.engine->hc_pending_pre_mix.size() != carry_elements) { LOG_ERROR("[DSV41-GPU-PREFILL] trunk build failed at line %d\n", __LINE__); return false; }
     std::memcpy(seed_data, g.engine->hc_pending_pre_mix.data(),
                 carry_elements * sizeof(float));
   }
@@ -2826,11 +2826,11 @@ bool build_v41_gpu_trunk(FullGraph &g, const int *token_ids) {
     if (std::find(c.dsv41_engram_layer_ids.begin(), c.dsv41_engram_layer_ids.end(), l)
           != c.dsv41_engram_layer_ids.end()) {
       std::vector<float> rows;
-      if (!deepseek41_engram_embedding_rows(*g.engine, l, g.S, 0, token_ids, rows)) return false;
+      if (!deepseek41_engram_embedding_rows(*g.engine, l, g.S, 0, token_ids, rows)) { LOG_ERROR("[DSV41-GPU-PREFILL] trunk build failed at line %d\n", __LINE__); return false; }
       float *data = nullptr;
       auto *emb = v41_host_f32(g, g.ctx,
           {(int64_t)(rows.size() / g.S), g.S}, "dsv41_engram_rows", &data);
-      if (!emb) return false;
+      if (!emb) { LOG_ERROR("[DSV41-GPU-PREFILL] trunk build failed at line %d\n", __LINE__); return false; }
       std::memcpy(data, rows.data(), rows.size() * sizeof(float));
       g.dsv41_engram_embeddings.emplace_back(l, emb);
       res = build_v41_engram(g, g.ctx, res, l, emb);
@@ -2858,7 +2858,7 @@ bool build_v41_gpu_trunk(FullGraph &g, const int *token_ids) {
     res = hc_post(g, g.ctx, attn, res, post, comb);
     v41_mark_trace(g, "post-attn-streams", l, res);
     cur = hc("hc_ffn", res, attn_pre, &post, &comb, &carry);
-    if (!cur) return false;
+    if (!cur) { LOG_ERROR("[DSV41-GPU-PREFILL] trunk build failed at line %d\n", __LINE__); return false; }
     v41_mark_trace(g, "hc-ffn-pre", l, cur);
     ggml_tensor *ffn = nullptr;
     if (zeromoe::graphsettings::active_settings().tun.cache_moe_graph.value != 0) {
