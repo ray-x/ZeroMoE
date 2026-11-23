@@ -2767,7 +2767,16 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
     // Put the other GPU's branch (and its send) into the graph now, ahead of
     // the graph GPU's remaining work of this layer.
     ggml_build_forward_expand(g.graph, send);
-    auto *recv = v41_xfer_marker(g, x->recv, combined, g.cuda, "dsv41_xfer_recv_l", layer);
+    // The recv marker writes [D, S] into its output. Its CPY operands are computed tensors (the layer's sum and a
+    // dup of it) rather than fresh leaves: leaves stay allocated for the whole graph (2 x [D, S] per layer, ~2 GB
+    // on the graph GPU for a 2,406-token prefill).
+    auto *recv_dst = ggml_dup(g.ctx, combined);
+    ggml_backend_sched_set_tensor_backend(g.sched, recv_dst, g.cuda);
+    auto *recv = ggml_cpy(g.ctx, combined, recv_dst);
+    recv->extra = &x->recv;
+    recv->src[2] = combined;
+    ggml_set_name(recv, ("dsv41_xfer_recv_l" + std::to_string(layer)).c_str());
+    ggml_backend_sched_set_tensor_backend(g.sched, recv, g.cuda);
     combined = ggml_add(g.ctx, combined, recv);
     ggml_backend_sched_set_tensor_backend(g.sched, combined, g.cuda);
     ptr->xfers.push_back(std::move(x));
