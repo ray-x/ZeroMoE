@@ -3011,10 +3011,14 @@ bool build_v41_graph(FullGraph &g, const int *token_ids) {
       ggml_build_forward_expand(g.graph, lt.indexer_keys);
     }
   }
-  if (!graph_alloc_vram_headroom_ok(g, "[GGML-DSV41-FULL]"))
+  if (!graph_alloc_vram_headroom_ok(g, "[GGML-DSV41-FULL]")) {
+    LOG_ERROR("[GGML-DSV41-FULL] VRAM headroom check refused the graph (nodes=%d)\n", ggml_graph_n_nodes(g.graph));
     return false;
-  if (!ggml_backend_sched_alloc_graph(g.sched, g.graph))
+  }
+  if (!ggml_backend_sched_alloc_graph(g.sched, g.graph)) {
+    LOG_ERROR("[GGML-DSV41-FULL] scheduler graph allocation failed (nodes=%d)\n", ggml_graph_n_nodes(g.graph));
     return false;
+  }
   if (g.expert.buffer || g.expert.capacity || g.expert_source_base ||
       g.expert_source_capacity || !g.expert_source_views.empty()) {
     LOG_ERROR("[GGML-DSV41-FULL] refusing graph with graph-owned MoE storage\n");
