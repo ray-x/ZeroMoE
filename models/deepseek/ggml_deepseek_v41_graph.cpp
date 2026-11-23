@@ -319,6 +319,26 @@ ggml_tensor *v41_host_i32(FullGraph &g, ggml_context *ctx, int n,
   return t;
 }
 
+// Prefill attention constants (masks, padding, block positions) depend only on the prompt length and the layer's
+// compression ratio, so layers share them: the first use creates the host tensor and one copy on the graph GPU, later
+// layers reuse that copy. Per-layer host inputs were copied into the graph GPU at every layer's split, synchronously
+// (user inputs), behind the next layer's expert prefetch on the copy engine.
+std::unordered_map<std::string, ggml_tensor *> g_v41_shared_inputs;
+template <class Fill>
+ggml_tensor *v41_shared_input(FullGraph &g, ggml_context *ctx, const std::string &key, ggml_type type,
+                              const std::vector<int64_t> &shape, const char *name, Fill fill) {
+  if (auto it = g_v41_shared_inputs.find(key); it != g_v41_shared_inputs.end()) return it->second;
+  size_t n = 1;
+  for (int64_t d : shape) n *= static_cast<size_t>(d);
+  ggml_tensor *host = host_input(g, ctx, type, shape, n * ggml_type_size(type), name);
+  if (!host) return nullptr;
+  fill(host->data);
+  ggml_tensor *dev = ggml_cont(ctx, host);
+  ggml_backend_sched_set_tensor_backend(g.sched, dev, g.cuda);
+  g_v41_shared_inputs[key] = dev;
+  return dev;
+}
+
 ggml_tensor *v41_rope_tail(ggml_context *ctx, ggml_tensor *x, int nope,
                            int rope, ggml_tensor *positions, int n_ctx_orig,
                            float theta, float freq_scale, float ext_factor,
@@ -519,14 +539,14 @@ ggml_tensor *build_v41_attention(
     if (!compressed)
       return nullptr;
     const int blocks = g.S / ratio;
-    ggml_tensor *block_pos = nullptr;
-    int32_t *block_data = nullptr;
-    block_pos = v41_host_i32(g, ctx, blocks,
-                             "dsv41_graph_block_positions", &block_data);
+    ggml_tensor *block_pos = v41_shared_input(
+        g, ctx, "block_pos:" + std::to_string(blocks) + ":" + std::to_string(ratio), GGML_TYPE_I32,
+        {blocks}, "dsv41_graph_block_positions", [&](void *d) {
+          auto *block_data = static_cast<int32_t *>(d);
+          for (int b = 0; b < blocks; ++b) block_data[b] = b * ratio;
+        });
     if (!block_pos)
       return nullptr;
-    for (int b = 0; b < blocks; ++b)
-      block_data[b] = b * ratio;
     compressed = v41_rope_tail(ctx,
                                ggml_reshape_3d(ctx, compressed, qh, 1, blocks),
                                g.qk_nope, g.qk_rope, block_pos,
@@ -574,32 +594,35 @@ ggml_tensor *build_v41_attention(
   const int key_count = g.S + ncompressed;
   const int padded = ((key_count + 255) / 256) * 256;
   if (padded > key_count) {
-    float *pad_data = nullptr;
-    ggml_tensor *pad = v41_host_f32(
-        g, ctx, {qh, 1, padded - key_count},
-        "dsv41_graph_attention_padding", &pad_data);
+    ggml_tensor *pad = v41_shared_input(
+        g, ctx, "pad:" + std::to_string(qh) + ":" + std::to_string(padded - key_count), GGML_TYPE_F32,
+        {qh, 1, padded - key_count}, "dsv41_graph_attention_padding", [&](void *d) {
+          std::fill(static_cast<float *>(d), static_cast<float *>(d) + (size_t)qh * (padded - key_count), 0.0f);
+        });
     if (!pad)
       return nullptr;
-    std::fill(pad_data, pad_data + (size_t)qh * (padded - key_count), 0.0f);
     sequence = ggml_concat(ctx, sequence, pad, 2);
   }
   ggml_tensor *real = ggml_reshape_4d(ctx, sequence, qh, 1, padded, 1);
-  float *mask_data = nullptr;
-  ggml_tensor *mask = v41_host_f32(
-      g, ctx, {padded, g.S, 1, 1}, "dsv41_graph_attention_mask", &mask_data);
+  const int window = g.sliding_window > 0 ? g.sliding_window : g.S;
+  ggml_tensor *mask = v41_shared_input(
+      g, ctx, "mask:" + std::to_string(padded) + ":" + std::to_string(g.S) + ":" + std::to_string(window) + ":" +
+                  std::to_string(ratio) + ":" + std::to_string(key_count),
+      GGML_TYPE_F32, {padded, g.S, 1, 1}, "dsv41_graph_attention_mask", [&](void *d) {
+        auto *mask_data = static_cast<float *>(d);
+        for (int qpos = 0; qpos < g.S; ++qpos) {
+          for (int kpos = 0; kpos < padded; ++kpos) {
+            bool visible = false;
+            if (kpos < g.S)
+              visible = kpos <= qpos && kpos >= std::max(0, qpos - window + 1);
+            else if (kpos < key_count)
+              visible = (kpos - g.S) < (qpos + 1) / std::max(1, ratio);
+            mask_data[(size_t)qpos * padded + kpos] = visible ? 0.0f : -INFINITY;
+          }
+        }
+      });
   if (!mask)
     return nullptr;
-  const int window = g.sliding_window > 0 ? g.sliding_window : g.S;
-  for (int qpos = 0; qpos < g.S; ++qpos) {
-    for (int kpos = 0; kpos < padded; ++kpos) {
-      bool visible = false;
-      if (kpos < g.S)
-        visible = kpos <= qpos && kpos >= std::max(0, qpos - window + 1);
-      else if (kpos < key_count)
-        visible = (kpos - g.S) < (qpos + 1) / std::max(1, ratio);
-      mask_data[(size_t)qpos * padded + kpos] = visible ? 0.0f : -INFINITY;
-    }
-  }
   // Above top-k, select compressed blocks on the GPU, sharing the owner's
   // selection with later layers exactly as the native V4.1 source map does.
   if (ncompressed > c.dsv4_indexer_top_k) {
@@ -619,14 +642,15 @@ ggml_tensor *build_v41_attention(
       auto *iw = ggml_scale(ctx, v41_matmul(ctx, ww, cur),
                            1.0f / std::sqrt(float(idim * ih)));
       auto *k = ggml_permute(ctx, ik->second, 0, 2, 1, 3);
-      float *causal_data = nullptr;
-      auto *causal = v41_host_f32(g, ctx, {ncompressed, g.S},
-                                  "dsv41_indexer_causal", &causal_data);
+      auto *causal = v41_shared_input(
+          g, ctx, "causal:" + std::to_string(ncompressed) + ":" + std::to_string(g.S) + ":" + std::to_string(ratio),
+          GGML_TYPE_F32, {ncompressed, g.S}, "dsv41_indexer_causal", [&](void *d) {
+            auto *causal_data = static_cast<float *>(d);
+            for (int t = 0; t < g.S; ++t)
+              for (int kpos = 0; kpos < ncompressed; ++kpos)
+                causal_data[(size_t)t * ncompressed + kpos] = kpos < (t + 1) / ratio ? 0.0f : -INFINITY;
+          });
       if (!causal) return nullptr;
-      for (int t = 0; t < g.S; ++t)
-        for (int kpos = 0; kpos < ncompressed; ++kpos)
-          causal_data[(size_t)t * ncompressed + kpos] =
-              kpos < (t + 1) / ratio ? 0.0f : -INFINITY;
       const int topk = c.dsv4_indexer_top_k;
       // The score tensor is [ncompressed, heads, tokens]: quadratic in the
       // prompt. Build it per chunk of query tokens so long prompts fit; each
@@ -2948,6 +2972,7 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
 bool build_v41_gpu_trunk(FullGraph &g, const int *token_ids) {
   const auto &c = g.engine->model_file.architecture_config;
   if (!init_dense_arena(g)) { LOG_ERROR("[DSV41-GPU-PREFILL] dense binding arena failed\n"); return false; }
+  g_v41_shared_inputs.clear();
   g_v41_prefill_sites.clear();
   g_v41_prefill_sites.reserve((size_t)g.n_layers);
   g_v41_trace_tensors.clear();
