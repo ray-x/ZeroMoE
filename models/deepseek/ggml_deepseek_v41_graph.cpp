@@ -1973,9 +1973,13 @@ bool v41_xfer_recv(const ggml_tensor *node, void *stream, void *user) {
 }
 // A CUDA-backend marker (patches/ggml-host-node/0001): CPY of a dummy leaf into
 // a graph-allocated output; `dep` is a formal source that orders it.
+// The send marker writes nothing into its own output (it copies dep to host memory), so it gets a 1-element
+// output: nothing consumes it, and a [D, S] one would stay allocated for the whole prefill graph.
 ggml_tensor *v41_xfer_marker(FullGraph &g, zeromoe::graph::CudaDeviceOpContext &op,
-                             ggml_tensor *dep, ggml_backend_t backend, const char *name, int layer) {
-  auto *dst = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, g.D, g.S);
+                             ggml_tensor *dep, ggml_backend_t backend, const char *name, int layer,
+                             bool full_output = true) {
+  auto *dst = full_output ? ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, g.D, g.S)
+                          : ggml_new_tensor_1d(g.ctx, GGML_TYPE_F32, 1);
   auto *m = ggml_cpy(g.ctx, ggml_dup_tensor(g.ctx, dst), dst);
   m->extra = &op;
   m->src[2] = dep;
@@ -2759,7 +2763,7 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
     if (!ok) { LOG_ERROR("[DSV41-CACHE-MOE] layer=%d cross-GPU transfer setup failed\n", layer); return nullptr; }
     x->send.enqueue = v41_xfer_send; x->send.user = x.get();
     x->recv.enqueue = v41_xfer_recv; x->recv.user = x.get();
-    auto *send = v41_xfer_marker(g, x->send, branch, pool.backend, "dsv41_xfer_send_l", layer);
+    auto *send = v41_xfer_marker(g, x->send, branch, pool.backend, "dsv41_xfer_send_l", layer, false);
     // Put the other GPU's branch (and its send) into the graph now, ahead of
     // the graph GPU's remaining work of this layer.
     ggml_build_forward_expand(g.graph, send);
