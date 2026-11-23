@@ -818,6 +818,15 @@ std::vector<std::unique_ptr<V41CacheMoeSite>> &v41_sites_for(const FullGraph &g)
 }
 
 void v41_dr_mark_dirty();
+// Measurement (ZEROMOE_DSV41_PILOT_EVAL=1): the prefill pilot ranks 12 experts per token instead of 6 (prefetch still
+// counts the first 6); per layer, the pilot's top-6 and top-12 votes and residency when predicted are kept, and the
+// next layer's route node logs them with the real routed token counts ([DSV41-PILOT-EVAL]).
+bool v41_pilot_eval() {
+  static const bool on = [] { const char *v = std::getenv("ZEROMOE_DSV41_PILOT_EVAL"); return v && v[0] == '1'; }();
+  return on;
+}
+struct V41PilotEval { std::vector<uint32_t> v6, v12; std::vector<uint8_t> res; };
+std::vector<V41PilotEval> g_v41_pilot_eval;
 void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
                             int ith, int, void *ud) {
   if (ith) return;
@@ -901,6 +910,19 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   // Stage the routed GPU subset here; when enabled, DDR CPU work handles any
   // prefill overflow that cannot obtain a safe cache victim.
   const auto routed = std::chrono::steady_clock::now();
+  if (v41_pilot_eval() && !g.decode_mode && g.S >= 512 && site.layer < (int)g_v41_pilot_eval.size() &&
+      !g_v41_pilot_eval[(size_t)site.layer].v6.empty()) {
+    auto &pe = g_v41_pilot_eval[(size_t)site.layer];
+    std::string l;
+    for (int x = 0; x < c.n_experts; ++x) {
+      const int f = scratch->expert_freq[(size_t)x];
+      if (!f && !pe.v12[(size_t)x]) continue;
+      l += " " + std::to_string(x) + ":" + std::to_string(pe.v6[(size_t)x]) + ":" + std::to_string(pe.v12[(size_t)x]) +
+           ":" + std::to_string(f) + ":" + std::to_string((int)pe.res[(size_t)x]);
+    }
+    LOG_INFO("[DSV41-PILOT-EVAL] layer=%d tokens=%d e:v6:v12:freq:resident%s\n", site.layer, g.S, l.c_str());
+    pe.v6.clear();
+  }
   std::vector<int> owner((size_t)c.n_experts, -1), physical(owner.size(), -1);
   struct RamPinGuard {
     RAMSafetyManager &ram;
@@ -1809,8 +1831,24 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
     if (dst->src[2]) {
       std::vector<uint64_t> votes((size_t)c.n_experts, 0);
       const auto *pid = static_cast<const int32_t *>(dst->src[2]->data);
-      for (size_t i = 0; i < (size_t)g.S * c.topk; ++i)
-        if (pid[i] >= 0 && pid[i] < c.n_experts) ++votes[(size_t)pid[i]];
+      const int pk = (int)dst->src[2]->ne[0];  // c.topk, or 12 with ZEROMOE_DSV41_PILOT_EVAL
+      std::vector<uint32_t> v12((size_t)c.n_experts, 0);
+      for (int t = 0; t < g.S; ++t)
+        for (int r = 0; r < pk; ++r) {
+          const int x = pid[(size_t)t * pk + r];
+          if (x < 0 || x >= c.n_experts) continue;
+          if (r < c.topk) ++votes[(size_t)x];
+          ++v12[(size_t)x];
+        }
+      if (v41_pilot_eval()) {
+        if ((int)g_v41_pilot_eval.size() <= next) g_v41_pilot_eval.resize((size_t)next + 1);
+        auto &pe = g_v41_pilot_eval[(size_t)next];
+        pe.v6.assign(votes.begin(), votes.end());
+        pe.v12 = v12;
+        pe.res.assign((size_t)c.n_experts, 0);
+        std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
+        for (int x = 0; x < c.n_experts; ++x) pe.res[(size_t)x] = topo->find_expert(next, x) != nullptr;
+      }
       // Only experts the pilot predicts for at least 8 tokens: uploads per prompt 3,846 -> 3,299 on host A (true
       // non-resident need 3,207), 1,338-token prefill 120.7 -> 127.5 tok/s (min 1 / 3 / 8: 120.7 / 125.6 / 127.5;
       // with the IQ1_M MMQ patch min 2 / 4 / 8: 130.2 / 132.8 / 133.9).
@@ -2542,7 +2580,7 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
         auto *px = ggml_mul(g.ctx, ggml_rms_norm(g.ctx, cur, c.eps), nw1);
         auto *pp = ggml_sqrt(g.ctx, ggml_softplus(g.ctx, ggml_mul_mat(g.ctx, rw1, px)));
         if (b1) pp = ggml_add(g.ctx, pp, b1);
-        route_args[2] = ggml_cont(g.ctx, ggml_argsort_top_k(g.ctx, pp, c.topk));
+        route_args[2] = ggml_cont(g.ctx, ggml_argsort_top_k(g.ctx, pp, v41_pilot_eval() ? 12 : c.topk));
         n_route_args = 3;
       }
     }
