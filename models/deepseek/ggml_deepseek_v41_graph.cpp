@@ -2715,7 +2715,11 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
       if (t) ggml_backend_sched_set_tensor_backend(g.sched, t, pool.backend);
     ggml_backend_sched_set_tensor_backend(g.sched, weighted, pool.backend);
     ggml_backend_sched_set_tensor_backend(g.sched, branch, pool.backend);
-    if (g.decode_mode && pool.backend != g.cuda) {
+    // TEMPORARY A/B (ZEROMOE_DSV41_PREFILL_XFER=1): prefill uses the same send/recv markers, so the graph GPU's own
+    // experts and shared expert need not wait for the other GPU's branch to cross (a scheduler input is copied before
+    // its split starts, and behind the next layer's prefetch on the graph GPU's copy engine).
+    static const bool prefill_xfer = [] { const char *v = std::getenv("ZEROMOE_DSV41_PREFILL_XFER"); return v && v[0] == '1'; }();
+    if ((g.decode_mode || prefill_xfer) && pool.backend != g.cuda) {
       remote.push_back({branch, pool});
       continue;
     }
