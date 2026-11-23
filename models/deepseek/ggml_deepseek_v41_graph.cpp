@@ -789,6 +789,7 @@ struct V41CacheMoeSite {
   size_t payload_floats = 0;
   struct PayloadOp { zeromoe::graph::CudaDeviceOpContext op; V41CacheMoeSite *site = nullptr; ggml_tensor *marker = nullptr; };
   ggml_tensor *payload_node = nullptr;
+  ggml_tensor *router_x = nullptr, *router_w = nullptr, *router_cur = nullptr;  // placement log (prefill)
   std::vector<std::unique_ptr<PayloadOp>> payload_ops;
   Dsv41RouteTags route_tags{};
   std::vector<V41CachePool> pools;
@@ -2677,6 +2678,7 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
                             ? v41_weight(g, g.ctx, p + "exp_probs_b.bias") : nullptr;
     if (!nw || !rw) return nullptr;
     x = ggml_mul(g.ctx, ggml_rms_norm(g.ctx, cur, c.eps), nw);
+    ptr->router_x = x; ptr->router_w = nw; ptr->router_cur = cur;
     auto *probs = ggml_sqrt(g.ctx, ggml_softplus(g.ctx, ggml_mul_mat(g.ctx, rw, x)));
     auto *sel = bias ? ggml_add(g.ctx, probs, bias) : probs;
     auto *ids = ggml_argsort_top_k(g.ctx, sel, c.topk);
@@ -3207,6 +3209,16 @@ bool build_v41_graph(FullGraph &g, const int *token_ids) {
     return false;
   }
   g.graph_workspace_bytes = ggml_backend_sched_get_buffer_size(g.sched, g.cuda);
+  for (const auto &site : g_v41_cache_sites) {
+    if (!site || !site->router_x || site->layer > g.dsv41_layer_lo + 1) continue;
+    auto name = [&](ggml_tensor *t) {
+      ggml_backend_t b = t ? ggml_backend_sched_get_tensor_backend(g.sched, t) : nullptr;
+      return b ? ggml_backend_name(b) : "none";
+    };
+    LOG_INFO("[GGML-DSV41-FULL] layer=%d placement: ffn input=%s norm*w=%s ffn_norm.weight buffer=%s\n", site->layer,
+             name(site->router_cur), name(site->router_x),
+             site->router_w && site->router_w->buffer ? ggml_backend_buffer_name(site->router_w->buffer) : "none");
+  }
   LOG_INFO("[GGML-DSV41-PREFILL] gpu_trunk=%d tokens=%d cache_owned_experts=1\n",
            int(v41_gpu_prefill_enabled()), g.S);
   LOG_INFO("[GGML-DSV41-FULL] graph built layers=%d nodes=%d splits=%d "
