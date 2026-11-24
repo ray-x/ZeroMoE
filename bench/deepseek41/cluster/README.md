@@ -1,7 +1,8 @@
 # DeepSeek V4.1 Flash, two-host cluster (split 20)
 
 Host A (this box): RTX 3090 + RTX 5060 Ti, layers [0,20), master, DSpark draft on the 5060 Ti.
-Host B (10.0.0.2): RTX 3090 + RTX 2080 Ti, layers [20,40). 1 GbE link, PCIe 3.0.
+Host B (10.0.0.2): RTX 3090 + RTX 2080 Ti, layers [20,40). Control over 1 GbE (10.0.0.x), cluster traffic over 10 GbE
+(10.0.1.x, driver `LINK_B`, default 10.0.1.2). PCIe 3.0.
 Model: DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS (5 shards) + Engram IQ4_NL; draft Lucebox DSpark Q2K/Q4K.
 
 Layer 20 must stay on host B: layers 20-39 read layer 20's compressed KV (kv_source_layers 2, 8, 14, 20), so the only
@@ -9,8 +10,13 @@ two-host splits are 20/20 or ones that give host B more layers.
 
 ## Setup
 
-- Host A binary: `.worktrees/dsv41-multitoken-decode/build_dsv41/zeromoe`; host B: `/home/ray/zeromoe-dsv41-verify`
-  (same commit; the handshake refuses differing builds). Sync host B with a git bundle and rebuild both after commits.
+- Host A binary: `.worktrees/dsv41-rdma-overlap/build_dsv41/zeromoe`; host B: `/home/ray/zeromoe-dsv41-rdma/build/zeromoe`
+  (same commit and a clean tree; the handshake refuses differing or dirty builds). Both link a worktree-local ggml with
+  patch 0021 (`scripts/build_ggml.sh build_ggml_iq1m`, CUDA 86;120a on A, 75;86 on B). Sync host B with a git bundle and
+  rebuild both after commits. Untracked files in the tree (e.g. `forced-tokens.txt`) mark the build dirty: list them
+  in `.git/info/exclude`.
+- `FORCED=1` replays `forced-tokens.txt` (one token id per line) as the decode tokens: use it to compare cache policies
+  on identical text (free-running text loops at different points and changes misses).
 - Host A's configs load the model from a directory holding symlinks to shards 1-5 only:
   `build_mtp_results/2026-11-21-dsv41-verify-cluster/dsv41-5shard/` (ln -s each
   `.../GSQ-RCO-IQ2_XXS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-0000{1..5}-of-00006.gguf`).
@@ -18,10 +24,12 @@ two-host splits are 20/20 or ones that give host B more layers.
   docs/design/expert-promotion.md), `long2-prompt-tokens.txt` (2,406 tokens of the same document).
 - Check that the GPUs on both hosts are idle first. Results go to `$OUT_ROOT/<name>` (gitignored build_mtp_results).
 
-## Best recipes (commit 865bc7b)
+## Best recipes (commit 22b870a)
 
 Common: `B_GPUS=0,1 BOMP=passive EFB=4096 REPIN=1 RPS=4 RPH=2` (eviction frequency bonus 4,096 and gradual
-re-pinning, 4 swaps per pass, min 2 hits; both are environment toggles, `ZEROMOE_EVICT_FREQ_BONUS` and `ZEROMOE_REPIN*`).
+re-pinning, 4 swaps per pass, min 2 hits; opt-in environment options `ZEROMOE_EVICT_FREQ_BONUS` and `ZEROMOE_REPIN*`,
+shared with every model). A re-pin swap may replace a cold pin on the other GPU through an async upload from the DDR
+copy between passes: forced long-document plain decode 26.7 -> 28.9 tok/s. Prefill needs no switches.
 
 Lossless pipelined DSpark decode (fastest; same tokens as plain decode):
 
@@ -33,13 +41,13 @@ Long document: add `PROMPT=long-prompt-tokens.txt LIVE=1536`.
 Prompts of ~2,400 tokens: `deepseek41_split20_longprompt_{a,b}.toml` (1.5 GB smaller 3090 caches, 1 GB smaller 5060 Ti
 cache; single-step prefill workspace grows with the prompt and the memory plan does not count it).
 
-| run | tok/s |
+| run (10 GbE) | tok/s |
 |---|---:|
-| pipelined DSpark, benchmark prompt, 512 tokens | 39.28 / 40.33 / 38.88 (last: this driver and configs; control without draft chain 37.74 / 38.97) |
-| pipelined DSpark, long document, 1,536 tokens | 39.00 / 39.73 (real-text windows 35.07 / 34.41, 36.03 / 35.19) |
-| plain, benchmark prompt, 512 tokens | 26.4-27.7 |
-| plain, long document, 1,536 tokens | 27.0 (windows 25.9 / 25.6 / 30.1 loop) |
-| prefill, 1,338 tokens | 88 tok/s |
-| prefill 2,406 tokens (long-prompt configs), then plain decode 512 | 104 tok/s, 23.6 tok/s |
+| pipelined DSpark, benchmark prompt, 512 tokens (6421508) | 41.51 |
+| plain, benchmark prompt, 512 tokens (6421508) | 29.2-29.3 |
+| plain, long document, 1,536 forced tokens (no repetition) | **28.9-29.0** (was 26.7) |
+| prefill 1,338 tokens (best_* configs) | 164.6 |
+| prefill 2,406 tokens (longprompt configs) | **218.8** |
 
-Details, rejected experiments and raw numbers: `build_mtp_results/2026-11-21-dsv41-verify-cluster/dspark-summary.md`.
+Details, rejected experiments and raw numbers: `build_mtp_results/2026-11-23-dsv41-rdma-overlap/summary.md` and
+`build_mtp_results/2026-11-21-dsv41-verify-cluster/dspark-summary.md`.

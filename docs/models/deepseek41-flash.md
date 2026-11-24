@@ -6,6 +6,40 @@
   optimizations below have not been compared with llama.cpp (teacher-forced), and the 90%-of-llama.cpp
   and `check_full_graph_moe_perf.py` gates have not been run. See "Open acceptance gaps".
 
+## Update 2026-11-24 (2): decode cache review, cross-GPU re-pin, long-document plain decode 26.7 -> 28.9 tok/s
+
+Two-host cluster, 10 GbE, commit 22b870a, `EFB=4096 REPIN=1 RPS=4 RPH=2`. All decode numbers below replay the same
+1,536 forced tokens (`FORCED=1`, a non-repeating long-document continuation), so misses compare exactly.
+
+Replay of the logged decode routes against cache policies (misses/token, host A / host B):
+
+| policy | A | B |
+|---|---:|---:|
+| measured: fixed pins + shared LRFU pool + same-GPU re-pin | 7.47 | 8.83 |
+| fixed pins + dynamic LRU (no re-pin) | 10.21 | 12.59 |
+| per-layer pins replaceable, last use + 96 x frequency | 5.09 | 5.91 |
+| same + 50% more dynamic slots (exact-size packing) | 3.34 | 4.39 |
+| Belady (optimal), same memory | 2.05 | 2.85 |
+| admission control (bypass first-time misses) | worse than LRU | worse than LRU |
+
+The pins come from a benchmark-prompt usage file; on the long document ~10-45% of them are never used, and pins were
+only ever replaced by same-GPU re-pin. Pins tuned to this exact text (oracle) reach only 28.2 tok/s.
+
+| A/B (forced tokens) | decode tok/s | misses A / B | kept |
+|---|---:|---:|---|
+| baseline | 26.7 | 6.09 / 7.43 | |
+| re-pin may replace a pin on the other GPU (async upload from DDR between passes), 4 / 16 swaps | **28.9 / 29.0** | 4.26 / 5.54 | yes (part of ZEROMOE_REPIN) |
+| same, promote after 1 hit | 26.6 | 5.88 / 7.88 | no |
+| hottest pins on the second GPU (pin_core_gpu_top_n to device 1) + cross-GPU re-pin | 29.0 | 4.29 / 5.54 | no (removed) |
+| soft pins (pins evictable by their layer's misses), every GPU / with second-GPU penalty | 24.5 / 24.6 | 4.75 / 6.01 | no (removed): half the uploads went over the x8 second GPU (0.84 ms/miss, host B floor +3 ms) |
+| soft pins, 3090 only | 26.4 | 5.58 / 7.03 | no (removed) |
+| bigger caches into free VRAM (+0.8 GB A, +1.7 GB B) | no change in misses | | no |
+| host B on its 3090 only | 23.6 | B 15.0 | no |
+
+Not tried: dense weights on the 5060 Ti (every token reads ~3.2 GB of dense weights at half the bandwidth, ~+3 ms,
+for ~400 more expert slots, ~-1 ms). Also removed: device routing (rejected 2026-11-23, 18.3 vs 28.4 tok/s).
+Open: exact-size packing of the shared dynamic pool (the replay's next gain).
+
 ## Update 2026-11-24: cluster prefill 104 -> 218.8 tok/s (2,406 tokens), 10 GbE link
 
 Two-host cluster as below, now over a 10 GbE link (10.0.1.x). Commit 192a5d3 (branch feature/dsv41-rdma-overlap),

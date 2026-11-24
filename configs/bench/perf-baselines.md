@@ -863,14 +863,14 @@ Cleanup note: after Trial 47 the measurement-only code was removed (evict/lock t
 
 Update (2026-10-20): `ZEROMOE_OFFLOAD_RETARGET` is now on by default whenever SSD offload is active; `=0` disables. See `docs/offload-retarget.md`.
 
-## DeepSeek V4.1 Flash two-host cluster prefill (2026-11-24, 192a5d3) -- CURRENT BEST PREFILL (performance only; not parity-validated)
+## DeepSeek V4.1 Flash two-host cluster (2026-11-24, 192a5d3 / 22b870a) -- CURRENT BEST PREFILL AND PLAIN LONG DECODE (performance only; not parity-validated)
 Host A RTX 3090 + RTX 5060 Ti (layers 0-19), host B RTX 3090 + RTX 2080 Ti (layers 20-39), 10 GbE; DeepSeek-V4.1-Flash-1017-
 GSQ-RCO-IQ2_XXS + Engram IQ4_NL; ggml 8baabd53b + patches incl. 0021 (IQ1_M MMQ). Driver `bench/deepseek41/cluster/run-pair.sh`.
 | Workload | tok/s |
 |---|---|
 | prefill 2,406 tokens (longprompt configs) | **218.8** (was 104) |
 | prefill 1,338 tokens (best_* configs) | 164.6 (was 93.5) |
-| plain decode, 1,338-token document, real-text windows | 26.7 (unchanged) |
+| plain decode, 1,338-token document, 1,536 forced non-repeating tokens | **28.9-29.0** (22b870a, cross-GPU re-pin; was 26.7) |
 
 ## DeepSeek V4.1 Flash two-host cluster (2026-11-22, 865bc7b) -- CURRENT BEST DECODE (performance only; not parity-validated)
 Host A RTX 3090 + RTX 5060 Ti (layers 0-19, master, DSpark draft Lucebox Q2K/Q4K on the 5060 Ti), host B RTX 3090 + RTX
