@@ -13,9 +13,9 @@ two-host splits are 20/20 or ones that give host B more layers.
 - Host A binary: `.worktrees/dsv41-rdma-overlap/build_dsv41/zeromoe`; host B: `/home/ray/zeromoe-dsv41-rdma/build/zeromoe`
   (same commit and a clean tree; the handshake refuses differing or dirty builds). Both link a worktree-local ggml with
   patch 0021 (`scripts/build_ggml.sh build_ggml_iq1m`, CUDA 86;120a on A, 75;86 on B). Sync host B with a git bundle and
-  rebuild both after commits. Untracked files in the tree (e.g. `forced-tokens.txt`) mark the build dirty: list them
-  in `.git/info/exclude`.
-- `FORCED=1` replays `forced-tokens.txt` (one token id per line) as the decode tokens: use it to compare cache policies
+  rebuild both after commits. Untracked files in the tree mark the build dirty: list them in `.git/info/exclude`.
+- `FORCED=1` replays `forced-tokens.txt` (tracked: 1,536 decode token ids of the long document after
+  `long-prompt-tokens.txt`, one per line) as the decode tokens: use it to compare cache policies
   on identical text (free-running text loops at different points and changes misses).
 - Host A's configs load the model from a directory holding symlinks to shards 1-5 only:
   `build_mtp_results/2026-11-21-dsv41-verify-cluster/dsv41-5shard/` (ln -s each
