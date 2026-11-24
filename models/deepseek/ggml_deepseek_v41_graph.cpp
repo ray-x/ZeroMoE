@@ -935,6 +935,21 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   // Stage the routed GPU subset here; when enabled, DDR CPU work handles any
   // prefill overflow that cannot obtain a safe cache victim.
   const auto routed = std::chrono::steady_clock::now();
+  // Measurement (ZEROMOE_DSV41_LOG_MISS_IDS=1): every routed expert of a decode layer pass with its state before the
+  // cache step (p = pinned VRAM, d = dynamic VRAM, m = not resident), for offline cache-policy simulation.
+  if (g.decode_mode && g.S == 1) {
+    static const bool log_routes = [] { const char *v = std::getenv("ZEROMOE_DSV41_LOG_MISS_IDS"); return v && v[0] == '1'; }();
+    if (log_routes) {
+      std::string l;
+      std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
+      for (int k = 0; k < c.topk; ++k) {
+        const int x = scratch->tok_topk_ids[(size_t)k];
+        const auto *loc = topo->find_expert(site.layer, x);
+        l += " " + std::to_string(x) + (loc ? (loc->pinned ? ":p" : ":d") : ":m");
+      }
+      LOG_INFO("[DSV41-ROUTES] layer=%d pos=%d%s\n", site.layer, site.decode_pos ? *site.decode_pos : -1, l.c_str());
+    }
+  }
   std::vector<int> owner((size_t)c.n_experts, -1), physical(owner.size(), -1);
   struct RamPinGuard {
     RAMSafetyManager &ram;
