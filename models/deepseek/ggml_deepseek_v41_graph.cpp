@@ -1827,8 +1827,16 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   // layer left free, asynchronously; the copies run while this layer and the
   // next layer's attention compute. The next layer's cache step finds them in
   // flight and waits only for the rest.
-  if (site.payload_host && (size_t)g.S * width <= site.payload_floats)
-    std::memcpy(site.payload_host, data, (size_t)g.S * width * sizeof(float));
+  // The mapped copy carries only the route columns (ids and weights); the CPU lane's FFN input columns stay on the
+  // host.
+  if (const int route_width = width - x_width; site.payload_host && (size_t)g.S * route_width <= site.payload_floats) {
+    if (!x_width)
+      std::memcpy(site.payload_host, data, (size_t)g.S * width * sizeof(float));
+    else
+      for (int t = 0; t < g.S; ++t)
+        std::memcpy(site.payload_host + (size_t)t * route_width, data + (size_t)t * width + x_width,
+                    (size_t)route_width * sizeof(float));
+  }
   int prefetched = 0;
   if (!g.decode_mode && g.S >= 512 && async_upload && site.layer + 1 < g.dsv41_layer_hi &&
       topo->expert_compact_layout) {
@@ -2287,7 +2295,7 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
                 (void *)ew.down, pool.stride, pool.slots, gb, ub, db);
       return nullptr;
     }
-    const size_t offset = (size_t)(x_width + b * 2 * c.topk) * sizeof(float);
+    const int route_width = width - x_width;
     // A host-built payload reaches each GPU as one copy of the whole row, sliced there, instead of the scheduler copying
     // every pool's ids and weights views separately (2 x 24 B, each with a stream sync, per pool per layer).
     // A/B 2026-11-23 (plain, 512 tokens): 28.4 / 28.4 -> 28.8 / 28.8 tok/s, prefill 88.7 -> 91.4 tok/s.
@@ -2296,7 +2304,7 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
       auto &pc = payload_copy[pool.backend];
       if (!pc && !g.decode_mode) {
         if (!ptr->payload_host) {
-          ptr->payload_floats = (size_t)width * g.S;
+          ptr->payload_floats = (size_t)route_width * g.S;
           if (cudaHostAlloc(reinterpret_cast<void **>(&ptr->payload_host), ptr->payload_floats * sizeof(float),
                             cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) {
             ptr->payload_host = nullptr;
@@ -2312,7 +2320,10 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
         po->site = ptr;
         po->op.enqueue = v41_payload_mapped_copy;
         po->op.user = po.get();
-        auto *dst = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, width, g.S);
+        // Only the route columns: the marker's CPY operands are leaves, which stay allocated for the whole graph
+        // (with the CPU lane's [D, S] input columns they were 2 x 15.5 MB per layer and GPU at 944 tokens, and the
+        // single-host prefill graph no longer fit on the 3090).
+        auto *dst = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, route_width, g.S);
         auto *m = ggml_cpy(g.ctx, ggml_dup_tensor(g.ctx, dst), dst);
         m->extra = &po->op;
         ggml_set_name(m, ("dsv41_payload_mapped_l" + std::to_string(layer) + "_gpu" + std::to_string(pool.device)).c_str());
@@ -2327,6 +2338,8 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
       }
       src = pc;
     }
+    // The mapped copy holds only the route columns; the scheduler-copied payload holds the whole row.
+    const size_t offset = (size_t)((src->ne[0] == width ? x_width : 0) + b * 2 * c.topk) * sizeof(float);
     auto *ids = ggml_cont(g.ctx, ggml_view_2d(g.ctx, src, c.topk, g.S, src->nb[1], offset));
     ids = ggml_cast(g.ctx, ids, GGML_TYPE_I32);
     auto *weights = ggml_cont(g.ctx, ggml_view_2d(g.ctx, src, c.topk, g.S,
