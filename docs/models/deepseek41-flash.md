@@ -6,6 +6,29 @@
   optimizations below have not been compared with llama.cpp (teacher-forced), and the 90%-of-llama.cpp
   and `check_full_graph_moe_perf.py` gates have not been run. See "Open acceptance gaps".
 
+## Update 2026-11-24 (3): single host on the cluster branch, prefill 267.6 tok/s at 3,316 tokens, decode 32.05 tok/s
+
+Host A alone (RTX 3090 + RTX 5060 Ti), `3825913`, profiles `configs/bench/deepseek_v41_iq2xxs_fullres_dual_gpu.toml`
+(decode) and `..._batch_prefill_dual_gpu.toml` (prefill), local shard paths and `direct_io = true`:
+
+| single host | f2e13be (before the cluster branch) | 3825913 |
+|---|---:|---:|
+| decode, 959-token prompt, 64 forced tokens, median of 3 | 31.10 tok/s | **32.05** (30.17-32.12) |
+| batch prefill, 3,316 tokens, 3 reps | 207.3 / 214.7 / 215.1 tok/s | **267.6** |
+| batch prefill, 2,406 tokens (cluster prompt IDs) | - | **245.3** |
+| plain decode, 1,338-token document + 1,536 forced tokens | - | 11.8 |
+
+Full-fit and provenance PASS on every run. Long decode is slow on one host because DDR holds 101 of the 132 GB of
+experts and long text keeps reading the rest from NVMe (the cluster holds each half entirely in DDR: 29.0 tok/s).
+Cross-GPU re-pin (`ZEROMOE_REPIN`) needs every expert in DDR and stops at startup on one host (132 GB + 5 GB headroom).
+
+Regression found and fixed (`3825913`): the mapped route payload (`192a5d3`) built its marker from two leaf tensors
+of the whole payload row. With the prefill CPU lane (the single-host decode profile) the row also holds the
+[D, S] FFN input, so ~1.2 GB stayed allocated on the 3090 and the 944-token prefill graph no longer fit (2.04 GiB
+compute buffer, was 0.57). Bisected at `9cd4a9f` with the A/B toggles: the mapped payload alone fails, the
+send/recv markers fit. The marker now carries only the route columns (workspace 0.58 GiB). Evidence:
+`build_mtp_results/2026-11-24-dsv41-single-host/`.
+
 ## Update 2026-11-24 (2): decode cache review, cross-GPU re-pin, long-document plain decode 26.7 -> 28.9 tok/s
 
 Two-host cluster, 10 GbE, commit 22b870a, `EFB=4096 REPIN=1 RPS=4 RPH=2`. All decode numbers below replay the same
