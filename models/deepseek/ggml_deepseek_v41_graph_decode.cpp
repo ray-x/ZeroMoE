@@ -2013,7 +2013,6 @@ bool deepseek_v41_full_graph_decode_run(StreamingEngine &e, float *hidden,
     std::memcpy(g.hc_carry_in->data, e.hc_pending_pre_mix.data(), g.HC * sizeof(float));
   raw_swa_before_compute(g, pos);
   const auto start = std::chrono::steady_clock::now();
-  v41_device_routes_before_decode(*g.engine);
   const auto status = ggml_backend_sched_graph_compute(g.sched, g.graph);
   if (status == GGML_STATUS_SUCCESS) raw_swa_after_compute(g, pos);
   if (g.cache_moe_graph)
@@ -2132,7 +2131,6 @@ bool deepseek_v41_decode_range_run(StreamingEngine &e, int lo, int hi, int pos, 
   std::memcpy(g.hc_carry_in->data, io.carry_in, (size_t)g.HC * sizeof(float));
   raw_swa_before_compute(g, pos);
   const auto start = std::chrono::steady_clock::now();
-  v41_device_routes_before_decode(*g.engine);
   const auto status = ggml_backend_sched_graph_compute(g.sched, g.graph);
   if (status == GGML_STATUS_SUCCESS) raw_swa_after_compute(g, pos);
   if (g.cache_moe_graph) v41_cache_moe_sites_release_holds();
@@ -2204,7 +2202,6 @@ bool deepseek_v41_verify_run(StreamingEngine &e, int lo, int hi, int pos, int S,
   std::memcpy(g.hc_carry_in->data, io.carry_in, (size_t)g.HC * S * sizeof(float));
   verify_before_compute(g, pos);
   const auto start = std::chrono::steady_clock::now();
-  v41_device_routes_before_decode(*g.engine);
   const auto status = ggml_backend_sched_graph_compute(g.sched, g.graph);
   if (status == GGML_STATUS_SUCCESS) {
     ggml_backend_tensor_get(g.wb16, g.raw_stage.data(), 0, ggml_nbytes(g.wb16));
@@ -2231,16 +2228,16 @@ bool deepseek_v41_verify_run(StreamingEngine &e, int lo, int hi, int pos, int S,
   return true;
 }
 
-// TEMPORARY A/B (ZEROMOE_REPIN=1, ZEROMOE_REPIN_SWAPS default 2, ZEROMOE_REPIN_MIN_HITS default 4): a few gradual
-// re-pin swaps after each decode/verify pass, while this host waits for the other one.
+// Opt-in gradual re-pinning (ZEROMOE_REPIN=1, ZEROMOE_REPIN_SWAPS default 2, ZEROMOE_REPIN_MIN_HITS default 4; best recipe
+// RPS=4 RPH=2): a few swaps after each decode/verify pass, while this host waits for the other one. A swap may target a
+// pin on the other GPU (async upload from the DDR copy): forced long-document decode 26.7 -> 28.9 tok/s.
 void v41_repin_after_pass() {
   static const bool on = [] { const char *v = std::getenv("ZEROMOE_REPIN"); return v && v[0] == '1'; }();
   if (!on || !runtime_ram || !runtime_ram->vram_cache) return;
   static const int swaps = [] { const char *v = std::getenv("ZEROMOE_REPIN_SWAPS"); return v && v[0] ? std::atoi(v) : 2; }();
   static const int hits = [] { const char *v = std::getenv("ZEROMOE_REPIN_MIN_HITS"); return v && v[0] ? std::atoi(v) : 4; }();
-  static const bool cross = [] { const char *v = std::getenv("ZEROMOE_XREPIN"); return v && v[0] == '1'; }();
   std::function<GpuTopology::HostSrc(int, int)> src;
-  if (cross && runtime_engine)
+  if (runtime_engine)
     src = [](int layer, int expert) {
       GpuTopology::HostSrc h;
       MoEExpertBlock *b = runtime_ram->get_expert(*runtime_engine, layer, expert);
@@ -2251,7 +2248,7 @@ void v41_repin_after_pass() {
       }
       return h;
     };
-  if (runtime_ram->vram_cache->repin_step(swaps, (uint32_t)hits, src) > 0) v41_device_routes_mark_dirty();
+  runtime_ram->vram_cache->repin_step(swaps, (uint32_t)hits, src);
 }
 bool deepseek_v41_decode_rewind(StreamingEngine &e, int pos) {
   bool any = false;

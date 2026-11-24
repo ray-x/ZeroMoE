@@ -21,7 +21,7 @@
 #include "prefill_warmup_manager.hpp"
 #include "cpu_expert_executor.hpp"
 #include "cuda_device_op.hpp"
-#include "dsv41_device_routes.h"
+#include "dsv41_payload_copy.h"
 #include <algorithm>
 #include <map>
 #include <omp.h>
@@ -803,9 +803,6 @@ struct V41CacheMoeSite {
     size_t bytes = 0;
   };
   std::vector<std::unique_ptr<Xfer>> xfers;
-  // Device routing (ZEROMOE_DSV41_DEVICE_ROUTES=1, decode/verify graphs): the payload comes from a device-op
-  // marker that maps the GPU router's ids through the device route tables (dsv41_device_routes.cu).
-  zeromoe::graph::CudaDeviceOpContext route_op;
   // Prefill payload delivery: the route node also writes the
   // payload into mapped pinned memory, and a device-op marker on each pool GPU copies it in with a kernel, so it does
   // not wait behind the next layer's prefetch on that GPU's copy engine (as the scheduler's input copy does).
@@ -813,9 +810,7 @@ struct V41CacheMoeSite {
   size_t payload_floats = 0;
   struct PayloadOp { zeromoe::graph::CudaDeviceOpContext op; V41CacheMoeSite *site = nullptr; ggml_tensor *marker = nullptr; };
   ggml_tensor *payload_node = nullptr;
-  ggml_tensor *router_x = nullptr, *router_w = nullptr, *router_cur = nullptr;  // placement log (prefill)
   std::vector<std::unique_ptr<PayloadOp>> payload_ops;
-  Dsv41RouteTags route_tags{};
   std::vector<V41CachePool> pools;
   std::vector<V41CacheHold> holds;
   std::future<void> cpu_job;
@@ -851,7 +846,6 @@ std::vector<std::unique_ptr<V41CacheMoeSite>> &v41_sites_for(const FullGraph &g)
   return g.decode_mode ? g_v41_decode_cache_sites : g_v41_cache_sites;
 }
 
-void v41_dr_mark_dirty();
 void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
                             int ith, int, void *ud) {
   if (ith) return;
@@ -862,7 +856,6 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   auto &e = *g.engine;
   const auto &c = e.model_file.architecture_config;
   if (site.cpu_job.valid()) site.cpu_job.get();
-  v41_dr_mark_dirty();  // the host path may change the cache; device route tables are rebuilt before decode
   RAMSafetyManager *ram = nullptr;
   LockFreePrefetcher *prefetch = nullptr;
   LayerScratch *scratch = nullptr;
@@ -935,21 +928,6 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   // Stage the routed GPU subset here; when enabled, DDR CPU work handles any
   // prefill overflow that cannot obtain a safe cache victim.
   const auto routed = std::chrono::steady_clock::now();
-  // Measurement (ZEROMOE_DSV41_LOG_MISS_IDS=1): every routed expert of a decode layer pass with its state before the
-  // cache step (p = pinned VRAM, d = dynamic VRAM, m = not resident), for offline cache-policy simulation.
-  if (g.decode_mode && g.S == 1) {
-    static const bool log_routes = [] { const char *v = std::getenv("ZEROMOE_DSV41_LOG_MISS_IDS"); return v && v[0] == '1'; }();
-    if (log_routes) {
-      std::string l;
-      std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
-      for (int k = 0; k < c.topk; ++k) {
-        const int x = scratch->tok_topk_ids[(size_t)k];
-        const auto *loc = topo->find_expert(site.layer, x);
-        l += " " + std::to_string(x) + (loc ? (loc->pinned ? ":p" : ":d") : ":m");
-      }
-      LOG_INFO("[DSV41-ROUTES] layer=%d pos=%d%s\n", site.layer, site.decode_pos ? *site.decode_pos : -1, l.c_str());
-    }
-  }
   std::vector<int> owner((size_t)c.n_experts, -1), physical(owner.size(), -1);
   struct RamPinGuard {
     RAMSafetyManager &ram;
@@ -1011,7 +989,6 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   }
   int misses = 0;
   int gpu_misses = 0;
-  std::vector<int> miss_ids;  // decode upload misses, logged with ZEROMOE_DSV41_LOG_MISS_IDS=1 (measurement)
   size_t decode_ddr_miss_ordinal = 0;
   int staged_misses = 0;
   // CPU-selected DDR misses have no VRAM location by design. Keep them out
@@ -1228,7 +1205,6 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
           continue;
         }
         ++misses;
-        if (g.decode_mode) miss_ids.push_back(expert);
         auto* block = batch_blocks[(size_t)expert];
         if (!block) {
           block = ram->get_expert(e, site.layer, expert);
@@ -1918,12 +1894,6 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
            site.layer, g.S, site.holds.size(), misses, staged_misses,
            site.cpu_experts.size(),
            ms(start, routed), ms(routed, uploaded), ms(uploaded, done), prefetched);
-  static const bool log_ids = [] { const char *v = std::getenv("ZEROMOE_DSV41_LOG_MISS_IDS"); return v && v[0] == '1'; }();
-  if (log_ids && !miss_ids.empty()) {
-    std::string l;
-    for (int id : miss_ids) l += " " + std::to_string(id);
-    LOG_INFO("[DSV41-MISS-IDS] layer=%d pos=%d ids%s\n", site.layer, site.decode_pos ? *site.decode_pos : -1, l.c_str());
-  }
 }
 
 void v41_cache_cpu_merge_node(ggml_tensor *dst, int ith, int, void *ud) {
@@ -2014,380 +1984,6 @@ ggml_tensor *v41_xfer_marker(FullGraph &g, zeromoe::graph::CudaDeviceOpContext &
   ggml_set_name(m, (std::string(name) + std::to_string(layer)).c_str());
   ggml_backend_sched_set_tensor_backend(g.sched, m, backend);
   return m;
-}
-
-// ---- device routing (TEMPORARY A/B: ZEROMOE_DSV41_DEVICE_ROUTES=1) -----------------------------------------------
-// Decode/verify graphs map the GPU router's ids to cache slots on the device (kernels/models/dsv41_device_routes.cu)
-// instead of a host node per layer, so a layer needs no CPU split. Two device tables on the graph GPU:
-//   fwd[layer * n_experts + expert] = (pool << 24) | slot (pool = registry index), -1 = unknown
-//   tag[pool][slot] = layer * n_experts + expert, -1 = empty
-// A route hits only when both agree. Misses go to one request ring in mapped host memory; the miss server thread
-// below uploads them through the topology, rewrites both tables and releases the kernel. The tables are rebuilt
-// from the topology whenever the host routes node (prefill, or decode with the switch off) may have changed the cache.
-bool v41_device_routes_enabled() {
-  static const bool on = [] { const char *v = std::getenv("ZEROMOE_DSV41_DEVICE_ROUTES"); return v && v[0] == '1'; }();
-  return on;
-}
-
-struct V41DeviceRoutes {
-  std::mutex mu;  // registry/table build vs. the server
-  StreamingEngine *engine = nullptr;
-  int device = -1, n_layers = 0, n_experts = 0;
-  int32_t *d_fwd = nullptr;
-  std::vector<int32_t> h_fwd;
-  struct Pool { V41CachePool pool; int32_t *d_tag = nullptr; std::vector<int32_t> h_tag; std::vector<uint8_t> mark; };
-  std::vector<Pool> pools;                   // registry, keyed by pool.base
-  std::vector<std::vector<int>> layer_pools; // per layer: registry ids in the site's pool order
-  Dsv41MissRing *ring = nullptr, *ring_dev = nullptr;
-  int32_t *d_seq = nullptr;
-  Dsv41UseLog *use_log = nullptr, *use_log_dev = nullptr;
-  // Async completion: table writes and the done flag are queued on this stream behind the uploads
-  // (cuStreamWriteValue32 into the mapped ring), so the kernel resumes when the last DMA lands.
-  cudaStream_t stream = nullptr;
-  int32_t *staging = nullptr;  // pinned: [2 * DSV41_MISS_RING_MAX] (code, key) per placement
-  std::vector<MoEExpertBlock *> unpin_later;
-  using WriteValueFn = int (*)(cudaStream_t, unsigned long long, unsigned int, unsigned int);
-  WriteValueFn write_value = nullptr;
-  unsigned long long *d_use = nullptr;
-  int64_t use_tail = 0;
-  std::atomic<bool> dirty{true};
-  std::atomic<bool> stop{false};
-  std::thread server;
-  std::vector<V41CacheHold> holds;          // the last request's experts (released by the next request)
-  // stats
-  std::atomic<long> requests{0}, uploads{0}, unresolved{0}, resynced{0}, rebuilds{0};
-  std::atomic<double> rebuild_ms{0.0};
-  std::atomic<double> server_ms{0.0};
-};
-V41DeviceRoutes g_v41_dr;
-void v41_dr_mark_dirty() { g_v41_dr.dirty = true; }
-
-int v41_dr_pool_id(const V41CachePool &p) {
-  for (size_t i = 0; i < g_v41_dr.pools.size(); ++i)
-    if (g_v41_dr.pools[i].pool.base == p.base && g_v41_dr.pools[i].pool.device == p.device) return (int)i;
-  return -1;
-}
-
-// Called while building a decode site: registers its pools and allocates the shared state once.
-bool v41_dr_register_site(FullGraph &g, V41CacheMoeSite &site) {
-  auto &d = g_v41_dr;
-  std::lock_guard<std::mutex> lock(d.mu);
-  const auto &c = g.engine->model_file.architecture_config;
-  if (!d.engine) {
-    d.engine = g.engine;
-    d.device = g.device;
-    d.n_layers = (int)c.n_layers;
-    d.n_experts = (int)c.n_experts;
-    int prev = 0;
-    cudaGetDevice(&prev);
-    cudaSetDevice(d.device);
-    const size_t nf = (size_t)d.n_layers * d.n_experts;
-    d.h_fwd.assign(nf, -1);
-    bool ok = cudaMalloc(&d.d_fwd, nf * sizeof(int32_t)) == cudaSuccess &&
-              cudaMemcpy(d.d_fwd, d.h_fwd.data(), nf * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess &&
-              cudaHostAlloc(reinterpret_cast<void **>(&d.ring), sizeof(Dsv41MissRing), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
-              cudaHostGetDevicePointer(reinterpret_cast<void **>(&d.ring_dev), d.ring, 0) == cudaSuccess &&
-              cudaMalloc(&d.d_seq, sizeof(int32_t)) == cudaSuccess && cudaMemset(d.d_seq, 0, sizeof(int32_t)) == cudaSuccess &&
-              cudaHostAlloc(reinterpret_cast<void **>(&d.use_log), sizeof(Dsv41UseLog), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
-              cudaHostGetDevicePointer(reinterpret_cast<void **>(&d.use_log_dev), d.use_log, 0) == cudaSuccess &&
-              cudaMalloc(&d.d_use, sizeof(unsigned long long)) == cudaSuccess &&
-              cudaMemset(d.d_use, 0, sizeof(unsigned long long)) == cudaSuccess;
-    ok = ok && cudaStreamCreateWithFlags(&d.stream, cudaStreamNonBlocking) == cudaSuccess &&
-         cudaHostAlloc(reinterpret_cast<void **>(&d.staging), 4 * DSV41_MISS_RING_MAX * sizeof(int32_t), cudaHostAllocPortable) == cudaSuccess;
-    if (ok) {
-      std::memset(d.ring, 0, sizeof(Dsv41MissRing));
-      d.use_log->head = 0;
-      void *fn = nullptr;
-      cudaDriverEntryPointQueryResult q{};
-      if (cudaGetDriverEntryPoint("cuStreamWriteValue32", &fn, cudaEnableDefault, &q) == cudaSuccess &&
-          q == cudaDriverEntryPointSuccess)
-        d.write_value = reinterpret_cast<V41DeviceRoutes::WriteValueFn>(fn);
-    }
-    cudaSetDevice(prev);
-    if (!ok) { LOG_ERROR("[DSV41-DEVICE-ROUTES] allocation failed\n"); d.engine = nullptr; return false; }
-    d.layer_pools.assign((size_t)d.n_layers, {});
-  }
-  if (site.pools.size() > DSV41_ROUTE_MAX_POOLS) return false;
-  std::vector<int> ids;
-  for (const auto &p : site.pools) {
-    int id = v41_dr_pool_id(p);
-    if (id < 0) {
-      V41DeviceRoutes::Pool np;
-      np.pool = p;
-      np.h_tag.assign((size_t)p.slots, -1);
-      int prev = 0;
-      cudaGetDevice(&prev);
-      cudaSetDevice(d.device);
-      const bool ok = cudaMalloc(&np.d_tag, (size_t)p.slots * sizeof(int32_t)) == cudaSuccess &&
-                      cudaMemcpy(np.d_tag, np.h_tag.data(), (size_t)p.slots * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess;
-      cudaSetDevice(prev);
-      if (!ok) return false;
-      d.pools.push_back(std::move(np));
-      id = (int)d.pools.size() - 1;
-    }
-    ids.push_back(id);
-  }
-  auto &lp = d.layer_pools[(size_t)site.layer];
-  if (lp.empty()) lp = ids;
-  else if (lp != ids) { LOG_ERROR("[DSV41-DEVICE-ROUTES] layer %d pools differ between graphs\n", site.layer); return false; }
-  for (size_t b = 0; b < ids.size(); ++b) site.route_tags.tag[b] = d.pools[(size_t)ids[b]].d_tag;
-  d.dirty = true;
-  return true;
-}
-
-// Rebuild both tables from the topology (all registered layers).
-void v41_dr_rebuild(GpuTopology *topo) {
-  auto &d = g_v41_dr;
-  std::fill(d.h_fwd.begin(), d.h_fwd.end(), -1);
-  for (auto &p : d.pools) std::fill(p.h_tag.begin(), p.h_tag.end(), -1);
-  {
-    std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
-    for (int L = 0; L < d.n_layers; ++L) {
-      const auto &lp = d.layer_pools[(size_t)L];
-      if (lp.empty()) continue;
-      for (int ex = 0; ex < d.n_experts; ++ex) {
-        auto *loc = topo->find_expert(L, ex);
-        if (!loc || !loc->device_ptr || !loc->upload_ready) continue;
-        for (size_t b = 0; b < lp.size(); ++b) {
-          auto &P = d.pools[(size_t)lp[b]];
-          int slot = -1;
-          if (!v41_cache_pool_matches_location(P.pool, *loc, L, topo->expert_compact_layout) ||
-              !v41_cache_pool_slot(P.pool, loc->device_ptr, slot))
-            continue;
-          d.h_fwd[(size_t)L * d.n_experts + ex] = ((int32_t)b << 24) | slot;
-          P.h_tag[(size_t)slot] = L * d.n_experts + ex;
-          break;
-        }
-      }
-    }
-  }
-  int prev = 0;
-  cudaGetDevice(&prev);
-  cudaSetDevice(d.device);
-  cudaMemcpy(d.d_fwd, d.h_fwd.data(), d.h_fwd.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
-  for (auto &p : d.pools) cudaMemcpy(p.d_tag, p.h_tag.data(), p.h_tag.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
-  cudaSetDevice(prev);
-}
-
-// Refresh the topology's LRU recency for every route the kernel logged (device hits never call find_expert).
-void v41_dr_drain_uses(GpuTopology *topo) {
-  auto &d = g_v41_dr;
-  const int64_t head = d.use_log->head;
-  if (head == d.use_tail) return;
-  std::atomic_thread_fence(std::memory_order_acquire);
-  if (head - d.use_tail > DSV41_USE_LOG_SIZE) d.use_tail = head - DSV41_USE_LOG_SIZE;  // overrun: keep the newest
-  for (; d.use_tail < head; ++d.use_tail) {
-    const int32_t key = d.use_log->keys[d.use_tail & (DSV41_USE_LOG_SIZE - 1)];
-    topo->find_expert(key / d.n_experts, key % d.n_experts);
-  }
-}
-
-// Serve one request: hold the layer's resident experts, upload the misses, rewrite both tables.
-void v41_dr_serve(RAMSafetyManager *ram, GpuTopology *topo, int32_t seq) {
-  auto &d = g_v41_dr;
-  v41_dr_drain_uses(topo);  // recency of this pass's hits must count before any victim is chosen
-  auto &e = *d.engine;
-  const auto t0 = std::chrono::steady_clock::now();
-  for (auto &h : d.holds) h.topo->release_hold(h.layer, h.expert, h.ptr, false);
-  d.holds.clear();
-  // The previous request's stream work (uploads, table writes) is complete: the kernel saw its done flag.
-  for (auto *b : d.unpin_later) ram->ram_unpin(*b);
-  d.unpin_later.clear();
-  const int L = d.ring->layer, n = std::min<int>(d.ring->n, DSV41_MISS_RING_MAX);
-  const auto &lp = d.layer_pools[(size_t)L];
-  std::vector<int> seen;
-  int staged = 0;
-  auto place = [&](int ex, ExpertLocation *loc) {
-    for (size_t b = 0; b < lp.size(); ++b) {
-      auto &P = d.pools[(size_t)lp[b]];
-      int slot = -1;
-      if (!v41_cache_pool_matches_location(P.pool, *loc, L, topo->expert_compact_layout) ||
-          !v41_cache_pool_slot(P.pool, loc->device_ptr, slot))
-        continue;
-      const int32_t code = ((int32_t)b << 24) | slot, key = L * d.n_experts + ex;
-      d.h_fwd[(size_t)key] = code;
-      P.h_tag[(size_t)slot] = key;
-      if (staged >= 2 * DSV41_MISS_RING_MAX) return false;
-      int32_t *st = d.staging + 2 * staged++;
-      st[0] = code;
-      st[1] = key;
-      cudaMemcpyAsync(d.d_fwd + key, st, sizeof(int32_t), cudaMemcpyHostToDevice, d.stream);
-      cudaMemcpyAsync(P.d_tag + slot, st + 1, sizeof(int32_t), cudaMemcpyHostToDevice, d.stream);
-      return true;
-    }
-    return false;
-  };
-  // Hold every routed expert that is resident first, so the uploads below cannot evict them.
-  std::vector<int> missing;
-  int flagged = 0, stale = 0, notfound = 0, notready = 0, holdfail = 0, unplaced = 0;
-  for (int i = 0; i < n; ++i) {
-    const int ex = d.ring->experts[i];
-    if (ex < 0 || ex >= d.n_experts || std::find(seen.begin(), seen.end(), ex) != seen.end()) continue;
-    seen.push_back(ex);
-    flagged += d.ring->miss[i] ? 1 : 0;
-    std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
-    auto *loc = topo->find_expert(L, ex);
-    if (!loc || !loc->device_ptr) { ++notfound; if (d.ring->miss[i]) missing.push_back(ex); continue; }
-    if (!loc->upload_ready) ++notready;
-    if (topo->hold_for_compute(L, ex, loc->device_ptr, false)) {
-      d.holds.push_back({topo, L, ex, loc->device_ptr});
-      if (d.ring->miss[i]) { ++stale; if (!place(ex, loc)) ++unplaced; }  // resident but the tables were stale
-    } else {
-      ++holdfail;
-      if (d.ring->miss[i]) missing.push_back(ex);
-    }
-  }
-  static int dbg = 0;
-  if (std::getenv("ZEROMOE_DSV41_DEVICE_ROUTES_DEBUG") && dbg++ < 400)
-    LOG_INFO("[DSV41-DEVICE-ROUTES-REQ] layer=%d routes=%d flagged=%d stale=%d notfound=%d notready=%d holdfail=%d unplaced=%d upload=%zu\n",
-             L, n, flagged, stale, notfound, notready, holdfail, unplaced, missing.size());
-  struct Pending { int ex; ExpertLocation *loc; MoEExpertBlock *block; };
-  std::vector<Pending> pend;
-  for (int ex : missing) {
-    MoEExpertBlock *block = ram->get_expert(e, L, ex);
-    if (!block || !block->slab_buffer) { ++d.unresolved; continue; }
-    ram->ram_pin(*block);
-    const size_t bytes = block->gate_proj.meta.size_bytes + block->up_proj.meta.size_bytes + block->down_proj.meta.size_bytes;
-    ExpertLocation *loc = nullptr;
-    {
-      std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
-      loc = topo->upload_expert_async(L, ex, block->slab_buffer, bytes, d.device, block->slab_pinned, false);
-      if (!loc) loc = topo->upload_expert_async(L, ex, block->slab_buffer, bytes, -1, block->slab_pinned, false);
-      if (!loc) loc = topo->upload_expert(L, ex, block->slab_buffer, bytes);
-      if (loc && loc->device_ptr && topo->hold_for_compute(L, ex, loc->device_ptr, false))
-        d.holds.push_back({topo, L, ex, loc->device_ptr});
-    }
-    if (!loc || !loc->device_ptr) { ram->ram_unpin(*block); ++d.unresolved; continue; }
-    pend.push_back({ex, loc, block});
-    ++d.uploads;
-  }
-  for (auto &p : pend) {
-    if (!p.loc->upload_ready && p.loc->upload_event) cudaStreamWaitEvent(d.stream, p.loc->upload_event, 0);
-    d.unpin_later.push_back(p.block);
-    if (!place(p.ex, p.loc)) ++d.unresolved;
-  }
-  // Re-sync every reverse tag with the topology's own slot table: any slot whose occupant changed outside this
-  // server (moves, evictions inside the topology) must not keep a tag that still names the old occupant.
-  {
-    std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
-    for (auto &P : d.pools) P.mark.assign(P.h_tag.size(), 0);
-    for (const auto &loc : topo->expert_vram_cache) {
-      if (!loc.device_ptr || loc.layer_idx < 0 || loc.layer_idx >= d.n_layers || loc.expert_id < 0) continue;
-      const auto &lpl = d.layer_pools[(size_t)loc.layer_idx];
-      for (size_t b = 0; b < lpl.size(); ++b) {
-        auto &P = d.pools[(size_t)lpl[b]];
-        int slot = -1;
-        if (!v41_cache_pool_matches_location(P.pool, loc, loc.layer_idx, topo->expert_compact_layout) ||
-            !v41_cache_pool_slot(P.pool, loc.device_ptr, slot))
-          continue;
-        P.mark[(size_t)slot] = 1;
-        const int32_t key = loc.layer_idx * d.n_experts + loc.expert_id;
-        // In-flight uploads that are not this server's are not usable yet; ours were placed above and waited on.
-        const bool usable = loc.upload_ready ||
-            (loc.layer_idx == L && std::find(seen.begin(), seen.end(), loc.expert_id) != seen.end());
-        const int32_t want = usable ? key : -1;
-        if (P.h_tag[(size_t)slot] != want) {
-          P.h_tag[(size_t)slot] = want;
-          if (staged < 2 * DSV41_MISS_RING_MAX) {
-            int32_t *st = d.staging + 2 * staged++;
-            st[0] = want;
-            cudaMemcpyAsync(P.d_tag + slot, st, sizeof(int32_t), cudaMemcpyHostToDevice, d.stream);
-          } else {
-            cudaMemcpy(P.d_tag + slot, &want, sizeof(int32_t), cudaMemcpyHostToDevice);
-          }
-          ++d.resynced;
-        }
-        break;
-      }
-    }
-    for (auto &P : d.pools)
-      for (size_t slot = 0; slot < P.h_tag.size(); ++slot)
-        if (!P.mark[slot] && P.h_tag[slot] != -1) {
-          P.h_tag[slot] = -1;
-          const int32_t none = -1;
-          cudaMemcpy(P.d_tag + slot, &none, sizeof(int32_t), cudaMemcpyHostToDevice);
-          ++d.resynced;
-        }
-  }
-  // Release the kernel when the queued uploads and table writes have landed.
-  const unsigned long long done_dev =
-      reinterpret_cast<unsigned long long>(&d.ring_dev->done);
-  if (!d.write_value || d.write_value(d.stream, done_dev, (unsigned int)seq, 0) != 0) {
-    cudaStreamSynchronize(d.stream);
-    std::atomic_thread_fence(std::memory_order_release);
-    d.ring->done = seq;
-  }
-  d.server_ms = d.server_ms + std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-  ++d.requests;
-}
-
-void v41_dr_server_loop(RAMSafetyManager *ram, GpuTopology *topo) {
-  auto &d = g_v41_dr;
-  cudaSetDevice(d.device);
-  int32_t last = d.ring->seq;
-  while (!d.stop.load(std::memory_order_relaxed)) {
-    const int32_t seq = d.ring->seq;
-    if (seq == last) {
-      if (d.use_log->head != d.use_tail) {
-        std::lock_guard<std::mutex> lock(d.mu);
-        v41_dr_drain_uses(topo);
-      }
-#if defined(__x86_64__)
-      __builtin_ia32_pause();
-#endif
-      continue;
-    }
-    std::atomic_thread_fence(std::memory_order_acquire);
-    {
-      std::lock_guard<std::mutex> lock(d.mu);
-      v41_dr_serve(ram, topo, seq);
-    }
-    last = seq;
-  }
-}
-
-// Before a decode/verify graph runs: start the server, and rebuild the tables if the host path touched the cache.
-void v41_dr_before_decode(StreamingEngine &e) {
-  auto &d = g_v41_dr;
-  if (!v41_device_routes_enabled() || !d.engine) return;
-  RAMSafetyManager *ram = nullptr;
-  LockFreePrefetcher *prefetch = nullptr;
-  LayerScratch *scratch = nullptr;
-  if (!deepseek_v41_graph_runtime(e, ram, prefetch, scratch) || !ram->vram_cache) return;
-  if (d.dirty.exchange(false)) {
-    const auto t0 = std::chrono::steady_clock::now();
-    std::lock_guard<std::mutex> lock(d.mu);
-    for (auto &h : d.holds) h.topo->release_hold(h.layer, h.expert, h.ptr, false);
-    d.holds.clear();
-    v41_dr_rebuild(ram->vram_cache);
-    ++d.rebuilds;
-    d.rebuild_ms = d.rebuild_ms.load() + std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-  }
-  if (!d.server.joinable()) d.server = std::thread(v41_dr_server_loop, ram, ram->vram_cache);
-}
-
-void v41_dr_shutdown() {
-  auto &d = g_v41_dr;
-  if (d.server.joinable()) { d.stop = true; d.server.join(); d.stop = false; }
-  if (d.requests)
-    LOG_INFO("[DSV41-DEVICE-ROUTES] requests=%ld uploads=%ld unresolved=%ld resynced=%ld server=%.1f ms (%.3f ms/request) "
-             "table rebuilds=%ld (%.1f ms)\n",
-             d.requests.load(), d.uploads.load(), d.unresolved.load(), d.resynced.load(), d.server_ms.load(),
-             d.server_ms.load() / std::max<long>(1, d.requests.load()), d.rebuilds.load(), d.rebuild_ms.load());
-  for (auto &h : d.holds) h.topo->release_hold(h.layer, h.expert, h.ptr, false);
-  d.holds.clear();
-}
-
-bool v41_route_map_enqueue(const ggml_tensor *node, void *stream, void *user) {
-  auto &site = *static_cast<V41CacheMoeSite *>(user);
-  auto &g = *site.g;
-  const auto &c = g.engine->model_file.architecture_config;
-  const int width = int(site.pools.size()) * 2 * c.topk;
-  return dsv41_route_map_launch(static_cast<const int32_t *>(node->src[2]->data),
-                                static_cast<const float *>(node->src[3]->data), g.S * c.topk, c.topk, site.layer,
-                                c.n_experts, g_v41_dr.d_fwd, site.route_tags, (int)site.pools.size(),
-                                g_v41_dr.ring_dev, g_v41_dr.d_seq, g_v41_dr.use_log_dev, g_v41_dr.d_use,
-                                static_cast<float *>(node->data), width, stream);
 }
 
 // The decode router runs on the GPU unless something needs the host router:
@@ -2579,7 +2175,6 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
                             ? v41_weight(g, g.ctx, p + "exp_probs_b.bias") : nullptr;
     if (!nw || !rw) return nullptr;
     x = ggml_mul(g.ctx, ggml_rms_norm(g.ctx, cur, c.eps), nw);
-    ptr->router_x = x; ptr->router_w = nw; ptr->router_cur = cur;
     auto *probs = ggml_sqrt(g.ctx, ggml_softplus(g.ctx, ggml_mul_mat(g.ctx, rw, x)));
     auto *sel = bias ? ggml_add(g.ctx, probs, bias) : probs;
     auto *ids = ggml_argsort_top_k(g.ctx, sel, c.topk);
@@ -2592,7 +2187,7 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
       w = ggml_scale(g.ctx, w, c.expert_weights_scale);
     // Decode: ids (< 2^24, exact in F32) and weights in one tensor, one device-to-host copy per layer.
     // A/B 2026-11-23 (plain, 512 tokens, same tokens): 28.9 -> 29.3 / 29.2 tok/s.
-    ptr->routes_packed = g.decode_mode && !v41_device_routes_enabled();
+    ptr->routes_packed = g.decode_mode;
     if (ptr->routes_packed) {
       route_args[0] = ggml_concat(g.ctx, ggml_cast(g.ctx, ggml_cont(g.ctx, ids), GGML_TYPE_F32), ggml_cont(g.ctx, w), 0);
       n_route_args = 1;
@@ -2626,23 +2221,7 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
   const int x_width = ptr->gpu_routes ? 0 : g.D;
   const int width = x_width + int(ptr->pools.size()) * 2 * c.topk;
   ggml_tensor *payload = nullptr;
-  const bool device_routes = v41_device_routes_enabled() && g.decode_mode && ptr->gpu_routes &&
-      g.S * c.topk <= DSV41_MISS_RING_MAX && ptr->pools.size() <= DSV41_ROUTE_MAX_POOLS &&
-      mmid_negative_skip_available() && (g.S == 1 || mmid_negative_skip_batched_available()) &&
-      !ptr->cpu_cold_graph;
-  if (device_routes) {
-    // Same payload layout as the host node (per pool: slot ids then weights), produced on the graph GPU.
-    if (!v41_dr_register_site(g, *ptr)) return nullptr;
-    ptr->route_op.enqueue = v41_route_map_enqueue;
-    ptr->route_op.user = ptr;
-    auto *out = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, width, g.S);
-    payload = ggml_cpy(g.ctx, ggml_dup_tensor(g.ctx, out), out);
-    payload->extra = &ptr->route_op;
-    payload->src[2] = route_args[0];
-    payload->src[3] = route_args[1];
-    ggml_set_name(payload, ("dsv41_route_map_l" + std::to_string(layer)).c_str());
-    ggml_backend_sched_set_tensor_backend(g.sched, payload, g.cuda);
-  } else {
+  {
     payload = ggml_custom_4d(g.ctx, GGML_TYPE_F32, width, g.S, 1, 1,
                              route_args, n_route_args,
                              [](ggml_tensor *dst, int ith, int nth, void *ud) {
@@ -2713,7 +2292,7 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
     // every pool's ids and weights views separately (2 x 24 B, each with a stream sync, per pool per layer).
     // A/B 2026-11-23 (plain, 512 tokens): 28.4 / 28.4 -> 28.8 / 28.8 tok/s, prefill 88.7 -> 91.4 tok/s.
     ggml_tensor *src = payload;
-    if (!device_routes) {
+    {
       auto &pc = payload_copy[pool.backend];
       if (!pc && !g.decode_mode) {
         if (!ptr->payload_host) {
@@ -3110,16 +2689,6 @@ bool build_v41_graph(FullGraph &g, const int *token_ids) {
     return false;
   }
   g.graph_workspace_bytes = ggml_backend_sched_get_buffer_size(g.sched, g.cuda);
-  for (const auto &site : g_v41_cache_sites) {
-    if (!site || !site->router_x || site->layer > g.dsv41_layer_lo + 1) continue;
-    auto name = [&](ggml_tensor *t) {
-      ggml_backend_t b = t ? ggml_backend_sched_get_tensor_backend(g.sched, t) : nullptr;
-      return b ? ggml_backend_name(b) : "none";
-    };
-    LOG_INFO("[GGML-DSV41-FULL] layer=%d placement: ffn input=%s norm*w=%s ffn_norm.weight buffer=%s\n", site->layer,
-             name(site->router_cur), name(site->router_x),
-             site->router_w && site->router_w->buffer ? ggml_backend_buffer_name(site->router_w->buffer) : "none");
-  }
   LOG_INFO("[GGML-DSV41-PREFILL] gpu_trunk=%d tokens=%d cache_owned_experts=1\n",
            int(v41_gpu_prefill_enabled()), g.S);
   LOG_INFO("[GGML-DSV41-FULL] graph built layers=%d nodes=%d splits=%d "
@@ -3143,11 +2712,8 @@ bool build_v41_graph(FullGraph &g, const int *token_ids) {
 
 } // namespace
 
-void v41_device_routes_before_decode(StreamingEngine &e) { v41_dr_before_decode(e); }
-void v41_device_routes_mark_dirty() { if (v41_device_routes_enabled()) v41_dr_mark_dirty(); }
 
 void v41_cache_moe_sites_reset() {
-  v41_dr_shutdown();
   for (auto &site : g_v41_decode_cache_sites)
     if (site)
       site->release();

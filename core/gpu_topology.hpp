@@ -405,7 +405,8 @@ struct ExpertLocation {
         return last_used_clock + (uint64_t)hit_count * freq_bonus_ticks();
     }
     static constexpr uint64_t FREQ_BONUS_TICKS = 64;
-    // TEMPORARY A/B: ZEROMOE_EVICT_FREQ_BONUS overrides the per-hit bonus (cyclic long-session access patterns).
+    // Opt-in: ZEROMOE_EVICT_FREQ_BONUS overrides the per-hit bonus (long sessions: 4096; shared by every model, so the
+    // default stays 64).
     static uint64_t freq_bonus_ticks() {
         static const uint64_t v = [] {
             const char *e = std::getenv("ZEROMOE_EVICT_FREQ_BONUS");
@@ -2319,13 +2320,12 @@ public:
     // hot-set preload from a usage-file profile (cross-conversation).
     // Deliberately does NOT bump hit_count/last_used_clock the way
     // find_expert does -- pinning is a policy action, not a real access.
-    // TEMPORARY A/B (ZEROMOE_REPIN=1): gradual decode-time re-pinning. A hot expert in the shared dynamic pool
+    // Opt-in (ZEROMOE_REPIN=1): gradual decode-time re-pinning. A hot expert in the shared dynamic pool
     // (decayed hit_count >= min_hits) takes the slot of the coldest pinned expert of the same layer on the same GPU
     // when that pin's hit_count is under half of it: one device-to-device copy into the pinned region slot (readers
     // wait on the slot's upload_event like any async upload), identities swapped, the dynamic slot freed once the
     // copy lands. The dropped pin keeps its DDR copy (ZEROMOE_REPIN keeps every expert in DDR). Call between passes.
-    // Cross-GPU option (TEMPORARY A/B: ZEROMOE_XREPIN=1): the coldest pin of the hot expert's layer may sit on another
-    // GPU; that slot is then filled from the expert's DDR copy (host_src) by an async upload on its own GPU's copy
+    // Cross-GPU: the coldest pin of the hot expert's layer may sit on another GPU (host_src given); that slot is filled from the expert's DDR copy (host_src) by an async upload on its own GPU's copy
     // stream, during the idle time between passes, and the dynamic slot is freed at once (nothing copies from it).
     struct HostSrc { const uint8_t *ptr = nullptr; size_t bytes = 0; bool pinned = false; };
     int repin_step(int max_swaps, uint32_t min_hits,

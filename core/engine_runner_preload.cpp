@@ -1176,9 +1176,7 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
       int pinned = 0, vram_lru = 0, ram_preloaded = 0, attempted = 0;
       int pin_core_gpu_redirected = 0, pin_core_gpu_redirect_fallback = 0;
       int total_pinned = 0; // Three-tier: track total pinned count
-      // TEMPORARY A/B (ZEROMOE_PIN_HOT_GPU=<device>): send the globally-hottest pins to that GPU instead of the
-      // CoreEngine GPU, e.g. the slower x8 second GPU, keeping the 3090's slots for the adaptive (re-pinned) set.
-      const int hot_gpu = [&] { const char *v = std::getenv("ZEROMOE_PIN_HOT_GPU"); return v ? std::atoi(v) : gpu.topology.core_gpu; }();
+      const int hot_gpu = gpu.topology.core_gpu;
       if (global_topn && config.pin_core_gpu_top_n > 0 &&
           hot_gpu >= 0 &&
           std::find(gpu.topology.vault_gpus.begin(),
@@ -1604,7 +1602,7 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
             const bool aff = is_cpu_affinity_layer(layer);
             const int vram_count =
                 aff ? 0 : std::min(n, pin_start[layer] + global_lru_count[layer]);
-            // TEMPORARY A/B (ZEROMOE_REPIN=1): re-pinning drops pins, so DDR keeps every expert.
+            // ZEROMOE_REPIN=1: re-pinning drops pins, so DDR keeps every expert.
             const char *repin_ddr = std::getenv("ZEROMOE_REPIN");
             const int ddr_count = (repin_ddr && repin_ddr[0] == '1') ? n : n - vram_count;
             const size_t slab_bytes = engine.compute_expert_slab_bytes(layer);
@@ -1664,7 +1662,7 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
         for (int layer : layers) {
           const int n = (int)by_layer[layer].size();
           const bool aff = is_cpu_affinity_layer(layer);
-          const char *repin_s0 = std::getenv("ZEROMOE_REPIN");  // TEMPORARY A/B: DDR holds every expert
+          const char *repin_s0 = std::getenv("ZEROMOE_REPIN");  // ZEROMOE_REPIN=1: DDR holds every expert
           const int s0 = (aff || (repin_s0 && repin_s0[0] == '1')) ? 0
                                                                    : std::min(n, pin_start[layer] + global_lru_count[layer]);
           ram_start[layer] = s0;
@@ -2006,7 +2004,7 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
         // proven-safe pattern to every layer, unconditionally,
         // instead of only the cpu_affinity case.
         int ram_start_i = 0;
-        const char *repin_ri = std::getenv("ZEROMOE_REPIN");  // TEMPORARY A/B: DDR holds every expert
+        const char *repin_ri = std::getenv("ZEROMOE_REPIN");  // ZEROMOE_REPIN=1: DDR holds every expert
         if (global_tiers && !cpu_affinity && !(repin_ri && repin_ri[0] == '1'))
           ram_start_i = std::min(n, layer_max + layer_vram_lru_n);
         int ram_count = std::min(std::max(0, n - ram_start_i), ram_cap);

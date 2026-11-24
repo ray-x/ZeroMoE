@@ -627,7 +627,7 @@ if(GGML_CUDA)
         kernels/models/dsv4_score_softmax.cu
         kernels/models/dsv41_head_attention.cu
         kernels/models/dspark_keep_warm.cu
-        kernels/models/dsv41_device_routes.cu
+        kernels/models/dsv41_payload_copy.cu
         kernels/models/dsv41_indexer_score.cu
         kernels/quant/dequant_bf16.cu
         kernels/math/expert_accum.cu
