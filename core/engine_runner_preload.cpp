@@ -1176,11 +1176,14 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
       int pinned = 0, vram_lru = 0, ram_preloaded = 0, attempted = 0;
       int pin_core_gpu_redirected = 0, pin_core_gpu_redirect_fallback = 0;
       int total_pinned = 0; // Three-tier: track total pinned count
+      // TEMPORARY A/B (ZEROMOE_PIN_HOT_GPU=<device>): send the globally-hottest pins to that GPU instead of the
+      // CoreEngine GPU, e.g. the slower x8 second GPU, keeping the 3090's slots for the adaptive (re-pinned) set.
+      const int hot_gpu = [&] { const char *v = std::getenv("ZEROMOE_PIN_HOT_GPU"); return v ? std::atoi(v) : gpu.topology.core_gpu; }();
       if (global_topn && config.pin_core_gpu_top_n > 0 &&
-          gpu.topology.core_gpu >= 0 &&
+          hot_gpu >= 0 &&
           std::find(gpu.topology.vault_gpus.begin(),
                     gpu.topology.vault_gpus.end(),
-                    gpu.topology.core_gpu) != gpu.topology.vault_gpus.end()) {
+                    hot_gpu) != gpu.topology.vault_gpus.end()) {
         struct FlatCand {
           int layer;
           int expert;
@@ -1201,7 +1204,7 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
             << "[PIN] pin_core_gpu_top_n: redirecting " << core_take
             << " of the globally-hottest already-pinned experts to land on the "
                "CoreEngine GPU (gpu="
-            << gpu.topology.core_gpu
+            << hot_gpu
             << ")'s own dual-role "
                "slice specifically, instead of the default (unrestricted) "
                "placement -- "
@@ -1253,7 +1256,7 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
           }
           ExpertLocation *loc = gpu.topology.upload_expert(
               flat[i].layer, flat[i].expert, s.slab_buffer, s.slab_capacity,
-              gpu.topology.core_gpu);
+              hot_gpu);
           if (loc) {
             gpu.topology.mark_startup_preloaded(flat[i].layer, flat[i].expert);
             ++pin_core_gpu_redirected;
