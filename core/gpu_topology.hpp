@@ -2385,6 +2385,16 @@ public:
         static const int on = [] { const char *v = std::getenv("ZEROMOE_SOFT_PINS"); return v ? std::atoi(v) : 0; }();
         return on;
     }
+    // TEMPORARY A/B (ZEROMOE_SOFT_GPU1_PENALTY=<ticks>, with soft pins): a slot on a GPU other than device 0 (the
+    // x8-linked second GPU) is evicted only when it is that many clock ticks colder than the best device-0 candidate,
+    // so misses keep landing on the x16 3090 unless the second GPU holds something truly stale.
+    static uint64_t soft_gpu1_penalty() {
+        static const uint64_t v = [] { const char *e = std::getenv("ZEROMOE_SOFT_GPU1_PENALTY"); return e ? (uint64_t)std::strtoull(e, nullptr, 10) : 0ull; }();
+        return v;
+    }
+    static uint64_t soft_victim_score(const ExpertLocation &l) {
+        return l.eviction_score() + (l.gpu_id != 0 ? soft_gpu1_penalty() : 0);
+    }
     bool pin_expert(int layer, int expert_id) {
         GPU_TOPO_TIMED_LOCK(lock);
         for (auto& loc : expert_vram_cache) {
@@ -2777,7 +2787,7 @@ public:
                     victim->layer_idx < prefill_current_layer;
                 if (loc_completed != victim_completed ||
                     (loc_completed == victim_completed &&
-                     loc.eviction_score() < victim->eviction_score())) {
+                     soft_victim_score(loc) < soft_victim_score(*victim))) {
                     victim = &loc;
                 }
             }
