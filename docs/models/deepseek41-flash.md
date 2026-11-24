@@ -6,6 +6,37 @@
   optimizations below have not been compared with llama.cpp (teacher-forced), and the 90%-of-llama.cpp
   and `check_full_graph_moe_perf.py` gates have not been run. See "Open acceptance gaps".
 
+## Update 2026-11-24: cluster prefill 104 -> 218.8 tok/s (2,406 tokens), 10 GbE link
+
+Two-host cluster as below, now over a 10 GbE link (10.0.1.x). Commit 192a5d3 (branch feature/dsv41-rdma-overlap),
+ggml patch 0021 built into a worktree-local ggml (`scripts/build_ggml.sh`, CUDA 86;120a on host A, 75;86 on host B).
+
+| 2,406-token prompt (longprompt configs) | prefill tok/s |
+|---|---:|
+| CPU-lane configs (graph_cache_moe_cpu_cold=true) | 104 |
+| no prefill CPU lane (GPU router, async uploads, pilot prefetch) + pilot min votes 8 | 151 (1 GbE) |
+| + ggml patch 0021: IQ1_M MMQ (was dequantize + cuBLAS with a host sync per MUL_MAT_ID) | 167 (1 GbE), 179 (10 GbE) |
+| + async any-GPU retry for prefill misses (a91329b; half the misses were synchronous uploads) | 184.5 |
+| + attention masks/padding/block positions shared across layers (c5e4604) | 196.2 |
+| + pilot top-12 votes >= 6, mapped-memory route payload, send/recv markers for the other GPU (192a5d3) | **218.8** |
+
+1,338-token prefill (best_* configs): 93.5 -> 164.6 tok/s. Teacher-forced 256 tokens against the old build: 255/256
+argmax agree (one flip at margin 0.20). The first 16 tokens of the 2,406-token prompt are identical across every
+prefill change from a91329b on.
+
+Why: on host A the 3090's uploads (~130 ms/layer) and compute (~100 ms/layer) did not overlap. Every layer re-copied its
+attention mask (35 MB) and other host inputs into the 3090 synchronously, queued behind the next layer's expert
+prefetch on the copy engine; the route payload and the 5060 Ti's output went the same way. With those off the copy
+engine, a wider prefetch (pilot top-12, recall 97-98% of the needed experts vs 49-59%) pays off.
+
+Rejected (all measured, all reverted): prefill feeder thread (small prefetch batches, 103-120 vs 127.5); decode pilot
+prefetch (repeat of 2026-11-21/22); stream-ordered async CPU input copies (ggml 0022, no change); deferred prefetch
+issue (no change); faster decode re-pinning RPS 16/32 (misses unchanged, 25.7/26.7 vs 26.5).
+
+Decode unchanged: long document plain 26.5-26.7 tok/s on real text (A 12.5 ms + 0.67/miss, B 15.5 ms + 0.70/miss,
+~6/7 misses per token). Host B is ~0.14 ms/layer slower than host A at every position (0.69 vs 0.55 ms).
+Results: `build_mtp_results/2026-11-23-dsv41-rdma-overlap/summary.md`.
+
 ## Update 2026-11-22: two-host cluster, lossless pipelined DSpark decode 39-40 tok/s
 
 Host A RTX 3090 + RTX 5060 Ti (layers [0,20), DSpark draft on the 5060 Ti), host B RTX 3090 + RTX 2080 Ti (layers
