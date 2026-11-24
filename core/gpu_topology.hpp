@@ -2324,7 +2324,12 @@ public:
     // when that pin's hit_count is under half of it: one device-to-device copy into the pinned region slot (readers
     // wait on the slot's upload_event like any async upload), identities swapped, the dynamic slot freed once the
     // copy lands. The dropped pin keeps its DDR copy (ZEROMOE_REPIN keeps every expert in DDR). Call between passes.
-    int repin_step(int max_swaps, uint32_t min_hits) {
+    // Cross-GPU option (TEMPORARY A/B: ZEROMOE_XREPIN=1): the coldest pin of the hot expert's layer may sit on another
+    // GPU; that slot is then filled from the expert's DDR copy (host_src) by an async upload on its own GPU's copy
+    // stream, during the idle time between passes, and the dynamic slot is freed at once (nothing copies from it).
+    struct HostSrc { const uint8_t *ptr = nullptr; size_t bytes = 0; bool pinned = false; };
+    int repin_step(int max_swaps, uint32_t min_hits,
+                   const std::function<HostSrc(int, int)> &host_src = nullptr) {
         GPU_TOPO_TIMED_LOCK(lock);
         if (!expert_compact_layout || max_swaps <= 0) return 0;
         std::vector<size_t> hot;
@@ -2344,12 +2349,34 @@ public:
             auto &x = expert_vram_cache[xi];
             ExpertLocation *y = nullptr;
             for (auto &c : expert_vram_cache) {
-                if (!c.pinned || c.layer_idx != x.layer_idx || c.pool_layer != x.layer_idx || c.gpu_id != x.gpu_id ||
+                if (!c.pinned || c.layer_idx != x.layer_idx || c.pool_layer != x.layer_idx ||
+                    (c.gpu_id != x.gpu_id && !host_src) ||
                     c.temp_pin_count > 0 || !c.upload_ready || !c.device_ptr || c.memcpy_broken)
                     continue;
                 if (!y || c.eviction_score() < y->eviction_score()) y = &c;
             }
             if (!y || (uint64_t)y->hit_count * 2 >= x.hit_count) continue;
+            if (y->gpu_id != x.gpu_id) {
+                const HostSrc src = host_src(x.layer_idx, x.expert_id);
+                if (!src.ptr || !src.pinned || src.bytes == 0 || src.bytes > y->size) continue;  // async needs pinned DDR
+                GpuDevice &ydev = devices[y->gpu_id];
+                cudaSetDevice(ydev.id);
+                if (!y->upload_event && cudaEventCreateWithFlags(&y->upload_event, cudaEventDisableTiming) != cudaSuccess)
+                    return swaps;
+                if (cudaMemcpyAsync(y->device_ptr, src.ptr, src.bytes, cudaMemcpyHostToDevice, ydev.copy_stream) != cudaSuccess)
+                    return swaps;
+                cudaEventRecord(y->upload_event, ydev.copy_stream);
+                expert_index.erase(swap_key(y->layer_idx, y->expert_id));
+                const int L = x.layer_idx, E = x.expert_id;
+                y->layer_idx = L; y->expert_id = E;
+                y->hit_count = x.hit_count; y->last_used_clock = x.last_used_clock;
+                y->upload_ready = false;
+                expert_index[swap_key(L, E)] = (size_t)(y - expert_vram_cache.data());
+                x.layer_idx = -1; x.expert_id = -1; x.hit_count = 0; x.last_used_clock = 0;  // free dynamic slot
+                ++repin_swaps_total; ++repin_cross_gpu_total;
+                ++swaps;
+                continue;
+            }
             GpuDevice &dev = devices[x.gpu_id];
             cudaSetDevice(dev.id);
             for (ExpertLocation *l : {y, &x})
@@ -2374,6 +2401,7 @@ public:
         return swaps;
     }
     uint64_t repin_swaps_total = 0;
+    uint64_t repin_cross_gpu_total = 0;
 
     // TEMPORARY A/B (ZEROMOE_SOFT_PINS=1): the startup pin set is preloaded into its per-layer compact region slots but
     // not pinned, so a decode miss in layer L may replace layer L's coldest preloaded expert (eviction score

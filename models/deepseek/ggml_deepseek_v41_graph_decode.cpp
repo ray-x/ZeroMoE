@@ -2238,7 +2238,20 @@ void v41_repin_after_pass() {
   if (!on || !runtime_ram || !runtime_ram->vram_cache) return;
   static const int swaps = [] { const char *v = std::getenv("ZEROMOE_REPIN_SWAPS"); return v && v[0] ? std::atoi(v) : 2; }();
   static const int hits = [] { const char *v = std::getenv("ZEROMOE_REPIN_MIN_HITS"); return v && v[0] ? std::atoi(v) : 4; }();
-  if (runtime_ram->vram_cache->repin_step(swaps, (uint32_t)hits) > 0) v41_device_routes_mark_dirty();
+  static const bool cross = [] { const char *v = std::getenv("ZEROMOE_XREPIN"); return v && v[0] == '1'; }();
+  std::function<GpuTopology::HostSrc(int, int)> src;
+  if (cross && runtime_engine)
+    src = [](int layer, int expert) {
+      GpuTopology::HostSrc h;
+      MoEExpertBlock *b = runtime_ram->get_expert(*runtime_engine, layer, expert);
+      if (b && b->slab_buffer) {
+        h.ptr = b->slab_buffer;
+        h.bytes = b->gate_proj.meta.size_bytes + b->up_proj.meta.size_bytes + b->down_proj.meta.size_bytes;
+        h.pinned = b->slab_pinned;
+      }
+      return h;
+    };
+  if (runtime_ram->vram_cache->repin_step(swaps, (uint32_t)hits, src) > 0) v41_device_routes_mark_dirty();
 }
 bool deepseek_v41_decode_rewind(StreamingEngine &e, int pos) {
   bool any = false;
