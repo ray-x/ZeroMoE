@@ -2379,15 +2379,17 @@ public:
     // not pinned, so a decode miss in layer L may replace layer L's coldest preloaded expert (eviction score
     // last use + hits * freq bonus) instead of only the shared dynamic pool. Requires every expert in DDR (full
     // residency), so an evicted pin costs an upload, not an SSD read.
-    static bool soft_pins() {
-        static const bool on = [] { const char *v = std::getenv("ZEROMOE_SOFT_PINS"); return v && v[0] == '1'; }();
+    // 1 = only device 0 (the x16 3090 on both hosts) keeps soft pins; 2 = every GPU (measured: half the uploads then
+    // went to the x8 second GPU, 0.84 vs 0.70 ms per miss and a 3 ms higher floor on host B).
+    static int soft_pins() {
+        static const int on = [] { const char *v = std::getenv("ZEROMOE_SOFT_PINS"); return v ? std::atoi(v) : 0; }();
         return on;
     }
     bool pin_expert(int layer, int expert_id) {
         GPU_TOPO_TIMED_LOCK(lock);
         for (auto& loc : expert_vram_cache) {
             if (loc.layer_idx == layer && loc.expert_id == expert_id && loc.device_ptr) {
-                if (soft_pins()) return true;  // resident, left evictable
+                if (soft_pins() == 2 || (soft_pins() == 1 && loc.gpu_id == 0)) return true;  // resident, left evictable
                 if (!loc.pinned) {
                     loc.pinned = true;
                     perf().n_pinned_resident.fetch_add(1, std::memory_order_relaxed);
