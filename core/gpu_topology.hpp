@@ -2375,10 +2375,19 @@ public:
     }
     uint64_t repin_swaps_total = 0;
 
+    // TEMPORARY A/B (ZEROMOE_SOFT_PINS=1): the startup pin set is preloaded into its per-layer compact region slots but
+    // not pinned, so a decode miss in layer L may replace layer L's coldest preloaded expert (eviction score
+    // last use + hits * freq bonus) instead of only the shared dynamic pool. Requires every expert in DDR (full
+    // residency), so an evicted pin costs an upload, not an SSD read.
+    static bool soft_pins() {
+        static const bool on = [] { const char *v = std::getenv("ZEROMOE_SOFT_PINS"); return v && v[0] == '1'; }();
+        return on;
+    }
     bool pin_expert(int layer, int expert_id) {
         GPU_TOPO_TIMED_LOCK(lock);
         for (auto& loc : expert_vram_cache) {
             if (loc.layer_idx == layer && loc.expert_id == expert_id && loc.device_ptr) {
+                if (soft_pins()) return true;  // resident, left evictable
                 if (!loc.pinned) {
                     loc.pinned = true;
                     perf().n_pinned_resident.fetch_add(1, std::memory_order_relaxed);
