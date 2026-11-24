@@ -1473,38 +1473,6 @@ if (moe_ggml_gpu_router() && qwen_prefill_gpu_router &&
             scratch.tok_topk_weights[s * topk + k] *= c.expert_weights_scale;
         }
 
-        // Offline route log (ZEROMOE_ROUTE_LOG=<path>): one line per
-        // (layer, token) with the final top-k ids, in call order, so cache
-        // and predictor studies can replay real routing. Off by default.
-        if (const char *route_log_path = zeromoe::graphcfg::env("ZEROMOE_ROUTE_LOG");
-            route_log_path && *route_log_path) {
-          static std::mutex route_log_mutex;
-          static FILE *route_log = std::fopen(route_log_path, "w");
-          if (route_log) {
-            std::lock_guard<std::mutex> lock(route_log_mutex);
-            std::fprintf(route_log, "L%d S%d s%d", layer_idx, S, s);
-            for (int k = 0; k < topk; ++k)
-              std::fprintf(route_log, " %d", scratch.tok_topk_ids[s * topk + k]);
-            std::fputc('\n', route_log);
-            std::fflush(route_log);
-          }
-        }
-        // Offline pilot study (ZEROMOE_ROUTER_IN_LOG=<path>): binary records
-        // {int32 layer, int32 S, int32 s, float32 x[D]} holding this layer's
-        // router input, so a pilot (layer N+1's router applied to layer N's
-        // hidden state) can be replayed offline. Off by default.
-        if (const char *in_log_path = zeromoe::graphcfg::env("ZEROMOE_ROUTER_IN_LOG");
-            in_log_path && *in_log_path) {
-          static std::mutex in_log_mutex;
-          static FILE *in_log = std::fopen(in_log_path, "wb");
-          if (in_log) {
-            std::lock_guard<std::mutex> lock(in_log_mutex);
-            const int32_t hdr[3] = {layer_idx, S, s};
-            std::fwrite(hdr, sizeof(int32_t), 3, in_log);
-            std::fwrite(scratch.normed.data() + (size_t)s * D, sizeof(float),
-                        (size_t)D, in_log);
-          }
-        }
         // DeepSeek V4.1 decode pilot (ZEROMOE_DSV41_PILOT_K=k, default off):
         // apply layer N+1's real norm + router to layer N's pre-FFN residual
         // and push prefetch hints for the top-k experts that are in neither

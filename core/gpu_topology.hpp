@@ -405,15 +405,10 @@ struct ExpertLocation {
         return last_used_clock + (uint64_t)hit_count * freq_bonus_ticks();
     }
     static constexpr uint64_t FREQ_BONUS_TICKS = 64;
-    // Opt-in: ZEROMOE_EVICT_FREQ_BONUS overrides the per-hit bonus (long sessions: 4096; shared by every model, so the
-    // default stays 64).
-    static uint64_t freq_bonus_ticks() {
-        static const uint64_t v = [] {
-            const char *e = std::getenv("ZEROMOE_EVICT_FREQ_BONUS");
-            return e && e[0] ? (uint64_t)std::strtoull(e, nullptr, 10) : FREQ_BONUS_TICKS;
-        }();
-        return v;
-    }
+    // Per-hit eviction bonus, from the config's expert_evict_freq_bonus (default FREQ_BONUS_TICKS; the DeepSeek
+    // two-host long-session recipe uses 4096). Set once at startup, before any cache traffic.
+    static inline uint64_t freq_bonus_ticks_value = FREQ_BONUS_TICKS;
+    static uint64_t freq_bonus_ticks() { return freq_bonus_ticks_value; }
 
     // 2026-08-26 (user-requested): a speculative pilot fill (pilot_
     // speculative_fill=true) that has NEVER yet been confirmed by a real
@@ -2320,11 +2315,11 @@ public:
     // hot-set preload from a usage-file profile (cross-conversation).
     // Deliberately does NOT bump hit_count/last_used_clock the way
     // find_expert does -- pinning is a policy action, not a real access.
-    // Opt-in (ZEROMOE_REPIN=1): gradual decode-time re-pinning. A hot expert in the shared dynamic pool
+    // Opt-in (config expert_repin = true): gradual decode-time re-pinning. A hot expert in the shared dynamic pool
     // (decayed hit_count >= min_hits) takes the slot of the coldest pinned expert of the same layer on the same GPU
     // when that pin's hit_count is under half of it: one device-to-device copy into the pinned region slot (readers
     // wait on the slot's upload_event like any async upload), identities swapped, the dynamic slot freed once the
-    // copy lands. The dropped pin keeps its DDR copy (ZEROMOE_REPIN keeps every expert in DDR). Call between passes.
+    // copy lands. The dropped pin keeps its DDR copy (expert_repin keeps every expert in DDR). Call between passes.
     // Cross-GPU: the coldest pin of the hot expert's layer may sit on another GPU (host_src given); that slot is filled from the expert's DDR copy (host_src) by an async upload on its own GPU's copy
     // stream, during the idle time between passes, and the dynamic slot is freed at once (nothing copies from it).
     struct HostSrc { const uint8_t *ptr = nullptr; size_t bytes = 0; bool pinned = false; };

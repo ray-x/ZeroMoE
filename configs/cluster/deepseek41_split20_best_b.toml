@@ -80,6 +80,13 @@ dspark_model_path = "/home/ray/models/Lucebox-DSpark-draft-Q2K-Q4K.dflash.sp.ggu
 cluster_layer_lo = 20
 cluster_layer_hi = 40
 
+# Gradual decode-time re-pinning (DDR keeps every expert of this host's range) and the long-session eviction bonus:
+# forced long-document plain decode 26.7 -> 28.9 tok/s (2026-11-24). Were ZEROMOE_REPIN*/ZEROMOE_EVICT_FREQ_BONUS.
+expert_repin = true
+expert_repin_swaps = 4
+expert_repin_min_hits = 2
+expert_evict_freq_bonus = 4096
+
 [[gpus]]
 device_id = 0
 name = "NVIDIA GeForce RTX 3090"

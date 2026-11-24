@@ -1320,6 +1320,16 @@ struct EngineConfig {
   // available VRAM slots, assigns each layer's remaining experts to DDR,
   // and fails startup if the combined placement cannot fit.
   bool require_full_moe_residency = false;
+  // Gradual decode-time re-pinning (DeepSeek V4.1 graph decode): after each pass, up to expert_repin_swaps hot
+  // dynamic experts with at least expert_repin_min_hits hits take the coldest pin of their layer (on either GPU).
+  // Keeps every expert in DDR, so the host needs room for the whole model's experts. Two-host long-document plain
+  // decode 26.7 -> 28.9 tok/s (2026-11-24).
+  bool expert_repin = false;
+  int expert_repin_swaps = 4;
+  int expert_repin_min_hits = 2;
+  // Per-hit bonus in the VRAM expert cache's eviction score (last_used_clock + hits * bonus); 64 = one hit is worth
+  // 64 accesses of recency. The DeepSeek two-host long-session recipe uses 4096.
+  int expert_evict_freq_bonus = 64;
   // Leave this many VRAM cache slots unfilled and evictable for graph-time
   // staging. Strict residency places the corresponding source experts in
   // DDR so a graph upload cannot evict the only resident copy.
@@ -2898,6 +2908,10 @@ inline bool EngineConfig::load(const std::string &path) {
   ram_preload_all_experts_explicit = doc.root.has("ram_preload_all_experts");
   require_full_moe_residency =
       doc.root.get_bool("require_full_moe_residency", require_full_moe_residency);
+  expert_repin = doc.root.get_bool("expert_repin", expert_repin);
+  expert_repin_swaps = (int)doc.root.get_int("expert_repin_swaps", expert_repin_swaps);
+  expert_repin_min_hits = (int)doc.root.get_int("expert_repin_min_hits", expert_repin_min_hits);
+  expert_evict_freq_bonus = (int)doc.root.get_int("expert_evict_freq_bonus", expert_evict_freq_bonus);
   full_moe_vram_dynamic_slots =
       (int)doc.root.get_int("full_moe_vram_dynamic_slots", full_moe_vram_dynamic_slots);
   full_moe_vram_dynamic_slots_explicit = doc.root.has("full_moe_vram_dynamic_slots");

@@ -2228,14 +2228,13 @@ bool deepseek_v41_verify_run(StreamingEngine &e, int lo, int hi, int pos, int S,
   return true;
 }
 
-// Opt-in gradual re-pinning (ZEROMOE_REPIN=1, ZEROMOE_REPIN_SWAPS default 2, ZEROMOE_REPIN_MIN_HITS default 4; best recipe
-// RPS=4 RPH=2): a few swaps after each decode/verify pass, while this host waits for the other one. A swap may target a
-// pin on the other GPU (async upload from the DDR copy): forced long-document decode 26.7 -> 28.9 tok/s.
+// Opt-in gradual re-pinning (config expert_repin = true, expert_repin_swaps 4, expert_repin_min_hits 2): a few swaps
+// after each decode/verify pass, while this host waits for the other one. A swap may target a pin on the other GPU
+// (async upload from the DDR copy): forced long-document decode 26.7 -> 28.9 tok/s.
 void v41_repin_after_pass() {
-  static const bool on = [] { const char *v = std::getenv("ZEROMOE_REPIN"); return v && v[0] == '1'; }();
-  if (!on || !runtime_ram || !runtime_ram->vram_cache) return;
-  static const int swaps = [] { const char *v = std::getenv("ZEROMOE_REPIN_SWAPS"); return v && v[0] ? std::atoi(v) : 2; }();
-  static const int hits = [] { const char *v = std::getenv("ZEROMOE_REPIN_MIN_HITS"); return v && v[0] ? std::atoi(v) : 4; }();
+  if (!runtime_engine || !runtime_engine->expert_repin || !runtime_ram || !runtime_ram->vram_cache) return;
+  const int swaps = runtime_engine->expert_repin_swaps;
+  const int hits = runtime_engine->expert_repin_min_hits;
   std::function<GpuTopology::HostSrc(int, int)> src;
   if (runtime_engine)
     src = [](int layer, int expert) {

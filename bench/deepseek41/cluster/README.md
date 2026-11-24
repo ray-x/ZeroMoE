@@ -26,9 +26,9 @@ two-host splits are 20/20 or ones that give host B more layers.
 
 ## Best recipes (commit 22b870a)
 
-Common: `B_GPUS=0,1 BOMP=passive EFB=4096 REPIN=1 RPS=4 RPH=2` (eviction frequency bonus 4,096 and gradual
-re-pinning, 4 swaps per pass, min 2 hits; opt-in environment options `ZEROMOE_EVICT_FREQ_BONUS` and `ZEROMOE_REPIN*`,
-shared with every model). A re-pin swap may replace a cold pin on the other GPU through an async upload from the DDR
+Common: `B_GPUS=0,1 BOMP=passive`. The best-recipe configs set the eviction frequency bonus 4,096 and gradual
+re-pinning, 4 swaps per pass, min 2 hits (config keys `expert_evict_freq_bonus`, `expert_repin`, `expert_repin_swaps`,
+`expert_repin_min_hits`). A re-pin swap may replace a cold pin on the other GPU through an async upload from the DDR
 copy between passes: forced long-document plain decode 26.7 -> 28.9 tok/s. Prefill needs no switches.
 
 Lossless pipelined DSpark decode (fastest; same tokens as plain decode):

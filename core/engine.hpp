@@ -486,6 +486,10 @@ public:
     int cluster_split_layer = 0;  // EngineConfig::cluster_split_layer (0 = unsplit decode graph)
     int cluster_layer_lo = 0;     // EngineConfig::cluster_layer_lo / _hi (hi 0 = whole model)
     int cluster_layer_hi = 0;
+    // EngineConfig::expert_repin / _swaps / _min_hits (decode-time re-pinning; DeepSeek V4.1 graph decode).
+    bool expert_repin = false;
+    int expert_repin_swaps = 4;
+    int expert_repin_min_hits = 2;
     bool capture_prefill_usage = false; // derived from prefill_pin_file and freeze_usage_stats
     int omp_max_threads = 0; // EngineConfig::omp_max_threads; set by -t/--threads
   bool ignore_eos = false; // continue generation past EOS/stop tokens

@@ -1602,9 +1602,8 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
             const bool aff = is_cpu_affinity_layer(layer);
             const int vram_count =
                 aff ? 0 : std::min(n, pin_start[layer] + global_lru_count[layer]);
-            // ZEROMOE_REPIN=1: re-pinning drops pins, so DDR keeps every expert.
-            const char *repin_ddr = std::getenv("ZEROMOE_REPIN");
-            const int ddr_count = (repin_ddr && repin_ddr[0] == '1') ? n : n - vram_count;
+            // expert_repin: re-pinning drops pins, so DDR keeps every expert.
+            const int ddr_count = config.expert_repin ? n : n - vram_count;
             const size_t slab_bytes = engine.compute_expert_slab_bytes(layer);
             if (slab_bytes == 0 ||
                 (size_t)ddr_count >
@@ -1662,8 +1661,7 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
         for (int layer : layers) {
           const int n = (int)by_layer[layer].size();
           const bool aff = is_cpu_affinity_layer(layer);
-          const char *repin_s0 = std::getenv("ZEROMOE_REPIN");  // ZEROMOE_REPIN=1: DDR holds every expert
-          const int s0 = (aff || (repin_s0 && repin_s0[0] == '1')) ? 0
+          const int s0 = (aff || config.expert_repin) ? 0  // expert_repin: DDR holds every expert
                                                                    : std::min(n, pin_start[layer] + global_lru_count[layer]);
           ram_start[layer] = s0;
           const int limit = config.require_full_moe_residency
@@ -2004,8 +2002,7 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
         // proven-safe pattern to every layer, unconditionally,
         // instead of only the cpu_affinity case.
         int ram_start_i = 0;
-        const char *repin_ri = std::getenv("ZEROMOE_REPIN");  // ZEROMOE_REPIN=1: DDR holds every expert
-        if (global_tiers && !cpu_affinity && !(repin_ri && repin_ri[0] == '1'))
+        if (global_tiers && !cpu_affinity && !config.expert_repin)  // expert_repin: DDR holds every expert
           ram_start_i = std::min(n, layer_max + layer_vram_lru_n);
         int ram_count = std::min(std::max(0, n - ram_start_i), ram_cap);
         for (int off = 0; off < ram_count;) {

@@ -2011,9 +2011,7 @@ bool v41_decode_gpu_router_ok(const FullGraph &g) {
              tun.cache_moe_cpu_cold_decode.value != 0)) &&
          c.gating_func == GatingFunc::SqrtSoftplus && c.hash_layer_count == 0 &&
          c.expert_group_count <= 1 && tun.pilot_k.value == 0 &&
-         tun.pilot_cold_k.value == 0 && !v41_native_f32() &&
-         !zeromoe::graphcfg::env("ZEROMOE_ROUTE_LOG") &&
-         !zeromoe::graphcfg::env("ZEROMOE_ROUTER_IN_LOG");
+         tun.pilot_cold_k.value == 0 && !v41_native_f32();
 }
 
 ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,

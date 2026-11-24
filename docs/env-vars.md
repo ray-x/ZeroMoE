@@ -147,8 +147,6 @@ These are model-specific. The model's own document (`docs/models/<model>.md`) is
 | `ZEROMOE_DECODE_LOGITS_DUMP` | Dump decode logits to this file. Diagnostic. |
 | `ZEROMOE_PROBE_DUMP` | Tool-local offline predictor study: writes per-layer post-attention residuals and router scores for `bench/next_layer_probe_fit.py`; it is not a runtime predictor setting. |
 | `ZEROMOE_DUMP_ACTIVATION_LAYER`, `ZEROMOE_DUMP_ACTIVATION_EXPERT`, `ZEROMOE_DUMP_ACTIVATION_OUT` | Tool-local real-activation capture for the optional CPU quantization check. Selects one layer/expert and writes its input as raw float32; the output path defaults to `/tmp/real_activation.bin`. |
-| `ZEROMOE_ROUTE_LOG` | Tool-local text capture of final routed expert IDs per layer and token; consumed by `bench/dsv41_pilot_replay.py`. |
-| `ZEROMOE_ROUTER_IN_LOG` | Tool-local binary router-input capture for offline DeepSeek V4.1 pilot replay; consumed by `bench/dsv41_pilot_replay.py`. |
 | `ZEROMOE_QWEN4EXP_DIAG_DUMP_DIR` | With `--verbosity 5`, write layer-0 Qwen CPU graph tensor snapshots into this directory. |
 | `--verbosity 5` | Emits Qwen layer-0 CPU graph diagnostics (`[QWEN4EXP-LAYER0-DIAG]`); the separate dump-directory variable controls binary snapshots. |
 | `ZEROMOE_WUV_INT8` | Attention value-projection int8 path (`1` enables). Diagnostic; read in `core/attention_layer.cpp`. |

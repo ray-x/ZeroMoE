@@ -20,7 +20,7 @@ Host A alone (RTX 3090 + RTX 5060 Ti), `3825913`, profiles `configs/bench/deepse
 
 Full-fit and provenance PASS on every run. Long decode is slow on one host because DDR holds 101 of the 132 GB of
 experts and long text keeps reading the rest from NVMe (the cluster holds each half entirely in DDR: 29.0 tok/s).
-Cross-GPU re-pin (`ZEROMOE_REPIN`) needs every expert in DDR and stops at startup on one host (132 GB + 5 GB headroom).
+Cross-GPU re-pin (config `expert_repin`) needs every expert in DDR and stops at startup on one host (132 GB + 5 GB headroom).
 
 Regression found and fixed (`3825913`): the mapped route payload (`192a5d3`) built its marker from two leaf tensors
 of the whole payload row. With the prefill CPU lane (the single-host decode profile) the row also holds the
@@ -51,7 +51,7 @@ only ever replaced by same-GPU re-pin. Pins tuned to this exact text (oracle) re
 | A/B (forced tokens) | decode tok/s | misses A / B | kept |
 |---|---:|---:|---|
 | baseline | 26.7 | 6.09 / 7.43 | |
-| re-pin may replace a pin on the other GPU (async upload from DDR between passes), 4 / 16 swaps | **28.9 / 29.0** | 4.26 / 5.54 | yes (part of ZEROMOE_REPIN) |
+| re-pin may replace a pin on the other GPU (async upload from DDR between passes), 4 / 16 swaps | **28.9 / 29.0** | 4.26 / 5.54 | yes (part of `expert_repin`) |
 | same, promote after 1 hit | 26.6 | 5.88 / 7.88 | no |
 | hottest pins on the second GPU (pin_core_gpu_top_n to device 1) + cross-GPU re-pin | 29.0 | 4.29 / 5.54 | no (removed) |
 | soft pins (pins evictable by their layer's misses), every GPU / with second-GPU penalty | 24.5 / 24.6 | 4.75 / 6.01 | no (removed): half the uploads went over the x8 second GPU (0.84 ms/miss, host B floor +3 ms) |
@@ -103,8 +103,8 @@ Host A RTX 3090 + RTX 5060 Ti (layers [0,20), DSpark draft on the 5060 Ti), host
 - Pipelined speculative decode (`ZEROMOE_DSPARK_PIPE=1`): host A computes its range for the draft's guess while host B
   computes the current token; a miss restores the Engram history and rewinds. Same tokens as plain decode. The draft
   chain (default, confidence gate 0.5) reuses the draft block's next slot instead of a new draft pass.
-- Long sessions: eviction frequency bonus 4,096 (`ZEROMOE_EVICT_FREQ_BONUS`, temporary toggle) stops host B's LRU
-  thrash; gradual re-pinning (`ZEROMOE_REPIN=1`, N=4 swaps/pass, min 2 hits, DDR keeps every expert) moves hot dynamic
+- Long sessions: eviction frequency bonus 4,096 (config `expert_evict_freq_bonus`) stops host B's LRU
+  thrash; gradual re-pinning (config `expert_repin = true`, N=4 swaps/pass, min 2 hits, DDR keeps every expert) moves hot dynamic
   experts into cold pins' slots. Long document plain 19.2 -> 27.0 tok/s.
 - CPU expert lane: one persistent worker thread (was a std::async thread per layer), the decode lane keeps the GPU
   router. CPU-only and CPU-first-use hybrid strategies stay slower than async uploads on PCIe 3.0 (best 25.2 vs 26.1).

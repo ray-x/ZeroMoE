@@ -275,6 +275,10 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
   engine.cluster_split_layer = config.cluster_split_layer;
   engine.cluster_layer_lo = config.cluster_layer_lo;
   engine.cluster_layer_hi = config.cluster_layer_hi;
+  engine.expert_repin = config.expert_repin;
+  engine.expert_repin_swaps = config.expert_repin_swaps;
+  engine.expert_repin_min_hits = config.expert_repin_min_hits;
+  ExpertLocation::freq_bonus_ticks_value = (uint64_t)std::max(0, config.expert_evict_freq_bonus);
   engine.capture_prefill_usage =
       !config.prefill_pin_file.empty() && !config.freeze_usage_stats;
   engine.ignore_eos = config.ignore_eos;
