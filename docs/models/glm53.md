@@ -33,7 +33,8 @@ Two hosts, split 40 (host A RTX 3090 + RTX 5060 Ti, 6-core W-2235; host B RTX 30
   45-66%. It moves 17-18% of routes to the 3090 and lowers the CPU share from ~39% to ~24%. It helps host A (110.5 ->
   ~105 ms) and costs host B (104.7 -> 114.5 ms), whose CPU is faster than the copy round trip. Copying unpinned experts
   through a CPU bounce buffer, or K=3, made both hosts slower (3.3-3.9 tok/s).
-- **Removed experiments** (code kept at tag `archive/glm53-two-host-full-2026-11-26`; all measured slower than plain
+- **Removed experiments** (all levers with numbers: `docs/experiments/glm53-two-host-levers.md`; code on branch
+  `experiment/glm53-two-host-levers`, tag `archive/glm53-two-host-full-2026-11-26`; all measured slower than plain
   decode and were dropped before the merge):
   - *Expert helper* (both hosts split each layer's cold experts over the 10 GbE link): 4.4-4.7 tok/s at a 0.5 usage
     share; the peer computes ~3 experts per request in 1.6-2.0 ms (0.8 ms/expert vs 0.37 ms in a bench) plus ~0.5 ms
