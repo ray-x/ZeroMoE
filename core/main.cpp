@@ -1,3 +1,5 @@
+#include <unistd.h>
+#include <cstring>
 #include <malloc.h>
 #include "active_layer_upload_workers.hpp"
 #include "async_prefetcher.hpp"
@@ -422,6 +424,20 @@ std::expected<void, std::string> run_engine(const EngineConfig &config) {
 }
 
 int main(int argc, char *argv[]) {
+  // Cluster nodes run one short CPU-lane pass per layer (~38 per token) with idle gaps between them; sleeping OpenMP
+  // threads pay a wake-up on every pass. Spin-waiting measured 206.4 -> 201.6 ms/token on two hosts (GLM-5.3, host B
+  // 101.3 -> 96.2 ms). libgomp reads the policy before main(), so a cluster node re-executes itself once with it set,
+  // unless the caller chose a policy.
+  {
+    bool cluster_node = false;
+    for (int i = 1; i < argc; ++i)
+      cluster_node = cluster_node || std::strcmp(argv[i], "--cluster-serve") == 0 ||
+                     std::strcmp(argv[i], "--cluster-connect") == 0;
+    if (cluster_node && !std::getenv("OMP_WAIT_POLICY")) {
+      ::setenv("OMP_WAIT_POLICY", "active", 1);
+      ::execv("/proc/self/exe", argv);  // returns only on failure: continue with the default policy
+    }
+  }
   // Expert slabs are 3-14 MB posix_memalign blocks that the RAM tier
   // allocates and frees constantly (prefill-window trim, slab regrow). With
   // glibc's default dynamic mmap threshold, the first free of such a block

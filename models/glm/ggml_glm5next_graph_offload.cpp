@@ -30,8 +30,10 @@ OffloadState *get_offload(const StreamingEngine &engine,
     return g_offload.get();
   const auto &c = engine.model_file.architecture_config;
   auto o = std::make_unique<OffloadState>();
-  o->first = offload_first_layer();
-  o->n_layers = c.n_layers - o->first;
+  // A cluster range node offloads only its own layers: [max(first, lo), hi).
+  const int range_hi = engine.cluster_layer_hi > 0 ? std::min(engine.cluster_layer_hi, c.n_layers) : c.n_layers;
+  o->first = std::max(offload_first_layer(), engine.cluster_layer_lo);
+  o->n_layers = range_hi - o->first;
   o->n_experts = c.n_experts;
   if (o->first < c.first_dense || o->n_layers <= 0 || o->n_experts <= 0) {
     LOG_ERROR("[GGML-GLM5NEXT-OFFLOAD] bad first layer %d\n", o->first);
@@ -42,6 +44,7 @@ OffloadState *get_offload(const StreamingEngine &engine,
   // shared provider.
   zeromoe::graph::OffloadProfile profile;
   profile.first_layer = o->first;
+  profile.last_layer = o->first + o->n_layers;
   profile.log_tag = "[GGML-GLM5NEXT-OFFLOAD]";
   // Every tunable below comes from the settings resolver (graph_settings.hpp); the env names are its aliases.
   const auto &st = zeromoe::graphsettings::active_settings().tun;
@@ -129,7 +132,7 @@ OffloadState *get_offload(const StreamingEngine &engine,
   }
   LOG_INFO("[GGML-GLM5NEXT-OFFLOAD] layers %d..%d, capacity %zu experts "
            "(%.1f GiB), pinned %.2f, store=%s\n",
-           o->first, c.n_layers - 1, o->store->capacity(), sc.ddr_gib,
+           o->first, o->first + o->n_layers - 1, o->store->capacity(), sc.ddr_gib,
            sc.pinned_fraction,
            sc.store_path.empty() ? "<none>" : sc.store_path.c_str());
   {
@@ -368,6 +371,7 @@ bool prefetch_prepare(FullGraph &g, OffloadState &o) {
   size_t cap[2][4][3] = {};
   int ordinal = 0;
   for (int l = o.first; l < c.n_layers; ++l) {
+    if ((*g.engine).cluster_layer_outside_range(l)) continue;  // the other cluster node's layer
     const PartialExpertLayer *pl = partial_layer(g, l);
     if (!pl || pl->cold.empty() || !offload_layer(l))
       continue;

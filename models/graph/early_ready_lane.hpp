@@ -159,6 +159,33 @@ struct EarlyReadyLane {
   int64_t gap_us = 0, gap_max_us = 0;
   std::vector<int64_t> gap_samples, wait_samples, cpu_samples;
   int64_t begin_us = 0, p1_us = 0, p2_us = 0, plain_us = 0; // lane breakdown: begin_load, phase-1 graph, phase-2 graph, unsplit graph
+  // Throughput-balanced GPU assist (set by the family's lane adopter): each ready cold expert goes to the path (CPU,
+  // assist 0, assist 1) that would finish its share soonest, using per-expert costs measured online and shared by all
+  // lanes of the process. Off: the fixed split below (device 0 takes half the ready experts, device 1 all but one).
+  bool balanced_assist = false;
+  static inline double balance_cost_us[3] = {700.0, 900.0, 900.0};  // CPU, assist 0, assist 1 (optimistic start)
+  static void balance_update(int path, double sample_us) {
+    balance_cost_us[path] += 0.05 * (sample_us - balance_cost_us[path]);
+  }
+  // Pilot-staged experts (family-provided): the family copied this layer's predicted cold experts into a device ring
+  // while the previous layer ran. `staged_take` waits for that copy and returns how many slots hold which experts
+  // (0 = none); the lane runs the ones the routes use on the ring's device, so they cost no copy.
+  std::function<int(int32_t *ids_out)> staged_take;
+  struct StagedRing {
+    ggml_backend_t be = nullptr;
+    ggml_context *ctx = nullptr;
+    ggml_backend_buffer_t buf = nullptr;
+    ggml_tensor *x = nullptr, *ids = nullptr, *w = nullptr, *out = nullptr;
+    ggml_cgraph *graph = nullptr;
+    int slots = 0;
+    std::vector<float> result;
+    ~StagedRing() {
+      if (buf) ggml_backend_buffer_free(buf);
+      if (ctx) ggml_free(ctx);
+    }
+  } staged;
+  uint64_t staged_routes_used = 0, staged_offered = 0;
+  int64_t staged_wait_us = 0;
 
   ~EarlyReadyLane() {
     if (device >= 0) cudaSetDevice(device);
@@ -425,6 +452,37 @@ struct EarlyReadyLane {
     assist.buf = ggml_backend_alloc_ctx_tensors(assist.ctx, assist.be);
     assist.result.assign(static_cast<size_t>(d) * k, 0.0f);
     return assist.buf != nullptr;
+  }
+
+  // Ring tensors alias `bufs[plane]` at their base, `slots` experts each with this layer's own expert stride.
+  bool prepare_staged(const moe_routed::ExpertWeights &w, ggml_backend_t be, ggml_backend_buffer_t bufs[3], int slots) {
+    if (!be || w.gate_up || !w.gate || !w.up || !w.down || slots <= 0) return false;
+    StagedRing &S = staged;
+    S.be = be;
+    S.slots = slots;
+    const size_t meta = 128 * ggml_tensor_overhead() + ggml_graph_overhead_custom(128, false);
+    S.ctx = ggml_init({meta, nullptr, true});
+    if (!S.ctx) return false;
+    ggml_tensor *src[3] = {w.gate, w.up, w.down};
+    ggml_tensor *ring[3];
+    for (int i = 0; i < 3; ++i) {
+      ring[i] = ggml_new_tensor_3d(S.ctx, src[i]->type, src[i]->ne[0], src[i]->ne[1], slots);
+      if (!ring[i] || ring[i]->nb[2] != src[i]->nb[2] || ggml_nbytes(ring[i]) > ggml_backend_buffer_get_size(bufs[i]) ||
+          ggml_backend_tensor_alloc(bufs[i], ring[i], ggml_backend_buffer_get_base(bufs[i])) != GGML_STATUS_SUCCESS)
+        return false;
+    }
+    moe_routed::ExpertWeights rw;
+    rw.gate = ring[0]; rw.up = ring[1]; rw.down = ring[2];
+    S.x = ggml_new_tensor_3d(S.ctx, GGML_TYPE_F32, d, 1, 1);
+    S.ids = ggml_new_tensor_2d(S.ctx, GGML_TYPE_I32, k, 1);
+    S.w = ggml_new_tensor_3d(S.ctx, GGML_TYPE_F32, 1, k, 1);
+    const moe_routed::FfnNodes ffn = moe_routed::expert_ffn(S.ctx, rw, S.x, S.ids, swiglu_clamp, swiglu_clamp_fused);
+    S.out = ggml_mul(S.ctx, ffn.down, S.w);
+    S.graph = ggml_new_graph_custom(S.ctx, 128, false);
+    ggml_build_forward_expand(S.graph, S.out);
+    S.buf = ggml_backend_alloc_ctx_tensors(S.ctx, S.be);
+    S.result.assign(static_cast<size_t>(d) * k, 0.0f);
+    return S.buf != nullptr;
   }
 
   bool prepare_gpu_output(ggml_backend_t backend, ggml_context *outer_ctx) {
@@ -763,10 +821,50 @@ struct EarlyReadyLane {
       residency_ready = true;
       GGML_ASSERT(strategy_ready());
     }
+    // Pilot-staged experts: routes whose cold, resident expert already sits in the staged ring run there (no copy).
+    int32_t staged_slot[64];
+    bool staged_launched = false;
+    if (n_tok == 1 && staged.graph && staged_take && n_owned > 0) {
+      int32_t sids[8];
+      const int64_t s0 = ggml_time_us();
+      const int ns = std::min(staged_take(sids), std::min(staged.slots, 8));
+      staged_wait_us += ggml_time_us() - s0;
+      staged_offered += ns > 0 ? static_cast<uint64_t>(ns) : 0;
+      float slot_w[64];
+      int used = 0;
+      for (int i = 0; i < k; ++i) {
+        staged_slot[i] = -1;
+        slot_w[i] = 0.0f;
+        const int32_t e = ids[i];
+        if (cpu_mask[e] == 0.0f) continue;
+        bool pend = false;
+        for (int32_t p : pending) pend = pend || p == e;
+        if (pend) continue;
+        for (int j = 0; j < ns; ++j)
+          if (sids[j] == e) { staged_slot[i] = j; slot_w[i] = weights[i] * original_mask[e]; break; }
+        if (staged_slot[i] >= 0) ++used;
+      }
+      if (used > 0) {
+        ggml_backend_tensor_set_async(staged.be, staged.x, input, 0, static_cast<size_t>(d) * sizeof(float));
+        ggml_backend_tensor_set_async(staged.be, staged.ids, staged_slot, 0, k * sizeof(int32_t));
+        ggml_backend_tensor_set_async(staged.be, staged.w, slot_w, 0, k * sizeof(float));
+        GGML_ASSERT(ggml_backend_graph_compute_async(staged.be, staged.graph) == GGML_STATUS_SUCCESS);
+        staged_launched = true;
+        staged_routes_used += static_cast<uint64_t>(used);
+        for (int i = 0; i < k; ++i)
+          if (staged_slot[i] >= 0) { cpu_remap[ids[i]] = -1; cpu_mask[ids[i]] = 0.0f; }
+        // The CPU graph and the assist rings below must not take them.
+        int w2 = 0;
+        for (int j = 0; j < n_owned; ++j)
+          if (cpu_mask[owned[j]] != 0.0f) owned[w2++] = owned[j];
+        n_owned = w2;
+      }
+    }
     // GPU assist: hand some of the experts that are ready now to the assist backend(s). Device 0 takes up to
     // min(slots, ready/2); a second device (own ring and link) takes more, as long as one expert stays on the CPU.
     int32_t assisted[2][8];
     int n_assisted[2] = {0, 0};
+    int64_t assist_launch_us[2] = {0, 0}, cpu_graph_us = 0;
     if (n_tok == 1 && expert_planes && n_owned > 1 && (assists[0].graph || assists[1].graph)) {
       const auto is_pending = [&](int32_t e) {
         for (int32_t p : pending) if (p == e) return true;
@@ -776,6 +874,30 @@ struct EarlyReadyLane {
       for (int j = 0; j < n_owned; ++j) n_ready += !is_pending(owned[j]);
       int cursor = n_owned - 1;
       int taken = 0;
+      if (balanced_assist) {
+        // Greedy makespan: pending (still loading) and unpinned experts stay on the CPU.
+        int load[3] = {n_owned - n_ready, 0, 0};
+        for (; cursor >= 0; --cursor) {
+          if (is_pending(owned[cursor])) continue;
+          int best = 0;
+          double best_t = (load[0] + 1) * balance_cost_us[0];
+          for (int a = 0; a < 2; ++a) {
+            Assist &A = assists[a];
+            if (!A.graph || n_assisted[a] >= std::min(A.slots, 8)) continue;
+            const double t_a = (load[a + 1] + 1) * balance_cost_us[a + 1];
+            if (t_a < best_t) { best_t = t_a; best = a + 1; }
+          }
+          const void *planes[3];
+          if (best == 0 || !expert_planes(owned[cursor], planes)) { ++load[0]; continue; }
+          Assist &A = assists[best - 1];
+          for (int pl = 0; pl < 3; ++pl)
+            ggml_backend_tensor_set_async(A.be, A.ring[pl], planes[pl],
+                                          static_cast<size_t>(n_assisted[best - 1]) * A.plane[pl], A.plane[pl]);
+          assisted[best - 1][n_assisted[best - 1]++] = owned[cursor];
+          ++load[best];
+        }
+        cursor = -1;  // the fixed split below has nothing left to take
+      }
       for (int a = 0; a < 2; ++a) {
         Assist &A = assists[a];
         if (!A.graph) continue;
@@ -810,6 +932,7 @@ struct EarlyReadyLane {
           ggml_backend_tensor_set_async(A.be, A.ids, slot_ids, 0, k * sizeof(int32_t));
           ggml_backend_tensor_set_async(A.be, A.w, slot_w, 0, k * sizeof(float));
           GGML_ASSERT(ggml_backend_graph_compute_async(A.be, A.graph) == GGML_STATUS_SUCCESS);
+          assist_launch_us[a] = ggml_time_us();
           // The CPU graphs below must not compute these experts.
           for (int j = 0; j < n_assisted[a]; ++j) {
             cpu_remap[assisted[a][j]] = -1;
@@ -836,6 +959,7 @@ struct EarlyReadyLane {
       const int64_t g1 = ggml_time_us();
       GGML_ASSERT(ggml_backend_graph_compute(cpu, graph) == GGML_STATUS_SUCCESS);
       p1_us += ggml_time_us() - g1;
+      cpu_graph_us += ggml_time_us() - g1;
       phase1_output.assign(static_cast<float *>(output->data),
                            static_cast<float *>(output->data) + static_cast<size_t>(d) * n_rows);
       const int64_t wait0 = ggml_time_us();
@@ -855,6 +979,7 @@ struct EarlyReadyLane {
       const int64_t g2 = ggml_time_us();
       GGML_ASSERT(ggml_backend_graph_compute(cpu, graph) == GGML_STATUS_SUCCESS);
       p2_us += ggml_time_us() - g2;
+      cpu_graph_us += ggml_time_us() - g2;
       float *out = static_cast<float *>(output->data);
       for (size_t i = 0; i < phase1_output.size(); ++i) out[i] += phase1_output[i];
       for (int j = 0; j < n_owned; ++j) {
@@ -866,6 +991,7 @@ struct EarlyReadyLane {
       const int64_t g0 = ggml_time_us();
       GGML_ASSERT(ggml_backend_graph_compute(cpu, graph) == GGML_STATUS_SUCCESS);
       plain_us += ggml_time_us() - g0;
+      cpu_graph_us += ggml_time_us() - g0;
     }
     {
       int total_assisted = 0;
@@ -875,7 +1001,15 @@ struct EarlyReadyLane {
         const int64_t a0 = ggml_time_us();
         ggml_backend_synchronize(A.be);
         ggml_backend_tensor_get(A.out, A.result.data(), 0, A.result.size() * sizeof(float));
-        assist_stall_us += ggml_time_us() - a0;
+        const int64_t a1 = ggml_time_us();
+        assist_stall_us += a1 - a0;
+        if (balanced_assist) {
+          // Busy at the sync: the launch-to-done time is the path's real cost. Idle: it finished earlier, so the
+          // elapsed time is only an upper bound.
+          const double elapsed = (double)(a1 - assist_launch_us[a]);
+          const double est = balance_cost_us[a + 1] * n_assisted[a];
+          balance_update(a + 1, (a1 - a0 > 50 ? elapsed : std::min(est, elapsed)) / n_assisted[a]);
+        }
         float *out = static_cast<float *>(output->data);
         for (int i = 0; i < k; ++i)
           for (int j = 0; j < n_assisted[a]; ++j)
@@ -888,10 +1022,27 @@ struct EarlyReadyLane {
         }
         total_assisted += n_assisted[a];
       }
+      const int cpu_experts = n_owned - total_assisted;
+      if (balanced_assist && cpu_experts > 0 && cpu_graph_us > 0)
+        balance_update(0, (double)cpu_graph_us / cpu_experts);
       if (total_assisted > 0) {
         ++assist_runs;
         assist_experts += static_cast<uint64_t>(total_assisted);
       }
+    }
+    if (staged_launched) {
+      const int64_t a0 = ggml_time_us();
+      ggml_backend_synchronize(staged.be);
+      ggml_backend_tensor_get(staged.out, staged.result.data(), 0, staged.result.size() * sizeof(float));
+      assist_stall_us += ggml_time_us() - a0;
+      float *out = static_cast<float *>(output->data);
+      for (int i = 0; i < k; ++i)
+        if (staged_slot[i] >= 0) {
+          std::memcpy(out + static_cast<size_t>(i) * d, staged.result.data() + static_cast<size_t>(i) * d,
+                      static_cast<size_t>(d) * sizeof(float));
+          cpu_remap[ids[i]] = original_remap[ids[i]];
+          cpu_mask[ids[i]] = original_mask[ids[i]];
+        }
     }
     const int64_t done = ggml_time_us();
     for (size_t i = 0; i < static_cast<size_t>(d) * n_rows; ++i)

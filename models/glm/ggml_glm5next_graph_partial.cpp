@@ -4,7 +4,12 @@
 // Split out of the former single-file ggml_glm5next_graph.cpp; shared
 // declarations live in ggml_glm5next_graph_impl.hpp.
 
+#include <chrono>
+#include <cstring>
+#include <fcntl.h>
 #include <future>
+#include <numeric>
+#include <unistd.h>
 #include "graph_config.hpp"
 #include "graph_settings_global.hpp"
 #include "ggml_glm5next_graph_impl.hpp"
@@ -53,6 +58,7 @@ static bool configure_ling_vram_reference_experts(FullGraph &g) {
   for (const auto &h : aliased.holds())
     g.vram_expert_holds.push_back({h.layer, h.expert, h.device_ptr});
   for (int layer = c.first_dense; layer < c.n_layers; ++layer) {
+    if ((*g.engine).cluster_layer_outside_range(layer)) continue;  // the other cluster node's layer
     PartialExpertLayer &p = g.partial_experts[(size_t)layer];
     const zeromoe::graph::AliasedLayerPlacement &src = *aliased.layer(layer);
     p.hot = src.primary.experts;
@@ -92,6 +98,279 @@ static bool configure_ling_vram_reference_experts(FullGraph &g) {
   return true;
 }
 
+// ---- CoreEngine hot set -------------------------------------------------------------------------------------------
+// Without resident cache slots on the CoreEngine GPU (GLM's legacy pin preload does not run under the graph), the
+// graph owns one buffer per layer there and fills it at boot with the hottest experts, in the cache-slot layout
+// [gate | up | down] the VRAM-reference branch reads. The plan is made once and kept, so the boot, prompt and decode
+// graphs see the same layout.
+namespace {
+struct CoreHotLayer {
+  ggml_backend_buffer_t buf = nullptr;
+  uint8_t *base = nullptr;
+  size_t stride = 0;
+  std::vector<int> experts;
+  bool filled = false;
+};
+std::vector<CoreHotLayer> g_core_hot;
+bool g_core_hot_planned = false;
+double g_gpu1_hot_resolved_gib = -1.0;
+constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+
+size_t device_free_bytes(int device) {
+  int prev = 0;
+  size_t free_b = 0, total_b = 0;
+  if (cudaGetDevice(&prev) != cudaSuccess || cudaSetDevice(device) != cudaSuccess)
+    return 0;
+  if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess)
+    free_b = 0;
+  cudaSetDevice(prev);
+  return free_b;
+}
+
+int tensor_layer(const std::string &name) {
+  if (name.rfind("blk.", 0) != 0)
+    return -1;
+  return std::atoi(name.c_str() + 4);
+}
+
+// Bytes of the non-expert weights this node uploads to the CoreEngine GPU (its layers, and the LM head if it owns it).
+size_t core_dense_bytes(const FullGraph &g) {
+  const StreamingEngine &e = *g.engine;
+  const int n_layers = e.model_file.architecture_config.n_layers;
+  const bool owns_head = e.cluster_layer_hi <= 0 || e.cluster_layer_hi >= n_layers;
+  size_t total = 0;
+  for (const auto &[name, t] : e.resident_layers) {
+    if (!t.host_ptr || name.find("_exps") != std::string::npos || name.rfind("token_embd", 0) == 0)
+      continue;
+    const int layer = tensor_layer(name);
+    if (layer >= 0 ? e.cluster_layer_outside_range(layer) : (name.rfind("output", 0) == 0 && !owns_head))
+      continue;
+    total += (size_t)t.meta.size_bytes;
+  }
+  return total;
+}
+
+// Explicit value wins (0 disables). Auto: free VRAM - dense weights - the workspace: 2.25 GiB for decode, the graph
+// allocator's floor and the runtime, plus the batched prefill graph of one chunk (measured 1.65 GiB flat from 38 to 61
+// prompt tokens on a 5060 Ti, plus ~0.85 MiB per token).
+double core_hot_budget_gib(const FullGraph &g) {
+  const auto &r = zeromoe::graphsettings::active_settings().tun.core_hot_gib;
+  if (r.value >= 0.0)
+    return r.value;
+  const long set_chunk = zeromoe::graphsettings::active_settings().tun.prefill_chunk.value;
+  const int chunk = set_chunk > 0 ? (int)set_chunk : glm5next_default_prefill_chunk();
+  const double workspace_gib = 2.25 + 1.75 + 0.85 * chunk / 1024.0;
+  const double free_gib = (double)device_free_bytes(g.device) / kGiB;
+  const double dense_gib = (double)core_dense_bytes(g) / kGiB;
+  const double gib = std::max(0.0, free_gib - dense_gib - workspace_gib);
+  LOG_INFO("[GGML-GLM5NEXT-CORE-HOT] auto budget %.2f GiB on device %d (free %.2f GiB - dense %.2f GiB - %.2f GiB "
+           "workspace for decode and a %d-token prefill chunk)\n", gib, g.device, free_gib, dense_gib, workspace_gib,
+           chunk);
+  return gib;
+}
+
+// Row-compatible slot stride: a multiple of every plane's row size, at most 1/8 over the raw expert record.
+size_t core_slot_stride(const StreamingEngine &e, int layer, size_t plane_bytes[3]) {
+  const size_t n_experts = (size_t)e.model_file.architecture_config.n_experts;
+  size_t lcm_rows = 256, raw = 0;
+  int i = 0;
+  for (const char *stem : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"}) {
+    const GGUFTensor *m = model_tensor(e, "blk." + std::to_string(layer) + "." + stem);
+    if (!m || m->shape.size() != 3 || n_experts == 0 || m->size_bytes % n_experts != 0)
+      return 0;
+    plane_bytes[i++] = (size_t)m->size_bytes / n_experts;
+    raw += (size_t)m->size_bytes / n_experts;
+    lcm_rows = std::lcm(lcm_rows, (size_t)ggml_row_size((ggml_type)m->type, (int64_t)m->shape[0]));
+  }
+  if (plane_bytes[0] % 2 != 0 || (plane_bytes[0] + plane_bytes[1]) % 2 != 0)
+    return 0;
+  const size_t stride = (raw + lcm_rows - 1) / lcm_rows * lcm_rows;
+  return stride <= raw + raw / 8 ? stride : 0;
+}
+
+void plan_core_hot(FullGraph &g) {
+  if (g_core_hot_planned)
+    return;
+  g_core_hot_planned = true;
+  const auto &c = g.engine->model_file.architecture_config;
+  g_core_hot.assign((size_t)std::max(0, c.n_layers), {});
+  auto *backend = static_cast<ggml_backend_t>(ggml_shared_backend(g.device));
+  const double gib = core_hot_budget_gib(g);
+  if (!backend || gib <= 0.0)
+    return;
+  std::vector<size_t> stride((size_t)c.n_layers, 0);
+  for (int l = c.first_dense; l < c.n_layers; ++l) {
+    size_t planes[3] = {};
+    if (!g.engine->cluster_layer_outside_range(l))
+      stride[(size_t)l] = core_slot_stride(*g.engine, l, planes);
+  }
+  auto [entries, max_count] = StreamingEngine::load_usage(
+      zeromoe::graphsettings::active_settings().tun.offload_usage_file.value);
+  (void)max_count;
+  std::vector<StreamingEngine::UsageEntry> cand;
+  for (const auto &e : entries)
+    if (e.layer >= c.first_dense && e.layer < c.n_layers && e.expert >= 0 && e.expert < c.n_experts &&
+        e.count > 0 && stride[(size_t)e.layer] > 0)
+      cand.push_back(e);
+  std::sort(cand.begin(), cand.end(), [](const auto &a, const auto &b) {
+    if (a.count != b.count) return a.count > b.count;
+    if (a.layer != b.layer) return a.layer < b.layer;
+    return a.expert < b.expert;
+  });
+  const size_t budget = (size_t)(gib * kGiB);
+  size_t used = 0;
+  std::vector<std::vector<uint8_t>> taken((size_t)c.n_layers, std::vector<uint8_t>((size_t)c.n_experts, 0));
+  for (const auto &e : cand) {
+    const size_t s = stride[(size_t)e.layer];
+    if (taken[(size_t)e.layer][(size_t)e.expert] || used + s > budget)
+      continue;
+    taken[(size_t)e.layer][(size_t)e.expert] = 1;
+    g_core_hot[(size_t)e.layer].experts.push_back(e.expert);
+    used += s;
+  }
+  size_t experts = 0, bytes = 0;
+  for (int l = c.first_dense; l < c.n_layers; ++l) {
+    CoreHotLayer &h = g_core_hot[(size_t)l];
+    if (h.experts.empty())
+      continue;
+    std::sort(h.experts.begin(), h.experts.end());
+    h.stride = stride[(size_t)l];
+    h.buf = ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(backend),
+                                           h.experts.size() * h.stride);
+    if (!h.buf) {
+      LOG_WARN("[GGML-GLM5NEXT-CORE-HOT] allocation failed at layer %d; later layers keep their experts cold\n", l);
+      for (int r = l; r < c.n_layers; ++r)
+        g_core_hot[(size_t)r].experts.clear();
+      break;
+    }
+    ggml_backend_buffer_set_usage(h.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    h.base = static_cast<uint8_t *>(ggml_backend_buffer_get_base(h.buf));
+    experts += h.experts.size();
+    bytes += h.experts.size() * h.stride;
+  }
+  LOG_INFO("[GGML-GLM5NEXT-CORE-HOT] %zu experts (%.2f GiB) on CoreEngine device %d\n", experts,
+           (double)bytes / kGiB, g.device);
+}
+
+// Upload the planned experts (DDR pool copy when seeded there, else the model file, 16 reads in flight).
+bool fill_core_hot(FullGraph &g) {
+  const auto t0 = std::chrono::steady_clock::now();
+  size_t layers = 0, bytes = 0;
+  OffloadState *off = g_offload.get();
+  for (size_t l = 0; l < g_core_hot.size(); ++l) {
+    CoreHotLayer &h = g_core_hot[l];
+    if (h.experts.empty() || h.filled)
+      continue;
+    const int layer = (int)l;
+    size_t planes[3] = {};
+    if (core_slot_stride(*g.engine, layer, planes) != h.stride)
+      return false;
+    const GGUFTensor *meta[3] = {};
+    int i = 0;
+    for (const char *stem : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"})
+      meta[i++] = model_tensor(*g.engine, "blk." + std::to_string(layer) + "." + stem);
+    ggml_init_params ip = {};
+    ip.mem_size = ggml_tensor_overhead() * 2;
+    ip.no_alloc = true;
+    ggml_context *ctx = ggml_init(ip);
+    if (!ctx)
+      return false;
+    ggml_tensor *t = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, (int64_t)(h.experts.size() * h.stride));
+    if (!t || ggml_backend_tensor_alloc(h.buf, t, h.base) != GGML_STATUS_SUCCESS) {
+      ggml_free(ctx);
+      return false;
+    }
+    constexpr size_t kBatch = 16;
+    std::vector<std::vector<char>> stage(kBatch, std::vector<char>(h.stride, 0));
+    bool ok = true;
+    for (size_t b0 = 0; b0 < h.experts.size() && ok; b0 += kBatch) {
+      const size_t n = std::min(kBatch, h.experts.size() - b0);
+      std::vector<std::future<bool>> reads;
+      for (size_t j = 0; j < n; ++j)
+        reads.push_back(std::async(std::launch::async, [&, j] {
+          const int e = h.experts[b0 + j];
+          size_t at = 0;
+          for (int pl = 0; pl < 3; ++pl) {
+            if (off && off->arena && layer >= off->first && off->arena->plane_bytes(layer, pl) == planes[pl] &&
+                off->residency->ready({layer, e})) {
+              std::memcpy(stage[j].data() + at, off->arena->ptr(layer, e, pl), planes[pl]);
+            } else {
+              const int fd = g.engine->model_file.fd_for_tensor(*meta[pl]);
+              const off_t pos = (off_t)(meta[pl]->offset + (uint64_t)e * planes[pl]);
+              if (::pread(fd, stage[j].data() + at, planes[pl], pos) != (ssize_t)planes[pl])
+                return false;
+              ::posix_fadvise(fd, pos, (off_t)planes[pl], POSIX_FADV_DONTNEED);
+            }
+            at += planes[pl];
+          }
+          return true;
+        }));
+      for (size_t j = 0; j < n; ++j)
+        ok = reads[j].get() && ok;
+      if (!ok) {
+        LOG_ERROR("[GGML-GLM5NEXT-CORE-HOT] short read in layer %d\n", layer);
+        break;
+      }
+      for (size_t j = 0; j < n; ++j)
+        ggml_backend_tensor_set(t, stage[j].data(), (b0 + j) * h.stride, h.stride);
+    }
+    ggml_free(ctx);
+    if (!ok)
+      return false;
+    h.filled = true;
+    ++layers;
+    bytes += h.experts.size() * h.stride;
+  }
+  if (layers)
+    LOG_INFO("[GGML-GLM5NEXT-CORE-HOT] preloaded %zu layers (%.2f GiB) to device %d at boot in %.1f s\n", layers,
+             (double)bytes / kGiB, g.device,
+             std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+  return true;
+}
+} // namespace
+
+bool core_hot_pending() {
+  return std::any_of(g_core_hot.begin(), g_core_hot.end(),
+                     [](const CoreHotLayer &h) { return !h.experts.empty() && !h.filled; });
+}
+
+void free_core_hot() {
+  for (CoreHotLayer &h : g_core_hot)
+    if (h.buf)
+      ggml_backend_buffer_free(h.buf);
+  g_core_hot.clear();
+  g_core_hot_planned = false;
+  g_gpu1_hot_resolved_gib = -1.0;
+}
+
+bool glm_gpu1_hot_requested() {
+  const auto &r = zeromoe::graphsettings::active_settings().tun.gpu1_hot_gib;
+  return r.value != 0.0 || r.src == zeromoe::graphsettings::Source::Default;
+}
+
+// Explicit positive value wins; unset or auto: the second GPU's free VRAM at the first plan - 1 GiB (assist ring,
+// graph allocator floor) - the second GPU's workspace in a batched prefill chunk, resolved once.
+double glm_gpu1_hot_gib(const FullGraph &g) {
+  const auto &r = zeromoe::graphsettings::active_settings().tun.gpu1_hot_gib;
+  if (r.value > 0.0)
+    return r.value;
+  if (!glm_gpu1_hot_requested())
+    return 0.0;
+  if (g_gpu1_hot_resolved_gib < 0.0) {
+    const int dev = second_gpu_device(g.device);
+    const double free_gib = (double)device_free_bytes(dev) / kGiB;
+    const long set_chunk = zeromoe::graphsettings::active_settings().tun.prefill_chunk.value;
+    const int chunk = set_chunk > 0 ? (int)set_chunk : glm5next_default_prefill_chunk();
+    // A chunk of >= 64 tokens runs the second GPU's hot branch in prefill: ~2.6-2.7 GB of workspace there, flat
+    // from 128 to 256 tokens (measured on a 3090).
+    const double reserve_gib = 1.0 + (chunk >= 64 ? 2.75 : 0.0);
+    g_gpu1_hot_resolved_gib = std::max(0.0, free_gib - reserve_gib);
+    LOG_INFO("[GGML-GLM5NEXT-GPU1-HOT] auto budget %.2f GiB on device %d (free %.2f GiB - %.2f GiB for the assist "
+             "ring and a %d-token prefill chunk)\n", g_gpu1_hot_resolved_gib, dev, free_gib, reserve_gib, chunk);
+  }
+  return g_gpu1_hot_resolved_gib;
+}
+
 bool configure_vram_reference_experts(FullGraph &g) {
   if (!g.engine)
     return false;
@@ -114,7 +393,13 @@ bool configure_vram_reference_experts(FullGraph &g) {
   size_t aliased_bytes = 0;
   size_t hot_records = 0;
   std::lock_guard<std::recursive_mutex> lock(g.topology->cache_mutex);
+  const bool cache_slots_on_core = std::any_of(
+      g.topology->expert_vram_cache.begin(), g.topology->expert_vram_cache.end(),
+      [&](const ExpertLocation &loc) { return loc.gpu_id == g.device && loc.upload_ready && loc.device_ptr; });
+  if (!cache_slots_on_core)
+    plan_core_hot(g);
   for (int layer = c.first_dense; layer < c.n_layers; ++layer) {
+    if ((*g.engine).cluster_layer_outside_range(layer)) continue;  // the other cluster node's layer
     const size_t raw_stride = g.engine->compute_expert_slab_bytes(layer);
     if (raw_stride == 0)
       continue;
@@ -211,6 +496,20 @@ bool configure_vram_reference_experts(FullGraph &g) {
       aliased_bytes += stride;
     }
 
+    if (!cache_slots_on_core && p.hot.empty() && (size_t)layer < g_core_hot.size() &&
+        !g_core_hot[(size_t)layer].experts.empty()) {
+      const CoreHotLayer &h = g_core_hot[(size_t)layer];
+      p.vram_layer_base = h.base;
+      p.vram_layer_slots = h.experts.size();
+      p.vram_slot_stride = h.stride;
+      for (size_t slot = 0; slot < h.experts.size(); ++slot) {
+        p.vram_slot_by_expert[(size_t)h.experts[slot]] = (int32_t)slot;
+        p.hot.push_back(h.experts[slot]);
+      }
+      hot_records += h.experts.size();
+      aliased_bytes += h.experts.size() * h.stride;
+    }
+
     if (Logger::instance().would_log(LogLevel::DEBUG) && layer < 8) {
       size_t n_pool = 0, n_ready = 0, n_ptr = 0, n_size = 0, n_gpu = 0;
       for (const ExpertLocation &l2 : g.topology->expert_vram_cache) {
@@ -303,6 +602,7 @@ bool configure_partial_experts_base(FullGraph &g) {
   // model has the same per-expert footprint.
   std::vector<size_t> record_bytes((size_t)std::max(0, c.n_layers), 0);
   for (int l = c.first_dense; l < c.n_layers; ++l) {
+    if ((*g.engine).cluster_layer_outside_range(l)) continue;  // the other cluster node's layer
     PackedGateUpMeta packed;
     const GGUFTensor *down = model_tensor(
         *g.engine, "blk." + std::to_string(l) + ".ffn_down_exps.weight");
@@ -342,6 +642,7 @@ bool configure_partial_experts_base(FullGraph &g) {
   // execution order better than consuming the whole budget in a few layers.
   for (size_t rank = 0; rank < max_rank; ++rank) {
     for (int l = c.first_dense; l < c.n_layers; ++l) {
+      if ((*g.engine).cluster_layer_outside_range(l)) continue;  // the other cluster node's layer
       if (rank >= by_layer[(size_t)l].size() || record_bytes[(size_t)l] == 0)
         continue;
       const size_t bytes = record_bytes[(size_t)l];
@@ -364,6 +665,7 @@ bool configure_partial_experts_base(FullGraph &g) {
 
   size_t cold_bytes = 0;
   for (int l = c.first_dense; l < c.n_layers; ++l) {
+    if ((*g.engine).cluster_layer_outside_range(l)) continue;  // the other cluster node's layer
     PartialExpertLayer &p = g.partial_experts[(size_t)l];
     if (!p.hot.empty()) {
       std::sort(p.hot.begin(), p.hot.end());
@@ -423,7 +725,7 @@ bool configure_partial_experts(FullGraph &g) {
   if (g.engine->family_ops.family != ModelFamily::BailingMoE3 &&
       g.partial_expert_residency &&
       ggml_shared_backend(second_gpu_device(g.device))) {
-    const double gh = zeromoe::graphsettings::active_settings().tun.gpu1_hot_gib.value;
+    const double gh = glm_gpu1_hot_gib(g);
     if (gh > 0.0)
       assign_gpu1_hot(g, gh);
   }
@@ -453,6 +755,8 @@ bool prepare_partial_hot(FullGraph &g, ggml_context *ctx, int layer) {
   if (p->hot_down || p->hot_gate_up || p->hot_gate)
     return true;
   if (g.vram_reference_experts) {
+    if (!fill_core_hot(g))  // no-op once the boot preload filled every layer
+      return false;
     p->hot_gate = make_vram_ref_weight(g, ctx, layer,
                                        "ffn_gate_exps.weight");
     p->hot_up = make_vram_ref_weight(g, ctx, layer,
@@ -654,6 +958,10 @@ bool prepare_partial_hot1(FullGraph &g, ggml_context *ctx, int layer) {
 bool preload_partial_hot1(FullGraph &g) {
   if (!g.partial_expert_residency)
     return true;
+  if (!fill_core_hot(g)) {
+    LOG_ERROR("[GGML-GLM5NEXT-CORE-HOT] boot preload failed\n");
+    return false;
+  }
   if (g.vram_reference_experts && g.engine &&
       g.engine->family_ops.family == ModelFamily::BailingMoE3)
     return true;
@@ -701,6 +1009,7 @@ void assign_gpu1_hot(FullGraph &g, double gib) {
   std::vector<std::vector<uint8_t>> is_cold((size_t)c.n_layers);
   std::vector<size_t> bytes((size_t)c.n_layers, 0);
   for (int l = c.first_dense; l < c.n_layers; ++l) {
+    if ((*g.engine).cluster_layer_outside_range(l)) continue;  // the other cluster node's layer
     PartialExpertLayer &p = g.partial_experts[(size_t)l];
     is_cold[(size_t)l].assign((size_t)c.n_experts, 0);
     for (int e : p.cold)
@@ -719,7 +1028,8 @@ void assign_gpu1_hot(FullGraph &g, double gib) {
   std::vector<StreamingEngine::UsageEntry> cand;
   for (const auto &e : entries)
     if (e.layer >= std::max(c.first_dense, gpu1_min_layer) && e.layer < c.n_layers && e.expert >= 0 &&
-        e.expert < c.n_experts && e.count > 0 && is_cold[(size_t)e.layer][(size_t)e.expert])
+        e.expert < c.n_experts && e.count > 0 && !g.engine->cluster_layer_outside_range(e.layer) &&
+        is_cold[(size_t)e.layer][(size_t)e.expert])
       cand.push_back(e);
   std::sort(cand.begin(), cand.end(), [](const auto &a, const auto &b) {
     if (a.count != b.count)
@@ -740,6 +1050,7 @@ void assign_gpu1_hot(FullGraph &g, double gib) {
     is_cold[(size_t)e.layer][(size_t)e.expert] = 0;
   }
   for (int l = c.first_dense; l < c.n_layers; ++l) {
+    if ((*g.engine).cluster_layer_outside_range(l)) continue;  // the other cluster node's layer
     PartialExpertLayer &p = g.partial_experts[(size_t)l];
     if (p.hot1.empty())
       continue;
@@ -1293,6 +1604,7 @@ void update_partial_routes(FullGraph &g, int pos_base, double compute_ms) {
   if (tap.tokens > 0 && tap.tokens % 100 == 0 && !tap.path.empty()) {
     std::string line;
     for (int l = c.first_dense; l < c.n_layers; ++l) {
+      if ((*g.engine).cluster_layer_outside_range(l)) continue;  // the other cluster node's layer
       const PartialExpertLayer &p = g.partial_experts[(size_t)l];
       if (!p.hot.empty() && !p.cold.empty() && p.route_count) {
         char b[64];
@@ -1329,6 +1641,7 @@ void update_partial_routes(FullGraph &g, int pos_base, double compute_ms) {
       } else {
         size_t active_layers = 0;
         for (int layer = c.first_dense; layer < c.n_layers; ++layer) {
+          if ((*g.engine).cluster_layer_outside_range(layer)) continue;  // the other cluster node's layer
           const PartialExpertLayer &p = g.partial_experts[(size_t)layer];
           active_layers += !p.hot.empty() && !p.cold.empty();
         }
@@ -1375,6 +1688,7 @@ void update_partial_routes(FullGraph &g, int pos_base, double compute_ms) {
         // Why nothing gets promoted: tally the per-layer gates once in a while.
         int no_hot = 0, no_cold = 0, bad_vec = 0, no_cand = 0, ok = 0;
         for (int layer = c.first_dense; layer < c.n_layers; ++layer) {
+          if ((*g.engine).cluster_layer_outside_range(layer)) continue;  // the other cluster node's layer
           const PartialExpertLayer &p = g.partial_experts[(size_t)layer];
           if (p.hot.empty()) { ++no_hot; continue; }
           if (p.cold.empty()) { ++no_cold; continue; }
@@ -1487,6 +1801,7 @@ void update_partial_routes(FullGraph &g, int pos_base, double compute_ms) {
     uint64_t routes = 0;
     uint64_t hot_routes = 0;
     for (int layer = c.first_dense; layer < c.n_layers; ++layer) {
+      if ((*g.engine).cluster_layer_outside_range(layer)) continue;  // the other cluster node's layer
       const PartialExpertLayer &p = g.partial_experts[(size_t)layer];
       routes += p.route_count;
       hot_routes += p.hot_route_count;
@@ -1638,5 +1953,9 @@ ggml_tensor *graph_ram_weight(FullGraph &g, ggml_context *ctx, int layer,
 }
 
 } // namespace glm5next_graph
+
+// Prompt tokens per batched prefill graph when graph_prefill_chunk is unset (the cluster master chunks by it, and the
+// CoreEngine hot set leaves room for it).
+int glm5next_default_prefill_chunk() { return 63; }  // < 64: the second GPU needs no prefill workspace (0 MiB at 61 tokens, 2.3-2.6 GB from 64)
 
 #endif // ZEROMOE_USE_GGML_CUDA

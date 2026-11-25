@@ -62,6 +62,11 @@ void stage_worker_main(StageRuntime *st) {
           st->skipped_not_resident.fetch_add(1, std::memory_order_relaxed);
           continue;
         }
+        // For the CPU lane, only page-locked slots: a bounce memcpy would take the cores the lane computes on.
+        if (st->device != -1 && st->be != nullptr && early_ready_wanted(true) && !o->is_pinned(job.layer, id)) {
+          st->skipped_not_resident.fetch_add(1, std::memory_order_relaxed);
+          continue;
+        }
         chosen[staged] = id;
         staged_ids[staged++] = id;
       }
@@ -121,14 +126,32 @@ StageRuntime *get_stage_impl(FullGraph &g) {
     for (int l = o->first; l < o->first + o->n_layers; ++l)
       st->plane_bytes[k] = std::max<uint64_t>(st->plane_bytes[k], o->arena->plane_bytes(l, k));
   }
-  if (cudaStreamCreateWithFlags(&st->stream, cudaStreamNonBlocking) != cudaSuccess)
+  // With the CPU lane the lane computes the staged experts itself, on the second GPU (its x16 link copies ~2x faster than
+  // the trunk GPU's x8 here); the in-graph ring branch of the lane-less path needs the trunk GPU.
+  st->device = g.device;
+  st->be = g.cuda;
+  if (early_ready_wanted(true) && pilot_copy_on()) {
+    if (auto *be2 = static_cast<ggml_backend_t>(ggml_shared_backend(second_gpu_device(g.device)))) {
+      st->device = second_gpu_device(g.device);
+      st->be = be2;
+    }
+  }
+  int prev_dev = 0;
+  cudaGetDevice(&prev_dev);
+  cudaSetDevice(st->device);
+  const bool stream_ok = cudaStreamCreateWithFlags(&st->stream, cudaStreamNonBlocking) == cudaSuccess;
+  cudaSetDevice(prev_dev);
+  if (!stream_ok)
     return nullptr;
   for (int s = 0; s < StageRuntime::kSets; ++s) {
-    if (cudaEventCreateWithFlags(&st->done[s], cudaEventDisableTiming) != cudaSuccess)
+    cudaSetDevice(st->device);
+    const bool ev_ok = cudaEventCreateWithFlags(&st->done[s], cudaEventDisableTiming) == cudaSuccess;
+    cudaSetDevice(prev_dev);
+    if (!ev_ok)
       return nullptr;
     for (int k = 0; k < 3; ++k) {
       const size_t bytes = (size_t)K * st->plane_bytes[k];
-      st->dev_buf[s][k] = ggml_backend_alloc_buffer(g.cuda, bytes + 4096);
+      st->dev_buf[s][k] = ggml_backend_alloc_buffer(st->be, bytes + 4096);
       if (!st->dev_buf[s][k]) {
         LOG_WARN("[GGML-GLM5NEXT-STAGE] VRAM ring allocation failed (%zu bytes); pilot staging disabled\n", bytes);
         return nullptr;
@@ -144,7 +167,7 @@ StageRuntime *get_stage_impl(FullGraph &g) {
   st->worker = std::thread(stage_worker_main, st.get());
   for (int h = 0; h < StageRuntime::kCopyHelpers; ++h)
     st->helpers.emplace_back([p = st.get()] { p->helper_main(); });
-  LOG_INFO("[GGML-GLM5NEXT-STAGE] ring ready: K=%d, %d sets, expert planes %llu/%llu/%llu bytes\n", K, StageRuntime::kSets,
+  LOG_INFO("[GGML-GLM5NEXT-STAGE] ring ready on device %d: K=%d, %d sets, expert planes %llu/%llu/%llu bytes\n", st->device, K, StageRuntime::kSets,
            (unsigned long long)st->plane_bytes[0], (unsigned long long)st->plane_bytes[1], (unsigned long long)st->plane_bytes[2]);
   g_stage = std::move(st);
   return g_stage.get();
@@ -313,8 +336,9 @@ void stage_miss_cb(ggml_tensor *dst, const ggml_tensor *a, const ggml_tensor *b,
 
 bool stage_layer_active(const FullGraph &g, int layer) {
   const auto &c = g.engine->model_file.architecture_config;
+  // A cluster range node never stages a layer the other node owns (its weights are not loaded here).
   return g.decode_mode && g.S == 1 && pilot_stage_k() > 0 && offload_layer(layer) && layer < c.n_layers &&
-         layer - 1 >= c.first_dense;
+         layer - 1 >= c.first_dense && !g.engine->cluster_layer_outside_range(layer);
 }
 
 // 0 for cold experts, -1e9 for experts that live in VRAM (hot, GPU1 hot): the pilot only ranks what the CPU would otherwise compute.
@@ -482,8 +506,9 @@ static void stage_post_cb(ggml_tensor *dst, const ggml_tensor *a, const ggml_ten
                       (unsigned long long)st->rank_n[j].load());
         pr += buf;
       }
-    LOG_INFO("[GGML-GLM5NEXT-STAGE] lane post: jobs=%llu prefetch_loads=%llu prefetch=%.1f ms\n[GGML-GLM5NEXT-STAGE] %s\n",
-             (unsigned long long)st->jobs.load(), (unsigned long long)st->prefetch_loads.load(), st->prefetch_us.load() / 1000.0, pr.c_str());
+    LOG_INFO("[GGML-GLM5NEXT-STAGE] lane post: jobs=%llu copied=%llu late=%llu prefetch_loads=%llu prefetch=%.1f ms\n[GGML-GLM5NEXT-STAGE] %s\n",
+             (unsigned long long)st->jobs.load(), (unsigned long long)st->copied.load(), (unsigned long long)st->late.load(),
+             (unsigned long long)st->prefetch_loads.load(), st->prefetch_us.load() / 1000.0, pr.c_str());
   }
 }
 

@@ -3269,8 +3269,14 @@ inline bool EngineConfig::validate() {
     return false;
   }
 
-  // Assign roles
+  // Assign roles: the first GPU with role "dense" or "dense+moe" is the CoreEngine (dense weights, KV, LM head).
+  // Without one, GpuTopology::assign_roles() picks the core by its capacity/performance heuristic.
   dense_gpu_idx = -1;
+  for (size_t i = 0; i < gpus.size(); ++i)
+    if (gpus[i].role == "dense" || gpus[i].role == "dense+moe") {
+      dense_gpu_idx = (int)i;
+      break;
+    }
   if (dense_model_path.empty())
     dense_model_path = model_path;
   for (auto &gc : gpus) {

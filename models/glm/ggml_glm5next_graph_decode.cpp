@@ -120,6 +120,7 @@ bool glm5next_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
       g_graph->indexer_key_length == g->indexer_key_length &&
       g_graph->indexer_kpool == g->indexer_kpool) {
     for (int l = 0; l < g->n_layers; ++l) {
+      if ((engine).cluster_layer_outside_range(l)) continue;  // the other cluster node's layer
       if (!hybrid_is_kda_layer(c, l) && glm5next_indexer_owner(*g, l))
         ++expected_indexer_owners;
     }
@@ -222,6 +223,9 @@ bool glm5next_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
     return decline_decode_graph();
   }
   const auto phase_options = zeromoe::graph::phase_cache_options();
+  if (phase_options.bytes && (g->native_moe_cache || !g_offload || !g_offload->store))
+    LOG_WARN("[PHASE-CACHE] decode extension skipped: %s\n",
+             g->native_moe_cache ? "native MoE cache" : "no DDR expert store on this node");
   if (phase_options.bytes && !g->native_moe_cache && g_offload && g_offload->store) {
     if (!g_phase_cache) g_phase_cache = std::make_unique<zeromoe::graph::PhaseExpertCache>();
     const auto &st = zeromoe::graphsettings::active_settings();
@@ -532,6 +536,8 @@ bool glm5next_full_graph_decode_run(StreamingEngine &engine,
     return false;
   }
   ggml_backend_sched_synchronize(g.sched);
+  // Decode route statistics: the graph_route_tap usage file (and the dynamic cache's per-slot recency).
+  update_partial_routes(g, pos_base, 0.0);
   if (!dump_full_graph_boundary_taps(g)) {
     release_graph_vram_experts(g);
     return false;
@@ -539,7 +545,44 @@ bool glm5next_full_graph_decode_run(StreamingEngine &engine,
   release_graph_vram_experts(g);
   if (!g.early_ready.empty()) {
     static int lane_tokens = 0;
+    // Decode-only placement: the lane's residency adapter sees only cold routes, so VRAM hits are the remainder of
+    // topk x this node's MoE layers. Counted from the second decode token (the first carries the prompt's routes).
+    static uint64_t base_cold = 0, base_assist = 0, base_staged = 0;
+    const auto staged_total = [&g] {
+      uint64_t s = 0;
+      for (auto &entry : g.early_ready) s += entry.second->staged_routes_used;
+      return s;
+    };
+    const auto lane_totals = [&g](uint64_t *cold, uint64_t *assist) {
+      *cold = 0;
+      *assist = 0;
+      if (OffloadState *o = g_offload.get())
+        *cold = o->store->counters().routes.load();
+      for (auto &entry : g.early_ready)
+        *assist += entry.second->assist_experts;
+    };
+    if (lane_tokens == 0) {
+      lane_totals(&base_cold, &base_assist);
+      base_staged = staged_total();
+    }
     if (++lane_tokens % 16 == 0) {
+      {
+        const auto &c = g.engine->model_file.architecture_config;
+        int moe_layers = 0;
+        for (int l = c.first_dense; l < c.n_layers; ++l)
+          moe_layers += !g.engine->cluster_layer_outside_range(l);
+        uint64_t cold = 0, assist = 0;
+        lane_totals(&cold, &assist);
+        const double tok = (double)(lane_tokens - 1);
+        const double routed = (double)c.topk * moe_layers;
+        const double cold_t = (double)(cold - base_cold) / tok, assist_t = (double)(assist - base_assist) / tok;
+        const double staged_t = (double)(staged_total() - base_staged) / tok;
+        if (routed > 0)
+          LOG_INFO("[GLM5NEXT-PLACEMENT] decode per token: %.0f routed experts (%d x %d layers); VRAM-resident %.1f%%, "
+                   "prefetched to GPU %.1f%%, GPU assist from DDR %.1f%%, CPU lane from DDR %.1f%%\n",
+                   routed, c.topk, moe_layers, 100.0 * (1.0 - cold_t / routed), 100.0 * staged_t / routed,
+                   100.0 * assist_t / routed, 100.0 * (cold_t - assist_t - staged_t) / routed);
+      }
       uint64_t calls = 0, split = 0, a_runs = 0, a_experts = 0;
       int64_t wait = 0, compute = 0, stall = 0, a_stall = 0, b_us = 0, p1 = 0, p2 = 0, pl = 0;
       for (auto &entry : g.early_ready) {
@@ -561,8 +604,11 @@ bool glm5next_full_graph_decode_run(StreamingEngine &engine,
         load_us = ct.load_us.load();
       }
       if (a_runs)
-        LOG_INFO("[GLM5NEXT-LANE] gpu assist: %llu layer-runs, %llu experts, tail wait %.1fms/token\n",
-                 (unsigned long long)a_runs, (unsigned long long)a_experts, a_stall / 1000.0 / lane_tokens);
+        LOG_INFO("[GLM5NEXT-LANE] gpu assist: %llu layer-runs, %llu experts, tail wait %.1fms/token; per-expert cost "
+                 "CPU %.0f us, assist0 %.0f us, assist1 %.0f us\n",
+                 (unsigned long long)a_runs, (unsigned long long)a_experts, a_stall / 1000.0 / lane_tokens,
+                 EarlyReadyLane::balance_cost_us[0], EarlyReadyLane::balance_cost_us[1],
+                 EarlyReadyLane::balance_cost_us[2]);
       LOG_INFO("[GLM5NEXT-LANE] breakdown ms/token: begin_load=%.1f phase1_graph=%.1f phase2_graph=%.1f unsplit_graph=%.1f assist_wait=%.1f\n",
                b_us / 1000.0 / lane_tokens, p1 / 1000.0 / lane_tokens, p2 / 1000.0 / lane_tokens, pl / 1000.0 / lane_tokens,
                a_stall / 1000.0 / lane_tokens);

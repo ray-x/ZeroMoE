@@ -191,6 +191,10 @@ ggml_tensor *hot1_weight(FullGraph &g, ggml_context *ctx, int layer, const char 
 bool prepare_partial_hot1(FullGraph &g, ggml_context *ctx, int layer);
 void assign_gpu1_hot(FullGraph &g, double gib);
 bool preload_partial_hot1(FullGraph &g);
+void free_core_hot();
+bool core_hot_pending();
+bool glm_gpu1_hot_requested();
+double glm_gpu1_hot_gib(const FullGraph &g);
 ggml_tensor *partial_map(FullGraph &g, ggml_context *ctx, int layer, bool hot, bool mask);
 bool upload_partial_maps(FullGraph &g, PartialExpertLayer &p);
 bool ensure_dynamic_upload_worker(FullGraph &g);
@@ -293,6 +297,10 @@ struct StageResult {
 
 struct StageRuntime {
   int K = 0;
+  // Device of the ring: the trunk GPU, or the second GPU when the CPU lane consumes the ring (its own faster link).
+  int device = -1;
+  ggml_backend_t be = nullptr;
+  std::atomic<uint64_t> late{0};  // lane took no staged experts because the copy was still running
   static constexpr int kSets = 2;
   uint64_t plane_bytes[3] = {};
   ggml_backend_buffer_t dev_buf[kSets][3] = {};

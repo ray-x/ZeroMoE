@@ -22,6 +22,8 @@
 #include "dspark_draft.hpp"
 #include "ggml.h"
 #include "ggml_deepseek_v41_graph.hpp"
+#include "ggml_glm5next_graph.hpp"
+#include "graph_settings_global.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -95,13 +97,46 @@ std::string model_inventory_id(const StreamingEngine &e) {
       for (auto n : t.shape) add(std::to_string(n));
     }
   };
-  add(arch_name(e)); file(e.model_file);
+  add(arch_name(e));
+  if (arch_name(e) == "glm-dsa") {
+    // A GLM-DSA range node may hold only its own layers' shards (plus the LM head), so the two nodes' tensor sets
+    // differ by design. Identify the model by the architecture's hyperparameters and the LM head tensors instead.
+    const GGUFFile &f = e.model_file;
+    const std::string pre = arch_name(e) + ".";
+    auto keys = [&](const auto &m, auto fmt) {
+      std::vector<std::string> ks;
+      for (const auto &[k, v] : m) if (k.rfind(pre, 0) == 0) ks.push_back(k);
+      std::sort(ks.begin(), ks.end());
+      for (const auto &k : ks) { add(k); add(fmt(m.at(k))); }
+    };
+    keys(f.kv_uint, [](uint64_t v) { return std::to_string(v); });
+    keys(f.kv_int, [](int64_t v) { return std::to_string(v); });
+    keys(f.kv_float, [](float v) { return std::to_string(v); });
+    keys(f.kv_string, [](const std::string &v) { return v; });
+    for (const char *name : {"output.weight", "output_norm.weight"}) {
+      const auto it = f.tensors.find(name);
+      add(name);
+      if (it == f.tensors.end()) continue;
+      add(std::to_string(static_cast<unsigned>(it->second.type)));
+      add(std::to_string(it->second.size_bytes));
+      for (auto n : it->second.shape) add(std::to_string(n));
+    }
+  } else {
+    file(e.model_file);
+  }
   if (e.has_engram_model) file(e.engram_model_file);
   std::ostringstream out; out << "inventory-v1-" << std::hex << h;
   return out.str();
 }
 
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+
+// Prompt tokens per cluster prefill step for GLM: graph_prefill_chunk when set, else the GLM default (both nodes size
+// their CoreEngine hot set to leave room for this chunk's prefill workspace).
+int glm_cluster_prefill_chunk(const StreamingEngine &) {
+  const long v = zeromoe::graphsettings::active_settings().tun.prefill_chunk.value;
+  return v > 0 ? static_cast<int>(v) : glm5next_default_prefill_chunk();
+}
 
 bool read_token_file(const std::string &path, std::vector<int> &out, std::string &err) {
   std::ifstream in(path);
@@ -136,10 +171,13 @@ class LambdaHandler final : public WorkerHandler {
 
 std::expected<void, std::string> EngineRunner::run_net_worker() {
   const auto &c = engine.model_file.architecture_config;
-  const int D = c.hidden, HC = c.hc_mult, V = c.vocab, NL = c.n_layers;
+  const int D = c.hidden, V = c.vocab, NL = c.n_layers;
   const int lo = config.cluster_layer_lo, hi = config.cluster_layer_hi > 0 ? config.cluster_layer_hi : NL;
   const bool dsv41 = arch_name(engine) == "deepseek41";
-  if (HC <= 1) return std::unexpected("net worker: needs a hyper-connection model (qwen4exp)");
+  // GLM-DSA has a plain residual: the boundary is the [D, S] hidden state, with no HC streams or carry.
+  const bool plain = arch_name(engine) == "glm-dsa";
+  const int HC = plain ? 1 : c.hc_mult;
+  if (HC <= 1 && !plain) return std::unexpected("net worker: needs a hyper-connection model (qwen4exp) or glm-dsa");
   if (lo <= 0 || hi != NL) return std::unexpected("net worker: the worker owns the tail range [K, N) with K > 0");
   std::string host, err;
   std::uint16_t port = 0;
@@ -356,9 +394,9 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
       engine.hc_pending_pre_mix.resize(expected_carry / sizeof(float));
       std::memcpy(engine.hc_pending_pre_mix.data(), sv.carry, sv.carry_bytes);
     }
-    std::memcpy(engine.hc_stream_data(), sv.boundary, sv.boundary_bytes);
     std::vector<int> ids(sv.token_ids.begin(), sv.token_ids.end());
     std::vector<float> hidden(static_cast<size_t>(S) * D, 0.0f);
+    std::memcpy(plain ? hidden.data() : engine.hc_stream_data(), sv.boundary, sv.boundary_bytes);
     engine.qwen4exp_full_graph_logits_target = logits.data();
     engine.qwen4exp_full_graph_logits_target_size = V;
     engine.qwen4exp_full_graph_logits_ready = false;
@@ -370,7 +408,7 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
     engine.full_graph_output_ready = false;
     engine.qwen4exp_full_graph_output_ready = false;
     if (!engine.qwen4exp_full_graph_failure.empty()) { e = "graph failed: " + engine.qwen4exp_full_graph_failure; return StepOutcome::Failed; }
-    if (!engine.qwen4exp_full_graph_logits_ready && dsv41 && is_prefill &&
+    if (!engine.qwen4exp_full_graph_logits_ready && (dsv41 || plain) && is_prefill &&
         engine.cluster_layer_hi == NL) {
       std::vector<float> normed(static_cast<size_t>(D));
       const float *last = hidden.data() + static_cast<size_t>(S - 1) * D;
@@ -466,11 +504,13 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
 
 std::expected<void, std::string> EngineRunner::run_net_master() {
   const auto &c = engine.model_file.architecture_config;
-  const int D = c.hidden, HC = c.hc_mult, NL = c.n_layers;
+  const int D = c.hidden, NL = c.n_layers;
   const int lo = config.cluster_layer_lo, hi = config.cluster_layer_hi > 0 ? config.cluster_layer_hi : NL;
   const int live = config.cluster_live_steps;
   const bool dsv41 = arch_name(engine) == "deepseek41";
-  if (HC <= 1) return std::unexpected("net master: needs a hyper-connection model (qwen4exp)");
+  const bool plain = arch_name(engine) == "glm-dsa";  // plain residual: the boundary is the hidden state
+  const int HC = plain ? 1 : c.hc_mult;
+  if (HC <= 1 && !plain) return std::unexpected("net master: needs a hyper-connection model (qwen4exp) or glm-dsa");
   if (lo != 0 || hi >= NL) return std::unexpected("net master: the master owns the head range [0, K) with K < N");
   if (live <= 0) return std::unexpected("net master: --cluster-live-steps N is required");
   std::vector<int> prompt;
@@ -539,7 +579,7 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
   auto step = [&](bool is_prefill, const int *ids, int S, int pos) -> std::expected<int, std::string> {
     std::vector<float> hidden(static_cast<size_t>(S) * D, 0.0f);
     for (int s = 0; s < S; ++s) embed_token(engine, ids[s], D, hidden.data() + static_cast<size_t>(s) * D);
-    hc_expand_embedding(engine, hidden.data(), S, D);
+    if (!plain) hc_expand_embedding(engine, hidden.data(), S, D);
     const auto t_fwd = Clock::now();
     layers_forward_gguf(engine, ram_mgr, prefetcher, hidden.data(), S, pos, ids);
     const double compute_ms = ms_since(t_fwd);
@@ -547,7 +587,8 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
     engine.qwen4exp_full_graph_output_ready = false;
     if (!engine.qwen4exp_full_graph_failure.empty()) return std::unexpected("graph failed: " + engine.qwen4exp_full_graph_failure);
     const size_t bytes = static_cast<size_t>(S) * HC * D * sizeof(float);
-    if (engine.hc_stream_elems() * sizeof(float) < bytes) return std::unexpected("no boundary streams were produced");
+    if (!plain && engine.hc_stream_elems() * sizeof(float) < bytes) return std::unexpected("no boundary streams were produced");
+    const float *boundary = plain ? hidden.data() : engine.hc_stream_data();
     std::vector<std::int32_t> tok(ids, ids + S);
     ResultPayload out;
     std::string why;
@@ -567,7 +608,7 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
       }
     }
     const Status st = ms.step(is_prefill, tok.data(), static_cast<std::uint32_t>(S),
-                              engine.hc_stream_data(), bytes, carry, carry_bytes, out, &why);
+                              boundary, bytes, carry, carry_bytes, out, &why);
     const double rtt_ms = ms_since(t_rtt);
     if (st != Status::Ok) return std::unexpected(std::string("step: ") + status_name(st) + " " + why);
     if (out.ids.empty()) return std::unexpected("empty result");
@@ -592,7 +633,15 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
   const int n = static_cast<int>(prompt.size());
   // DeepSeek now builds the same batched prefill graph on each layer range.
   // One boundary transfer carries all prompt rows and per-token HC gates.
-  auto first = step(true, prompt.data(), n, 0);
+  // GLM (plain residual): the prompt goes in chunks of at most prefill_chunk_tokens(), so the prefill graph's VRAM
+  // workspace is bounded no matter how long the prompt is (each range continues its prefill at the chunk's position).
+  const int chunk = plain ? glm_cluster_prefill_chunk(engine) : n;
+  std::expected<int, std::string> first = std::unexpected(std::string("empty prompt"));
+  for (int off = 0; off < n; off += chunk) {
+    const int len = std::min(chunk, n - off);
+    first = step(true, prompt.data() + off, len, off);
+    if (!first) return std::unexpected("net master: prefill: " + first.error());
+  }
   if (!first) return std::unexpected("net master: prefill: " + first.error());
   generated.push_back(*first);
   if (const char *th_env = std::getenv("ZEROMOE_DSPARK_THRESHOLD"); th_env && th_env[0] && dsv41) {

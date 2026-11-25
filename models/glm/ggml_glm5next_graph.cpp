@@ -81,8 +81,11 @@ bool glm5next_full_graph_bootstrap(StreamingEngine &engine) {
                                ? &candidate.partial_experts
                                : nullptr))
     return false;
-  if (!preload_partial_hot1(candidate))
+  if (!preload_partial_hot1(candidate)) {
+    if (core_hot_pending())
+      return false;  // the CoreEngine hot branch would read an unfilled buffer
     LOG_WARN("[GGML-GLM5NEXT-GPU1-HOT] boot preload failed; hot experts will upload at the first decode build\n");
+  }
 
   if (g_glm5next_source &&
       source_configuration_matches(*g_glm5next_source, candidate)) {
@@ -127,6 +130,7 @@ void glm5next_full_graph_shutdown() {
     ggml_backend_buffer_free(kv.second);
   g_hot1_buffers.clear();
   g_glm5next_source.reset();
+  free_core_hot();
   // All graph borrowers are gone; release the shared dense weights last.
   g_glm5next_dense_owner.reset();
   g_glm5next_decode_disabled_engine = nullptr;

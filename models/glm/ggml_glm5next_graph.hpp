@@ -42,6 +42,8 @@ bool glm5next_full_graph_run(StreamingEngine &engine, float *hidden_states,
 
 // The batch size (tokens) the last declined prefill build worked out would fit in memory; 0 = none.
 int glm5next_full_graph_suggested_batch();
+// Prompt tokens per batched prefill graph when graph_prefill_chunk is unset.
+int glm5next_default_prefill_chunk();
 
 // Build once at the first decode position (seeding from the host prefill
 // state), then reuse the same graph and device KDA/DSA state for consecutive

@@ -40,6 +40,9 @@ namespace zeromoe::graph {
 
 struct OffloadProfile {
   int first_layer = 0;
+  // One past the last offloaded layer; <= 0 means the model's last layer. A cluster range node stores only its own
+  // layers.
+  int last_layer = 0;
   // Model shards that back the store (required). A directory means "every .gguf
   // in it"; a "-00001-of-0000N" first shard expands to the whole set.
   std::string model_path;
@@ -120,7 +123,8 @@ inline bool make_store_config(const StreamingEngine &engine,
                               zeromoe::offload::ExpertStoreConfig *out,
                               std::string *err) {
   const auto &c = engine.model_file.architecture_config;
-  const int n_layers = c.n_layers - profile.first_layer;
+  const int n_layers = (profile.last_layer > 0 ? std::min(profile.last_layer, c.n_layers) : c.n_layers) -
+                       profile.first_layer;
   const auto fail = [&](const std::string &why) {
     if (err) *err = why;
     return false;
@@ -135,7 +139,7 @@ inline bool make_store_config(const StreamingEngine &engine,
   sc.n_layers = n_layers;
   sc.n_experts = c.n_experts;
   sc.log_tag = profile.log_tag;
-  for (int l = profile.first_layer; l < c.n_layers; ++l) {
+  for (int l = profile.first_layer; l < profile.first_layer + n_layers; ++l) {
     std::array<uint64_t, 3> pb{};
     int k = 0;
     for (const char *stem : {"ffn_gate_exps.weight", "ffn_up_exps.weight",

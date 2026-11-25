@@ -660,6 +660,7 @@ size_t expert_source_bytes(const StreamingEngine &engine,
   const auto &c = engine.model_file.architecture_config;
   size_t total = 0;
   for (int l = c.first_dense; l < c.n_layers; ++l) {
+    if ((engine).cluster_layer_outside_range(l)) continue;  // the other cluster node's layer
     if (l < c.first_dense + device_expert_layers)
       continue;
     if (offload_layer(l) || engine.graph_ram_layer_ready(l))
@@ -699,6 +700,7 @@ size_t expert_source_bytes(const FullGraph &g) {
   const auto &c = g.engine->model_file.architecture_config;
   size_t total = 0;
   for (int l = c.first_dense; l < c.n_layers; ++l) {
+    if ((*g.engine).cluster_layer_outside_range(l)) continue;  // the other cluster node's layer
     if (l < c.first_dense + g.device_expert_layers || offload_layer(l) ||
         g.engine->graph_ram_layer_ready(l))
       continue;
@@ -785,6 +787,7 @@ bool compact_partial_source(FullGraph &g) {
   };
 
   for (int l = c.first_dense; l < c.n_layers; ++l) {
+    if ((*g.engine).cluster_layer_outside_range(l)) continue;  // the other cluster node's layer
     const PartialExpertLayer &p = g.partial_experts[(size_t)l];
     const std::string prefix = "blk." + std::to_string(l) + ".";
     PackedGateUpMeta packed;
@@ -844,6 +847,7 @@ bool preload_mmap_expert_source(FullGraph &g) {
   };
 
   for (int layer = c.first_dense; layer < c.n_layers; ++layer) {
+    if ((*g.engine).cluster_layer_outside_range(layer)) continue;  // the other cluster node's layer
     if (layer < device_end || g.engine->graph_ram_layer_ready(layer))
       continue;
     PackedGateUpMeta packed;
@@ -897,6 +901,7 @@ bool preload_expert_source(FullGraph &g) {
 
   const int device_end = c.first_dense + g.device_expert_layers;
   for (int l = c.first_dense; l < c.n_layers; ++l) {
+    if ((*g.engine).cluster_layer_outside_range(l)) continue;  // the other cluster node's layer
     if (l < device_end)
       continue;
     if (offload_layer(l) || g.engine->graph_ram_layer_ready(l))
@@ -1126,6 +1131,7 @@ bool preload_expert_source(FullGraph &g) {
 
     bool stop = false;
     for (int l = c.first_dense; l < c.n_layers && !stop; ++l) {
+      if ((*g.engine).cluster_layer_outside_range(l)) continue;  // the other cluster node's layer
       if (l < device_end)
         continue;
       PackedGateUpMeta packed;

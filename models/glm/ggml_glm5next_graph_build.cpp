@@ -68,6 +68,33 @@ EarlyReadyLane *adopt_cold_lane(FullGraph &g, int layer,
       const int assist2_dev = gpu_assist2_device(g.device);
       if (assist2_dev >= 0 && assist2_dev != assist_dev && gpu_assist2_slots() > 0)
         shared2 = make_ring(shared_weak[1], assist2_dev, gpu_assist2_slots());
+      lane->balanced_assist = true;  // CPU / assist split by measured per-expert cost (GLM)
+      if (pilot_copy_on() && g.decode_mode && stage_layer_active(g, layer)) {
+        if (StageRuntime *st = get_stage(g)) {
+          const int set = layer % StageRuntime::kSets;
+          if (lane->prepare_staged(cold_w, st->be, st->dev_buf[set], st->K)) {
+            lane->staged_take = [st, layer, set](int32_t *out) -> int {
+              StageResult &res = st->result[layer];
+              int n = 0;
+              {
+                std::unique_lock<std::mutex> lock(st->m);
+                st->done_cv.wait_for(lock, std::chrono::milliseconds(50), [&] { return res.state.load() != 1; });
+                if (res.state.load(std::memory_order_acquire) != 2)
+                  return 0;
+                n = res.n;
+                std::memcpy(out, res.ids, sizeof(int32_t) * (size_t)std::min(n, 8));
+                res.state.store(0, std::memory_order_release);
+              }
+              if (n <= 0)
+                return 0;
+              // A late copy is not waited for: the lane computes those experts as usual.
+              const bool done = cudaEventQuery(st->done[set]) == cudaSuccess;
+              if (!done) st->late.fetch_add(1, std::memory_order_relaxed);
+              return done ? n : 0;
+            };
+          }
+        }
+      }
       if (shared && lane->prepare_gpu_assist(cold_w, shared, 0)) {
         if (shared2 && !lane->prepare_gpu_assist(cold_w, shared2, 1)) {
           lane->assists[1].graph = nullptr;
@@ -364,7 +391,7 @@ ggml_tensor *build_ffn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
         (partial->hot1.empty() || lane_with_gpu1_wanted()) &&
         family_supports_cpu_lane(g.engine->family_ops.family);
     StageRuntime *post_stage = nullptr;
-    if (lane_wanted && stage && !pilot_copy_on()) {
+    if (lane_wanted && stage) {  // the lane consumes staged copies itself (adopt_cold_lane)
       post_stage = stage;
       stage = nullptr;
     }
@@ -1089,6 +1116,7 @@ bool build_graph(FullGraph &g) {
   GlmFfn ffn_block(g, bp_pilot, bp_ffn);
   GlmHcPlan plan(g, attention_block, ffn_block);
   for (int l = 0; l < g.n_layers; ++l) {
+    if ((*g.engine).cluster_layer_outside_range(l)) continue;  // the other cluster node's layer
     res = plan.build_layer(res, l);
     if (!res)
       return false;
@@ -1104,7 +1132,9 @@ bool build_graph(FullGraph &g) {
   ggml_build_forward_expand(g.graph, g.final_streams);
   ggml_set_output(g.output);
   ggml_build_forward_expand(g.graph, g.output);
-  if (g.decode_mode && zeromoe::graphsettings::active_settings().tun.cpu_lm_head.value == 0) {
+  // A cluster range node that does not own the last layer returns the boundary hidden state and has no LM head.
+  const bool owns_head = g.engine->cluster_layer_hi <= 0 || g.engine->cluster_layer_hi >= g.n_layers;
+  if (owns_head && g.decode_mode && zeromoe::graphsettings::active_settings().tun.cpu_lm_head.value == 0) {
     ggml_tensor *out_norm = resident_tensor(g, g.ctx, "output_norm.weight");
     ggml_tensor *out_w = resident_tensor(g, g.ctx, "output.weight");
     if (out_norm && out_w) {
@@ -1118,7 +1148,7 @@ bool build_graph(FullGraph &g) {
       ggml_build_forward_expand(g.graph, g.logits);
     }
   }
-  if (!g.decode_mode && !g.native_moe_cache && g.dense_owner &&
+  if (owns_head && !g.decode_mode && !g.native_moe_cache && g.dense_owner &&
       zeromoe::graphsettings::active_settings().tun.cpu_lm_head.value == 0) {
     // Prefill does not need the LM head, but the decode graph built right
     // after it does.  Materialize those two weights into the shared owner
@@ -1171,6 +1201,11 @@ bool build_graph(FullGraph &g) {
            g.decode_mode ? "decode" : "prefill", bp_layers, bp_attn, bp_pilot, bp_ffn,
            g.dense_upload_ms, g.dense_uploads, g.dense_cache_hits, bp_ms(bp_t3));
   g.graph_workspace_bytes = ggml_backend_sched_get_buffer_size(g.sched, g.cuda);
+  LOG_INFO("[GLM-BUILD-PROFILE] %s S=%d: graph workspace %.1f MiB on the CoreEngine GPU%s\n",
+           g.decode_mode ? "decode" : "prefill", g.S, (double)g.graph_workspace_bytes / (1024.0 * 1024.0),
+           g.gpu1 ? (", " + std::to_string(ggml_backend_sched_get_buffer_size(g.sched, g.gpu1) >> 20) +
+                     " MiB on the second GPU").c_str()
+                  : "");
 
   int cuda_nodes = 0, cpu_nodes = 0, other_nodes = 0, transitions = 0;
   ggml_backend_t previous = nullptr;

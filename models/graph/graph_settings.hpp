@@ -135,9 +135,10 @@ struct GraphSettings {
   Resolved<double> prefill_split;
   Resolved<long> prefill_ahead;
   Resolved<double> gpu1_hot_gib;
+  Resolved<double> core_hot_gib;
   Resolved<std::string> gpu1_whole_layers;  // Qwen: comma list of layers whose every expert not on GPU 0 goes to GPU 1 (first claim on graph_gpu1_hot_gib)
   Resolved<std::string> remote_experts;     // Qwen: host:port of an expert_worker serving the gpu1 pool (empty = off)
-  Resolved<std::string> remote_expert_set;  // Qwen: file the planned remote expert set is written to for the worker
+  Resolved<std::string> remote_expert_set;
   Resolved<double> graph_pin_gb;
   Resolved<double> graph_resident_gb;
   Resolved<long> gpu_assist2_slots;
@@ -287,7 +288,7 @@ inline const std::vector<Field<long>> &long_fields() {
       {"phase_cache_reserve_mib", ZEROMOE_SETTINGS_REF(tun.phase_cache_reserve_mib), 512, Parse::IntStrict,
        kClaimAll, {}, false},
       {"prefill_chunk", ZEROMOE_SETTINGS_REF(tun.prefill_chunk), 0, Parse::IntAtoi,
-       claims_for(F::MiMo2, F::Ling), {}, false},
+       claims_for(F::MiMo2, F::Ling, F::Glm), {}, false},
       {"prefill_min_batch", ZEROMOE_SETTINGS_REF(tun.prefill_min_batch), 64, Parse::IntStrict,
        claims_for(F::MiMo2, F::Ling), {}, false},
       {"prefill_op_offload", ZEROMOE_SETTINGS_REF(tun.prefill_op_offload), -1, Parse::TriState,
@@ -510,6 +511,8 @@ inline const std::vector<Field<double>> &real_fields() {
        claims_for(Family::Qwen), {}, false},
       {"gpu1_hot_gib", ZEROMOE_SETTINGS_REF(tun.gpu1_hot_gib), 0.0, Parse::RealOrAuto,
        claims_for(Family::Glm, Family::Qwen), {}, false},
+      {"core_hot_gib", ZEROMOE_SETTINGS_REF(tun.core_hot_gib), -1.0, Parse::RealOrAuto,
+       claims_for(Family::Glm), {}, false},
       {"graph_pin_gb", ZEROMOE_SETTINGS_REF(tun.graph_pin_gb), 0.0, Parse::RealOrAuto,
        claims_for(Family::Glm), {}, false},
       {"graph_resident_gb", ZEROMOE_SETTINGS_REF(tun.graph_resident_gb), 0.0, Parse::RealOrAuto,
@@ -652,7 +655,7 @@ inline const char *meaning(const std::string &name) {
       {"device_expert_trailing", "Place the whole GPU-resident expert block at the end (llama.cpp -ncmoe style) rather than the start; only used when device_expert_layers is nonzero."},
       {"phase_cache_mib", "Optional decode-hot VRAM extension, in MiB; 0 disables it. Additional to the main expert cache."},
       {"phase_cache_reserve_mib", "Free VRAM retained for decode workspace when sizing the phase cache, in MiB."},
-      {"prefill_chunk", "Prompt tokens per graph chunk (MiMo maximum: 512); 0 lets the family/engine decide. Not a context limit."},
+      {"prefill_chunk", "Prompt tokens per graph chunk (MiMo maximum: 512; GLM cluster default 63); 0 lets the family/engine decide. Not a context limit."},
       {"prefill_min_batch", "Smallest multi-token prefill graph batch; smaller batches use single-token steps."},
       {"prefill_op_offload", "Copy host experts to GPU for prefill: true, false or \"auto\". Requires family support and workspace."},
       {"prefill_offload_min_tokens", "Minimum prompt batch in tokens for MiMo GPU expert op-offload."},
@@ -705,7 +708,8 @@ inline const char *meaning(const std::string &name) {
       {"prefill_prefetch", "GLM prefill prefetch: -1 auto (on with second GPU), 0 off, 1 on."},
       {"prefill_split", "GLM prefill split ratio between GPUs (0..1)."},
       {"prefill_ahead", "GLM prefill read-ahead layers (0 disables)."},
-      {"gpu1_hot_gib", "GLM hot-expert budget on the second GPU, in GiB (0 disables)."},
+      {"gpu1_hot_gib", "Hot-expert budget on the second GPU, in GiB (0 disables). GLM: unset or auto fills the free VRAM."},
+      {"core_hot_gib", "GLM hot-expert budget on the CoreEngine GPU, in GiB (0 disables; unset or auto fills the VRAM dense weights and the graph do not need)."},
       {"graph_pin_gb", "GLM graph-RAM pin budget in GiB (0 uses engine default capped at 24)."},
       {"graph_resident_gb", "GLM full-graph resident expert budget in GiB (0 disables)."},
       {"cpu_lm_head", "Keep GLM output norm/weight on CPU (low-VRAM fallback; default off)."},
@@ -809,9 +813,13 @@ inline void canonical(const Field<long> &f, const std::string &v, Resolved<long>
   }
   out = {n, Source::Toml, "graph_" + std::string(f.name), {}};
 }
+// GiB settings whose negative default means "size automatically"; TOML spells it "auto".
+inline bool gib_auto(const char *name) {
+  return std::strcmp(name, "offload_ddr_gib") == 0 || std::strcmp(name, "core_hot_gib") == 0;
+}
 inline void canonical(const Field<double> &f, const std::string &v, Resolved<double> &out) {
   double n = 0;
-  if (std::strcmp(f.name, "offload_ddr_gib") == 0 && v == "auto") n = -1;
+  if (gib_auto(f.name) && v == "auto") n = -1;
   else {
     char *end = nullptr;
     errno = 0;
@@ -1094,7 +1102,7 @@ template<class T> inline std::string setting_value(const Field<T> &f, const T &v
     if (auto_flag(f.name, f.parse) && value < 0) return "\"auto\"";
     if (boolean(f.parse) || auto_flag(f.name, f.parse)) return value ? "true" : "false";
     if constexpr (std::is_same_v<T, double>) {
-      if (std::strcmp(f.name, "offload_ddr_gib") == 0 && value < 0) return "\"auto\"";
+      if (detail::gib_auto(f.name) && value < 0) return "\"auto\"";
       char text[64];
       std::snprintf(text, sizeof text, "%g", value);
       return text;

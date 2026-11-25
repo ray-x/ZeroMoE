@@ -93,7 +93,7 @@ bool dynamic_cache_enabled() {
 }
 
 bool route_stats_enabled() {
-  return dynamic_cache_enabled() ||
+  return dynamic_cache_enabled() || !zeromoe::graphsettings::active_settings().tun.route_tap.value.empty() ||
          Logger::instance().would_log(LogLevel::DEBUG);
 }
 
@@ -159,7 +159,7 @@ int gpu_assist2_device(int core_device) {
     if (v >= 0)
       return static_cast<int>(v);
     int n = 0;
-    const bool hot1 = zeromoe::graphsettings::active_settings().tun.gpu1_hot_gib.value > 0.0;
+    const bool hot1 = glm_gpu1_hot_requested();
     return cudaGetDeviceCount(&n) == cudaSuccess && n >= 2 && hot1 ? second_gpu_device(core_device) : -1;
   }();
   return d;

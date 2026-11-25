@@ -102,7 +102,11 @@ class PhaseExpertCache {
       payload += p.hot.experts.size() * p.hot.stride;
       count += p.hot.experts.size();
     }
-    if (!count || payload > limit - 512) return false;
+    if (!count || payload > limit - 512) {
+      LOG_WARN("[PHASE-CACHE] decode extension empty: %zu candidate experts, payload=%zu limit=%zu free=%zu\n", count,
+               payload, limit, free);
+      return false;
+    }
     void *allocation = nullptr;
     if (cudaMalloc(&allocation, payload + 512) != cudaSuccess) {
       cudaGetLastError();

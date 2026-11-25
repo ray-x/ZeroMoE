@@ -228,6 +228,7 @@ size_t device_expert_bytes(const FullGraph &g) {
   size_t total = 0;
   if (g.partial_expert_residency) {
     for (int l = c.first_dense; l < c.n_layers; ++l) {
+      if ((*g.engine).cluster_layer_outside_range(l)) continue;  // the other cluster node's layer
       const PartialExpertLayer &p = g.partial_experts[(size_t)l];
       if (p.hot.empty())
         continue;
@@ -299,6 +300,7 @@ size_t dense_arena_bytes(const FullGraph &g) {
   }
   const auto &c = g.engine->model_file.architecture_config;
   for (int l = 0; l < c.n_layers; ++l) {
+    if ((*g.engine).cluster_layer_outside_range(l)) continue;  // the other cluster node's layer
     if (hybrid_is_kda_layer(c, l))
       continue;
     for (const char *stem : {"attn_k_b.weight", "attn_v_b.weight"}) {
@@ -488,6 +490,7 @@ bool init_decode_state_arena(FullGraph &g) {
     return true;
   };
   for (int l = 0; l < g.n_layers; ++l) {
+    if ((*g.engine).cluster_layer_outside_range(l)) continue;  // the other cluster node's layer
     if (hybrid_is_kda_layer(c, l)) {
       const size_t state_n = (size_t)g.hd * g.hd * g.H;
       const size_t hist_n = (size_t)(g.d_conv - 1) * 3 * g.d_inner;
@@ -515,6 +518,7 @@ bool init_decode_state_arena(FullGraph &g) {
         key_length > SIZE_MAX / sizeof(float) / pool_count)
       return false;
     for (int l = 0; l < g.n_layers; ++l) {
+      if ((*g.engine).cluster_layer_outside_range(l)) continue;  // the other cluster node's layer
       if (hybrid_is_kda_layer(c, l))
         continue;
       const std::string prefix = "blk." + std::to_string(l) + ".";

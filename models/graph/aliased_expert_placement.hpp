@@ -95,6 +95,7 @@ class AliasedExpertPlacement {
     const bool have_secondary = opt.secondary_device >= 0;
 
     for (int layer = c.first_dense; layer < c.n_layers; ++layer) {
+      if ((engine).cluster_layer_outside_range(layer)) continue;  // the other cluster node's layer
       AliasedLayerPlacement &p = layers_[(size_t)layer];
       p.primary.slot_by_expert.assign((size_t)c.n_experts, -1);
       p.secondary.slot_by_expert.assign((size_t)c.n_experts, -1);
