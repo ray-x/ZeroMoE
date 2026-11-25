@@ -8,16 +8,15 @@ Files:
 - `run_ab.sh <tag> [KEY=VALUE ...]` -- one benchmark run with the pilot defaults; the log is copied to `logs/split_ab_<tag>.{log,stdout}`. Overrides apply after the defaults.
 - `preflight.sh` -- refuses to start when another engine or GPU user is running, and drops the page cache of the model files.
 
-Peak recipe (short prompt, 64 GiB DDR pool):
+Recipe: every setting is in the TOML (the old `ZEROMOE_GLM5NEXT_*` variables are not read any more; the mapping
+is in `docs/models/glm53.md`). Single host, short prompt:
 
-    systemd-run --user --scope -p MemorySwapMax=0 bench/glm53/run_ab.sh peak \
-      ZEROMOE_GLM5NEXT_GPU1_HOT_GIB=22 OFFLOAD_DDR_GIB=64 NGEN=80 \
-      ZEROMOE_GLM5NEXT_PILOT_PREFETCH=3 ZEROMOE_GLM5NEXT_PILOT_STAGE=3 \
-      ZEROMOE_GLM5NEXT_MODEL_DIRECT=1 # ZEROMOE_OFFLOAD_RETARGET is on by default (=0 disables)
+    systemd-run --user --scope -p MemorySwapMax=0 env GLM_MODEL=<shard dir> GLM_MIRROR=<mirror dir> \
+      bench/glm53/run_ab.sh peak            # extra settings: run_ab.sh <tag> gpu1-hot-gib=18 offload-ddr-gib=64
 
-Long prompt (426 tokens): `PROMPT_TEXT=<prompt> OFFLOAD_DDR_GIB=74 ZEROMOE_MEM_GUARD_FLOOR_MB=16384` plus the recipe above. The 16 GiB guard floor is stricter than the engine's 10 GiB default; it is not a relaxation.
+Two hosts: `cluster/run-pair.sh` with `configs/cluster/glm53_split40_{a,b}.toml`.
 Needs ZEROMOE_BIN (default `./build/zeromoe`) built Release with the ggml tree that carries patches 0006/0007.
-Set `GLM_MODEL` to the model file or shard directory and `GLM_STORE` to the expert-store file before running;
+Set `GLM_MODEL` to the model file or shard directory (optionally `GLM_STORE`, `GLM_MIRROR`) before running;
 the TOML and scripts use tracked usage profiles by default. Keep model weights and generated stores outside the repository.
 
 Earlier-iteration scripts and configs (the `*_426.sh` runners, survey/route-trace scripts, `ab_pilot.sh`, `check/`, the first `glm53_dsa_graph*.toml`) are archived in

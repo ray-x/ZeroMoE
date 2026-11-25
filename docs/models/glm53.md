@@ -8,19 +8,135 @@
 - **Placement:** dual GPU — 5060 Ti core (dense/attention/KV/LM head) + 3090 expert vault (22 GiB
   hot set), 64 GiB DDR pool, SSD-offloaded cold experts.
 
+## Update 2026-11-25 (2): two hosts at 4.8 tok/s with long prompts; what each overlap attempt gave
+
+Two hosts, split 40 (host A RTX 3090 + RTX 5060 Ti, 6-core W-2235; host B RTX 3090 + RTX 2080 Ti, 10-core W-2255;
+10 GbE), GLM-5.3 UD-IQ2_M, 22-token prompt, 96 decode tokens forced from one reference run, `--threads 10` on host B.
+
+| change (cumulative) | A ms | B ms | tok/s |
+|---|---|---|---|
+| hot set on the 3090 only | 145 | 153 | 3.35 |
+| + auto hot sets on all four GPUs | 131 | 148 | 3.6 |
+| + CPU / GPU-assist split by measured per-expert cost (eb6b6ef) | 107 | 102 | 4.8 |
+| + prefill chunks of 63 and VRAM reserves for them (long prompts work) | 110.5 | 104.7 | 4.6 |
+| + phase cache on both CoreEngine GPUs, pilot N+1 prefetch on host A | 105.2 | 103.0 | **4.8** |
+| + cluster nodes spin-wait their OpenMP threads (automatic; 43534c7) | 104.6 | 97.9 | **4.9** |
+
+- **CPU kernel.** ggml's IQ2_XXS / IQ3_XXS dot products already have AVX-512 paths (patches 0009, 0017). A standalone
+  bench of one expert FFN (gate/up IQ2_XXS 6144x2048, down IQ3_XXS) reads 18-21 GB/s on host A's 6 cores (DRAM 64 GB/s)
+  and 30-33 GB/s on host B's 10 cores (DRAM 86 GB/s); it is bound by the 256-entry grid lookups (no VBMI on Cascade Lake).
+  In decode the lane costs 0.44-0.67 ms per expert against 0.37-0.58 ms in the bench.
+- **GPU assist was the real loss:** the old fixed split gave the first half of the cold experts to the x8 CoreEngine
+  link; the lane waited ~50 ms/token. Raw pinned H2D: 12.3 GB/s on each 3090 (0.92 ms per 11.3 MB expert), 6.2-6.9 GB/s
+  on the 5060 Ti / 2080 Ti. In the lane an assist expert costs 1.6-2.8 ms, so the balanced split gives it ~8%.
+- **Pilot N+1 prefetch** (`graph_pilot_copy`, stage K=2, pinned slots only): pilot precision by rank 84-95% / 65-82% /
+  45-66%. It moves 17-18% of routes to the 3090 and lowers the CPU share from ~39% to ~24%. It helps host A (110.5 ->
+  ~105 ms) and costs host B (104.7 -> 114.5 ms), whose CPU is faster than the copy round trip. Copying unpinned experts
+  through a CPU bounce buffer, or K=3, made both hosts slower (3.3-3.9 tok/s).
+- **Removed experiments** (code kept at tag `archive/glm53-two-host-full-2026-11-26`; all measured slower than plain
+  decode and were dropped before the merge):
+  - *Expert helper* (both hosts split each layer's cold experts over the 10 GbE link): 4.4-4.7 tok/s at a 0.5 usage
+    share; the peer computes ~3 experts per request in 1.6-2.0 ms (0.8 ms/expert vs 0.37 ms in a bench) plus ~0.5 ms
+    of link and wake-up, so the owner still blocks ~1.2 ms. With OpenMP spin-waiting it drops to 4.2 tok/s (host A's
+    idle lane threads spin on the cores the helper computes on).
+  - *RDMA transport for the helper* (RoCE v1 on the ConnectX MT26448 ports, `rdma-core` 66, ibverbs RC queue pairs):
+    143.6 us per 24 KB round trip (`ibv_rc_pingpong` 131.6 us, 8 us at 64 B) against 191.5 us for TCP. The helper
+    over RDMA ran at 3.6 tok/s: peer compute (2.2-3.2 ms per request) dominates, the link does not.
+  - *2-token decode steps* (decode graph, CPU lane and GPU assist at S = 2): 361 ms per step = 1.80x a 1-token step,
+    88/96 predictions equal to 1-token decode.
+  - *NextN drafting on host B* (layered `glm_mtp_forward` after each step): 58.3% acceptance on forced tokens,
+    132-185 ms per draft.
+  - *Full MTP verify loop* ([token, draft] as one 2-token step, accept/reject on host B): 67.2% accepted,
+    1.67 tokens/step, 3.62 tok/s against 5.0 plain. MTP could only pay with an in-graph NextN block (~5 ms) and a
+    2-token step well below 1.8x: best case (361 + 5) / 1.9 = 193 ms/token, ~3.5%.
+  - *MTP acceptance (reference):* llama.cpp 8baabd53b (`llama-server --spec-type draft-mtp --spec-draft-n-max 1`),
+    held-out compiler prompt, greedy, 160 tokens: 90.4% (75/83), 1.90 tokens per verify step.
+- **Usage profile:** `.zeromoe_usage_glm53_ud_iq2m` came from ~59 decode tokens; the VRAM share falls from ~61% at token
+  16 to ~53% at token 96. A profile recorded with the (now working) route tap over 6 prompts x 512 greedy tokens lost on a
+  held-out prompt (4.2 vs 4.6 tok/s, VRAM share 41% vs 49%): greedy generations loop (54-82 unique tokens in the last
+  100), which skews the counts. The configs keep the original profile.
+- **Grid gather:** an IQ2_XXS dot that fetches the 8 grid entries of 64 weights with one AVX-512 `vpgatherqq` is
+  bit-identical but 2.7x slower than the scalar loads (1.44 vs 3.87 GB/s per core on a W-2235).
+
+## Update 2026-11-25: auto-sized hot sets on both GPUs, decode placement line
+
+Two hosts, split 40 (host A RTX 3090 + RTX 5060 Ti, host B RTX 3090 + RTX 2080 Ti, 10 GbE), GLM-5.3 UD-IQ2_M,
+22-token prompt, 96 decode tokens teacher-forced from the previous run (`bench/glm53/cluster/run-pair.sh`).
+
+- The CoreEngine GPU (5060 Ti / 2080 Ti) held no experts: GLM's legacy VRAM pin preload never runs under the graph,
+  so its cache slots stayed empty. The graph now owns a hot set there (`graph_core_hot_gib`, default auto = free VRAM
+  - dense weights - 2.25 GiB): 6.26 GiB / 539 experts on the 5060 Ti, 1.60 GiB / 138 on the 2080 Ti. The second-GPU
+  hot set (`graph_gpu1_hot_gib`) is also auto for GLM when unset (free VRAM - 1 GiB: 21.85 GiB on a 3090); an
+  explicit 0 disables either. The cluster configs no longer set sizes.
+- Decode 3.35 -> 3.6 tok/s end to end (host A 145 -> 131 ms/token; host B 153 -> 148 ms with `--threads 10`, its
+  core count). 88 of 96 teacher-forced predictions match the previous placement (CPU/GPU rounding on near-ties).
+  0 disk loads on both hosts; VRAM peaks 14.7/16.7 GB (5060 Ti) and 9.1/11.3 GB (2080 Ti).
+- New `[GLM5NEXT-PLACEMENT]` line (every 16 decode tokens, cumulative from token 2): over 96 tokens host A serves
+  54.8% of its 296 routed experts per token from VRAM, 24.3% by GPU assist (copied from DDR each token) and 21.0% on
+  the CPU lane; host B 49.1% / 25.5% / 25.4% of 304. The VRAM share falls during decode (A 63% at token 16), so the
+  usage-profile hot set fits the prompt better than the continuation.
+- Single-host GLM now also gets the auto CoreEngine hot set (its config still sets `graph_gpu1_hot_gib = 22`);
+  not re-measured.
+
+## Update 2026-11-24: recipe in the config, GPU roles honoured again, two hosts 3.8 tok/s
+
+**The October recipe no longer applied.** Its `ZEROMOE_GLM5NEXT_*` / `ZEROMOE_GLM_DSA_*` variables were removed from
+the code when the settings moved to the config file and `--graph-*` arguments, so a run with the old recipe used
+defaults (no hot set, no CPU lane, no pilot) and decoded at 0.83 tok/s. Mapping (root keys of the TOML, before
+`[[gpus]]`):
+
+| old variable | config key | note |
+|---|---|---|
+| `ZEROMOE_GLM5NEXT_GPU1_HOT_GIB=22` | `graph_gpu1_hot_gib = 22` | default 0 = no hot set (not sized automatically yet) |
+| `ZEROMOE_GLM_DSA_CPU_LANE=1` | `graph_dsa_cpu_lane = true` | default off |
+| `ZEROMOE_GLM5NEXT_PILOT_STAGE=3` / `_PILOT_PREFETCH=3` | `graph_pilot_stage = 3` / `graph_pilot_prefetch = 3` | default 0 |
+| `ZEROMOE_GLM5NEXT_ASSIST_DEVICE=0` / `ASSIST2_DEVICE=1` | `graph_assist_device` / `graph_assist2_device` | auto (-1) picks the same: 1.48 vs 1.45 tok/s |
+| `ZEROMOE_GLM5NEXT_ALLOC_FLOOR_MIB=768` | `graph_alloc_floor_mib = 768` | |
+| `ZEROMOE_DENSE_SCRATCH_RESERVE_MB=768` | `graph_dense_scratch_reserve_mb = 768` | |
+| `OFFLOAD_DDR_GIB`, `GLM_OFFLOAD_ASYNC`, `GLM_PILOT_COPY`, `GLM_ASSIST2_SLOTS` | `graph_offload_ddr_gib`, `graph_offload_async`, `graph_pilot_copy`, `graph_gpu_assist2_slots` | |
+| `ZEROMOE_GLM5NEXT_MODEL_DIRECT=1` | none | retired in dc055bd ("no decode gain measured") |
+
+**GPU roles were ignored** (fixed in `00cd091`): 197cdfa dropped the loop that maps the TOML's `dense`/`dense+moe`
+GPU to the CoreEngine, so the 3090 became the core and the 22 GiB hot set went to the 16 GB 5060 Ti; its upload
+failed and the decode graph could not be built (`build_ffn failed at layer=6`).
+
+Single host A (RTX 3090 + RTX 5060 Ti), 22-token prompt, 80 tokens, `Rates:` decode:
+
+| run | tok/s |
+|---|---:|
+| October recipe as environment variables (ignored) | 0.83 |
+| recipe in the TOML + role fix, 64 GiB pool | 1.45 |
+| same, 84 GiB pool (92 GiB trips the memory guard) | 1.72 |
+| + rebuilt offload store on the second drive (`graph_offload_store`, split reads), 2 runs | **1.86 / 1.86** (first-to-last 1.97 / 1.97, identical tokens) |
+| October baseline (64 GiB pool + the old store) | 1.88-1.96 (first-to-last 2.00-2.09) |
+
+The store: `gguf_tool offload <model dir> /data/glm53_offload.gguf --usage-file .zeromoe_usage_glm53_ud_iq2m
+--prefill-usage-file .zeromoe_usage_glm53_ud_iq2m_prefill --count 4800 --layers 3-77` writes the 4,800 coldest
+experts (64-65 per layer, 0% of the profile's decode hits; 51.08 GiB, compact, `--verify` PASS 4800/4800). The
+22 GiB hot set + 84 GiB pool hold about 9,960 experts, nearly every expert the profile has seen, so decode misses
+are the never-seen tail: 3,077 of 3,682 loads were served from the store across both drives (6.2 ms per load,
+7.7 without). The old `/data/glm53_mirror_mid` was a sparse partial clone (`gguf_tool mirror-subset`: full apparent
+size, holes elsewhere, no GGUF headers) of 1,246 mid-ranked experts; it was deleted.
+
+**Two hosts** (`bench/glm53/cluster/run-pair.sh`, `configs/cluster/glm53_split40_{a,b}.toml`): host A layers 0-39 +
+embedding, host B (RTX 3090 + RTX 2080 Ti, SATA SSD) layers 40-77 + LM head; host B's folder holds shards 00001,
+00004-00006 and a 0.54 GB GGUF with `output.weight`/`output_norm.weight`. Each host: 84 GiB pool + 22 GiB hot set
+holds all its experts, so decode reads nothing from disk. Decode **3.7-3.8 tok/s** end to end (A 127-135 ms + B
+132-138 ms + link 0.3 ms per token, `bc16942`). Predictions with tokens forced to the single-host hot-set run:
+29/32 (the three others have top-2 margins 0.26-0.94; the split changes which experts run on CPU vs GPU, and the
+two single-host placements also differ). Logit-level parity across placements is not measured yet.
+Evidence: `build_mtp_results/2026-11-24-glm53-two-host/`.
+
 ## Canonical recipe
 
 ```bash
 systemd-run --user --scope -p MemorySwapMax=0 \
-  env ZEROMOE_BIN=/tmp/msbin \
-  bench/glm53/run_ab.sh baseline \
-  ZEROMOE_GLM5NEXT_GPU1_HOT_GIB=22 OFFLOAD_DDR_GIB=64 NGEN=80 \
-  ZEROMOE_GLM5NEXT_PILOT_PREFETCH=3 ZEROMOE_GLM5NEXT_PILOT_STAGE=3 \
-  ZEROMOE_GLM5NEXT_MODEL_DIRECT=1
+  env GLM_MODEL=/path/to/models/GLM-5.3-GGUF-align GLM_MIRROR=/data/glm53_mirror_mid \
+  bench/glm53/run_ab.sh baseline
 ```
 
-(`/tmp/msbin` is a neutral-named symlink to the binary — `bench/glm53/preflight.sh` greps command
-lines for the literal `zeromoe` and would false-positive on a spelled-out path.)
+The recipe is in `configs/bench/glm53/glm53_dsa_core5060_retarget.toml`; `run_ab.sh <tag> key=value` overrides
+one setting as `--graph-<key> <value>`. Two hosts: `bench/glm53/cluster/run-pair.sh` (see the update above).
 
 ## Frozen baseline
 

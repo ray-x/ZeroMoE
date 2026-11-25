@@ -863,6 +863,12 @@ Cleanup note: after Trial 47 the measurement-only code was removed (evict/lock t
 
 Update (2026-10-20): `ZEROMOE_OFFLOAD_RETARGET` is now on by default whenever SSD offload is active; `=0` disables. See `docs/offload-retarget.md`.
 
+## GLM-5.3 UD-IQ2_M two hosts, split 40 (2026-11-24, bc16942) -- CURRENT BEST GLM-5.3 DECODE (performance only; not parity-validated)
+Host A RTX 3090 + RTX 5060 Ti (layers 0-39), host B RTX 3090 + RTX 2080 Ti (layers 40-77 + LM head), 10 GbE;
+GLM-5.3-UD-IQ2_M (aligned repack). Decode 3.7-3.8 tok/s end to end, 32 tokens, 22-token prompt, 0 expert disk loads.
+Single host A on the same build: 1.86 tok/s Rates / 1.97 first-to-last (84 GiB pool + rebuilt 51 GiB offload store on
+the second drive; October baseline 1.88-1.96 / 2.00-2.09). Configs `configs/cluster/glm53_split40_{a,b}.toml`; logs `build_mtp_results/2026-11-24-glm53-two-host/`.
+
 ## DeepSeek V4.1 Flash single host (2026-11-24, 3825913) -- CURRENT BEST SINGLE-HOST PREFILL AND SHORT DECODE (performance only; not parity-validated)
 Host A RTX 3090 + RTX 5060 Ti alone; DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS (5 shards) + Engram IQ4_NL; ggml 8baabd53b +
 patches incl. 0021. Batch prefill profile: 3,316 tokens 267.6 tok/s (was 207-215 on f2e13be), 2,406 tokens 245.3.
