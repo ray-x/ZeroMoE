@@ -146,29 +146,8 @@ std::expected<void, std::string> EngineRunner::plan_expert_cache() {
                         << "disabling zero-repack stride adjustment\n";
     }
   }
-  // GLM NextN/MTP's own target-verification pass (MtpSpeculator::
-  // target_forward, mtp_speculative.cpp) always calls layers_forward_gguf
-  // directly and never the full graph -- that call site's own comment
-  // already anticipates "a full-graph fast path already produced final
-  // output" as a real (if previously unreachable) case and guards it
-  // explicitly. The full graph itself still does not build the optional
-  // NextN draft block, so MTP's draft/verification loop continues to run
-  // entirely on the legacy path regardless of this flag; only the MAIN
-  // generation loop's own prefill is affected.
-  //
-  // This used to unconditionally disable the full graph whenever MTP was
-  // enabled. That was a real, warranted precaution at the time: the full
-  // graph's prefill-to-decode handoff (KDA/GDN recurrent state, conv
-  // history) had a silent state-transposition bug (ggml-cuda's
-  // gated_delta_net stores state [k-fast,v-slow]; this codebase's own
-  // legacy CPU delta step expects [k-slow,v-fast] -- see build_kda's own
-  // comment, ggml_glm5next_graph.cpp) that corrupted every decode token
-  // after a full-graph prefill. Running MTP -- which depends on an
-  // accurate continuing state to draft against -- on top of that would
-  // have made an already-hard-to-diagnose bug even harder to isolate. Now
-  // that the transposition is fixed (ggml_cont(ggml_transpose(...)) before
-  // the state is copied out), there is no longer a known correctness
-  // reason to keep the two mutually exclusive.
+  // MTP never turns the full graph off: speculation is graph-native only (Qwen4Exp graph MTP, the GLM-DSA cluster
+  // NextN pipeline); engine_runner_model.cpp refuses MTP for anything else.
   const FullGraphModel *graph_model = engine.family_ops.graph_model;
   // Graph mode owns startup-time resources when either phase is graph-backed.
   // In particular, GLM can intentionally keep batched prefill on the legacy
@@ -328,11 +307,8 @@ if (graph_mode && qwen_hybrid_graph_placement && graph_model) {
   }
   if (engine.mtp_enabled && glm_graph_in_use(engine)) {
     LOG_STREAM_INFO()
-        << "[MTP] GLM NextN/MTP is enabled alongside the GLM full graph: "
-           "the main generation loop's prefill uses the full graph, "
-           "MTP's own draft/verification pass continues to run entirely "
-           "on the legacy path (see mtp_speculative.cpp's target_forward, "
-           "which never calls the full graph).\n";
+        << "[MTP] GLM NextN/MTP runs beside the GLM full graph on this cluster "
+           "head node (in-graph NextN block, pipelined two-host decode).\n";
   }
   const auto &active_graph_tuning =
       zeromoe::graphsettings::active_settings().tun;

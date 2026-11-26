@@ -705,7 +705,7 @@ public:
 #if defined(ZEROMOE_USE_GGML_CUDA)
     if (engine.cuda_moe_graph_memory_plan == "insufficient")
       return false;
-    return supports_architecture(engine) && !engine.mtp_enabled &&
+    return supports_architecture(engine) &&
            engine.model_file.architecture_config.n_experts > 0 &&
        (phase == ModelGraphPhase::Decode ||
         (phase == ModelGraphPhase::Prefill &&
@@ -723,11 +723,6 @@ public:
       plan.fit = GraphMemoryFit::Unsupported;
       plan.reason =
           "qwen35moe architecture or required tensor topology is unsupported";
-      return plan;
-    }
-    if (engine.mtp_enabled) {
-      plan.fit = GraphMemoryFit::Unsupported;
-      plan.reason = "Qwen3.5/3.6 graph decode does not support MTP";
       return plan;
     }
     if (engine.max_t <= 0) {
@@ -1136,7 +1131,8 @@ class Glm5NextGraphModel final : public FullGraphModelBase<Glm5NextGraphModel> {
     // MUL_MAT_ID split hit a CUDA MMQ route-compaction limitation for inactive
     // branch slots; ggml patch 0006 (mmq-id-inactive-slots) fixes it and is part
     // of the required patch series.
-    return !engine.mtp_enabled;
+    (void)engine;
+    return true;
   }
   bool bootstrap(StreamingEngine &engine) const override {
     return glm5next_full_graph_bootstrap(engine);
@@ -1164,8 +1160,6 @@ class Glm5NextGraphModel final : public FullGraphModelBase<Glm5NextGraphModel> {
 
   // MTP and multi-token decode are not graph-supported.
   bool accepts(const StreamingEngine &e, const ModelGraphRequest &r) const {
-    if (e.mtp_enabled)
-      return false;
     return r.phase != ModelGraphPhase::Decode ||
            (r.n_tokens == 1 && r.pos_base >= 0);
   }
@@ -1202,9 +1196,9 @@ class GlmDsaGraphModel final : public FullGraphModelBase<GlmDsaGraphModel> {
   const char *name() const override { return "glm_dsa"; }
 
   bool enabled(const StreamingEngine &engine, ModelGraphPhase) const override {
-    // Prefill and decode both default to the graph.  MTP's own speculator keeps the layered path; a cluster node
-    // that owns the head keeps the graph and drafts with the in-graph NextN block (ggml_glm5next_graph_nextn.cpp).
-    return !engine.mtp_enabled || engine.cluster_layer_hi > 0;
+    // Prefill and decode both run on the graph; MTP (the cluster NextN pipeline) drafts beside it with the in-graph
+    // NextN block (ggml_glm5next_graph_nextn.cpp).
+    return true;
   }
   bool bootstrap(StreamingEngine &engine) const override { return glm5next_full_graph_bootstrap(engine); }
   void shutdown() const override { glm5next_full_graph_shutdown(); }
@@ -1220,8 +1214,6 @@ class GlmDsaGraphModel final : public FullGraphModelBase<GlmDsaGraphModel> {
   bool supports_prefill_continuation(const StreamingEngine &) const override { return true; }
 
   bool accepts(const StreamingEngine &e, const ModelGraphRequest &r) const {
-    if (e.mtp_enabled && e.cluster_layer_hi <= 0)
-      return false;
     return r.phase != ModelGraphPhase::Decode || (r.n_tokens == 1 && r.pos_base >= 0);
   }
   bool prefill_prepare(StreamingEngine &e, const ModelGraphRequest &r) const {
@@ -1257,7 +1249,7 @@ class Ling31FlashGraphModel final : public FullGraphModelBase<Ling31FlashGraphMo
   const char *name() const override { return "ling-3.1-flash"; }
   bool enabled(const StreamingEngine &engine,
                ModelGraphPhase phase) const override {
-    return !engine.mtp_enabled && ling_full_graph_enabled() &&
+    return ling_full_graph_enabled() &&
            (phase == ModelGraphPhase::Prefill ||
             phase == ModelGraphPhase::Decode);
   }
@@ -1461,7 +1453,7 @@ class DeepseekV41GraphModel final
     if (phase == ModelGraphPhase::Decode &&
         e.cuda_moe_graph_memory_plan == "insufficient")
       return false;
-    return supports_architecture(e) && !e.mtp_enabled &&
+    return supports_architecture(e) &&
            (phase == ModelGraphPhase::Decode
                 ? deepseek_v41_full_graph_decode_enabled()
                 : deepseek_v41_full_graph_enabled());
@@ -1478,9 +1470,9 @@ class DeepseekV41GraphModel final
 
   bool accepts(const StreamingEngine &e, const ModelGraphRequest &r) const {
     if (e.cluster_layer_hi > 0 && r.phase == ModelGraphPhase::Prefill)
-      return supports_architecture(e) && !e.mtp_enabled &&
+      return supports_architecture(e) &&
              r.pos_base == 0 && r.n_tokens > 1;
-    return supports_architecture(e) && !e.mtp_enabled &&
+    return supports_architecture(e) &&
            (r.phase == ModelGraphPhase::Prefill ? r.pos_base == 0
                : r.n_tokens == 1 && r.pos_base >= 0);
   }
@@ -1552,7 +1544,7 @@ class MiMo2GraphModel final : public FullGraphModelBase<MiMo2GraphModel> {
   void bind_vram_cache(GpuTopology *t) const override { mimo2_full_graph_set_vram_cache(t); }
   const char *name() const override { return "mimo2"; }
   bool enabled(const StreamingEngine &e, ModelGraphPhase) const override {
-    return !e.mtp_enabled && mimo2_full_graph_enabled();
+    return mimo2_full_graph_enabled();
   }
   bool uses_native_moe_cache() const override { return true; }
   // In-graph hot/cold MoE with the shared early-ready CPU lane (decode).

@@ -777,7 +777,7 @@ if(GGML_CUDA)
         backends/ggml/ggml_hc_backend.cpp
         backends/ggml/ggml_gdn_proj_backend.cpp
         models/glm/ggml_glm5next_proj_backend.cpp
-        core/mtp_speculative.cpp
+        core/spec_tokens.cpp
         core/qwen4exp_graph_mtp.cpp
         backends/cpu/kernels_cpu.cpp
         models/qwen/qwen_moe.cpp
@@ -926,7 +926,7 @@ if(GGML_CUDA)
         backends/ggml/ggml_hc_backend.cpp
         backends/ggml/ggml_gdn_proj_backend.cpp
         models/glm/ggml_glm5next_proj_backend.cpp
-        core/mtp_speculative.cpp
+        core/spec_tokens.cpp
         core/qwen4exp_graph_mtp.cpp
         backends/cpu/kernels_cpu.cpp
         models/qwen/qwen_moe.cpp

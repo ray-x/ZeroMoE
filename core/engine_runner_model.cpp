@@ -230,11 +230,26 @@ std::expected<void, std::string> EngineRunner::load_model() {
         "Qwen4Exp full-graph decode is enabled but full-graph prefill is "
         "disabled; configure both graph phases or explicitly exempt this run");
   }
-  if (engine.qwen4exp_full_graph_required && engine.mtp_enabled &&
-      !engine.mtp_graph_native) {
-    return std::unexpected(
-        "Qwen4Exp MTP is not integrated with the full-graph-only trunk; "
-        "disable MTP explicitly or use a graph-enabled MTP implementation");
+  // MTP is graph-native only (the layer-by-layer speculators were removed): Qwen4Exp's graph MTP, and GLM-DSA's
+  // NextN block on the cluster node that owns the LM head (the pipelined two-host decode). Anything else is refused
+  // here instead of switching the model's graph off.
+  if (engine.mtp_enabled) {
+    const ModelFamily fam = engine.family_ops.family;
+    const int n_layers = engine.model_file.architecture_config.n_layers;
+    if (fam == ModelFamily::Qwen4Exp) {
+      if (!engine.mtp_graph_native)
+        return std::unexpected("Qwen4Exp MTP runs only on the full graph (mtp_graph = true); the layered MTP "
+                               "speculator was removed");
+    } else {
+      engine.mtp_graph_native = false;  // Qwen4Exp's graph MTP only
+      engine.qwen4exp_wide_export = false;
+      const bool glm_head_node = fam == ModelFamily::GLM_DSA && engine.cluster_layer_hi > 0 &&
+                                 engine.cluster_layer_hi >= n_layers;
+      if (!glm_head_node)
+        return std::unexpected(
+            "spec_type = \"draft-mtp\" is graph-native only: Qwen4Exp (graph MTP) or GLM-DSA on the cluster node "
+            "that owns the LM head (NextN pipeline); this model/topology has no graph MTP");
+    }
   }
   if (engine.qwen4exp_full_graph_required) {
     LOG_INFO("[QWEN4EXP-GRAPH-POLICY] full-graph prefill/decode required; "

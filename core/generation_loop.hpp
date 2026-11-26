@@ -15,7 +15,7 @@
 #include "ggml_qwen4exp_graph.hpp"
 #include "ggml_glm5next_graph.hpp"
 #include "ggml_deepseek_v41_graph.hpp"
-#include "mtp_speculative.hpp"
+#include "spec_tokens.hpp"
 #include "qwen4exp_graph_mtp.hpp"
 #include "shutdown.hpp"
 #include <vector>
@@ -1224,11 +1224,8 @@ const bool token_loop_diag_enabled =
                 return false;
             return !cancelled();
         };
-        // Qwen4Exp's "shared" MTP checkpoint needs its own driver
-        // (Qwen4ExpMtpSpeculator, mtp_speculative.cpp) -- its NextN state
-        // is hc_dim wide, not n_embd wide, and GLM's MtpSpeculator is kept
-        // untouched by this family's own, separately-verified path (see
-        // Qwen4ExpMtpSpeculator's own header comment).
+        // MTP is graph-native only (engine_runner_model.cpp refuses any other MTP at startup); GLM's NextN runs in the
+        // cluster driver, not here.
         if (engine.mtp_graph_native) {
             // Graph-native: the target stays on the full graph and every token
             // is verified by it. A failure fails the request; there is no
@@ -1282,16 +1279,6 @@ const bool token_loop_diag_enabled =
                           engine.qwen4exp_full_graph_failure.c_str());
                 return;
             }
-        } else if (engine.family_ops.family == ModelFamily::Qwen4Exp) {
-            Qwen4ExpMtpSpeculator mtp(engine, ram_mgr, prefetcher);
-            mtp_started = mtp.run(prompt_ids, hidden_states, max_new_tokens,
-                                  mtp_eos_id, temperature, top_p, sequence,
-                                  sampler.rng, emit_mtp);
-        } else {
-            MtpSpeculator mtp(engine, ram_mgr, prefetcher);
-            mtp_started = mtp.run(prompt_ids, hidden_states, max_new_tokens,
-                                  mtp_eos_id, temperature, top_p, sequence,
-                                  sampler.rng, emit_mtp);
         }
         if (mtp_started) {
             LOG_STREAM_INFO() << "[MTP] speculative decoding active (draft tokens="

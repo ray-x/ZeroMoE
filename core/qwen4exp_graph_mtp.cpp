@@ -70,8 +70,8 @@ bool all_finite(std::span<const float> v) {
 class GraphTarget final : public SpecTarget {
  public:
   GraphTarget(StreamingEngine &engine, RAMSafetyManager &ram,
-              LockFreePrefetcher &prefetcher, const MtpSpeculator &embedder)
-      : engine_(engine), ram_(ram), prefetcher_(prefetcher), embedder_(embedder) {}
+              LockFreePrefetcher &prefetcher)
+      : engine_(engine), ram_(ram), prefetcher_(prefetcher) {}
 
   bool step(int token, int position, std::span<float> wide,
             std::span<float> logits, std::string &error) override {
@@ -82,7 +82,7 @@ class GraphTarget final : public SpecTarget {
       return false;
     }
     hidden_.assign(D, 0.0f);
-    if (!embedder_.embed(token, hidden_.data())) {
+    if (!spec_embed_token(engine_, token, hidden_.data())) {
       error = "token embedding failed";
       return false;
     }
@@ -134,7 +134,6 @@ class GraphTarget final : public SpecTarget {
   StreamingEngine &engine_;
   RAMSafetyManager &ram_;
   LockFreePrefetcher &prefetcher_;
-  const MtpSpeculator &embedder_;
   std::vector<float> hidden_;
 };
 
@@ -166,10 +165,9 @@ class TimedDraft final : public SpecDraft {
 class GraphWindowTarget final : public SpecTarget {
  public:
   GraphWindowTarget(StreamingEngine &engine, RAMSafetyManager &ram,
-                    LockFreePrefetcher &prefetcher, const MtpSpeculator &embedder,
+                    LockFreePrefetcher &prefetcher,
                     int window)
-      : engine_(engine), ram_(ram), prefetcher_(prefetcher), embedder_(embedder),
-        window_(window) {}
+      : engine_(engine), ram_(ram), prefetcher_(prefetcher), window_(window) {}
 
   bool supports_batch() const override { return true; }
   bool supports_prefix_commit() const override { return true; }
@@ -198,7 +196,7 @@ class GraphWindowTarget final : public SpecTarget {
     padded_.resize(size_t(window_), tokens.back());
     hidden_.assign(size_t(window_) * D, 0.0f);
     for (int i = 0; i < window_; ++i)
-      if (!embedder_.embed(padded_[size_t(i)], hidden_.data() + size_t(i) * D)) {
+      if (!spec_embed_token(engine_, padded_[size_t(i)], hidden_.data() + size_t(i) * D)) {
         error = "token embedding failed";
         return false;
       }
@@ -265,7 +263,6 @@ class GraphWindowTarget final : public SpecTarget {
   StreamingEngine &engine_;
   RAMSafetyManager &ram_;
   LockFreePrefetcher &prefetcher_;
-  const MtpSpeculator &embedder_;
   int window_;
   std::vector<int> padded_;
   std::vector<float> hidden_, all_logits_, all_wide_;
@@ -345,7 +342,6 @@ bool qwen4exp_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
     return false;
   }
 
-  MtpSpeculator base(engine, ram_mgr, prefetcher);  // embedding + sampling math only
   const int max_draft = std::max(1, engine.mtp_draft_tokens);
   const int max_position = int(std::min<size_t>(
       size_t(std::max(engine.max_t, 1)), n + size_t(max_new_tokens) + size_t(max_draft) + 2));
@@ -428,13 +424,13 @@ bool qwen4exp_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
            draft_memory.device_workspace, draft_memory.host_workspace,
            post_prefill_wait_ms, hidden_setup_ms, setup_source);
 
-  GraphTarget stepwise_target(engine, ram_mgr, prefetcher, base);
-  GraphWindowTarget window_target(engine, ram_mgr, prefetcher, base, window);
+  GraphTarget stepwise_target(engine, ram_mgr, prefetcher);
+  GraphWindowTarget window_target(engine, ram_mgr, prefetcher, window);
   SpecTarget &target = use_window ? static_cast<SpecTarget &>(window_target)
                                   : static_cast<SpecTarget &>(stepwise_target);
   GraphMtpDraft draft(
       std::move(runtime),
-      [&base](int token, float *out) { return base.embed(token, out); }, D);
+      [&engine](int token, float *out) { return spec_embed_token(engine, token, out); }, D);
 
   SpecPrompt prompt;
   prompt.tokens = prompt_ids;
@@ -462,7 +458,7 @@ bool qwen4exp_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
   const auto speculate_begin = std::chrono::steady_clock::now();
   const bool ok = speculate(
       target, timed_draft, config, prompt, distribution, rng,
-      [&](int token) { emitted_ids.push_back(token); return base.emit_token(sequence, token, eos_id, emit); },
+      [&](int token) { emitted_ids.push_back(token); return spec_emit_token(sequence, token, eos_id, emit); },
       stats, error, greedy);
   if (const char *dump = std::getenv("ZEROMOE_MTP_FOLLOW_DUMP"); dump && dump[0]) {
     std::ofstream out(dump, std::ios::trunc);

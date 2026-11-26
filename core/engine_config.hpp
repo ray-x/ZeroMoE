@@ -509,10 +509,9 @@ struct EngineConfig {
   // validated draft block.
   bool mtp_enabled = false;
   int mtp_draft_tokens = 3;
-  // ZeroMoE-specific: Qwen4Exp MTP on the full-graph target with a
-  // graph-native draft (requires spec_type="draft-mtp").
-  // Replaces the layered Qwen4ExpMtpSpeculator; never falls back to it.
-  bool mtp_graph = false;
+  // Qwen4Exp MTP runs on the full-graph target with a graph-native draft (spec_type="draft-mtp"); the layered
+  // speculators were removed, so false is refused at startup. Kept as a key for old configs.
+  bool mtp_graph = true;
 
   // moe_gpu_accum: accumulate routed-expert outputs on the DEVICE and download
   // one [S,D] per layer, instead of downloading every expert's [n,D] output so

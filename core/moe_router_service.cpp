@@ -17,7 +17,7 @@
 #include "kernels_cpu.hpp"
 #include "kquant_dequant.hpp"
 #include "logger.hpp"
-#include "mtp_speculative.hpp"
+#include "spec_tokens.hpp"
 #include "moe_pipeline.hpp"
 #include "moe_router.hpp"
 #include "perf_timer.hpp"

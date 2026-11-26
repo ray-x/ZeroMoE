@@ -1,7 +1,7 @@
 #pragma once
 
 #include "mtp_speculation.hpp"
-#include "mtp_speculative.hpp"
+#include "spec_tokens.hpp"
 
 #include <random>
 #include <string>
