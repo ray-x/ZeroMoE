@@ -171,6 +171,9 @@ private:
     // than one thread can race to claim the same slot.
     std::vector<std::thread> worker_threads;
     std::atomic<bool> running{false};
+    // Bumped after every published hint and at stop(); idle workers sleep on it (atomic wait)
+    // instead of polling, so a prefetcher with nothing to read never preempts decode threads.
+    std::atomic<uint32_t> hint_seq{0};
     StreamingEngine* engine = nullptr;
     // No longer read anywhere in this file (finish_prefetch's own comment
     // explains why the direct VRAM-promotion call was removed) -- kept as a
@@ -353,6 +356,8 @@ public:
 
     void stop() {
         running.store(false, std::memory_order_release);
+        hint_seq.fetch_add(1, std::memory_order_release);
+        hint_seq.notify_all();
         for (auto& t : worker_threads) {
             if (t.joinable()) t.join();
         }
@@ -398,6 +403,8 @@ public:
                                               std::chrono::high_resolution_clock::now(), source,
                                               current_head - current_tail};
         head_ref.store(current_head + 1, std::memory_order_release);
+        hint_seq.fetch_add(1, std::memory_order_release);
+        hint_seq.notify_one();
         if (auto* s = layer_stat(layer_idx)) s->hints_pushed.fetch_add(1, std::memory_order_relaxed);
     }
 
@@ -503,7 +510,11 @@ private:
                 // this single LOW attempt this tick is not "skip LOW
                 // forever", just "don't wait behind it").
                 if (!try_claim(queue_lo, head_lo, tail_lo, hint, backlog)) {
-                    usleep(200);
+                    // Read the sequence before re-checking the lanes: a hint published after
+                    // this load changes hint_seq, so wait() returns at once instead of missing it.
+                    const uint32_t seen = hint_seq.load(std::memory_order_acquire);
+                    if (lanes_empty() && running.load(std::memory_order_acquire))
+                        hint_seq.wait(seen, std::memory_order_acquire);
                     continue;
                 }
             } else {
