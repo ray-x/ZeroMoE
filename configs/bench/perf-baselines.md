@@ -959,7 +959,14 @@ Cleanup note: after Trial 47 the measurement-only code was removed (evict/lock t
 
 Update (2026-10-20): `ZEROMOE_OFFLOAD_RETARGET` is now on by default whenever SSD offload is active; `=0` disables. See `docs/offload-retarget.md`.
 
-## GLM-5.3 UD-IQ2_M two hosts, split 40, NextN pipelined decode (2026-11-26, 6cde67d) -- CURRENT BEST GLM-5.3 DECODE (performance only; not parity-validated)
+## GLM-5.3 UD-IQ2_M two hosts, split 39, NextN pipelined decode (2026-11-27, master af9b84d builds) -- CURRENT BEST GLM-5.3 DECODE (performance only; not parity-validated)
+Same hosts, model, driver and 96 forced tokens as the split-40 section below; split 39 (host A layers 0-38, host B 39-77 + LM head + NextN) with host B's
+DDR pool raised to 87 GiB (`configs/cluster/glm53_split39_{a,b}.toml`, `CFG_BASE=glm53_split39`). 3 runs: **110.99, 110.48, 110.51 ms/token = 9.01 / 9.05 /
+9.05 tok/s**, 87.4% drafts accepted, zero expert disk loads on both hosts (split 40 in the same session: 112.74, 112.58 ms = 8.87 / 8.88; split 41: 113.77 =
+8.79). At the default 84 GiB pool, split 39 spills 20 experts to disk on host B (116.2 ms). Per-host breakdown and the sweep: `docs/models/glm53.md`
+(2026-11-27). Logs: `logs/glm53-cluster/split{39,40,41}-*` in the build tree (not tracked).
+
+## GLM-5.3 UD-IQ2_M two hosts, split 40, NextN pipelined decode (2026-11-26, 6cde67d) -- previous best (split 39 is 1.7% faster)
 Host A RTX 3090 + RTX 5060 Ti (layers 0-39, master), host B RTX 3090 + RTX 2080 Ti (layers 40-77 + LM head + NextN
 block 78), 10 GbE; GLM-5.3-UD-IQ2_M (aligned repack; host B reads `/llm/models/GLM-5.3-UD-IQ2_M`, which has
 `token_embd.weight`). Host B `spec_type = "draft-mtp"`; host A runs its layers for the NextN draft of the next token

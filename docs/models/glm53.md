@@ -8,6 +8,30 @@
 - **Placement:** dual GPU — 5060 Ti core (dense/attention/KV/LM head) + 3090 expert vault (22 GiB
   hot set), 64 GiB DDR pool, SSD-offloaded cold experts.
 
+## Update 2026-11-27: split 39 is 1.7% faster than split 40 (9.03 tok/s, forced tokens) with a larger host B pool
+
+NextN pipeline, 96 forced tokens (`bench/glm53/cluster/forced-tokens.txt`), master `af9b84d` builds on both hosts (host A RTX 3090 +
+RTX 5060 Ti, host B RTX 3090 + RTX 2080 Ti, 10 GbE), split k = host A runs layers [0, k). Per-host times from `[NET-NEXTN-PIPE]`
+(steps 2+): host A's pass on the speculative token, host B's compute.
+
+| split | host A pass | host B compute | ms/token | tok/s | drafts accepted | disk loads (A / B) |
+|---|---|---|---|---|---|---|
+| 41 | 102.8 | 86.1 | 113.77 | 8.79 | 89.5% | 0 / 0 |
+| 40 (the previous config), 2 runs | 100.6 | 91.9 | 112.74, 112.58 | 8.87, 8.88 | 89.5% | 0 / 0 |
+| 39, B pool 84 GiB | 97.4 | 103.1 | 116.18 | 8.61 | 91.6% | 0 / **20** (spilled) |
+| **39, B pool 87 GiB**, 3 runs (2 with overrides, 1 from the new config files) | 97.4-97.6 | 92.8 | 110.99, 110.48, 110.51 | **9.01, 9.05, 9.05** | 87.4% | 0 / 0 |
+
+- Run-to-run noise is about +-0.2 ms (split 40 twice: 112.74 / 112.58), so split 39 at 110.5-111.0 ms is a real 1.7% gain.
+- Host A is the bottleneck at 40 (its pass 100.6 ms against B's 91.9); each layer moved to host B saves about 3 ms of A's pass and
+  costs B about 1 ms. At 39 the hosts are nearly balanced (97.5 vs 92.8). Split 38 is untested; B's compute would rise and the
+  DDR pool need with it.
+- Every layer adds about 2.7 GiB to a host's DDR pool need. Host B at 39 layers needs about 87 GiB; the 84 GiB of the split-40 config
+  spilled 20 experts to disk and cost ~10 ms/token (116.2 ms). Use `configs/cluster/glm53_split39_{a,b}.toml`
+  (`CFG_BASE=glm53_split39 bench/glm53/cluster/run-pair.sh`): host B `graph_offload_ddr_gib = 87`, `host_ram_gb = 106`.
+- The split-40 run is also the GLM two-host regression gate for the speculation refactor: 8.87 tok/s, no layered calls, predictions
+  equal the forced list in 94 of 96 positions. `check_full_graph_moe_run.py --full-fit` still FAILS for GLM because the adapter has no
+  decode memory planner (`memory_plan=unknown`); the runs themselves are clean (`layered_s1_forwards=0`).
+
 ## Update 2026-11-26: NextN (MTP) pipelined decode, 8.6-8.9 tok/s (forced tokens) on two hosts
 
 Same hosts and split as below (host A RTX 3090 + RTX 5060 Ti, layers 0-39; host B RTX 3090 + RTX 2080 Ti, layers 40-77
