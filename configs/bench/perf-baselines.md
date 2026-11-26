@@ -104,6 +104,10 @@ Raw logs: `build_mtp_results/2026-11-14-merge-check/` (not tracked).
 | MTP, free-running | 64 | 5 | **72.99** (71.71-74.26), 25 cycles, 38 accepted | 2,013 |
 | MTP, free-running | 400 | 3 | **81.76** (73.36-81.91), 157 cycles, 242 accepted | 2,013 |
 | MTP, same text as the pre-cleanup binary | 64 | 2 x 3 | 70.22, 67.97 (old binary 69.64, 70.09) | 2,017, 2,019 |
+| 2026-11-26, f1d7d64 / master before the fix (host A, linux 6.18.60 LTS, driver 620.70.06): plain | 64 | 5-6 | 25-42 | 2,032-2,036 |
+| 2026-11-26, master before the fix: MTP | 64 | 6 | 47.66 (17.81-52.86), 27 cycles | 1,996 |
+| 2026-11-26, master + decode CPU headroom fix (77dd050): plain | 64 | 2 x 5 | **58.63, 59.87** (54.72-60.89) | 2,047 |
+| 2026-11-26, master + decode CPU headroom fix (77dd050): MTP | 64 | 5 | **65.93** (60.29-66.27), 28 cycles, 34.7 ms/cycle (Nov 14: 35.1) | 2,016 |
 
 Free-running MTP tok/s moves about +-5% with the generated text; compare configurations on identical text
 (`ZEROMOE_MTP_FOLLOW_DUMP/FILE`, `docs/experiments/qwen38-mtp-decode-experiments.md`). Teacher-forced plain decode is
