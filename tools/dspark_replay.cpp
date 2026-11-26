@@ -30,7 +30,7 @@ int main(int argc, char **argv) {
     else if (k == "--out") out = argv[i + 1];
     else if (k == "--gap-ms") gap_ms = std::atoi(argv[i + 1]);  // idle time before each draft (decode-loop cadence)
     else if (k == "--warm") warm = std::atoi(argv[i + 1]) != 0;  // keep the GPU warm during the gap
-    else if (k == "--hist-out") hist_out = argv[i + 1];  // "stage expert count" lines (needs ZEROMOE_DSPARK_EXPERT_STATS=1)
+    else if (k == "--hist-out") hist_out = argv[i + 1];  // "stage expert count" lines (turns the expert counting on)
     else { std::fprintf(stderr, "unknown option %s\n", k.c_str()); return 2; }
   }
   if (draft.empty() || target.empty() || dump.empty()) {
@@ -60,7 +60,9 @@ int main(int argc, char **argv) {
   std::fclose(f);
   std::string err;
   const auto t_load = std::chrono::steady_clock::now();
-  auto d = zeromoe::dspark::Draft::load(draft, target, device, err);
+  zeromoe::dspark::DraftOptions options;
+  options.expert_stats = !hist_out.empty();  // --hist-out needs the per-stage routed-expert counts
+  auto d = zeromoe::dspark::Draft::load(draft, target, device, err, options);
   if (!d) { std::fprintf(stderr, "draft load failed: %s\n", err.c_str()); return 1; }
   std::printf("loaded draft on CUDA%d in %.1f s; %zu records, block %d, window %d\n", device,
               std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count(), pos.size(),

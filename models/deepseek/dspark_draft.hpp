@@ -25,12 +25,20 @@ struct DraftResult {
   double ms = 0.0;                 // graph wall time of this draft() call
 };
 
+// Load-time options (the engine's dspark_* config keys; the offline replay tool sets them from its command line).
+struct DraftOptions {
+  // File of "stage expert" lines: only those experts are kept on the device; others are fetched when routed.
+  std::string resident_experts_file;
+  // Count the routed experts per stage (Draft::expert_histogram()).
+  bool expert_stats = false;
+};
+
 class Draft {
  public:
   // draft_path: dflash GGUF. target_path: a target GGUF shard holding token_embd.weight and output.weight
   // (any shard of a split works if it contains both; the other shards are not opened). device: CUDA ordinal.
   static std::unique_ptr<Draft> load(const std::string &draft_path, const std::string &target_path, int device,
-                                     std::string &err);
+                                     std::string &err, const DraftOptions &options = {});
   ~Draft();
 
   int block_size() const;
@@ -48,7 +56,7 @@ class Draft {
   // Keep the draft GPU at working clocks for about `microseconds` (one spinning thread on a side stream), so the
   // next draft() after an idle gap does not start at idle clocks. Cheap; call when the target pass starts.
   void keep_warm(int microseconds);
-  // Per-stage routed-expert counts (only with ZEROMOE_DSPARK_EXPERT_STATS=1).
+  // Per-stage routed-expert counts (only with DraftOptions::expert_stats / dspark_expert_stats).
   std::vector<std::vector<long>> expert_histogram() const;
 
   struct Impl;

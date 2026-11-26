@@ -93,6 +93,21 @@ struct EngineConfig {
   // DSpark (DFlash) speculative-decoding draft GGUF for DeepSeek-V4.1 Flash. Parsed and
   // validated at load (docs/design/dspark-support.md); the target taps its hidden states.
   std::string dspark_model_path;
+  // DSpark speculative decoding on the two-host DeepSeek-V4.1 cluster (docs/models/deepseek41-flash.md). Worker config:
+  // dspark_draft = a draft GGUF run on the worker (it decides acceptance and returns the next drafts), or
+  // dspark_send_taps = true when the master drafts (the worker returns the committed rows' taps). Master config:
+  // dspark_master_draft = the draft run on the master; dspark_threshold >= 0 turns speculation on (a draft goes out when its
+  // confidence is >= the threshold, at most dspark_max_drafts per pass; dspark_cost / dspark_draft_ms switch to the
+  // expected-rate policy); dspark_pipe = true runs the pipelined one-token decode. dspark_target = the target shard holding
+  // token_embd/output (the draft's embedding and head), dspark_device = the CUDA ordinal of the draft.
+  std::string dspark_draft, dspark_master_draft, dspark_target, dspark_cost, dspark_resident_experts;
+  int dspark_device = 1;
+  int dspark_max_drafts = 5;
+  double dspark_threshold = -1.0;  // < 0: off
+  double dspark_draft_ms = 6.0;    // the draft's time per pass, for the expected-rate policy
+  bool dspark_send_taps = false;
+  bool dspark_pipe = false;
+  bool dspark_expert_stats = false;
   // Optional: append one record per decoded token (position, input token, feature taps) to this
   // binary file, for the offline draft acceptance study (tools/dspark_study/).
   std::string dspark_dump_path;
@@ -2469,6 +2484,18 @@ inline bool EngineConfig::load(const std::string &path) {
   engram_model_path = doc.root.get_str("engram_model_path");
   dspark_model_path = doc.root.get_str("dspark_model_path");
   dspark_dump_path = doc.root.get_str("dspark_dump_path");
+  dspark_draft = doc.root.get_str("dspark_draft");
+  dspark_master_draft = doc.root.get_str("dspark_master_draft");
+  dspark_target = doc.root.get_str("dspark_target");
+  dspark_cost = doc.root.get_str("dspark_cost");
+  dspark_resident_experts = doc.root.get_str("dspark_resident_experts");
+  dspark_device = doc.root.get_int("dspark_device", dspark_device);
+  dspark_max_drafts = doc.root.get_int("dspark_max_drafts", dspark_max_drafts);
+  dspark_threshold = doc.root.get_double("dspark_threshold", dspark_threshold);
+  dspark_draft_ms = doc.root.get_double("dspark_draft_ms", dspark_draft_ms);
+  dspark_send_taps = doc.root.get_bool("dspark_send_taps", dspark_send_taps);
+  dspark_pipe = doc.root.get_bool("dspark_pipe", dspark_pipe);
+  dspark_expert_stats = doc.root.get_bool("dspark_expert_stats", dspark_expert_stats);
   model_format = doc.root.get_str("model_format", model_format);
   exl3_backend = doc.root.get_str("exl3_backend", exl3_backend);
   exl3_ggml_bridge_model_path =
@@ -3427,6 +3454,11 @@ inline void EngineConfig::print() const {
     LOG_STREAM_INFO() << "[CONFIG] Engram sidecar: " << engram_model_path << "\n";
   if (!dspark_model_path.empty())
     LOG_STREAM_INFO() << "[CONFIG] DSpark draft: " << dspark_model_path << "\n";
+  if (!dspark_draft.empty() || !dspark_master_draft.empty() || dspark_send_taps || dspark_threshold >= 0.0 || dspark_pipe)
+    LOG_STREAM_INFO() << "[CONFIG] DSpark speculation: worker draft=" << (dspark_draft.empty() ? "-" : dspark_draft)
+                      << " master draft=" << (dspark_master_draft.empty() ? "-" : dspark_master_draft)
+                      << " send_taps=" << dspark_send_taps << " threshold=" << dspark_threshold
+                      << " max_drafts=" << dspark_max_drafts << " pipe=" << dspark_pipe << " device=" << dspark_device << "\n";
   if (!mtp_model_path.empty())
     LOG_STREAM_INFO() << "[CONFIG] MTP model (shared draft-block checkpoint): "
                       << mtp_model_path << "\n";
@@ -3917,7 +3949,11 @@ model_path = "/path/to/model.gguf"
 model_format = "gguf"       # "gguf" or "exl3"
 model_load_only = false      # EXL3 metadata/payload load smoke; no inference
 # engram_model_path = "/path/to/DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf" # DSV4.1 table sidecar
-# dspark_model_path = "/path/to/dspark-DeepSeek-V4.1-Flash-1017-BF16.gguf" # DSpark draft (config check + feature taps; no speculation yet)
+# dspark_model_path = "/path/to/dspark-DeepSeek-V4.1-Flash-1017-BF16.gguf" # DSpark draft (config check + feature taps)
+# DSpark speculation, two-host DeepSeek-V4.1 (see docs/models/deepseek41-flash.md): worker side
+# dspark_draft = "/path/to/draft.gguf"  # draft run on the worker; or dspark_send_taps = true when the master drafts
+# master side: dspark_master_draft = "/path/to/draft.gguf", dspark_threshold = 0.5 (>= 0 turns it on), dspark_pipe = true
+# both: dspark_target = "/path/to/target-shard-with-token_embd.gguf", dspark_device = 1 (CUDA ordinal of the draft)
 # dense_model_path = "/path/to/dense-weights"  # optional: separate dense weights
 # spec_type = "none"           # or "draft-mtp"
 # spec_draft_model = "/path/to/mtp-draft.gguf"  # optional: a standalone

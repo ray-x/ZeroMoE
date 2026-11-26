@@ -100,7 +100,8 @@ Host A RTX 3090 + RTX 5060 Ti (layers [0,20), DSpark draft on the 5060 Ti), host
 [20,40)), 1 GbE. Recipe, configs and driver: `bench/deepseek41/cluster/README.md`, `configs/cluster/deepseek41_split20_best_*`.
 - Deterministic decode: the indexer's multi-row radix `top_k` wrote indices through atomics; `ggml_argsort_top_k`
   (bitonic) gives a fixed order (6353826).
-- Pipelined speculative decode (`ZEROMOE_DSPARK_PIPE=1`): host A computes its range for the draft's guess while host B
+- Pipelined speculative decode (`dspark_pipe = true` in host A's config, with `dspark_master_draft` there and `dspark_send_taps = true` on host B; the
+  DSpark settings are config keys, see the starter config): host A computes its range for the draft's guess while host B
   computes the current token; a miss restores the Engram history and rewinds. Same tokens as plain decode. The draft
   chain (default, confidence gate 0.5) reuses the draft block's next slot instead of a new draft pass.
 - Long sessions: eviction frequency bonus 4,096 (config `expert_evict_freq_bonus`) stops host B's LRU
