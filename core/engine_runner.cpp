@@ -283,6 +283,7 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
       !config.prefill_pin_file.empty() && !config.freeze_usage_stats;
   engine.ignore_eos = config.ignore_eos;
   engine.log_prompts_dir = config.log_prompts_dir;
+  engine.qwen4exp_decode_cpu_threads = config.qwen4exp_decode_cpu_threads;
   engine.omp_max_threads = config.omp_max_threads;
   if (engine.omp_max_threads <= 0) {
 #ifdef _OPENMP

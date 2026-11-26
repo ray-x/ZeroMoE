@@ -11,6 +11,7 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <thread>
 
 #if defined(ZEROMOE_USE_GGML_CUDA)
 
@@ -119,6 +120,17 @@ int env_decode_kv_capacity(int max_t, int required) {
 // (standalone repro, tests/option_b_split_reverify_howto.md section 19). Pinning thread i to
 // the i-th allowed CPU recovers most of it: host-node 22.75 -> 25.37 tok/s. Applied only in
 // host-node mode (binding hurts the plain scheduler-split modes).
+long decode_cpu_threads(const StreamingEngine &engine) {
+  if (engine.qwen4exp_decode_cpu_threads > 0)
+    return engine.qwen4exp_decode_cpu_threads;
+  // Leave two logical CPUs for the decode thread (it spins on the GPU), CUDA's
+  // threads and the OS. With every CPU holding a pinned pool worker, any of
+  // them preempts a worker and stalls the whole team at its barrier (16K plain
+  // decode on a 12-thread host: 12 threads 25-38 tok/s, 10 threads 60.5-62.2).
+  const long logical = static_cast<long>(std::thread::hardware_concurrency());
+  return std::max<long>(1, logical - 2);
+}
+
 void pin_host_node_threads(ggml_threadpool_params &p, int n_threads) {
   if (!env_qwen4exp_host_node_enabled())
     return;

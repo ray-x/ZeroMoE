@@ -2140,6 +2140,10 @@ struct EngineConfig {
   // above this value is still honored for that one region specifically.
   int omp_max_threads = 0;
 
+  // CPU threadpool size of the Qwen4Exp decode graph (cold experts run in
+  // its host node). 0 = auto: logical CPUs - 2.
+  int qwen4exp_decode_cpu_threads = 0;
+
   // Dedicated OMP team size for JUST attention_layer.cpp's causal
   // score/softmax/value-aggregate loop (mla_attention_absorbed_gguf's
   // `#pragma omp parallel for collapse(2)`) -- separate from omp_max_
@@ -3027,6 +3031,12 @@ gdn_proj_ggml = doc.root.get_bool("gdn_proj_ggml", gdn_proj_ggml);
   expert_fetch_threads =
       doc.root.get_int("expert_fetch_threads", expert_fetch_threads);
   omp_max_threads = doc.root.get_int("omp_max_threads", omp_max_threads);
+  qwen4exp_decode_cpu_threads =
+      doc.root.get_int("qwen4exp_decode_cpu_threads", qwen4exp_decode_cpu_threads);
+  if (qwen4exp_decode_cpu_threads < 0) {
+    std::cerr << "[CONFIG] qwen4exp_decode_cpu_threads must be >= 0\n";
+    return false;
+  }
   attn_score_threads =
       doc.root.get_int("attn_score_threads", attn_score_threads);
   // NOTE: these four were previously missing from parsing entirely --

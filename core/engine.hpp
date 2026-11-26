@@ -492,6 +492,7 @@ public:
     int expert_repin_min_hits = 2;
     bool capture_prefill_usage = false; // derived from prefill_pin_file and freeze_usage_stats
     int omp_max_threads = 0; // EngineConfig::omp_max_threads; set by -t/--threads
+    int qwen4exp_decode_cpu_threads = 0; // EngineConfig::qwen4exp_decode_cpu_threads
   bool ignore_eos = false; // continue generation past EOS/stop tokens
     std::string log_prompts_dir; // --log-prompts-dir; empty disables token logs
     int qwen4exp_option_b_global_floor_per_layer = 1;

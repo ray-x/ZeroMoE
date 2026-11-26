@@ -139,6 +139,8 @@ int env_decode_kv_capacity(int max_t, int required);
 inline ggml_type qwen4exp_decode_kv_type() { return GGML_TYPE_F16; }
 
 void pin_host_node_threads(ggml_threadpool_params &p, int n_threads);
+// CPU threadpool size for a decode graph: qwen4exp_decode_cpu_threads, or logical CPUs - 2 when 0.
+long decode_cpu_threads(const StreamingEngine &engine);
 bool graph_cuda_host_buffers();
 bool graph_match_llama_cpp_topology(const FullGraph &graph);
 bool graph_layout_debug();
