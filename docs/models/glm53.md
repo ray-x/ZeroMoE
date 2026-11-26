@@ -8,6 +8,31 @@
 - **Placement:** dual GPU — 5060 Ti core (dense/attention/KV/LM head) + 3090 expert vault (22 GiB
   hot set), 64 GiB DDR pool, SSD-offloaded cold experts.
 
+## Update 2026-11-27 (3): `graph_prefill_split = "auto"` is safe but changes nothing on host A; planner decode constant calibrated
+
+Single-host GLM, host A (RTX 3090 + RTX 5060 Ti CoreEngine, 13.01 GiB of dense weights on the 5060 Ti), 985-token prompt, `graph_prefill_chunk = 128`,
+8 generated tokens (`zeromoe bench --bench-prompt`), `graph_offload_ddr_gib = 80`, model files dropped from the page cache before each run:
+
+| graph_prefill_split | prefill 985 tokens | decode |
+|---|---|---|
+| 0.63 (default), 2 runs, master | 25.66, 25.69 tok/s (38.38 s, 38.34 s) | 1.16 tok/s (incl. decode-graph setup) |
+| "auto" (= 0.33 here), 2 runs | 25.73, 25.59 tok/s (38.29 s, 38.50 s) | 1.16-1.17 |
+| 0.63, build `af9b84d` (before the planner) | 25.87 tok/s | 1.31 (8-token wall, one run) |
+
+- No difference: the prefetch ring is OFF for both ("ring + workspace need 5.54 GiB at 0.63 / 3.74 at 0.33, 1.34 GiB free": the 5060 Ti has 13 GiB of
+  dense weights), and the graphs are identical (9751 nodes, 601 splits, 0.57 GiB workspace). On this single-host layout the setting has no effect.
+  It could matter only where the core GPU has VRAM for the ring; the 0.63 default is right when the core GPU is the x16 card
+  (balanced share ~0.66) and about 2x too high when it is the x8 card (balanced 0.34-0.36, `tools/pcie_split_bench.cu`: 0.63 takes 1.75-1.87x the
+  optimum copy time). Default left at 0.63.
+- Bug found and fixed (`5b7e7f3`): the graph build (`ggml_glm5next_graph_build.cpp`) read the raw setting for its own compute split and treated
+  anything outside (0, 1) as "no split", so "auto" (a negative sentinel) disabled it there while the ring resolved it to 0.33. The 985-token graph then
+  needed 2.1+ GiB on the 5060 Ti and ran out of memory. `resolved_prefill_split()` is now the single resolver for both.
+- Host-memory check (pre-existing, flaky): `prefill batch ... (host: 11.9 GiB available, 13.0 needed); declining before any allocation`
+  made two default-split runs fail with the 84 GiB pool; 80 GiB plus dropping the model from the page cache avoids it.
+- Planner calibration (`0e3c5e4`): decode workspace constant 1.5 GiB instead of 2.25 (peak on the 5060 Ti: 14.91 GiB used with 13.01 GiB dense, 0.34 GiB
+  decode arena, ~0.29 GiB context). With 2.25 the planner refused this single-host run (15.60 GiB needed, 15.26 free).
+- `--prompt` is ignored by the native engine (it only reaches the EXL3 delegate); use `zeromoe bench --bench-prompt <file>` for a prompt run.
+
 ## Update 2026-11-27 (2): GLM-DSA decode memory planner; `--full-fit` gate passes on both hosts
 
 `GlmDsaGraphModel::plan_decode_memory()` (`glm5next_decode_memory_needs()` in `models/glm/ggml_glm5next_graph_partial.cpp`) now reports
