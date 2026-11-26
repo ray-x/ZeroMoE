@@ -288,10 +288,7 @@ ggml_tensor *build_ffn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
   // wall time did not drop -- it needs the expert copies prefetched ahead of the router).
   int split_at = 0;
   if (!g.decode_mode && g.S >= 64 && g.gpu1 && offload_layer(layer) && !gate_up && ge && ue && de) {
-    static const double ratio = [] {
-      const double v = zeromoe::graphsettings::active_settings().tun.prefill_split.value;
-      return v > 0.0 && v < 1.0 ? v : 1.0;
-    }();
+    const double ratio = resolved_prefill_split(g);
     if (const PartialExpertLayer *pl = partial_layer(g, layer); pl && ratio > 0.0 && ratio < 1.0 && pl->cold.size() >= 16) {
       std::vector<int> sorted(pl->cold.begin(), pl->cold.end());
       std::sort(sorted.begin(), sorted.end());
