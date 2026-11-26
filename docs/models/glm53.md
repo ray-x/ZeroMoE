@@ -8,6 +8,36 @@
 - **Placement:** dual GPU — 5060 Ti core (dense/attention/KV/LM head) + 3090 expert vault (22 GiB
   hot set), 64 GiB DDR pool, SSD-offloaded cold experts.
 
+## Update 2026-11-26: NextN (MTP) pipelined decode, 8.4 tok/s free-running on two hosts
+
+Same hosts and split as below (host A RTX 3090 + RTX 5060 Ti, layers 0-39; host B RTX 3090 + RTX 2080 Ti, layers 40-77
++ LM head), GLM-5.3 UD-IQ2_M, 22-token prompt, commit 6cde67d on both hosts.
+
+| run | drafts accepted | ms/token | tok/s steady | decode wall |
+|---|---|---|---|---|
+| plain, 96 forced tokens | - | 201.0 | 5.0 | - |
+| NextN pipeline, 96 forced tokens | 75.8% | 129.4 | 7.73 | 7.03 |
+| NextN pipeline, 160 free-running tokens | 87.4% | 119.1 | **8.40** | 7.90 |
+
+- **NextN block as a graph** (`models/glm/ggml_glm5next_graph_nextn.cpp`, host B, `spec_type = "draft-mtp"`):
+  llama.cpp 8baabd53b `graph_mtp` op for op. Each token at position p is paired with the trunk's hidden state of
+  p - 1 *after* `output_norm` (the old layered path fed the pre-norm state to `hnorm`, a likely cause of its 58%), the
+  block keeps its own F16 KV cache, the dense weights sit on the CoreEngine GPU (bound to the dense arena where it
+  holds them), and the 256 Q2_K/Q3_K experts (3.26 GiB) run on host B's CPU. 4.3 ms per draft (old path 132-185 ms).
+  The graph is rebuilt for every call: running one cgraph through the scheduler a second time faulted on the GPU.
+  Host B needs a model folder with `token_embd.weight` (`/llm/models/GLM-5.3-UD-IQ2_M`).
+- **Pipeline** (`core/cluster_range_net.cpp`, automatic when the worker returns a draft): the draft rides in the
+  result's carry (4 bytes). While host B computes position p, host A computes its layers for the draft of p + 1; on a
+  hit that boundary goes out at once, on a miss host A rewinds its decode position
+  (`glm5next_full_graph_decode_rewind`; the KV rows are overwritten) and recomputes p + 1. Per token = host A's pass
+  (~103 ms) + one more host-A pass per miss; the wait for host B is ~2 ms.
+- **Output:** host B only ever computes kept tokens; with forced tokens its predictions equal the reference 87/96
+  (plain build 88/96, the usual near-tie flips); the free-running text is coherent.
+- **Speculator choice: MTP stays** (`docs/experiments/glm53-speculators.md`). Next-token acceptance in llama.cpp over
+  four prompts: MTP 87.0%, DSpark Q8_0 86.2%; DFlash2 Q8_0 88.1% on one prompt. DSpark and DFlash2 need 1.4-2.5 GB of
+  VRAM against MTP's ~0.3 GB, and in this two-stage pipeline only the next-token guess counts (a block draft pays
+  only through batched verification, ~1.8x per extra token here).
+
 ## Update 2026-11-25 (2): two hosts at 4.8 tok/s with long prompts; what each overlap attempt gave
 
 Two hosts, split 40 (host A RTX 3090 + RTX 5060 Ti, 6-core W-2235; host B RTX 3090 + RTX 2080 Ti, 10-core W-2255;

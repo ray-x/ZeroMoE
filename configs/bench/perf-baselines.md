@@ -863,7 +863,19 @@ Cleanup note: after Trial 47 the measurement-only code was removed (evict/lock t
 
 Update (2026-10-20): `ZEROMOE_OFFLOAD_RETARGET` is now on by default whenever SSD offload is active; `=0` disables. See `docs/offload-retarget.md`.
 
-## GLM-5.3 UD-IQ2_M two hosts, split 40 (2026-11-24, bc16942) -- CURRENT BEST GLM-5.3 DECODE (performance only; not parity-validated)
+## GLM-5.3 UD-IQ2_M two hosts, split 40, NextN pipelined decode (2026-11-26, 6cde67d) -- CURRENT BEST GLM-5.3 DECODE (performance only; not parity-validated)
+Host A RTX 3090 + RTX 5060 Ti (layers 0-39, master), host B RTX 3090 + RTX 2080 Ti (layers 40-77 + LM head + NextN
+block 78), 10 GbE; GLM-5.3-UD-IQ2_M (aligned repack; host B reads `/llm/models/GLM-5.3-UD-IQ2_M`, which has
+`token_embd.weight`). Host B `spec_type = "draft-mtp"`; host A runs its layers for the NextN draft of the next token
+while host B computes the current one. 22-token prompt, `--threads 10` on host B. Driver `bench/glm53/cluster/run-pair.sh`.
+| run | drafts accepted | per token (from step 2) | tok/s steady | tok/s decode wall |
+|---|---|---|---|---|
+| plain decode, 96 forced tokens (same build, no spec_type) | - | 201.0 ms | 5.0 | - |
+| NextN pipeline, 96 forced tokens | 75.8% (72/95) | 129.4 ms | **7.73** | 7.03 |
+| NextN pipeline, 160 free-running tokens | 87.4% (139/159) | 119.1 ms | **8.40** | 7.90 |
+NextN draft 4.3 ms per token on host B. Forced-token predictions equal the reference tokens 87/96 (plain 88/96).
+
+## GLM-5.3 UD-IQ2_M two hosts, split 40 (2026-11-24, bc16942) -- superseded (plain decode now 5.0 tok/s, see above)
 Host A RTX 3090 + RTX 5060 Ti (layers 0-39), host B RTX 3090 + RTX 2080 Ti (layers 40-77 + LM head), 10 GbE;
 GLM-5.3-UD-IQ2_M (aligned repack). Decode 3.7-3.8 tok/s end to end, 32 tokens, 22-token prompt, 0 expert disk loads.
 Single host A on the same build: 1.86 tok/s Rates / 1.97 first-to-last (84 GiB pool + rebuilt 51 GiB offload store on
