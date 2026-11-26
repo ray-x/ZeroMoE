@@ -23,6 +23,7 @@
 #include "ggml.h"
 #include "ggml_deepseek_v41_graph.hpp"
 #include "ggml_glm5next_graph.hpp"
+#include "pipeline.hpp"
 #include "graph_settings_global.hpp"
 
 #include <algorithm>
@@ -732,67 +733,48 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
       if (!engine.qwen4exp_full_graph_failure.empty()) return std::unexpected("graph failed: " + engine.qwen4exp_full_graph_failure);
       return {};
     };
-    int ppos = n, cur = forced.empty() ? generated.back() : forced[0], guess = draft_of(last_out);
-    bool cur_ready = false;
-    long hits = 0, misses = 0, steps = 0, w_steps = 0;
-    double w_ms = 0, w_redo = 0, w_spec = 0, w_wait = 0;
     ResultPayload prev;
     std::string why;
-    const auto t_dec = Clock::now();
-    while (static_cast<int>(generated.size()) < live + 1) {
-      const auto t_step = Clock::now();
-      double redo_ms = 0, spec_ms = 0, wait_ms = 0;
-      if (!cur_ready) {
-        const auto t0 = Clock::now();
-        if (auto r = a_pass(cur, ppos, bnd_cur); !r) return std::unexpected("net master: pipe pass: " + r.error());
-        redo_ms = ms_since(t0);
-      }
-      const std::int32_t t32 = cur;
+    zeromoe::spec::PipelineHooks hooks;
+    hooks.pass = [&](int tok, int p, int slot) { return a_pass(tok, p, slot == 0 ? bnd_cur : bnd_spec); };
+    hooks.submit = [&](int tok) -> std::expected<void, std::string> {
+      const std::int32_t t32 = tok;
       keep_gpus_warm();
       if (ms.submit(false, &t32, 1, bnd_cur.data(), prow * sizeof(float), nullptr, 0, &why) != Status::Ok)
-        return std::unexpected("net master: pipe submit: " + why);
-      const int i = ppos - n;  // decode step index of position ppos
-      const bool spec = static_cast<int>(generated.size()) + 1 < live + 1 && guess >= 0;
-      const auto t_spec = Clock::now();
-      if (spec)
-        if (auto r = a_pass(guess, ppos + 1, bnd_spec); !r) return std::unexpected("net master: pipe spec pass: " + r.error());
-      spec_ms = ms_since(t_spec);
-      const auto t_wait = Clock::now();
-      if (ms.collect(prev, &why) != Status::Ok) return std::unexpected("net master: pipe collect: " + why);
-      wait_ms = ms_since(t_wait);
-      if (prev.ids.empty()) return std::unexpected("net master: empty result");
-      generated.push_back(prev.ids[0]);
-      const int x = forced.empty() ? prev.ids[0] : forced[static_cast<size_t>(i) + 1];
-      const bool hit = spec && x == guess;
-      if (hit) {
-        ++hits;
-        std::swap(bnd_cur, bnd_spec);
-        cur_ready = true;
-      } else {
-        if (spec) {
-          ++misses;
-          glm5next_full_graph_decode_rewind(engine, ppos + 1);
-        }
-        cur_ready = false;
-      }
-      guess = draft_of(prev);
-      ++ppos;
-      cur = x;
-      const double step_ms = ms_since(t_step);
+        return std::unexpected(why);
+      return {};
+    };
+    hooks.collect = [&]() -> std::expected<int, std::string> {
+      if (ms.collect(prev, &why) != Status::Ok) return std::unexpected(why);
+      if (prev.ids.empty()) return std::unexpected(std::string("empty result"));
+      return prev.ids[0];
+    };
+    hooks.guess = [&](int) -> std::expected<int, std::string> { return draft_of(prev); };
+    hooks.keep = [&](int step, int predicted) {
+      return forced.empty() ? predicted : forced[static_cast<size_t>(step) + 1];
+    };
+    hooks.on_miss = [&](int p) { glm5next_full_graph_decode_rewind(engine, p); };
+    hooks.swap_slots = [&] { std::swap(bnd_cur, bnd_spec); };
+    hooks.observe_step = [&](long step, int p, bool hit, double redo, double spec_ms, double wait, double step_ms) {
       LOG_INFO("[NET-NEXTN-PIPE] step=%ld pos=%d hit=%d redo_ms=%.3f spec_ms=%.3f wait_ms=%.3f b_ms=%.3f step_ms=%.3f\n",
-               steps, ppos - 1, hit ? 1 : 0, redo_ms, spec_ms, wait_ms, prev.us_compute / 1000.0, step_ms);
-      if (steps >= 2) { w_ms += step_ms; w_redo += redo_ms; w_spec += spec_ms; w_wait += wait_ms; ++w_steps; }
-      ++steps;
-    }
-    const double dec_wall = ms_since(t_dec);
+               step, p, hit ? 1 : 0, redo, spec_ms, wait, prev.us_compute / 1000.0, step_ms);
+    };
+    zeromoe::spec::PipelineStart start;
+    start.pos = n;
+    start.token = forced.empty() ? generated.back() : forced[0];
+    start.first_guess = draft_of(last_out);
+    start.tokens = live;
+    start.warm_skip = 2;
+    auto st = zeromoe::spec::run_pipeline(start, hooks, generated);
+    if (!st) return std::unexpected("net master: " + st.error());
     ms.end(&reason);
     generated.resize(static_cast<size_t>(live) + 1);
-    const double ws = std::max<long>(1, w_steps);
+    const double ws = std::max<long>(1, st->warm_steps);
     LOG_INFO("[NET-NEXTN-PIPE-SUMMARY] split %d: %d tokens, drafts %ld hit / %ld miss (%.1f%%); per token from step 2: "
              "redo %.2f + speculative %.2f + wait %.2f = %.2f ms -> %.2f tok/s; decode wall %.1f ms (%.2f tok/s)\n",
-             hi, live, hits, misses, hits + misses ? 100.0 * hits / (hits + misses) : 0.0, w_redo / ws, w_spec / ws,
-             w_wait / ws, w_ms / ws, w_ms > 0 ? 1000.0 * w_steps / w_ms : 0.0, dec_wall,
-             dec_wall > 0 ? 1000.0 * live / dec_wall : 0.0);
+             hi, live, st->hits, st->misses, 100.0 * st->acceptance(), st->warm_redo / ws, st->warm_spec / ws,
+             st->warm_wait / ws, st->warm_ms_per_token(), st->warm_ms > 0 ? 1000.0 * st->warm_steps / st->warm_ms : 0.0,
+             st->wall_ms, st->wall_ms > 0 ? 1000.0 * live / st->wall_ms : 0.0);
     if (!config.cluster_boundary_out.empty()) {
       std::error_code ec;
       fs::create_directories(config.cluster_boundary_out, ec);
@@ -901,8 +883,6 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
         std::memcpy(car.data(), engine.hc_pending_pre_mix.data(), static_cast<size_t>(HC) * sizeof(float));
         return {};
       };
-      int ppos = n, cur = generated.back(), guess = drafts.empty() ? -1 : drafts[0];
-      bool cur_ready = false, have_guess = true;
       // Draft chain: walk the draft block. Its slots predict positions chain_pos0.. ; while every token so far
       // matched and the draft's confidence for the next slot is >= kChainConf, that slot is the next guess and the
       // draft is not run (taps are still injected). A/B 2026-11-22: 0.5 beats no chain (+3.8% benchmark prompt,
@@ -913,95 +893,85 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
       int chain_pos0 = n + 1;
       long chained = 0;
       ResultPayload prev;
-      long hits = 0, misses = 0, steps = 0, w_steps = 0;
-      double w_ms = 0, w_redo = 0, w_spec = 0, w_wait = 0;
-      const auto t_dec = Clock::now();
       std::string why;
-      while (static_cast<int>(generated.size()) < live + 1) {
-        const auto t_step = Clock::now();
-        double redo_ms = 0, spec_ms = 0, wait_ms = 0;
-        if (!cur_ready) {
-          const auto t0 = Clock::now();
-          if (auto r = a_pass(cur, ppos, bnd_cur, car_cur); !r) return std::unexpected("net master: pipe pass: " + r.error());
-          redo_ms = ms_since(t0);
-        }
-        const std::int32_t t32 = cur;
+      std::vector<std::int32_t> engram_hist;
+      int engram_next = 0;
+      zeromoe::spec::PipelineHooks hooks;
+      hooks.pass = [&](int tok, int p, int slot) {
+        return slot == 0 ? a_pass(tok, p, bnd_cur, car_cur) : a_pass(tok, p, bnd_spec, car_spec);
+      };
+      hooks.submit = [&](int tok) -> std::expected<void, std::string> {
+        const std::int32_t t32 = tok;
         keep_gpus_warm();
         if (ms.submit(false, &t32, 1, bnd_cur.data(), prow * sizeof(float), car_cur.data(),
                       static_cast<size_t>(HC) * sizeof(float), &why) != Status::Ok)
-          return std::unexpected("net master: pipe submit: " + why);
-        const auto t_spec = Clock::now();
-        if (!have_guess) {
-          const int q = ppos + 1;  // position the guessed pass computes
-          const bool from_chain = !chain.empty() && q >= chain_pos0 &&
-                                  q < chain_pos0 + static_cast<int>(chain.size()) &&
-                                  (static_cast<size_t>(q - chain_pos0) >= chain_conf.size() ||
-                                   chain_conf[static_cast<size_t>(q - chain_pos0)] >= kChainConf);
-          parse_skip_draft = from_chain;
-          if (!parse(prev, 1, static_cast<size_t>(HC) * sizeof(float), acc, drafts, conf))
-            return std::unexpected("net master: bad DSpark result (pipe)");
-          parse_skip_draft = false;
-          if (from_chain) {
-            guess = chain[static_cast<size_t>(q - chain_pos0)];
-            ++chained;
-          } else {
-            chain = drafts;
-            chain_conf = conf;
-            chain_pos0 = q;
-            guess = drafts[0];
-          }
+          return std::unexpected(why);
+        return {};
+      };
+      hooks.collect = [&]() -> std::expected<int, std::string> {
+        if (ms.collect(prev, &why) != Status::Ok) return std::unexpected(why);
+        if (prev.ids.empty()) return std::unexpected(std::string("empty result"));
+        return prev.ids[0];
+      };
+      hooks.guess = [&](int q) -> std::expected<int, std::string> {
+        const bool from_chain = !chain.empty() && q >= chain_pos0 &&
+                                q < chain_pos0 + static_cast<int>(chain.size()) &&
+                                (static_cast<size_t>(q - chain_pos0) >= chain_conf.size() ||
+                                 chain_conf[static_cast<size_t>(q - chain_pos0)] >= kChainConf);
+        parse_skip_draft = from_chain;
+        const bool ok = parse(prev, 1, static_cast<size_t>(HC) * sizeof(float), acc, drafts, conf);
+        parse_skip_draft = false;
+        if (!ok) return std::unexpected(std::string("bad DSpark result"));
+        if (from_chain) {
+          ++chained;
+          return chain[static_cast<size_t>(q - chain_pos0)];
         }
-        const bool spec = static_cast<int>(generated.size()) + 1 < live + 1 && guess >= 0;
-        const auto engram_hist = engine.dsv41_engram_tok_hist;
-        const auto engram_next = engine.dsv41_engram_next_pos;
-        if (spec)
-          if (auto r = a_pass(guess, ppos + 1, bnd_spec, car_spec); !r) return std::unexpected("net master: pipe spec pass: " + r.error());
-        spec_ms = ms_since(t_spec);
-        const auto t_wait = Clock::now();
-        if (ms.collect(prev, &why) != Status::Ok) return std::unexpected("net master: pipe collect: " + why);
-        wait_ms = ms_since(t_wait);
-        if (prev.ids.empty()) return std::unexpected("net master: empty result");
-        const int x = prev.ids[0];
-        generated.push_back(x);
-        if (!chain.empty()) {  // keep the chain only while every token it covers matched
-          const int r = ppos + 1;
-          if (r < chain_pos0 || r >= chain_pos0 + static_cast<int>(chain.size()) ||
-              chain[static_cast<size_t>(r - chain_pos0)] != x)
-            chain.clear();
-        }
-        if (spec && x == guess) {
-          ++hits;
-          std::swap(bnd_cur, bnd_spec);
-          std::swap(car_cur, car_spec);
-          cur_ready = true;
-        } else {
-          if (spec) {
-            ++misses;
-            engine.dsv41_engram_tok_hist = engram_hist;
-            engine.dsv41_engram_next_pos = engram_next;
-            deepseek_v41_decode_rewind(engine, ppos + 1);
-          }
-          cur_ready = false;
-        }
-        ++ppos;
-        cur = x;
-        have_guess = false;
-        const double step_ms = ms_since(t_step);
-        LOG_INFO("[NET-DSPARK-PIPE] step=%ld pos=%d hit=%d redo_ms=%.3f spec_ms=%.3f wait_ms=%.3f step_ms=%.3f\n", steps,
-                 ppos - 1, spec && x == guess ? 1 : 0, redo_ms, spec_ms, wait_ms, step_ms);
-        if (steps >= 8) { w_ms += step_ms; w_redo += redo_ms; w_spec += spec_ms; w_wait += wait_ms; ++w_steps; }
-        ++steps;
-      }
-      const double dec_wall = ms_since(t_dec);
+        chain = drafts;
+        chain_conf = conf;
+        chain_pos0 = q;
+        return drafts[0];
+      };
+      hooks.keep = [](int, int predicted) { return predicted; };  // every token is the worker's argmax
+      hooks.snapshot = [&] {
+        engram_hist = engine.dsv41_engram_tok_hist;
+        engram_next = engine.dsv41_engram_next_pos;
+      };
+      hooks.observe = [&](int r, int x) {  // keep the chain only while every token it covers matched
+        if (!chain.empty() && (r < chain_pos0 || r >= chain_pos0 + static_cast<int>(chain.size()) ||
+                               chain[static_cast<size_t>(r - chain_pos0)] != x))
+          chain.clear();
+      };
+      hooks.on_miss = [&](int p) {
+        engine.dsv41_engram_tok_hist = engram_hist;
+        engine.dsv41_engram_next_pos = engram_next;
+        deepseek_v41_decode_rewind(engine, p);
+      };
+      hooks.swap_slots = [&] {
+        std::swap(bnd_cur, bnd_spec);
+        std::swap(car_cur, car_spec);
+      };
+      hooks.observe_step = [&](long step, int p, bool hit, double redo, double spec_ms, double wait, double step_ms) {
+        LOG_INFO("[NET-DSPARK-PIPE] step=%ld pos=%d hit=%d redo_ms=%.3f spec_ms=%.3f wait_ms=%.3f step_ms=%.3f\n", step,
+                 p, hit ? 1 : 0, redo, spec_ms, wait, step_ms);
+      };
+      zeromoe::spec::PipelineStart start;
+      start.pos = n;
+      start.token = generated.back();
+      start.first_guess = drafts.empty() ? -1 : drafts[0];
+      start.tokens = live;
+      start.warm_skip = 8;
+      auto st = zeromoe::spec::run_pipeline(start, hooks, generated);
+      if (!st) return std::unexpected("net master: " + st.error());
       ms.end(&reason);
       generated.resize(static_cast<size_t>(live) + 1);
-      const double ws = std::max<long>(1, w_steps);
+      const double ws = std::max<long>(1, st->warm_steps);
       LOG_INFO("[NET-DSPARK-PIPE-SUMMARY] split %d: %d tokens, guesses %ld hit / %ld miss (%.1f%%); warm per token: "
                "redo %.2f + submit-to-collect (draft + spec %.2f, wait %.2f) = %.2f ms -> %.2f tok/s; decode wall %.1f ms "
                "(%.2f tok/s incl. warm-up)\n",
-               hi, live, hits, misses, hits + misses ? 100.0 * hits / (hits + misses) : 0.0, w_redo / ws, w_spec / ws,
-               w_wait / ws, w_ms / ws, w_ms > 0 ? 1000.0 * w_steps / w_ms : 0.0, dec_wall,
-               dec_wall > 0 ? 1000.0 * live / dec_wall : 0.0);
+               hi, live, st->hits, st->misses, 100.0 * st->acceptance(), st->warm_redo / ws, st->warm_spec / ws,
+               st->warm_wait / ws, st->warm_ms_per_token(),
+               st->warm_ms > 0 ? 1000.0 * st->warm_steps / st->warm_ms : 0.0, st->wall_ms,
+               st->wall_ms > 0 ? 1000.0 * live / st->wall_ms : 0.0);
       if (m_calls)
         LOG_INFO("[NET-MASTER-DSPARK] %ld draft passes: draft %.3f ms/pass, inject %.3f ms/pass; %ld guesses from "
                  "the draft chain\n", m_calls, m_draft_ms / m_calls, m_inject_ms / m_calls, chained);

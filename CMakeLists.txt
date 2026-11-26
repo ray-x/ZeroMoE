@@ -523,6 +523,7 @@ set(ZEROMOE_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/models/glm
     ${CMAKE_CURRENT_SOURCE_DIR}/models/mimo
     ${CMAKE_CURRENT_SOURCE_DIR}/models/deepseek
+    ${CMAKE_CURRENT_SOURCE_DIR}/models/spec
     ${CMAKE_CURRENT_SOURCE_DIR}/backends/cpu
     ${CMAKE_CURRENT_SOURCE_DIR}/backends/cuda
     ${CMAKE_CURRENT_SOURCE_DIR}/backends/ggml

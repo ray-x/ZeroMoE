@@ -21,7 +21,7 @@ CXX="${CXX:-c++}"                 # c++ -> clang++ on macOS, g++ on most Linux
 BIN="${BIN:-./build/test_components}"
 # Mirror CMakeLists.txt's ZEROMOE_INCLUDE_DIRS. The headers are split by
 # component under the repo root; there is no top-level include/ directory.
-REPO_INC="-Icore -Inet -Imemory -Imodels/base -Imodels/graph -Imodels/qwen -Imodels/glm -Imodels/mimo -Imodels/deepseek -Ibackends/cpu -Ibackends/cuda -Ibackends/ggml -Ibackends/exl3"
+REPO_INC="-Icore -Inet -Imemory -Imodels/base -Imodels/graph -Imodels/qwen -Imodels/glm -Imodels/mimo -Imodels/deepseek -Imodels/spec -Ibackends/cpu -Ibackends/cuda -Ibackends/ggml -Ibackends/exl3"
 SRC="tests/test_components.cpp"
 SUPPORT_SRCS="backends/exl3/exl3_cpu.cpp backends/exl3/exl3_model_loader.cpp models/base/safetensors_adapter.cpp"
 
