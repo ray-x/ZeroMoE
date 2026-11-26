@@ -1963,7 +1963,9 @@ int glm5next_default_prefill_chunk() { return 63; }  // < 64: the second GPU nee
 // valid, every expert then streams from DDR) and take whatever is left, so this is the floor the model cannot run below.
 // Core GPU: dense weights + max(prefill graph, decode graph). The prompt graph and the decode graph are never resident
 // together (decode replaces the prompt graph, and the decode state arena only exists from the first decode build), so the
-// workspaces do not add: prefill = 1.75 GiB + 0.85 MiB/token of the chunk, decode = 2.25 GiB + the decode state arena
+// workspaces do not add: prefill = 1.75 GiB + 0.85 MiB/token of the chunk (measured 1.49 GiB at 128 tokens), decode = 1.5 GiB
+// workspace + the decode state arena (measured on host A, single host, the RTX 5060 Ti as CoreEngine: 14.91 GiB peak used with
+// 13.01 GiB dense, 0.34 GiB arena and ~0.29 GiB CUDA context, i.e. ~1.3 GiB of decode workspace; 1.5 keeps a margin)
 // (init_decode_state_arena: latent KV per owned layer at max_t rounded up to 256, F16, plus the sparse-indexer key caches;
 // the indexer term is an upper bound, added for every owned layer that has an indexer projection). These are the
 // constants core_hot_budget_gib() uses, but it SUMS prefill and decode on top of the dense weights as a deliberately
@@ -1993,13 +1995,13 @@ std::vector<Glm5NextDeviceNeed> glm5next_decode_memory_needs(const StreamingEngi
   }
   const size_t dense = core_dense_bytes(e);
   const size_t prefill_graph = (size_t)((1.75 + 0.85 * chunk / 1024.0) * kGiB);
-  const size_t decode_graph = kv + (size_t)(2.25 * kGiB);
+  const size_t decode_graph = kv + (size_t)(1.5 * kGiB);
   Glm5NextDeviceNeed core_need;
   core_need.device = core;
   core_need.required = dense + std::max(prefill_graph, decode_graph);
   core_need.available = device_free_bytes(core);
   char what[256];
-  std::snprintf(what, sizeof what, "dense weights %.2f GiB + the larger of the %d-token prefill graph %.2f GiB and the decode graph %.2f GiB (KV/indexer state %.2f GiB for %zu layers at capacity %lld, plus 2.25 GiB workspace)",
+  std::snprintf(what, sizeof what, "dense weights %.2f GiB + the larger of the %d-token prefill graph %.2f GiB and the decode graph %.2f GiB (KV/indexer state %.2f GiB for %zu layers at capacity %lld, plus 1.5 GiB workspace)",
                 dense / kGiB, chunk, prefill_graph / kGiB, decode_graph / kGiB, kv / kGiB, owned, (long long)cap);
   core_need.what = what;
   out.push_back(core_need);
