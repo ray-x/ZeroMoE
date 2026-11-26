@@ -15,7 +15,8 @@ using namespace glm5next_graph;
 bool glm5next_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
                                         const int *) {
   const auto prepare_start = std::chrono::steady_clock::now();
-  if (!graph_enabled_for(engine) || engine.mtp_enabled || pos_base < 0 ||
+  // MTP's own speculator runs on the legacy path; a cluster node keeps the graph and drafts with the NextN graph.
+  if (!graph_enabled_for(engine) || (engine.mtp_enabled && engine.cluster_layer_hi <= 0) || pos_base < 0 ||
       engine.max_t <= 0 ||
       pos_base >= engine.max_t)
     return false;
@@ -368,6 +369,13 @@ bool glm5next_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
            "total=%.0f ms\n",
            pos_base, capacity, g_graph->kda_layers.size(),
            g_graph->dsa_layers.size(), state_ms, prepare_ms);
+  return true;
+}
+
+bool glm5next_full_graph_decode_rewind(StreamingEngine &engine, int pos) {
+  if (!g_graph || !g_graph->decode_mode || g_graph->engine != &engine || g_graph->decode_last_pos < pos)
+    return false;
+  g_graph->decode_last_pos = pos - 1;
   return true;
 }
 

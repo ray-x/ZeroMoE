@@ -763,6 +763,7 @@ if(GGML_CUDA)
         models/glm/ggml_glm5next_graph_build.cpp
         models/glm/ggml_glm5next_graph_build_blocks.cpp
         models/glm/ggml_glm5next_graph_decode.cpp
+        models/glm/ggml_glm5next_graph_nextn.cpp
         models/glm/ggml_bailingmoe3_graph.cpp
         models/glm/ggml_glm5next_graph_offload.cpp
         models/glm/ggml_glm5next_graph_partial.cpp
@@ -911,6 +912,7 @@ if(GGML_CUDA)
         models/glm/ggml_glm5next_graph_build.cpp
         models/glm/ggml_glm5next_graph_build_blocks.cpp
         models/glm/ggml_glm5next_graph_decode.cpp
+        models/glm/ggml_glm5next_graph_nextn.cpp
         models/glm/ggml_bailingmoe3_graph.cpp
         models/glm/ggml_glm5next_graph_offload.cpp
         models/glm/ggml_glm5next_graph_partial.cpp

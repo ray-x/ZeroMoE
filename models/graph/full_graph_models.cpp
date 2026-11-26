@@ -1202,9 +1202,9 @@ class GlmDsaGraphModel final : public FullGraphModelBase<GlmDsaGraphModel> {
   const char *name() const override { return "glm_dsa"; }
 
   bool enabled(const StreamingEngine &engine, ModelGraphPhase) const override {
-    // Prefill and decode both default to the graph.  MTP keeps the layered
-    // path because this adapter does not implement speculative graph decode.
-    return !engine.mtp_enabled;
+    // Prefill and decode both default to the graph.  MTP's own speculator keeps the layered path; a cluster node
+    // that owns the head keeps the graph and drafts with the in-graph NextN block (ggml_glm5next_graph_nextn.cpp).
+    return !engine.mtp_enabled || engine.cluster_layer_hi > 0;
   }
   bool bootstrap(StreamingEngine &engine) const override { return glm5next_full_graph_bootstrap(engine); }
   void shutdown() const override { glm5next_full_graph_shutdown(); }
@@ -1220,7 +1220,7 @@ class GlmDsaGraphModel final : public FullGraphModelBase<GlmDsaGraphModel> {
   bool supports_prefill_continuation(const StreamingEngine &) const override { return true; }
 
   bool accepts(const StreamingEngine &e, const ModelGraphRequest &r) const {
-    if (e.mtp_enabled)
+    if (e.mtp_enabled && e.cluster_layer_hi <= 0)
       return false;
     return r.phase != ModelGraphPhase::Decode || (r.n_tokens == 1 && r.pos_base >= 0);
   }

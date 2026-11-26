@@ -437,6 +437,72 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
     r.n_tokens = 1;
     r.k = 1;
     r.ids = {static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin())};
+    // GLM NextN draft (spec_type = "draft-mtp" on the node that owns the head), llama.cpp's draft-mtp rows: each
+    // token at position p is paired with the trunk's final hidden state of p - 1 (zeros before position 0) to fill
+    // the NextN block's KV cache, and the draft row pairs this step's prediction (at pos_base + S) with the last
+    // row's state; its argmax drafts the token at pos_base + S + 1. A decode step's own row equals the previous
+    // draft row (same token, position and state) unless the master chose another token, so it is skipped then.
+    if (plain && engine.mtp_enabled && engine.cluster_layer_hi == NL) {
+      struct NextnState {
+        std::vector<float> pending;  // final hidden state of the last row (pre output_norm)
+        int32_t row_tok = -1;
+        int row_pos = -1;
+        // The last two drafts (position, token): a step's draft is for the token two steps later.
+        int draft_pos[2] = {-1, -1};
+        int32_t draft[2] = {-1, -1};
+        long drafts = 0, hits = 0, calls = 0;
+        double ms = 0;
+      };
+      static NextnState ns;
+      const int base = static_cast<int>(sv.pos_base);
+      if (base == 0) ns = NextnState{std::vector<float>(static_cast<size_t>(D), 0.0f)};
+      for (int k = 0; k < 2 && !is_prefill; ++k)
+        if (ns.draft_pos[k] == base) {
+          ++ns.drafts;
+          ns.hits += ids[0] == ns.draft[k];
+        }
+      // The previous draft row holds the token at `base` only if the master kept the prediction.
+      const bool row_done = ns.row_pos == base && ns.row_tok == ids[0];
+      const int first = row_done ? 1 : 0;
+      const int rows = S - first + 1;
+      std::vector<std::int32_t> toks;
+      std::vector<float> hs(static_cast<size_t>(rows) * D);
+      for (int s = first; s < S; ++s) {
+        toks.push_back(ids[static_cast<size_t>(s)]);
+        const float *h = s == 0 ? ns.pending.data() : hidden.data() + static_cast<size_t>(s - 1) * D;
+        std::memcpy(hs.data() + static_cast<size_t>(s - first) * D, h, static_cast<size_t>(D) * sizeof(float));
+      }
+      toks.push_back(r.ids[0]);
+      std::memcpy(hs.data() + static_cast<size_t>(rows - 1) * D, hidden.data() + static_cast<size_t>(S - 1) * D,
+                  static_cast<size_t>(D) * sizeof(float));
+      std::int32_t draft = -1;
+      double ms = 0;
+      if (ns.pending.size() == static_cast<size_t>(D) &&
+          glm5next_nextn_run(engine, toks.data(), hs.data(), rows, base + first, &draft, &ms)) {
+        ns.pending.assign(hidden.data() + static_cast<size_t>(S - 1) * D, hidden.data() + static_cast<size_t>(S) * D);
+        ns.row_tok = r.ids[0];
+        ns.row_pos = base + S;
+        ns.draft_pos[0] = ns.draft_pos[1];
+        ns.draft[0] = ns.draft[1];
+        ns.draft_pos[1] = base + S + 1;
+        ns.draft[1] = draft;
+        // The master's pipelined decode guesses the next token from it (4 bytes; GLM carries nothing else).
+        r.carry.resize(sizeof(draft));
+        std::memcpy(r.carry.data(), &draft, sizeof(draft));
+        ++ns.calls;
+        if (!is_prefill) ns.ms += ms;
+        if (!is_prefill && ns.calls % 16 == 0)
+          LOG_INFO("[NET-WORKER-NEXTN] %ld decode drafts, %.2f ms each; draft = kept token %.1f%% (%ld / %ld)\n",
+                   ns.calls - 1, ns.ms / std::max(1L, ns.calls - 1), ns.drafts ? 100.0 * ns.hits / ns.drafts : 0.0,
+                   ns.hits, ns.drafts);
+        if (is_prefill)
+          LOG_INFO("[NET-WORKER-NEXTN] prompt rows %d..%d through the NextN block in %.1f ms\n", base + first,
+                   base + S, ms);
+      } else {
+        ns.draft_pos[0] = ns.draft_pos[1] = -1;
+        ns.row_pos = -1;
+      }
+    }
     if (dsv41) {
       r.carry.resize(static_cast<size_t>(HC) * sizeof(float));
       const float *carry_out = is_prefill && S > 1 &&
@@ -619,7 +685,9 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
         return std::unexpected("worker returned an invalid HC carry");
       engine.hc_pending_pre_mix.resize(HC);
       std::memcpy(engine.hc_pending_pre_mix.data(), out.carry.data(), static_cast<size_t>(HC) * sizeof(float));
-    } else if (!out.carry.empty()) return std::unexpected("unexpected worker HC carry");
+    } else if (!out.carry.empty() && !(plain && out.carry.size() == sizeof(std::int32_t))) {
+      return std::unexpected("unexpected worker HC carry");  // GLM: 4 bytes = the worker's NextN draft
+    }
     if (is_prefill) prefill_total_ms += compute_ms + rtt_ms;
     else times.push_back({compute_ms, rtt_ms, out.us_compute / 1000.0});
     last_out = out;
@@ -644,6 +712,95 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
   }
   if (!first) return std::unexpected("net master: prefill: " + first.error());
   generated.push_back(*first);
+  if (plain && last_out.carry.size() == sizeof(std::int32_t)) {
+    // Pipelined GLM decode with the worker's NextN draft. While the worker computes position p, this host runs its
+    // layers for the draft of the token at p + 1. When the kept token (the worker's argmax, or the forced token)
+    // equals the draft, that boundary goes out at once, so the two ranges overlap; otherwise position p + 1 is
+    // computed again with the kept token (its KV rows are overwritten). The worker only ever sees kept tokens.
+    auto draft_of = [](const ResultPayload &o) {
+      std::int32_t d = -1;
+      if (o.carry.size() == sizeof(d)) std::memcpy(&d, o.carry.data(), sizeof(d));
+      return d;
+    };
+    const size_t prow = static_cast<size_t>(D);
+    std::vector<float> bnd_cur(prow), bnd_spec(prow);
+    auto a_pass = [&](int tok, int p, std::vector<float> &bnd) -> std::expected<void, std::string> {
+      embed_token(engine, tok, D, bnd.data());
+      layers_forward_gguf(engine, ram_mgr, prefetcher, bnd.data(), 1, p, &tok);
+      engine.full_graph_output_ready = false;
+      engine.qwen4exp_full_graph_output_ready = false;
+      if (!engine.qwen4exp_full_graph_failure.empty()) return std::unexpected("graph failed: " + engine.qwen4exp_full_graph_failure);
+      return {};
+    };
+    int ppos = n, cur = forced.empty() ? generated.back() : forced[0], guess = draft_of(last_out);
+    bool cur_ready = false;
+    long hits = 0, misses = 0, steps = 0, w_steps = 0;
+    double w_ms = 0, w_redo = 0, w_spec = 0, w_wait = 0;
+    ResultPayload prev;
+    std::string why;
+    const auto t_dec = Clock::now();
+    while (static_cast<int>(generated.size()) < live + 1) {
+      const auto t_step = Clock::now();
+      double redo_ms = 0, spec_ms = 0, wait_ms = 0;
+      if (!cur_ready) {
+        const auto t0 = Clock::now();
+        if (auto r = a_pass(cur, ppos, bnd_cur); !r) return std::unexpected("net master: pipe pass: " + r.error());
+        redo_ms = ms_since(t0);
+      }
+      const std::int32_t t32 = cur;
+      keep_gpus_warm();
+      if (ms.submit(false, &t32, 1, bnd_cur.data(), prow * sizeof(float), nullptr, 0, &why) != Status::Ok)
+        return std::unexpected("net master: pipe submit: " + why);
+      const int i = ppos - n;  // decode step index of position ppos
+      const bool spec = static_cast<int>(generated.size()) + 1 < live + 1 && guess >= 0;
+      const auto t_spec = Clock::now();
+      if (spec)
+        if (auto r = a_pass(guess, ppos + 1, bnd_spec); !r) return std::unexpected("net master: pipe spec pass: " + r.error());
+      spec_ms = ms_since(t_spec);
+      const auto t_wait = Clock::now();
+      if (ms.collect(prev, &why) != Status::Ok) return std::unexpected("net master: pipe collect: " + why);
+      wait_ms = ms_since(t_wait);
+      if (prev.ids.empty()) return std::unexpected("net master: empty result");
+      generated.push_back(prev.ids[0]);
+      const int x = forced.empty() ? prev.ids[0] : forced[static_cast<size_t>(i) + 1];
+      const bool hit = spec && x == guess;
+      if (hit) {
+        ++hits;
+        std::swap(bnd_cur, bnd_spec);
+        cur_ready = true;
+      } else {
+        if (spec) {
+          ++misses;
+          glm5next_full_graph_decode_rewind(engine, ppos + 1);
+        }
+        cur_ready = false;
+      }
+      guess = draft_of(prev);
+      ++ppos;
+      cur = x;
+      const double step_ms = ms_since(t_step);
+      LOG_INFO("[NET-NEXTN-PIPE] step=%ld pos=%d hit=%d redo_ms=%.3f spec_ms=%.3f wait_ms=%.3f b_ms=%.3f step_ms=%.3f\n",
+               steps, ppos - 1, hit ? 1 : 0, redo_ms, spec_ms, wait_ms, prev.us_compute / 1000.0, step_ms);
+      if (steps >= 2) { w_ms += step_ms; w_redo += redo_ms; w_spec += spec_ms; w_wait += wait_ms; ++w_steps; }
+      ++steps;
+    }
+    const double dec_wall = ms_since(t_dec);
+    ms.end(&reason);
+    generated.resize(static_cast<size_t>(live) + 1);
+    const double ws = std::max<long>(1, w_steps);
+    LOG_INFO("[NET-NEXTN-PIPE-SUMMARY] split %d: %d tokens, drafts %ld hit / %ld miss (%.1f%%); per token from step 2: "
+             "redo %.2f + speculative %.2f + wait %.2f = %.2f ms -> %.2f tok/s; decode wall %.1f ms (%.2f tok/s)\n",
+             hi, live, hits, misses, hits + misses ? 100.0 * hits / (hits + misses) : 0.0, w_redo / ws, w_spec / ws,
+             w_wait / ws, w_ms / ws, w_ms > 0 ? 1000.0 * w_steps / w_ms : 0.0, dec_wall,
+             dec_wall > 0 ? 1000.0 * live / dec_wall : 0.0);
+    if (!config.cluster_boundary_out.empty()) {
+      std::error_code ec;
+      fs::create_directories(config.cluster_boundary_out, ec);
+      std::ofstream g(fs::path(config.cluster_boundary_out) / "generated.txt");
+      for (int t : generated) g << t << "\n";
+    }
+    return {};
+  }
   if (const char *th_env = std::getenv("ZEROMOE_DSPARK_THRESHOLD"); th_env && th_env[0] && dsv41) {
     // Speculative decode with the worker's DSpark draft. Each pass sends the anchor plus the leading drafts whose
     // confidence is >= threshold (at most ZEROMOE_DSPARK_MAX_DRAFTS, default 5); no draft above it = a plain step.

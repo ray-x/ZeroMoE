@@ -4,6 +4,8 @@
 // decode graph are separate static topologies and can independently fall
 // back to the established layer-at-a-time implementation.
 
+#include <cstdint>
+
 struct StreamingEngine;
 class GpuTopology;
 
@@ -53,6 +55,17 @@ bool glm5next_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
 bool glm5next_full_graph_decode_run(StreamingEngine &engine,
                                     float *hidden_states, int pos_base,
                                     const int *token_ids);
+
+// GLM-DSA NextN draft block (blk.<n_layers>) on the node that owns the LM head (spec_type = "draft-mtp").
+// Runs `rows` rows (tokens[i] at position pos0 + i, paired with h_prenorm row i = the trunk's final hidden state
+// of position pos0 + i - 1, before output_norm; zeros before position 0), writes their rows into the block's KV cache
+// and returns the argmax of the last row's draft logits in *draft. false = no draft (block unavailable).
+bool glm5next_nextn_run(StreamingEngine &engine, const int32_t *tokens, const float *h_prenorm, int rows, int pos0,
+                        int32_t *draft, double *ms);
+void glm5next_nextn_release();
+// Pipelined cluster decode: the next decode step may compute position `pos` again (a speculative pass at `pos`
+// used a token that was not kept; its KV row is overwritten). false when no decode graph is past `pos`.
+bool glm5next_full_graph_decode_rewind(StreamingEngine &engine, int pos);
 
 // Release scheduler buffers before the shared CUDA backend is torn down.
 void glm5next_full_graph_shutdown();

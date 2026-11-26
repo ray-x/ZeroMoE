@@ -123,6 +123,7 @@ int glm5next_full_graph_device_expert_layers() {
 
 void glm5next_full_graph_shutdown() {
   zeromoe::graphcfg::log_consulted("glm5next-full-graph");
+  glm5next_nextn_release();
   g_graph.reset();
   g_phase_cache.reset();
   if (g_offload && g_offload->store) g_offload->store->report("shutdown");
@@ -475,6 +476,7 @@ bool glm5next_full_graph_run(StreamingEngine &, float *, int, int,
 bool glm5next_full_graph_decode_prepare(StreamingEngine &, int, const int *) {
   return false;
 }
+bool glm5next_full_graph_decode_rewind(StreamingEngine &, int) { return false; }
 bool glm5next_full_graph_decode_run(StreamingEngine &, float *, int,
                                     const int *) {
   return false;
