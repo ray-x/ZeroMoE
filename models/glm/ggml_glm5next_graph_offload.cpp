@@ -12,6 +12,7 @@
 #include "ggml_glm5next_graph_impl.hpp"
 #include "graph_health.hpp"
 #include "graph_settings_global.hpp"
+#include "link_balance.hpp"
 #include "offload_expert_provider.hpp"
 
 #include <filesystem>
@@ -357,6 +358,36 @@ bool prefetch_prepare(FullGraph &g, OffloadState &o) {
   const bool two = g.gpu1 != nullptr;
   ring->n_parts = two ? 2 : 1;
   double ratio = zeromoe::graphsettings::active_settings().tun.prefill_split.value;
+  if (two) {
+    // The link-balanced share of the core GPU (part 0): both GPUs copy at once, so the copies end together when each
+    // share follows its PCIe link. "auto" (a negative setting) uses it; an explicit value far from it logs a warning.
+    double balanced = -1.0;
+    {
+      char core_bus[32] = {}, second_bus[32] = {};
+      zeromoe::graph::PcieLink core_link, second_link;
+      if (cudaDeviceGetPCIBusId(core_bus, sizeof core_bus, g.device) == cudaSuccess &&
+          cudaDeviceGetPCIBusId(second_bus, sizeof second_bus, second_gpu_device(g.device)) == cudaSuccess &&
+          zeromoe::graph::pci_link_for_bus_id(core_bus, core_link) &&
+          zeromoe::graph::pci_link_for_bus_id(second_bus, second_link)) {
+        balanced = zeromoe::graph::balanced_share(core_link.weight(), second_link.weight());
+        LOG_INFO("[GLM-PREFILL-SPLIT] core GPU %d: %.0f GT/s x%d, second GPU %d: %.0f GT/s x%d -> link-balanced core "
+                 "share %.2f (graph_prefill_split %s)\n",
+                 g.device, core_link.gts, core_link.width, second_gpu_device(g.device), second_link.gts,
+                 second_link.width, balanced, ratio < 0.0 ? "auto" : "set explicitly");
+      }
+    }
+    if (ratio < 0.0) {
+      if (balanced <= 0.0)
+        LOG_WARN("[GLM-PREFILL-SPLIT] graph_prefill_split = \"auto\" but the PCIe links are unreadable; using 0.5\n");
+      ratio = balanced > 0.0 ? balanced : 0.5;
+    } else if (ratio > 0.0 && ratio < 1.0 && balanced > 0.0 &&
+               zeromoe::graph::split_is_off_balance(ratio, balanced)) {
+      LOG_WARN("[GLM-PREFILL-SPLIT] graph_prefill_split = %.2f gives the core GPU %.0f%% of each layer's cold experts, "
+               "but its link carries %.0f%% of the combined bandwidth; copies finish together near %.2f. Set "
+               "graph_prefill_split = \"auto\" or measure before keeping this value.\n",
+               ratio, ratio * 100.0, balanced * 100.0, balanced);
+    }
+  }
   if (ratio <= 0.0 || ratio >= 1.0)
     ratio = 1.0;
   if (!two)

@@ -43,6 +43,10 @@ add_test(NAME graph_settings_binding COMMAND graph_settings_binding_test)
 set_tests_properties(graph_settings_binding PROPERTIES LABELS
     "Qwen graph placement resolved typed graph settings")
 
+add_executable(link_balance_test tests/test_link_balance.cpp)
+target_include_directories(link_balance_test PRIVATE models/graph)
+add_test(NAME link_balance COMMAND link_balance_test)
+
 add_executable(dsv41_layer_range_test tests/test_dsv41_layer_range.cpp)
 target_include_directories(dsv41_layer_range_test PRIVATE models/deepseek)
 add_test(NAME dsv41_layer_range COMMAND dsv41_layer_range_test)

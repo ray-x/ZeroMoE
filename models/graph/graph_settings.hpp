@@ -706,7 +706,7 @@ inline const char *meaning(const std::string &name) {
       {"dsa_cpu_lane", "GLM DSA CPU lane (default off)."},
       {"sparse_decode_reserve", "GLM sparse decode reserve in tokens; 0 always uses sparse selection."},
       {"prefill_prefetch", "GLM prefill prefetch: -1 auto (on with second GPU), 0 off, 1 on."},
-      {"prefill_split", "GLM prefill split ratio between GPUs (0..1)."},
+      {"prefill_split", "GLM prefill prefetch ring: the core GPU's share (0..1) of each layer's cold experts, the rest goes to the second GPU. \"auto\" balances the two GPUs' PCIe links (link speed x lanes); an explicit value far from that share logs a warning."},
       {"prefill_ahead", "GLM prefill read-ahead layers (0 disables)."},
       {"gpu1_hot_gib", "Hot-expert budget on the second GPU, in GiB (0 disables). GLM: unset or auto fills the free VRAM."},
       {"core_hot_gib", "GLM hot-expert budget on the CoreEngine GPU, in GiB (0 disables; unset or auto fills the VRAM dense weights and the graph do not need)."},
@@ -813,9 +813,10 @@ inline void canonical(const Field<long> &f, const std::string &v, Resolved<long>
   }
   out = {n, Source::Toml, "graph_" + std::string(f.name), {}};
 }
-// GiB settings whose negative default means "size automatically"; TOML spells it "auto".
+// Real-valued settings whose negative value means "derive it automatically"; TOML spells it "auto".
 inline bool gib_auto(const char *name) {
-  return std::strcmp(name, "offload_ddr_gib") == 0 || std::strcmp(name, "core_hot_gib") == 0;
+  return std::strcmp(name, "offload_ddr_gib") == 0 || std::strcmp(name, "core_hot_gib") == 0 ||
+         std::strcmp(name, "prefill_split") == 0;
 }
 inline void canonical(const Field<double> &f, const std::string &v, Resolved<double> &out) {
   double n = 0;
