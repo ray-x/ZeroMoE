@@ -132,6 +132,54 @@ proportions; baseline column from handoff `qwen-baseline-2026-11-12.md` §27.23/
 | promotion / commit (incl. promotion) | 1.59 / 1.83 ms | 1.71 / 2.12 ms |
 | routed-expert miss rate | 13.1% | - |
 
+## Qwen 3.8 Flash Next, Q2_0-expert artefact, host B (RTX 3090 alone), 16K prompt, plain and MTP (2026-11-26) -- HOST B BASELINE
+Same model, draft, prompt, configs and command as the host A 2026-11-26 section above, measured on the second machine (more cores).
+Thread tuning below; handoff `spec-refactor-2026-11-26.md` section 9.
+
+**Environment (host B):** CachyOS kernel `6.18.60-2-cachyos-lts`, NVIDIA open driver `620.70.06`, CUDA `13.4`, GCC 16.2.1,
+glibc 2.44. Xeon W-2255 (10 cores / 20 threads, **governor `powersave`** -- host A's baseline used `performance`; not yet
+re-measured with `performance`), 125 GiB DDR, swappiness 100, THP `always`. GPU 0 RTX 3090 24 GiB (PCIe x16) used alone
+(`CUDA_VISIBLE_DEVICES=0`); GPU 1 RTX 2080 Ti idle. Native code `75;86;120a`.
+**Source:** master `af9b84d` (provenance PASS `dirty=False`, binary sha256 `b21b1491...`); ggml `8baabd53b` + patches as host A.
+Decode CPU pool 18 workers (logical CPUs - 2, the default), `omp_max_threads = 10`, `expert_fetch_threads = 10`,
+`prefetch_worker_threads = 4` (the config's values). **Configs:** the repo's `qwen38-flash-q2_0exps-{plain,mtp}.toml` with only the
+three paths changed (`/llm/models/qwen38-q2_0exps`, the draft and `draft_vocab.bin` under `/llm/models/`). MTP hot set: K = 12,053
+experts admitted (15.52 GiB expert budget; host A 12,059). **Prompt:** `bench/prompts/long_context/p16k_s1.txt` (15,639 tokens).
+**Command:** `CUDA_VISIBLE_DEVICES=0 scripts/run_capped.sh -- build/zeromoe bench --config <cfg> --bench-prompt <prompt>
+--bench-ngen <64|400> --bench-reps <5|3> --bench-warmup 1`. `check_full_graph_moe_run.py --full-fit` PASS on every run
+(`layered_s1_forwards=0`). Raw logs: `~/qwen-hostb-2026-11-26/` on host B (not tracked).
+
+| mode | generated | reps | decode tok/s, median (range) | prefill tok/s |
+|---|---|---|---|---|
+| plain | 64 | 5 | **58.88** (55.65-59.17) | 2,026 |
+| MTP, free-running | 64 | 5 | **79.03** (62.80-79.21), 26-27 cycles, 36-37 / 51-53 accepted | 1,989 |
+| MTP, free-running | 400 | 3 | **79.19** (66.52-79.45), 170 cycles, 229 / 338 accepted (67.8%) | 1,987 |
+| MTP, reference text `bench/qwen38/reference/p16k_s1-mtp-400.tokens` | 400 | 3 | **83.01** (67.41-83.17), 29.7 ms/cycle, 162 cycles, 73.6% | 2,004 |
+
+Against host A (same text, per cycle): 29.7 ms vs 31.3-32.6 ms, 5-9% faster; plain decode equal (58.9 vs 58.6-59.9); prefill
+equal (~2,000). Free-running tok/s follows the generated text (host A and B accepted different drafts), so compare MTP on the
+reference text. The first measured rep of a fresh process is often 15-20% slower than the next ones (seen at 10-18 decode threads);
+compare on reps 2+.
+
+**Thread tuning on host B** (MTP, reference text, 3 reps, identical 162 cycles / 73.6% in every run, median tok/s and ms per cycle
+on reps 2-3):
+
+| `qwen4exp_decode_cpu_threads` | median | ms/cycle |
+|---|---|---|
+| default (18 = logical - 2) | **83.0** | **29.7** |
+| 10 | 65.6 (unstable) | 33.8 |
+| 12 / 14 / 16 | 80.1 / 82.0 / 81.3 | 30.8 / 30.2 / 30.4 |
+
+| `omp_max_threads` (decode pool default) | prefill tok/s | MTP median tok/s |
+|---|---|---|
+| **10 (config)** | ~2,000 | 83.0 |
+| 14 | ~1,990 | 83.1 |
+| 18 | ~1,990 | 81.6 |
+
+Keep the defaults: decode pool = logical CPUs - 2 (a fixed 10, right for host A's 12 logical CPUs, costs host B about 20%) and
+`omp_max_threads = 10` (= physical cores). Prefill is GPU-bound (flat across thread counts). `expert_fetch_threads` and
+`prefetch_worker_threads` were not swept.
+
 ## Qwen 3.8 Flash Next, Q2_0-expert artefact, single RTX 3090, 16K prompt, plain and MTP (2026-11-14)
 **Model file:** `/data/sdb/qwen38-q2_0exps/qwen38-q2_0exps-0000{1,2,3}-of-00003.gguf` (62.56 GiB): UD-Q2_0 with every routed
 expert requantised to Q2_0 (recipe `docs/models/qwen38-flash-q2_0-expert-requant.md`). MTP draft
