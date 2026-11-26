@@ -8,6 +8,31 @@
 - **Placement:** dual GPU — 5060 Ti core (dense/attention/KV/LM head) + 3090 expert vault (22 GiB
   hot set), 64 GiB DDR pool, SSD-offloaded cold experts.
 
+## Update 2026-11-27 (2): GLM-DSA decode memory planner; `--full-fit` gate passes on both hosts
+
+`GlmDsaGraphModel::plan_decode_memory()` (`glm5next_decode_memory_needs()` in `models/glm/ggml_glm5next_graph_partial.cpp`) now reports
+Fits or Insufficient instead of Unknown, and the adapter is `graph_only()` (an Insufficient plan stops startup with its reason; there is
+no layered GLM-DSA decode). Floor per GPU, before any optional expert hot set (zero is valid, every expert then streams from DDR):
+- core GPU: dense weights of the owned layers (+ LM head) + max(prefill graph 1.75 GiB + 0.85 MiB/token of the chunk, decode graph = 2.25 GiB
+  workspace + device decode-state arena: latent KV per owned layer at `context_size` rounded up to 256, F16, plus the sparse-indexer key
+  caches as an upper bound). The prompt and decode graphs are not resident together, so they do not add. The hot-set auto budget
+  (`core_hot_budget_gib`) does add them, as a generous reserve; that sum is wrong as a requirement: it rejected host B's RTX 2080 Ti
+  (10.78 GiB needed, 10.40 free) although the engine runs there with a hot budget of 0 and 3.385 GiB free after the graph build.
+- second GPU: 1 GiB assist ring/allocator floor (+ 2.75 GiB when a prefill chunk is >= 64 tokens).
+
+Checked on hardware at `535d63d`: host A split-39 config Fits (core 8.87 / 15.26 GiB, second 1.00 / 23.32); `context_size = 131072`
+still Fits (14.2 GiB) and the first formula (sum) was Insufficient there at 15.98 > 15.26; the device state arena the engine logs (0.16-0.18
+GiB at capacity 4096) matches the planner's 0.17 GiB KV term. Two-host split 39, 96 forced tokens: host B Fits (8.98 / 10.40 GiB),
+`check_full_graph_moe_run.py --full-fit` PASS on both nodes (`memory_plan=fits`, `layered_s1_forwards=0`), 109.10 ms/token = 9.17 tok/s
+(88.4% drafts). Not checked: the Insufficient path with the final formula (needs a context of ~250K tokens), the sparse-indexer term on a long
+prompt (no sparse-decode log exists), a second-GPU shortfall.
+
+**NextN acceptance gap: not established.** llama.cpp's own MTP acceptance varies with the prompt: 90.4% (75/83, compiler prompt, the "~90%"
+reference), 84.9% (73/86), 88.1% (74/84), 84.9% (73/86) on three more prompts; pooled 295/339 = 87.0%
+(`~/Projects/ZeroMoE-handoff/spec-refactor-2026-11-26/llamacpp-spec-ref/results-*.txt`). Ours on the 22-token cluster prompt: 87.4-89.5%
+(83-85 of 95). One standard error at ~90 drafts is about 3 points, so ours sits inside llama.cpp's range. A real comparison needs the same
+text on both sides.
+
 ## Update 2026-11-27: split 39 is 1.7% faster than split 40 (9.03 tok/s, forced tokens) with a larger host B pool
 
 NextN pipeline, 96 forced tokens (`bench/glm53/cluster/forced-tokens.txt`), master `af9b84d` builds on both hosts (host A RTX 3090 +
