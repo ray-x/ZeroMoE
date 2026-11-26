@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "active_layer_upload_workers.hpp"
 #include "graph_config.hpp"
 #include "async_prefetcher.hpp"
@@ -283,6 +284,15 @@ void moe_forward_gguf(
     LockFreePrefetcher &async_io_queue, int layer_idx,
     const float *hidden_states, int S, float *output, LayerScratch &scratch,
     const int *token_ids) {
+  // A full-graph-required model never runs a layered MoE decode step. layers_forward_gguf refuses one at its entry;
+  // this catches any direct caller (as the removed layer-by-layer MTP draft blocks were) at the first call instead of
+  // in the end-of-session gate report.
+  if (S == 1 && engine.cuda_moe_full_graph_decode_required && engine.graph_node_moe_depth == 0) {
+    LOG_ERROR("[MOE-GRAPH-POLICY] layer %d: layered MoE decode call on a full-graph-required model; new features must "
+              "run in the full graph (no layered fallback). Aborting.\n",
+              layer_idx);
+    std::abort();
+  }
   MoePipelineOrchestrator::forward(engine, ram_mgr, async_io_queue, layer_idx,
                                    hidden_states, S, output, scratch,
                                    token_ids);

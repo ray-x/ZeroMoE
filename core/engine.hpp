@@ -768,6 +768,9 @@ public:
     // decode; only an explicit Insufficient plan permits layered fallback.
     bool cuda_moe_graph_policy_applies = false;
     bool cuda_moe_full_graph_decode_required = false;
+    // > 0 while a graph node runs the layered MoE as its own implementation (cache-backed cold MoE strategy): those
+    // calls are part of a graph run, not a layered decode step (moe_forward_gguf's guard skips them).
+    int graph_node_moe_depth = 0;
     std::string cuda_moe_graph_memory_plan = "not-applicable";
     int cuda_moe_graph_device_expert_layers = 0;
     bool cuda_moe_graph_device_expert_trailing = false;

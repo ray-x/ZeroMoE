@@ -51,10 +51,12 @@ class CacheBackedStrategy final : public MoEExecutionStrategy {
     }
     if (resources_.ram->vram_cache)
       resources_.ram->vram_cache->prefill_current_layer = request.layer;
+    ++resources_.engine->graph_node_moe_depth;  // this layered MoE call is a graph node's implementation
     moe_forward_gguf(*resources_.engine, *resources_.ram,
                      *resources_.prefetch, request.layer, request.input,
                      request.n_tokens, request.output, *resources_.scratch,
                      request.token_ids);
+    --resources_.engine->graph_node_moe_depth;
     const size_t n = (size_t)request.n_tokens * (size_t)spec.d_model;
     for (size_t i = 0; i < n; ++i) {
       if (!std::isfinite(request.output[i])) {
