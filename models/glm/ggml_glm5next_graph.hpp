@@ -4,7 +4,10 @@
 // decode graph are separate static topologies and can independently fall
 // back to the established layer-at-a-time implementation.
 
+#include <cstddef>
 #include <cstdint>
+#include <string>
+#include <vector>
 
 struct StreamingEngine;
 class GpuTopology;
@@ -46,6 +49,16 @@ bool glm5next_full_graph_run(StreamingEngine &engine, float *hidden_states,
 int glm5next_full_graph_suggested_batch();
 // Prompt tokens per batched prefill graph when graph_prefill_chunk is unset.
 int glm5next_default_prefill_chunk();
+
+// One GPU's floor in the decode memory plan: bytes the graph needs there before any optional expert hot set, against the
+// device's free memory at planning time (available == 0: the query failed).
+struct Glm5NextDeviceNeed {
+  int device = -1;
+  size_t required = 0;
+  size_t available = 0;
+  std::string what;
+};
+std::vector<Glm5NextDeviceNeed> glm5next_decode_memory_needs(const StreamingEngine &engine);
 
 // Build once at the first decode position (seeding from the host prefill
 // state), then reuse the same graph and device KDA/DSA state for consecutive

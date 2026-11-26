@@ -4,6 +4,7 @@
 // Split out of the former single-file ggml_glm5next_graph.cpp; shared
 // declarations live in ggml_glm5next_graph_impl.hpp.
 
+#include <cstdio>
 #include <chrono>
 #include <cstring>
 #include <fcntl.h>
@@ -134,8 +135,7 @@ int tensor_layer(const std::string &name) {
 }
 
 // Bytes of the non-expert weights this node uploads to the CoreEngine GPU (its layers, and the LM head if it owns it).
-size_t core_dense_bytes(const FullGraph &g) {
-  const StreamingEngine &e = *g.engine;
+size_t core_dense_bytes(const StreamingEngine &e) {
   const int n_layers = e.model_file.architecture_config.n_layers;
   const bool owns_head = e.cluster_layer_hi <= 0 || e.cluster_layer_hi >= n_layers;
   size_t total = 0;
@@ -149,6 +149,7 @@ size_t core_dense_bytes(const FullGraph &g) {
   }
   return total;
 }
+size_t core_dense_bytes(const FullGraph &g) { return core_dense_bytes(*g.engine); }
 
 // Explicit value wins (0 disables). Auto: free VRAM - dense weights - the workspace: 2.25 GiB for decode, the graph
 // allocator's floor and the runtime, plus the batched prefill graph of one chunk (measured 1.65 GiB flat from 38 to 61
@@ -1957,5 +1958,57 @@ ggml_tensor *graph_ram_weight(FullGraph &g, ggml_context *ctx, int layer,
 // Prompt tokens per batched prefill graph when graph_prefill_chunk is unset (the cluster master chunks by it, and the
 // CoreEngine hot set leaves room for it).
 int glm5next_default_prefill_chunk() { return 63; }  // < 64: the second GPU needs no prefill workspace (0 MiB at 61 tokens, 2.3-2.6 GB from 64)
+
+// Decode memory plan input: what the graph needs on each GPU before any expert hot set. The hot sets are optional (zero is
+// valid, every expert then streams from DDR) and take whatever is left, so this is the floor the model cannot run below.
+// The terms are the ones the hot-set auto budgets subtract: core_hot_budget_gib() (dense weights, 2.25 GiB decode
+// workspace, 1.75 GiB + 0.85 MiB/token prefill chunk) and glm_gpu1_hot_gib() (1 GiB assist ring and allocator floor, plus
+// 2.75 GiB when a chunk reaches the second GPU's hot branch). Added here: the device decode state arena
+// (init_decode_state_arena: latent KV per owned layer at max_t rounded up to 256, F16, plus the sparse-indexer key caches),
+// which those budgets do not count. The indexer term is an upper bound: it is added for every owned layer that has an
+// indexer projection.
+std::vector<Glm5NextDeviceNeed> glm5next_decode_memory_needs(const StreamingEngine &e) {
+  using namespace glm5next_graph;
+  std::vector<Glm5NextDeviceNeed> out;
+  const auto &c = e.model_file.architecture_config;
+  const int core = e.gpu_device_id >= 0 ? e.gpu_device_id : 0;
+  const long set_chunk = zeromoe::graphsettings::active_settings().tun.prefill_chunk.value;
+  const int chunk = set_chunk > 0 ? (int)set_chunk : glm5next_default_prefill_chunk();
+  const int64_t cap = e.max_t > 0 ? (((int64_t)e.max_t + 255) & ~(int64_t)255) : 0;
+  const bool indexer = c.glm5next_indexer_key_length > 0 && c.glm5next_indexer_kpool > 1 && cap > 0 &&
+                       cap % c.glm5next_indexer_kpool == 0;
+  size_t kv = 0, owned = 0;
+  for (int l = 0; l < c.n_layers; ++l) {
+    if (e.cluster_layer_outside_range(l))
+      continue;
+    ++owned;
+    kv += (size_t)cap * (size_t)(c.kv_lora + c.qk_rope) * sizeof(uint16_t);
+    if (indexer && model_tensor(e, "blk." + std::to_string(l) + ".indexer.proj.weight"))
+      kv += (size_t)(2 * c.glm5next_indexer_key_length) * (size_t)cap * sizeof(float) +
+            (size_t)c.glm5next_indexer_key_length * (size_t)(cap / c.glm5next_indexer_kpool) * sizeof(float);
+  }
+  const size_t dense = core_dense_bytes(e);
+  const size_t workspace = (size_t)((2.25 + 1.75 + 0.85 * chunk / 1024.0) * kGiB);
+  Glm5NextDeviceNeed core_need;
+  core_need.device = core;
+  core_need.required = dense + kv + workspace;
+  core_need.available = device_free_bytes(core);
+  char what[256];
+  std::snprintf(what, sizeof what, "dense weights %.2f GiB + KV/indexer state %.2f GiB (%zu layers, capacity %lld) + workspace %.2f GiB (decode and a %d-token prefill chunk)",
+                dense / kGiB, kv / kGiB, owned, (long long)cap, workspace / kGiB, chunk);
+  core_need.what = what;
+  out.push_back(core_need);
+  int count = 0;
+  if (cudaGetDeviceCount(&count) == cudaSuccess && count > 1 && glm_gpu1_hot_requested()) {
+    Glm5NextDeviceNeed second;
+    second.device = second_gpu_device(core);
+    second.required = (size_t)((1.0 + (chunk >= 64 ? 2.75 : 0.0)) * kGiB);
+    second.available = device_free_bytes(second.device);
+    second.what = chunk >= 64 ? "assist ring and allocator floor 1 GiB + 2.75 GiB prefill workspace"
+                              : "assist ring and allocator floor 1 GiB";
+    out.push_back(second);
+  }
+  return out;
+}
 
 #endif // ZEROMOE_USE_GGML_CUDA
