@@ -88,6 +88,50 @@ tokens 21-99 `FULL-DECODE-TIME`. Box load 12-14 from other jobs during the runs 
 | Q2_K x Q8_K CPU dot, stock AVX2 vs 512-bit (`bench/q2k_dot_bench.cpp`) | 8.3 vs 8.2 GB/s (1 thread), 30.0 vs 29.9 (6), 37.5 vs 38.1 (10); bit-exact | 2026-10-29 | no gain from a wider kernel; DRAM read limit on this box is ~60 GB/s (6-12 threads), the dot reaches ~63% of it |
 | decode, 3090 only, pool 80 | 190 ms = 5.3 tok/s (5.8 with assist) | 2026-10-29 | ~2 SSD misses/token |
 
+## Qwen 3.8 Flash Next, Q2_0-expert artefact, single RTX 3090, 16K prompt, plain and MTP (2026-11-26) -- CURRENT BASELINE
+Same model, draft, prompt, configs and command as the 2026-11-14 section below; re-baselined after the OS update of
+2026-11-15 and the decode CPU-headroom fix (`7a283ab`, `77dd050`). Investigation: `docs/experiments/qwen38-perf-drift-2026-11-26.md`.
+
+**Environment (host A):** CachyOS (rolling), kernel `6.18.60-2-cachyos-lts` (PREEMPT_DYNAMIC, HZ=1000), NVIDIA open
+driver `620.70.06`, CUDA `13.4.3`, GCC 16.2.1, glibc 2.44. Xeon W-2235 (6 cores / 12 threads, governor `performance`),
+125 GiB DDR, swappiness 10, THP `always`. GPU 0 RTX 3090 24 GiB (PCIe gen3 x16) used alone (`CUDA_VISIBLE_DEVICES=0`);
+GPU 1 RTX 5060 Ti idle. Native code `75;86;120a`.
+**Source:** master `d6f11c7` (provenance PASS `dirty=False`); ggml `8baabd53b` + `patches/ggml` 0001-0021 +
+`patches/ggml-host-node` 0001-0004, built in-tree by CMake. Decode CPU pool 10 workers (logical CPUs - 2, the new default).
+**Configs:** unmodified `configs/bench/qwen38-flash-q2_0exps-{plain,mtp}.toml` (MTP: K requested 14,000, admitted 12,059,
+14.04 GiB resident). **Prompt:** `bench/prompts/long_context/p16k_s1.txt` (15,639 tokens).
+**Command:** `CUDA_VISIBLE_DEVICES=0 scripts/run_capped.sh -- build/zeromoe bench --config <cfg> --bench-prompt <prompt>
+--bench-ngen <64|400> --bench-reps 5 --bench-warmup 1`. `--full-fit` gate PASS. Raw logs:
+`build_mtp_results/2026-11-26-qwen38-mtp-regression/` and `build_mtp_results/2026-11-26-qwen38-mtp-exact/` (not tracked).
+
+| mode | generated | reps | decode tok/s, median (range) | prefill tok/s |
+|---|---|---|---|---|
+| plain | 64 | 2 x 5 | **58.63, 59.87** (54.72-60.89) | 2,047 |
+| MTP, free-running | 64 | 5 | **65.93** (60.29-66.27), 28 cycles, 35 / 55 accepted | 2,016 |
+| MTP, free-running | 400 | 3 | **74.54** (64.06-75.05), 164 cycles, 235 / 326 accepted (72.1%) | - |
+| MTP, reference text `bench/qwen38/reference/p16k_s1-mtp-400.tokens` | 400 | 6 x 3 | **75.0-77.9**, 31.3-32.6 ms/cycle, 164 cycles, 72.1% | - |
+| MTP, free-running, hot set at the Nov 14 size (K = 12,082, `graph_decode_reserve_trim_mib = 900`) | 400 | 2 x 3 | 85.72, 87.42, 145 cycles, 87.6% | - |
+| MTP, same setting | 64 | 5 | 68.76, 29 cycles, 34 / 57 accepted | - |
+
+**Use the reference text for MTP comparisons** (`ZEROMOE_MTP_FOLLOW_FILE=bench/qwen38/reference/p16k_s1-mtp-400.tokens`,
+metric ms per cycle = 400 / tok/s / cycles). Free-running tok/s follows the generated text: the same build gives 74.5 or
+87.4 tok/s at 400 tokens depending on 23 hot experts, at the same 31.6-32.2 ms/cycle.
+
+Per-round breakdown on the reference text (nsys `--cuda-graph-trace=node`, 163 rounds; profiled wall is inflated, use
+proportions; baseline column from handoff `qwen-baseline-2026-11-12.md` §27.23/§27.25, 64-token requests):
+
+| term | 2026-11-26 | 2026-11-13 |
+|---|---:|---:|
+| GPU busy per verify window | 18.2 ms, 3,264 kernels | 18.0 ms, 3,264 kernels |
+| dense mat-vec / window attention / hot experts | 8.69 / 3.51 / 2.92 ms | 8.63 / 3.47 / 2.81 ms |
+| elementwise / hyper-connection + norm / GDN | 1.19 / 1.02 / 0.89 ms | 1.19 / 1.01 / 0.89 ms |
+| CPU lane per round (48 layers): run / wait for GPU | 22.2 / 12.0 ms (251 us per layer) | - / 312 us per layer |
+| cold-expert CPU op per round | 8.82 ms | 10.31 ms |
+| distinct cold experts per layer per round | 3.19 | 3.69 (64 tok), 3.1 (400 tok) |
+| draft (2.61 steps x 1.27 ms) / draft GPU busy | 3.31 / 1.48 ms | 3.12 ms |
+| promotion / commit (incl. promotion) | 1.59 / 1.83 ms | 1.71 / 2.12 ms |
+| routed-expert miss rate | 13.1% | - |
+
 ## Qwen 3.8 Flash Next, Q2_0-expert artefact, single RTX 3090, 16K prompt, plain and MTP (2026-11-14)
 **Model file:** `/data/sdb/qwen38-q2_0exps/qwen38-q2_0exps-0000{1,2,3}-of-00003.gguf` (62.56 GiB): UD-Q2_0 with every routed
 expert requantised to Q2_0 (recipe `docs/models/qwen38-flash-q2_0-expert-requant.md`). MTP draft
@@ -106,8 +150,8 @@ Raw logs: `build_mtp_results/2026-11-14-merge-check/` (not tracked).
 | MTP, same text as the pre-cleanup binary | 64 | 2 x 3 | 70.22, 67.97 (old binary 69.64, 70.09) | 2,017, 2,019 |
 | 2026-11-26, f1d7d64 / master before the fix (host A, linux 6.18.60 LTS, driver 620.70.06): plain | 64 | 5-6 | 25-42 | 2,032-2,036 |
 | 2026-11-26, master before the fix: MTP | 64 | 6 | 47.66 (17.81-52.86), 27 cycles | 1,996 |
-| 2026-11-26, master + decode CPU headroom fix (77dd050): plain | 64 | 2 x 5 | **58.63, 59.87** (54.72-60.89) | 2,047 |
-| 2026-11-26, master + decode CPU headroom fix (77dd050): MTP | 64 | 5 | **65.93** (60.29-66.27), 28 cycles, 34.7 ms/cycle (Nov 14: 35.1) | 2,016 |
+
+Superseded by the 2026-11-26 section above (the fix rows moved there).
 
 Free-running MTP tok/s moves about +-5% with the generated text; compare configurations on identical text
 (`ZEROMOE_MTP_FOLLOW_DUMP/FILE`, `docs/experiments/qwen38-mtp-decode-experiments.md`). Teacher-forced plain decode is
