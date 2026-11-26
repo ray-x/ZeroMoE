@@ -88,6 +88,41 @@ tokens 21-99 `FULL-DECODE-TIME`. Box load 12-14 from other jobs during the runs 
 | Q2_K x Q8_K CPU dot, stock AVX2 vs 512-bit (`bench/q2k_dot_bench.cpp`) | 8.3 vs 8.2 GB/s (1 thread), 30.0 vs 29.9 (6), 37.5 vs 38.1 (10); bit-exact | 2026-10-29 | no gain from a wider kernel; DRAM read limit on this box is ~60 GB/s (6-12 threads), the dot reaches ~63% of it |
 | decode, 3090 only, pool 80 | 190 ms = 5.3 tok/s (5.8 with assist) | 2026-10-29 | ~2 SSD misses/token |
 
+## After the 2026-11-27 GPU driver "unlock" and reboot: Qwen 3.8 and DeepSeek-V4.1 re-measured -- no measurable change
+Both hosts rebooted at ~10:10 AEDT 2026-11-27 after the user applied a GPU unlock to the driver (version string still 620.70.06; the unlock
+is documented as up to 2x FP16/BF16/TF32 tensor throughput, +25-55% LLM prefill). Same binaries (master `095b1c4`, provenance clean), configs, prompts and
+commands as the 2026-11-26 sections; host A `performance` governor, host B `powersave` as before. Raw logs: `build_mtp_results/2026-11-27-after-unlock/`
+(host A), `~/qwen-after-unlock-2026-11-27/` (host B), not tracked.
+
+| workload | before (2026-11-26) | after (2026-11-27) |
+|---|---|---|
+| Qwen 3.8, host A, plain 64 tok | 58.63, 59.87 | 60.35, 61.19 tok/s |
+| Qwen 3.8, host A, MTP 64 tok | 65.93 | 65.51 |
+| Qwen 3.8, host A, MTP 400, reference text | 75.0-77.9 | 76.51 (75.83-76.76) |
+| Qwen 3.8, host A, 16K prefill | 2,047 / 2,016 | 2,060 / 2,045 / 2,020 tok/s |
+| Qwen 3.8, host B, plain 64 tok | 58.88 | 61.90 |
+| Qwen 3.8, host B, MTP 64 tok | 79.03 | 74.78 |
+| Qwen 3.8, host B, MTP 400, reference text | 83.01 | **82.99** |
+| Qwen 3.8, host B, 16K prefill | 2,026 / 1,989 | 2,044 / 2,001 tok/s |
+| DeepSeek-V4.1 single host A, decode (959-token prompt, 64 forced tokens) | 31.76, 31.73 | 32.08 (30.35-32.09); 32.13 earlier the same day before the reboot |
+| DeepSeek-V4.1 single host A, prefill | - | 98.0 tok/s (97.75 before the reboot) |
+| DeepSeek-V4.1 two-host DSpark pipe, 512 tokens | 39.79, 41.23 | 40.41 (40.40 and 42.08 before the reboot) |
+
+Free-running MTP numbers (host A 74.5 -> 77.5, host B 79.2 -> 90.6 at 400 tokens) follow the generated text and are not comparable; use the
+reference-text rows. Plain and MTP-64 moves of +-5% are inside the rep-to-rep ranges. Tokens of the DeepSeek single-host gate are identical.
+
+`tools/gpu_bench.cu` (FP32 FMA/add/mul, cuBLAS tensor GEMMs, copy bandwidth; `nvcc -O2 -o gpu_bench tools/gpu_bench.cu -lcublas`), after the reboot:
+
+| GPU | FP32 FMA TFLOPS | tensor F16, F32 acc | tensor BF16, F32 acc | tensor F16, F16 acc | TF32 | INT8 Tops | copy GB/s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| RTX 3090 (host A) | 33.4 | 78.0 | 78.2 | 126.5 | 39.9 | 62.9 | 843 |
+| RTX 3090 (host B) | 33.3 | 78.4 | 78.2 | 128.4 | 40.1 | 63.5 | 843 |
+| RTX 5060 Ti (host A) | 23.6 | 50.7 | 50.7 | 100.2 | 25.0 | 194.9 | 382 |
+| RTX 2080 Ti (host B) | 11.1 | 63.5 | 8.6 (no BF16 tensor path) | 110.5 | 15.9 | 45.2 | 485 |
+
+The F32-accumulate tensor rate is still 0.5-0.6x the F16-accumulate rate on every card, the GeForce stock ratio; an active 2x unlock would show them
+equal. No before-the-reboot run of this tool exists, so this is compared with the stock ratio, not with a measured earlier value.
+
 ## Qwen 3.8 Flash Next, Q2_0-expert artefact, single RTX 3090, 16K prompt, plain and MTP (2026-11-26) -- CURRENT BASELINE
 Same model, draft, prompt, configs and command as the 2026-11-14 section below; re-baselined after the OS update of
 2026-11-15 and the decode CPU-headroom fix (`7a283ab`, `77dd050`). Investigation: `docs/experiments/qwen38-perf-drift-2026-11-26.md`.
