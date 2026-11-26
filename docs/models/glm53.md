@@ -8,7 +8,7 @@
 - **Placement:** dual GPU — 5060 Ti core (dense/attention/KV/LM head) + 3090 expert vault (22 GiB
   hot set), 64 GiB DDR pool, SSD-offloaded cold experts.
 
-## Update 2026-11-26: NextN (MTP) pipelined decode, 8.4 tok/s free-running on two hosts
+## Update 2026-11-26: NextN (MTP) pipelined decode, 8.6-8.9 tok/s (forced tokens) on two hosts
 
 Same hosts and split as below (host A RTX 3090 + RTX 5060 Ti, layers 0-39; host B RTX 3090 + RTX 2080 Ti, layers 40-77
 + LM head), GLM-5.3 UD-IQ2_M, 22-token prompt, commit 6cde67d on both hosts.
@@ -16,9 +16,16 @@ Same hosts and split as below (host A RTX 3090 + RTX 5060 Ti, layers 0-39; host 
 | run | drafts accepted | ms/token | tok/s steady | decode wall |
 |---|---|---|---|---|
 | plain, 96 forced tokens | - | 201.0 | 5.0 | - |
-| NextN pipeline, 96 forced tokens | 75.8% | 129.4 | 7.73 | 7.03 |
-| NextN pipeline, 160 free-running tokens | 87.4% | 119.1 | **8.40** | 7.90 |
+| NextN pipeline, 96 forced tokens (older token list) | 75.8% | 129.4 | 7.73 | 7.03 |
+| NextN pipeline, 160 free-running tokens (one sample) | 87.4% | 119.1 | 8.40 | 7.90 |
+| NextN pipeline, 96 forced tokens `bench/glm53/cluster/forced-tokens.txt`, 0215618 and the shared-loop branch, 4 runs | 87.4-89.5% | 112.8-116.0 | **8.62-8.87** | 7.75-7.98 |
+| NextN pipeline, 160 free-running tokens, 6cde67d / 0215618 / shared loop re-runs | 77.4-81.8% | 125.6-130.2 | 7.68-7.96 | 7.27-7.52 |
 
+- **Free-running rates depend on the text** (re-measured 2026-11-26): token 17 of this prompt is a near-tie that
+  flips between runs (785 / 40 / 154842 / 565 seen), and each continuation has a different draft acceptance. The 8.40
+  sample took the 785 branch; re-running the same 6cde67d binaries gave 7.68. `forced-tokens.txt` is the first 96
+  tokens of that 8.40 text, so compare builds with forced tokens. Logs:
+  `build_mtp_results/2026-11-26-spec-refactor-glm53-two-host-gate/`.
 - **NextN block as a graph** (`models/glm/ggml_glm5next_graph_nextn.cpp`, host B, `spec_type = "draft-mtp"`):
   llama.cpp 8baabd53b `graph_mtp` op for op. Each token at position p is paired with the trunk's hidden state of
   p - 1 *after* `output_norm` (the old layered path fed the pre-norm state to `hnorm`, a likely cause of its 58%), the

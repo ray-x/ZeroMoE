@@ -872,7 +872,11 @@ while host B computes the current one. 22-token prompt, `--threads 10` on host B
 |---|---|---|---|---|
 | plain decode, 96 forced tokens (same build, no spec_type) | - | 201.0 ms | 5.0 | - |
 | NextN pipeline, 96 forced tokens | 75.8% (72/95) | 129.4 ms | **7.73** | 7.03 |
-| NextN pipeline, 160 free-running tokens | 87.4% (139/159) | 119.1 ms | **8.40** | 7.90 |
+| NextN pipeline, 160 free-running tokens (one sample) | 87.4% (139/159) | 119.1 ms | 8.40 | 7.90 |
+| NextN pipeline, 96 forced tokens (`forced-tokens.txt`), 0215618 x2 / shared-loop branch x2 (re-measured 2026-11-26) | 88.4, 88.4 / 87.4, 89.5% | 115.3, 116.0 / 115.3, 112.8 ms | **8.67, 8.62 / 8.67, 8.87** | 7.81, 7.75 / 7.83, 7.98 |
+| NextN pipeline, 160 free-running tokens, re-runs 6cde67d / 0215618 / shared loop | 77.4 / 81.8 / 79.2% | 130.2 / 125.6 / 129.5 ms | 7.68 / 7.96 / 7.72 | 7.27 / 7.52 / 7.31 |
+Free-running rates vary with the text (a near-tie at token 17 flips between runs); compare builds on forced tokens.
+The 75.8% / 7.73 forced row used an older token list. Logs: `build_mtp_results/2026-11-26-spec-refactor-glm53-two-host-gate/`.
 NextN draft 4.3 ms per token on host B. Forced-token predictions equal the reference tokens 87/96 (plain 88/96).
 
 ## GLM-5.3 UD-IQ2_M two hosts, split 40 (2026-11-24, bc16942) -- superseded (plain decode now 5.0 tok/s, see above)
