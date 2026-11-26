@@ -1,0 +1,121 @@
+# GLM-5.3 UD-IQ2_M two-host split 39, host A (RTX 3090 + RTX 5060 Ti): layers [0, 39) and the embedding.
+# Measured 2026-11-27 with the NextN pipeline (CFG_BASE=glm53_split39 bench/glm53/cluster/run-pair.sh, 96 forced tokens): 110.5-111.0 ms/token
+# (9.03 tok/s) against 112.7 (8.88) at split 40; host A is the bottleneck, one layer less saves ~3 ms of its pass. 0 expert disk
+# loads: 84 GiB DDR pool + auto-sized hot sets (3090 ~21.9 GiB, 5060 Ti ~6.3 GiB) hold all 9,216 experts of layers 3-38.
+# The 5060 Ti is the CoreEngine (role dense+moe): dense weights, attention, KV. All settings come from this file.
+model_path = "/home/ray/vllm-workspace/GLM-5.3-GGUF-align"
+log_path = "logs/glm53_split39_a.log"
+cluster_layer_lo = 0
+cluster_layer_hi = 39
+graph_dsa_cpu_lane = true
+# Pilot N+1 prefetch: the 2 most likely cold experts of the next layer are copied to the 3090 while this layer runs and
+# the CPU lane computes them there (helps this 6-core host; host B's 10 cores are faster than the copy round trip).
+graph_pilot_stage = 2
+graph_pilot_prefetch = 0
+graph_alloc_floor_mib = 768
+graph_dense_scratch_reserve_mb = 768
+graph_offload_first_layer = 3
+graph_offload_ddr_gib = 84
+# Decode-only extension of the 5060 Ti hot set, released for each prefill chunk and refilled from pinned DDR.
+graph_phase_cache_mib = 8192
+graph_phase_cache_reserve_mib = 1024
+graph_offload_pinned_fraction = 0.9
+graph_offload_model = "/home/ray/vllm-workspace/GLM-5.3-GGUF-align"
+graph_offload_usage_file = "/home/ray/Projects/ZeroMoE/.zeromoe_usage_glm53_ud_iq2m"
+graph_offload_split_reads = true
+graph_prefill_op_offload = true
+graph_offload_async = true
+graph_pilot_copy = true
+graph_gpu_assist2_slots = 3
+log_level = "INFO"
+freeze_usage_stats = true
+cpu_offload_max_experts = 0
+attn_pilot_vram_promote_top_k = 0
+decode_async_prewarm_mode = "async"
+context_size   = 4096
+max_new_tokens = 40
+temperature    = 0.0
+top_p          = 0.95
+drop_pages     = true
+direct_io      = true
+io_uring       = true
+attn_score_threads = 8
+prefetch_pilot_k = 8
+host_ram_gb = 100.0
+ram_pinned_budget_gb = 80.0
+promote_hit_threshold = 6
+promote_h2d_threshold = 6
+prefetch_worker_threads = 6
+pin_vram_lru_fraction = 0.1
+pin_ram_fraction = 0.5
+ram_cache_layer_adaptive = true
+vram_evict_demote_to_ram = true
+expert_fetch_threads = 10
+omp_max_threads = 10
+pin_file = "/home/ray/Projects/ZeroMoE/.zeromoe_usage_glm53_ud_iq2m"
+pin_threshold = 6
+prefill_pin_file = "/home/ray/Projects/ZeroMoE/.zeromoe_usage_glm53_ud_iq2m_prefill"
+prefill_warm_via_prefetcher = true
+pin_topk_per_layer = 12
+pin_strategy = "global_topn"
+pin_global_floor_per_layer = 1
+pinned_vram_capacity = 1000
+active_layer_capacity = 256
+use_active_layer_area = true
+active_layer_promote_hit_threshold = 1
+active_layer_upload_worker_threads = 2
+speculative_promote_to_active_layer = true
+speculative_active_layer_max_k = 4
+speculative_active_layer_promote_on_confirm = false
+move_on_promotion = false
+ram_vram_promote_layer_gate = false
+ram_vram_promote_dynamic_layer = true
+ram_vram_promote_dynamic_threshold_4 = 0.90
+ram_vram_promote_dynamic_threshold_3 = 0.70
+ram_vram_promote_dynamic_threshold_2 = 0.60
+ram_vram_promote_dynamic_threshold_1 = 0.50
+ram_vram_promote_dynamic_k_tier4 = 5
+ram_vram_promote_dynamic_k_tier3 = 4
+ram_vram_promote_dynamic_k_tier2 = 3
+ram_vram_promote_dynamic_k_tier1 = 2
+ram_vram_promote_dynamic_k_floor = 1
+ram_vram_promote_dynamic_cold_start_k = 2
+ram_vram_promote_dynamic_min_samples = 30
+reactive_promote_gpu1_every_n = 0
+predict_gpu1_rank_start = -1
+predict_gpu1_rank_end = 4
+predict_gpu1_cap_per_layer = 1
+attn_qabsorb_gpu = false
+attn_qabsorb_gpu_max_vram_gb = 2.0
+attn_score_gpu = false
+prefill_window_cap = true
+prefill_window_extra_gb = 12.0
+dense_bf16_prefill_gemm = false
+dense_bf16_kquant = false
+mem_guard          = true
+mem_guard_warn_mb  = 4096
+mem_guard_stop_mb  = 200
+mem_guard_poll_ms  = 500
+vram_min_free_mb   = 256
+
+[[gpus]]
+device_id    = 0
+name         = "NVIDIA GeForce RTX 3090"
+role         = "moe"
+vram_gb      = 24.0
+kv_cache_gb  = 0.0
+dense_gb     = 0.0
+moe_cache_gb = 0.5
+active_layer_weight = 3
+active_layer_capacity_slots = 256
+
+[[gpus]]
+device_id    = 1
+name         = "NVIDIA GeForce RTX 5060 Ti"
+role         = "dense+moe"
+vram_gb      = 16.0
+kv_cache_gb  = 0.0
+dense_gb     = 13.43
+moe_cache_gb = 0.0
+active_layer_weight = 1
+active_layer_capacity_slots = 28
