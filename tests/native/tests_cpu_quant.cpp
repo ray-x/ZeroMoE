@@ -1,5 +1,8 @@
 // Native test harness: tests_cpu_quant (split from tests/native/main_test.cpp).
+#include <cstdint>
 #include <cstring>
+#include <new>
+#include <vector>
 #include "native_tests.hpp"
 #include "cpu_expert_executor.hpp"
 #include "expert_activation.hpp"
@@ -250,6 +253,26 @@ bool compare_iq_outputs(const std::string &label, const float *a,
     return ok;
 }
 
+namespace {
+// Weight buffers handed to ggml's from-pointer CPU buffers must be aligned to ggml's TENSOR_ALIGNMENT (32 bytes);
+// std::vector<uint8_t> only guarantees malloc's 16, so the buffer assert fired intermittently. The engine feeds
+// the runner aligned slabs, so only the test needs this.
+template <typename T, std::size_t Align = 64>
+struct AlignedAllocator {
+    using value_type = T;
+    template <class U> struct rebind { using other = AlignedAllocator<U, Align>; };
+    AlignedAllocator() = default;
+    template <class U> AlignedAllocator(const AlignedAllocator<U, Align> &) {}
+    T *allocate(std::size_t n) {
+        return static_cast<T *>(::operator new(n * sizeof(T), std::align_val_t(Align)));
+    }
+    void deallocate(T *p, std::size_t) { ::operator delete(p, std::align_val_t(Align)); }
+    template <class U> bool operator==(const AlignedAllocator<U, Align> &) const { return true; }
+    template <class U> bool operator!=(const AlignedAllocator<U, Align> &) const { return false; }
+};
+using AlignedBytes = std::vector<uint8_t, AlignedAllocator<uint8_t>>;
+}  // namespace
+
 bool test_qwen_q2_0_vnni_kernel() {
     ggml_cpu_init();
     constexpr int D = 2560;
@@ -260,11 +283,11 @@ bool test_qwen_q2_0_vnni_kernel() {
     const int down_row_bytes = row_bytes(GGUFType::Q2_0, FF);
     std::mt19937 rng(20260928);
     std::uniform_real_distribution<float> dist(-0.15f, 0.15f);
-    std::vector<uint8_t> gate((size_t)N * FF * input_row_bytes);
-    std::vector<uint8_t> up((size_t)N * FF * input_row_bytes);
-    std::vector<uint8_t> down((size_t)N * D * down_row_bytes);
+    AlignedBytes gate((size_t)N * FF * input_row_bytes);
+    AlignedBytes up((size_t)N * FF * input_row_bytes);
+    AlignedBytes down((size_t)N * D * down_row_bytes);
     // Quantize each real GGUF Q2_0 row using GGML's reference quantizer.
-    auto fill_plane = [&](std::vector<uint8_t> &plane, int rows, int width,
+    auto fill_plane = [&](AlignedBytes &plane, int rows, int width,
                           int rb) {
         std::vector<float> values((size_t)width);
         for (int e = 0; e < N; ++e) {
