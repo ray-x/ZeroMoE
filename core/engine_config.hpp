@@ -3,6 +3,7 @@
 // layout.
 #pragma once
 #include "logger.hpp"
+#include "memory_reserve.hpp"
 #include "resident_memory_policy.hpp"
 #include "graph_settings_config.hpp"
 #include "expert_promotion_mode.hpp"
@@ -1331,6 +1332,10 @@ struct EngineConfig {
   // Optional per-run override for startup admission headroom, in GiB.
   // Zero preserves preflight's default max(20 GiB, 5% of budget).
   double host_ram_startup_margin_gib = 0.0;
+  // How much host RAM to leave free: GiB (`12`, "12GiB") or a share of total RAM ("10%"). The expert pool of the graph families sizes
+  // itself from available RAM minus this. Unset keeps each family's own default margin. Replaces hand-sized pool settings
+  // (graph_offload_ddr_gib); see docs/design/config-simplification.md.
+  std::string host_ram_reserve;
 
   // Optional hard limit for the logical number of MoE expert slots in the
   // host-RAM tier, counted across all MoE layers.  0 = let the byte-aware
@@ -3046,6 +3051,7 @@ inline bool EngineConfig::load(const std::string &path) {
   host_ram_gb = doc.root.get_double("host_ram_gb", host_ram_gb);
   host_ram_startup_margin_gib =
       doc.root.get_double("host_ram_startup_margin_gib", host_ram_startup_margin_gib);
+  host_ram_reserve = doc.root.get_str("host_ram_reserve", host_ram_reserve);
   ram_cache_total_experts = doc.root.get_int("ram_cache_total_experts", ram_cache_total_experts);
   ram_preload_all_experts = doc.root.get_bool("ram_preload_all_experts", ram_preload_all_experts);
   ram_preload_all_experts_explicit = doc.root.has("ram_preload_all_experts");
@@ -3369,6 +3375,22 @@ inline bool EngineConfig::validate() {
   if (!std::isfinite(repeat_penalty) || repeat_penalty <= 0.0f) {
     std::cerr << "[CONFIG] repeat_penalty must be finite and positive\n";
     return false;
+  }
+  if (!host_ram_reserve.empty()) {
+    const auto reserve = zeromoe::parse_memory_reserve(host_ram_reserve);
+    if (!reserve) {
+      std::cerr << "[CONFIG] host_ram_reserve must be a number of GiB (12, \"12GiB\") or a share below 90% (\"10%\"), got \""
+                << host_ram_reserve << "\"\n";
+      return false;
+    }
+    const double total_gib = zeromoe::system_mem_total_gib();
+    if (reserve->percent && total_gib <= 0.0) {
+      std::cerr << "[CONFIG] host_ram_reserve is a percentage but total RAM cannot be read from /proc/meminfo; give GiB\n";
+      return false;
+    }
+    const double gib = zeromoe::reserve_gib(*reserve, total_gib);
+    zeromoe::host_ram_reserve_gib_override() = gib;  // read by the families' automatic pool sizing
+    std::cerr << "[CONFIG] host_ram_reserve = " << zeromoe::describe_reserve(*reserve, total_gib) << "\n";
   }
   if (!zeromoe::memory::valid_embedding_device(embedding_device)) {
     std::cerr << "[CONFIG] embedding_device must be auto, cpu or gpu\n";

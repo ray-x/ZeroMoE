@@ -19,6 +19,7 @@
 #include "expert_store.hpp"
 #include "graph_core.hpp"
 #include "logger.hpp"
+#include "memory_reserve.hpp"
 
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
@@ -71,6 +72,9 @@ struct OffloadProfile {
 // `floor_gib`; `fallback_gib` when neither can be read.
 inline double auto_ddr_gib(double reserve_gib = 36.0, double floor_gib = 16.0,
                            double fallback_gib = 40.0) {
+  // host_ram_reserve in the config (core/memory_reserve.hpp) replaces the family's fixed margin.
+  if (zeromoe::host_ram_reserve_gib_override() >= 0.0)
+    reserve_gib = zeromoe::host_ram_reserve_gib_override();
   double avail_gib = 0.0;
   if (FILE *f = std::fopen("/proc/meminfo", "r")) {
     char line[256];

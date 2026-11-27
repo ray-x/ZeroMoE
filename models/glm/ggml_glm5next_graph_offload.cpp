@@ -64,6 +64,8 @@ OffloadState *get_offload(const StreamingEngine &engine,
       LOG_INFO("[GGML-GLM5NEXT-OFFLOAD] auto DDR pool %.1f GiB\n", profile.ddr_gib);
     } else {
       profile.ddr_gib = st.offload_ddr_gib.value;
+      LOG_WARN("[CONFIG] graph_offload_ddr_gib = %.1f overrides the automatic DDR pool; prefer host_ram_reserve (RAM to leave free) "
+               "and let the pool size itself\n", profile.ddr_gib);
     }
   }
   profile.lru_segmented = st.offload_policy.value == "seg";

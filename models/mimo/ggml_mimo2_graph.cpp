@@ -165,6 +165,9 @@ bool configure_ingraph_moe(StreamingEngine &e, ModelState &m) {
   prof.ddr_gib = st.tun.offload_ddr_gib.src == zeromoe::graphsettings::Source::Default
                      ? auto_ddr_gib() : st.tun.offload_ddr_gib.value;
   if (prof.ddr_gib < 0) prof.ddr_gib = auto_ddr_gib();
+  if (st.tun.offload_ddr_gib.src != zeromoe::graphsettings::Source::Default && st.tun.offload_ddr_gib.value >= 0)
+    LOG_WARN("[CONFIG] graph_offload_ddr_gib = %.1f overrides the automatic DDR pool; prefer host_ram_reserve (RAM to leave free) "
+             "and let the pool size itself\n", st.tun.offload_ddr_gib.value);
   prof.pinned_fraction = double(st.tun.offload_pinned_pct.value) / 100.0;
   prof.byte_capacity = true;
   prof.async_loads = true;

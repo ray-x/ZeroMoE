@@ -53,6 +53,10 @@ add_test(NAME graph_settings_binding COMMAND graph_settings_binding_test)
 set_tests_properties(graph_settings_binding PROPERTIES LABELS
     "Qwen graph placement resolved typed graph settings")
 
+add_executable(memory_reserve_test tests/test_memory_reserve.cpp)
+target_include_directories(memory_reserve_test PRIVATE core)
+add_test(NAME memory_reserve COMMAND memory_reserve_test)
+
 add_executable(link_balance_test tests/test_link_balance.cpp)
 target_include_directories(link_balance_test PRIVATE models/graph)
 add_test(NAME link_balance COMMAND link_balance_test)
