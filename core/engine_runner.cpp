@@ -255,12 +255,6 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
       config.qwen4exp_graph_expert_vram_budget_gb;
   engine.qwen4exp_graph_pin_file = config.pin_file;
   engine.qwen4exp_prefill_graph_pin_file = config.prefill_pin_file;
-  engine.exl3_ggml_bridge_model_path = config.exl3_ggml_bridge_model_path;
-  engine.exl3_ggml_bridge_layer = config.exl3_ggml_bridge_layer;
-  engine.exl3_ggml_bridge_layers = config.exl3_ggml_bridge_layers;
-  engine.exl3_ggml_graph_capture = config.exl3_ggml_graph_capture;
-  engine.exl3_ggml_routed_graph_capture =
-      config.exl3_ggml_routed_graph_capture;
   engine.qwen4exp_option_b_layer = config.qwen4exp_option_b_layer;
   engine.qwen4exp_option_b_top_n = config.qwen4exp_option_b_top_n;
   engine.qwen4exp_option_b_min_coverage =

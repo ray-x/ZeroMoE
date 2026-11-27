@@ -111,29 +111,6 @@ struct EngineConfig {
   // Optional: append one record per decoded token (position, input token, feature taps) to this
   // binary file, for the offline draft acceptance study (tools/dspark_study/).
   std::string dspark_dump_path;
-  std::string model_format = "gguf";
-  std::string exl3_backend = "native";
-  std::string exl3_ggml_bridge_model_path;
-  int exl3_ggml_bridge_layer = -1;
-  std::vector<int> exl3_ggml_bridge_layers;
-  bool exl3_ggml_graph_capture = false;
-  bool exl3_ggml_routed_graph_capture = false;
-  std::string exllamav3_python;
-  std::string exllamav3_runner_path;
-  std::string exllamav3_cuda_schedule = "auto";
-  bool model_load_only = false;
-  std::string metadata_model_path;
-  std::string prompt;
-  bool exl3_gpu = false;
-  bool exl3_gpu_hc = false;
-  int exl3_gpu_device = 0;
-  double exl3_gpu_cache_gb = 8.0;
-  int exl3_gpu_expert_layer_begin = 0;
-  int exl3_gpu_expert_split_layer = -1;
-  int exl3_gpu_split_device = 1;
-  double exl3_gpu_split_cache_gb = 8.0;
-  double exl3_cpu_expert_cache_gb = 24.0;
-  bool exl3_cpu_expert_int8_vnni = false;
   std::string
       dense_model_path; // Optional: separate GGUF for dense layers (e.g. 4-bit)
   // Optional: a standalone "shared" MTP/NextN checkpoint (Qwen4Exp's own
@@ -2496,40 +2473,6 @@ inline bool EngineConfig::load(const std::string &path) {
   dspark_send_taps = doc.root.get_bool("dspark_send_taps", dspark_send_taps);
   dspark_pipe = doc.root.get_bool("dspark_pipe", dspark_pipe);
   dspark_expert_stats = doc.root.get_bool("dspark_expert_stats", dspark_expert_stats);
-  model_format = doc.root.get_str("model_format", model_format);
-  exl3_backend = doc.root.get_str("exl3_backend", exl3_backend);
-  exl3_ggml_bridge_model_path =
-      doc.root.get_str("exl3_ggml_bridge_model_path",
-                      exl3_ggml_bridge_model_path);
-  exl3_ggml_bridge_layer =
-      doc.root.get_int("exl3_ggml_bridge_layer", exl3_ggml_bridge_layer);
-  exl3_ggml_bridge_layers =
-      doc.root.get_int_array("exl3_ggml_bridge_layers");
-  exl3_ggml_graph_capture =
-      doc.root.get_bool("exl3_ggml_graph_capture", exl3_ggml_graph_capture);
-  exl3_ggml_routed_graph_capture = doc.root.get_bool(
-      "exl3_ggml_routed_graph_capture", exl3_ggml_routed_graph_capture);
-  exllamav3_python = doc.root.get_str("exllamav3_python", exllamav3_python);
-  exllamav3_runner_path = doc.root.get_str("exllamav3_runner_path", exllamav3_runner_path);
-  exllamav3_cuda_schedule = doc.root.get_str("exllamav3_cuda_schedule", exllamav3_cuda_schedule);
-  model_load_only = doc.root.get_bool("model_load_only", model_load_only);
-  metadata_model_path = doc.root.get_str("metadata_model_path", metadata_model_path);
-  prompt = doc.root.get_str("prompt", prompt);
-  exl3_gpu = doc.root.get_bool("exl3_gpu", exl3_gpu);
-  exl3_gpu_hc = doc.root.get_bool("exl3_gpu_hc", exl3_gpu_hc);
-  exl3_gpu_device = doc.root.get_int("exl3_gpu_device", exl3_gpu_device);
-  exl3_gpu_cache_gb = doc.root.get_double("exl3_gpu_cache_gb", exl3_gpu_cache_gb);
-  exl3_gpu_expert_layer_begin =
-      doc.root.get_int("exl3_gpu_expert_layer_begin", exl3_gpu_expert_layer_begin);
-  exl3_gpu_expert_split_layer =
-      doc.root.get_int("exl3_gpu_expert_split_layer", exl3_gpu_expert_split_layer);
-  exl3_gpu_split_device = doc.root.get_int("exl3_gpu_split_device", exl3_gpu_split_device);
-  exl3_gpu_split_cache_gb =
-      doc.root.get_double("exl3_gpu_split_cache_gb", exl3_gpu_split_cache_gb);
-  exl3_cpu_expert_cache_gb =
-      doc.root.get_double("exl3_cpu_expert_cache_gb", exl3_cpu_expert_cache_gb);
-  exl3_cpu_expert_int8_vnni =
-      doc.root.get_bool("exl3_cpu_expert_int8_vnni", exl3_cpu_expert_int8_vnni);
   dense_model_path = doc.root.get_str("dense_model_path");
   mtp_model_path = doc.root.get_str("spec_draft_model");
   context_size = doc.root.get_int("context_size", context_size);
@@ -3196,79 +3139,6 @@ inline bool EngineConfig::validate() {
       return false;
     }
   }
-  if (exllamav3_cuda_schedule != "auto" && exllamav3_cuda_schedule != "spin" &&
-      exllamav3_cuda_schedule != "yield" && exllamav3_cuda_schedule != "blocking") {
-    std::cerr << "[CONFIG] exllamav3_cuda_schedule must be auto, spin, yield or blocking\n";
-    return false;
-  }
-  if (exl3_ggml_bridge_layer < -1 ||
-      (exl3_ggml_bridge_layer >= 0 && !exl3_ggml_bridge_layers.empty())) {
-    std::cerr << "[CONFIG] Use either exl3_ggml_bridge_layer or "
-                 "exl3_ggml_bridge_layers, not both.\n";
-    return false;
-  }
-  for (size_t index = 0; index < exl3_ggml_bridge_layers.size(); ++index) {
-    if (exl3_ggml_bridge_layers[index] < 0 ||
-        std::find(exl3_ggml_bridge_layers.begin(),
-                  exl3_ggml_bridge_layers.begin() + index,
-                  exl3_ggml_bridge_layers[index]) !=
-            exl3_ggml_bridge_layers.begin() + index) {
-      std::cerr << "[CONFIG] exl3_ggml_bridge_layers must contain unique "
-                   "non-negative layer indices.\n";
-      return false;
-    }
-  }
-  if ((!exl3_ggml_bridge_model_path.empty() || exl3_ggml_bridge_layer >= 0 ||
-       !exl3_ggml_bridge_layers.empty()) &&
-      exl3_ggml_bridge_model_path.empty()) {
-    std::cerr << "[CONFIG] EXL3 GGML bridge layers require "
-                 "exl3_ggml_bridge_model_path.\n";
-    return false;
-  }
-  if (exl3_ggml_graph_capture && exl3_ggml_bridge_model_path.empty()) {
-    std::cerr << "[CONFIG] exl3_ggml_graph_capture requires "
-                 "exl3_ggml_bridge_model_path.\n";
-    return false;
-  }
-  if (exl3_ggml_routed_graph_capture &&
-      (!exl3_ggml_graph_capture ||
-       exl3_ggml_bridge_model_path.empty())) {
-    std::cerr << "[CONFIG] exl3_ggml_routed_graph_capture requires "
-                 "exl3_ggml_graph_capture and exl3_ggml_bridge_model_path.\n";
-    return false;
-  }
-  if (!exl3_ggml_bridge_model_path.empty() &&
-      (!std::isfinite(exl3_gpu_cache_gb) || exl3_gpu_cache_gb <= 0.0 ||
-       exl3_gpu_cache_gb > 1024.0)) {
-    std::cerr << "[CONFIG] EXL3 GGML bridge requires exl3_gpu_cache_gb in (0, 1024].\n";
-    return false;
-  }
-  if (!exl3_ggml_bridge_model_path.empty() &&
-      (!std::isfinite(exl3_cpu_expert_cache_gb) ||
-       exl3_cpu_expert_cache_gb < 0.0 ||
-       exl3_cpu_expert_cache_gb > 1024.0)) {
-    std::cerr << "[CONFIG] EXL3 GGML bridge requires exl3_cpu_expert_cache_gb in [0, 1024].\n";
-    return false;
-  }
-  if (exl3_backend != "native" && exl3_backend != "exllamav3") {
-    std::cerr << "[CONFIG] exl3_backend must be 'native' or 'exllamav3'\n";
-    return false;
-  }
-  if (exl3_backend == "exllamav3" &&
-      (model_format != "exl3" || model_load_only || exllamav3_python.empty() ||
-       exllamav3_runner_path.empty())) {
-    std::cerr << "[CONFIG] ExLlamaV3 requires EXL3 inference mode, exllamav3_python "
-                 "and exllamav3_runner_path\n";
-    return false;
-  }
-  if (model_format != "gguf" && model_format != "exl3") {
-    std::cerr << "[CONFIG] model_format must be 'gguf' or 'exl3', got: "
-              << model_format << "\n";
-    return false;
-  }
-  if (model_format == "exl3")
-    return true;
-
   int hw_count = 0;
   const cudaError_t device_count_status = cudaGetDeviceCount(&hw_count);
   if (device_count_status != cudaSuccess) {
@@ -3432,22 +3302,6 @@ inline void EngineConfig::print() const {
                     << (qwen4exp_prefill_state_handoff ? "ON" : "off")
                     << " (retains prefill workspace when enabled)\n";
   LOG_STREAM_INFO() << "[CONFIG] Model: " << model_path << "\n";
-  LOG_STREAM_INFO() << "[CONFIG] Model format: " << model_format
-                    << " | load-only: " << (model_load_only ? "yes" : "no")
-                    << "\n";
-  if (!exl3_ggml_bridge_model_path.empty()) {
-    LOG_STREAM_INFO() << "[CONFIG] EXL3 GGML bridge model: "
-                      << exl3_ggml_bridge_model_path << " | layer="
-                      << exl3_ggml_bridge_layer << " | layers=";
-    for (size_t index = 0; index < exl3_ggml_bridge_layers.size(); ++index)
-      LOG_STREAM_INFO() << (index == 0 ? "" : ",")
-                        << exl3_ggml_bridge_layers[index];
-    LOG_STREAM_INFO() << " | segmented CUDA graph capture: "
-                      << (exl3_ggml_graph_capture ? "ON" : "off")
-                      << " | routed FFN graph cache: "
-                      << (exl3_ggml_routed_graph_capture ? "ON" : "off")
-                      << "\n";
-  }
   if (!dense_model_path.empty() && dense_model_path != model_path)
     LOG_STREAM_INFO() << "[CONFIG] Dense model: " << dense_model_path << "\n";
   if (!engram_model_path.empty())
@@ -3946,8 +3800,6 @@ inline void EngineConfig::write_sample(const std::string &path) {
 # Hardware-tuned profiles live in configs/.
 
 model_path = "/path/to/model.gguf"
-model_format = "gguf"       # "gguf" or "exl3"
-model_load_only = false      # EXL3 metadata/payload load smoke; no inference
 # engram_model_path = "/path/to/DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf" # DSV4.1 table sidecar
 # dspark_model_path = "/path/to/dspark-DeepSeek-V4.1-Flash-1017-BF16.gguf" # DSpark draft (config check + feature taps)
 # DSpark speculation, two-host DeepSeek-V4.1 (see docs/models/deepseek41-flash.md): worker side

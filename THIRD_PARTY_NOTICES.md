@@ -8,7 +8,6 @@ licenses; the notices below are reproduced as required.
 | Component | Version / revision | How it is used | Copyright |
 |---|---|---|---|
 | [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp) | `8baabd53b77d1c48c6ef8d3b620436292f3f6231` (ggml 0.27.0) | ggml is fetched at configure time and linked into every CUDA build; ZeroMoE applies its own patches. No llama.cpp runtime code is linked. | Copyright (c) 2023-2026 The ggml authors |
-| [ExLlamaV3](https://github.com/turboderp-org/exllamav3) | Optional checkout selected by `ZEROMOE_EXLLAMAV3_SRC` | EXL3 kernels are compiled unmodified when the optional backend is enabled. | Copyright (c) 2025 Turboderp |
 | [nlohmann/json](https://github.com/nlohmann/json) | v3.11.3 | Fetched by the build and linked into the API server. | Copyright (c) 2013-2022 Niels Lohmann |
 | [cpp-httplib](https://github.com/yhirose/cpp-httplib) | `5bcfea7b90575c80a3e54a6967b11b39afa60d5c` | Fetched by the build and linked into the API server. | Copyright (c) 2017 Yuji Hirose |
 
@@ -28,8 +27,7 @@ The following files contain dequantization or matmul code ported from ggml's
 - `backends/cpu/ggml_grids.cpp` (IQ grid tables)
 
 The block layouts and reference tables originate in ggml and are used under
-the MIT license above. The `third_party/exl3_torch_stub/` headers are
-ZeroMoE's own minimal ATen/c10 stand-ins, not code from PyTorch or ExLlamaV3.
+the MIT license above.
 
 ## MIT license text
 

@@ -18,8 +18,6 @@
 #include "cuda_manager.hpp"
 #include "direct_io.hpp"
 #include "engine.hpp"
-#include "exl3_gpu.hpp"
-#include "exl3_ggml_model.hpp"
 #include "ggml_moe_backend.hpp"
 #include "kquant_dequant.hpp"
 #include "logger.hpp"
@@ -219,7 +217,6 @@ ggml_tensor *build_qwen4exp_host_node(FullGraph &g, ggml_context *ctx,
                                       ggml_tensor *weights, int layer);
 int build_gpu_stage_node(FullGraph &g, ggml_context *ctx, ggml_tensor *ids, int layer);
 ExpertSplitTables build_expert_split_tables(FullGraph &g, ggml_context *ctx, int n_experts, const std::vector<int> &gpu_ids, bool safe_dummy_fill = false);
-bool exl3_ggml_bridge_requested(const FullGraph &g, int layer, std::string &model_path);
 ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur, int layer, ggml_tensor *router, ggml_tensor *selection_bias, ggml_tensor *gate_exps, ggml_tensor *up_exps, ggml_tensor *down_exps, ggml_tensor *gate_exps_gpu = nullptr, ggml_tensor *up_exps_gpu = nullptr, ggml_tensor *down_exps_gpu = nullptr, const std::vector<int> *split_gpu_ids = nullptr, ggml_tensor *gate_up_exps = nullptr, ggml_tensor **ids_out = nullptr, ggml_tensor **route_weights_out = nullptr);
 bool qwen_moe_layer_cpu_only(const FullGraph &g, int layer);
 bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding);
@@ -525,8 +522,6 @@ struct FullGraph : zeromoe::graph::GraphCore {
   // docs/design/qwen-two-gpu.md). Needs a leading device_expert_layers block on GPU 0; the rest stays on the CPU.
   int gpu1_expert_layers = 0;
   DeviceArena expert1;
-  ggml_backend_t exl3_cuda_adapter = nullptr;
-  bool exl3_bridge_failed = false;
   ggml_threadpool_t cpu_threadpool = nullptr;
   int cpu_threads = 0;
   bool early_ready_route_masks_logged = false;
@@ -719,7 +714,6 @@ std::vector<std::tuple<int, ggml_tensor *>> layer_input_taps;
   // Reusable exact-cold CPU branch for the Phase-2 parent graph. Its host node
   // is inserted directly into the parent graph, alongside (never inside) the
   // resident/staged conditional bodies.
-  std::vector<std::unique_ptr<Exl3GgmlBridgeLayer>> exl3_bridge_layers;
   // Generalized GPU staging for host-resident decode layers (see
   // engine.qwen4exp_gpu_stage_enabled/_layers). One binding per staged
   // layer: a fixed, topk-sized compact gate/up/down destination in the
@@ -922,10 +916,6 @@ struct CompletionPayloadBinding {
       ggml_backend_sched_free(sched);
       sched = nullptr;
     }
-    if (exl3_cuda_adapter) {
-      ggml_backend_free(exl3_cuda_adapter);
-      exl3_cuda_adapter = nullptr;
-    }
     if (early_stage_shapes) early_stage_shapes->shutdown();
     early_stage_pools.clear();
     cold_fused.clear();
@@ -1055,7 +1045,6 @@ struct CompletionPayloadBinding {
       host_node->post_h2d_check_end = nullptr;
     }
     host_node_contexts.clear();
-    exl3_bridge_layers.clear();
     release_core(); // host buffers, context, owned host memory, counters
     cpu_threads = 0;
     ple_embedding = nullptr;

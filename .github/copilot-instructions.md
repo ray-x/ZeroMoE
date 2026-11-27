@@ -25,7 +25,7 @@ Configure performance-sensitive builds as `Release`; an unset CMake build type i
 
 ZeroMoE is a C++23/CUDA inference engine that reads GGUF metadata and streams routed MoE expert weights from NVMe while keeping persistent dense weights in host RAM or GPU memory. Expert access flows through disk direct I/O, a host-RAM LRU, a per-layer active VRAM area, and the GPU VRAM cache. Asynchronous prefetch uses an SPSC queue to prepare experts for upcoming layers.
 
-Sources and headers are colocated: `core/` owns configuration, scheduling, and execution; `memory/` owns I/O and cache tiers; `models/graph/` provides the shared full-graph path and model-family builders live alongside it in `models/{base,qwen,glm,mimo,deepseek}/`; `backends/` implements CPU, CUDA, ggml, and EXL3 execution; `kernels/` contains CUDA kernels. `tests/native/` is the CUDA-capable harness; `tests/test_components.cpp` and related focused tests cover CPU-testable logic. Build options and include paths are defined in `CMakeLists.txt`.
+Sources and headers are colocated: `core/` owns configuration, scheduling, and execution; `memory/` owns I/O and cache tiers; `models/graph/` provides the shared full-graph path and model-family builders live alongside it in `models/{base,qwen,glm,mimo,deepseek}/`; `backends/` implements CPU, CUDA, and ggml execution; `kernels/` contains CUDA kernels. `tests/native/` is the CUDA-capable harness; `tests/test_components.cpp` and related focused tests cover CPU-testable logic. Build options and include paths are defined in `CMakeLists.txt`.
 
 ### Full-model and CUDA-graph path
 

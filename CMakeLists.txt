@@ -530,8 +530,7 @@ set(ZEROMOE_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/models/spec
     ${CMAKE_CURRENT_SOURCE_DIR}/backends/cpu
     ${CMAKE_CURRENT_SOURCE_DIR}/backends/cuda
-    ${CMAKE_CURRENT_SOURCE_DIR}/backends/ggml
-    ${CMAKE_CURRENT_SOURCE_DIR}/backends/exl3)
+    ${CMAKE_CURRENT_SOURCE_DIR}/backends/ggml)
 include_directories(${ZEROMOE_INCLUDE_DIRS})
 
 # ---------------------------------------------------------------------------
@@ -627,7 +626,6 @@ if(GGML_CUDA)
     # between both executables the same way models/base/model_factory.cpp
     # already is, since both need the identical GPU dispatch surface.
     set(ZEROMOE_CUDA_SRCS
-        backends/exl3/exl3_aux.cu
         kernels/math/attn_score_softmax.cu
         kernels/models/dsv4_score_softmax.cu
         kernels/models/dsv41_head_attention.cu
@@ -664,21 +662,6 @@ if(GGML_CUDA)
         list(APPEND ZEROMOE_CUDA_SRCS cuda/qwen4exp_layer13_staging.cu)
     endif()
 
-    # Upstream ExLlamaV3 EXL3 kernels behind the launch_exl3_mul1_* API.
-    # Optional source provides the upstream EXL3 capability; this compile
-    # definition guards its declarations and implementations.
-    include(cmake/ZeroMoEExl3Upstream.cmake)
-    if(TARGET zeromoe_exl3_upstream)
-        list(APPEND ZEROMOE_CUDA_SRCS backends/exl3/exl3_upstream_ops.cu)
-        set_source_files_properties(backends/exl3/exl3_upstream_ops.cu PROPERTIES
-            INCLUDE_DIRECTORIES "${ZEROMOE_EXLLAMAV3_SRC}")
-        set_source_files_properties(backends/exl3/exl3_aux.cu backends/exl3/exl3_gpu.cpp
-            backends/exl3/exl3_ggml_ffn.cpp backends/exl3/exl3_upstream_ops.cu
-            PROPERTIES COMPILE_DEFINITIONS ZEROMOE_EXL3_UPSTREAM=1)
-        set(ZEROMOE_EXL3_UPSTREAM_LIB zeromoe_exl3_upstream)
-        set(ZEROMOE_EXL3_UPSTREAM_OPS backends/exl3/exl3_upstream_ops.cu)
-    endif()
-
     set(ZEROMOE_OPTIONAL_SRCS)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/qwen4exp_layer13_staging.cpp")
         list(APPEND ZEROMOE_OPTIONAL_SRCS src/qwen4exp_layer13_staging.cpp)
@@ -703,10 +686,6 @@ if(GGML_CUDA)
         core/perf_report_dump_b.cpp
         core/perf_report_stats.cpp
         core/execution_layer.cpp
-        backends/exl3/exl3_cpu.cpp
-        backends/exl3/exl3_model_loader.cpp
-        backends/exl3/exl3_decode.cpp
-        backends/exl3/exl3_gpu.cpp
         backends/cpu/cpu_dense.cpp
         backends/cpu/cpu_engine.cpp
         backends/cpu/cpu_forward.cpp
@@ -799,14 +778,13 @@ if(GGML_CUDA)
     )
     target_compile_options(zeromoe PRIVATE ${ZEROMOE_AVX512_FLAGS})
     target_compile_definitions(zeromoe PRIVATE
-        ZEROMOE_EXL3_CUDA=1
         ZEROMOE_BUILD_TYPE="$<CONFIG>"
         ${ZEROMOE_VERSION_DEFINITIONS})
     set_target_properties(zeromoe PROPERTIES
         CUDA_SEPARABLE_COMPILATION OFF
         CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}"
     )
-    target_link_libraries(zeromoe PRIVATE ${ZEROMOE_EXL3_UPSTREAM_LIB}
+    target_link_libraries(zeromoe PRIVATE
         CUDA::cudart
         CUDA::cublas
         CUDA::cublasLt
@@ -824,23 +802,7 @@ if(GGML_CUDA)
     endif()
     target_include_directories(zeromoe PRIVATE ${ZEROMOE_GGML_SRC_DIR})
     if(ZEROMOE_USE_GGML_CUDA)
-        target_sources(zeromoe PRIVATE
-            backends/exl3/exl3_ggml_backend.cpp
-            backends/exl3/exl3_ggml_ffn.cpp
-            backends/exl3/exl3_ggml_model.cpp)
         target_include_directories(zeromoe PRIVATE ${ZEROMOE_GGML_SRC_DIR}/src)
-    endif()
-
-    # Synthetic parity: legacy EXL3 kernel vs upstream exl3_gemm (no model needed).
-    if(TARGET zeromoe_exl3_upstream)
-        add_executable(exl3_upstream_parity EXCLUDE_FROM_ALL
-            tests/exl3_upstream_parity.cu
-            tests/exl3_reference_matmul.cu)
-        target_include_directories(exl3_upstream_parity PRIVATE
-            include "${ZEROMOE_EXLLAMAV3_SRC}")
-        target_link_libraries(exl3_upstream_parity PRIVATE
-            zeromoe_exl3_upstream CUDA::cudart)
-        set_target_properties(exl3_upstream_parity PROPERTIES CUDA_STANDARD 17)
     endif()
 
     # Engine DSpark draft replayed over a target feature dump (acceptance + per-pass timing).
@@ -861,8 +823,6 @@ if(GGML_CUDA)
         tests/native/tests_expert_cache.cpp
         tests/native/tests_gpu_kernels.cpp
         tests/native/tests_config.cpp
-        backends/exl3/exl3_cpu.cpp
-        backends/exl3/exl3_gpu.cpp
         core/execution_layer.cpp
         memory/scratch_buffers.cpp
         backends/cuda/cuda_kernel_dispatcher.cpp
@@ -952,7 +912,7 @@ if(GGML_CUDA)
         CUDA_SEPARABLE_COMPILATION OFF
         CUDA_ARCHITECTURES 86
     )
-    target_link_libraries(zeromoe_tests PRIVATE ${ZEROMOE_EXL3_UPSTREAM_LIB}
+    target_link_libraries(zeromoe_tests PRIVATE
         CUDA::cudart
         CUDA::cublas
         CUDA::cublasLt
@@ -967,12 +927,6 @@ if(GGML_CUDA)
     endif()
     target_include_directories(zeromoe_tests PRIVATE ${ZEROMOE_GGML_SRC_DIR})
     if(ZEROMOE_USE_GGML_CUDA)
-        target_sources(zeromoe_tests PRIVATE
-            backends/exl3/exl3_ggml_backend.cpp
-            backends/exl3/exl3_ggml_ffn.cpp
-            backends/exl3/exl3_ggml_model.cpp
-            backends/exl3/exl3_model_loader.cpp
-            models/base/safetensors_adapter.cpp)
         target_include_directories(zeromoe_tests PRIVATE ${ZEROMOE_GGML_SRC_DIR}/src)
     endif()
 
@@ -1172,231 +1126,6 @@ add_test(NAME vram_dynamic_slot_plan COMMAND vram_dynamic_slot_plan_test)
         ${ZEROMOE_AVX512_FLAGS})
     target_link_libraries(qwen_cpu_moe_ggml_bench PRIVATE ggml)
 
-    add_executable(exl3_kernel_bench EXCLUDE_FROM_ALL
-        bench/exl3_kernel_bench.cu
-        backends/exl3/exl3_aux.cu
-        ${ZEROMOE_EXL3_UPSTREAM_OPS})
-    target_include_directories(exl3_kernel_bench PRIVATE
-        ${ZEROMOE_INCLUDE_DIRS})
-    set_target_properties(exl3_kernel_bench PROPERTIES
-        CUDA_SEPARABLE_COMPILATION OFF
-        CUDA_ARCHITECTURES 86)
-    target_link_libraries(exl3_kernel_bench PRIVATE CUDA::cudart)
-
-    if(ZEROMOE_USE_GGML_CUDA)
-        add_executable(exl3_ggml_custom_bench EXCLUDE_FROM_ALL
-            bench/exl3_ggml_custom_bench.cpp
-            backends/exl3/exl3_aux.cu
-            ${ZEROMOE_EXL3_UPSTREAM_OPS})
-        target_include_directories(exl3_ggml_custom_bench PRIVATE
-            ${ZEROMOE_INCLUDE_DIRS}
-            ${ZEROMOE_GGML_SRC_DIR})
-        target_compile_definitions(exl3_ggml_custom_bench PRIVATE
-            ZEROMOE_USE_GGML_CUDA=1)
-        set_target_properties(exl3_ggml_custom_bench PROPERTIES
-            CUDA_SEPARABLE_COMPILATION OFF CUDA_ARCHITECTURES 86)
-        target_link_libraries(exl3_ggml_custom_bench PRIVATE
-            CUDA::cudart CUDA::cublas CUDA::cublasLt ggml ggml-cuda)
-
-        add_executable(exl3_ggml_cuda_adapter_bench EXCLUDE_FROM_ALL
-            bench/exl3_ggml_cuda_adapter_bench.cpp
-            backends/exl3/exl3_ggml_backend.cpp
-            backends/exl3/exl3_aux.cu
-            ${ZEROMOE_EXL3_UPSTREAM_OPS})
-        target_include_directories(exl3_ggml_cuda_adapter_bench PRIVATE
-            ${ZEROMOE_INCLUDE_DIRS}
-            ${ZEROMOE_GGML_SRC_DIR}
-            ${ZEROMOE_GGML_SRC_DIR}/src)
-        target_compile_definitions(exl3_ggml_cuda_adapter_bench PRIVATE
-            ZEROMOE_USE_GGML_CUDA=1)
-        set_target_properties(exl3_ggml_cuda_adapter_bench PROPERTIES
-            CUDA_SEPARABLE_COMPILATION OFF CUDA_ARCHITECTURES 86)
-        target_link_libraries(exl3_ggml_cuda_adapter_bench PRIVATE
-            CUDA::cudart CUDA::cublas CUDA::cublasLt ggml ggml-cuda)
-
-        add_executable(exl3_ggml_cuda_real_bench EXCLUDE_FROM_ALL
-            bench/exl3_ggml_cuda_real_bench.cpp
-            backends/exl3/exl3_ggml_backend.cpp
-            backends/exl3/exl3_model_loader.cpp
-            models/base/safetensors_adapter.cpp
-            backends/exl3/exl3_cpu.cpp
-            backends/cpu/kernels_cpu.cpp
-            backends/cpu/ggml_grids.cpp
-            backends/exl3/exl3_aux.cu
-            ${ZEROMOE_EXL3_UPSTREAM_OPS})
-        target_include_directories(exl3_ggml_cuda_real_bench PRIVATE
-            ${ZEROMOE_INCLUDE_DIRS}
-            ${ZEROMOE_GGML_SRC_DIR}
-            ${ZEROMOE_GGML_SRC_DIR}/src)
-        target_compile_options(exl3_ggml_cuda_real_bench PRIVATE
-            ${ZEROMOE_AVX512_FLAGS})
-        target_compile_definitions(exl3_ggml_cuda_real_bench PRIVATE
-            ZEROMOE_USE_GGML_CUDA=1)
-        set_target_properties(exl3_ggml_cuda_real_bench PROPERTIES
-            CUDA_SEPARABLE_COMPILATION OFF CUDA_ARCHITECTURES 86)
-        target_link_libraries(exl3_ggml_cuda_real_bench PRIVATE
-            CUDA::cudart CUDA::cublas CUDA::cublasLt ggml ggml-cuda)
-        if(OpenMP_CXX_FOUND)
-            target_link_libraries(exl3_ggml_cuda_real_bench PRIVATE
-                OpenMP::OpenMP_CXX)
-        endif()
-
-        add_executable(exl3_ggml_cuda_real_ffn_bench EXCLUDE_FROM_ALL
-            bench/exl3_ggml_cuda_real_ffn_bench.cpp
-            backends/exl3/exl3_ggml_backend.cpp
-            backends/exl3/exl3_ggml_ffn.cpp
-            backends/exl3/exl3_gpu.cpp
-            backends/exl3/exl3_model_loader.cpp
-            models/base/safetensors_adapter.cpp
-            backends/exl3/exl3_cpu.cpp
-            backends/cpu/kernels_cpu.cpp
-            backends/cpu/ggml_grids.cpp
-            backends/exl3/exl3_aux.cu
-            ${ZEROMOE_EXL3_UPSTREAM_OPS})
-        target_include_directories(exl3_ggml_cuda_real_ffn_bench PRIVATE
-            ${ZEROMOE_INCLUDE_DIRS}
-            ${ZEROMOE_GGML_SRC_DIR}
-            ${ZEROMOE_GGML_SRC_DIR}/src)
-        target_compile_options(exl3_ggml_cuda_real_ffn_bench PRIVATE
-            ${ZEROMOE_AVX512_FLAGS})
-        target_compile_definitions(exl3_ggml_cuda_real_ffn_bench PRIVATE
-            ZEROMOE_USE_GGML_CUDA=1
-            ZEROMOE_EXL3_CUDA=1)
-        set_target_properties(exl3_ggml_cuda_real_ffn_bench PROPERTIES
-            CUDA_SEPARABLE_COMPILATION OFF CUDA_ARCHITECTURES 86)
-        target_link_libraries(exl3_ggml_cuda_real_ffn_bench PRIVATE
-            CUDA::cudart CUDA::cublas CUDA::cublasLt ggml ggml-cuda)
-        if(OpenMP_CXX_FOUND)
-            target_link_libraries(exl3_ggml_cuda_real_ffn_bench PRIVATE
-                OpenMP::OpenMP_CXX)
-        endif()
-
-        add_executable(exl3_ggml_cuda_real_routed_ffn_bench EXCLUDE_FROM_ALL
-            bench/exl3_ggml_cuda_real_routed_ffn_bench.cpp
-            backends/exl3/exl3_ggml_backend.cpp
-            backends/exl3/exl3_ggml_ffn.cpp
-            backends/exl3/exl3_gpu.cpp
-            backends/exl3/exl3_model_loader.cpp
-            models/base/safetensors_adapter.cpp
-            backends/exl3/exl3_cpu.cpp
-            backends/cpu/kernels_cpu.cpp
-            backends/cpu/ggml_grids.cpp
-            backends/exl3/exl3_aux.cu
-            ${ZEROMOE_EXL3_UPSTREAM_OPS})
-        target_include_directories(exl3_ggml_cuda_real_routed_ffn_bench PRIVATE
-            ${ZEROMOE_INCLUDE_DIRS}
-            ${ZEROMOE_GGML_SRC_DIR}
-            ${ZEROMOE_GGML_SRC_DIR}/src)
-        target_compile_options(exl3_ggml_cuda_real_routed_ffn_bench PRIVATE
-            ${ZEROMOE_AVX512_FLAGS})
-        target_compile_definitions(exl3_ggml_cuda_real_routed_ffn_bench PRIVATE
-            ZEROMOE_USE_GGML_CUDA=1
-            ZEROMOE_EXL3_CUDA=1)
-        set_target_properties(exl3_ggml_cuda_real_routed_ffn_bench PROPERTIES
-            CUDA_SEPARABLE_COMPILATION OFF CUDA_ARCHITECTURES 86)
-        target_link_libraries(exl3_ggml_cuda_real_routed_ffn_bench PRIVATE
-            CUDA::cudart CUDA::cublas CUDA::cublasLt ggml ggml-cuda)
-        if(OpenMP_CXX_FOUND)
-            target_link_libraries(exl3_ggml_cuda_real_routed_ffn_bench PRIVATE
-                OpenMP::OpenMP_CXX)
-        endif()
-
-        add_executable(exl3_ggml_cuda_cache_graph_bench EXCLUDE_FROM_ALL
-            bench/exl3_ggml_cuda_cache_graph_bench.cpp
-            backends/exl3/exl3_ggml_backend.cpp
-            backends/exl3/exl3_ggml_ffn.cpp
-            backends/exl3/exl3_gpu.cpp
-            backends/exl3/exl3_model_loader.cpp
-            models/base/safetensors_adapter.cpp
-            backends/exl3/exl3_cpu.cpp
-            backends/cpu/kernels_cpu.cpp
-            backends/cpu/ggml_grids.cpp
-            backends/exl3/exl3_aux.cu
-            ${ZEROMOE_EXL3_UPSTREAM_OPS}
-            ${ZEROMOE_EXL3_UPSTREAM_OPS})
-        target_include_directories(exl3_ggml_cuda_cache_graph_bench PRIVATE
-            ${ZEROMOE_INCLUDE_DIRS}
-            ${ZEROMOE_GGML_SRC_DIR}
-            ${ZEROMOE_GGML_SRC_DIR}/src)
-        target_compile_options(exl3_ggml_cuda_cache_graph_bench PRIVATE
-            ${ZEROMOE_AVX512_FLAGS})
-        target_compile_definitions(exl3_ggml_cuda_cache_graph_bench PRIVATE
-            ZEROMOE_USE_GGML_CUDA=1
-            ZEROMOE_EXL3_CUDA=1)
-        set_target_properties(exl3_ggml_cuda_cache_graph_bench PROPERTIES
-            CUDA_SEPARABLE_COMPILATION OFF CUDA_ARCHITECTURES 86)
-        target_link_libraries(exl3_ggml_cuda_cache_graph_bench PRIVATE
-            CUDA::cudart CUDA::cublas CUDA::cublasLt ggml ggml-cuda
-            ${ZEROMOE_EXL3_UPSTREAM_LIB})
-        if(OpenMP_CXX_FOUND)
-            target_link_libraries(exl3_ggml_cuda_cache_graph_bench PRIVATE
-                OpenMP::OpenMP_CXX)
-        endif()
-
-        add_executable(exl3_ggml_cuda_fused_ffn_bench EXCLUDE_FROM_ALL
-            bench/exl3_ggml_cuda_fused_ffn_bench.cpp
-            backends/exl3/exl3_aux.cu
-            ${ZEROMOE_EXL3_UPSTREAM_OPS})
-        target_include_directories(exl3_ggml_cuda_fused_ffn_bench PRIVATE
-            ${ZEROMOE_INCLUDE_DIRS}
-            ${ZEROMOE_GGML_SRC_DIR}
-            ${ZEROMOE_GGML_SRC_DIR}/src)
-        target_compile_definitions(exl3_ggml_cuda_fused_ffn_bench PRIVATE
-            ZEROMOE_USE_GGML_CUDA=1)
-        set_target_properties(exl3_ggml_cuda_fused_ffn_bench PROPERTIES
-            CUDA_SEPARABLE_COMPILATION OFF CUDA_ARCHITECTURES 86)
-        target_link_libraries(exl3_ggml_cuda_fused_ffn_bench PRIVATE
-            CUDA::cudart CUDA::cublas CUDA::cublasLt ggml ggml-cuda)
-
-        add_executable(exl3_ggml_cuda_moe_bench EXCLUDE_FROM_ALL
-            bench/exl3_ggml_cuda_moe_bench.cpp
-            backends/exl3/exl3_aux.cu
-            ${ZEROMOE_EXL3_UPSTREAM_OPS})
-        target_include_directories(exl3_ggml_cuda_moe_bench PRIVATE
-            ${ZEROMOE_INCLUDE_DIRS}
-            ${ZEROMOE_GGML_SRC_DIR}
-            ${ZEROMOE_GGML_SRC_DIR}/src)
-        target_compile_definitions(exl3_ggml_cuda_moe_bench PRIVATE
-            ZEROMOE_USE_GGML_CUDA=1)
-        set_target_properties(exl3_ggml_cuda_moe_bench PROPERTIES
-            CUDA_SEPARABLE_COMPILATION OFF CUDA_ARCHITECTURES 86)
-        target_link_libraries(exl3_ggml_cuda_moe_bench PRIVATE
-            CUDA::cudart CUDA::cublas CUDA::cublasLt ggml ggml-cuda)
-    endif()
-
-    if(OpenMP_CXX_FOUND)
-        add_executable(exl3_cpu_bench EXCLUDE_FROM_ALL
-            bench/exl3_cpu_bench.cpp
-            backends/exl3/exl3_cpu.cpp
-            backends/cpu/kernels_cpu.cpp
-            backends/cpu/ggml_grids.cpp)
-        target_include_directories(exl3_cpu_bench PRIVATE
-            ${ZEROMOE_INCLUDE_DIRS}
-            ${ZEROMOE_GGML_SRC_DIR}
-            ${ZEROMOE_GGML_SRC_DIR}/src)
-        target_compile_options(exl3_cpu_bench PRIVATE ${ZEROMOE_AVX512_FLAGS})
-        target_link_libraries(exl3_cpu_bench PRIVATE ggml OpenMP::OpenMP_CXX)
-
-        add_executable(exl3_hc_bench EXCLUDE_FROM_ALL
-            bench/exl3_hc_bench.cpp
-            backends/exl3/exl3_gpu.cpp
-            backends/exl3/exl3_cpu.cpp
-            backends/cpu/kernels_cpu.cpp
-            backends/cpu/ggml_grids.cpp
-            backends/exl3/exl3_aux.cu
-            ${ZEROMOE_EXL3_UPSTREAM_OPS})
-        target_include_directories(exl3_hc_bench PRIVATE
-            ${ZEROMOE_INCLUDE_DIRS}
-            ${ZEROMOE_GGML_SRC_DIR}
-            ${ZEROMOE_GGML_SRC_DIR}/src)
-        target_compile_options(exl3_hc_bench PRIVATE
-            "$<$<COMPILE_LANGUAGE:CXX>:${ZEROMOE_AVX512_FLAGS}>")
-        set_target_properties(exl3_hc_bench PROPERTIES
-            CUDA_SEPARABLE_COMPILATION OFF CUDA_ARCHITECTURES 86)
-        target_link_libraries(exl3_hc_bench PRIVATE
-            ggml OpenMP::OpenMP_CXX CUDA::cudart CUDA::cublas)
-    endif()
-
     # One-block IQ2_XXS CPU-vs-CUDA diagnostic.  This is deliberately a
     # separate opt-in executable: it reports the CPU Q8_K and CUDA Q8_1
     # activation quantization contracts plus the actual ggml_mul_mat_id
@@ -1502,8 +1231,6 @@ else()
     # kernels_cpu) failed to link with undefined SafetensorsAdapter symbols
     # regardless of platform, unrelated to Apple Silicon vs x86 below.
     list(APPEND ZEROMOE_CPU_KERNEL_SRCS
-        backends/exl3/exl3_cpu.cpp
-        backends/exl3/exl3_model_loader.cpp
         models/base/safetensors_adapter.cpp)
     if(ZEROMOE_APPLE_SILICON)
         list(APPEND ZEROMOE_CPU_KERNEL_SRCS backends/cpu/kernels_cpu_neon.cpp)
@@ -1568,7 +1295,6 @@ else()
 
     # CPU-only inference binary (zeromoe_cpu)
     add_library(zeromoe_cpu_runtime STATIC
-        backends/exl3/exl3_decode.cpp
         backends/cpu/cpu_dense.cpp
         backends/cpu/cpu_engine.cpp
         backends/cpu/cpu_forward.cpp
@@ -1616,20 +1342,6 @@ else()
         add_executable(cpu_api_tests tests/cpu_api_test.cpp)
         target_link_libraries(cpu_api_tests PRIVATE zeromoe_cpu_api)
         add_test(NAME cpu_api_tests COMMAND cpu_api_tests)
-endif()
-
-# EXL3 bench targets compile backends/exl3/exl3_upstream_ops.cu directly and need the
-# upstream kernel library plus the torch stub include path.
-if(TARGET zeromoe_exl3_upstream)
-    foreach(_exl3_target
-            exl3_kernel_bench exl3_ggml_custom_bench exl3_ggml_cuda_adapter_bench
-            exl3_ggml_cuda_real_bench exl3_ggml_cuda_real_ffn_bench
-            exl3_ggml_cuda_real_routed_ffn_bench exl3_ggml_cuda_fused_ffn_bench
-            exl3_ggml_cuda_moe_bench exl3_hc_bench)
-        if(TARGET ${_exl3_target})
-            target_link_libraries(${_exl3_target} PRIVATE zeromoe_exl3_upstream)
-        endif()
-    endforeach()
 endif()
 
 if(TARGET zeromoe)

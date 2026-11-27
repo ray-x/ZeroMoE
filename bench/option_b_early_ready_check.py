@@ -33,7 +33,7 @@ def competing_cpu(exclude=None):
             continue
         pid, name = int(fields[0]), fields[1]
         if pid != exclude and (name in names or name.startswith(
-                ('zeromoe', 'llama-', 'exl3_', 'qwen_cpu_')) or '_bench' in name):
+                ('zeromoe', 'llama-', 'qwen_cpu_')) or '_bench' in name):
             busy.append(row.strip())
     return busy
 

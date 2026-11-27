@@ -80,30 +80,7 @@ bool g_config_full_graph_decode = true;
 bool g_config_prefill_state_handoff = false;
 
 ggml_backend_t full_graph_cuda_scheduler_backend(FullGraph &g) {
-  if (!g.engine || !g.engine->exl3_gpu_executor)
-    return g.cuda_raw;
-  if (!g.exl3_cuda_adapter) {
-    g.exl3_cuda_adapter = exl3_ggml_cuda_backend_wrap(g.cuda_raw, false);
-    if (!g.exl3_cuda_adapter &&
-        !g.engine->exl3_ggml_bridge_model_path.empty()) {
-      LOG_ERROR("[EXL3-GGML-BRIDGE] CUDA backend adapter creation failed; "
-                "refusing to fall back to GGUF experts\n");
-      g.exl3_bridge_failed = true;
-    }
-    if (g.exl3_cuda_adapter && g.engine->exl3_ggml_graph_capture &&
-        !exl3_ggml_cuda_backend_set_graph_capture(
-            g.exl3_cuda_adapter, true)) {
-      LOG_ERROR("[EXL3-GGML-BRIDGE] failed to configure CUDA graph capture\n");
-      ggml_backend_free(g.exl3_cuda_adapter);
-      g.exl3_cuda_adapter = nullptr;
-      if (!g.engine->exl3_ggml_bridge_model_path.empty())
-        g.exl3_bridge_failed = true;
-    } else if (g.exl3_cuda_adapter &&
-               g.engine->exl3_ggml_graph_capture) {
-      LOG_INFO("[EXL3-GGML-BRIDGE] segmented CUDA graph capture enabled\n");
-    }
-  }
-  return g.exl3_cuda_adapter ? g.exl3_cuda_adapter : g.cuda_raw;
+  return g.cuda_raw;
 }
 
 } // namespace qwen4exp_graph

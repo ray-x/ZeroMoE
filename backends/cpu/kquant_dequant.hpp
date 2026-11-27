@@ -7,7 +7,6 @@
 // dense/expert K-quants and must produce identical output.
 #pragma once
 #include "kernels_cpu.hpp"   // fp16_to_fp32, matmul
-#include "exl3_cpu.hpp"
 #include "engine.hpp"        // QuantizedTensor, GGUFType
 #include "logger.hpp"
 #include "perf_timer.hpp"    // t_cpu_dequant/t_cpu_dot breakdown
@@ -85,8 +84,6 @@ inline void set_dense_bf16_prefill_gemm(bool v) { dense_bf16_prefill_gemm_flag()
 
 inline bool gpu_type_supported(GGUFType type) {
     switch (type) {
-        case GGUFType::EXL3:
-            return true;
         case GGUFType::Q4_0: case GGUFType::Q2_0: case GGUFType::Q2_K: case GGUFType::Q3_K:
         case GGUFType::Q4_K: case GGUFType::Q5_K: case GGUFType::Q6_K:
         case GGUFType::IQ2_XXS: case GGUFType::IQ2_XS: case GGUFType::IQ2_S:
@@ -632,8 +629,6 @@ inline bool dequant_v_b_row(const QuantizedTensor& t, int row, float* out) {
 // dequant_row handles; rows of unsupported types are zeroed (returns false).
 inline bool cpu_quant_matmul(GGUFType type, const uint8_t* W,
                              const float* x, float* y, int S, int I, int O) {
-    if (type == GGUFType::EXL3)
-        return exl3_mul1_matmul_packed(W, x, y, S, I, O);
                              
     // ----------------------------------------------------
     // 1. FAST PATH: Fused AVX-512 In-Register Matmuls

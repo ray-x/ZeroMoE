@@ -173,8 +173,6 @@ bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
                submit_samples.size(), med(submit_samples), med(sync_samples));
     }
   }
-  if (g.engine && g.engine->exl3_gpu_executor)
-    (void)g.engine->exl3_gpu_executor->stats();
   qwen_probe_dump(g);
   if (!dump_full_graph_boundary_taps(g)) {
     LOG_ERROR("[GGML-QWEN-FULL] boundary probe dump failed after decode\n");
@@ -841,8 +839,6 @@ bool qwen4exp_full_graph_run(StreamingEngine &engine, float *hidden_states,
     return fail("scheduler compute failed");
   }
   ggml_backend_sched_synchronize(g.sched);
-  if (g.engine && g.engine->exl3_gpu_executor)
-    (void)g.engine->exl3_gpu_executor->stats();
   qwen_probe_dump(g);
   if (!dump_full_graph_boundary_taps(g))
     return fail("boundary probe dump failed");

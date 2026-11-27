@@ -663,20 +663,6 @@ ExpertSplitTables build_expert_split_tables(
   return r;
 }
 
-bool exl3_ggml_bridge_requested(const FullGraph &g, int layer,
-                                std::string &model_path) {
-  if (g.engine && !g.engine->exl3_ggml_bridge_model_path.empty() &&
-      (g.engine->exl3_ggml_bridge_layer == layer ||
-       std::find(g.engine->exl3_ggml_bridge_layers.begin(),
-                 g.engine->exl3_ggml_bridge_layers.end(), layer) !=
-           g.engine->exl3_ggml_bridge_layers.end())) {
-    model_path = g.engine->exl3_ggml_bridge_model_path;
-    return true;
-  }
-  // Bridge configuration comes from the typed engine config only.
-  return false;
-}
-
 // Early-ready remains single-token only because the multi-token verify
 // experiment diverged from plain decoding. For supported Q2_0 cold routes,
 // the fused CPU node is bit-identical to the node chain and measured 5-23%
@@ -777,38 +763,6 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
     }
   }
   ggml_build_forward_expand(g.graph, weights);
-
-  std::string exl3_bridge_path;
-  if (g.exl3_cuda_adapter && g.engine && g.engine->gpu &&
-      exl3_ggml_bridge_requested(g, layer, exl3_bridge_path)) {
-    auto bridge = std::make_unique<Exl3GgmlBridgeLayer>();
-    if (bridge->initialize(exl3_bridge_path, ctx, g.cuda,
-                           g.engine->exl3_gpu_executor, layer, c.n_experts,
-                           c.topk, g.S, g.device, true,
-                           g.engine->exl3_cpu_matrix_cache,
-                           &g.engine->gpu->topology, g.engine)) {
-      ggml_tensor *bridge_output =
-          bridge->build(ctx, cur, ids, weights, g.sched,
-                        g.exl3_cuda_adapter);
-      if (bridge_output) {
-        LOG_INFO("[EXL3-GGML-BRIDGE] layer=%d routed custom op references "
-                 "the existing GPU expert cache\n",
-                 layer);
-        g.exl3_bridge_layers.push_back(std::move(bridge));
-        return bridge_output;
-      }
-      LOG_ERROR("[EXL3-GGML-BRIDGE] layer=%d custom node construction failed; "
-                "refusing to substitute GGUF expert weights\n",
-                layer);
-      g.exl3_bridge_failed = true;
-      return nullptr;
-    }
-    LOG_ERROR("[EXL3-GGML-BRIDGE] layer=%d initialization failed; refusing "
-              "to substitute GGUF expert weights\n",
-              layer);
-    g.exl3_bridge_failed = true;
-    return nullptr;
-  }
 
   // Generalized GPU staging for host-resident decode layers (see
   // engine.qwen4exp_gpu_stage_enabled/_layers, build_gpu_stage_node).

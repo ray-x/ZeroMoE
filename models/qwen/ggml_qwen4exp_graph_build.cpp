@@ -904,8 +904,6 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
     ggml_tensor **ids_out_param =
         ids_tap ? &layer_ids_for_usage : nullptr;
     if (!moe) {
-      if (g.exl3_bridge_failed)
-        return false;
       const auto t_wlookup_start = std::chrono::steady_clock::now();
       SplitExpertWeight ge =
           expert_weight_split(g, g.ctx, l, "ffn_gate_exps.weight");
@@ -936,8 +934,6 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
                   split_ok ? de.gpu : nullptr, split_ids, nullptr,
                   ids_out_param, nullptr);
     }
-    if (g.exl3_bridge_failed)
-      return false;
     if (ids_tap && layer_ids_for_usage && g.usage_track_ids) {
       // Disjoint write: this layer's [topk, S] ids go into its own slice of the
       // preallocated buffer, with no dependency on any other layer's node.
