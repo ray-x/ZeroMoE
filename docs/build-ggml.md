@@ -131,3 +131,16 @@ the merged series has no ggml changes beyond master's, so the master build above
 - `cmake/ZeroMoEGgmlPatches.cmake` is used only when CMake builds ggml itself; the scripts are the
   tested path.
 - Patch 0008's `ZEROMOE_SCHED_EVENTS` has no reader on this upstream; the dead MiMo/GLM `setenv` shims were removed 2026-10-29.
+
+## A prebuilt ggml must carry the current patch series
+
+`scripts/build_with_ggml.sh` links ZeroMoE against a prebuilt patched ggml (`GGML_PREBUILT`). `scripts/build_ggml.sh` now records a hash of the
+required patch series (`patches/ggml/*.patch` then `patches/ggml-host-node/*.patch`) in `<out-dir>/patch-manifest.sha256`, and `build_with_ggml.sh`
+refuses a prebuilt whose manifest differs; one without a manifest gets a warning (rebuild it with `build_ggml.sh` to verify it).
+
+Why: on 2026-11-27 host A linked the 2026-11-14 prebuilt (`build_master_ggml`), which lacks patch 0021 (MMQ rework and IQ1_M), while host B's
+prebuilt had it. The two hosts then ran different quantized-matmul code, and the two-host DeepSeek-V4.1 DSpark run produced a different greedy
+token stream from the 2026-11-26 recording (first difference at generated token 7, 11 of 513 tokens equal). Relinking host A against a ggml built
+with the full series gave 513 of 513 equal tokens, the same 390 / 121 hits and 39.86 tok/s against the recorded 39.79. A ggml built by the
+script today is `build_ggml_0021` in the main checkout (manifest recorded by hand); `build_master_ggml` (11-14) is stale for any run that mixes hosts.
+

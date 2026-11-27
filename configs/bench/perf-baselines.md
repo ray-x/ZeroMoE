@@ -141,6 +141,10 @@ cards, cause not investigated); the RTX 5060 Ti is unchanged (not an Ampere card
 | DeepSeek-V4.1 single host, decode | 31.76, 31.73 | 32.08 | 32.19 (tokens identical) |
 | DeepSeek-V4.1 single host, prefill | - | 98.0 | 98.9 |
 
+Note on the ggml used: these 2026-11-27 host A runs linked the 2026-11-14 prebuilt ggml (`build_master_ggml`), which lacks patch 0021 (MMQ rework); host B's
+prebuilt has it. Host A was not re-measured on a ggml with the full series (only the DeepSeek two-host DSpark token stream was: it then matches the 2026-11-26
+recording exactly, see `docs/build-ggml.md`).
+
 **Verdict: the differences are within noise** (prefill +2-3%, decode flat; rep-to-rep ranges are 5-15%), so no further gpu_unlock tests were run. Host B and the two-host
 runs were not re-measured with the module (its RTX 2080 Ti needs to be left out of `targets`, see above); their 2026-11-26 numbers remain the reference.
 A rise in 3090 tensor-core throughput with F32 accumulation moved ZeroMoE's prefill by +2-3% and decode by nothing outside the noise; the
