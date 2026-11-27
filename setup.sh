@@ -172,10 +172,10 @@ Next steps:
   1. Get a GGUF for a supported family (model weights are not bundled or
      downloaded by this script): docs/models/README.md
   2. Run a prompt with automatic memory sizing:
-       $BIN_DISPLAY --model /path/to/model.gguf --prompt "Hello"
+       echo "Hello" | $BIN_DISPLAY --model /path/to/model.gguf
   3. For a repeatable setup, copy the starter profile and set model_path:
        cp configs/starter.toml my-model.toml
-       $BIN_DISPLAY --config my-model.toml --prompt "Hello"
+       echo "Hello" | $BIN_DISPLAY --config my-model.toml
   4. Serve the OpenAI/Anthropic APIs:
        $BIN_DISPLAY --config my-model.toml --serve --port 8080
   5. Configuration: docs/configuration.md

@@ -40,14 +40,14 @@ Windows support is in progress. The documented build paths currently cover Linux
 ZeroMoE does not include or download model weights. Put a supported GGUF outside the repository, then run:
 
 ```bash
-./build/zeromoe --model /path/to/model.gguf --prompt "Hello"
+echo "Hello" | ./build/zeromoe --model /path/to/model.gguf
 ```
 
 For repeatable runs, copy the starter profile and set `model_path`:
 
 ```bash
 cp configs/starter.toml my-model.toml
-./build/zeromoe --config my-model.toml --prompt "Hello"
+echo "Hello" | ./build/zeromoe --config my-model.toml
 ```
 
 Check [supported models and their profiles](docs/models/README.md) before choosing a model. The profiles under [`configs/`](configs/) may also need local paths for mirrors, expert stores, or usage data. See the [configuration guide](docs/configuration.md) for TOML setup. Run `./build/zeromoe --help` or use the [CLI reference](docs/cli-reference.md) for command-line options.
