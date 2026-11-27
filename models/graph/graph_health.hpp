@@ -6,7 +6,9 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace zeromoe::graph {
@@ -71,6 +73,48 @@ inline std::string idle_vram_finding(int device, double free_gib, double thresho
   char buf[160];
   std::snprintf(buf, sizeof buf, "GPU %d has %.1f GiB VRAM free after the graph is built: a larger moe_cache_gb fits",
                 device, free_gib);
+  return buf;
+}
+
+// The usage file ranks the hot expert sets. A missing, unreadable or empty file gives an empty ranking, so the VRAM hot set stays
+// empty without any other sign (an IQ1_S run on 2026-11-27 looked fine until the coverage line was read). Empty = file is usable.
+inline std::string usage_file_finding(const std::string &path) {
+  if (path.empty())
+    return "no usage file is configured: the hot expert sets cannot be ranked and will be empty";
+  std::error_code ec;
+  const bool exists = std::filesystem::exists(path, ec);
+  if (ec || !exists) {
+    char buf[420];
+    std::snprintf(buf, sizeof buf,
+                  "usage file '%s' not found: the hot expert sets cannot be ranked and will be empty (the name is derived per model; "
+                  "copy a profile from a run of the same model or quantisation)", path.c_str());
+    return buf;
+  }
+  const auto size = std::filesystem::file_size(path, ec);
+  if (ec || size == 0) {
+    char buf[320];
+    std::snprintf(buf, sizeof buf, "usage file '%s' is empty or unreadable: the hot expert sets will be empty", path.c_str());
+    return buf;
+  }
+  return {};
+}
+
+// No expert in VRAM although the model has experts: every routed expert is served from DDR.
+inline std::string empty_hot_set_finding(uint64_t vram_experts, uint64_t total_experts) {
+  if (vram_experts > 0 || total_experts == 0) return {};
+  return "no experts are placed in VRAM (empty hot set): every routed expert is served from DDR; check the usage file and the GPU roles";
+}
+
+// The one-line plan every family logs once its expert placement is final.
+inline std::string plan_summary(const ExpertCoverage &c, size_t ddr_capacity_experts, double ddr_pool_gib,
+                                const std::string &usage_path) {
+  char buf[480];
+  std::snprintf(buf, sizeof buf,
+                "hot set %llu of %llu experts in VRAM; DDR pool %.1f GiB (capacity %zu experts) holds %llu ready; %llu of %llu not "
+                "resident (read from disk on demand); usage file %s",
+                (unsigned long long)c.vram, (unsigned long long)c.total, ddr_pool_gib, ddr_capacity_experts,
+                (unsigned long long)c.ddr, (unsigned long long)c.missing(), (unsigned long long)c.total,
+                usage_path.empty() ? "<none>" : usage_path.c_str());
   return buf;
 }
 

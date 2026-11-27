@@ -101,6 +101,8 @@ OffloadState *get_offload(const StreamingEngine &engine,
   o->residency = &o->store->residency();
 
   const std::string usage = st.offload_usage_file.value;
+  zeromoe::graphsettings::report_preflight("glm-graph", zeromoe::graphsettings::active_family(),
+                                           zeromoe::graph::usage_file_finding(usage));
   if (!usage.empty()) {
     zeromoe::graph::SeedExclusions excl;
     const zeromoe::graph::SeedExclusions *excl_ptr = nullptr;
@@ -150,6 +152,12 @@ OffloadState *get_offload(const StreamingEngine &engine,
     zeromoe::graphsettings::report_preflight(
         "glm-graph", zeromoe::graphsettings::active_family(),
         zeromoe::graph::coverage_finding(coverage));
+    LOG_INFO("[PLAN] glm-graph layers %d..%d: %s\n", o->first, o->first + o->n_layers - 1,
+             zeromoe::graph::plan_summary(coverage, o->store->capacity(), sc.ddr_gib, usage).c_str());
+    if (partial)  // without partial residency no expert is meant to live in VRAM
+      zeromoe::graphsettings::report_preflight(
+          "glm-graph", zeromoe::graphsettings::active_family(),
+          zeromoe::graph::empty_hot_set_finding(coverage.vram, coverage.total));
   }
   g_offload = std::move(o);
   return g_offload.get();

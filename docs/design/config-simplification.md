@@ -8,7 +8,7 @@ Status: **proposal (2026-11-27), nothing implemented.** Long-term cleanup, done 
 
 llama.cpp users say what they want (model, context, cache type) and what to keep free; the program works out the rest. ZeroMoE asks
 for dozens of sizes that depend on the model, the host and the quantization (an 84, 87 or 112 GiB expert pool; a hot-set budget per
-GPU). On 2026-11-27 this caused a silent empty hot set, disk loads on one host and a wrong pool size (section 7). The engine already
+GPU). On 2026-11-27 this caused an unannounced empty hot set (the coverage warning fired, but nothing said the hot set was empty), disk loads on one host and a wrong pool size (section 7). The engine already
 plans memory (`Fits` / `Insufficient` / `Unknown`, `[GLM-PLAN]`); the knobs should shrink to what only the user can know.
 
 ## 2. The user-facing surface
@@ -51,7 +51,10 @@ coverage lines:
     [PLAN] GPU 0 RTX 3090: dense 6.5 GiB, KV 0.2 GiB (ctx 4096, f16), workspace 1.7 GiB, reserve 2.4 GiB, hot set 2,761 experts (13.9 GiB)
     [PLAN] host: pool 98.0 GiB holds 9,984 of 9,984 experts (0 cold from disk), reserve 12.5 GiB, usage file <path> (found)
 
-Any of these is logged at WARN instead: hot set 0 experts while VRAM is free, experts that must come from disk, a missing usage file.
+Findings that already existed (`models/graph/graph_health.hpp`, via `report_preflight`, abort under `graph_preflight_strict`): uncovered experts,
+idle VRAM after the graph is built (GLM and MiMo only; it did not fire with 15.5 GiB idle in the single-GPU IQ1_S runs because it reports only
+when `decode_mode` is set), expert loads during decode. Phase 1 adds: a usage file that is missing, empty or unconfigured, and an empty hot set
+(GLM partial residency, Qwen global pool), plus the `[PLAN]` line itself. The idle-VRAM check still needs fixing for the case above.
 
 ## 5. The usage file
 
@@ -62,8 +65,8 @@ ranking instead of an empty set.
 
 ## 6. Phases (each phase is measured against the baselines and ends in a commit)
 
-0. Docs: remove the stale `--prompt` instructions (README, `setup.sh`, `docs/configuration.md`). Done on this branch.
-1. Plan line and usage-file warning. No behaviour change.
+0. Docs: remove the stale `--prompt` instructions (README, `setup.sh`, `docs/configuration.md`). Done.
+1. Plan line, usage-file and empty-hot-set warnings (GLM, Qwen). Logging only. Done; the idle-VRAM check is still open.
 2. `vram_reserve`, `host_ram_reserve`, `kv_cache_type` added; old keys still work as overrides and warn.
 3. GLM: hot sets always automatic, including the single-GPU core hot set (see section 7).
 4. Qwen: remove the second-GPU hot set, whole-layer placement, remote experts and launch-ahead.
