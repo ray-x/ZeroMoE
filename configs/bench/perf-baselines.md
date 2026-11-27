@@ -88,13 +88,15 @@ tokens 21-99 `FULL-DECODE-TIME`. Box load 12-14 from other jobs during the runs 
 | Q2_K x Q8_K CPU dot, stock AVX2 vs 512-bit (`bench/q2k_dot_bench.cpp`) | 8.3 vs 8.2 GB/s (1 thread), 30.0 vs 29.9 (6), 37.5 vs 38.1 (10); bit-exact | 2026-10-29 | no gain from a wider kernel; DRAM read limit on this box is ~60 GB/s (6-12 threads), the dot reaches ~63% of it |
 | decode, 3090 only, pool 80 | 190 ms = 5.3 tok/s (5.8 with assist) | 2026-10-29 | ~2 SSD misses/token |
 
-## After the 2026-11-27 GPU driver "unlock" and reboot: Qwen 3.8 and DeepSeek-V4.1 re-measured -- no measurable change
-Both hosts rebooted at ~10:10 AEDT 2026-11-27 after the user applied a GPU unlock to the driver (version string still 620.70.06; the unlock
-is documented as up to 2x FP16/BF16/TF32 tensor throughput, +25-55% LLM prefill). Same binaries (master `095b1c4`, provenance clean), configs, prompts and
+## gpu_unlock version (2026-11-27): Qwen 3.8 and DeepSeek-V4.1 re-measured with the GPU unlock -- differences within noise
+**Version label: `gpu_unlock 2.0.0`** (DKMS kernel module, "Ampere pre-driver hardware unlock", kernel command line `gpu_unlock.targets=all`), NVIDIA open driver
+`620.70.06` (unchanged string), kernel `6.18.60-2-cachyos-lts`. The unlock is documented as up to 2x FP16/BF16/TF32 tensor throughput, +25-55% LLM prefill. Rows
+labelled "pre-gpu_unlock" are the 2026-11-26 baselines below (stock GPUs); this section is the gpu_unlock version. Measured in two states: after the first reboot
+(~10:10 AEDT; the module was not yet effective, `tools/gpu_bench.cu` read stock) and after the second reboot (module effective on the 3090s, see below). Same binaries (master `095b1c4`, provenance clean), configs, prompts and
 commands as the 2026-11-26 sections; host A `performance` governor, host B `powersave` as before. Raw logs: `build_mtp_results/2026-11-27-after-unlock/`
 (host A), `~/qwen-after-unlock-2026-11-27/` (host B), not tracked.
 
-| workload | before (2026-11-26) | after (2026-11-27) |
+| workload | pre-gpu_unlock (2026-11-26) | first reboot, module not effective (2026-11-27) |
 |---|---|---|
 | Qwen 3.8, host A, plain 64 tok | 58.63, 59.87 | 60.35, 61.19 tok/s |
 | Qwen 3.8, host A, MTP 64 tok | 65.93 | 65.51 |
@@ -123,14 +125,14 @@ reference-text rows. Plain and MTP-64 moves of +-5% are inside the rep-to-rep ra
 The F32-accumulate tensor rate is still 0.5-0.6x the F16-accumulate rate on every card, the GeForce stock ratio; an active 2x unlock would show them
 equal. No before-the-reboot run of this tool exists, so this is compared with the stock ratio, not with a measured earlier value.
 
-### With the unlock actually active (second reboot, `gpu_unlock.targets=all`), host A only
+### gpu_unlock 2.0.0 effective (second reboot, `gpu_unlock.targets=all`), host A only
 After the bootloader change `tools/gpu_bench.cu` shows the unlock on both 3090s: tensor F16 with F32 accumulate 78 -> 120.7 (host A) / 118.7 (host B) TFLOPS,
 BF16 78 -> 122.4 / 124.3, TF32 40 -> 71.4 / 71.1; F16 accumulate (126-128), INT8 (63-65) and copy bandwidth (843) unchanged; FP32 FMA 33.4 -> 29.4 TFLOPS (-12%, both
 cards, cause not investigated); the RTX 5060 Ti is unchanged (not an Ampere card, 51.0 F32-accumulate). Host B's RTX 2080 Ti did not come up on this boot: with
 `targets=all` the Ampere-only module also claimed the Turing card's registers (`NVRM: request_mem_region failed for 16M @ 0xfa000000`, probe error -1); `targets=0000:17:00.0`
 (the 3090) is the fix. So host B and the two-host runs are not re-measured in this state. Host A, master `095b1c4`, same commands:
 
-| workload (host A, 3090) | 2026-11-26 | first reboot, unlock inactive | unlock active |
+| workload (host A, 3090) | pre-gpu_unlock (2026-11-26) | first reboot, module not effective | **gpu_unlock 2.0.0 effective** |
 |---|---|---|---|
 | Qwen 3.8 plain 64 tok, decode | 58.63, 59.87 | 60.35, 61.19 | 61.40 |
 | Qwen 3.8 MTP 64 tok, decode | 65.93 | 65.51 | 65.89 |
@@ -139,10 +141,12 @@ cards, cause not investigated); the RTX 5060 Ti is unchanged (not an Ampere card
 | DeepSeek-V4.1 single host, decode | 31.76, 31.73 | 32.08 | 32.19 (tokens identical) |
 | DeepSeek-V4.1 single host, prefill | - | 98.0 | 98.9 |
 
-Conclusion: a +51-79% rise in 3090 tensor-core throughput with F32 accumulation moved ZeroMoE's prefill by +2-3% and decode by nothing outside the noise; the
+**Verdict: the differences are within noise** (prefill +2-3%, decode flat; rep-to-rep ranges are 5-15%), so no further gpu_unlock tests were run. Host B and the two-host
+runs were not re-measured with the module (its RTX 2080 Ti needs to be left out of `targets`, see above); their 2026-11-26 numbers remain the reference.
+A rise in 3090 tensor-core throughput with F32 accumulation moved ZeroMoE's prefill by +2-3% and decode by nothing outside the noise; the
 workloads are bound by memory bandwidth, the CPU expert lane and integer (quantized) kernels, not by FP16/BF16/TF32 tensor math with F32 accumulation.
 
-## Qwen 3.8 Flash Next, Q2_0-expert artefact, single RTX 3090, 16K prompt, plain and MTP (2026-11-26) -- CURRENT BASELINE
+## Qwen 3.8 Flash Next, Q2_0-expert artefact, single RTX 3090, 16K prompt, plain and MTP (2026-11-26) -- CURRENT BASELINE (pre-gpu_unlock; gpu_unlock version: section above, within noise)
 Same model, draft, prompt, configs and command as the 2026-11-14 section below; re-baselined after the OS update of
 2026-11-15 and the decode CPU-headroom fix (`7a283ab`, `77dd050`). Investigation: `docs/experiments/qwen38-perf-drift-2026-11-26.md`.
 
@@ -186,7 +190,7 @@ proportions; baseline column from handoff `qwen-baseline-2026-11-12.md` §27.23/
 | promotion / commit (incl. promotion) | 1.59 / 1.83 ms | 1.71 / 2.12 ms |
 | routed-expert miss rate | 13.1% | - |
 
-## Qwen 3.8 Flash Next, Q2_0-expert artefact, host B (RTX 3090 alone), 16K prompt, plain and MTP (2026-11-26) -- HOST B BASELINE
+## Qwen 3.8 Flash Next, Q2_0-expert artefact, host B (RTX 3090 alone), 16K prompt, plain and MTP (2026-11-26) -- HOST B BASELINE (pre-gpu_unlock; not re-measured with gpu_unlock)
 Same model, draft, prompt, configs and command as the host A 2026-11-26 section above, measured on the second machine (more cores).
 Thread tuning below; handoff `spec-refactor-2026-11-26.md` section 9.
 
