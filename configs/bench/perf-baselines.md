@@ -123,6 +123,25 @@ reference-text rows. Plain and MTP-64 moves of +-5% are inside the rep-to-rep ra
 The F32-accumulate tensor rate is still 0.5-0.6x the F16-accumulate rate on every card, the GeForce stock ratio; an active 2x unlock would show them
 equal. No before-the-reboot run of this tool exists, so this is compared with the stock ratio, not with a measured earlier value.
 
+### With the unlock actually active (second reboot, `gpu_unlock.targets=all`), host A only
+After the bootloader change `tools/gpu_bench.cu` shows the unlock on both 3090s: tensor F16 with F32 accumulate 78 -> 120.7 (host A) / 118.7 (host B) TFLOPS,
+BF16 78 -> 122.4 / 124.3, TF32 40 -> 71.4 / 71.1; F16 accumulate (126-128), INT8 (63-65) and copy bandwidth (843) unchanged; FP32 FMA 33.4 -> 29.4 TFLOPS (-12%, both
+cards, cause not investigated); the RTX 5060 Ti is unchanged (not an Ampere card, 51.0 F32-accumulate). Host B's RTX 2080 Ti did not come up on this boot: with
+`targets=all` the Ampere-only module also claimed the Turing card's registers (`NVRM: request_mem_region failed for 16M @ 0xfa000000`, probe error -1); `targets=0000:17:00.0`
+(the 3090) is the fix. So host B and the two-host runs are not re-measured in this state. Host A, master `095b1c4`, same commands:
+
+| workload (host A, 3090) | 2026-11-26 | first reboot, unlock inactive | unlock active |
+|---|---|---|---|
+| Qwen 3.8 plain 64 tok, decode | 58.63, 59.87 | 60.35, 61.19 | 61.40 |
+| Qwen 3.8 MTP 64 tok, decode | 65.93 | 65.51 | 65.89 |
+| Qwen 3.8 MTP 400, reference text, decode | 75.0-77.9 | 76.51 | 77.23 |
+| Qwen 3.8 16K prefill | 2,047 / 2,016 | 2,060 / 2,045 / 2,020 | 2,118 / 2,078 / 2,074 |
+| DeepSeek-V4.1 single host, decode | 31.76, 31.73 | 32.08 | 32.19 (tokens identical) |
+| DeepSeek-V4.1 single host, prefill | - | 98.0 | 98.9 |
+
+Conclusion: a +51-79% rise in 3090 tensor-core throughput with F32 accumulation moved ZeroMoE's prefill by +2-3% and decode by nothing outside the noise; the
+workloads are bound by memory bandwidth, the CPU expert lane and integer (quantized) kernels, not by FP16/BF16/TF32 tensor math with F32 accumulation.
+
 ## Qwen 3.8 Flash Next, Q2_0-expert artefact, single RTX 3090, 16K prompt, plain and MTP (2026-11-26) -- CURRENT BASELINE
 Same model, draft, prompt, configs and command as the 2026-11-14 section below; re-baselined after the OS update of
 2026-11-15 and the decode CPU-headroom fix (`7a283ab`, `77dd050`). Investigation: `docs/experiments/qwen38-perf-drift-2026-11-26.md`.
