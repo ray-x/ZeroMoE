@@ -335,7 +335,7 @@ int Draft::block_size() const { return impl_->block; }
 int Draft::window() const { return impl_->swa; }
 int Draft::n_embd() const { return impl_->D; }
 int Draft::n_taps() const { return (int)impl_->target_layers.size(); }
-const std::vector<int> &Draft::target_layers() const { return impl_->target_layers; }
+const std::vector<int> &Draft::tap_layers() const { return impl_->target_layers; }
 int Draft::mask_token() const { return impl_->mask_id; }
 
 std::unique_ptr<Draft> Draft::load(const std::string &draft_path, const std::string &target_path, int device,

@@ -38,6 +38,7 @@ int main(int argc, char **argv) {
         return test_dspark_config() ? 0 : 1;
     if (std::getenv("ZEROMOE_TEST_ONLY_COMPACT_VRAM"))
         return test_compact_vram_slot_planner() ? 0 : 1;
+    if (!test_spec_taps()) return 1;
     if (!test_graph_config()) return 1;
     if (!test_qwen_q2_0_vnni_kernel()) return 1;
     std::cout << "========================================\n";

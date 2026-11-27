@@ -93,7 +93,8 @@ std::expected<void, std::string> EngineRunner::load_model() {
       if (l < 0 || l >= (int)target_blocks)
         return std::unexpected("DSpark target layer " + std::to_string(l) +
                                " is outside the target's " + std::to_string((int)target_blocks) + " blocks");
-    engine.has_dspark_model = true;
+    engine.spec_tap_request.layers = dc.target_layers;
+    engine.spec_tap_request.window = dc.swa;
     if (!config.dspark_dump_path.empty()) {
       // Header: "DSPK" magic, int32 version 1, int32 n_taps, int32 n_embd; then per decoded
       // token: int32 position, int32 input token id, float32 features[n_taps * n_embd].

@@ -1343,8 +1343,8 @@ bool build(DecodeGraph &g) {
     ggml_tensor *carry;  // the pre-mix carried between layers (GPU hyper-connections); read after the loop
     ggml_tensor *build_layer(ggml_tensor *res, int l) override {
     if (MemoryGuard::allocation_blocked()) return nullptr;
-    if (g.engine->has_dspark_model) {
-      const auto &tl = g.engine->dspark_config.target_layers;
+    if (g.engine->spec_tap_request.active()) {
+      const auto &tl = g.engine->spec_tap_request.layers;
       if (std::find(tl.begin(), tl.end(), l) != tl.end()) {
         // Same reduction as llama.cpp's build_hc_mean: sum the HC streams, scale by 1/HC ([D, S]).
         ggml_tensor *acc = ggml_view_2d(g.ctx, res, g.D, g.S, res->nb[2], 0);
@@ -2036,13 +2036,13 @@ bool deepseek_v41_full_graph_decode_run(StreamingEngine &e, float *hidden,
                 g.HC * sizeof(float));
   }
   if (!g.dspark_taps.empty()) {
-    auto &feat = e.dspark_features;
+    auto &feat = e.spec_taps.decode;
     feat.resize((size_t)g.D * g.dspark_taps.size());
     // Taps are appended in layer order, which is the draft's `target_layers` order.
     for (size_t k = 0; k < g.dspark_taps.size(); ++k)
       ggml_backend_tensor_get(g.dspark_taps[k].value, feat.data() + k * (size_t)g.D, 0,
                               (size_t)g.D * sizeof(float));
-    e.dspark_features_pos = pos;
+    e.spec_taps.decode_pos = pos;
     if (e.dspark_dump) {
       const int32_t rec[2] = {(int32_t)pos, (int32_t)g.token};
       std::fwrite(rec, sizeof(int32_t), 2, e.dspark_dump.get());
@@ -2057,7 +2057,7 @@ bool deepseek_v41_full_graph_decode_run(StreamingEngine &e, float *hidden,
         double ss = 0.0;
         bool finite = true;
         for (int i = 0; i < g.D; ++i) { finite = finite && std::isfinite(v[i]); ss += (double)v[i] * v[i]; }
-        LOG_INFO("[DSPARK] feature tap layer=%d pos=%d l2=%.4f finite=%d\n", g.dspark_taps[k].layer, pos,
+        LOG_INFO("[SPEC-TAP] feature tap layer=%d pos=%d l2=%.4f finite=%d\n", g.dspark_taps[k].layer, pos,
                  std::sqrt(ss), finite ? 1 : 0);
       }
     }
@@ -2150,11 +2150,11 @@ bool deepseek_v41_decode_range_run(StreamingEngine &e, int lo, int hi, int pos, 
   }
   if (last && io.logits && io.vocab == g.logits->ne[0])
     ggml_backend_tensor_get(g.logits, io.logits, 0, ggml_nbytes(g.logits));
-  read_dspark_taps(g, io.dspark_features, 1);
+  read_dspark_taps(g, io.taps, 1);
   if (!g.dspark_taps.empty()) {  // same publication as deepseek_v41_full_graph_decode_run
-    e.dspark_features.resize((size_t)g.D * g.dspark_taps.size());
-    read_dspark_taps(g, e.dspark_features.data(), 1);
-    e.dspark_features_pos = pos;
+    e.spec_taps.decode.resize((size_t)g.D * g.dspark_taps.size());
+    read_dspark_taps(g, e.spec_taps.decode.data(), 1);
+    e.spec_taps.decode_pos = pos;
   }
   const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
   if (g.runs == 0) g.first_compute_ms = ms;
@@ -2219,7 +2219,7 @@ bool deepseek_v41_verify_run(StreamingEngine &e, int lo, int hi, int pos, int S,
   if (last && io.hidden) ggml_backend_tensor_get(g.output, io.hidden, 0, (size_t)g.D * S * sizeof(float));
   if (last && io.logits && io.vocab == g.logits->ne[0])
     ggml_backend_tensor_get(g.logits, io.logits, 0, ggml_nbytes(g.logits));
-  read_dspark_taps(g, io.dspark_features, S);
+  read_dspark_taps(g, io.taps, S);
   const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
   if (compute_ms) *compute_ms = ms;
   if (++g.runs <= 2)

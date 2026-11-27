@@ -846,7 +846,7 @@ if(GGML_CUDA)
     # Engine DSpark draft replayed over a target feature dump (acceptance + per-pass timing).
     add_executable(dspark_replay tools/dspark_replay.cpp models/deepseek/dspark_draft.cpp
         kernels/models/dspark_keep_warm.cu)
-    target_include_directories(dspark_replay PRIVATE models/deepseek models/graph ${ZEROMOE_GGML_SRC_DIR})
+    target_include_directories(dspark_replay PRIVATE models/deepseek models/graph models/spec ${ZEROMOE_GGML_SRC_DIR})
     target_link_libraries(dspark_replay PRIVATE ggml ggml-cuda CUDA::cudart)
 
     # Native test harness

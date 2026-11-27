@@ -12,6 +12,8 @@
 // Rings hold the features of positions < anchor position; the anchor's own features are never needed.
 #pragma once
 
+#include "drafter.hpp"
+
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -19,11 +21,7 @@
 
 namespace zeromoe::dspark {
 
-struct DraftResult {
-  std::vector<int32_t> tokens;     // block_size proposed tokens (slot 0 predicts the token after the anchor)
-  std::vector<float> confidence;   // confidence head per slot (sigmoid)
-  double ms = 0.0;                 // graph wall time of this draft() call
-};
+using DraftResult = zeromoe::spec::DraftBlock;  // tokens, confidence head per slot (sigmoid), graph wall time of draft()
 
 // Load-time options (the engine's dspark_* config keys; the offline replay tool sets them from its command line).
 struct DraftOptions {
@@ -33,29 +31,29 @@ struct DraftOptions {
   bool expert_stats = false;
 };
 
-class Draft {
+class Draft final : public zeromoe::spec::Drafter {
  public:
   // draft_path: dflash GGUF. target_path: a target GGUF shard holding token_embd.weight and output.weight
   // (any shard of a split works if it contains both; the other shards are not opened). device: CUDA ordinal.
   static std::unique_ptr<Draft> load(const std::string &draft_path, const std::string &target_path, int device,
                                      std::string &err, const DraftOptions &options = {});
-  ~Draft();
+  ~Draft() override;
 
-  int block_size() const;
-  int window() const;            // sliding window (ring length)
-  int n_embd() const;
-  int n_taps() const;            // number of target layers feeding the draft
-  const std::vector<int> &target_layers() const;
+  int block_size() const override;
+  int window() const override;   // sliding window (ring length)
+  int n_embd() const override;
+  int n_taps() const override;   // number of target layers feeding the draft
+  const std::vector<int> &tap_layers() const override;
   int mask_token() const;
 
   // features: n_taps * n_embd floats (tap 0 first). Returns false on a CUDA/graph failure.
-  bool inject(const float *features, int pos, double *ms = nullptr);
+  bool inject(const float *features, int pos, double *ms = nullptr) override;
   // Forget the ring (new request).
-  void reset();
-  bool draft(int anchor_token, int anchor_pos, DraftResult &out);
+  void reset() override;
+  bool draft(int anchor_token, int anchor_pos, DraftResult &out) override;
   // Keep the draft GPU at working clocks for about `microseconds` (one spinning thread on a side stream), so the
   // next draft() after an idle gap does not start at idle clocks. Cheap; call when the target pass starts.
-  void keep_warm(int microseconds);
+  void keep_warm(int microseconds) override;
   // Per-stage routed-expert counts (only with DraftOptions::expert_stats / dspark_expert_stats).
   std::vector<std::vector<long>> expert_histogram() const;
 

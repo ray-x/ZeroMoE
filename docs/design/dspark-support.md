@@ -204,3 +204,19 @@ Rerun of `schedule_sim.py` with the measured share (tok/s, plain 13.0, Lucebox d
 | pessimistic (b 1.6, c 1.3, draft 60 ms, pins lost) | 10.4 | 11.2 | **11.6** | 11.1 | 9.4 |
 
 So the central estimate is now +17% (pins lost) to +28% (pins kept) over plain decode, the range -11% to +62%. The earlier "central about 0% to +18%" used the stale miss share. The result still depends on three unmeasured inputs (the S = k+1 pass cost on the GPU graph, the engine draft round time, and where the draft's 4.9 GB lives); the new information is that the CPU lane is a smaller part of the step than assumed, which favours speculation.
+
+## Drafter interface and the one tap mechanism (2026-11-27)
+
+The speculation code no longer names DSpark outside `models/deepseek/dspark_*`:
+
+- `models/spec/drafter.hpp`: `Drafter` (block_size, window, n_embd, n_taps, tap_layers, inject, reset, draft, keep_warm) and `DraftBlock`
+  (tokens, confidence, ms). `dspark::Draft` implements it (`DraftResult` is an alias of `DraftBlock`).
+- `models/spec/drafter_factory.hpp`: `make_drafter(DrafterSpec, err)`, the only place that picks a concrete drafter (`kind = "dspark"`).
+  `core/cluster_range_net.cpp` holds `std::unique_ptr<spec::Drafter>` and never includes the DSpark header.
+- `models/spec/taps.hpp`: `TapRequest` (target layers to tap, prefill window) and `Taps` (decode `[taps][n_embd]` at `decode_pos`; prefill
+  `[rows][taps][n_embd]` from `prefill_pos0`). `engine.spec_tap_request` is set when a drafter's metadata is loaded (DSpark: its `target_layers` and
+  `swa`); the DeepSeek-V4.1 prefill and decode graphs append the requested layers' HC means and fill `engine.spec_taps`. This replaces the
+  `engine.dspark_features*` / `dspark_prefill_*` fields; there is one mechanism, a further drafter or family reuses it instead of adding another.
+- The loop is `models/spec/pipeline.hpp` (model-neutral hooks). The config keys (`dspark_*`) are unchanged.
+- Behaviour check: the two-host DSpark pipe (best recipe, 512 tokens) gives the identical token stream and hit/miss counts before and after.
+

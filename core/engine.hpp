@@ -6,6 +6,7 @@
 #include "graph_settings_global.hpp"
 #include "gguf_loader.hpp"
 #include "dspark_config.hpp"
+#include "taps.hpp"
 #include "direct_io.hpp"
 #include "io_uring_backend.hpp"
 #include "posix_fadvise_compat.hpp"
@@ -354,19 +355,15 @@ public:
     // Separate DeepSeek-V4.1 Engram table sidecar. Its tensors are addressed
     // on demand; its GGUF architecture/KV metadata must not override model_file.
     GGUFFile engram_model_file;
-    // DSpark draft (config_.dspark_model_path): header + validated config only. The
-    // decode graph taps the HC-mean of the residual stream entering each
-    // `dspark_config.target_layers` layer and publishes it in `dspark_features`
-    // ([taps][n_embd], position `dspark_features_pos`).
+    // DSpark draft (config_.dspark_model_path): header + validated config only.
     GGUFFile dspark_model_file;
-    bool has_dspark_model = false;
     zeromoe::dspark::Config dspark_config;
-    std::vector<float> dspark_features;
-    int dspark_features_pos = -1;
-    // Prompt taps of the last prefill on this range: [rows][taps][n_embd] for positions
-    // dspark_prefill_pos0 .. dspark_prefill_pos0 + rows - 1 (at most the draft window).
-    std::vector<float> dspark_prefill_features;
-    int dspark_prefill_pos0 = -1, dspark_prefill_rows = 0;
+    // The one speculative-drafter tap mechanism (models/spec/taps.hpp). spec_tap_request is set when a drafter's metadata is
+    // loaded (DSpark: dspark_config.target_layers and its window); a model graph that supports taps appends the HC-mean of the
+    // residual stream entering each requested layer and publishes it in spec_taps (decode: [taps][n_embd] at spec_taps.decode_pos;
+    // prefill: [rows][taps][n_embd], the last `window` prompt positions).
+    zeromoe::spec::TapRequest spec_tap_request;
+    zeromoe::spec::Taps spec_taps;
     std::unique_ptr<std::FILE, int (*)(std::FILE *)> dspark_dump{nullptr, &std::fclose};
     bool has_engram_model = false;
     GGUFFile dense_model_file;      // separate dense GGUF (config.dense_model_path); optional
