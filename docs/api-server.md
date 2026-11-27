@@ -34,8 +34,8 @@ ctest --test-dir build-cpu --output-on-failure
 ```
 
 The CPU API currently accepts GGUF models using the generic Qwen MoE backend
-(including Qwen3.6 MoE), not every model accepted by the CPU CLI. EXL3 and
-safetensors serving are rejected. CUDA serving uses the registered full-graph
+(including Qwen3.6 MoE), not every model accepted by the CPU CLI. Safetensors
+serving is rejected. CUDA serving uses the registered full-graph
 adapter for the exact `qwen35moe` GGUF architecture; other architectures still
 need their own adapter and memory plan.
 

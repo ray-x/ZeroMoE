@@ -31,7 +31,7 @@ Single-host GLM, host A (RTX 3090 + RTX 5060 Ti CoreEngine, 13.01 GiB of dense w
   made two default-split runs fail with the 84 GiB pool; 80 GiB plus dropping the model from the page cache avoids it.
 - Planner calibration (`0e3c5e4`): decode workspace constant 1.5 GiB instead of 2.25 (peak on the 5060 Ti: 14.91 GiB used with 13.01 GiB dense, 0.34 GiB
   decode arena, ~0.29 GiB context). With 2.25 the planner refused this single-host run (15.60 GiB needed, 15.26 free).
-- `--prompt` is ignored by the native engine (it only reaches the EXL3 delegate); use `zeromoe bench --bench-prompt <file>` for a prompt run.
+- `--prompt` no longer exists (the native engine ignored it; only the removed EXL3 path honoured it): use `zeromoe bench --bench-prompt <file>` for a prompt run.
 
 ## Update 2026-11-27 (2): GLM-DSA decode memory planner; `--full-fit` gate passes on both hosts
 
