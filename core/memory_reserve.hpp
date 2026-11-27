@@ -53,6 +53,13 @@ inline double reserve_gib(const MemoryReserve &r, double total_gib) {
   return r.percent ? total_gib * r.value / 100.0 : r.value;
 }
 
+// A reserve in decimal GB (the unit of moe_cache_reserve_gb) for a GPU with `device_vram_gb` decimal GB. A share is of that GPU's VRAM.
+// Never zero: moe_cache_reserve_gb = 0 means "not set".
+inline double reserve_gb_for_device(const MemoryReserve &r, double device_vram_gb) {
+  const double gb = r.percent ? device_vram_gb * r.value / 100.0 : r.value * 1.073741824;
+  return gb > 0.001 ? gb : 0.001;
+}
+
 inline std::string describe_reserve(const MemoryReserve &r, double total_gib) {
   char buf[96];
   if (r.percent)

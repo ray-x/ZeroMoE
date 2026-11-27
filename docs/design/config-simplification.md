@@ -19,7 +19,7 @@ plans memory (`Fits` / `Insufficient` / `Unknown`, `[GLM-PLAN]`); the knobs shou
 | `spec_type`, `spec_draft_model` | speculation on/off and its draft model | off |
 | `context_size` | tokens of context | family default |
 | `kv_cache_type` (new) | KV dtype: `f16`, `q8_0`, `q4_0` where the family supports it | `f16` |
-| `kv_cache_gb` (optional) | cap on KV memory; with only one of context and KV set, the other is derived | unset |
+| KV size | not a setting: KV follows `context_size` and `kv_cache_type`. `[[gpus]] kv_cache_gb` is removed (nothing allocated from it; section 3) | derived |
 | `vram_reserve` (new) | VRAM left free per GPU, e.g. `"10%"` or `"2GiB"`; per-GPU override in `[[gpus]]` | `10%` |
 | `host_ram_reserve` (new) | host RAM left free; the expert pool sizes itself from available RAM minus this | `10%` |
 | `embedding_device` | `auto`, `cpu` or `gpu` (unchanged) | `auto` |
@@ -35,7 +35,8 @@ If the context does not fit, startup fails with the planner's numbers and names 
 
 | Group | Today | Becomes |
 |---|---|---|
-| VRAM sizing | `[[gpus]]` `dense_gb`, `kv_cache_gb`, `moe_cache_gb`, `moe_cache_reserve_gb`; `vram_min_free_mb`; `graph_alloc_floor_mib`; `graph_dense_scratch_reserve_mb`; `graph_decode_reserve_trim_mib`; `pinned_vram_capacity`; `active_layer_capacity` | planner output under `vram_reserve` |
+| VRAM sizing | `[[gpus]]` `dense_gb`, `kv_cache_gb`, `moe_cache_gb`, `moe_cache_reserve_gb`; `graph_alloc_floor_mib`; `graph_dense_scratch_reserve_mb`; `graph_decode_reserve_trim_mib`; `pinned_vram_capacity`; `active_layer_capacity` | planner output under `vram_reserve` |
+| Runtime floor | `vram_min_free_mb` (one reader, `CudaManager::vram_has_headroom`) | internal constant (256 MB). Not merged into `vram_reserve`: a percentage floor refused 11,632 allocations and cost 2.6x (recorded in `engine_config.hpp`) |
 | Hot sets | `graph_core_hot_gib`, `graph_gpu1_hot_gib`, `graph_gpu1_layers`, `graph_gpu1_min_layer`, `graph_device_expert_layers`, `graph_phase_cache_mib`, `graph_phase_cache_reserve_mib` | automatic: free VRAM after dense weights, KV, graph workspace and the reserve |
 | Host RAM | `host_ram_gb`, `ram_pinned_budget_gb`, `graph_offload_ddr_gib`, `graph_offload_pinned_fraction`, `pin_ram_fraction`, `mem_guard_*`, `graph_mem_guard_floor_mb` | `host_ram_reserve`; pool, pinned share and guard thresholds derived from it |
 | Qwen second GPU | `graph_gpu1_whole_layers`, `graph_remote_experts`, `graph_remote_expert_set`, `graph_early_ready_prelaunch` | removed (section 7: no gain) |
@@ -67,7 +68,12 @@ ranking instead of an empty set.
 
 0. Docs: remove the stale `--prompt` instructions (README, `setup.sh`, `docs/configuration.md`). Done.
 1. Plan line, usage-file and empty-hot-set warnings (GLM, Qwen). Logging only. Done; the idle-VRAM check is still open.
-2. `vram_reserve`, `host_ram_reserve`, `kv_cache_type` added; old keys still work as overrides and warn.
+2a. `host_ram_reserve` sizes the automatic expert pool (`auto_ddr_gib`); a hand-set `graph_offload_ddr_gib` warns. Done.
+2b. `vram_reserve`: a dual-role or MoE GPU with no `moe_cache_gb` / `moe_cache_reserve_gb` fills its expert cache with the VRAM left after the dense weights minus
+    the reserve (the existing `moe_cache_reserve_gb` rule). `dense_gb`, `kv_cache_gb`, `moe_cache_gb`, `moe_cache_reserve_gb` and `vram_min_free_mb` warn once and are still
+    honoured. Recipes that set `moe_cache_gb` keep their sizes. MiMo (needs `moe_cache_gb > 0`) and GLM's 0.5 GB assist pool still depend on `moe_cache_gb`.
+    The graph families' own hot-set budgets (GLM core/second GPU, Qwen option B) do not read it yet: that is phase 3.
+2c. `kv_cache_type` (deferred until a quantised KV is wanted: per-family allocation, attention path and parity checks).
 3. GLM: hot sets always automatic, including the single-GPU core hot set (see section 7).
 4. Qwen: remove the second-GPU hot set, whole-layer placement, remote experts and launch-ahead.
 5. Move diagnostic keys to `[advanced]`; delete keys that warned for a release.

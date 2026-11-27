@@ -1336,6 +1336,10 @@ struct EngineConfig {
   // itself from available RAM minus this. Unset keeps each family's own default margin. Replaces hand-sized pool settings
   // (graph_offload_ddr_gib); see docs/design/config-simplification.md.
   std::string host_ram_reserve;
+  // How much VRAM to leave free on each GPU: GiB or a share of that GPU's VRAM ("10%"). When a dual-role or MoE GPU has no moe_cache_gb
+  // and no moe_cache_reserve_gb, its expert cache fills the VRAM left after the dense weights minus this. Unset keeps today's
+  // derivation. Replaces [[gpus]] dense_gb, kv_cache_gb, moe_cache_gb and moe_cache_reserve_gb (docs/design/config-simplification.md).
+  std::string vram_reserve;
 
   // Optional hard limit for the logical number of MoE expert slots in the
   // host-RAM tier, counted across all MoE layers.  0 = let the byte-aware
@@ -3005,6 +3009,9 @@ inline bool EngineConfig::load(const std::string &path) {
   dense_bf16_kquant = doc.root.get_bool("dense_bf16_kquant", dense_bf16_kquant);
   expert_gpu_activation = doc.root.get_bool("expert_gpu_activation", expert_gpu_activation);
   vram_min_free_mb = (long)doc.root.get_int("vram_min_free_mb", (int64_t)vram_min_free_mb);
+  if (doc.root.has("vram_min_free_mb"))
+    LOG_WARN("[CONFIG] vram_min_free_mb is deprecated: it becomes an internal constant (256 MB, the floor for runtime allocations); "
+             "still honoured this release\n");
   mem_guard = doc.root.get_bool("mem_guard", mem_guard);
   mem_guard_warn_mb = (long)doc.root.get_int("mem_guard_warn_mb", (int64_t)mem_guard_warn_mb);
   mem_guard_stop_mb = (long)doc.root.get_int("mem_guard_stop_mb", (int64_t)mem_guard_stop_mb);
@@ -3052,6 +3059,7 @@ inline bool EngineConfig::load(const std::string &path) {
   host_ram_startup_margin_gib =
       doc.root.get_double("host_ram_startup_margin_gib", host_ram_startup_margin_gib);
   host_ram_reserve = doc.root.get_str("host_ram_reserve", host_ram_reserve);
+  vram_reserve = doc.root.get_str("vram_reserve", vram_reserve);
   ram_cache_total_experts = doc.root.get_int("ram_cache_total_experts", ram_cache_total_experts);
   ram_preload_all_experts = doc.root.get_bool("ram_preload_all_experts", ram_preload_all_experts);
   ram_preload_all_experts_explicit = doc.root.has("ram_preload_all_experts");
@@ -3279,6 +3287,7 @@ gdn_proj_ggml = doc.root.get_bool("gdn_proj_ggml", gdn_proj_ggml);
   log_path = doc.root.get_str("log_path", log_path);
   log_level = doc.root.get_str("log_level", log_level);
 
+  unsigned warned_gpu_keys = 0;  // one warning per deprecated key, not per GPU entry
   for (auto &gt : doc.gpu_tables) {
     GpuConfig gc;
     gc.device_id = gt.get_int("device_id", -1);
@@ -3296,6 +3305,19 @@ gdn_proj_ggml = doc.root.get_bool("gdn_proj_ggml", gdn_proj_ggml);
       gc.moe_cache_auto = gc.moe_cache_gb == 0.0;
     }
     gc.moe_cache_reserve_gb = gt.get_double("moe_cache_reserve_gb");
+    {
+      static constexpr const char *kDeprecated[] = {"dense_gb", "kv_cache_gb", "moe_cache_gb", "moe_cache_reserve_gb"};
+      static constexpr const char *kWhy[] = {
+          "replaced by the root key vram_reserve (the expert cache fills the VRAM left after the dense weights)",
+          "KV memory follows context_size; this value only fed the default size of the legacy expert cache",
+          "replaced by the root key vram_reserve (the expert cache fills the VRAM left after the dense weights)",
+          "use the root key vram_reserve instead"};
+      for (size_t i = 0; i < 4; ++i)
+        if (gt.has(kDeprecated[i]) && !(warned_gpu_keys & (1u << i))) {
+          warned_gpu_keys |= 1u << i;
+          LOG_WARN("[CONFIG] [[gpus]] %s is deprecated: %s (still honoured this release)\n", kDeprecated[i], kWhy[i]);
+        }
+    }
     gc.active_layer_weight = gt.get_int("active_layer_weight", 0);
     gc.active_layer_capacity_slots =
         gt.get_int("active_layer_capacity_slots", 0);
@@ -3454,8 +3476,27 @@ inline bool EngineConfig::validate() {
       gc.model_path = model_path;
   }
 
+  std::optional<zeromoe::MemoryReserve> vram_reserve_parsed;
+  if (!vram_reserve.empty()) {
+    vram_reserve_parsed = zeromoe::parse_memory_reserve(vram_reserve);
+    if (!vram_reserve_parsed) {
+      std::cerr << "[CONFIG] vram_reserve must be a number of GiB (2, \"2GiB\") or a share below 90% (\"10%\"), got \""
+                << vram_reserve << "\"\n";
+      return false;
+    }
+  }
+
   // Auto-compute memory layout if not specified
   for (auto &gc : gpus) {
+    // vram_reserve: this GPU's expert cache fills the VRAM left after the dense weights minus the reserve (the moe_cache_reserve_gb
+    // rule in gpu_topology.hpp), unless the config still sizes the cache by hand.
+    const bool fills_cache = vram_reserve_parsed && (gc.role == "moe" || gc.role == "dense+moe") &&
+                             gc.moe_cache_gb <= 0 && gc.moe_cache_reserve_gb <= 0;
+    if (fills_cache) {
+      gc.moe_cache_reserve_gb = zeromoe::reserve_gb_for_device(*vram_reserve_parsed, gc.vram_gb);
+      std::cerr << "[CONFIG] vram_reserve = " << vram_reserve << ": GPU " << gc.device_id
+                << " expert cache fills the VRAM left after the dense weights, minus " << gc.moe_cache_reserve_gb << " GB\n";
+    }
     if (gc.role == "dense" || gc.role == "dense+moe") {
       double available = gc.vram_gb - 1.0;
       if (gc.dense_gb <= 0)
@@ -3463,14 +3504,15 @@ inline bool EngineConfig::validate() {
       if (gc.kv_cache_gb <= 0)
         gc.kv_cache_gb = std::min(5.0, available * 0.3);
       if (gc.role == "dense+moe" && gc.moe_cache_gb <= 0 &&
-          !gc.moe_cache_disabled && !qwen4exp_option_b_disable_legacy_cache) {
+          !gc.moe_cache_disabled && !fills_cache &&
+          !qwen4exp_option_b_disable_legacy_cache) {
         gc.moe_cache_gb = available - gc.dense_gb - gc.kv_cache_gb;
         if (gc.moe_cache_gb < 0)
           gc.moe_cache_gb = 0;
       }
     }
     if (gc.role == "moe") {
-      if (gc.moe_cache_gb <= 0 && !gc.moe_cache_disabled &&
+      if (gc.moe_cache_gb <= 0 && !gc.moe_cache_disabled && !fills_cache &&
           !qwen4exp_option_b_disable_legacy_cache)
         gc.moe_cache_gb = gc.vram_gb - 1.0;
     }

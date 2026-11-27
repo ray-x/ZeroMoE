@@ -1,4 +1,5 @@
 #include "memory_reserve.hpp"
+#include <cmath>
 #include <cstdio>
 
 static int failures = 0;
@@ -23,6 +24,9 @@ int main() {
   CHECK(zeromoe::reserve_gib(*d, 125.0) == 12.5);
   CHECK(zeromoe::reserve_gib(*b, 125.0) == 12.0);
   CHECK(zeromoe::describe_reserve(*d, 125.0).find("12.5 GiB") != std::string::npos);
+  CHECK(std::abs(zeromoe::reserve_gb_for_device(*d, 24.0) - 2.4) < 1e-9);     // 10% of a 24 GB card
+  CHECK(std::abs(zeromoe::reserve_gb_for_device(*b, 24.0) - 12.0 * 1.073741824) < 1e-9);  // 12 GiB in decimal GB
+  CHECK(zeromoe::reserve_gb_for_device(*f, 24.0) > 0.0);                     // "0" must not read as "unset"
   CHECK(zeromoe::host_ram_reserve_gib_override() < 0.0);  // unset by default
   CHECK(zeromoe::system_mem_total_gib() >= 0.0);
   std::printf(failures ? "memory_reserve: %d failure(s)\n" : "memory_reserve: ok\n", failures);
