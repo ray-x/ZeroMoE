@@ -87,6 +87,9 @@ The authoritative design and memory-fallback contract is in
 
 ## Cross-session work and benchmark provenance
 
+- Before changing source code, create or select a dedicated branch/worktree.
+  Do not edit source directly in the main/master checkout. Keep the main
+  checkout's worktree and uncommitted files untouched.
 - Before selecting a source tree or binary, record `git status --short
   --branch`, `git rev-parse HEAD`, and `git worktree list --porcelain`. A user
   report that work was merged makes current master authoritative; a detached
@@ -101,8 +104,9 @@ The authoritative design and memory-fallback contract is in
   engine log, binary manifest, and raw timing boundary under a persistent
   `build_mtp_results/<date>-<source>-<workload>/` directory. Do not leave the
   only copy in `/tmp` or another tmpfs.
-- Update the versioned shared handoff at
-  `docs/handoff/qwen4exp-mtp-current.md` after a merge or benchmark. Separate
+- Update the shared handoff at
+  `~/Projects/ZeroMoE-handoff/qwen4exp-mtp-current.md` after a merge or benchmark
+  (handoff notes are kept outside git; do not commit them). Separate
   locally measured results from user/report/source-only figures; include the
   source/worktree owner, next action, and artifact paths.
 - Treat other worktrees' uncommitted files as owned by their session. Inspect
