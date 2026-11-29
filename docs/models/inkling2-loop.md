@@ -501,5 +501,5 @@ boundaries and logits for the 12-token forced replay.
 - [x] Pass matched llama.cpp performance at 90% or better on repeated runs.
 - [x] Preserve build provenance and persistent parity/benchmark artifacts.
 
-This result does not establish support beyond the scope above. Only the Mini
-GGUF is present locally; Inkling Small has not been inspected or validated.
+The scope above covers the Mini GGUF. See [Inkling 2 Small onboarding](inkling2-small.md)
+for the separate non-looping GGUF and its validation status.

@@ -23,6 +23,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("zeromoe_log", type=Path, help="full-fit ZeroMoE run log")
     parser.add_argument("llama_bench_json", type=Path, help="llama-bench JSON output for a combined pp/tg run")
+    parser.add_argument("--llama-context-log", type=Path,
+                        help="verbose llama-bench log proving active context and automatic device selection")
     parser.add_argument("--n-prompt", type=int, required=True)
     parser.add_argument("--n-gen", type=int, required=True)
     parser.add_argument("--context", type=int, required=True,
@@ -127,13 +129,28 @@ def main() -> int:
     except (OSError, json.JSONDecodeError) as error:
         return fail(f"cannot parse llama-bench JSON: {error}")
     rows = llama_data if isinstance(llama_data, list) else [llama_data]
+    reference_devices = set()
+    if args.llama_context_log:
+        try:
+            reference_log = args.llama_context_log.read_text(errors="replace")
+        except OSError as error:
+            return fail(f"cannot read llama-bench context log: {error}")
+        reference_contexts = {
+            int(value) for value in re.findall(r"^llama_context: n_ctx\s*=\s*(\d+)", reference_log, re.M)
+        }
+        reference_devices = set(re.findall(
+            r"^llama_prepare_model_devices: using device (\S+)", reference_log, re.M
+        ))
+        if reference_contexts != {args.context} or len(rows) != 1:
+            return fail("padded context requires one llama-bench row and the matching logged active context")
     candidates = []
     for row in rows:
         if not isinstance(row, dict):
             continue
         if row.get("n_prompt") != args.n_prompt or row.get("n_gen") != args.n_gen:
             continue
-        if int(row.get("n_depth", 0)) + args.n_prompt + args.n_gen != args.context:
+        workload_context = int(row.get("n_depth", 0)) + args.n_prompt + args.n_gen
+        if workload_context > args.context or (workload_context != args.context and not args.llama_context_log):
             continue
         if int(row.get("n_threads", 0)) != args.n_threads:
             continue
@@ -143,7 +160,11 @@ def main() -> int:
             continue
         if not row.get("model_filename") or not math.isfinite(avg_ts):
             continue
-        if args.device not in str(row.get("devices", "")):
+        devices = str(row.get("devices", ""))
+        if devices == "auto":
+            if reference_devices != {args.device}:
+                continue
+        elif args.device not in devices:
             continue
         if int(row.get("n_gpu_layers", 0)) != args.n_gpu_layers:
             continue

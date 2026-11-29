@@ -1582,7 +1582,8 @@ class Inkling2GraphModel final : public FullGraphModelBase<Inkling2GraphModel> {
   const char *name() const override { return "inkling2_loop"; }
   bool enabled(const StreamingEngine &e, ModelGraphPhase) const override {
     const auto it = e.model_file.kv_string.find("general.architecture");
-    return it != e.model_file.kv_string.end() && it->second == "inkling2_loop";
+    return it != e.model_file.kv_string.end() &&
+           (it->second == "inkling2_loop" || it->second == "inkling2");
   }
   GraphMemoryPlan plan_decode_memory(const StreamingEngine &e) const override {
     return inkling2_plan_decode_memory(e);
@@ -1611,7 +1612,7 @@ class Inkling2GraphModel final : public FullGraphModelBase<Inkling2GraphModel> {
   int min_prefill_batch() const override { return 1; }
   int device_expert_layers() const override { return 0; }
   int device_expert_layers(const StreamingEngine &e) const override {
-    return e.model_file.architecture_config.n_layers;
+    return inkling2_uses_mapped_experts(e.model_file) ? 0 : e.model_file.architecture_config.n_layers;
   }
   bool device_expert_trailing() const override { return false; }
   void shutdown() const override { inkling2_graph_shutdown(); }

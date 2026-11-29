@@ -1,0 +1,171 @@
+--- a/src/ggml-cuda/ggml-cuda.cu
++++ b/src/ggml-cuda/ggml-cuda.cu
+@@ -43,6 +43,7 @@
+ #include "ggml-cuda/pool2d.cuh"
+ #include "ggml-cuda/pool1d.cuh"
+ #include "ggml-cuda/quantize.cuh"
++#include "ggml-cuda/reference-q8k.cuh"
+ #include "ggml-cuda/rope.cuh"
+ #include "ggml-cuda/roll.cuh"
+ #include "ggml-cuda/scale.cuh"
+@@ -2183,1 +2184,3 @@
++extern "C" GGML_BACKEND_API int zeromoe_cuda_reference_q8k_available() { return 1; }
++
+ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    if (ggml_get_op_params_i32(dst, 5) == 1) {
++        ggml_cuda_mul_mat_id_reference_q8k(ctx, dst);
++        return;
++    }
+     if (native_f32_quant_requested(dst)) {
+         GGML_ASSERT(native_f32_quant_supported(dst));
+         GGML_ASSERT(f32_quant_hook(dst->src[0], dst->src[1], dst->src[2], dst, ctx.stream(), true));
+--- /dev/null
++++ b/src/ggml-cuda/reference-q8k.cuh
+@@ -0,0 +1,147 @@
++#pragma once
++#include "common.cuh"
++#include <type_traits>
++
++// The CPU uses a signed maximum and a 256-element FP32 scale for IQ weights.
++static __global__ void quantize_reference_q8k(const char *input, block_q8_K *output,
++                                               int blocks, size_t input_stride) {
++    const auto *x = reinterpret_cast<const float *>(input + blockIdx.y * input_stride) + blockIdx.x * QK_K;
++    auto &y = output[blockIdx.y * blocks + blockIdx.x];
++    __shared__ float inverse;
++    if (threadIdx.x == 0) {
++        float peak = 0.0f;
++        for (int i = 0; i < QK_K; ++i)
++            if (fabsf(x[i]) > fabsf(peak)) peak = x[i];
++        inverse = peak == 0.0f ? 0.0f : __fdiv_rn(-127.0f, peak);
++        y.d = inverse == 0.0f ? 0.0f : __fdiv_rn(1.0f, inverse);
++    }
++    __syncthreads();
++    y.qs[threadIdx.x] = min(127, __float2int_rn(__fmul_rn(inverse, x[threadIdx.x])));
++}
++
++static __device__ uint32_t reference_q8k_read_u32(const uint8_t *p) {
++    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) |
++           (uint32_t(p[3]) << 24);
++}
++
++template <typename WeightBlock>
++__global__ void project_reference_q8k(const WeightBlock *weights, const block_q8_K *input,
++                                      const int32_t *ids, char *output, int blocks, int rows,
++                                      int input_rows, size_t expert_stride, size_t output_stride) {
++    const int row = (blockIdx.x * blockDim.x + threadIdx.x) / 8;
++    const int lane = threadIdx.x % 8;
++    if (row >= rows) return;
++    const int route = blockIdx.y;
++    const int expert = ids[route];
++    auto *dst = reinterpret_cast<float *>(output + route * output_stride);
++    if (expert < 0) {
++        if (lane == 0) dst[row] = 0;
++        return;
++    }
++    const auto *x = reinterpret_cast<const WeightBlock *>(
++        reinterpret_cast<const char *>(weights) + expert * expert_stride) + row * blocks;
++    input += (route % input_rows) * blocks;
++    float accumulator = 0.0f;
++    for (int i = 0; i < blocks; ++i) {
++        int sum = 0;
++        for (int group = 0; group < 8; ++group) {
++            uint32_t grid = 0, signs = 0;
++            int scale;
++            const auto *q8 = input[i].qs + 32 * group + 4 * lane;
++            if constexpr (std::is_same_v<WeightBlock, block_iq4_xs>) {
++                const int lo = (x[i].scales_l[group / 2] >> (4 * (group % 2))) & 15;
++                const int hi = (x[i].scales_h >> (2 * group)) & 3;
++                scale = (lo | (hi << 4)) - 32;
++                int dot = 0;
++                for (int j = 0; j < 4; ++j) {
++                    const int k = 4 * lane + j;
++                    const int nibble = (x[i].qs[16 * group + k % 16] >> (4 * (k / 16))) & 15;
++                    dot += int(kvalues_iq4nl[nibble]) * int(q8[j]);
++                }
++                sum += dot * scale;
++                continue;
++            } else if constexpr (std::is_same_v<WeightBlock, block_iq2_s>) {
++                const int index = 4 * group + lane / 2;
++                const int high = (x[i].qh[group] >> (2 * (lane / 2))) & 3;
++                grid = uint32_t(iq2s_grid[x[i].qs[index] | (high << 8)] >> (32 * (lane % 2)));
++                signs = x[i].qs[32 + index] >> (4 * (lane % 2));
++                scale = 2 * ((x[i].scales[group] >> (4 * (lane / 4))) & 15) + 1;
++            } else {
++                uint32_t code;
++                if constexpr (std::is_same_v<WeightBlock, block_iq2_xxs>) {
++                    const auto *q = reinterpret_cast<const uint8_t *>(x[i].qs) + 8 * group;
++                    code = reference_q8k_read_u32(q + 4);
++                    grid = uint32_t(iq2xxs_grid[q[lane / 2]] >> (32 * (lane % 2)));
++                } else {
++                    const auto *q = x[i].qs;
++                    code = reference_q8k_read_u32(q + 64 + 4 * group);
++                    grid = iq3xxs_grid[q[8 * group + lane]];
++                }
++                const uint32_t signs7 = (code >> (7 * (lane / 2))) & 127;
++                signs = (signs7 | ((__popc(signs7) & 1) << 7)) >> (4 * (lane % 2));
++                scale = 2 * int(code >> 28) + 1;
++            }
++            int dot = 0;
++            for (int j = 0; j < 4; ++j) {
++                const int value = int((grid >> (8 * j)) & 255);
++                dot += value * (((signs >> j) & 1) ? -int(q8[j]) : int(q8[j]));
++            }
++            sum += dot * scale;
++        }
++        const float d = __fmul_rn(__half2float(x[i].d), input[i].d);
++        accumulator = __fmaf_rn(d, float(sum), accumulator);
++    }
++    // Reproduce the AVX hsum order: first opposite halves, then lane 2, then lane 1.
++    const auto mask = __activemask();
++    accumulator = __fadd_rn(accumulator, __shfl_xor_sync(mask, accumulator, 4, 8));
++    accumulator = __fadd_rn(accumulator, __shfl_xor_sync(mask, accumulator, 2, 8));
++    accumulator = __fadd_rn(accumulator, __shfl_xor_sync(mask, accumulator, 1, 8));
++    constexpr float scale = std::is_same_v<WeightBlock, block_iq4_xs> ? 1.0f :
++                            std::is_same_v<WeightBlock, block_iq3_xxs> ? 0.25f : 0.125f;
++    if (lane == 0) dst[row] = accumulator * scale;
++}
++
++template <typename WeightBlock>
++static void launch_reference_q8k(const ggml_tensor *weights, const ggml_tensor *input,
++                                 const ggml_tensor *ids, ggml_tensor *dst,
++                                 const block_q8_K *q8, cudaStream_t stream) {
++    dim3 grid((dst->ne[0] + 15) / 16, ids->ne[0]);
++    project_reference_q8k<<<grid, 128, 0, stream>>>(
++        static_cast<const WeightBlock *>(weights->data), q8,
++        static_cast<const int32_t *>(ids->data), static_cast<char *>(dst->data),
++        input->ne[0] / QK_K, dst->ne[0], input->ne[1], weights->nb[2], dst->nb[1]);
++}
++
++// A marked single-token expert projection reproduces the x86 quantized CPU dot.
++// Do not route ordinary CUDA matmuls through this reference path.
++static void ggml_cuda_mul_mat_id_reference_q8k(ggml_backend_cuda_context &ctx, ggml_tensor *dst) {
++    const auto *weights = dst->src[0];
++    const auto *input = dst->src[1];
++    const auto *ids = dst->src[2];
++    GGML_ASSERT(input->type == GGML_TYPE_F32 && input->ne[2] == 1 && input->ne[3] == 1);
++    GGML_ASSERT(input->nb[0] == sizeof(float) && input->ne[0] % QK_K == 0);
++    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) && ids->ne[1] == 1);
++    GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->nb[0] == sizeof(float));
++    const int blocks = input->ne[0] / QK_K;
++    ggml_cuda_pool_alloc<block_q8_K> q8(ctx.pool(), blocks * input->ne[1]);
++    const auto stream = ctx.stream();
++    quantize_reference_q8k<<<dim3(blocks, input->ne[1]), QK_K, 0, stream>>>(
++        static_cast<const char *>(input->data), q8.get(), blocks, input->nb[1]);
++    switch (weights->type) {
++        case GGML_TYPE_IQ2_XXS:
++            launch_reference_q8k<block_iq2_xxs>(weights, input, ids, dst, q8.get(), stream);
++            break;
++        case GGML_TYPE_IQ3_XXS:
++            launch_reference_q8k<block_iq3_xxs>(weights, input, ids, dst, q8.get(), stream);
++            break;
++        case GGML_TYPE_IQ2_S:
++            launch_reference_q8k<block_iq2_s>(weights, input, ids, dst, q8.get(), stream);
++            break;
++        case GGML_TYPE_IQ4_XS:
++            launch_reference_q8k<block_iq4_xs>(weights, input, ids, dst, q8.get(), stream);
++            break;
++        default:
++            GGML_ABORT("unsupported CPU-reference Q8_K expert weight type");
++    }
++    CUDA_CHECK(cudaGetLastError());
++}

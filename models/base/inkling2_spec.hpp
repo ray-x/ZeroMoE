@@ -31,14 +31,26 @@ inline int64_t inkling2_ring_position(int64_t written, int64_t ring, int64_t cel
   return written - 1 - (age < 0 ? age + ring : age);
 }
 
+inline bool inkling2_uses_mapped_experts(const GGUFFile &file) {
+  const auto arch = file.kv_string.find("general.architecture");
+  return arch != file.kv_string.end() && arch->second == "inkling2";
+}
+
+inline bool inkling2_is_expert_weight(const std::string &name) {
+  return name.starts_with("blk.") &&
+         (name.ends_with(".ffn_gate_up_exps.weight") ||
+          name.ends_with(".ffn_down_exps.weight"));
+}
+
 // Mirrors the physical-layer geometry in llama.cpp's inkling2 tensor loader.
 inline bool configure_inkling2(const GGUFFile &file, ArchitectureConfig &c,
                                std::string &reason) {
   reason.clear();
   auto fail = [&](const std::string &s) { reason = s; return false; };
   const auto arch = file.kv_string.find("general.architecture");
-  if (arch == file.kv_string.end() || arch->second != "inkling2_loop")
-    return fail("expected general.architecture=inkling2_loop");
+  const bool looped = arch != file.kv_string.end() && arch->second == "inkling2_loop";
+  if (!looped && !inkling2_uses_mapped_experts(file))
+    return fail("expected general.architecture=inkling2 or inkling2_loop");
   if (c.hidden <= 0 || c.n_layers <= 0 || c.n_layers > 512 || c.head_dim <= 0 ||
       c.v_head != c.head_dim || c.n_experts <= 0 || c.n_layer_nextn != 0)
     return fail("invalid model, head, or expert dimensions");
@@ -72,11 +84,11 @@ inline bool configure_inkling2(const GGUFFile &file, ArchitectureConfig &c,
       c.inkling_swa_pattern.size() != size_t(c.n_layers))
     return fail("per-layer attention and expert metadata must cover every layer");
 
-  c.inkling_loop_start = file.get_config_int("loop.start", 0);
-  c.inkling_loop_end = file.get_config_int("loop.end", 0);
-  c.inkling_loop_count = file.get_config_int("loop.count", 0);
-  c.inkling_loop_gate_rank = file.get_config_int("loop.gate_rank", 0);
-  c.inkling_loop_varying = file.get_config_int("loop.varying", 0) != 0;
+  c.inkling_loop_start = looped ? file.get_config_int("loop.start", 0) : 0;
+  c.inkling_loop_end = looped ? file.get_config_int("loop.end", 0) : 0;
+  c.inkling_loop_count = looped ? file.get_config_int("loop.count", 0) : 1;
+  c.inkling_loop_gate_rank = looped ? file.get_config_int("loop.gate_rank", 0) : 0;
+  c.inkling_loop_varying = looped && file.get_config_int("loop.varying", 0) != 0;
   c.inkling_res_block_size = file.get_config_int("attn_res.block_size", 0);
   c.inkling_shortconv_cache = file.get_config_int("shortconv.l_cache", 0);
   c.inkling_relative_length = file.get_config_int("attention.relative_length", 0);
@@ -92,17 +104,19 @@ inline bool configure_inkling2(const GGUFFile &file, ArchitectureConfig &c,
   c.inkling_situ_linear_beta = file.get_config_float("activation.situ_linear_beta", 0.0f);
   c.inkling_expert_weights_scale = file.get_config_float("expert_weights_scale", 0.0f);
   c.inkling_logit_softcap = file.get_config_float("final_logit_softcapping", 0.0f);
-  if (c.inkling_res_block_size <= 0 || c.inkling_loop_start <= 0 ||
-      c.inkling_loop_end <= c.inkling_loop_start || c.inkling_loop_end > c.n_layers ||
-      c.inkling_loop_start % c.inkling_res_block_size ||
-      c.inkling_loop_end % c.inkling_res_block_size ||
-      c.inkling_loop_count < (c.inkling_loop_varying ? 1 : 2) ||
-      c.inkling_loop_gate_rank <= 0 || c.inkling_shortconv_cache < 2 ||
+  if (c.inkling_res_block_size <= 0 || c.inkling_shortconv_cache < 2 ||
       c.inkling_shortconv_cache > 64 || c.inkling_relative_length <= 0 ||
       c.inkling_relative_extent <= 0 || c.sliding_window <= 0 ||
       c.inkling_log_scale_floor <= 0 || c.inkling_vocab_unpadded <= 0 ||
       c.inkling_vocab_unpadded > c.inkling_vocab_padded)
-    return fail("invalid loop, state, attention, or vocabulary metadata");
+    return fail("invalid state, attention, or vocabulary metadata");
+  if (looped && (c.inkling_loop_start <= 0 ||
+                 c.inkling_loop_end <= c.inkling_loop_start || c.inkling_loop_end > c.n_layers ||
+                 c.inkling_loop_start % c.inkling_res_block_size ||
+                 c.inkling_loop_end % c.inkling_res_block_size ||
+                 c.inkling_loop_count < (c.inkling_loop_varying ? 1 : 2) ||
+                 c.inkling_loop_gate_rank <= 0))
+    return fail("invalid loop metadata");
   if (int64_t(c.n_layers) + int64_t(c.inkling_loop_count - 1) *
                                 (c.inkling_loop_end - c.inkling_loop_start) > 512)
     return fail("loop expands beyond the reference's 512 state slots");

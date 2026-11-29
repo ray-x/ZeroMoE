@@ -1,0 +1,17 @@
+model_path = "/llm/models/Inkling-2-Small-GGUF/"
+context_size = 2048
+max_new_tokens = 128
+host_ram_gb = 16.0
+ram_preload_all_experts = false
+direct_io = false
+drop_pages = false
+use_active_layer_area = false
+
+[[gpus]]
+device_id = 0
+name = "NVIDIA GeForce RTX 3090"
+role = "dense+moe"
+vram_gb = 24.0
+dense_gb = 0.0
+kv_cache_gb = 0.0
+moe_cache_gb = 0.0

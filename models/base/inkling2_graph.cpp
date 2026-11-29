@@ -1,3 +1,5 @@
+#include "inkling2_residency.hpp"
+#include "mmid_route_skip.hpp"
 #include "inkling2_graph.hpp"
 #include "inkling2_graph_cache.hpp"
 
@@ -25,11 +27,19 @@
 #include <unordered_map>
 
 #if defined(ZEROMOE_USE_GGML_CUDA)
+extern "C" int zeromoe_cuda_reference_q8k_available() __attribute__((weak));
+
 namespace {
 using namespace zeromoe::graph;
 constexpr size_t kMetaBytes = 16ull << 20;
 constexpr size_t kGraphContextBytes = 64ull << 20;
 constexpr int kGraphNodes = 65536;
+
+struct ResidentLayer {
+  ggml_tensor *cpu_ids = nullptr;
+  std::array<ggml_tensor *, 2> ids{};
+  std::array<moe_routed::ExpertWeights, 2> experts{};
+};
 
 struct ModelState {
   StreamingEngine *engine = nullptr;
@@ -39,6 +49,9 @@ struct ModelState {
   StateSet conv;
   inkling2::StateLayout layout;
   std::vector<ggml_backend_buffer_t> weights_buffers;
+  bool mapped_experts = false;
+  ggml_backend_t secondary = nullptr;
+  std::vector<ResidentLayer> resident;
   std::unordered_map<std::string, ggml_tensor *> weights;
   int capacity = 0;
   int swa_ring = 0;  // rows per KV head for the sliding-window slots
@@ -46,6 +59,7 @@ struct ModelState {
   size_t host_reserved = 0;
   ~ModelState() {
     if (cuda) ggml_backend_synchronize(cuda);
+    if (secondary) ggml_backend_synchronize(secondary);
     if (kv.buffer) ggml_backend_buffer_free(kv.buffer);
     if (conv.buffer) ggml_backend_buffer_free(conv.buffer);
     for (auto *b : weights_buffers) ggml_backend_buffer_free(b);
@@ -83,10 +97,93 @@ ggml_tensor *weight(ModelState &m, const std::string &name) {
   return it->second;
 }
 
+int residency_secondary_device(int core) {
+  int count = 0;
+  if (cudaGetDeviceCount(&count) != cudaSuccess || count != 2 ||
+      core < 0 || core >= count)
+    throw std::runtime_error("Inkling dual residency requires exactly two visible GPUs");
+  return 1 - core;
+}
+
+ggml_tensor *resident_tensor(ModelState &state, ggml_backend_t backend,
+                             ggml_type type, const std::vector<int64_t> &shape) {
+  auto *tensor = new_tensor(state.ctx, type, shape);
+  auto *buffer = ggml_backend_alloc_buffer(backend, ggml_backend_buft_get_alloc_size(
+      ggml_backend_get_default_buffer_type(backend), tensor));
+  if (!buffer) throw std::runtime_error("Inkling resident tensor allocation failed");
+  state.weights_buffers.push_back(buffer);
+  ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+  if (ggml_backend_tensor_alloc(buffer, tensor, ggml_backend_buffer_get_base(buffer)) != GGML_STATUS_SUCCESS)
+    throw std::runtime_error("Inkling resident tensor binding failed");
+  return tensor;
+}
+
+void load_resident_experts(ModelState &state, const inkling2::Residency &plan) {
+  if (plan.layers.empty()) return;
+  auto &engine = *state.engine;
+  const int experts = engine.model_file.architecture_config.n_experts;
+  if (plan.device_bytes[1]) {
+    state.secondary = static_cast<ggml_backend_t>(
+        ggml_shared_backend(residency_secondary_device(engine.gpu->get_core_device())));
+    if (!state.secondary) throw std::runtime_error("Inkling secondary CUDA backend unavailable");
+  }
+  if (!mmid_negative_skip_available())
+    throw std::runtime_error("Inkling residency requires patched inactive-route skipping");
+  state.resident.resize(plan.layers.size());
+  std::array<size_t, 2> slots{}, payload{};
+  for (size_t l = 0; l < plan.layers.size(); ++l) {
+    auto &layer = state.resident[l];
+    std::vector<int32_t> cpu(experts);
+    for (int i = 0; i < experts; ++i) cpu[i] = i;
+    const auto prefix = "blk." + std::to_string(l) + ".";
+    for (size_t gpu = 0; gpu < 2; ++gpu) {
+      const auto &ids = plan.layers[l][gpu];
+      if (ids.empty()) continue;
+      auto *backend = gpu == 0 ? state.cuda : state.secondary;
+      std::vector<int32_t> remap(experts, -1);
+      for (size_t i = 0; i < ids.size(); ++i) {
+        remap[ids[i]] = int32_t(i);
+        cpu[ids[i]] = -1;
+      }
+      layer.ids[gpu] = resident_tensor(state, state.cuda, GGML_TYPE_I32, {1, experts});
+      ggml_backend_tensor_set(layer.ids[gpu], remap.data(), 0, remap.size() * sizeof(int32_t));
+      auto pack = [&](const char *suffix) {
+        const auto &meta = engine.model_file.tensors.at(prefix + suffix);
+        auto *tensor = resident_tensor(state, backend, static_cast<ggml_type>(meta.type),
+            {int64_t(meta.shape[0]), int64_t(meta.shape[1]), int64_t(ids.size())});
+        const size_t stride = meta.size_bytes / experts;
+        if (ggml_nbytes(tensor) != stride * ids.size())
+          throw std::runtime_error("Inkling resident weight stride mismatch");
+        for (size_t i = 0; i < ids.size(); ++i) {
+          const auto *data = engine.model_file.mmap_bytes(meta, meta.offset + ids[i] * stride, stride);
+          if (!data) throw std::runtime_error("unmapped Inkling resident expert");
+          ggml_backend_tensor_set(tensor, data, i * stride, stride);
+        }
+        payload[gpu] += stride * ids.size();
+        return tensor;
+      };
+      layer.experts[gpu].gate_up = pack("ffn_gate_up_exps.weight");
+      layer.experts[gpu].down = pack("ffn_down_exps.weight");
+      slots[gpu] += ids.size();
+    }
+    if (layer.ids[0] || layer.ids[1]) {
+      layer.cpu_ids = resident_tensor(state, state.cuda, GGML_TYPE_I32, {1, experts});
+      ggml_backend_tensor_set(layer.cpu_ids, cpu.data(), 0, cpu.size() * sizeof(int32_t));
+    }
+  }
+  for (size_t gpu = 0; gpu < 2; ++gpu)
+    if (slots[gpu])
+      LOG_INFO("[INKLING2-RESIDENCY] device=%d slots=%zu payload_bytes=%zu\n",
+               gpu == 0 ? engine.gpu->get_core_device() :
+                          residency_secondary_device(engine.gpu->get_core_device()),
+               slots[gpu], payload[gpu]);
+}
+
 bool create_model(StreamingEngine &engine) {
   const auto &c = engine.model_file.architecture_config;
   auto state = std::make_unique<ModelState>();
   state->engine = &engine;
+  state->mapped_experts = inkling2_uses_mapped_experts(engine.model_file);
   if (engine.max_t <= 0 || engine.max_t > std::numeric_limits<int>::max() - 255)
     throw std::runtime_error("invalid KV capacity");
   state->capacity = ((engine.max_t + 255) / 256) * 256;
@@ -119,6 +216,19 @@ bool create_model(StreamingEngine &engine) {
       throw std::runtime_error("invalid graph weight size: " + name);
     const auto *data = engine.model_file.mmap_bytes(meta, meta.offset, ggml_nbytes(t));
     if (!data) throw std::runtime_error("unmapped graph weight: " + name);
+    ggml_set_name(t, name.c_str());
+    if (state->mapped_experts && inkling2_is_expert_weight(name)) {
+      // The CPU matmul reads selected expert rows from these read-only GGUF pages.
+      void *mapped = const_cast<uint8_t *>(data);
+      auto *buffer = ggml_backend_cpu_buffer_from_ptr(mapped, ggml_nbytes(t));
+      if (!buffer) throw std::runtime_error("cannot wrap mapped expert weight: " + name);
+      state->weights_buffers.push_back(buffer);
+      ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+      if (ggml_backend_tensor_alloc(buffer, t, mapped) != GGML_STATUS_SUCCESS)
+        throw std::runtime_error("cannot bind mapped expert weight: " + name);
+      state->weights.emplace(name, t);
+      continue;
+    }
     const size_t alloc_bytes = ggml_backend_buft_get_alloc_size(
         ggml_backend_get_default_buffer_type(state->cuda), t);
     ggml_backend_buffer_t buffer = ggml_backend_alloc_buffer(state->cuda, alloc_bytes);
@@ -127,10 +237,10 @@ bool create_model(StreamingEngine &engine) {
     ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     if (ggml_backend_tensor_alloc(buffer, t, ggml_backend_buffer_get_base(buffer)) != GGML_STATUS_SUCCESS)
       throw std::runtime_error("GPU graph weight binding failed: " + name);
-    ggml_set_name(t, name.c_str());
     ggml_backend_tensor_set(t, data, 0, ggml_nbytes(t));
     state->weights.emplace(name, t);
   }
+  load_resident_experts(*state, inkling2::read_residency(engine.model_file, c));
   std::vector<KvLayerSpec> kv;
   std::vector<StateSpec> conv;
   for (size_t slot = 0; slot < state->layout.physical_by_slot.size(); ++slot) {
@@ -198,8 +308,10 @@ std::unique_ptr<InklingGraph> create_graph(StreamingEngine &engine, int tokens, 
   g->ctx = ggml_init({kGraphContextBytes, nullptr, true});
   if (!g->ctx) throw std::runtime_error("graph context allocation failed");
   g->graph = ggml_new_graph_custom(g->ctx, kGraphNodes, false);
-  ggml_backend_t backends[] = {g->cuda, g->cpu};
-  g->sched = ggml_backend_sched_new(backends, nullptr, 2, kGraphNodes, false, false);
+  std::vector<ggml_backend_t> backends{g->cuda};
+  if (model->secondary) backends.push_back(model->secondary);
+  backends.push_back(g->cpu);
+  g->sched = ggml_backend_sched_new(backends.data(), nullptr, int(backends.size()), kGraphNodes, false, false);
   if (!g->graph || !g->sched) throw std::runtime_error("graph scheduler allocation failed");
   auto input = [&](ggml_type type, std::vector<int64_t> shape, const char *name) {
     auto *t = host_input(*g, g->ctx, type, shape, 0, name);
@@ -221,6 +333,12 @@ std::unique_ptr<InklingGraph> create_graph(StreamingEngine &engine, int tokens, 
   ggml_tensor *normalized_embedding =
       inkling2::token_input(g->ctx, g->input, weight(*model, "token_embd_norm.weight"), c.eps);
   capture_full_graph_boundary(*g, -1, "embedding_norm", normalized_embedding);
+  std::vector<ggml_backend_t> expert_nodes;
+  const auto pin_expert_nodes = [&](ggml_tensor *end, ggml_backend_t backend) {
+    expert_nodes.resize(ggml_graph_n_nodes(g->graph), nullptr);
+    ggml_build_forward_expand(g->graph, end);
+    expert_nodes.resize(ggml_graph_n_nodes(g->graph), backend);
+  };
   auto stack = inkling2::build_loop_stack(
       g->ctx, normalized_embedding,
       c.n_layers, c.inkling_loop_start, c.inkling_loop_end, c.inkling_loop_count, c.hidden, tokens,
@@ -269,10 +387,48 @@ std::unique_ptr<InklingGraph> create_graph(StreamingEngine &engine, int tokens, 
             const auto it = model->weights.find(name);
             return it == model->weights.end() ? nullptr : it->second;
           };
-          auto result = inkling2::moe(g->ctx, g->graph, cur, weight(*model, p + "ffn_gate_inp.weight"),
-              optional(p + "exp_probs_b.bias"), ew, optional(p + "ffn_gate_up_exps.scale"),
-              optional(p + "ffn_down_exps.scale"), c.n_experts, c.topk, tokens,
-              c.inkling_expert_weights_scale, c.inkling_situ_beta, c.inkling_situ_linear_beta);
+          auto *router = weight(*model, p + "ffn_gate_inp.weight");
+          auto *bias = optional(p + "exp_probs_b.bias");
+          auto *gate_scale = optional(p + "ffn_gate_up_exps.scale");
+          auto *down_scale = optional(p + "ffn_down_exps.scale");
+          const ResidentLayer *resident = tokens == 1 && !model->resident.empty()
+              ? &model->resident[physical] : nullptr;
+          inkling2::MoeResult result;
+          if (resident && resident->cpu_ids) {
+            result = inkling2::route(g->ctx, g->graph, cur, router, bias,
+                c.n_experts, c.topk, tokens, c.inkling_expert_weights_scale);
+            auto *input = ggml_reshape_3d(g->ctx, cur, c.hidden, 1, tokens);
+            auto project = [&](const moe_routed::ExpertWeights &weights, ggml_tensor *map,
+                               ggml_backend_t backend) {
+              auto *ids = ggml_reshape_2d(g->ctx,
+                  ggml_get_rows(g->ctx, map, result.ids), c.topk, tokens);
+              ggml_build_forward_expand(g->graph, ids);
+              auto ffn = moe_routed::expert_ffn_situ(g->ctx, weights, input, ids,
+                  result.ids, gate_scale, down_scale, c.inkling_situ_beta,
+                  c.inkling_situ_linear_beta);
+              if (backend != g->cpu) {
+                pin_expert_nodes(ffn.gate_up, backend);
+                // CPU libm is the reference for SiTU. CUDA tanh and sigmoid
+                // round differently just before the down projection's Q8_K.
+                pin_expert_nodes(ffn.act, g->cpu);
+              }
+              pin_expert_nodes(ffn.down, backend);
+              return ffn.down;
+            };
+            auto *routes = project(ew, resident->cpu_ids, g->cpu);
+            for (size_t gpu = 0; gpu < 2; ++gpu)
+              if (resident->ids[gpu])
+                routes = ggml_add(g->ctx, routes,
+                    project(resident->experts[gpu], resident->ids[gpu],
+                            gpu == 0 ? g->cuda : model->secondary));
+            result.output = moe_routed::sum_topk(g->ctx,
+                ggml_mul(g->ctx, routes, result.weights), c.hidden, tokens, c.topk);
+          } else {
+            result = inkling2::moe(g->ctx, g->graph, cur, router, bias,
+                ew, gate_scale, down_scale, c.n_experts, c.topk, tokens,
+                c.inkling_expert_weights_scale, c.inkling_situ_beta, c.inkling_situ_linear_beta);
+            if (model->mapped_experts) pin_expert_nodes(result.ffn.down, g->cpu);
+          }
           capture_full_graph_boundary(*g, slot, "router_logits", result.logits);
           capture_full_graph_boundary(*g, slot, "router_probs", result.probabilities);
           capture_full_graph_boundary(*g, slot, "router_ids", result.ids);
@@ -316,10 +472,14 @@ std::unique_ptr<InklingGraph> create_graph(StreamingEngine &engine, int tokens, 
         node->op == GGML_OP_RESHAPE || node->op == GGML_OP_PERMUTE ||
         node->op == GGML_OP_TRANSPOSE)
       continue;
-    if (!ggml_backend_supports_op(g->cuda, node))
-      throw std::runtime_error(std::string("CUDA backend does not support graph op: ") +
-                               ggml_op_name(node->op));
-    ggml_backend_sched_set_tensor_backend(g->sched, node, g->cuda);
+    const bool expert_projection = size_t(i) < expert_nodes.size() && expert_nodes[i];
+    auto *backend = expert_projection ? expert_nodes[i] : g->cuda;
+    if (expert_projection && backend != g->cpu && node->op == GGML_OP_MUL_MAT_ID)
+      node->op_params[5] = 1;
+    if (!ggml_backend_supports_op(backend, node))
+      throw std::runtime_error(std::string(ggml_backend_name(backend)) +
+                               " does not support graph op: " + ggml_op_name(node->op));
+    ggml_backend_sched_set_tensor_backend(g->sched, node, backend);
   }
   if (!ggml_backend_sched_alloc_graph(g->sched, g->graph))
     throw std::runtime_error("graph scheduler allocation failed");
@@ -411,6 +571,7 @@ GraphMemoryPlan inkling2_plan_decode_memory(const StreamingEngine &engine) {
   auto mul = [](size_t a, size_t b) {
     return a && b > std::numeric_limits<size_t>::max() / a ? std::numeric_limits<size_t>::max() : a * b;
   };
+  const bool mapped_experts = inkling2_uses_mapped_experts(engine.model_file);
   size_t bytes = 0;
   for (const auto &[name, tensor] : engine.model_file.tensors) {
     if (name == "token_embd.weight") continue;
@@ -425,12 +586,51 @@ GraphMemoryPlan inkling2_plan_decode_memory(const StreamingEngine &engine) {
       plan.reason = "unsupported graph weight type or rank: " + name;
       return plan;
     }
+    if (mapped_experts && inkling2_is_expert_weight(name)) {
+      if (tensor.offset % 32 != 0) {
+        plan.fit = GraphMemoryFit::Unsupported;
+        plan.reason = "misaligned mapped expert weight: " + name;
+        return plan;
+      }
+      continue;
+    }
     bytes = add(bytes, add(size_t(tensor.size_bytes), 512));
   }
   const size_t max_heads = size_t(*std::max_element(c.inkling_head_counts.begin(), c.inkling_head_counts.end()));
   const size_t workspace = add(inkling2::kGraphWorkspaceReserve,
       mul(mul(mul(size_t(capacity), max_heads), layout.physical_by_slot.size()), 16));
   plan.required_device_bytes = add(add(add(bytes, layout.kv_bytes), layout.conv_bytes), workspace);
+  try {
+    const auto residency = inkling2::read_residency(engine.model_file, c);
+    if (!residency.layers.empty() && (!zeromoe_cuda_reference_q8k_available ||
+                                      !zeromoe_cuda_reference_q8k_available()))
+      throw std::runtime_error("Inkling GPU experts require the GGML CPU-reference Q8_K path");
+    plan.required_device_bytes = add(plan.required_device_bytes, residency.device_bytes[0]);
+    if (residency.device_bytes[1]) {
+      const int secondary = residency_secondary_device(engine.gpu->get_core_device());
+      int original = 0;
+      size_t free = 0, total = 0;
+      if (cudaGetDevice(&original) != cudaSuccess || cudaSetDevice(secondary) != cudaSuccess)
+        throw std::runtime_error("cannot select Inkling secondary CUDA device");
+      const auto status = cudaMemGetInfo(&free, &total);
+      const auto restored = cudaSetDevice(original);
+      if (status != cudaSuccess || restored != cudaSuccess || !free)
+        throw std::runtime_error("cannot plan Inkling secondary CUDA memory");
+      LOG_INFO("[INKLING2-RESIDENCY-PLAN] device=%d required_bytes=%zu available_bytes=%zu\n",
+               secondary, residency.device_bytes[1], free);
+      if (residency.device_bytes[1] > free) {
+        plan.fit = GraphMemoryFit::Insufficient;
+        plan.required_device_bytes = residency.device_bytes[1];
+        plan.available_device_bytes = free;
+        plan.reason = "Inkling expert residency exceeds available secondary GPU memory";
+        return plan;
+      }
+    }
+  } catch (const std::exception &error) {
+    plan.fit = GraphMemoryFit::Unsupported;
+    plan.reason = error.what();
+    return plan;
+  }
   int original = 0;
   size_t total = 0;
   if (cudaGetDevice(&original) != cudaSuccess ||
@@ -452,13 +652,15 @@ GraphMemoryPlan inkling2_plan_decode_memory(const StreamingEngine &engine) {
     plan.reason = "zero graph memory estimate";
     return plan;
   }
-  plan.device_expert_layers = c.n_layers;
+  plan.device_expert_layers = mapped_experts ? 0 : c.n_layers;
+  const std::string placement = mapped_experts ? "Inkling graph with mmap CPU experts"
+                                                : "all-device Inkling graph";
   if (plan.required_device_bytes > plan.available_device_bytes) {
     plan.fit = GraphMemoryFit::Insufficient;
-    plan.reason = "all-device Inkling graph weights, state and workspace exceed available device memory";
+    plan.reason = placement + ": device weights, state and workspace exceed available device memory";
   } else {
     plan.fit = GraphMemoryFit::Fits;
-    plan.reason = "all-device Inkling graph with conservative decode workspace";
+    plan.reason = placement + " with conservative decode workspace";
   }
 #else
   (void)engine;

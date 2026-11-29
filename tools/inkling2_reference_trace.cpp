@@ -141,6 +141,13 @@ int main(int argc, char **argv) {
     auto mp = llama_model_default_params();
     mp.n_gpu_layers = gpu_layers;
     mp.use_extra_bufts = false;
+    const bool cpu_experts = std::getenv("INKLING_TRACE_CPU_EXPERTS") != nullptr;
+    const llama_model_tensor_buft_override expert_overrides[] = {
+        {R"(^blk\.[0-9]+\.ffn_(gate_up|down)_exps\.weight$)", ggml_backend_cpu_buffer_type()},
+        {nullptr, nullptr},
+    };
+    if (cpu_experts)
+      mp.tensor_buft_overrides = expert_overrides;
     llama_model *model = llama_model_load_from_file(argv[1], mp);
     if (!model) throw std::runtime_error("model load failed");
     const llama_vocab *vocab = llama_model_get_vocab(model);
@@ -203,6 +210,8 @@ int main(int argc, char **argv) {
       cp.n_ubatch = value;
     }
     cp.n_threads = cp.n_threads_batch = threads;
+    if (cpu_experts)
+      cp.op_offload = false;
     cp.flash_attn_type = flash ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
     cp.cb_eval = trace_callback; cp.cb_eval_user_data = &trace;
     llama_context *ctx = llama_init_from_model(model, cp);
@@ -212,7 +221,8 @@ int main(int argc, char **argv) {
     std::ofstream info(dir / "run.txt");
     if (!info) throw std::runtime_error("cannot create run metadata");
     info << "model " << argv[1] << "\nprompt " << prompt << "\nthreads " << threads
-         << "\ncontext " << context << "\ngpu_layers " << gpu_layers << "\nflash " << flash << "\nprompt_ids";
+         << "\ncontext " << context << "\ngpu_layers " << gpu_layers << "\nflash " << flash
+         << "\ncpu_experts " << cpu_experts << "\nprompt_ids";
     for (int token : prompt_tokens) info << ' ' << token;
     info << "\nforced_ids";
     for (int token : forced) info << ' ' << token;

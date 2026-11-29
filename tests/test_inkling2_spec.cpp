@@ -79,7 +79,7 @@ int main(int argc, char **argv) {
                                       std::numeric_limits<size_t>::max()));
   CHECK(detect_model_family(f) == ModelFamily::Inkling2Loop);
   CHECK(configure_inkling2(f, c, reason));
-  f.kv_string["general.architecture"] = "inkling2";
+  f.kv_string["general.architecture"] = "inkling2_unknown";
   CHECK(!configure_inkling2(f, c, reason));
   f.kv_string["general.architecture"] = "inkling2_loop";
   f.tensors["blk.0.ffn_norm.weight"].shape = {8, 1};
@@ -166,6 +166,25 @@ int main(int argc, char **argv) {
   f.kv_arr_int["inkling2_loop.attention.sliding_window_pattern"] = {1, 0};
   fl("attention.qk_clip", std::numeric_limits<float>::quiet_NaN());
   CHECK(!configure_inkling2(f, c, reason));
+  // The non-looping architecture uses scalar metadata and a physical slot per layer.
+  GGUFFile linear;
+  linear.kv_string["general.architecture"] = "inkling2";
+  for (const auto &[key, value] : f.kv_uint)
+    linear.kv_uint["inkling2." + key.substr(sizeof("inkling2_loop.") - 1)] = value;
+  for (const auto &[key, value] : f.kv_float)
+    linear.kv_float["inkling2." + key.substr(sizeof("inkling2_loop.") - 1)] = value;
+  linear.kv_float["inkling2.attention.qk_clip"] = 4.0f;
+  linear.kv_arr_int["inkling2.attention.sliding_window_pattern"] = {1, 0};
+  for (const auto &[name, weight] : f.tensors)
+    if (name.find(".loop_") == std::string::npos) linear.tensors.emplace(name, weight);
+  ArchitectureConfig non_looped;
+  init_config(linear, non_looped);
+  CHECK(detect_model_family(linear) == ModelFamily::Inkling2Loop);
+  CHECK(inkling2_uses_mapped_experts(linear) && !inkling2_uses_mapped_experts(f));
+  CHECK(configure_inkling2(linear, non_looped, reason));
+  CHECK(inkling2::state_layout(non_looped, 8, layout));
+  CHECK(layout.physical_by_slot == std::vector<int>({0, 1}));
+  CHECK(layout.kv_bytes == 256 && layout.conv_bytes == 576);
   if (argc > 1) {
     GGUFFile actual;
     CHECK(actual.load_header(argv[1]));

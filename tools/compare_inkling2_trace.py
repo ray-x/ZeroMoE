@@ -89,7 +89,8 @@ def main():
     args = parser.parse_args()
     if args.frames < 1 or args.layers < 1 or args.prefill_tokens < 1 or args.max_relative_rms <= 0:
         parser.error("frames, layers and max-relative-rms must be positive")
-    if not (0 < args.loop_start < args.loop_end <= args.physical_layers and args.passes > 0):
+    linear = args.loop_start == args.loop_end == 0 and args.passes == 1
+    if not linear and not (0 < args.loop_start < args.loop_end <= args.physical_layers and args.passes > 0):
         parser.error("invalid loop topology")
     width = args.loop_end - args.loop_start
     order = list(range(args.loop_end))

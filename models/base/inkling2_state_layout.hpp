@@ -16,9 +16,13 @@ struct StateLayout {
 inline bool state_layout(const ArchitectureConfig &c, int capacity, StateLayout &out) {
   out = {};
   if (capacity <= 0 || c.n_layers <= 0 || c.head_dim <= 0 || c.hidden <= 0 ||
-      c.inkling_shortconv_cache < 2 || c.inkling_loop_start <= 0 ||
-      c.inkling_loop_end <= c.inkling_loop_start || c.inkling_loop_end > c.n_layers ||
-      c.inkling_loop_count <= 0 || c.inkling_kv_head_counts.size() != size_t(c.n_layers))
+      c.inkling_shortconv_cache < 2 || c.inkling_loop_count <= 0 ||
+      c.inkling_kv_head_counts.size() != size_t(c.n_layers))
+    return false;
+  const bool linear = c.inkling_loop_start == 0 && c.inkling_loop_end == 0 &&
+                      c.inkling_loop_count == 1;
+  if (!linear && (c.inkling_loop_start <= 0 || c.inkling_loop_end <= c.inkling_loop_start ||
+                  c.inkling_loop_end > c.n_layers))
     return false;
   const int width = c.inkling_loop_end - c.inkling_loop_start;
   const int64_t n_slots = int64_t(c.n_layers) + int64_t(c.inkling_loop_count - 1) * width;
