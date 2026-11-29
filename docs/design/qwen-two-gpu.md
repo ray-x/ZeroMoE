@@ -354,3 +354,96 @@ network (0.16 ms) is not the loss: the slower 5060 Ti stage is. Logs: `_perf_run
 Split-point test (same setup): split 38:10 gives A 18.08 + B 12.03 + link 0.16 = 30.28 ms/token (33.0 tok/s), worse than 30:18
 (36.0). B's last layers cost ~1.2 ms/layer (smaller hot pool, more experts on the CPU lane), so moving layers does not
 close the gap; the layer split stays below one 3090 whatever the cut. Configs: `_perf_runs/20261104/hot_ud/{a,b}38.toml`.
+
+## Whole-layer placement on GPU 1, decode (landed 2026-11-29)
+
+Status: implemented on `perf/qwen-decode-two-gpu`, merged with the MTP config.
+This is the in-process two-GPU path for IQ3_XXS; the earlier per-expert split
+(`graph_gpu1_hot_gib` + `graph_gpu1_min_layer`) remains the fallback.
+
+### Why
+
+The per-expert split gives each layer's GPU-1 experts their own matmul and adds
+one GPU0->GPU1->GPU0 handoff **per layer**. Node-level trace of steady decode
+(21.8 steps, GPU-1 kernels grouped by layer burst):
+
+| per GPU-1 layer | |
+|---|---:|
+| GPU-1 kernels (the experts it took over) | 31.3 us |
+| gap GPU0 -> GPU1 (input handoff) | 82.3 us |
+| gap GPU1 -> GPU0 (return handoff) | 49.9 us |
+| total | ~163 us |
+
+132 of the 163 us is cross-device serialization, not compute. The scheduler
+trace shows the handoff already uses `cpy_tensor_async` (peer copy + event on
+the source stream, no host synchronize), so there is no scheduler-side fix;
+the cost is the price of splitting a sequential layer. Removing the split is
+the only lever.
+
+### What changed
+
+* `DeviceArena dense1`, `state1` in `models/graph/graph_core.hpp`; `dense1_addrs`,
+  `state1_addrs`, `state_slots` in `FullGraph`.
+* `gpu1_layer_block_covers()` (config-driven, decode-only) names the trailing
+  `graph_gpu1_layers` layers.
+* `init_device_dense_arena()`/`init_device_state_arena()` split their byte
+  accounting by block and allocate `dense1`/`state1` on the second device;
+  `resident_tensor()` and `new_device_state_tensor(layer)` route block tensors
+  there.
+* `plan_expert_vram_split()` excludes block layers from the GPU-0 hot set, so
+  `graph_expert_projection_resident()` binds every block expert into `expert1`
+  (12.29 GiB for 12 layers x 512 experts) instead of the GPU-0 arena.
+* Prefill->decode arena borrowing is deliberately disabled for this config
+  (the prefill graph has no device-1 arenas); the decode graph is built fresh.
+
+With all of a layer's tensors on device 1, the scheduler assigns its whole
+chain to backend 1, so a token crosses once on entry and once on exit. Example
+decode graph: 6126 nodes, `cuda=4715 cpu=37 other=1374`, 76 splits (the ml36
+split control had 122 splits and 219 transitions).
+
+### Memory
+
+| item | GiB |
+|---|---:|
+| `dense1` (274 tensors) | 0.83 |
+| `state1` (KV/GDN, 2048 ctx) | 0.04 |
+| `expert1` (12 layers, all experts) | 12.29 |
+| GPU-0 dense / state / hot experts | 3.69 / 0.49 / 15.58 (8,179 experts over 36 layers) |
+
+### Measured
+
+Config `configs/bench/qwen38-flash-iq3xxs-two-gpu-wholelayer.toml`
+(`graph_gpu1_layers = "12"`, `graph_gpu1_hot_gib = 0`), mid.txt 743-token
+prompt, 128 generated tokens, 2 reps, MTP `draft_n_max=1`, interleaved:
+
+| arm | steady graph decode | bench decode_tok_s | TTFT |
+|---|---:|---:|---:|
+| 1x 3090, same config | 24.74 / 27.43 | 39.24 / 42.66 | 6.87 s |
+| 2x GPU, ml36 split | 26.65 / 26.73 / 26.24 | 39.61 / 42.44 / 41.83 | 8.4 s |
+| 2x GPU, whole-layer | **28.56-29.38** | **45.12-45.70** | 9.58 s |
+
+`--full-fit` PASS on every arm; step-0 logits bit-identical to one 3090
+(max abs diff 0), top-1 8/8, min cosine 0.99920; MTP output text identical at
+32 tokens. `n_max=1` beats `2` under whole-layer (46.05/45.78 vs 42.22/43.29;
+acceptance 85.3% -> 65.1%).
+
+### Open: end-to-end cost
+
+`decode_wall_tok_s` at 128 tokens is 17.52/17.33 vs 23.41/24.62 on one 3090,
+because decode setup is 3.96 s vs 1.70 s (+2.26 s: the per-prompt `expert1` +
+`dense1` upload). Excluding setup the steps are faster (38.2/37.4 vs 33.9/36.6
+tok/s); break-even is roughly 700-3,900 generated tokens. Fixing it needs
+GPU1-only arena retention (keep `dense1`/`expert1` across prefill, rebuild the
+GPU-0 arenas); an earlier attempt never took the borrow branch and its slow
+readings were a neighbouring CUDA build.
+
+### Alternative: speculate on GPU 1 instead of hosting layers
+
+Spatial splitting can only redistribute one token's work; the second card
+never overlaps the first. DeepSeek's DSpark pipeline is temporal: the worker
+verifies position p while the other node passes a guess at p+1, with rewind on
+a miss (`models/spec/pipeline.hpp`), and measures 39.3-41.2 tok/s vs 26.4-27.7
+for the same two hosts without it. The Qwen analogue is to run the MTP draft
+on GPU 1 while GPU 0 verifies. Budget: 5.5 ms/cycle of draft against a
+~48.5 ms/cycle wall (~11%), with a 2.1 GB one-time upload. This is an
+alternative to whole-layer placement, not additive.
