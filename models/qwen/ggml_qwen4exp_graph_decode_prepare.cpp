@@ -827,6 +827,17 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
         expert_source = nullptr;
       }
     }
+    if (qwen4exp_gpu1_block_requested()) {
+      // A whole-layer GPU 1 block needs arenas (dense1/expert1/state1) the
+      // prefill graph never creates. Build the decode graph from scratch so
+      // every arena has exactly one owner and the block's tensors cannot be
+      // rebound onto a borrowed single-GPU layout.
+      g_graph_prefill_arena_owner.reset();
+      g_graph_decode_arena_owner.reset();
+      prefill_arena_source = nullptr;
+      prefill_state_source = nullptr;
+      expert_source = nullptr;
+    }
     g = build_one(prefill_state_handoff ? prefill_state_source : nullptr,
                   prefill_arena_source, expert_source);
     if (!g) {

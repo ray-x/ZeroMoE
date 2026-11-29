@@ -200,6 +200,14 @@ bool has_ple_layer(const ArchitectureConfig &c) {
          c.ple_n_embd_per_layer > 0;
 }
 
+bool qwen4exp_gpu1_block_requested() {
+  // Qwen `gpu1_layers` is a decimal count of trailing layers whose whole layer
+  // (dense weights, state, all experts) is placed on the second GPU.
+  return std::strtol(
+             zeromoe::graphsettings::active_settings().tun.gpu1_layers.value.c_str(),
+             nullptr, 10) > 0;
+}
+
 void qwen4exp_bind_second_gpu(FullGraph &g) {
   g.gpu1 = nullptr;
   g.gpu1_device = -1;

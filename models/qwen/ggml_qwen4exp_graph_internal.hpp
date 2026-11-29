@@ -146,8 +146,12 @@ bool has_ple_layer(const ArchitectureConfig &c);
 // Looks up the second CUDA device's shared backend when graph_gpu1_hot_gib > 0 and two devices are visible; sets g.gpu1 and
 // g.gpu1_device (left unset otherwise). Never fails: a missing second device just leaves the graph on one GPU.
 void qwen4exp_bind_second_gpu(FullGraph &g);
+// True when the config asks for a whole-layer trailing block on GPU 1 (decode).
+bool qwen4exp_gpu1_block_requested();
 // True for a layer in the GPU 1 trailing block (g.gpu1_expert_layers).
 bool gpu1_block_covers(const FullGraph &g, int layer);
+// Same block, but true when the whole layer (dense weights, state and experts) is placed on GPU 1.
+bool gpu1_layer_block_covers(const FullGraph &g, int layer);
 // Compact gate/up/down tensor for the layer's GPU 1 hot ids, bound into expert1 (no promotion/staging bookkeeping).
 ggml_tensor *build_split_gpu1_tensor(FullGraph &g, ggml_context *ctx, const std::string &name, const GGUFTensor &m,
                                      const std::vector<int> &ids);
@@ -176,7 +180,7 @@ ggml_tensor *resident_tensor( FullGraph &g, ggml_context *ctx, const std::string
 bool graph_dense_weight_name(const std::string &name);
 bool init_device_dense_arena(FullGraph &g);
 bool init_device_state_arena(FullGraph &g);
-ggml_tensor *new_device_state_tensor(FullGraph &g, ggml_type type, const std::vector<int64_t> &shape, const char *name);
+ggml_tensor *new_device_state_tensor(FullGraph &g, ggml_type type, const std::vector<int64_t> &shape, const char *name, int layer = -1);
 bool device_expert_block_covers(const FullGraph &g, int layer);
 bool graph_expert_projection_resident(const FullGraph &g, int layer, const char *stem);
 bool init_device_expert_arena(FullGraph &g);
@@ -799,6 +803,12 @@ std::vector<std::tuple<int, ggml_tensor *>> layer_input_taps;
   // each ggml tensor handle local to its own context.
   FullGraph *state_source_graph = nullptr;
   std::vector<void *> state_addrs;
+  std::vector<void *> state1_addrs;   // addresses inside state1 (GPU-1 block)
+  // Ordered (buffer, address) slots for every device-state tensor allocated
+  // by this graph, whichever arena owns it. A replay graph following a state
+  // source graph binds slots in the same order; without the buffer half the
+  // cursor cannot cross two arenas.
+  std::vector<std::pair<ggml_backend_buffer_t, void *>> state_slots;
   size_t state_replay_cursor = 0;
   // A decode graph may borrow the recurrent/PLE state outputs of the
   // completed S>1 prefill graph directly.  The prefill scheduler remains
@@ -817,6 +827,7 @@ std::vector<std::tuple<int, ggml_tensor *>> layer_input_taps;
   // owned by a source graph.
   FullGraph *dense_source_graph = nullptr;
   std::unordered_map<std::string, void *> dense_addrs;
+  std::unordered_map<std::string, void *> dense1_addrs;  // GPU-1 block dense weights
 // Staged work retains expert planes and route metadata until its asynchronous
 // completion. The source graph owns the backing tensors for the full request.
 struct CompletionPayloadBinding {
@@ -1000,6 +1011,14 @@ struct CompletionPayloadBinding {
     dense.capacity = 0;
     dense.used = 0;
     dense.tensors = 0;
+    if (dense1.buffer && !dense_source_graph) {
+      ggml_backend_buffer_free(dense1.buffer);
+    }
+    dense1.forget();
+    if (state1.buffer) {
+      ggml_backend_buffer_free(state1.buffer);
+    }
+    state1.forget();
     if (state.buffer) {
       ggml_backend_buffer_free(state.buffer);
       state.buffer = nullptr;
@@ -1014,6 +1033,8 @@ struct CompletionPayloadBinding {
     expert_addrs.clear();
     state_source_graph = nullptr;
     state_addrs.clear();
+    state1_addrs.clear();
+    state_slots.clear();
     state_replay_cursor = 0;
     state_handoff_ready = false;
     prefill_host_state_deferred = false;
@@ -1025,6 +1046,7 @@ struct CompletionPayloadBinding {
     state_handoff_tensors.clear();
     dense_source_graph = nullptr;
     dense_addrs.clear();
+    dense1_addrs.clear();
     for (auto &host_node : host_node_contexts) {
       if (!host_node)
         continue;

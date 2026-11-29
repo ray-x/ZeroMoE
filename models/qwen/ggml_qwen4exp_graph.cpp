@@ -550,7 +550,12 @@ bool qwen4exp_full_graph_prepare(StreamingEngine &engine, int S, int pos_base,
   // object only as the owner of its already-populated dense/expert buffers
   // and stable tensor-address maps.
   FullGraph *prefill_weight_source = nullptr;
-  if (reuse_prefill_weight_arenas && g_graph_prefill_arena_owner &&
+  // A whole-layer GPU 1 block owns arenas (dense1/expert1) the prefill graph
+  // never creates, and its placement must not be rebound to a borrowed layout.
+  // Build fresh instead of borrowing, so all four arenas have one owner.
+  const bool gpu1_whole_layer_block = qwen4exp_gpu1_block_requested();
+  if (!gpu1_whole_layer_block && reuse_prefill_weight_arenas &&
+      g_graph_prefill_arena_owner &&
       g_graph_prefill_arena_owner->ready &&
       g_graph_prefill_arena_owner->engine == &engine &&
       g_graph_prefill_arena_owner->device == dev &&

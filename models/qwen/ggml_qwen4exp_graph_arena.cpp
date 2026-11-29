@@ -41,6 +41,8 @@ void bind_host_expert_scheduler_backend(FullGraph &g, ggml_tensor *t) {
   ggml_backend_sched_set_tensor_backend(g.sched, t, g.cpu);
 }
 
+bool gpu1_layer_block_covers(const FullGraph &g, int layer);
+
 ggml_tensor *resident_tensor(
     FullGraph &g, ggml_context *ctx, const std::string &name,
     ggml_backend_buffer_usage usage)  {
@@ -54,7 +56,13 @@ ggml_tensor *resident_tensor(
   ggml_tensor *t = new_tensor(ctx, static_cast<ggml_type>(q->meta.type), shape);
   if (!t || q->meta.size_bytes < ggml_nbytes(t))
     return nullptr;
-  if (g.dense.buffer && usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+  const int name_layer = name.rfind("blk.", 0) == 0
+                             ? std::atoi(name.c_str() + 4)
+                             : -1;
+  const bool dense_on_gpu1 =
+      name_layer >= 0 && g.gpu1 && gpu1_layer_block_covers(g, name_layer);
+  if (!dense_on_gpu1 && g.dense.buffer &&
+      usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
       graph_dense_weight_name(name)) {
     // Prefix/suffix Phase 2 graphs are mutually exclusive at runtime and
     // only read these weights.  Reuse the prefix-owned buffer rather than
@@ -120,6 +128,59 @@ ggml_tensor *resident_tensor(
       owner.dense_addrs.emplace(name, addr);
     }
     ++g.dense.tensors;
+  } else if (dense_on_gpu1 && g.dense1.buffer &&
+             usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+             graph_dense_weight_name(name)) {
+    // A whole layer of the GPU-1 block reads its attention/norm/router weights
+    // from device 1.  Same bind-or-upload contract as the GPU-0 dense arena,
+    // keyed on the owning graph so borrowed graphs share one copy.
+    FullGraph &owner = g.dense_source_graph ? *g.dense_source_graph : g;
+    auto existing = owner.dense1_addrs.find(name);
+    void *addr = nullptr;
+    if (existing != owner.dense1_addrs.end()) {
+      addr = existing->second;
+      if (ggml_backend_tensor_alloc(owner.dense1.buffer, t, addr) !=
+          GGML_STATUS_SUCCESS) {
+        LOG_ERROR("[GGML-QWEN-FULL-ARENA-BIND-FAIL] arena=dense1 name=%s "
+                  "reason=existing-address bytes=%zu\n", name.c_str(),
+                  ggml_nbytes(t));
+        return nullptr;
+      }
+    } else {
+      const ggml_backend_buffer_type_t buft =
+          ggml_backend_buffer_get_type(owner.dense1.buffer);
+      const size_t alloc_size = ggml_backend_buft_get_alloc_size(buft, t);
+      const size_t alignment =
+          std::max<size_t>(256, ggml_backend_buft_get_alignment(buft));
+      const size_t aligned =
+          (owner.dense1.used + alignment - 1) & ~(alignment - 1);
+      if (aligned > owner.dense1.capacity ||
+          alloc_size > owner.dense1.capacity - aligned) {
+        LOG_ERROR("[GGML-QWEN-FULL-ARENA-BIND-FAIL] arena=dense1 name=%s "
+                  "reason=capacity used=%zu capacity=%zu need=%zu\n",
+                  name.c_str(), owner.dense1.used, owner.dense1.capacity,
+                  alloc_size);
+        return nullptr;
+      }
+      addr = static_cast<uint8_t *>(owner.dense1.base) + aligned;
+      if (ggml_backend_tensor_alloc(owner.dense1.buffer, t, addr) !=
+          GGML_STATUS_SUCCESS) {
+        LOG_ERROR("[GGML-QWEN-FULL-ARENA-BIND-FAIL] arena=dense1 name=%s "
+                  "reason=new-address bytes=%zu\n", name.c_str(),
+                  ggml_nbytes(t));
+        return nullptr;
+      }
+      const cudaError_t err = cudaMemcpy(
+          addr, q->host_ptr, q->meta.size_bytes, cudaMemcpyHostToDevice);
+      if (err != cudaSuccess) {
+        LOG_ERROR("[GGML-QWEN-FULL] dense1 device upload failed for %s: %s\n",
+                  name.c_str(), cudaGetErrorString(err));
+        return nullptr;
+      }
+      owner.dense1.used = aligned + alloc_size;
+      owner.dense1_addrs.emplace(name, addr);
+    }
+    ++g.dense1.tensors;
   } else if (!bind_host(g, t, q->host_ptr, q->meta.size_bytes, usage)) {
     return nullptr;
   }
@@ -180,22 +241,32 @@ bool init_device_dense_arena(FullGraph &g) {
     g.dense.capacity = source.dense.capacity;
     g.dense.used = 0;
     g.dense.tensors = 0;
+    if (source.dense1.buffer) {
+      g.dense1.buffer = source.dense1.buffer;
+      g.dense1.base = source.dense1.base;
+      g.dense1.capacity = source.dense1.capacity;
+      g.dense1.used = 0;
+      g.dense1.tensors = 0;
+    }
     LOG_INFO("[GGML-QWEN-FULL] dense device arena borrowed from source graph: "
              "%.2f GiB\n",
              static_cast<double>(g.dense.capacity) /
                  (1024.0 * 1024.0 * 1024.0));
     return true;
   }
-  size_t bytes = 0;
-  int tensors = 0;
+  size_t bytes = 0, bytes1 = 0;
+  int tensors = 0, tensors1 = 0;
   for (const auto &[name, q] : g.engine->resident_layers) {
     if (!q.host_ptr || !graph_dense_weight_name(name) || weight_outside_range(g, name))
       continue;
     constexpr size_t kTensorSlack = 4096;
-    if (bytes > SIZE_MAX - q.meta.size_bytes - kTensorSlack)
+    const int layer = name.rfind("blk.", 0) == 0 ? std::atoi(name.c_str() + 4) : -1;
+    const bool on1 = g.gpu1 && layer >= 0 && gpu1_layer_block_covers(g, layer);
+    size_t &acc = on1 ? bytes1 : bytes;
+    if (acc > SIZE_MAX - q.meta.size_bytes - kTensorSlack)
       return false;
-    bytes += q.meta.size_bytes + kTensorSlack;
-    ++tensors;
+    acc += q.meta.size_bytes + kTensorSlack;
+    if (on1) ++tensors1; else ++tensors;
   }
   if (bytes == 0)
     return false;
@@ -223,8 +294,35 @@ bool init_device_dense_arena(FullGraph &g) {
            static_cast<double>(g.dense.capacity) /
                (1024.0 * 1024.0 * 1024.0),
            tensors);
+  // Dense weights of the GPU-1 whole-layer block get their own arena on the
+  // second device so those layers' attention/norm/router nodes never need a
+  // per-node handoff.
+  if (bytes1 > 0 && g.gpu1) {
+    const size_t capacity1 = bytes1 + kArenaSlack;
+    const ggml_backend_buffer_type_t buft1 =
+        ggml_backend_get_default_buffer_type(g.gpu1);
+    g.dense1.buffer = ggml_backend_buft_alloc_buffer(buft1, capacity1);
+    if (!g.dense1.buffer) {
+      LOG_WARN("[GGML-QWEN-FULL] GPU-1 dense arena declined: %.2f GiB\n",
+               static_cast<double>(capacity1) / (1024.0 * 1024.0 * 1024.0));
+      return false;
+    }
+    ggml_backend_buffer_set_usage(g.dense1.buffer,
+                                  GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    g.dense1.base = ggml_backend_buffer_get_base(g.dense1.buffer);
+    g.dense1.capacity = ggml_backend_buffer_get_size(g.dense1.buffer);
+    g.dense1.used = 0;
+    g.dense1.tensors = 0;
+    LOG_INFO("[GGML-QWEN-FULL] GPU-1 dense device arena=%.2f GiB for %d graph "
+             "weight tensors\n",
+             static_cast<double>(g.dense1.capacity) /
+                 (1024.0 * 1024.0 * 1024.0),
+             tensors1);
+  }
   return true;
 }
+
+bool gpu1_layer_block_covers(const FullGraph &g, int layer);
 
 bool init_device_state_arena(FullGraph &g) {
   g.prefill_device_state_inputs =
@@ -241,25 +339,36 @@ bool init_device_state_arena(FullGraph &g) {
     bytes += n + kSlack;
     return true;
   };
+  size_t bytes1 = 0;   // the same accounting for the GPU-1 block
+  auto add1 = [&](size_t n) {
+    constexpr size_t kSlack = 4096;
+    if (n > SIZE_MAX - kSlack || bytes1 > SIZE_MAX - n - kSlack)
+      return false;
+    bytes1 += n + kSlack;
+    return true;
+  };
   for (int l = g.layer_lo; l < g.range_end(); ++l) {   // a cluster range node holds state for its own layers only
     if (!qwen4exp_is_gdn_layer(c, l) && g.decode_mode) {
       // Decode KV planes (F16 by default; see qwen4exp_decode_kv_type()).
       const size_t kv = static_cast<size_t>(g.kv_capacity) * g.Hkv * g.hd *
                         ggml_type_size(qwen4exp_decode_kv_type());
-      if (!add(kv) || !add(kv))
+      const bool blk = gpu1_layer_block_covers(g, l);
+      if (!(blk ? (add1(kv) && add1(kv)) : (add(kv) && add(kv))))
         return false;
     } else if (qwen4exp_is_gdn_layer(c, l)) {
       const size_t state = static_cast<size_t>(g.gdn_hd) * g.gdn_hd *
                            g.Hv_gdn * sizeof(float);
       const size_t hist = static_cast<size_t>(g.d_conv - 1) * g.conv_dim *
                           sizeof(float);
-      if (!add(state) || !add(hist))
+      const bool blk = gpu1_layer_block_covers(g, l);
+      if (!(blk ? (add1(state) && add1(hist)) : (add(state) && add(hist))))
         return false;
     }
     if (g.decode_mode && qwen4exp_is_ple_layer(c, l)) {
       const size_t ple_hist = static_cast<size_t>(c.ple_conv_kernel - 1) *
                               c.ple_ngram_size * g.D * g.HC * sizeof(float);
-      if (!add(ple_hist))
+      const bool blk = gpu1_layer_block_covers(g, l);
+      if (!(blk ? add1(ple_hist) : add(ple_hist)))
         return false;
     }
   }
@@ -286,6 +395,23 @@ bool init_device_state_arena(FullGraph &g) {
            static_cast<double>(g.state.capacity) /
                (1024.0 * 1024.0 * 1024.0),
            g.kv_capacity);
+  // State of the GPU-1 whole-layer block: its own arena on device 1, so those
+  // layers never read or write state across the link.
+  if (bytes1 > 0 && g.gpu1 && g.decode_mode) {
+    const auto buft1 = ggml_backend_get_default_buffer_type(g.gpu1);
+    g.state1.buffer = ggml_backend_buft_alloc_buffer(buft1, bytes1 + kArenaSlack);
+    if (!g.state1.buffer) {
+      LOG_WARN("[GGML-QWEN-FULL-DECODE] GPU-1 state arena declined: %.2f GiB\n",
+               static_cast<double>(bytes1 + kArenaSlack) / (1024.0 * 1024.0 * 1024.0));
+      return false;
+    }
+    ggml_backend_buffer_set_usage(g.state1.buffer, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+    g.state1.base = ggml_backend_buffer_get_base(g.state1.buffer);
+    g.state1.capacity = ggml_backend_buffer_get_size(g.state1.buffer);
+    g.state1.used = 0;
+    LOG_INFO("[GGML-QWEN-FULL-DECODE] GPU-1 state arena=%.2f GiB\n",
+                  static_cast<double>(g.state1.capacity) / (1024.0 * 1024.0 * 1024.0));
+  }
   if (g.prefill_device_state_inputs)
     LOG_INFO("[GGML-QWEN-FULL] immutable zero GDN inputs on CUDA: "
              "no per-prompt host clearing or H2D state upload\n");
@@ -294,7 +420,15 @@ bool init_device_state_arena(FullGraph &g) {
 
 ggml_tensor *new_device_state_tensor(FullGraph &g, ggml_type type,
                                      const std::vector<int64_t> &shape,
-                                     const char *name) {
+                                     const char *name, int layer) {
+  // A layer of the GPU-1 whole-layer block takes its state from the device-1
+  // arena; every other layer keeps the existing device-0 arena untouched.
+  DeviceArena *arena = &g.state;
+  std::vector<void *> *addrs = &g.state_addrs;
+  if (layer >= 0 && g.state1.buffer && gpu1_layer_block_covers(g, layer)) {
+    arena = &g.state1;
+    addrs = &g.state1_addrs;
+  }
   ggml_tensor *t = new_tensor(g.ctx, type, shape);
   if (!t)
     return nullptr;
@@ -318,20 +452,22 @@ ggml_tensor *new_device_state_tensor(FullGraph &g, ggml_type type,
             GGML_STATUS_SUCCESS)
           return nullptr;
         g.state_handoff_tensors.insert(t);
+        g.state_slots.emplace_back(buffer, addr);
         ggml_set_name(t, name);
         return t;
       }
       // Null source entries are intentionally allocated in this graph's
       // private state arena (currently only expanded decode KV tensors).
     } else {
-      if (!src.state.buffer ||
-          g.state_replay_cursor >= src.state_addrs.size())
+      if (g.state_replay_cursor >= src.state_slots.size())
         return nullptr;
-      void *addr = src.state_addrs[g.state_replay_cursor++];
-      if (ggml_backend_tensor_alloc(src.state.buffer, t, addr) !=
-          GGML_STATUS_SUCCESS)
+      const auto slot = src.state_slots[g.state_replay_cursor++];
+      if (!slot.first || !slot.second ||
+          ggml_backend_tensor_alloc(slot.first, t, slot.second) !=
+              GGML_STATUS_SUCCESS)
         return nullptr;
       g.state_handoff_tensors.insert(t);
+      g.state_slots.push_back(slot);
       ggml_set_name(t, name);
       return t;
     }
@@ -339,24 +475,25 @@ ggml_tensor *new_device_state_tensor(FullGraph &g, ggml_type type,
   if (!g.state.buffer)
     return nullptr;
   const ggml_backend_buffer_type_t buft =
-      ggml_backend_buffer_get_type(g.state.buffer);
+      ggml_backend_buffer_get_type(arena->buffer);
   const size_t alloc_size = ggml_backend_buft_get_alloc_size(buft, t);
   const size_t alignment =
       std::max<size_t>(256, ggml_backend_buft_get_alignment(buft));
   const size_t aligned =
-      (g.state.used + alignment - 1) & ~(alignment - 1);
-  if (aligned > g.state.capacity ||
-      alloc_size > g.state.capacity - aligned)
+      (arena->used + alignment - 1) & ~(alignment - 1);
+  if (aligned > arena->capacity ||
+      alloc_size > arena->capacity - aligned)
     return nullptr;
-  void *addr = static_cast<uint8_t *>(g.state.base) + aligned;
-  if (ggml_backend_tensor_alloc(g.state.buffer, t, addr) !=
+  void *addr = static_cast<uint8_t *>(arena->base) + aligned;
+  if (ggml_backend_tensor_alloc(arena->buffer, t, addr) !=
       GGML_STATUS_SUCCESS)
     return nullptr;
-  g.state.used = aligned + alloc_size;
+  arena->used = aligned + alloc_size;
+  g.state_slots.emplace_back(arena->buffer, addr);
   // Record for a potential Phase 2 sibling built right after this one
   // (harmless no-op cost otherwise -- one pointer per call, freed with
   // the rest of this instance).
-  g.state_addrs.push_back(addr);
+  addrs->push_back(addr);
   ggml_set_name(t, name);
   return t;
 }
@@ -369,6 +506,28 @@ ggml_tensor *new_device_state_tensor(FullGraph &g, ggml_type type,
 // plan_expert_vram_split()'s eligibility filter can't drift from
 // graph_expert_projection_resident()'s own notion of which layers are
 // covered.
+// True when `layer` belongs to the trailing block whose experts - and, once
+// whole-layer placement is on, whose whole layer - runs on GPU 1.
+bool gpu1_layer_block_covers(const FullGraph &g, int layer) {
+  // Whole-layer GPU 1 placement is a decode strategy.  Prefill keeps today's
+  // path (op-offload / DDR experts) so its large workspace is unaffected.
+  if (!g.decode_mode)
+    return false;
+  const int n_layers = g.engine->model_file.architecture_config.n_layers;
+  if (g.gpu1_expert_layers > 0)
+    return layer >= n_layers - g.gpu1_expert_layers;
+  // Before the second GPU is bound (planning and arena sizing run first), the
+  // requested block is still readable from the config.  Arena callers also
+  // require g.gpu1, so a request that cannot be honoured falls back to one GPU.
+  if (!qwen4exp_gpu1_block_requested())
+    return false;
+  const long block = std::strtol(
+      zeromoe::graphsettings::active_settings().tun.gpu1_layers.value.c_str(),
+      nullptr, 10);
+  const int n = static_cast<int>(std::min<long>(block, n_layers));
+  return layer >= n_layers - n;
+}
+
 bool device_expert_block_covers(const FullGraph &g, int layer) {
   if (g.device_expert_layers <= 0)
     return false;
@@ -379,7 +538,7 @@ bool device_expert_block_covers(const FullGraph &g, int layer) {
 }
 
 bool gpu1_block_covers(const FullGraph &g, int layer) {
-  if (g.gpu1_expert_layers <= 0 || !g.gpu1)
+  if (!g.decode_mode || g.gpu1_expert_layers <= 0 || !g.gpu1)
     return false;
   const int n_layers = g.engine->model_file.architecture_config.n_layers;
   return layer >= n_layers - g.gpu1_expert_layers && layer < n_layers;
@@ -436,9 +595,13 @@ bool init_device_expert_arena(FullGraph &g) {
   qwen4exp_bind_second_gpu(g);
   if (g.gpu1_expert_layers > 0 && g.gpu1) {
     const int n_layers = g.engine->model_file.architecture_config.n_layers;
-    if (g.device_expert_layers <= 0 || g.device_expert_trailing ||
-        g.device_expert_layers + g.gpu1_expert_layers > n_layers) {
-      LOG_ERROR("[GGML-QWEN-FULL] gpu1_layers=%d needs a leading device_expert_layers block on GPU 0 that does not overlap it "
+    // A GPU-1 whole-layer block does not need a GPU-0 device-expert block; it
+    // only needs its layers not to be claimed by a leading GPU-0 block.
+    const bool overlaps = g.device_expert_layers > 0 &&
+                          !g.device_expert_trailing &&
+                          g.device_expert_layers + g.gpu1_expert_layers > n_layers;
+    if (overlaps) {
+      LOG_ERROR("[GGML-QWEN-FULL] gpu1_layers=%d overlaps the leading device_expert_layers block on GPU 0 "
                 "(device_expert_layers=%d trailing=%d, n_layers=%d)\n",
                 g.gpu1_expert_layers, g.device_expert_layers, g.device_expert_trailing ? 1 : 0, n_layers);
       return false;
@@ -449,7 +612,7 @@ bool init_device_expert_arena(FullGraph &g) {
       g.decode_mode && g.engine && g.engine->qwen4exp_gpu_stage_enabled &&
       !g.engine->qwen4exp_gpu_stage_layers.empty();
   if (g.device_expert_layers <= 0 && !split_active &&
-      !gpu_stage_active)
+      !gpu_stage_active && !(g.decode_mode && g.gpu1_expert_layers > 0))
     return true;
   const ggml_backend_buffer_type_t buft =
       ggml_backend_get_default_buffer_type(g.cuda);
