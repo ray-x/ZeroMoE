@@ -174,6 +174,15 @@ that arm's spread, so the split alone is not a reliable win; whole-layer is.
 arms (one 3090 vs whole-layer: top-1 8/8, min cosine 0.99920). Partial blocks
 are worse: 6 layers 33.55, 4 layers 31.64 at 32 tokens.
 
+End-to-end at this 128-token length the 2-GPU arm is *slower*, because the
+per-request setup dominates: decode setup 3.96 s vs 1.70 s on one 3090 (+2.26 s,
+the 12.29 GiB expert1 + 0.83 GiB dense1 upload), so `decode_wall_tok_s` is
+17.52/17.33 vs 23.41/24.62. Excluding setup, the decode steps themselves are
+faster: (wall - setup) = 38.2/37.4 vs 33.9/36.6 tok/s. Break-even is roughly
+700-3,900 generated tokens depending on the one-3090 run, so the steady win is
+real but the short-run wall is not. Do not quote the bench `decode_tok_s` as
+end-to-end throughput.
+
 TTFT cost, accepted for now: 9.58 s vs 6.87 s on one 3090 (+2.7 s) and 8.4 s on
 the split. Cause: the whole-layer config builds fresh `dense1` (0.83 GiB) and
 `expert1` (12.29 GiB) per prompt because prefill-to-decode arena borrowing is
