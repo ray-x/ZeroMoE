@@ -86,7 +86,7 @@ bit-preserving contiguous copies before SiTU. This must be checked against
 the reference with same-input boundary traces before accepting parity.
 
 The pinned GGML CUDA backend rejects per-head FlashAttention masks. Patch
-`0022-ggml-cuda-per-head-attention-mask.patch` adapts the corresponding
+`0029-ggml-cuda-per-head-attention-mask.patch` adapts the corresponding
 upstream Inkling change at `5c008e00085f4d3e394f9a1be649284999de1326`;
 `inkling2_fattn_test` passes on the RTX 3090 for shared, two-head and
 per-head masks at one, 16 and 1024 query tokens against scalar attention.
@@ -355,9 +355,9 @@ Measured (same session, 1024-token batches, best of 3):
 Before the window: 1200/1249, 1057/1074, 826/967, 567/861, i.e.
 0.96/0.98/0.85/0.66. An 8192-token prefill dropped from 14.5 s to 9.9 s.
 
-### Fused relative-bias mask (patch 0026)
+### Fused relative-bias mask (patch 0033)
 
-`ggml_inkling_rel_mask` (a CUDA op added by `patches/ggml/0026-...`) replaces
+`ggml_inkling_rel_mask` (a CUDA op added by `patches/ggml/0033-...`) replaces
 four passes per virtual slot: sink subtraction, the batch-contiguous
 `cont(permute)` copy, the `get_rows` gather over the projected table, and the
 causal-mask add plus F16 cast. One thread computes one
@@ -373,7 +373,7 @@ Validated bitwise against the teacher at 512, 2048, 3072 and 4096-token prompts,
 including their decode frames. Measured against llama.cpp in the same session
 (1024-token batches both sides, best of 3):
 
-| Prompt | ZeroMoE tok/s | llama.cpp tok/s | ratio | before 0026 |
+| Prompt | ZeroMoE tok/s | llama.cpp tok/s | ratio | before 0033 |
 |---|---|---|---|---|
 | 64 | 752 | 657 | 1.14 | 711 |
 | 512 | 1576 | 1259 | 1.25 | 1290 |
@@ -384,7 +384,7 @@ including their decode frames. Measured against llama.cpp in the same session
 
 An 8192-token prefill takes 5.3 s instead of 9.9 s. Steady decode also gained
 (mask build per slot per token): 60.69 and 61.09 tok/s against 58.69 (ratios
-1.034 and 1.041), where the pre-0026 build measured 59.3.
+1.034 and 1.041), where the pre-0033 build measured 59.3.
 
 The op is part of the recorded patch manifest, so builds without it report a
 different `patch_manifest_sha256`; the `zeromoe` executable's own hash does not
