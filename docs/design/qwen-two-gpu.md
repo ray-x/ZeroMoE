@@ -1,6 +1,6 @@
 # Multi-GPU support for every full-graph model (first: Qwen 3.8 Flash)
 
-Status: scoping (2026-11-07). Branch `qwen-two-gpu`, off master `bc8a0b4`.
+Status: scoping (2026-11-07), off master `bc8a0b4`; the in-process two-GPU decode path landed 2026-11-29 (whole-layer trailing block, section at the end), together with the IQ3_XXS MTP config.
 
 Requirement (owner, 2026-11-07): **all models support multiple GPUs.** Qwen is the only full-graph family without it
 (audit below) and the one the cluster work compares against. The rest of this note is written for Qwen and generalises in the audit below.

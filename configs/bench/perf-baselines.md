@@ -150,7 +150,34 @@ runs were not re-measured with the module (its RTX 2080 Ti needs to be left out 
 A rise in 3090 tensor-core throughput with F32 accumulation moved ZeroMoE's prefill by +2-3% and decode by nothing outside the noise; the
 workloads are bound by memory bandwidth, the CPU expert lane and integer (quantized) kernels, not by FP16/BF16/TF32 tensor math with F32 accumulation.
 
-## Qwen 3.8 Flash UD-IQ3_XXS, RTX 3090 + RTX 5060 Ti, mid.txt 743-token prompt, MTP n=1 (2026-11-29) -- two-GPU whole-layer decode
+## Qwen 3.8 Flash UD-IQ3_XXS, RTX 3090 + RTX 5060 Ti, mid.txt, MTP n=1 (2026-11-29) -- CURRENT BASELINE: two-GPU whole-layer decode
+Config `configs/bench/qwen38-flash-iq3xxs-two-gpu-wholelayer.toml`
+(`graph_gpu1_layers = "12"`, `graph_gpu1_hot_gib = 0`): decode runs layers
+36-47 wholly on the 5060 Ti, one handoff in and out. mid.txt 743-token prompt,
+128 generated tokens, 2 reps, interleaved, same binary. `decode_tok_s` is the
+steady loop-step rate; `steady` is `[MOE-GRAPH-GATE]` runs/ms.
+
+| metric | 1x 3090 | 2x GPU whole-layer |
+|---|---:|---:|
+| steady graph decode | 24.74 / 27.43 | **28.56-29.38** |
+| bench decode_tok_s | 39.24 / 42.66 | **45.12-45.70** |
+| p50 / p95 step ms | 34.1/58.8, 31.5/55.3 | 31.2-31.7 / 47.9-51.7 |
+| decode setup | 1.70 s | 3.96 s |
+| **decode wall tok/s (128 tok)** | **23.41 / 24.62** | **17.52 / 17.33** |
+| decode only (wall - setup) | 33.9 / 36.6 | 38.2 / 37.4 |
+| TTFT | 6.87 s | 9.58 s |
+
+The steady win is real (+4-19%, stable 2-GPU arm vs a 24.7-27.4 one-3090
+spread); the end-to-end 128-token wall is worse because of the +2.26 s
+per-prompt `expert1`+`dense1` upload. Break-even ~700-3,900 generated tokens.
+Gates: `--full-fit` PASS, step-0 logits bit-identical to one 3090, top-1 8/8,
+MTP output text identical at 32 tokens. `n_max=1` beats `n_max=2`
+(46.05/45.78 vs 42.22/43.29; acceptance 85.3% vs 65.1%).
+
+The measurement history behind this row (ml36 split control, per-arm p95,
+setup/wall breakdown, the retention attempt) is kept below.
+
+## Qwen 3.8 Flash UD-IQ3_XXS, RTX 3090 + RTX 5060 Ti, mid.txt 743-token prompt, MTP n=1 (2026-11-29) -- history (measurements behind the current baseline)
 Different artefact and workload from the Q2_0/16K baseline below; do not mix
 the rows. Config `configs/bench/qwen38-flash-iq3xxs-two-gpu-wholelayer.toml`
 (the last 12 layers, 36-47, run entirely on GPU 1) vs

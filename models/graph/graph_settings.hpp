@@ -726,7 +726,7 @@ inline const char *meaning(const std::string &name) {
       {"full_graph_usage_file", "GLM full-graph usage file path (empty uses family default)."},
       {"offload_evict", "Offload eviction advice: dontneed (default) or free."},
       {"cuda_schedule", "CUDA schedule mode: auto, blocking, or spin."},
-      {"gpu1_layers", "GLM GPU1 expert layer range 'a-b' (empty disables). Qwen: a decimal count N, the last N layers' routed experts go to the second GPU (needs a leading graph_device_expert_layers block)."},
+      {"gpu1_layers", "GLM GPU1 expert layer range 'a-b' (empty disables). Qwen: a decimal count N; in decode the last N layers run wholly on the second GPU (dense weights, state and all experts, one handoff in and out). Qwen per-expert split is graph_gpu1_hot_gib + graph_gpu1_min_layer instead."},
       {"alloc_floor_mib", "Graph allocator admission floor in MiB (0 keeps the family default: 1024 for Qwen, 2048 for GLM)."},
       {"storage_timeout_ms", "Qwen storage-wait timeout in milliseconds for the staged graph path (0..30000)."},
       {"ring_spin_us", "Qwen CPU offload ring spin budget in microseconds (0 disables spinning)."},
