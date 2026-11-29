@@ -88,6 +88,242 @@ tokens 21-99 `FULL-DECODE-TIME`. Box load 12-14 from other jobs during the runs 
 | Q2_K x Q8_K CPU dot, stock AVX2 vs 512-bit (`bench/q2k_dot_bench.cpp`) | 8.3 vs 8.2 GB/s (1 thread), 30.0 vs 29.9 (6), 37.5 vs 38.1 (10); bit-exact | 2026-10-29 | no gain from a wider kernel; DRAM read limit on this box is ~60 GB/s (6-12 threads), the dot reaches ~63% of it |
 | decode, 3090 only, pool 80 | 190 ms = 5.3 tok/s (5.8 with assist) | 2026-10-29 | ~2 SSD misses/token |
 
+## gpu_unlock version (2026-11-27): Qwen 3.8 and DeepSeek-V4.1 re-measured with the GPU unlock -- differences within noise
+**Version label: `gpu_unlock 2.0.0`** (DKMS kernel module, "Ampere pre-driver hardware unlock", kernel command line `gpu_unlock.targets=all`), NVIDIA open driver
+`620.70.06` (unchanged string), kernel `6.18.60-2-cachyos-lts`. The unlock is documented as up to 2x FP16/BF16/TF32 tensor throughput, +25-55% LLM prefill. Rows
+labelled "pre-gpu_unlock" are the 2026-11-26 baselines below (stock GPUs); this section is the gpu_unlock version. Measured in two states: after the first reboot
+(~10:10 AEDT; the module was not yet effective, `tools/gpu_bench.cu` read stock) and after the second reboot (module effective on the 3090s, see below). Same binaries (master `095b1c4`, provenance clean), configs, prompts and
+commands as the 2026-11-26 sections; host A `performance` governor, host B `powersave` as before. Raw logs: `build_mtp_results/2026-11-27-after-unlock/`
+(host A), `~/qwen-after-unlock-2026-11-27/` (host B), not tracked.
+
+| workload | pre-gpu_unlock (2026-11-26) | first reboot, module not effective (2026-11-27) |
+|---|---|---|
+| Qwen 3.8, host A, plain 64 tok | 58.63, 59.87 | 60.35, 61.19 tok/s |
+| Qwen 3.8, host A, MTP 64 tok | 65.93 | 65.51 |
+| Qwen 3.8, host A, MTP 400, reference text | 75.0-77.9 | 76.51 (75.83-76.76) |
+| Qwen 3.8, host A, 16K prefill | 2,047 / 2,016 | 2,060 / 2,045 / 2,020 tok/s |
+| Qwen 3.8, host B, plain 64 tok | 58.88 | 61.90 |
+| Qwen 3.8, host B, MTP 64 tok | 79.03 | 74.78 |
+| Qwen 3.8, host B, MTP 400, reference text | 83.01 | **82.99** |
+| Qwen 3.8, host B, 16K prefill | 2,026 / 1,989 | 2,044 / 2,001 tok/s |
+| DeepSeek-V4.1 single host A, decode (959-token prompt, 64 forced tokens) | 31.76, 31.73 | 32.08 (30.35-32.09); 32.13 earlier the same day before the reboot |
+| DeepSeek-V4.1 single host A, prefill | - | 98.0 tok/s (97.75 before the reboot) |
+| DeepSeek-V4.1 two-host DSpark pipe, 512 tokens | 39.79, 41.23 | 40.41 (40.40 and 42.08 before the reboot) |
+
+Free-running MTP numbers (host A 74.5 -> 77.5, host B 79.2 -> 90.6 at 400 tokens) follow the generated text and are not comparable; use the
+reference-text rows. Plain and MTP-64 moves of +-5% are inside the rep-to-rep ranges. Tokens of the DeepSeek single-host gate are identical.
+
+`tools/gpu_bench.cu` (FP32 FMA/add/mul, cuBLAS tensor GEMMs, copy bandwidth; `nvcc -O2 -o gpu_bench tools/gpu_bench.cu -lcublas`), after the reboot:
+
+| GPU | FP32 FMA TFLOPS | tensor F16, F32 acc | tensor BF16, F32 acc | tensor F16, F16 acc | TF32 | INT8 Tops | copy GB/s |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| RTX 3090 (host A) | 33.4 | 78.0 | 78.2 | 126.5 | 39.9 | 62.9 | 843 |
+| RTX 3090 (host B) | 33.3 | 78.4 | 78.2 | 128.4 | 40.1 | 63.5 | 843 |
+| RTX 5060 Ti (host A) | 23.6 | 50.7 | 50.7 | 100.2 | 25.0 | 194.9 | 382 |
+| RTX 2080 Ti (host B) | 11.1 | 63.5 | 8.6 (no BF16 tensor path) | 110.5 | 15.9 | 45.2 | 485 |
+
+The F32-accumulate tensor rate is still 0.5-0.6x the F16-accumulate rate on every card, the GeForce stock ratio; an active 2x unlock would show them
+equal. No before-the-reboot run of this tool exists, so this is compared with the stock ratio, not with a measured earlier value.
+
+### gpu_unlock 2.0.0 effective (second reboot, `gpu_unlock.targets=all`), host A only
+After the bootloader change `tools/gpu_bench.cu` shows the unlock on both 3090s: tensor F16 with F32 accumulate 78 -> 120.7 (host A) / 118.7 (host B) TFLOPS,
+BF16 78 -> 122.4 / 124.3, TF32 40 -> 71.4 / 71.1; F16 accumulate (126-128), INT8 (63-65) and copy bandwidth (843) unchanged; FP32 FMA 33.4 -> 29.4 TFLOPS (-12%, both
+cards, cause not investigated); the RTX 5060 Ti is unchanged (not an Ampere card, 51.0 F32-accumulate). Host B's RTX 2080 Ti did not come up on this boot: with
+`targets=all` the Ampere-only module also claimed the Turing card's registers (`NVRM: request_mem_region failed for 16M @ 0xfa000000`, probe error -1); `targets=0000:17:00.0`
+(the 3090) is the fix. So host B and the two-host runs are not re-measured in this state. Host A, master `095b1c4`, same commands:
+
+| workload (host A, 3090) | pre-gpu_unlock (2026-11-26) | first reboot, module not effective | **gpu_unlock 2.0.0 effective** |
+|---|---|---|---|
+| Qwen 3.8 plain 64 tok, decode | 58.63, 59.87 | 60.35, 61.19 | 61.40 |
+| Qwen 3.8 MTP 64 tok, decode | 65.93 | 65.51 | 65.89 |
+| Qwen 3.8 MTP 400, reference text, decode | 75.0-77.9 | 76.51 | 77.23 |
+| Qwen 3.8 16K prefill | 2,047 / 2,016 | 2,060 / 2,045 / 2,020 | 2,118 / 2,078 / 2,074 |
+| DeepSeek-V4.1 single host, decode | 31.76, 31.73 | 32.08 | 32.19 (tokens identical) |
+| DeepSeek-V4.1 single host, prefill | - | 98.0 | 98.9 |
+
+Note on the ggml used: these 2026-11-27 host A runs linked the 2026-11-14 prebuilt ggml (`build_master_ggml`), which lacks patch 0021 (MMQ rework); host B's
+prebuilt has it. Host A was not re-measured on a ggml with the full series (only the DeepSeek two-host DSpark token stream was: it then matches the 2026-11-26
+recording exactly, see `docs/build-ggml.md`).
+
+**Verdict: the differences are within noise** (prefill +2-3%, decode flat; rep-to-rep ranges are 5-15%), so no further gpu_unlock tests were run. Host B and the two-host
+runs were not re-measured with the module (its RTX 2080 Ti needs to be left out of `targets`, see above); their 2026-11-26 numbers remain the reference.
+A rise in 3090 tensor-core throughput with F32 accumulation moved ZeroMoE's prefill by +2-3% and decode by nothing outside the noise; the
+workloads are bound by memory bandwidth, the CPU expert lane and integer (quantized) kernels, not by FP16/BF16/TF32 tensor math with F32 accumulation.
+
+## Qwen 3.8 Flash UD-IQ3_XXS, RTX 3090 + RTX 5060 Ti, mid.txt, MTP n=1 (2026-11-29) -- CURRENT BASELINE: two-GPU whole-layer decode
+Config `configs/bench/qwen38-flash-iq3xxs-two-gpu-wholelayer.toml`
+(`graph_gpu1_layers = "12"`, `graph_gpu1_hot_gib = 0`): decode runs layers
+36-47 wholly on the 5060 Ti, one handoff in and out. mid.txt 743-token prompt,
+128 generated tokens, 2 reps, interleaved, same binary. `decode_tok_s` is the
+steady loop-step rate; `steady` is `[MOE-GRAPH-GATE]` runs/ms.
+
+| metric | 1x 3090 | 2x GPU whole-layer |
+|---|---:|---:|
+| steady graph decode | 24.74 / 27.43 | **28.56-29.38** |
+| bench decode_tok_s | 39.24 / 42.66 | **45.12-45.70** |
+| p50 / p95 step ms | 34.1/58.8, 31.5/55.3 | 31.2-31.7 / 47.9-51.7 |
+| decode setup | 1.70 s | 3.96 s |
+| **decode wall tok/s (128 tok)** | **23.41 / 24.62** | **17.52 / 17.33** |
+| decode only (wall - setup) | 33.9 / 36.6 | 38.2 / 37.4 |
+| TTFT | 6.87 s | 9.58 s |
+
+The steady win is real (+4-19%, stable 2-GPU arm vs a 24.7-27.4 one-3090
+spread); the end-to-end 128-token wall is worse because of the +2.26 s
+per-prompt `expert1`+`dense1` upload. Break-even ~700-3,900 generated tokens.
+Gates: `--full-fit` PASS, step-0 logits bit-identical to one 3090, top-1 8/8,
+MTP output text identical at 32 tokens. `n_max=1` beats `n_max=2`
+(46.05/45.78 vs 42.22/43.29; acceptance 85.3% vs 65.1%).
+
+The measurement history behind this row (ml36 split control, per-arm p95,
+setup/wall breakdown, the retention attempt) is kept below.
+
+## Qwen 3.8 Flash UD-IQ3_XXS, RTX 3090 + RTX 5060 Ti, mid.txt 743-token prompt, MTP n=1 (2026-11-29) -- history (measurements behind the current baseline)
+Different artefact and workload from the Q2_0/16K baseline below; do not mix
+the rows. Config `configs/bench/qwen38-flash-iq3xxs-two-gpu-wholelayer.toml`
+(the last 12 layers, 36-47, run entirely on GPU 1) vs
+`qwen38-flash-iq3xxs-two-gpu-mtp.toml` (ml36 per-expert split). Same binary,
+same prompt, 128 generated tokens, 2 reps, interleaved. `decode_tok_s` is the
+bench's steady loop-step rate (steps >= 3); with MTP n=1 a step emits ~1-1.8
+tokens, so it is not generated-tokens/s. Steady graph decode is
+`[MOE-GRAPH-GATE] graph_runs*1000/graph_run_ms`.
+
+| arm (interleaved) | steady graph decode | bench decode_tok_s | p95 ms | TTFT ms |
+|---|---:|---:|---:|---:|
+| 1x 3090, same MTP config | 24.74 / 27.43 | 39.24 / 42.66 | 55-59 | 6,870 |
+| 2x GPU, ml36 per-expert split | 26.65 / 26.73 / 26.24 | 39.61 / 42.44 / 41.83 | 54-58 | 8,400 |
+| 2x GPU, whole-layer 36-47 | **28.56 / 28.63 / 28.79 / 28.80 / 29.08 / 29.38** | **45.12 / 45.29 / 45.36 / 45.41 / 45.60 / 45.70** | 48-53 | 9,580 |
+
+Matched one-3090 vs whole-layer pairs (o3/w8, o4/w9): steady +18.8% and +4.4%,
+bench +16.2% and +6.2%; the 2-GPU arm is stable (28.6-29.4) while one 3090
+ranges 24.7-27.4. The 2-GPU ml36 split's +1.5-3 tok/s over one 3090 is inside
+that arm's spread, so the split alone is not a reliable win; whole-layer is.
+`--full-fit` passes on every arm; step-0 logits are bit-identical on all three
+arms (one 3090 vs whole-layer: top-1 8/8, min cosine 0.99920). Partial blocks
+are worse: 6 layers 33.55, 4 layers 31.64 at 32 tokens.
+
+End-to-end at this 128-token length the 2-GPU arm is *slower*, because the
+per-request setup dominates: decode setup 3.96 s vs 1.70 s on one 3090 (+2.26 s,
+the 12.29 GiB expert1 + 0.83 GiB dense1 upload), so `decode_wall_tok_s` is
+17.52/17.33 vs 23.41/24.62. Excluding setup, the decode steps themselves are
+faster: (wall - setup) = 38.2/37.4 vs 33.9/36.6 tok/s. Break-even is roughly
+700-3,900 generated tokens depending on the one-3090 run, so the steady win is
+real but the short-run wall is not. Do not quote the bench `decode_tok_s` as
+end-to-end throughput.
+
+TTFT cost, accepted for now: 9.58 s vs 6.87 s on one 3090 (+2.7 s) and 8.4 s on
+the split. Cause: the whole-layer config builds fresh `dense1` (0.83 GiB) and
+`expert1` (12.29 GiB) per prompt because prefill-to-decode arena borrowing is
+disabled (the prefill graph has no device-1 arenas). A retention attempt was a
+no-op (the borrow branch was never taken) and its slow readings were a
+neighbouring CUDA build; a correct fix needs GPU1-only retention (keep
+dense1/expert1 across prefill, rebuild GPU0 arenas). Evidence:
+`build_mtp_results/2026-11-29-wholelayer/` (o3/w8/o4/w9 and w1/w2/w6/w7 vs
+c1/c2/c4; c3 and w3/w5 were stalls from a neighbouring CUDA build and are
+excluded).
+
+MTP under whole-layer placement (same interleaved method): `spec_draft_n_max = 1`
+is the right setting -- n=1 measured 46.05 / 45.78 tok/s (steady 28.5-29) vs
+n=2 at 42.22 / 43.29 (steady 20.8), because two drafts drop acceptance from
+85.3% to 65.1% (56 cycles). Output identity: with MTP on, a 32-token REPL run
+produced byte-identical generated text on one 3090 and on whole-layer 2-GPU
+(`build_mtp_results/2026-11-29-wholelayer/ogen.log`, `wgen.log`); the only
+difference in the captured stream was the `[EXPERT-PROMOTION] promoting: N
+layers` log line (48 vs 36). The MTP draft head itself stays on GPU 0 in both
+arms (own 2.1 GB graph, ~267 ms build); only the target verify graph
+(6126 nodes, 1374 CUDA1) gets the block on GPU 1.
+
+## Qwen 3.8 Flash Next, Q2_0-expert artefact, single RTX 3090, 16K prompt, plain and MTP (2026-11-26) -- CURRENT BASELINE (pre-gpu_unlock; gpu_unlock version: section above, within noise)
+Same model, draft, prompt, configs and command as the 2026-11-14 section below; re-baselined after the OS update of
+2026-11-15 and the decode CPU-headroom fix (`7a283ab`, `77dd050`). Investigation: `docs/experiments/qwen38-perf-drift-2026-11-26.md`.
+
+**Environment (host A):** CachyOS (rolling), kernel `6.18.60-2-cachyos-lts` (PREEMPT_DYNAMIC, HZ=1000), NVIDIA open
+driver `620.70.06`, CUDA `13.4.3`, GCC 16.2.1, glibc 2.44. Xeon W-2235 (6 cores / 12 threads, governor `performance`),
+125 GiB DDR, swappiness 10, THP `always`. GPU 0 RTX 3090 24 GiB (PCIe gen3 x16) used alone (`CUDA_VISIBLE_DEVICES=0`);
+GPU 1 RTX 5060 Ti idle. Native code `75;86;120a`.
+**Source:** master `d6f11c7` (provenance PASS `dirty=False`); ggml `8baabd53b` + `patches/ggml` 0001-0021 +
+`patches/ggml-host-node` 0001-0004, built in-tree by CMake. Decode CPU pool 10 workers (logical CPUs - 2, the new default).
+**Configs:** unmodified `configs/bench/qwen38-flash-q2_0exps-{plain,mtp}.toml` (MTP: K requested 14,000, admitted 12,059,
+14.04 GiB resident). **Prompt:** `bench/prompts/long_context/p16k_s1.txt` (15,639 tokens).
+**Command:** `CUDA_VISIBLE_DEVICES=0 scripts/run_capped.sh -- build/zeromoe bench --config <cfg> --bench-prompt <prompt>
+--bench-ngen <64|400> --bench-reps 5 --bench-warmup 1`. `--full-fit` gate PASS. Raw logs:
+`build_mtp_results/2026-11-26-qwen38-mtp-regression/` and `build_mtp_results/2026-11-26-qwen38-mtp-exact/` (not tracked).
+
+| mode | generated | reps | decode tok/s, median (range) | prefill tok/s |
+|---|---|---|---|---|
+| plain | 64 | 2 x 5 | **58.63, 59.87** (54.72-60.89) | 2,047 |
+| MTP, free-running | 64 | 5 | **65.93** (60.29-66.27), 28 cycles, 35 / 55 accepted | 2,016 |
+| MTP, free-running | 400 | 3 | **74.54** (64.06-75.05), 164 cycles, 235 / 326 accepted (72.1%) | - |
+| MTP, reference text `bench/qwen38/reference/p16k_s1-mtp-400.tokens` | 400 | 6 x 3 | **75.0-77.9**, 31.3-32.6 ms/cycle, 164 cycles, 72.1% | - |
+| MTP, free-running, hot set at the Nov 14 size (K = 12,082, `graph_decode_reserve_trim_mib = 900`) | 400 | 2 x 3 | 85.72, 87.42, 145 cycles, 87.6% | - |
+| MTP, same setting | 64 | 5 | 68.76, 29 cycles, 34 / 57 accepted | - |
+
+**Use the reference text for MTP comparisons** (`ZEROMOE_MTP_FOLLOW_FILE=bench/qwen38/reference/p16k_s1-mtp-400.tokens`,
+metric ms per cycle = 400 / tok/s / cycles). Free-running tok/s follows the generated text: the same build gives 74.5 or
+87.4 tok/s at 400 tokens depending on 23 hot experts, at the same 31.6-32.2 ms/cycle.
+
+Per-round breakdown on the reference text (nsys `--cuda-graph-trace=node`, 163 rounds; profiled wall is inflated, use
+proportions; baseline column from handoff `qwen-baseline-2026-11-12.md` §27.23/§27.25, 64-token requests):
+
+| term | 2026-11-26 | 2026-11-13 |
+|---|---:|---:|
+| GPU busy per verify window | 18.2 ms, 3,264 kernels | 18.0 ms, 3,264 kernels |
+| dense mat-vec / window attention / hot experts | 8.69 / 3.51 / 2.92 ms | 8.63 / 3.47 / 2.81 ms |
+| elementwise / hyper-connection + norm / GDN | 1.19 / 1.02 / 0.89 ms | 1.19 / 1.01 / 0.89 ms |
+| CPU lane per round (48 layers): run / wait for GPU | 22.2 / 12.0 ms (251 us per layer) | - / 312 us per layer |
+| cold-expert CPU op per round | 8.82 ms | 10.31 ms |
+| distinct cold experts per layer per round | 3.19 | 3.69 (64 tok), 3.1 (400 tok) |
+| draft (2.61 steps x 1.27 ms) / draft GPU busy | 3.31 / 1.48 ms | 3.12 ms |
+| promotion / commit (incl. promotion) | 1.59 / 1.83 ms | 1.71 / 2.12 ms |
+| routed-expert miss rate | 13.1% | - |
+
+## Qwen 3.8 Flash Next, Q2_0-expert artefact, host B (RTX 3090 alone), 16K prompt, plain and MTP (2026-11-26) -- HOST B BASELINE (pre-gpu_unlock; not re-measured with gpu_unlock)
+Same model, draft, prompt, configs and command as the host A 2026-11-26 section above, measured on the second machine (more cores).
+Thread tuning below; handoff `spec-refactor-2026-11-26.md` section 9.
+
+**Environment (host B):** CachyOS kernel `6.18.60-2-cachyos-lts`, NVIDIA open driver `620.70.06`, CUDA `13.4`, GCC 16.2.1,
+glibc 2.44. Xeon W-2255 (10 cores / 20 threads, **governor `powersave`** -- host A's baseline used `performance`; not yet
+re-measured with `performance`), 125 GiB DDR, swappiness 100, THP `always`. GPU 0 RTX 3090 24 GiB (PCIe x16) used alone
+(`CUDA_VISIBLE_DEVICES=0`); GPU 1 RTX 2080 Ti idle. Native code `75;86;120a`.
+**Source:** master `af9b84d` (provenance PASS `dirty=False`, binary sha256 `b21b1491...`); ggml `8baabd53b` + patches as host A.
+Decode CPU pool 18 workers (logical CPUs - 2, the default), `omp_max_threads = 10`, `expert_fetch_threads = 10`,
+`prefetch_worker_threads = 4` (the config's values). **Configs:** the repo's `qwen38-flash-q2_0exps-{plain,mtp}.toml` with only the
+three paths changed (`/llm/models/qwen38-q2_0exps`, the draft and `draft_vocab.bin` under `/llm/models/`). MTP hot set: K = 12,053
+experts admitted (15.52 GiB expert budget; host A 12,059). **Prompt:** `bench/prompts/long_context/p16k_s1.txt` (15,639 tokens).
+**Command:** `CUDA_VISIBLE_DEVICES=0 scripts/run_capped.sh -- build/zeromoe bench --config <cfg> --bench-prompt <prompt>
+--bench-ngen <64|400> --bench-reps <5|3> --bench-warmup 1`. `check_full_graph_moe_run.py --full-fit` PASS on every run
+(`layered_s1_forwards=0`). Raw logs: `~/qwen-hostb-2026-11-26/` on host B (not tracked).
+
+| mode | generated | reps | decode tok/s, median (range) | prefill tok/s |
+|---|---|---|---|---|
+| plain | 64 | 5 | **58.88** (55.65-59.17) | 2,026 |
+| MTP, free-running | 64 | 5 | **79.03** (62.80-79.21), 26-27 cycles, 36-37 / 51-53 accepted | 1,989 |
+| MTP, free-running | 400 | 3 | **79.19** (66.52-79.45), 170 cycles, 229 / 338 accepted (67.8%) | 1,987 |
+| MTP, reference text `bench/qwen38/reference/p16k_s1-mtp-400.tokens` | 400 | 3 | **83.01** (67.41-83.17), 29.7 ms/cycle, 162 cycles, 73.6% | 2,004 |
+
+Against host A (same text, per cycle): 29.7 ms vs 31.3-32.6 ms, 5-9% faster; plain decode equal (58.9 vs 58.6-59.9); prefill
+equal (~2,000). Free-running tok/s follows the generated text (host A and B accepted different drafts), so compare MTP on the
+reference text. The first measured rep of a fresh process is often 15-20% slower than the next ones (seen at 10-18 decode threads);
+compare on reps 2+.
+
+**Thread tuning on host B** (MTP, reference text, 3 reps, identical 162 cycles / 73.6% in every run, median tok/s and ms per cycle
+on reps 2-3):
+
+| `qwen4exp_decode_cpu_threads` | median | ms/cycle |
+|---|---|---|
+| default (18 = logical - 2) | **83.0** | **29.7** |
+| 10 | 65.6 (unstable) | 33.8 |
+| 12 / 14 / 16 | 80.1 / 82.0 / 81.3 | 30.8 / 30.2 / 30.4 |
+
+| `omp_max_threads` (decode pool default) | prefill tok/s | MTP median tok/s |
+|---|---|---|
+| **10 (config)** | ~2,000 | 83.0 |
+| 14 | ~1,990 | 83.1 |
+| 18 | ~1,990 | 81.6 |
+
+Keep the defaults: decode pool = logical CPUs - 2 (a fixed 10, right for host A's 12 logical CPUs, costs host B about 20%) and
+`omp_max_threads = 10` (= physical cores). Prefill is GPU-bound (flat across thread counts). `expert_fetch_threads` and
+`prefetch_worker_threads` were not swept.
+
 ## Qwen 3.8 Flash Next, Q2_0-expert artefact, single RTX 3090, 16K prompt, plain and MTP (2026-11-14)
 **Model file:** `/data/sdb/qwen38-q2_0exps/qwen38-q2_0exps-0000{1,2,3}-of-00003.gguf` (62.56 GiB): UD-Q2_0 with every routed
 expert requantised to Q2_0 (recipe `docs/models/qwen38-flash-q2_0-expert-requant.md`). MTP draft
@@ -104,6 +340,10 @@ Raw logs: `build_mtp_results/2026-11-14-merge-check/` (not tracked).
 | MTP, free-running | 64 | 5 | **72.99** (71.71-74.26), 25 cycles, 38 accepted | 2,013 |
 | MTP, free-running | 400 | 3 | **81.76** (73.36-81.91), 157 cycles, 242 accepted | 2,013 |
 | MTP, same text as the pre-cleanup binary | 64 | 2 x 3 | 70.22, 67.97 (old binary 69.64, 70.09) | 2,017, 2,019 |
+| 2026-11-26, f1d7d64 / master before the fix (host A, linux 6.18.60 LTS, driver 620.70.06): plain | 64 | 5-6 | 25-42 | 2,032-2,036 |
+| 2026-11-26, master before the fix: MTP | 64 | 6 | 47.66 (17.81-52.86), 27 cycles | 1,996 |
+
+Superseded by the 2026-11-26 section above (the fix rows moved there).
 
 Free-running MTP tok/s moves about +-5% with the generated text; compare configurations on identical text
 (`ZEROMOE_MTP_FOLLOW_DUMP/FILE`, `docs/experiments/qwen38-mtp-decode-experiments.md`). Teacher-forced plain decode is
@@ -863,7 +1103,14 @@ Cleanup note: after Trial 47 the measurement-only code was removed (evict/lock t
 
 Update (2026-10-20): `ZEROMOE_OFFLOAD_RETARGET` is now on by default whenever SSD offload is active; `=0` disables. See `docs/offload-retarget.md`.
 
-## GLM-5.3 UD-IQ2_M two hosts, split 40, NextN pipelined decode (2026-11-26, 6cde67d) -- CURRENT BEST GLM-5.3 DECODE (performance only; not parity-validated)
+## GLM-5.3 UD-IQ2_M two hosts, split 39, NextN pipelined decode (2026-11-27, master af9b84d builds) -- CURRENT BEST GLM-5.3 DECODE (performance only; not parity-validated)
+Same hosts, model, driver and 96 forced tokens as the split-40 section below; split 39 (host A layers 0-38, host B 39-77 + LM head + NextN) with host B's
+DDR pool raised to 87 GiB (`configs/cluster/glm53_split39_{a,b}.toml`, `CFG_BASE=glm53_split39`). 3 runs: **110.99, 110.48, 110.51 ms/token = 9.01 / 9.05 /
+9.05 tok/s**, 87.4% drafts accepted, zero expert disk loads on both hosts (split 40 in the same session: 112.74, 112.58 ms = 8.87 / 8.88; split 41: 113.77 =
+8.79). At the default 84 GiB pool, split 39 spills 20 experts to disk on host B (116.2 ms). Per-host breakdown and the sweep: `docs/models/glm53.md`
+(2026-11-27). Logs: `logs/glm53-cluster/split{39,40,41}-*` in the build tree (not tracked).
+
+## GLM-5.3 UD-IQ2_M two hosts, split 40, NextN pipelined decode (2026-11-26, 6cde67d) -- previous best (split 39 is 1.7% faster)
 Host A RTX 3090 + RTX 5060 Ti (layers 0-39, master), host B RTX 3090 + RTX 2080 Ti (layers 40-77 + LM head + NextN
 block 78), 10 GbE; GLM-5.3-UD-IQ2_M (aligned repack; host B reads `/llm/models/GLM-5.3-UD-IQ2_M`, which has
 `token_embd.weight`). Host B `spec_type = "draft-mtp"`; host A runs its layers for the NextN draft of the next token

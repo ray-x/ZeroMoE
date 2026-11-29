@@ -2,6 +2,8 @@
 // Run: ZEROMOE_TEST_ONLY_DSPARK_CONFIG=1 ZEROMOE_TEST_DSPARK_GGUF=<path> zeromoe_tests
 #include "native_tests.hpp"
 #include "dspark_config.hpp"
+#include "drafter.hpp"
+#include "taps.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -45,3 +47,61 @@ bool test_dspark_config() {
   std::cout << "  -> " << (ok ? "PASSED" : "FAILED (unexpected draft values)") << "\n";
   return ok;
 }
+
+namespace {
+// A drafter that proposes anchor + 1, anchor + 2, ... and counts what it was fed: exercises the interface through the base class.
+class FakeDrafter final : public zeromoe::spec::Drafter {
+ public:
+  int block_size() const override { return 3; }
+  int window() const override { return 8; }
+  int n_embd() const override { return 4; }
+  int n_taps() const override { return static_cast<int>(layers_.size()); }
+  const std::vector<int> &tap_layers() const override { return layers_; }
+  bool inject(const float *taps, int pos, double *ms = nullptr) override {
+    if (ms) *ms = 0.0;
+    last_pos = pos;
+    sum += taps[0];
+    ++injected;
+    return true;
+  }
+  void reset() override { injected = 0; }
+  bool draft(int anchor_token, int, zeromoe::spec::DraftBlock &out) override {
+    out.tokens = {anchor_token + 1, anchor_token + 2, anchor_token + 3};
+    out.confidence = {0.9f, 0.5f, 0.1f};
+    return true;
+  }
+  int injected = 0, last_pos = -1;
+  float sum = 0.f;
+
+ private:
+  std::vector<int> layers_{3, 7};
+};
+}  // namespace
+
+// The speculative-drafter interface and the one tap mechanism (models/spec/drafter.hpp, taps.hpp).
+bool test_spec_taps() {
+  std::cout << "[Test] speculative drafter interface and tap types...\n";
+  zeromoe::spec::TapRequest request;
+  bool ok = !request.active();
+  request.layers = {3, 7};
+  request.window = 8;
+  ok = ok && request.active();
+  zeromoe::spec::Taps taps;
+  ok = ok && taps.decode.empty() && taps.decode_pos == -1 && taps.prefill_rows == 0 && taps.prefill_pos0 == -1;
+
+  FakeDrafter fake;
+  zeromoe::spec::Drafter &drafter = fake;
+  ok = ok && drafter.n_taps() == static_cast<int>(request.layers.size()) && drafter.tap_layers() == request.layers;
+  const float feat[8] = {1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f};
+  double ms = -1.0;
+  ok = ok && drafter.inject(feat, 41, &ms) && ms == 0.0 && fake.last_pos == 41 && fake.injected == 1;
+  zeromoe::spec::DraftBlock block;
+  ok = ok && drafter.draft(100, 42, block) && block.tokens.size() == static_cast<size_t>(drafter.block_size()) &&
+       block.tokens[0] == 101 && block.confidence.size() == block.tokens.size();
+  drafter.keep_warm(1000);  // the default is a no-op
+  drafter.reset();
+  ok = ok && fake.injected == 0;
+  std::cout << "  -> " << (ok ? "PASSED" : "FAILED") << "\n";
+  return ok;
+}
+

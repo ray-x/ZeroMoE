@@ -19,7 +19,7 @@ else
     BUILD_DIR ?= build
 endif
 
-.PHONY: all build test check clean clean-all configure reconfigure test-components test-settings inventory-settings bench-io bench-exl3 bench-exl3-cpu bench-exl3-hc gguf-tool qwen4exp-pointer-spike bench-pointer-spike qwen4exp-staging-spike bench-staging-spike qwen-cpu-offload-graph-sandbox bench-cpu-offload-graph-sandbox
+.PHONY: all build test check clean clean-all configure reconfigure test-components test-settings inventory-settings bench-io gguf-tool qwen4exp-pointer-spike bench-pointer-spike qwen4exp-staging-spike bench-staging-spike qwen-cpu-offload-graph-sandbox bench-cpu-offload-graph-sandbox
 
 all: build
 
@@ -89,18 +89,6 @@ gguf-tool:
 # e.g. make bench-io ARGS="model.gguf ./repacked --reads 5000".
 bench-io:
 	tools/run_gguf_tool.sh io $(ARGS)
-
-bench-exl3: configure
-	cmake --build $(BUILD_DIR) --target exl3_kernel_bench -j$(JOBS)
-	./$(BUILD_DIR)/exl3_kernel_bench $(ARGS)
-
-bench-exl3-cpu: configure
-	cmake --build $(BUILD_DIR) --target exl3_cpu_bench -j$(JOBS)
-	./$(BUILD_DIR)/exl3_cpu_bench $(ARGS)
-
-bench-exl3-hc: configure
-	cmake --build $(BUILD_DIR) --target exl3_hc_bench -j$(JOBS)
-	./$(BUILD_DIR)/exl3_hc_bench $(ARGS)
 
 # Layer-13 Phase-1 pointer-indirection laboratory.  This is deliberately
 # separate from `make test`: it requires CUDA host mapping and reports live

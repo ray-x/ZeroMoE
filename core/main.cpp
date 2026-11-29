@@ -8,13 +8,6 @@
 #include "full_graph_model.hpp"
 #include "option_b_global_hot.hpp"
 #include "engine_config.hpp"
-#include "exl3_cpu.hpp"
-#include "exl3_model_loader.hpp"
-#include "exl3_decode.hpp"
-#if defined(ZEROMOE_EXL3_CUDA)
-#include "exl3_gpu.hpp"
-#endif
-#include "exllamav3_backend.hpp"
 #include "engine_runner.hpp"
 #include "ggml_gdn_proj_backend.hpp"
 #include "ggml_glm5next_graph.hpp"
@@ -64,117 +57,6 @@ public:
   static bool build_model_graph(StreamingEngine &engine, int max_ctx);
 };
 
-static std::expected<void, std::string>
-load_exl3_model_only(const std::string &path) {
-  SafetensorsModelInfo model;
-  const bool parsed = std::filesystem::is_directory(path)
-                          ? SafetensorsAdapter::parse_directory(path, model)
-                          : SafetensorsAdapter::parse_file(path, model);
-  if (!parsed)
-    return std::unexpected("Failed to parse EXL3 safetensors model: " + path);
-  if (!SafetensorsAdapter::is_exl3_model(model))
-    return std::unexpected("No EXL3 trellis tensors found: " + path);
-
-  Exl3Contract contract = SafetensorsAdapter::map_exl3_contract(model);
-  if (!contract.complete)
-    return std::unexpected("EXL3 tensor groups are incomplete or inconsistent");
-
-  std::map<std::string, std::set<std::string>> sampled;
-  std::set<int> shard_indices;
-  int expected_shards = 0;
-  const std::regex shard_pattern(R"(.*-([0-9]+)-of-([0-9]+)\.safetensors$)");
-  for (const auto &entry : model.tensors) {
-    const SafetensorsTensorInfo &info = entry.second;
-    if (info.file_path.empty())
-      return std::unexpected("EXL3 tensor has no backing shard: " + entry.first);
-
-    std::smatch match;
-    const std::string filename =
-        std::filesystem::path(info.file_path).filename().string();
-    if (std::regex_match(filename, match, shard_pattern)) {
-      shard_indices.insert(std::stoi(match[1].str()));
-      expected_shards = std::max(expected_shards, std::stoi(match[2].str()));
-    }
-
-    std::string kind;
-    if (entry.first.ends_with(".trellis"))
-      kind = "trellis";
-    else if (entry.first.ends_with(".suh"))
-      kind = "suh";
-    else if (entry.first.ends_with(".svh"))
-      kind = "svh";
-    else
-      continue;
-    if (!sampled[info.file_path].insert(kind).second)
-      continue;
-
-    std::ifstream shard(info.file_path, std::ios::binary);
-    if (!shard)
-      return std::unexpected("Cannot open EXL3 shard: " + info.file_path);
-    shard.seekg(static_cast<std::streamoff>(info.offset));
-    const size_t bytes =
-        static_cast<size_t>(std::min<std::uint64_t>(info.length, 4096));
-    std::vector<char> buffer(bytes);
-    shard.read(buffer.data(), static_cast<std::streamsize>(bytes));
-    if (shard.gcount() != static_cast<std::streamsize>(bytes))
-      return std::unexpected("Short EXL3 tensor read: " + entry.first);
-  }
-
-  if (expected_shards > 0 &&
-      static_cast<int>(shard_indices.size()) != expected_shards)
-    return std::unexpected("EXL3 shard set is incomplete: " +
-                           std::to_string(shard_indices.size()) + "/" +
-                           std::to_string(expected_shards));
-
-  LOG_STREAM_INFO() << "[EXL3] Model catalog loaded: tensors="
-                    << model.tensors.size() << " linears="
-                    << contract.linears.size() << " layers="
-                    << contract.n_layers << " experts=" << contract.n_experts
-                    << " shards=" << shard_indices.size() << "/"
-                    << expected_shards << "\n";
-  LOG_STREAM_INFO() << "[EXL3] Representative trellis/suh/svh payload reads "
-                       "passed for "
-                    << sampled.size() << " safetensors files.\n";
-
-  const Exl3LinearInfo *smoke_matrix = nullptr;
-  for (const Exl3LinearInfo &linear : contract.linears) {
-    if (!linear.valid || linear.codebook != Exl3Codebook::MUL1)
-      continue;
-    if (!smoke_matrix ||
-        linear.in_features * linear.out_features <
-            smoke_matrix->in_features * smoke_matrix->out_features)
-      smoke_matrix = &linear;
-  }
-  if (!smoke_matrix)
-    return std::unexpected("No dispatchable EXL3 mul1 matrix found");
-
-  std::vector<uint8_t> packed_matrix;
-  std::string matrix_error;
-  if (!load_exl3_mul1_matrix(model, *smoke_matrix, packed_matrix,
-                             matrix_error))
-    return std::unexpected(matrix_error);
-  std::vector<float> input(static_cast<size_t>(smoke_matrix->in_features));
-  std::vector<float> output(static_cast<size_t>(smoke_matrix->out_features));
-  for (size_t index = 0; index < input.size(); ++index)
-    input[index] = std::sin(static_cast<float>(index) * 0.013f);
-  if (!exl3_mul1_matmul_packed(
-          packed_matrix.data(), input.data(), output.data(), 1,
-          static_cast<int>(smoke_matrix->in_features),
-          static_cast<int>(smoke_matrix->out_features)))
-    return std::unexpected("EXL3 dispatch smoke matmul failed: " +
-                           smoke_matrix->key);
-  if (!std::all_of(output.begin(), output.end(),
-                   [](float value) { return std::isfinite(value); }))
-    return std::unexpected("EXL3 dispatch produced non-finite output: " +
-                           smoke_matrix->key);
-  LOG_STREAM_INFO() << "[EXL3] CPU dispatch smoke passed: "
-                    << smoke_matrix->key << " ["
-                    << smoke_matrix->in_features << ","
-                    << smoke_matrix->out_features << "] "
-                    << smoke_matrix->bits_per_weight << " bpw mul1.\n";
-  return {};
-}
-
 // The ggml tree used by the CUDA build is also shared with llama.cpp and emits
 // CUDA-graph reuse diagnostics through GGML_LOG_DEBUG.  At ZeroMoE's
 // normal INFO/WARN/ERROR levels those messages are not useful, but a full
@@ -217,7 +99,6 @@ void print_usage(bool all = false) {
         << "       zeromoe --model <model.gguf> [options]\n\n"
         << "  --config <file>       Load a model recipe (recommended)\n"
         << "  --model <path>        Override the model file/directory\n"
-        << "  --prompt <text>       Run one prompt instead of interactive input\n"
          << "  --log-prompts-dir <path> Log prompt token IDs to this directory\n"
         << "  -c, --ctx-size <tokens>  Context window\n"
         << "  -n, --predict <tokens>   Maximum generated tokens\n"
@@ -331,38 +212,6 @@ void print_usage(bool all = false) {
 }
 
 std::expected<void, std::string> run_engine(const EngineConfig &config) {
-  if (config.exl3_backend == "exllamav3")
-    return std::unexpected("ExLlamaV3 must be launched through the config-mode CLI");
-  if (config.model_format == "exl3") {
-    if (!config.model_load_only) {
-      return run_exl3_decode({
-          .model_path = config.model_path,
-          .metadata_model_path = config.metadata_model_path,
-          .prompt = config.prompt,
-          .context_size = config.context_size,
-          .max_new_tokens = config.max_new_tokens,
-          .threads = config.omp_max_threads > 0 ? config.omp_max_threads : 4,
-          .temperature = config.temperature,
-          .top_p = config.top_p,
-          .raw_prompt = config.raw_prompt,
-          .enable_thinking = config.enable_thinking,
-          .gpu = config.exl3_gpu,
-          .gpu_hc = config.exl3_gpu_hc,
-          .gpu_device = config.exl3_gpu_device,
-          .gpu_cache_gb = config.exl3_gpu_cache_gb,
-          .gpu_expert_layer_begin = config.exl3_gpu_expert_layer_begin,
-          .gpu_expert_split_layer = config.exl3_gpu_expert_split_layer,
-          .gpu_split_device = config.exl3_gpu_split_device,
-          .gpu_split_cache_gb = config.exl3_gpu_split_cache_gb,
-          .cpu_expert_cache_gb = config.exl3_cpu_expert_cache_gb,
-          .cpu_expert_int8_vnni = config.exl3_cpu_expert_int8_vnni});
-    }
-    auto loaded = load_exl3_model_only(config.model_path);
-    if (!loaded)
-      return loaded;
-    return {};
-  }
-
   // Process-wide default OpenMP team size -- MUST run before anything
   // else, since every #pragma omp parallel for without its own
   // num_threads() clause (attention_layer.cpp's dense/attention
@@ -455,7 +304,6 @@ int main(int argc, char *argv[]) {
     zeromoe::bench::plan().enabled = true;
 
   std::string config_path = "";
-  std::string prompt_cli;
 std::string log_prompts_dir_cli;
 std::string deepseek_trace_dir_cli;
 int deepseek_trace_layer_cli = -1;
@@ -543,8 +391,6 @@ int cluster_live_steps_cli = 0;
       api_model_cli = argv[++i];
     else if (arg == "--api-key" && i + 1 < argc)
       api_key_cli = argv[++i];
-    else if (arg == "--prompt" && i + 1 < argc)
-      prompt_cli = argv[++i];
     else if (arg == "--gen-config") {
       gen_config_path = (i + 1 < argc && argv[i + 1][0] != '-')
                             ? argv[++i]
@@ -767,7 +613,7 @@ int cluster_live_steps_cli = 0;
       EngineConfig::write_starter(gen_config_path);
     std::cout << "Wrote " << gen_config_path
               << ". Set model_path, then run:\n  " << argv[0] << " --config "
-              << gen_config_path << " --prompt \"Hello\"\n";
+              << gen_config_path << "\n";
     return 0;
   }
 
@@ -894,8 +740,6 @@ int cluster_live_steps_cli = 0;
   }
   if (ram_budget_gb > 0)
     config.host_ram_gb = ram_budget_gb;
-  if (!prompt_cli.empty())
-    config.prompt = prompt_cli;
   if (raw_prompt_cli)
     config.raw_prompt = true;
   if (!system_prompt_cli.empty())
@@ -997,28 +841,6 @@ int cluster_live_steps_cli = 0;
   // cpu_only (TOML `cpu_only = true`) forces all
   // compute onto the CPU reference path. Enable it BEFORE run_engine so every
   // dense_proj / rmsnorm_proj / expert_ffn dispatch sees the flag.
-  if (config.exl3_backend == "exllamav3") {
-    std::vector<std::string> overrides{
-        "--predict", std::to_string(config.max_new_tokens),
-        "--ctx-size", std::to_string(config.context_size),
-        "--threads", std::to_string(config.omp_max_threads > 0 ? config.omp_max_threads : 4),
-        "--cuda-schedule", config.exllamav3_cuda_schedule,
-        "--temp", std::to_string(config.temperature),
-        "--top-p", std::to_string(config.top_p),
-        "--repeat-penalty", std::to_string(config.repeat_penalty),
-        config.raw_prompt ? "--raw-prompt" : "--no-raw-prompt",
-        config.enable_thinking ? "--thinking" : "--no-thinking"};
-    if (!config.prompt.empty()) {
-      overrides.push_back("--prompt");
-      overrides.push_back(config.prompt);
-    }
-    std::cout << "[EXLLAMAV3] Delegating model, KV cache and decode to upstream runtime\n"
-              << std::flush;
-    auto result = exec_exllamav3_backend(config_path, config.exllamav3_python,
-                                        config.exllamav3_runner_path, overrides);
-    if (!result) std::cerr << result.error() << "\n";
-    return result ? 0 : 1;
-  }
   if (config.cpu_only)
     enable_cpu_only_mode();
   if (config.dsv4_outproj_gpu)

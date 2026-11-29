@@ -22,7 +22,27 @@ mkdir -p "$OUT"; CFG_B="${CFG_B:-node-b.toml}"
 CFG_A="${CFG_A:-node-a.toml}"
 CFG_A="$(resolve "$CFG_A")"; CFG_B="$(resolve "$CFG_B")"
 cp "$CFG_A" "$OUT/node-a.toml"; cp "$CFG_B" "$OUT/node-b.toml"
-$SSH "mkdir -p $OUT_B"; scp -F /dev/null -q -o BatchMode=yes "$CFG_B" ray@10.0.0.2:"$OUT_B/node-b.toml"
+# DSpark speculation settings are config keys (core/engine_config.hpp), written as root keys at the top of each node config.
+add_lines() {  # <lines> <toml>: a key already in the config is replaced
+  [ -n "$1" ] || return 0
+  local k; for k in $(printf '%s\n' "$1" | sed -n 's/^\([a-z0-9_]*\) *=.*/\1/p'); do sed -i "/^$k *=/d" "$2"; done
+  printf '%s\n' "$1" | cat - "$2" > "$2.tmp" && mv "$2.tmp" "$2"
+}
+DRAFT_B=/home/ray/models/Lucebox-DSpark-draft-Q2K-Q4K.dflash.sp.gguf
+TARGET_B=/home/ray/models/DeepSeek-V4.1-Flash-1017-GSQ-RCO/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00002-of-00006.gguf
+DRAFT_A=/home/ray/vllm-workspace/DeepSeek-V41-Flash/Lucebox-DSpark-draft-Q2K-Q4K.dflash.sp.gguf
+TARGET_A=/home/ray/vllm-workspace/DeepSeek-V41-Flash/GSQ-RCO-IQ2_XXS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00002-of-00006.gguf
+LINES_B=""; LINES_A=""
+[ -n "${WDRAFT:-}" ] && LINES_B+=$'dspark_draft = "'$DRAFT_B$'"\ndspark_target = "'$TARGET_B$'"\ndspark_device = '${MDEV:-1}$'\n'
+[ -n "${MDRAFT:-}" ] && LINES_B+=$'dspark_send_taps = true\n'
+[ -n "${MDRAFT:-}" ] && LINES_A+=$'dspark_master_draft = "'$DRAFT_A$'"\ndspark_target = "'$TARGET_A$'"\ndspark_device = '${MDEV:-1}$'\n'
+[ -n "${PIPE:-}" ] && LINES_A+=$'dspark_pipe = true\n'
+[ -n "${RESX:-}" ] && LINES_A+=$'dspark_resident_experts = "'$RESX$'"\n'
+[ -n "${COST:-}" ] && LINES_A+=$'dspark_cost = "'$COST$'"\n'
+[ -n "${DSPARK:-}" ] && LINES_A+=$'dspark_threshold = '$DSPARK$'\n'
+[ -n "${MAXD:-}" ] && LINES_A+=$'dspark_max_drafts = '$MAXD$'\n'
+add_lines "$LINES_A" "$OUT/node-a.toml"; add_lines "$LINES_B" "$OUT/node-b.toml"
+$SSH "mkdir -p $OUT_B"; scp -F /dev/null -q -o BatchMode=yes "$OUT/node-b.toml" ray@10.0.0.2:"$OUT_B/node-b.toml"
 {
   date -Is; echo "VERIFY_N=${VERIFY_N:-0} VERIFY_ACCEPT=${VERIFY_ACCEPT:-greedy}"
   echo "A binary: $BIN_A"; sha256sum "$BIN_A"; git -C "$REPO_A" rev-parse HEAD; git -C "$REPO_A" status --short | grep -v '^??' || true
@@ -33,7 +53,7 @@ $SSH "mkdir -p $OUT_B"; scp -F /dev/null -q -o BatchMode=yes "$CFG_B" ray@10.0.0
 python3 "$REPO_A/tools/build_provenance.py" check --binary "$BIN_A" --repo "$REPO_A" > "$OUT/provenance-a.log" 2>&1 || true
 $SSH "cd $REPO_B && python3 tools/build_provenance.py check --binary $BIN_B --repo ." > "$OUT/provenance-b.log" 2>&1 || true
 
-$SSH "cd $REPO_B && ulimit -c 0 && CUDA_VISIBLE_DEVICES=${B_GPUS:-0} ${WDRAFT:+ZEROMOE_DSPARK_DRAFT=/home/ray/models/Lucebox-DSpark-draft-Q2K-Q4K.dflash.sp.gguf ZEROMOE_DSPARK_TARGET=/home/ray/models/DeepSeek-V4.1-Flash-1017-GSQ-RCO/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00002-of-00006.gguf ZEROMOE_DSPARK_DEVICE=${MDEV:-1}} ${NOGRAPH:+GGML_CUDA_DISABLE_GRAPHS=1} ${BOMP:+OMP_WAIT_POLICY=$BOMP} ${MDRAFT:+ZEROMOE_DSPARK_SEND_TAPS=1} ${WARM:+ZEROMOE_GPU_KEEP_WARM_US=$WARM} NVIDIA_TF32_OVERRIDE=0 OMP_NUM_THREADS=10 scripts/run_capped.sh --limit-gb 100 -- $BIN_B --config $OUT_B/node-b.toml --cluster-serve ${LINK_B:-10.0.1.2}:17601 --log-file $OUT_B/worker-engine.log > $OUT_B/worker-stdout.log 2>&1" &
+$SSH "cd $REPO_B && ulimit -c 0 && CUDA_VISIBLE_DEVICES=${B_GPUS:-0} ${NOGRAPH:+GGML_CUDA_DISABLE_GRAPHS=1} ${BOMP:+OMP_WAIT_POLICY=$BOMP} ${WARM:+ZEROMOE_GPU_KEEP_WARM_US=$WARM} NVIDIA_TF32_OVERRIDE=0 OMP_NUM_THREADS=10 scripts/run_capped.sh --limit-gb 100 -- $BIN_B --config $OUT_B/node-b.toml --cluster-serve ${LINK_B:-10.0.1.2}:17601 --log-file $OUT_B/worker-engine.log > $OUT_B/worker-stdout.log 2>&1" &
 worker=$!
 until $SSH 'ss -lnt 2>/dev/null | grep -q ":17601"'; do
   kill -0 $worker 2>/dev/null || { echo "worker exited before listening" >> "$OUT/master-stdout.log"; break; }
@@ -41,7 +61,7 @@ until $SSH 'ss -lnt 2>/dev/null | grep -q ":17601"'; do
 done
 cd "$REPO_A"
 ulimit -c 0
-env ${PIPE:+ZEROMOE_DSPARK_PIPE=1} ${RESX:+ZEROMOE_DSPARK_RESIDENT_EXPERTS=$RESX} ${COST:+ZEROMOE_DSPARK_COST=$COST} ${WARM:+ZEROMOE_GPU_KEEP_WARM_US=$WARM} ${NOGRAPH:+GGML_CUDA_DISABLE_GRAPHS=1} ${VERIFY_N:+ZEROMOE_DSV41_VERIFY_N=$VERIFY_N} ${DSPARK:+ZEROMOE_DSPARK_THRESHOLD=$DSPARK} ${MDRAFT:+ZEROMOE_DSPARK_MASTER_DRAFT=/home/ray/vllm-workspace/DeepSeek-V41-Flash/Lucebox-DSpark-draft-Q2K-Q4K.dflash.sp.gguf ZEROMOE_DSPARK_TARGET=/home/ray/vllm-workspace/DeepSeek-V41-Flash/GSQ-RCO-IQ2_XXS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00002-of-00006.gguf ZEROMOE_DSPARK_DEVICE=${MDEV:-1}} ${MAXD:+ZEROMOE_DSPARK_MAX_DRAFTS=$MAXD} ${VERIFY_ACCEPT:+ZEROMOE_DSV41_VERIFY_ACCEPT=$VERIFY_ACCEPT} \
+env ${WARM:+ZEROMOE_GPU_KEEP_WARM_US=$WARM} ${NOGRAPH:+GGML_CUDA_DISABLE_GRAPHS=1} ${VERIFY_N:+ZEROMOE_DSV41_VERIFY_N=$VERIFY_N} ${VERIFY_ACCEPT:+ZEROMOE_DSV41_VERIFY_ACCEPT=$VERIFY_ACCEPT} \
   CUDA_VISIBLE_DEVICES=0,1 ${AOMP:+OMP_WAIT_POLICY=$AOMP} NVIDIA_TF32_OVERRIDE=0 OMP_NUM_THREADS=10 scripts/run_capped.sh --limit-gb 100 -- ${NSYS:+nsys profile -t cuda,osrt --cuda-graph-trace=${NSYS_GRAPH:-node} ${NSYS_EXTRA:--s none} --cpuctxsw=none -o "$OUT/master" --force-overwrite true} "$BIN_A" \
   --config "$OUT/node-a.toml" --cluster-connect ${LINK_B:-10.0.1.2}:17601 \
   --cluster-prompt-tokens "$(resolve "${PROMPT:-prompt-tokens.txt}")" ${FORCED:+--cluster-decode-tokens "$HERE/forced-tokens.txt"} \

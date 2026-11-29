@@ -336,7 +336,7 @@ inline const std::vector<Field<long>> &long_fields() {
       {"early_ready", ZEROMOE_SETTINGS_REF(tun.early_ready), -1, Parse::TriState,
        claims_for(F::Glm), {}, false},
       {"early_ready_skip_all_hot", ZEROMOE_SETTINGS_REF(tun.early_ready_skip_all_hot), 0, Parse::FlagOn,
-       claims_for(Family::Qwen), {}, false},
+       claims_for(Family::Other, Family::MiMo2, Family::Ling, Family::Glm, Family::Qwen), {}, false},
       {"early_ready_async_output", ZEROMOE_SETTINGS_REF(tun.early_ready_async_output), 1, Parse::FlagUnlessOff,
        claims_for(Family::Qwen), {}, false},
       {"early_ready_resident_tables", ZEROMOE_SETTINGS_REF(tun.early_ready_resident_tables), 1, Parse::FlagUnlessOff,
@@ -679,7 +679,7 @@ inline const char *meaning(const std::string &name) {
       {"offload_pin_dma", "Pin GLM/Ling host DMA storage: true, false or \"auto\" (when GPU assist is active)."},
       {"offload_seed_gpu1_hot", "Seed the GLM/Ling second-GPU hot set during startup."},
       {"early_ready", "GLM early-ready overlap lane: true, false or \"auto\" when the layer has overlap work."},
-      {"early_ready_skip_all_hot", "Qwen early-ready skip-all-hot (default off)."},
+      {"early_ready_skip_all_hot", "Shared early-ready lane: skip the cold CPU graph on all-hot steps (default off)."},
       {"early_ready_async_output", "Qwen early-ready async output copy (default on)."},
       {"early_ready_resident_tables", "Qwen early-ready resident tables (default on)."},
       {"early_ready_stage_verify", "Qwen early-ready stage verification (default off)."},
@@ -706,7 +706,7 @@ inline const char *meaning(const std::string &name) {
       {"dsa_cpu_lane", "GLM DSA CPU lane (default off)."},
       {"sparse_decode_reserve", "GLM sparse decode reserve in tokens; 0 always uses sparse selection."},
       {"prefill_prefetch", "GLM prefill prefetch: -1 auto (on with second GPU), 0 off, 1 on."},
-      {"prefill_split", "GLM prefill split ratio between GPUs (0..1)."},
+      {"prefill_split", "GLM prefill prefetch ring: the core GPU's share (0..1) of each layer's cold experts, the rest goes to the second GPU. \"auto\" balances the two GPUs' PCIe links (link speed x lanes); an explicit value far from that share logs a warning."},
       {"prefill_ahead", "GLM prefill read-ahead layers (0 disables)."},
       {"gpu1_hot_gib", "Hot-expert budget on the second GPU, in GiB (0 disables). GLM: unset or auto fills the free VRAM."},
       {"core_hot_gib", "GLM hot-expert budget on the CoreEngine GPU, in GiB (0 disables; unset or auto fills the VRAM dense weights and the graph do not need)."},
@@ -726,7 +726,7 @@ inline const char *meaning(const std::string &name) {
       {"full_graph_usage_file", "GLM full-graph usage file path (empty uses family default)."},
       {"offload_evict", "Offload eviction advice: dontneed (default) or free."},
       {"cuda_schedule", "CUDA schedule mode: auto, blocking, or spin."},
-      {"gpu1_layers", "GLM GPU1 expert layer range 'a-b' (empty disables). Qwen: a decimal count N, the last N layers' routed experts go to the second GPU (needs a leading graph_device_expert_layers block)."},
+      {"gpu1_layers", "GLM GPU1 expert layer range 'a-b' (empty disables). Qwen: a decimal count N; in decode the last N layers run wholly on the second GPU (dense weights, state and all experts, one handoff in and out). Qwen per-expert split is graph_gpu1_hot_gib + graph_gpu1_min_layer instead."},
       {"alloc_floor_mib", "Graph allocator admission floor in MiB (0 keeps the family default: 1024 for Qwen, 2048 for GLM)."},
       {"storage_timeout_ms", "Qwen storage-wait timeout in milliseconds for the staged graph path (0..30000)."},
       {"ring_spin_us", "Qwen CPU offload ring spin budget in microseconds (0 disables spinning)."},
@@ -813,9 +813,10 @@ inline void canonical(const Field<long> &f, const std::string &v, Resolved<long>
   }
   out = {n, Source::Toml, "graph_" + std::string(f.name), {}};
 }
-// GiB settings whose negative default means "size automatically"; TOML spells it "auto".
+// Real-valued settings whose negative value means "derive it automatically"; TOML spells it "auto".
 inline bool gib_auto(const char *name) {
-  return std::strcmp(name, "offload_ddr_gib") == 0 || std::strcmp(name, "core_hot_gib") == 0;
+  return std::strcmp(name, "offload_ddr_gib") == 0 || std::strcmp(name, "core_hot_gib") == 0 ||
+         std::strcmp(name, "prefill_split") == 0;
 }
 inline void canonical(const Field<double> &f, const std::string &v, Resolved<double> &out) {
   double n = 0;

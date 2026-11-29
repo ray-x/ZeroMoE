@@ -356,7 +356,11 @@ void plan_expert_vram_split(FullGraph &g) {
       qwen4exp_prefill_op_offload_enabled() &&
       g.engine->qwen4exp_gpu_stage_layers.empty() &&
       !g.engine->qwen4exp_cpu_offload;
-  if (option_b_prefill_phase && prefill_op_offload) {
+  // Opt-in for measuring whether the current scheduler avoids copying the
+  // resident expert rows again when it stages the cold branch.
+  if (option_b_prefill_phase && prefill_op_offload &&
+      !zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_EXPERIMENT_PREFILL_SURVEY_OFFLOAD") &&
+      !zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_EXPERIMENT_PREFILL_RESIDENT_RING")) {
     LOG_INFO("[OPTION-B] prefill hot set skipped: op-offload already copies "
              "the routed experts to the device\n");
     return;
@@ -406,8 +410,9 @@ void plan_expert_vram_split(FullGraph &g) {
       for (int layer : option_layers) {
         if (layer < 0 || layer >= c.n_layers || c.n_experts <= 0)
           continue;
-        if (is_cpu_affinity_layer(layer) || device_expert_block_covers(g, layer))
-          continue;
+        if (is_cpu_affinity_layer(layer) || device_expert_block_covers(g, layer) ||
+            gpu1_layer_block_covers(g, layer))
+          continue;  // a whole-layer GPU 1 block takes all of its experts there
         live_layers.push_back(layer);
       }
 
@@ -769,7 +774,8 @@ void plan_expert_vram_split(FullGraph &g) {
       if (g.gpu1 && gib > 0.0) {
         size_t slab_sum = 0, slab_n = 0;
         for (int layer : option_layers) {
-          if (layer < 0 || layer >= c.n_layers || is_cpu_affinity_layer(layer) || device_expert_block_covers(g, layer))
+          if (layer < 0 || layer >= c.n_layers || is_cpu_affinity_layer(layer) ||
+              device_expert_block_covers(g, layer) || gpu1_layer_block_covers(g, layer))
             continue;
           const size_t s = g.engine->compute_expert_slab_bytes(layer);
           if (s) { slab_sum += s; ++slab_n; }
@@ -786,7 +792,8 @@ void plan_expert_vram_split(FullGraph &g) {
                  layer, c.n_layers);
         continue;
       }
-      if (is_cpu_affinity_layer(layer) || device_expert_block_covers(g, layer))
+      if (is_cpu_affinity_layer(layer) || device_expert_block_covers(g, layer) ||
+          gpu1_layer_block_covers(g, layer))
         continue;
 
       // Usage files normally contain one row per expert, but aggregate rather

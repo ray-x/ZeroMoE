@@ -353,44 +353,6 @@ bool has_suffix(const std::string &value, const std::string &suffix) {
          value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
-std::string exl3_base_name(const std::string &name) {
-  static const std::array<const char *, 7> suffixes = {
-      ".trellis", ".suh", ".svh", ".su", ".sv", ".bias", ".mcg"};
-  for (const char *suffix : suffixes) {
-    if (has_suffix(name, suffix))
-      return name.substr(0, name.size() - std::strlen(suffix));
-  }
-  if (has_suffix(name, ".mul1"))
-    return name.substr(0, name.size() - 5);
-  return {};
-}
-
-bool valid_exl3_marker(const SafetensorsTensorInfo &info) {
-  return (info.shape.empty() || (info.shape.size() == 1 && info.shape[0] == 1)) &&
-         (info.dtype == "I32" || info.dtype == "U32");
-}
-
-bool valid_exl3_scale(const SafetensorsTensorInfo &info, int64_t elements,
-                      bool packed) {
-  if (packed)
-    return info.shape.size() == 1 && info.shape[0] == elements / 16 &&
-           (info.dtype == "I16" || info.dtype == "U16");
-  return info.shape.size() == 1 && info.shape[0] == elements &&
-         (info.dtype == "F16" || info.dtype == "BF16" || info.dtype == "F32");
-}
-
-bool infer_exl3_rate(int64_t words, double &rate) {
-  if (words >= 16 && words <= 128 && words % 16 == 0) {
-    rate = static_cast<double>(words) / 16.0;
-    return true;
-  }
-  if (words == 24 || words == 40 || words == 56) {
-    rate = static_cast<double>(words) / 16.0;
-    return true;
-  }
-  return false;
-}
-
 bool is_regular_model_file(const std::filesystem::directory_entry &entry,
                            std::error_code &ec) {
   ec.clear();
@@ -575,9 +537,6 @@ bool SafetensorsAdapter::parse_header_bytes(const std::string &header_json,
 }
 
 SafetensorsFamily SafetensorsAdapter::detect_family(const SafetensorsModelInfo &model) {
-  if (is_exl3_model(model))
-    return SafetensorsFamily::EXL3;
-
   bool has_qwen_hybrid_marker = false;
   bool has_dense_gqa_marker = false;
   bool has_moe_experts = false;
@@ -630,9 +589,6 @@ std::string SafetensorsAdapter::detect_format(const SafetensorsModelInfo &model)
   if (lower.find("dspark") != std::string::npos)
     return "dspark";
 
-  if (is_exl3_model(model))
-    return "exl3";
-
   for (const auto &kv : model.tensors) {
     std::string name = kv.first;
     std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) {
@@ -645,158 +601,6 @@ std::string SafetensorsAdapter::detect_format(const SafetensorsModelInfo &model)
   }
 
   return model.tensors.empty() ? "generic" : "generic";
-}
-
-bool SafetensorsAdapter::is_exl3_model(const SafetensorsModelInfo &model) {
-  for (const auto &entry : model.tensors) {
-    if (has_suffix(entry.first, ".trellis"))
-      return true;
-  }
-  return false;
-}
-
-Exl3Contract SafetensorsAdapter::map_exl3_contract(
-    const SafetensorsModelInfo &model) {
-  Exl3Contract contract;
-  std::vector<std::string> bases;
-  for (const auto &entry : model.tensors) {
-    if (has_suffix(entry.first, ".trellis"))
-      bases.push_back(exl3_base_name(entry.first));
-  }
-  std::sort(bases.begin(), bases.end());
-  bases.erase(std::unique(bases.begin(), bases.end()), bases.end());
-  contract.complete = !bases.empty();
-
-  for (const std::string &base : bases) {
-    if (base.find("ngram_embedding") != std::string::npos)
-      continue;
-    Exl3LinearInfo linear;
-    linear.key = base;
-    linear.trellis_name = base + ".trellis";
-    auto trellis_it = model.tensors.find(linear.trellis_name);
-    if (trellis_it == model.tensors.end())
-      continue;
-    const SafetensorsTensorInfo &trellis = trellis_it->second;
-    linear.trellis_shape = trellis.shape;
-    bool valid = trellis.dtype == "I16" && trellis.shape.size() == 3 &&
-                 trellis.shape[0] > 0 && trellis.shape[1] > 0 &&
-                 trellis.shape[2] > 0;
-    if (valid) {
-      linear.in_features = trellis.shape[0] * 16;
-      linear.out_features = trellis.shape[1] * 16;
-      linear.trellis_words = trellis.shape[2];
-      valid = infer_exl3_rate(linear.trellis_words, linear.bits_per_weight);
-    }
-
-    const std::string suh_name = base + ".suh";
-    const std::string su_name = base + ".su";
-    const std::string svh_name = base + ".svh";
-    const std::string sv_name = base + ".sv";
-    auto suh_it = model.tensors.find(suh_name);
-    auto su_it = model.tensors.find(su_name);
-    auto svh_it = model.tensors.find(svh_name);
-    auto sv_it = model.tensors.find(sv_name);
-    const bool has_suh = suh_it != model.tensors.end();
-    const bool has_su = su_it != model.tensors.end();
-    const bool has_svh = svh_it != model.tensors.end();
-    const bool has_sv = sv_it != model.tensors.end();
-    valid = valid && (has_suh || has_su) && (has_svh || has_sv) &&
-            !(has_suh && has_su) && !(has_svh && has_sv);
-    if (valid) {
-      if (has_suh) {
-        linear.suh_name = suh_name;
-        valid = valid && valid_exl3_scale(suh_it->second, linear.in_features, false);
-      } else {
-        linear.su_name = su_name;
-        valid = valid && valid_exl3_scale(su_it->second, linear.in_features, true);
-      }
-      if (has_svh) {
-        linear.svh_name = svh_name;
-        valid = valid && valid_exl3_scale(svh_it->second, linear.out_features, false);
-      } else {
-        linear.sv_name = sv_name;
-        valid = valid && valid_exl3_scale(sv_it->second, linear.out_features, true);
-      }
-    }
-
-    const std::string bias_name = base + ".bias";
-    const std::string mcg_name = base + ".mcg";
-    const std::string mul1_name = base + ".mul1";
-    auto bias_it = model.tensors.find(bias_name);
-    auto mcg_it = model.tensors.find(mcg_name);
-    auto mul1_it = model.tensors.find(mul1_name);
-    if (bias_it != model.tensors.end()) {
-      linear.bias_name = bias_name;
-      valid = valid && bias_it->second.shape.size() == 1 &&
-              bias_it->second.shape[0] == linear.out_features &&
-              (bias_it->second.dtype == "F16" || bias_it->second.dtype == "BF16" ||
-               bias_it->second.dtype == "F32");
-    }
-    valid = valid && !(mcg_it != model.tensors.end() && mul1_it != model.tensors.end());
-    if (mcg_it != model.tensors.end()) {
-      valid = valid && valid_exl3_marker(mcg_it->second);
-      linear.mcg_name = mcg_name;
-      linear.codebook = Exl3Codebook::MCG;
-    } else if (mul1_it != model.tensors.end()) {
-      valid = valid && valid_exl3_marker(mul1_it->second);
-      linear.mul1_name = mul1_name;
-      linear.codebook = Exl3Codebook::MUL1;
-    }
-
-    linear.valid = valid;
-    contract.linears.push_back(std::move(linear));
-    if (!valid)
-      contract.complete = false;
-    const int layer = infer_layer_index(base);
-    if (layer >= 0)
-      contract.n_layers = std::max(contract.n_layers, layer + 1);
-    const size_t expert_pos = base.find("experts.");
-    if (expert_pos != std::string::npos) {
-      const size_t start = expert_pos + 8;
-      const size_t end = base.find('.', start);
-      if (end != std::string::npos) {
-        try {
-          contract.n_experts = std::max(contract.n_experts,
-                                       std::stoi(base.substr(start, end - start)) + 1);
-        } catch (...) {
-          contract.complete = false;
-        }
-      }
-    }
-    if (linear.in_features > 0)
-      contract.hidden = std::max(contract.hidden, static_cast<int>(linear.in_features));
-    if (linear.out_features > 0)
-      contract.intermediate = std::max(contract.intermediate,
-                                       static_cast<int>(linear.out_features));
-  }
-
-  contract.complete = !contract.linears.empty() && contract.complete;
-  if (contract.linears.empty())
-    contract.complete = false;
-  return contract;
-}
-
-std::vector<NormalizedTensor>
-SafetensorsAdapter::normalize_tensors(const SafetensorsModelInfo &model,
-                                     const std::string &format_hint) {
-  std::vector<NormalizedTensor> normalized;
-  normalized.reserve(model.tensors.size());
-  std::string hint = format_hint.empty() ? detect_format(model) : format_hint;
-
-  for (const auto &kv : model.tensors) {
-    NormalizedTensor nt;
-    nt.canonical_name = canonicalize_qwen_name(kv.first, hint);
-    nt.logical_name = nt.canonical_name;
-    nt.shape = kv.second.shape;
-    nt.dtype = kv.second.dtype;
-    normalized.push_back(nt);
-  }
-
-  std::sort(normalized.begin(), normalized.end(),
-            [](const NormalizedTensor &a, const NormalizedTensor &b) {
-              return a.logical_name < b.logical_name;
-            });
-  return normalized;
 }
 
 QwenCpuContract SafetensorsAdapter::map_qwen_cpu_contract(const SafetensorsModelInfo &model,

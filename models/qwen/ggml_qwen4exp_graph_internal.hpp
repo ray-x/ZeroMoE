@@ -18,8 +18,6 @@
 #include "cuda_manager.hpp"
 #include "direct_io.hpp"
 #include "engine.hpp"
-#include "exl3_gpu.hpp"
-#include "exl3_ggml_model.hpp"
 #include "ggml_moe_backend.hpp"
 #include "kquant_dequant.hpp"
 #include "logger.hpp"
@@ -139,6 +137,8 @@ int env_decode_kv_capacity(int max_t, int required);
 inline ggml_type qwen4exp_decode_kv_type() { return GGML_TYPE_F16; }
 
 void pin_host_node_threads(ggml_threadpool_params &p, int n_threads);
+// CPU threadpool size for a decode graph: qwen4exp_decode_cpu_threads, or logical CPUs - 2 when 0.
+long decode_cpu_threads(const StreamingEngine &engine);
 bool graph_cuda_host_buffers();
 bool graph_match_llama_cpp_topology(const FullGraph &graph);
 bool graph_layout_debug();
@@ -146,8 +146,12 @@ bool has_ple_layer(const ArchitectureConfig &c);
 // Looks up the second CUDA device's shared backend when graph_gpu1_hot_gib > 0 and two devices are visible; sets g.gpu1 and
 // g.gpu1_device (left unset otherwise). Never fails: a missing second device just leaves the graph on one GPU.
 void qwen4exp_bind_second_gpu(FullGraph &g);
+// True when the config asks for a whole-layer trailing block on GPU 1 (decode).
+bool qwen4exp_gpu1_block_requested();
 // True for a layer in the GPU 1 trailing block (g.gpu1_expert_layers).
 bool gpu1_block_covers(const FullGraph &g, int layer);
+// Same block, but true when the whole layer (dense weights, state and experts) is placed on GPU 1.
+bool gpu1_layer_block_covers(const FullGraph &g, int layer);
 // Compact gate/up/down tensor for the layer's GPU 1 hot ids, bound into expert1 (no promotion/staging bookkeeping).
 ggml_tensor *build_split_gpu1_tensor(FullGraph &g, ggml_context *ctx, const std::string &name, const GGUFTensor &m,
                                      const std::vector<int> &ids);
@@ -176,7 +180,7 @@ ggml_tensor *resident_tensor( FullGraph &g, ggml_context *ctx, const std::string
 bool graph_dense_weight_name(const std::string &name);
 bool init_device_dense_arena(FullGraph &g);
 bool init_device_state_arena(FullGraph &g);
-ggml_tensor *new_device_state_tensor(FullGraph &g, ggml_type type, const std::vector<int64_t> &shape, const char *name);
+ggml_tensor *new_device_state_tensor(FullGraph &g, ggml_type type, const std::vector<int64_t> &shape, const char *name, int layer = -1);
 bool device_expert_block_covers(const FullGraph &g, int layer);
 bool graph_expert_projection_resident(const FullGraph &g, int layer, const char *stem);
 bool init_device_expert_arena(FullGraph &g);
@@ -217,7 +221,6 @@ ggml_tensor *build_qwen4exp_host_node(FullGraph &g, ggml_context *ctx,
                                       ggml_tensor *weights, int layer);
 int build_gpu_stage_node(FullGraph &g, ggml_context *ctx, ggml_tensor *ids, int layer);
 ExpertSplitTables build_expert_split_tables(FullGraph &g, ggml_context *ctx, int n_experts, const std::vector<int> &gpu_ids, bool safe_dummy_fill = false);
-bool exl3_ggml_bridge_requested(const FullGraph &g, int layer, std::string &model_path);
 ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur, int layer, ggml_tensor *router, ggml_tensor *selection_bias, ggml_tensor *gate_exps, ggml_tensor *up_exps, ggml_tensor *down_exps, ggml_tensor *gate_exps_gpu = nullptr, ggml_tensor *up_exps_gpu = nullptr, ggml_tensor *down_exps_gpu = nullptr, const std::vector<int> *split_gpu_ids = nullptr, ggml_tensor *gate_up_exps = nullptr, ggml_tensor **ids_out = nullptr, ggml_tensor **route_weights_out = nullptr);
 bool qwen_moe_layer_cpu_only(const FullGraph &g, int layer);
 bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding);
@@ -227,6 +230,7 @@ bool prepare_prefill_state_handoff(FullGraph &source);
 ggml_backend_t full_graph_cuda_scheduler_backend(FullGraph &g);
 bool engine_plans_decode_expert_split(const StreamingEngine &engine);
 std::unique_ptr<FullGraph> extract_decode_arena_owner( FullGraph &g, StreamingEngine &engine);
+std::unique_ptr<FullGraph> extract_prefill_dense_owner(FullGraph &g);
 // Conservative prefill admission estimate beyond resident arenas. After
 // materializing each GDN state/history snapshot beside its layer, measured
 // scheduler reserves with op-offload are 0.55 / 0.73 / 1.02 GiB at S=64 / 512 /
@@ -523,8 +527,6 @@ struct FullGraph : zeromoe::graph::GraphCore {
   // docs/design/qwen-two-gpu.md). Needs a leading device_expert_layers block on GPU 0; the rest stays on the CPU.
   int gpu1_expert_layers = 0;
   DeviceArena expert1;
-  ggml_backend_t exl3_cuda_adapter = nullptr;
-  bool exl3_bridge_failed = false;
   ggml_threadpool_t cpu_threadpool = nullptr;
   int cpu_threads = 0;
   bool early_ready_route_masks_logged = false;
@@ -663,6 +665,13 @@ std::vector<std::tuple<int, ggml_tensor *>> layer_input_taps;
   // Compact [cols,rows,M1] gate/up/down tensors for those ids, bound into expert1 on gpu1 (filled by expert_weight_split).
   struct Gpu1SplitWeights { ggml_tensor *gate = nullptr, *up = nullptr, *down = nullptr; };
   std::unordered_map<int, Gpu1SplitWeights> split_gpu1_weights;
+  struct PrefillResidentPlane {
+    const ggml_tensor *weights;
+    std::vector<int> row_by_expert;
+  };
+  std::unordered_map<const ggml_tensor *, PrefillResidentPlane> prefill_resident_planes;
+  size_t prefill_resident_h2d_bytes = 0;
+  size_t prefill_resident_d2d_bytes = 0;
   // While true, bind_or_allocate_expert() binds into expert1 instead of expert (set around build_split_gpu1_tensor).
   bool expert_bind_gpu1 = false;
   // Phase 2 suffix graphs borrow the immutable VRAM expert arena from the
@@ -717,7 +726,6 @@ std::vector<std::tuple<int, ggml_tensor *>> layer_input_taps;
   // Reusable exact-cold CPU branch for the Phase-2 parent graph. Its host node
   // is inserted directly into the parent graph, alongside (never inside) the
   // resident/staged conditional bodies.
-  std::vector<std::unique_ptr<Exl3GgmlBridgeLayer>> exl3_bridge_layers;
   // Generalized GPU staging for host-resident decode layers (see
   // engine.qwen4exp_gpu_stage_enabled/_layers). One binding per staged
   // layer: a fixed, topk-sized compact gate/up/down destination in the
@@ -803,6 +811,12 @@ std::vector<std::tuple<int, ggml_tensor *>> layer_input_taps;
   // each ggml tensor handle local to its own context.
   FullGraph *state_source_graph = nullptr;
   std::vector<void *> state_addrs;
+  std::vector<void *> state1_addrs;   // addresses inside state1 (GPU-1 block)
+  // Ordered (buffer, address) slots for every device-state tensor allocated
+  // by this graph, whichever arena owns it. A replay graph following a state
+  // source graph binds slots in the same order; without the buffer half the
+  // cursor cannot cross two arenas.
+  std::vector<std::pair<ggml_backend_buffer_t, void *>> state_slots;
   size_t state_replay_cursor = 0;
   // A decode graph may borrow the recurrent/PLE state outputs of the
   // completed S>1 prefill graph directly.  The prefill scheduler remains
@@ -821,6 +835,7 @@ std::vector<std::tuple<int, ggml_tensor *>> layer_input_taps;
   // owned by a source graph.
   FullGraph *dense_source_graph = nullptr;
   std::unordered_map<std::string, void *> dense_addrs;
+  std::unordered_map<std::string, void *> dense1_addrs;  // GPU-1 block dense weights
 // Staged work retains expert planes and route metadata until its asynchronous
 // completion. The source graph owns the backing tensors for the full request.
 struct CompletionPayloadBinding {
@@ -920,10 +935,6 @@ struct CompletionPayloadBinding {
       ggml_backend_sched_free(sched);
       sched = nullptr;
     }
-    if (exl3_cuda_adapter) {
-      ggml_backend_free(exl3_cuda_adapter);
-      exl3_cuda_adapter = nullptr;
-    }
     if (early_stage_shapes) early_stage_shapes->shutdown();
     early_stage_pools.clear();
     cold_fused.clear();
@@ -1008,6 +1019,14 @@ struct CompletionPayloadBinding {
     dense.capacity = 0;
     dense.used = 0;
     dense.tensors = 0;
+    if (dense1.buffer && !dense_source_graph) {
+      ggml_backend_buffer_free(dense1.buffer);
+    }
+    dense1.forget();
+    if (state1.buffer) {
+      ggml_backend_buffer_free(state1.buffer);
+    }
+    state1.forget();
     if (state.buffer) {
       ggml_backend_buffer_free(state.buffer);
       state.buffer = nullptr;
@@ -1022,6 +1041,8 @@ struct CompletionPayloadBinding {
     expert_addrs.clear();
     state_source_graph = nullptr;
     state_addrs.clear();
+    state1_addrs.clear();
+    state_slots.clear();
     state_replay_cursor = 0;
     state_handoff_ready = false;
     prefill_host_state_deferred = false;
@@ -1033,6 +1054,7 @@ struct CompletionPayloadBinding {
     state_handoff_tensors.clear();
     dense_source_graph = nullptr;
     dense_addrs.clear();
+    dense1_addrs.clear();
     for (auto &host_node : host_node_contexts) {
       if (!host_node)
         continue;
@@ -1053,7 +1075,6 @@ struct CompletionPayloadBinding {
       host_node->post_h2d_check_end = nullptr;
     }
     host_node_contexts.clear();
-    exl3_bridge_layers.clear();
     release_core(); // host buffers, context, owned host memory, counters
     cpu_threads = 0;
     ple_embedding = nullptr;

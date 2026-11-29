@@ -255,12 +255,6 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
       config.qwen4exp_graph_expert_vram_budget_gb;
   engine.qwen4exp_graph_pin_file = config.pin_file;
   engine.qwen4exp_prefill_graph_pin_file = config.prefill_pin_file;
-  engine.exl3_ggml_bridge_model_path = config.exl3_ggml_bridge_model_path;
-  engine.exl3_ggml_bridge_layer = config.exl3_ggml_bridge_layer;
-  engine.exl3_ggml_bridge_layers = config.exl3_ggml_bridge_layers;
-  engine.exl3_ggml_graph_capture = config.exl3_ggml_graph_capture;
-  engine.exl3_ggml_routed_graph_capture =
-      config.exl3_ggml_routed_graph_capture;
   engine.qwen4exp_option_b_layer = config.qwen4exp_option_b_layer;
   engine.qwen4exp_option_b_top_n = config.qwen4exp_option_b_top_n;
   engine.qwen4exp_option_b_min_coverage =
@@ -283,6 +277,7 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
       !config.prefill_pin_file.empty() && !config.freeze_usage_stats;
   engine.ignore_eos = config.ignore_eos;
   engine.log_prompts_dir = config.log_prompts_dir;
+  engine.qwen4exp_decode_cpu_threads = config.qwen4exp_decode_cpu_threads;
   engine.omp_max_threads = config.omp_max_threads;
   if (engine.omp_max_threads <= 0) {
 #ifdef _OPENMP

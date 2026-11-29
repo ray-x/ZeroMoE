@@ -150,6 +150,5 @@ These are model-specific. The model's own document (`docs/models/<model>.md`) is
 | `ZEROMOE_QWEN4EXP_DIAG_DUMP_DIR` | With `--verbosity 5`, write layer-0 Qwen CPU graph tensor snapshots into this directory. |
 | `--verbosity 5` | Emits Qwen layer-0 CPU graph diagnostics (`[QWEN4EXP-LAYER0-DIAG]`); the separate dump-directory variable controls binary snapshots. |
 | `ZEROMOE_WUV_INT8` | Attention value-projection int8 path (`1` enables). Diagnostic; read in `core/attention_layer.cpp`. |
-| `ZEROMOE_TEST_EXL3_CPU_ONLY`, `ZEROMOE_TEST_EXL3_ONLY` | Stop the native test harness early: after the CPU/EXL3 checks with `_CPU_ONLY`, after the CUDA kernel checks with `_ONLY` (the form `README.md` uses for the short CUDA check). |
 | `ZEROMOE_TEST_GLM53_DIR` | Removed 2026-10-30 | Use `zeromoe_tests --glm53-dir <path>` (or `--glm53-dir=<path>`). |
 | `ZEROMOE_QWEN4EXP_PROBE_LAYER` | Tool-local | With `ZEROMOE_QWEN4EXP_PROBE_DUMP` set, selects the layer whose detailed gate/up/activation/down taps are retained; documented in the full-graph onboarding guide. |

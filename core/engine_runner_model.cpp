@@ -13,32 +13,6 @@ public:
 std::expected<void, std::string> EngineRunner::load_model() {
   const std::string &model_path = config.model_path;
   int max_ctx = config.context_size;
-#if defined(ZEROMOE_EXL3_CUDA) && defined(ZEROMOE_USE_GGML_CUDA)
-  if (!engine.exl3_ggml_bridge_model_path.empty()) {
-    const size_t cache_bytes = static_cast<size_t>(
-        config.exl3_gpu_cache_gb * 1024.0 * 1024.0 * 1024.0);
-    try {
-    engine.exl3_gpu_executor_owner = std::make_shared<Exl3GpuExecutor>(
-        engine.gpu_device_id, cache_bytes);
-    engine.exl3_gpu_executor_owner->set_routed_graph_capture(
-        config.exl3_ggml_routed_graph_capture);
-    } catch (const std::exception &error) {
-      return std::unexpected(std::string("Failed to initialize EXL3 GGML "
-                                         "bridge cache: ") + error.what());
-    }
-    engine.exl3_gpu_executor = engine.exl3_gpu_executor_owner.get();
-    if (config.exl3_cpu_expert_cache_gb > 0.0) {
-      const size_t host_cache_bytes = static_cast<size_t>(
-          config.exl3_cpu_expert_cache_gb * 1024.0 * 1024.0 * 1024.0);
-      engine.exl3_cpu_matrix_cache =
-          std::make_shared<Exl3CpuMatrixCache>(host_cache_bytes);
-    }
-    LOG_STREAM_INFO() << "[EXL3-GGML-BRIDGE] cache executor initialized on GPU "
-                      << engine.gpu_device_id << " with "
-                      << config.exl3_gpu_cache_gb << " GiB cache budget\n";
-  }
-#endif
-
   if (!engine.model_file.load_header(model_path)) {
     return std::unexpected(
         "Failed to parse GGUF file or map descriptor tree structure");
@@ -93,7 +67,8 @@ std::expected<void, std::string> EngineRunner::load_model() {
       if (l < 0 || l >= (int)target_blocks)
         return std::unexpected("DSpark target layer " + std::to_string(l) +
                                " is outside the target's " + std::to_string((int)target_blocks) + " blocks");
-    engine.has_dspark_model = true;
+    engine.spec_tap_request.layers = dc.target_layers;
+    engine.spec_tap_request.window = dc.swa;
     if (!config.dspark_dump_path.empty()) {
       // Header: "DSPK" magic, int32 version 1, int32 n_taps, int32 n_embd; then per decoded
       // token: int32 position, int32 input token id, float32 features[n_taps * n_embd].

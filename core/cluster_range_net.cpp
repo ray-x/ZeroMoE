@@ -19,7 +19,7 @@
 #include "cluster_link.hpp"
 #include <cuda_runtime.h>
 #include "cluster_session.hpp"
-#include "dspark_draft.hpp"
+#include "drafter_factory.hpp"
 #include "ggml.h"
 #include "ggml_deepseek_v41_graph.hpp"
 #include "ggml_glm5next_graph.hpp"
@@ -220,33 +220,35 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
   LambdaHandler handler;
   // The verify pass whose acceptance the master has not told us yet (pending_S == 0: none).
   int pending_pos = -1, pending_S = 0, prepared_mask = 0;
-  // DSpark draft on this host (ZEROMOE_DSPARK_DRAFT, ZEROMOE_DSPARK_TARGET = target shard with token_embd/output,
-  // ZEROMOE_DSPARK_DEVICE = CUDA ordinal). With a draft the worker decides acceptance itself: it commits each
+  // DSpark draft on this host (dspark_draft, dspark_target = target shard with token_embd/output,
+  // dspark_device = CUDA ordinal). With a draft the worker decides acceptance itself: it commits each
   // verify pass at once, feeds the committed positions' taps to the draft and drafts the next block. Every RESULT
   // then carries, in its carry bytes after the HC carry: accepted count, block_size drafts, block_size confidences.
-  std::unique_ptr<zeromoe::dspark::Draft> draft;
-  // ZEROMOE_DSPARK_SEND_TAPS=1 (no worker draft): the master drafts. The worker still decides acceptance and commits,
+  std::unique_ptr<zeromoe::spec::Drafter> draft;
+  // dspark_send_taps = true (no worker draft): the master drafts. The worker still decides acceptance and commits,
   // and appends the committed rows' DSpark taps to each RESULT: int32 accepted, int32 rows, int32 pos0,
   // f16 taps[rows][n_taps][D].
-  const bool send_taps = dsv41 && std::getenv("ZEROMOE_DSPARK_SEND_TAPS") && std::getenv("ZEROMOE_DSPARK_SEND_TAPS")[0] == '1';
-  if (send_taps && !engine.has_dspark_model)
-    return std::unexpected("net worker: ZEROMOE_DSPARK_SEND_TAPS needs dspark_model_path (target taps) in the config");
-  const int n_taps = engine.has_dspark_model ? static_cast<int>(engine.dspark_config.target_layers.size()) : 0;
+  const bool send_taps = dsv41 && config.dspark_send_taps;
+  if (send_taps && !engine.spec_tap_request.active())
+    return std::unexpected("net worker: dspark_send_taps needs dspark_model_path (target taps) in the config");
+  const int n_taps = static_cast<int>(engine.spec_tap_request.layers.size());
   g_dspark_active = draft || send_taps;
   int committed_end = -1;  // position after the last committed token (draft mode)
   double draft_ms_sum = 0.0, inject_ms_sum = 0.0;
   long draft_calls = 0;
-  if (const char *dp = std::getenv("ZEROMOE_DSPARK_DRAFT"); dp && dp[0] && dsv41) {
-    const char *tp = std::getenv("ZEROMOE_DSPARK_TARGET");
-    const char *dv = std::getenv("ZEROMOE_DSPARK_DEVICE");
+  if (!config.dspark_draft.empty() && dsv41) {
+    const char *dp = config.dspark_draft.c_str();
+    const int dv = config.dspark_device;
     std::string why;
     const auto t_load = Clock::now();
-    draft = zeromoe::dspark::Draft::load(dp, tp ? tp : "", dv ? std::atoi(dv) : 1, why);
+    draft = zeromoe::spec::make_drafter({.kind = "dspark", .draft_path = config.dspark_draft, .target_path = config.dspark_target,
+                                         .device = dv, .resident_experts_file = config.dspark_resident_experts,
+                                         .expert_stats = config.dspark_expert_stats}, why);
     if (!draft) return std::unexpected("net worker: DSpark draft: " + why);
-    if (!engine.has_dspark_model)
+    if (!engine.spec_tap_request.active())
       return std::unexpected("net worker: DSpark draft needs dspark_model_path (target taps) in the config");
     LOG_INFO("[NET-WORKER-DSPARK] draft %s on CUDA%d loaded in %.1f s (block %d, window %d)\n", dp,
-             dv ? std::atoi(dv) : 1, ms_since(t_load) / 1000.0, draft->block_size(), draft->window());
+             dv, ms_since(t_load) / 1000.0, draft->block_size(), draft->window());
   }
   // Feed `rows` committed positions starting at `pos0` ([row][tap][D]), draft from `anchor` at `anchor_pos`,
   // and append [accepted, drafts..., confidence bits...] to the result.
@@ -257,7 +259,7 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
     for (int t = 0; t < rows; ++t)
       if (!draft->inject(feat + static_cast<size_t>(t) * row, pos0 + t)) { e = "draft inject failed"; return false; }
     inject_ms_sum += ms_since(t_i);
-    zeromoe::dspark::DraftResult dr;
+    zeromoe::spec::DraftBlock dr;
     if (!draft->draft(anchor, anchor_pos, dr)) { e = "draft pass failed"; return false; }
     draft_ms_sum += dr.ms;
     ++draft_calls;
@@ -332,7 +334,7 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
     std::vector<float> v_feat;
     if (draft || send_taps) {
       v_feat.resize(static_cast<size_t>(S) * n_taps * D);
-      io.dspark_features = v_feat.data();
+      io.taps = v_feat.data();
     }
     double graph_ms = 0.0;
     if (!deepseek_v41_verify_run(engine, lo, NL, static_cast<int>(sv.pos_base), S, ids.data(), io, &graph_ms)) {
@@ -515,34 +517,34 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
     if (send_taps) {
       const int base = static_cast<int>(sv.pos_base);
       if (is_prefill) {
-        if (engine.dspark_prefill_rows <= 0) { e = "prefill produced no DSpark taps"; return StepOutcome::Failed; }
+        if (engine.spec_taps.prefill_rows <= 0) { e = "prefill produced no DSpark taps"; return StepOutcome::Failed; }
         for (int vs = 2; vs <= 6; ++vs)  // build every verify graph now, not mid-decode
           if (!(prepared_mask & (1 << vs))) {
             if (!deepseek_v41_verify_prepare(engine, lo, NL, vs)) { e = "verify graph build failed"; return StepOutcome::Failed; }
             prepared_mask |= 1 << vs;
           }
-        taps_after(engine.dspark_prefill_features.data(), engine.dspark_prefill_rows, engine.dspark_prefill_pos0, 1, r);
+        taps_after(engine.spec_taps.prefill.data(), engine.spec_taps.prefill_rows, engine.spec_taps.prefill_pos0, 1, r);
         committed_end = base + S;
       } else {
-        if (engine.dspark_features_pos != base) { e = "decode step produced no DSpark taps"; return StepOutcome::Failed; }
-        taps_after(engine.dspark_features.data(), 1, base, 1, r);
+        if (engine.spec_taps.decode_pos != base) { e = "decode step produced no DSpark taps"; return StepOutcome::Failed; }
+        taps_after(engine.spec_taps.decode.data(), 1, base, 1, r);
       }
     } else if (draft) {
       const int base = static_cast<int>(sv.pos_base);
       if (is_prefill) {
-        if (engine.dspark_prefill_rows <= 0) { e = "prefill produced no DSpark taps"; return StepOutcome::Failed; }
+        if (engine.spec_taps.prefill_rows <= 0) { e = "prefill produced no DSpark taps"; return StepOutcome::Failed; }
         draft->reset();
         for (int vs = 2; vs <= draft->block_size() + 1; ++vs)  // build every verify graph now, not mid-decode
           if (!(prepared_mask & (1 << vs))) {
             if (!deepseek_v41_verify_prepare(engine, lo, NL, vs)) { e = "verify graph build failed"; return StepOutcome::Failed; }
             prepared_mask |= 1 << vs;
           }
-        if (!dspark_after(engine.dspark_prefill_features.data(), engine.dspark_prefill_rows, engine.dspark_prefill_pos0,
+        if (!dspark_after(engine.spec_taps.prefill.data(), engine.spec_taps.prefill_rows, engine.spec_taps.prefill_pos0,
                           1, r.ids[0], base + S, r, e))
           return StepOutcome::Failed;
       } else {
-        if (engine.dspark_features_pos != base) { e = "decode step produced no DSpark taps"; return StepOutcome::Failed; }
-        if (!dspark_after(engine.dspark_features.data(), 1, base, 1, r.ids[0], base + 1, r, e)) return StepOutcome::Failed;
+        if (engine.spec_taps.decode_pos != base) { e = "decode step produced no DSpark taps"; return StepOutcome::Failed; }
+        if (!dspark_after(engine.spec_taps.decode.data(), 1, base, 1, r.ids[0], base + 1, r, e)) return StepOutcome::Failed;
       }
     }
     r.us_compute = static_cast<std::uint32_t>(ms_since(t0) * 1000.0);
@@ -783,37 +785,37 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
     }
     return {};
   }
-  if (const char *th_env = std::getenv("ZEROMOE_DSPARK_THRESHOLD"); th_env && th_env[0] && dsv41) {
+  if (config.dspark_threshold >= 0.0 && dsv41) {
     // Speculative decode with the worker's DSpark draft. Each pass sends the anchor plus the leading drafts whose
-    // confidence is >= threshold (at most ZEROMOE_DSPARK_MAX_DRAFTS, default 5); no draft above it = a plain step.
-    const float th = static_cast<float>(std::atof(th_env));
+    // confidence is >= threshold (at most dspark_max_drafts, default 5); no draft above it = a plain step.
+    const float th = static_cast<float>(config.dspark_threshold);
     g_dspark_active = true;
-    const char *mx = std::getenv("ZEROMOE_DSPARK_MAX_DRAFTS");
-    const int kmax = std::clamp(mx && mx[0] ? std::atoi(mx) : 5, 0, 7);
-    // ZEROMOE_DSPARK_COST="c1,c2,...": measured ms of a pass that verifies 1, 2, ... positions (both ranges + link,
-    // without the draft); ZEROMOE_DSPARK_DRAFT_MS: the draft's time per pass. Set: expected-rate policy instead of
+    const int kmax = std::clamp(config.dspark_max_drafts, 0, 7);
+    // dspark_cost = "c1,c2,...": measured ms of a pass that verifies 1, 2, ... positions (both ranges + link,
+    // without the draft); dspark_draft_ms: the draft's time per pass. Set: expected-rate policy instead of
     // the fixed threshold.
     std::vector<double> cost_ms;
-    if (const char *cs = std::getenv("ZEROMOE_DSPARK_COST"); cs && cs[0]) {
-      std::stringstream ss(cs);
+    if (!config.dspark_cost.empty()) {
+      std::stringstream ss(config.dspark_cost);
       for (std::string item; std::getline(ss, item, ',');) cost_ms.push_back(std::atof(item.c_str()));
     }
-    const char *dm = std::getenv("ZEROMOE_DSPARK_DRAFT_MS");
-    const double cost_draft = dm && dm[0] ? std::atof(dm) : 6.0;
+    const double cost_draft = config.dspark_draft_ms;
     constexpr int B = 5;
-    // ZEROMOE_DSPARK_MASTER_DRAFT=<draft.gguf> (+ ZEROMOE_DSPARK_TARGET shard, ZEROMOE_DSPARK_DEVICE): the draft runs
-    // on this host; the worker (ZEROMOE_DSPARK_SEND_TAPS=1) returns the committed rows' taps instead of drafts.
-    std::unique_ptr<zeromoe::dspark::Draft> mdraft;
+    // dspark_master_draft = <draft.gguf> (+ dspark_target shard, dspark_device): the draft runs
+    // on this host; the worker (dspark_send_taps = true) returns the committed rows' taps instead of drafts.
+    std::unique_ptr<zeromoe::spec::Drafter> mdraft;
     double m_draft_ms = 0, m_inject_ms = 0;
     std::vector<float> tap_buf;
     long m_calls = 0;
-    if (const char *dp = std::getenv("ZEROMOE_DSPARK_MASTER_DRAFT"); dp && dp[0]) {
-      const char *tp = std::getenv("ZEROMOE_DSPARK_TARGET");
-      const char *dv = std::getenv("ZEROMOE_DSPARK_DEVICE");
+    if (!config.dspark_master_draft.empty()) {
+      const char *dp = config.dspark_master_draft.c_str();
+      const int dv = config.dspark_device;
       std::string why;
-      mdraft = zeromoe::dspark::Draft::load(dp, tp ? tp : "", dv ? std::atoi(dv) : 1, why);
+      mdraft = zeromoe::spec::make_drafter({.kind = "dspark", .draft_path = config.dspark_master_draft, .target_path = config.dspark_target,
+                                            .device = dv, .resident_experts_file = config.dspark_resident_experts,
+                                            .expert_stats = config.dspark_expert_stats}, why);
       if (!mdraft) return std::unexpected("net master: DSpark draft: " + why);
-      LOG_INFO("[NET-MASTER-DSPARK] draft %s on CUDA%d (taps from the worker)\n", dp, dv ? std::atoi(dv) : 1);
+      LOG_INFO("[NET-MASTER-DSPARK] draft %s on CUDA%d (taps from the worker)\n", dp, dv);
     }
     bool parse_skip_draft = false;
     // `prefix`: bytes of HC carry ahead of the DSpark block (plain/prefill steps carry the HC gate first).
@@ -837,7 +839,7 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
           if (!mdraft->inject(feat + static_cast<size_t>(t) * row_floats, hdr[2] + t)) return false;
         m_inject_ms += ms_since(t_i);
         if (parse_skip_draft) return true;  // pipe chain: taps injected, the guess comes from the previous block
-        zeromoe::dspark::DraftResult res;
+        zeromoe::spec::DraftBlock res;
         if (!mdraft->draft(o.ids[static_cast<size_t>(acc) - 1], hdr[2] + hdr[1], res)) return false;
         m_draft_ms += res.ms;
         ++m_calls;
@@ -860,14 +862,14 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
     int acc = 0;
     std::vector<int> drafts;
     std::vector<float> conf;
-    if (!parse(last_out, 1, static_cast<size_t>(HC) * sizeof(float), acc, drafts, conf)) return std::unexpected("net master: the worker returned no DSpark draft (ZEROMOE_DSPARK_DRAFT unset?)");
-    if (const char *pp = std::getenv("ZEROMOE_DSPARK_PIPE"); pp && pp[0] == '1') {
+    if (!parse(last_out, 1, static_cast<size_t>(HC) * sizeof(float), acc, drafts, conf)) return std::unexpected("net master: the worker returned no DSpark draft (dspark_draft unset in the worker config?)");
+    if (config.dspark_pipe) {
       // Pipelined one-token decode. While the worker computes position p, this host runs its layers for the
       // draft's guess of the token at p + 1. When the worker's token equals the guess, that boundary goes out at
       // once (this host's range overlaps the worker's); otherwise the Engram history and the one-token graph's
       // device state are rewound and position p + 1 is computed again with the real token. The worker only ever
       // sees real tokens; every token is the worker's argmax, as in a plain decode.
-      if (!mdraft) return std::unexpected("net master: ZEROMOE_DSPARK_PIPE needs ZEROMOE_DSPARK_MASTER_DRAFT");
+      if (!mdraft) return std::unexpected("net master: dspark_pipe needs dspark_master_draft");
       const size_t prow = static_cast<size_t>(D) * HC;
       std::vector<float> phid(static_cast<size_t>(D)), bnd_cur(prow), car_cur(HC), bnd_spec(prow), car_spec(HC);
       auto a_pass = [&](int tok, int p, std::vector<float> &bnd, std::vector<float> &car) -> std::expected<void, std::string> {

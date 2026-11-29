@@ -8,6 +8,80 @@
 - **Placement:** dual GPU — 5060 Ti core (dense/attention/KV/LM head) + 3090 expert vault (22 GiB
   hot set), 64 GiB DDR pool, SSD-offloaded cold experts.
 
+## Update 2026-11-27 (3): `graph_prefill_split = "auto"` is safe but changes nothing on host A; planner decode constant calibrated
+
+Single-host GLM, host A (RTX 3090 + RTX 5060 Ti CoreEngine, 13.01 GiB of dense weights on the 5060 Ti), 985-token prompt, `graph_prefill_chunk = 128`,
+8 generated tokens (`zeromoe bench --bench-prompt`), `graph_offload_ddr_gib = 80`, model files dropped from the page cache before each run:
+
+| graph_prefill_split | prefill 985 tokens | decode |
+|---|---|---|
+| 0.63 (default), 2 runs, master | 25.66, 25.69 tok/s (38.38 s, 38.34 s) | 1.16 tok/s (incl. decode-graph setup) |
+| "auto" (= 0.33 here), 2 runs | 25.73, 25.59 tok/s (38.29 s, 38.50 s) | 1.16-1.17 |
+| 0.63, build `af9b84d` (before the planner) | 25.87 tok/s | 1.31 (8-token wall, one run) |
+
+- No difference: the prefetch ring is OFF for both ("ring + workspace need 5.54 GiB at 0.63 / 3.74 at 0.33, 1.34 GiB free": the 5060 Ti has 13 GiB of
+  dense weights), and the graphs are identical (9751 nodes, 601 splits, 0.57 GiB workspace). On this single-host layout the setting has no effect.
+  It could matter only where the core GPU has VRAM for the ring; the 0.63 default is right when the core GPU is the x16 card
+  (balanced share ~0.66) and about 2x too high when it is the x8 card (balanced 0.34-0.36, `tools/pcie_split_bench.cu`: 0.63 takes 1.75-1.87x the
+  optimum copy time). Default left at 0.63.
+- Bug found and fixed (`5b7e7f3`): the graph build (`ggml_glm5next_graph_build.cpp`) read the raw setting for its own compute split and treated
+  anything outside (0, 1) as "no split", so "auto" (a negative sentinel) disabled it there while the ring resolved it to 0.33. The 985-token graph then
+  needed 2.1+ GiB on the 5060 Ti and ran out of memory. `resolved_prefill_split()` is now the single resolver for both.
+- Host-memory check (pre-existing, flaky): `prefill batch ... (host: 11.9 GiB available, 13.0 needed); declining before any allocation`
+  made two default-split runs fail with the 84 GiB pool; 80 GiB plus dropping the model from the page cache avoids it.
+- Planner calibration (`0e3c5e4`): decode workspace constant 1.5 GiB instead of 2.25 (peak on the 5060 Ti: 14.91 GiB used with 13.01 GiB dense, 0.34 GiB
+  decode arena, ~0.29 GiB context). With 2.25 the planner refused this single-host run (15.60 GiB needed, 15.26 free).
+- `--prompt` no longer exists (the native engine ignored it; only the removed EXL3 path honoured it): use `zeromoe bench --bench-prompt <file>` for a prompt run.
+
+## Update 2026-11-27 (2): GLM-DSA decode memory planner; `--full-fit` gate passes on both hosts
+
+`GlmDsaGraphModel::plan_decode_memory()` (`glm5next_decode_memory_needs()` in `models/glm/ggml_glm5next_graph_partial.cpp`) now reports
+Fits or Insufficient instead of Unknown, and the adapter is `graph_only()` (an Insufficient plan stops startup with its reason; there is
+no layered GLM-DSA decode). Floor per GPU, before any optional expert hot set (zero is valid, every expert then streams from DDR):
+- core GPU: dense weights of the owned layers (+ LM head) + max(prefill graph 1.75 GiB + 0.85 MiB/token of the chunk, decode graph = 2.25 GiB
+  workspace + device decode-state arena: latent KV per owned layer at `context_size` rounded up to 256, F16, plus the sparse-indexer key
+  caches as an upper bound). The prompt and decode graphs are not resident together, so they do not add. The hot-set auto budget
+  (`core_hot_budget_gib`) does add them, as a generous reserve; that sum is wrong as a requirement: it rejected host B's RTX 2080 Ti
+  (10.78 GiB needed, 10.40 free) although the engine runs there with a hot budget of 0 and 3.385 GiB free after the graph build.
+- second GPU: 1 GiB assist ring/allocator floor (+ 2.75 GiB when a prefill chunk is >= 64 tokens).
+
+Checked on hardware at `535d63d`: host A split-39 config Fits (core 8.87 / 15.26 GiB, second 1.00 / 23.32); `context_size = 131072`
+still Fits (14.2 GiB) and the first formula (sum) was Insufficient there at 15.98 > 15.26; the device state arena the engine logs (0.16-0.18
+GiB at capacity 4096) matches the planner's 0.17 GiB KV term. Two-host split 39, 96 forced tokens: host B Fits (8.98 / 10.40 GiB),
+`check_full_graph_moe_run.py --full-fit` PASS on both nodes (`memory_plan=fits`, `layered_s1_forwards=0`), 109.10 ms/token = 9.17 tok/s
+(88.4% drafts). Not checked: the Insufficient path with the final formula (needs a context of ~250K tokens), the sparse-indexer term on a long
+prompt (no sparse-decode log exists), a second-GPU shortfall.
+
+**NextN acceptance gap: not established.** llama.cpp's own MTP acceptance varies with the prompt: 90.4% (75/83, compiler prompt, the "~90%"
+reference), 84.9% (73/86), 88.1% (74/84), 84.9% (73/86) on three more prompts; pooled 295/339 = 87.0%
+(`~/Projects/ZeroMoE-handoff/spec-refactor-2026-11-26/llamacpp-spec-ref/results-*.txt`). Ours on the 22-token cluster prompt: 87.4-89.5%
+(83-85 of 95). One standard error at ~90 drafts is about 3 points, so ours sits inside llama.cpp's range. A real comparison needs the same
+text on both sides.
+
+## Update 2026-11-27: split 39 is 1.7% faster than split 40 (9.03 tok/s, forced tokens) with a larger host B pool
+
+NextN pipeline, 96 forced tokens (`bench/glm53/cluster/forced-tokens.txt`), master `af9b84d` builds on both hosts (host A RTX 3090 +
+RTX 5060 Ti, host B RTX 3090 + RTX 2080 Ti, 10 GbE), split k = host A runs layers [0, k). Per-host times from `[NET-NEXTN-PIPE]`
+(steps 2+): host A's pass on the speculative token, host B's compute.
+
+| split | host A pass | host B compute | ms/token | tok/s | drafts accepted | disk loads (A / B) |
+|---|---|---|---|---|---|---|
+| 41 | 102.8 | 86.1 | 113.77 | 8.79 | 89.5% | 0 / 0 |
+| 40 (the previous config), 2 runs | 100.6 | 91.9 | 112.74, 112.58 | 8.87, 8.88 | 89.5% | 0 / 0 |
+| 39, B pool 84 GiB | 97.4 | 103.1 | 116.18 | 8.61 | 91.6% | 0 / **20** (spilled) |
+| **39, B pool 87 GiB**, 3 runs (2 with overrides, 1 from the new config files) | 97.4-97.6 | 92.8 | 110.99, 110.48, 110.51 | **9.01, 9.05, 9.05** | 87.4% | 0 / 0 |
+
+- Run-to-run noise is about +-0.2 ms (split 40 twice: 112.74 / 112.58), so split 39 at 110.5-111.0 ms is a real 1.7% gain.
+- Host A is the bottleneck at 40 (its pass 100.6 ms against B's 91.9); each layer moved to host B saves about 3 ms of A's pass and
+  costs B about 1 ms. At 39 the hosts are nearly balanced (97.5 vs 92.8). Split 38 is untested; B's compute would rise and the
+  DDR pool need with it.
+- Every layer adds about 2.7 GiB to a host's DDR pool need. Host B at 39 layers needs about 87 GiB; the 84 GiB of the split-40 config
+  spilled 20 experts to disk and cost ~10 ms/token (116.2 ms). Use `configs/cluster/glm53_split39_{a,b}.toml`
+  (`CFG_BASE=glm53_split39 bench/glm53/cluster/run-pair.sh`): host B `graph_offload_ddr_gib = 87`, `host_ram_gb = 106`.
+- The split-40 run is also the GLM two-host regression gate for the speculation refactor: 8.87 tok/s, no layered calls, predictions
+  equal the forced list in 94 of 96 positions. `check_full_graph_moe_run.py --full-fit` still FAILS for GLM because the adapter has no
+  decode memory planner (`memory_plan=unknown`); the runs themselves are clean (`layered_s1_forwards=0`).
+
 ## Update 2026-11-26: NextN (MTP) pipelined decode, 8.6-8.9 tok/s (forced tokens) on two hosts
 
 Same hosts and split as below (host A RTX 3090 + RTX 5060 Ti, layers 0-39; host B RTX 3090 + RTX 2080 Ti, layers 40-77

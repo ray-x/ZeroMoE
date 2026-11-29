@@ -24,6 +24,16 @@ CUDA_ARCH=$(CUDA_ARCH="${CUDA_ARCH:-}" "$ROOT/scripts/detect_cuda_arch.sh")
 
 if [[ -n $GGML_PREBUILT ]]; then
   [[ -f $GGML_PREBUILT/src/ggml-cuda/libggml-cuda.so ]] || { echo "no ggml build at $GGML_PREBUILT"; exit 1; }
+  # The prebuilt must carry the current patch series. scripts/build_ggml.sh records a hash of it next to the build; a different
+  # hash means older kernels (e.g. no patch 0021: a different MMQ code path, which changed a DeepSeek token stream on 2026-11-27).
+  # A prebuilt without a manifest cannot be verified: rebuild it with scripts/build_ggml.sh to get one.
+  WANT_MANIFEST=$(cat "$ROOT"/patches/ggml/*.patch "$ROOT"/patches/ggml-host-node/*.patch | sha256sum | cut -d" " -f1)
+  MANIFEST_FILE=$(dirname "$GGML_PREBUILT")/patch-manifest.sha256
+  if [[ -f $MANIFEST_FILE ]]; then
+    [[ $(cat "$MANIFEST_FILE") == "$WANT_MANIFEST" ]] || { echo "GGML_PREBUILT $GGML_PREBUILT was built from a different ggml patch set than this checkout's patches/; rebuild it with scripts/build_ggml.sh"; exit 1; }
+  else
+    echo "WARNING: $GGML_PREBUILT has no patch-manifest.sha256; cannot verify that it carries the current ggml patches (rebuild with scripts/build_ggml.sh to get one)" >&2
+  fi
   # The binary records this directory as its RUNPATH. One that lives inside another worktree
   # disappears when that worktree is cleaned up and the loader silently falls back to the system
   # libggml (sm_86 only, no PTX), which fails on the sm_120 GPU.

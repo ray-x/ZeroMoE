@@ -13,15 +13,7 @@
 #include "cuda_manager.hpp"
 #include "kquant_dequant.hpp"
 #include "engine_config.hpp"
-#include "exl3_cpu.hpp"
-#include "exl3_cuda.hpp"
-#include "exl3_gpu.hpp"
 #include "cuda_kernel_dispatcher.hpp"
-#include "exl3_format.hpp"
-#include "exl3_model_loader.hpp"
-#if defined(ZEROMOE_USE_GGML_CUDA)
-#include "exl3_ggml_ffn.hpp"
-#endif
 
 #include <iostream>
 #include <cassert>

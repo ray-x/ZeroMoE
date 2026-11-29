@@ -89,5 +89,9 @@ if ! grep -Fq "#define GGML_COMMIT  \"$GGML_COMMIT_RESOLVED\"" "$OUT/ggml-build/
     exit 1
 fi
 
+# Record which patch set this build carries (the required series, in order). scripts/build_with_ggml.sh refuses a prebuilt whose
+# manifest differs from the current patches: a stale prebuilt silently runs older kernels (a prebuilt without patch 0021, the
+# MMQ rework, changed a DeepSeek token stream on 2026-11-27).
+cat "$ROOT"/patches/ggml/*.patch "$ROOT"/patches/ggml-host-node/*.patch | sha256sum | cut -d" " -f1 > "$OUT/patch-manifest.sha256"
 echo "ggml built: $OUT/ggml-build"
 echo "PTX images in libggml-cuda: $(cuobjdump --list-ptx "$OUT/ggml-build/src/ggml-cuda/libggml-cuda.so" 2>/dev/null | grep -c 'PTX file')"

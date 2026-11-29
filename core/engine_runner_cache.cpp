@@ -588,8 +588,7 @@ std::expected<void, std::string> EngineRunner::setup_vram_expert_cache() {
     // CPU from the DDR arenas, so the legacy VRAM expert cache (pinned + LRU
     // tiers) and the active-layer area are never filled or consulted: a run
     // measured 0 / 4650 slots filled and 0 hits while reserving 6.4 GiB.
-    // Disable them whenever the Qwen4Exp decode graph is requested, except
-    // when its selected-layer EXL3 custom op explicitly borrows these slots.
+    // Disable them whenever the Qwen4Exp decode graph is requested.
     // The explicit qwen4exp_option_b_disable_legacy_cache key stays honoured
     // for runs that still use the older prefill-only graph.
     const bool qwen_full_graph_decode =
@@ -598,11 +597,8 @@ std::expected<void, std::string> EngineRunner::setup_vram_expert_cache() {
     const bool graph_owns_expert_storage =
         engine.cuda_moe_full_graph_decode_required &&
         graph_engine_caps(engine).owns_expert_storage;
-    const bool exl3_ggml_bridge_enabled =
-        !engine.exl3_ggml_bridge_model_path.empty();
     const bool option_b_disable_legacy_cache =
-        ((qwen_full_graph_decode || graph_owns_expert_storage) &&
-         !exl3_ggml_bridge_enabled) ||
+        (qwen_full_graph_decode || graph_owns_expert_storage) ||
         (config.qwen4exp_option_b_disable_legacy_cache &&
          config.qwen4exp_option_b_top_n > 0 &&
          engine.family_ops.family == ModelFamily::Qwen4Exp);

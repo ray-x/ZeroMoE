@@ -68,10 +68,10 @@ static ggml_tensor *build_qwen35moe_graph_layer(FullGraph &g,
     if (decode || g.prefill_device_state_inputs) {
       hist_in = new_device_state_tensor(
           g, GGML_TYPE_F32, {hist, g.conv_dim, 1},
-          "qwen35_gdn_history");
+          "qwen35_gdn_history", layer);
       state_in = new_device_state_tensor(
           g, GGML_TYPE_F32, {g.gdn_hd, g.gdn_hd, g.Hv_gdn, 1},
-          "qwen35_gdn_state");
+          "qwen35_gdn_state", layer);
       if (!hist_in || !state_in)
         return nullptr;
       g.gdn_hist_storage.push_back(hist_in);
@@ -139,10 +139,10 @@ static ggml_tensor *build_qwen35moe_graph_layer(FullGraph &g,
       // full-capacity cast disappears.
       ggml_tensor *k_cache = new_device_state_tensor(
           g, qwen4exp_decode_kv_type(), {g.hd, g.kv_capacity * g.Hkv},
-          "qwen35_decode_kv_k");
+          "qwen35_decode_kv_k", layer);
       ggml_tensor *v_cache = new_device_state_tensor(
           g, qwen4exp_decode_kv_type(), {g.hd, g.kv_capacity * g.Hkv},
-          "qwen35_decode_kv_v");
+          "qwen35_decode_kv_v", layer);
       if (!k_cache || !v_cache)
         return nullptr;
       g.kv_state_k.push_back(k_cache);
@@ -664,7 +664,7 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
       if (g.decode_mode) {
         ph = new_device_state_tensor(
             g, GGML_TYPE_F32, {hist, g.D * g.HC, 1},
-            "qwen_full_decode_ple_history");
+            "qwen_full_decode_ple_history", l);
         g.ple_hist_storage = ph;
       } else {
         ph = host_input(
@@ -753,10 +753,10 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
     ggml_tensor *si = nullptr;
     if (g.decode_mode || g.prefill_device_state_inputs) {
       hi = new_device_state_tensor(g, GGML_TYPE_F32, {hist, g.conv_dim, 1},
-                                    "qwen_full_decode_gdn_history");
+                                    "qwen_full_decode_gdn_history", l);
       si = new_device_state_tensor(
           g, GGML_TYPE_F32, {g.gdn_hd, g.gdn_hd, g.Hv_gdn, 1},
-          "qwen_full_decode_gdn_state");
+          "qwen_full_decode_gdn_state", l);
       g.gdn_hist_storage.push_back(hi);
       g.gdn_state_storage.push_back(si);
     } else {
@@ -827,10 +827,10 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
     if (g.decode_mode) {
       ggml_tensor *k_cache = new_device_state_tensor(
           g, qwen4exp_decode_kv_type(), {g.hd, g.kv_capacity * g.Hkv},
-          "qwen_full_decode_kv_k");
+          "qwen_full_decode_kv_k", l);
       ggml_tensor *v_cache = new_device_state_tensor(
           g, qwen4exp_decode_kv_type(), {g.hd, g.kv_capacity * g.Hkv},
-          "qwen_full_decode_kv_v");
+          "qwen_full_decode_kv_v", l);
       if (!k_cache || !v_cache)
         return false;
       g.kv_state_k.push_back(k_cache);
@@ -904,8 +904,6 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
     ggml_tensor **ids_out_param =
         ids_tap ? &layer_ids_for_usage : nullptr;
     if (!moe) {
-      if (g.exl3_bridge_failed)
-        return false;
       const auto t_wlookup_start = std::chrono::steady_clock::now();
       SplitExpertWeight ge =
           expert_weight_split(g, g.ctx, l, "ffn_gate_exps.weight");
@@ -936,8 +934,6 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
                   split_ok ? de.gpu : nullptr, split_ids, nullptr,
                   ids_out_param, nullptr);
     }
-    if (g.exl3_bridge_failed)
-      return false;
     if (ids_tap && layer_ids_for_usage && g.usage_track_ids) {
       // Disjoint write: this layer's [topk, S] ids go into its own slice of the
       // preallocated buffer, with no dependency on any other layer's node.

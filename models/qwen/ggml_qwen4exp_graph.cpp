@@ -80,30 +80,7 @@ bool g_config_full_graph_decode = true;
 bool g_config_prefill_state_handoff = false;
 
 ggml_backend_t full_graph_cuda_scheduler_backend(FullGraph &g) {
-  if (!g.engine || !g.engine->exl3_gpu_executor)
-    return g.cuda_raw;
-  if (!g.exl3_cuda_adapter) {
-    g.exl3_cuda_adapter = exl3_ggml_cuda_backend_wrap(g.cuda_raw, false);
-    if (!g.exl3_cuda_adapter &&
-        !g.engine->exl3_ggml_bridge_model_path.empty()) {
-      LOG_ERROR("[EXL3-GGML-BRIDGE] CUDA backend adapter creation failed; "
-                "refusing to fall back to GGUF experts\n");
-      g.exl3_bridge_failed = true;
-    }
-    if (g.exl3_cuda_adapter && g.engine->exl3_ggml_graph_capture &&
-        !exl3_ggml_cuda_backend_set_graph_capture(
-            g.exl3_cuda_adapter, true)) {
-      LOG_ERROR("[EXL3-GGML-BRIDGE] failed to configure CUDA graph capture\n");
-      ggml_backend_free(g.exl3_cuda_adapter);
-      g.exl3_cuda_adapter = nullptr;
-      if (!g.engine->exl3_ggml_bridge_model_path.empty())
-        g.exl3_bridge_failed = true;
-    } else if (g.exl3_cuda_adapter &&
-               g.engine->exl3_ggml_graph_capture) {
-      LOG_INFO("[EXL3-GGML-BRIDGE] segmented CUDA graph capture enabled\n");
-    }
-  }
-  return g.exl3_cuda_adapter ? g.exl3_cuda_adapter : g.cuda_raw;
+  return g.cuda_raw;
 }
 
 } // namespace qwen4exp_graph
@@ -235,6 +212,22 @@ std::unique_ptr<FullGraph> extract_decode_arena_owner(
   g.expert.base = nullptr;
   g.expert.capacity = 0;
   g.expert.used = 0;
+  return owner;
+}
+
+std::unique_ptr<FullGraph> extract_prefill_dense_owner(FullGraph &g) {
+  if (!g.dense.buffer || g.dense_source_graph)
+    return nullptr;
+  auto owner = std::make_unique<FullGraph>();
+  owner->ready = true;
+  owner->engine = g.engine;
+  owner->device = g.device;
+  owner->n_layers = g.n_layers;
+  owner->layer_lo = g.layer_lo;
+  owner->layer_hi = g.layer_hi;
+  owner->dense = g.dense;
+  g.dense = {};
+  owner->dense_addrs = std::move(g.dense_addrs);
   return owner;
 }
 
@@ -573,34 +566,47 @@ bool qwen4exp_full_graph_prepare(StreamingEngine &engine, int S, int pos_base,
   // object only as the owner of its already-populated dense/expert buffers
   // and stable tensor-address maps.
   FullGraph *prefill_weight_source = nullptr;
-  if (reuse_prefill_weight_arenas && g_graph_prefill_arena_owner &&
+  // A whole-layer GPU 1 block owns arenas (dense1/expert1) the prefill graph
+  // never creates, and its placement must not be rebound to a borrowed layout.
+  // Build fresh instead of borrowing, so all four arenas have one owner.
+  const bool gpu1_whole_layer_block = qwen4exp_gpu1_block_requested();
+  if (!gpu1_whole_layer_block && reuse_prefill_weight_arenas &&
+      g_graph_prefill_arena_owner &&
       g_graph_prefill_arena_owner->ready &&
       g_graph_prefill_arena_owner->engine == &engine &&
       g_graph_prefill_arena_owner->device == dev &&
-      g_graph_prefill_arena_owner->dense.buffer &&
-      (g_graph_prefill_arena_owner->expert.buffer ||
-       g->device_expert_layers == 0) &&
-      g_graph_prefill_arena_owner->device_expert_layers ==
-          g->device_expert_layers &&
-      g_graph_prefill_arena_owner->device_expert_trailing ==
-          g->device_expert_trailing &&
-      g_graph_prefill_arena_owner->device_expert_partial_gate_up ==
-          g->device_expert_partial_gate_up &&
-      g_graph_prefill_arena_owner->split_gpu_expert_ids ==
-          g->split_gpu_expert_ids) {
+      g_graph_prefill_arena_owner->layer_lo == g->layer_lo &&
+      g_graph_prefill_arena_owner->range_end() == g->range_end() &&
+      !g_graph_prefill_arena_owner->dense_source_graph &&
+      g_graph_prefill_arena_owner->dense.buffer) {
     prefill_weight_source = g_graph_prefill_arena_owner.get();
+    const bool reuse_experts =
+        prefill_weight_source->expert.buffer &&
+        prefill_weight_source->device_expert_layers == g->device_expert_layers &&
+        prefill_weight_source->device_expert_trailing == g->device_expert_trailing &&
+        prefill_weight_source->device_expert_partial_gate_up == g->device_expert_partial_gate_up &&
+        prefill_weight_source->split_gpu_expert_ids == g->split_gpu_expert_ids &&
+        prefill_weight_source->split_gpu1_expert_ids == g->split_gpu1_expert_ids &&
+        prefill_weight_source->gpu1_expert_layers == g->gpu1_expert_layers;
+    if (!reuse_experts && (prefill_weight_source->expert.buffer ||
+                          prefill_weight_source->expert1.buffer ||
+                          !prefill_weight_source->expert_soft.empty())) {
+      // The previous borrower is already gone. Preserve the dense buffer
+      // while dropping the incompatible expert arena and its tensor views.
+      auto dense_owner = extract_prefill_dense_owner(*prefill_weight_source);
+      g_graph_prefill_arena_owner = std::move(dense_owner);
+      prefill_weight_source = g_graph_prefill_arena_owner.get();
+    }
     if (prefill_weight_source->sched) {
       ggml_backend_sched_free(prefill_weight_source->sched);
       prefill_weight_source->sched = nullptr;
     }
     g->dense_source_graph = prefill_weight_source;
-    // A split config has no resident expert layers in the prefill graph, so the
-    // owner has no expert arena to lend; borrow the dense arena only.
-    if (prefill_weight_source->expert.buffer)
+    if (reuse_experts)
       g->expert_source_graph = prefill_weight_source;
     LOG_INFO("[GGML-QWEN-FULL] reusing retained dense%s weight arenas "
              "for new prompt shape S=%d\n",
-             prefill_weight_source->expert.buffer ? "/expert" : "", S);
+             reuse_experts ? "/expert" : "", S);
   } else if (g_graph_prefill_arena_owner) {
     // A different engine/device/residency layout cannot safely bind to these
     // addresses. g_graph (the borrower) was destroyed above, so the owner is
@@ -613,10 +619,8 @@ bool qwen4exp_full_graph_prepare(StreamingEngine &engine, int S, int pos_base,
   if (!g->cuda_raw || !g->cuda || !g->cpu)
     return false;
   verify_cuda_graphs_compiled_in(g->cuda_raw);
-  g->cpu_threads = g->decode_mode
-      ? std::max<long>(g->engine->omp_max_threads,
-                       static_cast<long>(std::thread::hardware_concurrency()))
-      : g->engine->omp_max_threads;
+  g->cpu_threads = g->decode_mode ? decode_cpu_threads(*g->engine)
+                                  : g->engine->omp_max_threads;
   ggml_backend_cpu_set_n_threads(g->cpu, g->cpu_threads);
   ggml_threadpool_params cpu_tp_params =
       ggml_threadpool_params_default(g->cpu_threads);

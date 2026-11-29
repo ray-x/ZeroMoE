@@ -6,6 +6,7 @@
 #include "graph_settings_global.hpp"
 #include "gguf_loader.hpp"
 #include "dspark_config.hpp"
+#include "taps.hpp"
 #include "direct_io.hpp"
 #include "io_uring_backend.hpp"
 #include "posix_fadvise_compat.hpp"
@@ -32,8 +33,6 @@
 
 class CudaManager;  // forward decl — defined in cuda_manager.hpp; engine holds a pointer
 class StreamingEngine;
-class Exl3GpuExecutor;
-class Exl3CpuMatrixCache;
 
 // GLM5NEXT KDA's production CUDA state is owned by CudaManager, but prompt
 // cache save/restore is owned by the generation loop. These narrow bridges
@@ -354,19 +353,15 @@ public:
     // Separate DeepSeek-V4.1 Engram table sidecar. Its tensors are addressed
     // on demand; its GGUF architecture/KV metadata must not override model_file.
     GGUFFile engram_model_file;
-    // DSpark draft (config_.dspark_model_path): header + validated config only. The
-    // decode graph taps the HC-mean of the residual stream entering each
-    // `dspark_config.target_layers` layer and publishes it in `dspark_features`
-    // ([taps][n_embd], position `dspark_features_pos`).
+    // DSpark draft (config_.dspark_model_path): header + validated config only.
     GGUFFile dspark_model_file;
-    bool has_dspark_model = false;
     zeromoe::dspark::Config dspark_config;
-    std::vector<float> dspark_features;
-    int dspark_features_pos = -1;
-    // Prompt taps of the last prefill on this range: [rows][taps][n_embd] for positions
-    // dspark_prefill_pos0 .. dspark_prefill_pos0 + rows - 1 (at most the draft window).
-    std::vector<float> dspark_prefill_features;
-    int dspark_prefill_pos0 = -1, dspark_prefill_rows = 0;
+    // The one speculative-drafter tap mechanism (models/spec/taps.hpp). spec_tap_request is set when a drafter's metadata is
+    // loaded (DSpark: dspark_config.target_layers and its window); a model graph that supports taps appends the HC-mean of the
+    // residual stream entering each requested layer and publishes it in spec_taps (decode: [taps][n_embd] at spec_taps.decode_pos;
+    // prefill: [rows][taps][n_embd], the last `window` prompt positions).
+    zeromoe::spec::TapRequest spec_tap_request;
+    zeromoe::spec::Taps spec_taps;
     std::unique_ptr<std::FILE, int (*)(std::FILE *)> dspark_dump{nullptr, &std::fclose};
     bool has_engram_model = false;
     GGUFFile dense_model_file;      // separate dense GGUF (config.dense_model_path); optional
@@ -464,14 +459,6 @@ public:
     // decode ranks what decode routes, and the two share the same VRAM
     // window (released/rebuilt at the phase boundary when the batch needs it).
     std::string qwen4exp_prefill_graph_pin_file;
-    std::string exl3_ggml_bridge_model_path;
-    int exl3_ggml_bridge_layer = -1;
-    std::vector<int> exl3_ggml_bridge_layers;
-    bool exl3_ggml_graph_capture = false;
-    bool exl3_ggml_routed_graph_capture = false;
-    std::shared_ptr<Exl3GpuExecutor> exl3_gpu_executor_owner;
-    std::shared_ptr<Exl3CpuMatrixCache> exl3_cpu_matrix_cache;
-    Exl3GpuExecutor *exl3_gpu_executor = nullptr;
 
     // Option B: static hot/cold expert split. The full graph places each
     // selected layer's top-N usage-ranked experts in its fixed CUDA arena and
@@ -492,6 +479,7 @@ public:
     int expert_repin_min_hits = 2;
     bool capture_prefill_usage = false; // derived from prefill_pin_file and freeze_usage_stats
     int omp_max_threads = 0; // EngineConfig::omp_max_threads; set by -t/--threads
+    int qwen4exp_decode_cpu_threads = 0; // EngineConfig::qwen4exp_decode_cpu_threads
   bool ignore_eos = false; // continue generation past EOS/stop tokens
     std::string log_prompts_dir; // --log-prompts-dir; empty disables token logs
     int qwen4exp_option_b_global_floor_per_layer = 1;

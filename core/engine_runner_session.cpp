@@ -543,20 +543,6 @@ std::expected<void, std::string> EngineRunner::shutdown_and_report() {
     engine.dump_usage(config.pin_file);
     // Prefill-only histogram -- see route_freq_prefill's own comment.
     // No-op (dump_usage_histogram's own empty-path guard) if
-  if (!engine.exl3_ggml_bridge_model_path.empty() &&
-      engine.exl3_gpu_executor) {
-    const Exl3GpuStats exl3_stats = engine.exl3_gpu_executor->stats();
-    LOG_STREAM_INFO()
-        << "[EXL3-GGML-STATS] routed_ffns=" << exl3_stats.routed_ffns
-        << " matmuls=" << exl3_stats.matmuls
-        << " gpu_ffn_ms=" << exl3_stats.routed_ffn_seconds * 1000.0
-        << " routed_graph_captures=" << exl3_stats.routed_graph_captures
-        << " routed_graph_replays=" << exl3_stats.routed_graph_replays
-        << " routed_graph_eager_fallbacks="
-        << exl3_stats.routed_graph_eager_fallbacks
-        << " cache_uploads=" << exl3_stats.uploads
-        << " cache_hits=" << exl3_stats.cache_hits << "\n";
-  }
     // prefill_pin_file isn't configured.
     engine.dump_usage_prefill(config.prefill_pin_file);
   } else {

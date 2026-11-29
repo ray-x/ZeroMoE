@@ -93,32 +93,24 @@ struct EngineConfig {
   // DSpark (DFlash) speculative-decoding draft GGUF for DeepSeek-V4.1 Flash. Parsed and
   // validated at load (docs/design/dspark-support.md); the target taps its hidden states.
   std::string dspark_model_path;
+  // DSpark speculative decoding on the two-host DeepSeek-V4.1 cluster (docs/models/deepseek41-flash.md). Worker config:
+  // dspark_draft = a draft GGUF run on the worker (it decides acceptance and returns the next drafts), or
+  // dspark_send_taps = true when the master drafts (the worker returns the committed rows' taps). Master config:
+  // dspark_master_draft = the draft run on the master; dspark_threshold >= 0 turns speculation on (a draft goes out when its
+  // confidence is >= the threshold, at most dspark_max_drafts per pass; dspark_cost / dspark_draft_ms switch to the
+  // expected-rate policy); dspark_pipe = true runs the pipelined one-token decode. dspark_target = the target shard holding
+  // token_embd/output (the draft's embedding and head), dspark_device = the CUDA ordinal of the draft.
+  std::string dspark_draft, dspark_master_draft, dspark_target, dspark_cost, dspark_resident_experts;
+  int dspark_device = 1;
+  int dspark_max_drafts = 5;
+  double dspark_threshold = -1.0;  // < 0: off
+  double dspark_draft_ms = 6.0;    // the draft's time per pass, for the expected-rate policy
+  bool dspark_send_taps = false;
+  bool dspark_pipe = false;
+  bool dspark_expert_stats = false;
   // Optional: append one record per decoded token (position, input token, feature taps) to this
   // binary file, for the offline draft acceptance study (tools/dspark_study/).
   std::string dspark_dump_path;
-  std::string model_format = "gguf";
-  std::string exl3_backend = "native";
-  std::string exl3_ggml_bridge_model_path;
-  int exl3_ggml_bridge_layer = -1;
-  std::vector<int> exl3_ggml_bridge_layers;
-  bool exl3_ggml_graph_capture = false;
-  bool exl3_ggml_routed_graph_capture = false;
-  std::string exllamav3_python;
-  std::string exllamav3_runner_path;
-  std::string exllamav3_cuda_schedule = "auto";
-  bool model_load_only = false;
-  std::string metadata_model_path;
-  std::string prompt;
-  bool exl3_gpu = false;
-  bool exl3_gpu_hc = false;
-  int exl3_gpu_device = 0;
-  double exl3_gpu_cache_gb = 8.0;
-  int exl3_gpu_expert_layer_begin = 0;
-  int exl3_gpu_expert_split_layer = -1;
-  int exl3_gpu_split_device = 1;
-  double exl3_gpu_split_cache_gb = 8.0;
-  double exl3_cpu_expert_cache_gb = 24.0;
-  bool exl3_cpu_expert_int8_vnni = false;
   std::string
       dense_model_path; // Optional: separate GGUF for dense layers (e.g. 4-bit)
   // Optional: a standalone "shared" MTP/NextN checkpoint (Qwen4Exp's own
@@ -2140,6 +2132,10 @@ struct EngineConfig {
   // above this value is still honored for that one region specifically.
   int omp_max_threads = 0;
 
+  // CPU threadpool size of the Qwen4Exp decode graph (cold experts run in
+  // its host node). 0 = auto: logical CPUs - 2.
+  int qwen4exp_decode_cpu_threads = 0;
+
   // Dedicated OMP team size for JUST attention_layer.cpp's causal
   // score/softmax/value-aggregate loop (mla_attention_absorbed_gguf's
   // `#pragma omp parallel for collapse(2)`) -- separate from omp_max_
@@ -2465,40 +2461,18 @@ inline bool EngineConfig::load(const std::string &path) {
   engram_model_path = doc.root.get_str("engram_model_path");
   dspark_model_path = doc.root.get_str("dspark_model_path");
   dspark_dump_path = doc.root.get_str("dspark_dump_path");
-  model_format = doc.root.get_str("model_format", model_format);
-  exl3_backend = doc.root.get_str("exl3_backend", exl3_backend);
-  exl3_ggml_bridge_model_path =
-      doc.root.get_str("exl3_ggml_bridge_model_path",
-                      exl3_ggml_bridge_model_path);
-  exl3_ggml_bridge_layer =
-      doc.root.get_int("exl3_ggml_bridge_layer", exl3_ggml_bridge_layer);
-  exl3_ggml_bridge_layers =
-      doc.root.get_int_array("exl3_ggml_bridge_layers");
-  exl3_ggml_graph_capture =
-      doc.root.get_bool("exl3_ggml_graph_capture", exl3_ggml_graph_capture);
-  exl3_ggml_routed_graph_capture = doc.root.get_bool(
-      "exl3_ggml_routed_graph_capture", exl3_ggml_routed_graph_capture);
-  exllamav3_python = doc.root.get_str("exllamav3_python", exllamav3_python);
-  exllamav3_runner_path = doc.root.get_str("exllamav3_runner_path", exllamav3_runner_path);
-  exllamav3_cuda_schedule = doc.root.get_str("exllamav3_cuda_schedule", exllamav3_cuda_schedule);
-  model_load_only = doc.root.get_bool("model_load_only", model_load_only);
-  metadata_model_path = doc.root.get_str("metadata_model_path", metadata_model_path);
-  prompt = doc.root.get_str("prompt", prompt);
-  exl3_gpu = doc.root.get_bool("exl3_gpu", exl3_gpu);
-  exl3_gpu_hc = doc.root.get_bool("exl3_gpu_hc", exl3_gpu_hc);
-  exl3_gpu_device = doc.root.get_int("exl3_gpu_device", exl3_gpu_device);
-  exl3_gpu_cache_gb = doc.root.get_double("exl3_gpu_cache_gb", exl3_gpu_cache_gb);
-  exl3_gpu_expert_layer_begin =
-      doc.root.get_int("exl3_gpu_expert_layer_begin", exl3_gpu_expert_layer_begin);
-  exl3_gpu_expert_split_layer =
-      doc.root.get_int("exl3_gpu_expert_split_layer", exl3_gpu_expert_split_layer);
-  exl3_gpu_split_device = doc.root.get_int("exl3_gpu_split_device", exl3_gpu_split_device);
-  exl3_gpu_split_cache_gb =
-      doc.root.get_double("exl3_gpu_split_cache_gb", exl3_gpu_split_cache_gb);
-  exl3_cpu_expert_cache_gb =
-      doc.root.get_double("exl3_cpu_expert_cache_gb", exl3_cpu_expert_cache_gb);
-  exl3_cpu_expert_int8_vnni =
-      doc.root.get_bool("exl3_cpu_expert_int8_vnni", exl3_cpu_expert_int8_vnni);
+  dspark_draft = doc.root.get_str("dspark_draft");
+  dspark_master_draft = doc.root.get_str("dspark_master_draft");
+  dspark_target = doc.root.get_str("dspark_target");
+  dspark_cost = doc.root.get_str("dspark_cost");
+  dspark_resident_experts = doc.root.get_str("dspark_resident_experts");
+  dspark_device = doc.root.get_int("dspark_device", dspark_device);
+  dspark_max_drafts = doc.root.get_int("dspark_max_drafts", dspark_max_drafts);
+  dspark_threshold = doc.root.get_double("dspark_threshold", dspark_threshold);
+  dspark_draft_ms = doc.root.get_double("dspark_draft_ms", dspark_draft_ms);
+  dspark_send_taps = doc.root.get_bool("dspark_send_taps", dspark_send_taps);
+  dspark_pipe = doc.root.get_bool("dspark_pipe", dspark_pipe);
+  dspark_expert_stats = doc.root.get_bool("dspark_expert_stats", dspark_expert_stats);
   dense_model_path = doc.root.get_str("dense_model_path");
   mtp_model_path = doc.root.get_str("spec_draft_model");
   context_size = doc.root.get_int("context_size", context_size);
@@ -3027,6 +3001,12 @@ gdn_proj_ggml = doc.root.get_bool("gdn_proj_ggml", gdn_proj_ggml);
   expert_fetch_threads =
       doc.root.get_int("expert_fetch_threads", expert_fetch_threads);
   omp_max_threads = doc.root.get_int("omp_max_threads", omp_max_threads);
+  qwen4exp_decode_cpu_threads =
+      doc.root.get_int("qwen4exp_decode_cpu_threads", qwen4exp_decode_cpu_threads);
+  if (qwen4exp_decode_cpu_threads < 0) {
+    std::cerr << "[CONFIG] qwen4exp_decode_cpu_threads must be >= 0\n";
+    return false;
+  }
   attn_score_threads =
       doc.root.get_int("attn_score_threads", attn_score_threads);
   // NOTE: these four were previously missing from parsing entirely --
@@ -3159,79 +3139,6 @@ inline bool EngineConfig::validate() {
       return false;
     }
   }
-  if (exllamav3_cuda_schedule != "auto" && exllamav3_cuda_schedule != "spin" &&
-      exllamav3_cuda_schedule != "yield" && exllamav3_cuda_schedule != "blocking") {
-    std::cerr << "[CONFIG] exllamav3_cuda_schedule must be auto, spin, yield or blocking\n";
-    return false;
-  }
-  if (exl3_ggml_bridge_layer < -1 ||
-      (exl3_ggml_bridge_layer >= 0 && !exl3_ggml_bridge_layers.empty())) {
-    std::cerr << "[CONFIG] Use either exl3_ggml_bridge_layer or "
-                 "exl3_ggml_bridge_layers, not both.\n";
-    return false;
-  }
-  for (size_t index = 0; index < exl3_ggml_bridge_layers.size(); ++index) {
-    if (exl3_ggml_bridge_layers[index] < 0 ||
-        std::find(exl3_ggml_bridge_layers.begin(),
-                  exl3_ggml_bridge_layers.begin() + index,
-                  exl3_ggml_bridge_layers[index]) !=
-            exl3_ggml_bridge_layers.begin() + index) {
-      std::cerr << "[CONFIG] exl3_ggml_bridge_layers must contain unique "
-                   "non-negative layer indices.\n";
-      return false;
-    }
-  }
-  if ((!exl3_ggml_bridge_model_path.empty() || exl3_ggml_bridge_layer >= 0 ||
-       !exl3_ggml_bridge_layers.empty()) &&
-      exl3_ggml_bridge_model_path.empty()) {
-    std::cerr << "[CONFIG] EXL3 GGML bridge layers require "
-                 "exl3_ggml_bridge_model_path.\n";
-    return false;
-  }
-  if (exl3_ggml_graph_capture && exl3_ggml_bridge_model_path.empty()) {
-    std::cerr << "[CONFIG] exl3_ggml_graph_capture requires "
-                 "exl3_ggml_bridge_model_path.\n";
-    return false;
-  }
-  if (exl3_ggml_routed_graph_capture &&
-      (!exl3_ggml_graph_capture ||
-       exl3_ggml_bridge_model_path.empty())) {
-    std::cerr << "[CONFIG] exl3_ggml_routed_graph_capture requires "
-                 "exl3_ggml_graph_capture and exl3_ggml_bridge_model_path.\n";
-    return false;
-  }
-  if (!exl3_ggml_bridge_model_path.empty() &&
-      (!std::isfinite(exl3_gpu_cache_gb) || exl3_gpu_cache_gb <= 0.0 ||
-       exl3_gpu_cache_gb > 1024.0)) {
-    std::cerr << "[CONFIG] EXL3 GGML bridge requires exl3_gpu_cache_gb in (0, 1024].\n";
-    return false;
-  }
-  if (!exl3_ggml_bridge_model_path.empty() &&
-      (!std::isfinite(exl3_cpu_expert_cache_gb) ||
-       exl3_cpu_expert_cache_gb < 0.0 ||
-       exl3_cpu_expert_cache_gb > 1024.0)) {
-    std::cerr << "[CONFIG] EXL3 GGML bridge requires exl3_cpu_expert_cache_gb in [0, 1024].\n";
-    return false;
-  }
-  if (exl3_backend != "native" && exl3_backend != "exllamav3") {
-    std::cerr << "[CONFIG] exl3_backend must be 'native' or 'exllamav3'\n";
-    return false;
-  }
-  if (exl3_backend == "exllamav3" &&
-      (model_format != "exl3" || model_load_only || exllamav3_python.empty() ||
-       exllamav3_runner_path.empty())) {
-    std::cerr << "[CONFIG] ExLlamaV3 requires EXL3 inference mode, exllamav3_python "
-                 "and exllamav3_runner_path\n";
-    return false;
-  }
-  if (model_format != "gguf" && model_format != "exl3") {
-    std::cerr << "[CONFIG] model_format must be 'gguf' or 'exl3', got: "
-              << model_format << "\n";
-    return false;
-  }
-  if (model_format == "exl3")
-    return true;
-
   int hw_count = 0;
   const cudaError_t device_count_status = cudaGetDeviceCount(&hw_count);
   if (device_count_status != cudaSuccess) {
@@ -3395,28 +3302,17 @@ inline void EngineConfig::print() const {
                     << (qwen4exp_prefill_state_handoff ? "ON" : "off")
                     << " (retains prefill workspace when enabled)\n";
   LOG_STREAM_INFO() << "[CONFIG] Model: " << model_path << "\n";
-  LOG_STREAM_INFO() << "[CONFIG] Model format: " << model_format
-                    << " | load-only: " << (model_load_only ? "yes" : "no")
-                    << "\n";
-  if (!exl3_ggml_bridge_model_path.empty()) {
-    LOG_STREAM_INFO() << "[CONFIG] EXL3 GGML bridge model: "
-                      << exl3_ggml_bridge_model_path << " | layer="
-                      << exl3_ggml_bridge_layer << " | layers=";
-    for (size_t index = 0; index < exl3_ggml_bridge_layers.size(); ++index)
-      LOG_STREAM_INFO() << (index == 0 ? "" : ",")
-                        << exl3_ggml_bridge_layers[index];
-    LOG_STREAM_INFO() << " | segmented CUDA graph capture: "
-                      << (exl3_ggml_graph_capture ? "ON" : "off")
-                      << " | routed FFN graph cache: "
-                      << (exl3_ggml_routed_graph_capture ? "ON" : "off")
-                      << "\n";
-  }
   if (!dense_model_path.empty() && dense_model_path != model_path)
     LOG_STREAM_INFO() << "[CONFIG] Dense model: " << dense_model_path << "\n";
   if (!engram_model_path.empty())
     LOG_STREAM_INFO() << "[CONFIG] Engram sidecar: " << engram_model_path << "\n";
   if (!dspark_model_path.empty())
     LOG_STREAM_INFO() << "[CONFIG] DSpark draft: " << dspark_model_path << "\n";
+  if (!dspark_draft.empty() || !dspark_master_draft.empty() || dspark_send_taps || dspark_threshold >= 0.0 || dspark_pipe)
+    LOG_STREAM_INFO() << "[CONFIG] DSpark speculation: worker draft=" << (dspark_draft.empty() ? "-" : dspark_draft)
+                      << " master draft=" << (dspark_master_draft.empty() ? "-" : dspark_master_draft)
+                      << " send_taps=" << dspark_send_taps << " threshold=" << dspark_threshold
+                      << " max_drafts=" << dspark_max_drafts << " pipe=" << dspark_pipe << " device=" << dspark_device << "\n";
   if (!mtp_model_path.empty())
     LOG_STREAM_INFO() << "[CONFIG] MTP model (shared draft-block checkpoint): "
                       << mtp_model_path << "\n";
@@ -3904,10 +3800,12 @@ inline void EngineConfig::write_sample(const std::string &path) {
 # Hardware-tuned profiles live in configs/.
 
 model_path = "/path/to/model.gguf"
-model_format = "gguf"       # "gguf" or "exl3"
-model_load_only = false      # EXL3 metadata/payload load smoke; no inference
 # engram_model_path = "/path/to/DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf" # DSV4.1 table sidecar
-# dspark_model_path = "/path/to/dspark-DeepSeek-V4.1-Flash-1017-BF16.gguf" # DSpark draft (config check + feature taps; no speculation yet)
+# dspark_model_path = "/path/to/dspark-DeepSeek-V4.1-Flash-1017-BF16.gguf" # DSpark draft (config check + feature taps)
+# DSpark speculation, two-host DeepSeek-V4.1 (see docs/models/deepseek41-flash.md): worker side
+# dspark_draft = "/path/to/draft.gguf"  # draft run on the worker; or dspark_send_taps = true when the master drafts
+# master side: dspark_master_draft = "/path/to/draft.gguf", dspark_threshold = 0.5 (>= 0 turns it on), dspark_pipe = true
+# both: dspark_target = "/path/to/target-shard-with-token_embd.gguf", dspark_device = 1 (CUDA ordinal of the draft)
 # dense_model_path = "/path/to/dense-weights"  # optional: separate dense weights
 # spec_type = "none"           # or "draft-mtp"
 # spec_draft_model = "/path/to/mtp-draft.gguf"  # optional: a standalone

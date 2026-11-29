@@ -80,6 +80,33 @@ engine hooks: F32-precision quantized projections through cuBLAS, quantized-to-F
 toggle), 0020 (GQA split-KV flash attention for 2-4-token verify windows), host-node/0004 (scheduler: prefill
 expert-copy ring and the opt-in launch-ahead of the GPU split after an early CPU lane).
 
+## Qwen prefill fusion
+
+Patches 0027 and 0028 share the routed expert map and Q8_1 activation
+quantization across gate and up. They use GGML's existing CUDA MMQ kernels
+for both projections. Set `ZEROMOE_QWEN4EXP_EXPERIMENT_GATE_UP_PAIR=1` to
+enable this path for eligible IQ2_S and IQ3_XXS expert weights. The pinned
+GGML build supports this option.
+
+The GGML prefill baseline includes patch 0024. It sizes the MMQ grid from
+per-expert route bounds and skips destination zero-fill when every valid row
+will be written. On the 15,639-token IQ3 workload, patch 0024 moved prefill
+from 1,799–1,801 to 1,916–1,933 tok/s (+6.4–7%) with a bit-identical 64-token
+stream, SHA-256 edc0d4de969ebc014b6d575735312a4df99fb502417f1964fb86f9e34192fc55.
+The gate/up A/B below is a later source state and is a separate comparison.
+
+The 15,641-token IQ3_XXS benchmark on an RTX 3090 went from 2,174.48 to
+2,316.13 tok/s (+6.51%) on the experiment branch with its two-split copy
+scheduler. All six runs passed the full-graph checks and matched the 64-token
+reference output.
+
+Fusing SwiGLU into the down projection's Q8_1 quantization requires an
+upstream GGML revision containing
+[llama.cpp PR #30489](https://github.com/ggml-org/llama.cpp/pull/30489)
+and a scheduler layout that puts SwiGLU and the down projection in the same
+CUDA subgraph. Our Qwen trace placed them in separate splits, so the fusion
+did not activate. The build continues to pin its supported GGML revision.
+
 ## Choosing a ggml source tree
 
 Build from a clean upstream llama.cpp checkout at the pinned commit. Do not reuse
@@ -131,3 +158,16 @@ the merged series has no ggml changes beyond master's, so the master build above
 - `cmake/ZeroMoEGgmlPatches.cmake` is used only when CMake builds ggml itself; the scripts are the
   tested path.
 - Patch 0008's `ZEROMOE_SCHED_EVENTS` has no reader on this upstream; the dead MiMo/GLM `setenv` shims were removed 2026-10-29.
+
+## A prebuilt ggml must carry the current patch series
+
+`scripts/build_with_ggml.sh` links ZeroMoE against a prebuilt patched ggml (`GGML_PREBUILT`). `scripts/build_ggml.sh` now records a hash of the
+required patch series (`patches/ggml/*.patch` then `patches/ggml-host-node/*.patch`) in `<out-dir>/patch-manifest.sha256`, and `build_with_ggml.sh`
+refuses a prebuilt whose manifest differs; one without a manifest gets a warning (rebuild it with `build_ggml.sh` to verify it).
+
+Why: on 2026-11-27 host A linked the 2026-11-14 prebuilt (`build_master_ggml`), which lacks patch 0021 (MMQ rework and IQ1_M), while host B's
+prebuilt had it. The two hosts then ran different quantized-matmul code, and the two-host DeepSeek-V4.1 DSpark run produced a different greedy
+token stream from the 2026-11-26 recording (first difference at generated token 7, 11 of 513 tokens equal). Relinking host A against a ggml built
+with the full series gave 513 of 513 equal tokens, the same 390 / 121 hits and 39.86 tok/s against the recorded 39.79. A ggml built by the
+script today is `build_ggml_0021` in the main checkout (manifest recorded by hand); `build_master_ggml` (11-14) is stale for any run that mixes hosts.
+

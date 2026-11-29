@@ -4,13 +4,6 @@
 #include "qwen4exp_gdn.hpp"
 #include "ple_hash.hpp"
 #include "rope.hpp"
-#include "exl3_cpu.hpp"
-#ifdef ZEROMOE_EXL3_CUDA
-#include "exl3_gpu.hpp"
-#endif
-#if defined(ZEROMOE_USE_GGML_CUDA)
-#include "exl3_ggml_model.hpp"
-#endif
 #include <stdexcept>
 
 #include <algorithm>
@@ -32,49 +25,6 @@ static inline float bf16_to_float(uint16_t v) {
   float out;
   std::memcpy(&out, &bits, sizeof(out));
   return out;
-}
-
-bool try_exl3_gpu_hc_mix(const CPUEngine &engine,
-                          const std::string &down_name, const std::string &up_name,
-                          const std::string &inject_name, const float *normed,
-                          float *hidden, float *injection, int rows, int width,
-                          int streams, int rank, bool divide_each_stream) {
-#ifdef ZEROMOE_EXL3_CUDA
-  if (!engine.exl3_gpu || !engine.config.exl3_gpu_hc) return false;
-  const auto *down = engine.find_layer(down_name);
-  const auto *up = engine.find_layer(up_name);
-  const auto *inject = inject_name.empty() ? nullptr : engine.find_layer(inject_name);
-  const auto matches = [](const CPUQuantizedTensor *weight, int input, int output) {
-    return weight && weight->host_ptr && weight->meta.type == GGUFType::F32 &&
-           weight->meta.shape.size() == 2 &&
-           weight->meta.shape[0] == static_cast<uint64_t>(input) &&
-           weight->meta.shape[1] == static_cast<uint64_t>(output) &&
-           weight->host_size == static_cast<size_t>(input) * output * sizeof(float);
-  };
-  const int expanded_width = streams * width;
-  if (!matches(down, expanded_width, rank) || !matches(up, rank, expanded_width) ||
-      (!inject_name.empty() && !matches(inject, expanded_width, streams)))
-    return false;
-  const Exl3GpuF32Weight down_weight{
-      down_name, reinterpret_cast<const float *>(down->host_ptr), expanded_width, rank};
-  const Exl3GpuF32Weight up_weight{
-      up_name, reinterpret_cast<const float *>(up->host_ptr), rank, expanded_width};
-  Exl3GpuF32Weight inject_weight;
-  if (inject)
-    inject_weight = {inject_name, reinterpret_cast<const float *>(inject->host_ptr),
-                     expanded_width, streams};
-  engine.exl3_gpu->hc_mix(down_weight, up_weight, inject ? &inject_weight : nullptr,
-                          normed, hidden, injection, rows, width, streams,
-                          divide_each_stream);
-  if (!std::all_of(hidden, hidden + static_cast<size_t>(rows) * width,
-                    [](float value) { return std::isfinite(value); }) ||
-      (inject && !std::all_of(injection, injection + static_cast<size_t>(rows) * streams,
-                               [](float value) { return std::isfinite(value); })))
-    throw std::runtime_error("Non-finite EXL3 GPU HyperConnection output: " + down_name);
-  return true;
-#else
-  return false;
-#endif
 }
 
 } // namespace
@@ -152,59 +102,12 @@ bool CPUQwen4ExpBackend::dense_matmul(CPUEngine &engine,
                                       const std::string &name, const float *x,
                                       float *y, int S, int I, int O) {
   const auto *t = engine.find_layer(name);
-  if (!t || !t->host_ptr || S <= 0 || I <= 0 || O <= 0) {
-    if (!engine.exl3_model.tensors.empty())
-      throw std::runtime_error("Missing EXL3 projection: " + name);
+  if (!t || !t->host_ptr || S <= 0 || I <= 0 || O <= 0)
     return false;
-  }
-  if (!engine.exl3_model.tensors.empty() &&
-      (t->meta.shape.size() != 2 || t->meta.shape[0] != static_cast<uint64_t>(I) ||
-       t->meta.shape[1] != static_cast<uint64_t>(O)))
-    throw std::runtime_error("EXL3 projection shape mismatch: " + name);
-#ifdef ZEROMOE_EXL3_CUDA
-  if (engine.exl3_gpu) {
-#if defined(ZEROMOE_USE_GGML_CUDA)
-    const std::string graph_key = std::to_string(S) + ":" +
-                                  std::to_string(I) + ":" +
-                                  std::to_string(O);
-    auto &graph = engine.exl3_ggml_dense_graphs[graph_key];
-    if (!graph) {
-      auto candidate = std::make_shared<Exl3GgmlDenseMatmulGraph>();
-      if (candidate->initialize(engine.exl3_gpu.get(), S, I, O))
-        graph = std::move(candidate);
-    }
-    if (graph && graph->run(name, static_cast<uint32_t>(t->meta.type),
-                            t->host_ptr, t->host_size, x, y)) {
-      for (size_t index = 0; index < static_cast<size_t>(S) * O; ++index)
-        if (!std::isfinite(y[index]))
-          throw std::runtime_error("Non-finite EXL3 GGML projection: " + name);
-      return true;
-    }
-#endif
-    engine.exl3_gpu->matmul(name, static_cast<uint32_t>(t->meta.type), t->host_ptr,
-                            t->host_size, x, y, S, I, O);
-    for (size_t index = 0; index < static_cast<size_t>(S) * O; ++index)
-      if (!std::isfinite(y[index]))
-        throw std::runtime_error("Non-finite EXL3 GPU projection: " + name);
-    return true;
-  }
-#endif
-  if (t->meta.type == GGUFType::EXL3) {
-    const bool success = exl3_mul1_matmul_packed(t->host_ptr, x, y, S, I, O);
-    if (!success) throw std::runtime_error("EXL3 dense matmul failed: " + name);
-    for (size_t index = 0; index < static_cast<size_t>(S) * O; ++index)
-      if (!std::isfinite(y[index]))
-        throw std::runtime_error("Non-finite EXL3 projection: " + name);
-    return true;
-  }
   if (t->meta.type == GGUFType::F32) {
     matmul(y, x, reinterpret_cast<const float *>(t->host_ptr), S, I, O);
     for (int i = 0; i < S * O; ++i)
-      if (!std::isfinite(y[i])) {
-        if (!engine.exl3_model.tensors.empty())
-          throw std::runtime_error("Non-finite EXL3 dense projection: " + name);
-        y[i] = 0.0f;
-      }
+      if (!std::isfinite(y[i])) y[i] = 0.0f;
     return true;
   }
   std::vector<float> row(static_cast<size_t>(I));
@@ -323,12 +226,6 @@ void CPUQwen4ExpBackend::hc_mix(CPUEngine &engine, int layer_idx,
               norm_w ? norm_w + h * D : nullptr, D, c.eps);
 
   engine.qwen4exp.hc_inject.resize(static_cast<size_t>(S) * HC);
-  if (try_exl3_gpu_hc_mix(engine, p + base + "down.weight", p + base + "up.weight",
-                           p + base + "inject.weight", normed.data(), hidden_states,
-                           engine.qwen4exp.hc_inject.data(), S, D, HC,
-                           c.hc_low_rank, true))
-    return;
-
   std::vector<float> low(static_cast<size_t>(S) * c.hc_low_rank);
   std::vector<float> gate(static_cast<size_t>(S) * HCD);
   if (!dense_matmul(engine, p + base + "down.weight", normed.data(),
@@ -398,7 +295,7 @@ bool CPUQwen4ExpBackend::ple_layer_input(CPUEngine &engine, int layer_idx,
           c.ple_ngram_size < 2)
         return false;
 
-      if (!ple_table_ && engine.exl3_model.tensors.empty()) {
+      if (!ple_table_) {
         auto it = engine.model_file.tensors.find("per_layer_token_embd.weight");
         if (it == engine.model_file.tensors.end() ||
             it->second.shard_idx >=
@@ -469,10 +366,7 @@ bool CPUQwen4ExpBackend::ple_layer_input(CPUEngine &engine, int layer_idx,
                 ctx.data(), n, c.ple_layer_multipliers.data(),
                 c.ple_head_vocab_sizes[static_cast<size_t>(h)],
                 c.ple_head_offsets[static_cast<size_t>(h)]);
-        if (!engine.exl3_model.tensors.empty()) {
-          if (!engine.exl3_ngram_row(h, mixed, row.data(), head_dim))
-            throw std::runtime_error("EXL3 PLE embedding read failed");
-        } else {
+        {
         if (mixed < 0 || static_cast<uint64_t>(mixed) >= ple_rows_)
           return false;
             const uint8_t *src =
@@ -666,7 +560,7 @@ void CPUQwen4ExpBackend::forward_gdn(CPUEngine &engine, int layer_idx,
     }
     #pragma omp parallel for schedule(static) if(Hv >= 8)
     for (int h = 0; h < Hv; ++h) {
-      const int hk = engine.exl3_model.tensors.empty() ? h % Hk : h / (Hv / Hk);
+      const int hk = h % Hk;
       float *st = persistent.data() + static_cast<size_t>(h) * hd * hd;
       float *q = conv_out.data() + (static_cast<size_t>(s) * conv_dim) +
                  hk * hd;
@@ -803,58 +697,7 @@ void CPUQwen4ExpBackend::forward_moe(CPUEngine &engine, int layer_idx,
                     logits.data(), S, D, c.n_experts))
     return;
   std::vector<float> out(static_cast<size_t>(S) * D, 0.0f);
-  if (!engine.exl3_model.tensors.empty()) {
-    const size_t route_count = static_cast<size_t>(S) * topk;
-    std::vector<int32_t> route_ids(route_count);
-    std::vector<float> route_weights(route_count);
-    for (int s = 0; s < S; ++s) {
-      float *ls = logits.data() + static_cast<size_t>(s) * c.n_experts;
-      for (int e = 0; e < c.n_experts; ++e)
-        if (!std::isfinite(ls[e]))
-          ls[e] = -1e30f;
-      softmax(ls, c.n_experts);
-      std::vector<int> order(c.n_experts);
-      std::iota(order.begin(), order.end(), 0);
-      std::partial_sort(order.begin(), order.begin() + topk, order.end(),
-                        [&](int a, int b) { return ls[a] > ls[b]; });
-      float sum = 0.0f;
-      for (int k = 0; k < topk; ++k)
-        sum += ls[order[k]];
-      for (int k = 0; k < topk; ++k) {
-        const size_t index = static_cast<size_t>(s) * topk + k;
-        route_ids[index] = order[k];
-        route_weights[index] = c.expert_weights_norm && sum > 0.0f
-                                   ? ls[order[k]] / sum
-                                   : ls[order[k]];
-      }
-    }
-    if (!engine.exl3_routed_ffn_batch(
-            layer_idx, route_ids.data(), route_weights.data(), S,
-            hidden_states, out.data()) &&
-        !engine.exl3_cpu_routed_ffn_batch(
-            layer_idx, route_ids.data(), route_weights.data(), S,
-            hidden_states, out.data())) {
-      for (int s = 0; s < S; ++s) {
-        const int32_t *ids = route_ids.data() + static_cast<size_t>(s) * topk;
-        const float *weights =
-            route_weights.data() + static_cast<size_t>(s) * topk;
-        if (engine.exl3_cpu_routed_ffn(
-                layer_idx, ids, weights, topk,
-                hidden_states + static_cast<size_t>(s) * D,
-                out.data() + static_cast<size_t>(s) * D))
-          continue;
-        for (int k = 0; k < topk; ++k) {
-          std::vector<float> expert_output(D);
-          engine.exl3_expert(
-              layer_idx, ids[k], hidden_states + static_cast<size_t>(s) * D,
-              expert_output.data());
-          for (int index = 0; index < D; ++index)
-            out[static_cast<size_t>(s) * D + index] +=
-                weights[k] * expert_output[index];
-        }
-      }
-    }
-  } else {
+  {
   for (int s = 0; s < S; ++s) {
     float *ls = logits.data() + static_cast<size_t>(s) * c.n_experts;
     for (int e = 0; e < c.n_experts; ++e)
@@ -868,31 +711,8 @@ void CPUQwen4ExpBackend::forward_moe(CPUEngine &engine, int layer_idx,
     float sum = 0.0f;
     for (int k = 0; k < topk; ++k)
       sum += ls[order[k]];
-    if (!engine.exl3_model.tensors.empty()) {
-      std::vector<float> routing_weights(topk);
-      for (int index = 0; index < topk; ++index)
-        routing_weights[index] = c.expert_weights_norm && sum > 0.0f
-            ? ls[order[index]] / sum : ls[order[index]];
-      if (engine.exl3_routed_ffn(layer_idx, order.data(), routing_weights.data(), topk,
-                                 hidden_states + static_cast<size_t>(s) * D,
-                                 out.data() + static_cast<size_t>(s) * D))
-        continue;
-      if (engine.exl3_cpu_routed_ffn(layer_idx, order.data(), routing_weights.data(), topk,
-                                     hidden_states + static_cast<size_t>(s) * D,
-                                     out.data() + static_cast<size_t>(s) * D))
-        continue;
-    }
     for (int k = 0; k < topk; ++k) {
       const int e = order[k];
-      if (!engine.exl3_model.tensors.empty()) {
-        std::vector<float> expert_output(D);
-        engine.exl3_expert(layer_idx, e, hidden_states + static_cast<size_t>(s) * D,
-                           expert_output.data());
-        const float weight = c.expert_weights_norm && sum > 0.0f ? ls[e] / sum : ls[e];
-        for (int index = 0; index < D; ++index)
-          out[static_cast<size_t>(s) * D + index] += weight * expert_output[index];
-        continue;
-      }
       CPUExpertSlot *slot = engine.expert_cache.get(layer_idx, e);
       if (!slot)
         continue;
@@ -997,8 +817,7 @@ void CPUQwen4ExpBackend::forward_layer(CPUEngine &engine, int layer_idx,
                     hidden_states + static_cast<size_t>(s) * D,
                     static_cast<size_t>(D) * sizeof(float));
   }
-  if (!ple_layer_input(engine, layer_idx, S, pos_base) && !engine.exl3_model.tensors.empty())
-    throw std::runtime_error("EXL3 PLE layer failed: " + std::to_string(layer_idx));
+  (void)ple_layer_input(engine, layer_idx, S, pos_base);
   hc_mix(engine, layer_idx, 0, hidden_states, S);
   std::vector<float> attn(static_cast<size_t>(S) *
                           engine.model_file.architecture_config.hidden);
@@ -1034,9 +853,7 @@ bool CPUQwen4ExpBackend::lm_head(CPUEngine &engine, const float *hidden,
                 engine.qwen4exp.hc_stream_buf.data() +
                     (static_cast<size_t>(s) * HC + h) * D,
                 w ? w + h * D : nullptr, D, c.eps);
-    if (!try_exl3_gpu_hc_mix(engine, "output_hc_down.weight", "output_hc_up.weight",
-                              "", normed.data(), tmp.data(), nullptr, S, D, HC,
-                              c.hc_low_rank, false)) {
+    {
       std::vector<float> low(static_cast<size_t>(S) * c.hc_low_rank);
       std::vector<float> gate(static_cast<size_t>(S) * HCD);
       if (!dense_matmul(engine, "output_hc_down.weight", normed.data(),

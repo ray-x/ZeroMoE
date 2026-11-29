@@ -1208,6 +1208,53 @@ class GlmDsaGraphModel final : public FullGraphModelBase<GlmDsaGraphModel> {
   bool supports_cpu_lane() const override {
     return zeromoe::graphsettings::active_settings().tun.dsa_cpu_lane.value != 0;
   }
+  // There is no layered GLM-DSA decode to fall back to: an Insufficient plan stops startup with its reason.
+  bool graph_only() const override { return true; }
+
+  // Floor plan: dense weights, KV/indexer state and workspace on the CoreEngine GPU, assist ring on the second GPU
+  // (glm5next_decode_memory_needs). Expert hot sets are optional and sized from what is left, so they are not required.
+  // Runs before any GLM allocation, when the free-memory figures are the ones the hot-set budgets will see.
+  GraphMemoryPlan plan_decode_memory(const StreamingEngine &e) const override {
+    GraphMemoryPlan plan;
+#if defined(ZEROMOE_USE_GGML_CUDA)
+    const auto needs = glm5next_decode_memory_needs(e);
+    if (needs.empty()) {
+      plan.reason = "GLM-DSA planner found no device";
+      return plan;
+    }
+    const Glm5NextDeviceNeed *limit = nullptr;
+    long long worst = std::numeric_limits<long long>::max();
+    for (const auto &n : needs) {
+      if (n.available == 0) {
+        plan.reason = "CUDA could not report free VRAM on device " + std::to_string(n.device) + " for GLM-DSA planning";
+        plan.required_device_bytes = 0;
+        return plan;
+      }
+      const long long margin = static_cast<long long>(n.available) - static_cast<long long>(n.required);
+      if (margin < worst) {
+        worst = margin;
+        limit = &n;
+      }
+    }
+    constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+    for (const auto &n : needs)
+      LOG_INFO("[GLM-PLAN] device=%d required_gib=%.2f available_gib=%.2f (%s)\n", n.device, n.required / kGiB,
+               n.available / kGiB, n.what.c_str());
+    plan.required_device_bytes = limit->required;
+    plan.available_device_bytes = limit->available;
+    if (limit->required <= limit->available) {
+      plan.fit = GraphMemoryFit::Fits;
+      plan.reason = "floor needs fit on every GPU; expert hot sets take the remaining free memory";
+    } else {
+      plan.fit = GraphMemoryFit::Insufficient;
+      plan.reason = "device " + std::to_string(limit->device) + " needs " + limit->what +
+                    ", more than its free memory; no expert hot set can make that smaller";
+    }
+#else
+    plan.reason = "GLM-DSA CUDA graph memory planning is unavailable in this build";
+#endif
+    return plan;
+  }
 
   int max_prefill_tokens(const StreamingEngine &e) const override {
     return e.prefill_batch_tokens > 0 ? e.prefill_batch_tokens : 2048;

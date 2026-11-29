@@ -135,7 +135,8 @@ struct Draft::Impl {
   std::vector<ggml_tensor *> d_tok, d_conf;
   std::vector<ggml_tensor *> d_route_ids;            // per stage [topk, T] I32 (expert usage stats)
   std::vector<std::vector<long>> route_hist;         // per stage [n_exp]
-  // ZEROMOE_DSPARK_RESIDENT_EXPERTS=<file of "stage expert" lines>: only those experts are kept on the device; a
+  bool expert_stats = false;                         // DraftOptions::expert_stats
+  // DraftOptions::resident_experts_file (dspark_resident_experts) = <file of "stage expert" lines>: only those experts are kept on the device; a
   // route to any other expert is dropped (id -1, skipped by the patched MUL_MAT_ID). Draft-only approximation.
   std::vector<std::vector<int>> keep;                // per stage, empty = all
   std::vector<ggml_tensor *> remap;                  // per stage F32 [1, n_exp]: new index or -1
@@ -334,12 +335,13 @@ int Draft::block_size() const { return impl_->block; }
 int Draft::window() const { return impl_->swa; }
 int Draft::n_embd() const { return impl_->D; }
 int Draft::n_taps() const { return (int)impl_->target_layers.size(); }
-const std::vector<int> &Draft::target_layers() const { return impl_->target_layers; }
+const std::vector<int> &Draft::tap_layers() const { return impl_->target_layers; }
 int Draft::mask_token() const { return impl_->mask_id; }
 
 std::unique_ptr<Draft> Draft::load(const std::string &draft_path, const std::string &target_path, int device,
-                                   std::string &err) {
+                                   std::string &err, const DraftOptions &options) {
   auto m = std::make_unique<Impl>();
+  m->expert_stats = options.expert_stats;
   GgufFile df, tf;
   if (!df.open(draft_path, err) || !tf.open(target_path, err)) return nullptr;
   {
@@ -390,7 +392,8 @@ std::unique_ptr<Draft> Draft::load(const std::string &draft_path, const std::str
   m->be = ggml_backend_cuda_init(device);
   if (!m->be) { err = "CUDA backend init failed for device " + std::to_string(device); return nullptr; }
 
-  if (const char *kf = std::getenv("ZEROMOE_DSPARK_RESIDENT_EXPERTS"); kf && kf[0]) {
+  if (!options.resident_experts_file.empty()) {
+    const char *kf = options.resident_experts_file.c_str();
     FILE *f = std::fopen(kf, "r");
     if (!f) { err = std::string("cannot open ") + kf; return nullptr; }
     m->keep.assign((size_t)m->n_layer, {});
@@ -589,8 +592,7 @@ bool Draft::draft(int anchor, int anchor_pos, DraftResult &out) {
     ggml_backend_tensor_get(m.d_conf[(size_t)t], &out.confidence[(size_t)t], 0, sizeof(float));
   }
   out.ms = ms_since(t0);
-  static const bool stats = std::getenv("ZEROMOE_DSPARK_EXPERT_STATS") != nullptr;
-  if (stats) {
+  if (m.expert_stats) {
     if (m.route_hist.empty()) m.route_hist.assign(m.d_route_ids.size(), std::vector<long>((size_t)m.n_exp, 0));
     std::vector<int32_t> ids((size_t)m.topk * T);
     for (size_t st = 0; st < m.d_route_ids.size(); ++st) {

@@ -9,13 +9,6 @@
 #include "full_graph_model.hpp"
 #include "option_b_global_hot.hpp"
 #include "engine_config.hpp"
-#include "exl3_cpu.hpp"
-#include "exl3_model_loader.hpp"
-#include "exl3_decode.hpp"
-#if defined(ZEROMOE_EXL3_CUDA)
-#include "exl3_gpu.hpp"
-#endif
-#include "exllamav3_backend.hpp"
 #include "graph_config.hpp"
 #include "ggml_gdn_proj_backend.hpp"
 #include "ggml_glm5next_graph.hpp"

@@ -80,6 +80,16 @@ int main(int argc, char **argv) {
       resolve_settings(Family::MiMo2, env_of({}), &error, {{"offload_ddr_gib", value}});
       CHECK(!error.empty());
     }
+    {  // prefill_split: "auto" is a negative sentinel that serializes back to "auto"; explicit values stay in (0, 1]
+      std::string error;
+      auto autop = resolve_settings(Family::Glm, env_of({}), &error, {{"prefill_split", "auto"}});
+      CHECK(error.empty() && autop.tun.prefill_split.value < 0.0);
+      auto half = resolve_settings(Family::Glm, env_of({}), &error, {{"prefill_split", "0.5"}});
+      CHECK(error.empty() && half.tun.prefill_split.value == 0.5);
+      std::string bad;
+      resolve_settings(Family::Glm, env_of({}), &bad, {{"prefill_split", "-0.5"}});
+      CHECK(!bad.empty());
+    }
     std::string error;
     CHECK(!validate_config({{"not_a_setting", "1"}}, {Family::MiMo2}, error));
     error.clear();

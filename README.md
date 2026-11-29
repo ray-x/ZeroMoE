@@ -60,8 +60,6 @@ CUDA MoE models run through the shared full-graph runtime. Each supported GGUF a
 - [Full-graph design and memory rules](docs/design/full-graph-model-onboarding.md)
 - [Runtime settings](docs/runtime-settings.md)
 - [Benchmark profiles and measurements](configs/bench/README.md)
-- [EXL3 safetensors setup](docs/qwen-exl3-decode.md)
-- [EXL3 safetensors backend guide](docs/exllamav3-backend.md)
 
 ## Model family support and benchmarks
 

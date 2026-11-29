@@ -393,9 +393,7 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
     if (!g->cuda_raw || !g->cuda || !g->cpu)
       return nullptr;
     verify_cuda_graphs_compiled_in(g->cuda_raw);
-    g->cpu_threads = std::max<long>(
-        g->engine->omp_max_threads,
-        static_cast<long>(std::thread::hardware_concurrency()));
+    g->cpu_threads = decode_cpu_threads(*g->engine);
     ggml_backend_cpu_set_n_threads(g->cpu, g->cpu_threads);
     ggml_threadpool_params cpu_tp_params =
         ggml_threadpool_params_default(g->cpu_threads);
@@ -822,12 +820,27 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
                    decode_expert_budget_gb);
         }
         g_graph_prefill_state_owner.reset();
-        g_graph_prefill_arena_owner.reset();
+        auto dense_owner =
+            prefill_arena_source && prefill_arena_source == g_graph_prefill_arena_owner.get()
+                ? extract_prefill_dense_owner(*prefill_arena_source)
+                : nullptr;
+        g_graph_prefill_arena_owner = std::move(dense_owner);
         g_graph_decode_arena_owner.reset();
-        prefill_arena_source = nullptr;
+        prefill_arena_source = g_graph_prefill_arena_owner.get();
         prefill_state_source = nullptr;
         expert_source = nullptr;
       }
+    }
+    if (qwen4exp_gpu1_block_requested()) {
+      // A whole-layer GPU 1 block needs arenas (dense1/expert1/state1) the
+      // prefill graph never creates. Build the decode graph from scratch so
+      // every arena has exactly one owner and the block's tensors cannot be
+      // rebound onto a borrowed single-GPU layout.
+      g_graph_prefill_arena_owner.reset();
+      g_graph_decode_arena_owner.reset();
+      prefill_arena_source = nullptr;
+      prefill_state_source = nullptr;
+      expert_source = nullptr;
     }
     g = build_one(prefill_state_handoff ? prefill_state_source : nullptr,
                   prefill_arena_source, expert_source);

@@ -195,6 +195,10 @@ void free_core_hot();
 bool core_hot_pending();
 bool glm_gpu1_hot_requested();
 double glm_gpu1_hot_gib(const FullGraph &g);
+// The core GPU's share (0..1) of each layer's cold experts when a prefill batch is split between the two GPUs; 1.0 = no split.
+// Resolves graph_prefill_split (explicit value, "auto" = link-balanced, off) once; the graph build's compute split and the
+// prefetch ring must use this same value.
+double resolved_prefill_split(const FullGraph &g);
 ggml_tensor *partial_map(FullGraph &g, ggml_context *ctx, int layer, bool hot, bool mask);
 bool upload_partial_maps(FullGraph &g, PartialExpertLayer &p);
 bool ensure_dynamic_upload_worker(FullGraph &g);

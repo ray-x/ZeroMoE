@@ -113,8 +113,10 @@ struct GraphCore {
 
   // ---- device arenas -----------------------------------------------------------
   DeviceArena dense;  // dense / attention weights
+  DeviceArena dense1;  // dense weights of the block that runs whole layers on a second GPU
   DeviceArena expert; // device-resident routed experts
   DeviceArena state;  // decode-time recurrent / KV state
+  DeviceArena state1;  // state of the block that runs whole layers on a second GPU
 
   // ---- CPU lanes (per layer: cold experts concurrent with GPU work) ------------
   std::unordered_map<int, std::unique_ptr<EarlyReadyLane>> early_ready;

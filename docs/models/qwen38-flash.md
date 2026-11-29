@@ -74,6 +74,18 @@ Gotchas: compare MTP configurations on identical text (free-running tok/s moves 
 the disk is shared, and a one-off rep at a fraction of the speed with unchanged cycles is a host stall, not the
 engine.
 
+**2026-11-26 re-measure (master + decode CPU headroom fix):** the same commit, config and command fell to 25-38 tok/s
+plain / 18-57 MTP on host A (linux 6.18.60 LTS, driver 620.70.06): the decode CPU threadpool pinned one worker to every
+logical CPU, and the spinning decode thread, CUDA threads and four prefetch workers polling every 200 us preempted
+them (2,000+ involuntary switches per worker per 20 s; lane CPU mean 17-31 ms/token against a 1.1 ms median). The
+pool now leaves two logical CPUs free (`qwen4exp_decode_cpu_threads`, 0 = logical - 2) and idle prefetch workers
+block instead of polling. Unmodified configs, 5 reps + warmup: plain **58.63, 59.87** (2 x 5 reps, 54.72-60.89), MTP **65.93** (60.29-66.27)
+at 28 cycles (34.7 ms/cycle; the Nov 14 run was 35.1 ms/cycle at 25 cycles on a different free-running text).
+Logs: `build_mtp_results/2026-11-26-qwen38-mtp-regression/fix-{plain,mtp}/`. Current baseline with environment, MTP
+reference text and CPU/GPU breakdown: `configs/bench/perf-baselines.md` (2026-11-26 section); investigation and the
+checklist for a future drift: `docs/experiments/qwen38-perf-drift-2026-11-26.md`. Compare MTP changes on the reference
+text: `ZEROMOE_MTP_FOLLOW_FILE=bench/qwen38/reference/p16k_s1-mtp-400.tokens`, 400 tokens, ms per cycle.
+
 ## Q2_0 global-pool recipe: current baseline (v0.0.1, 2026-10-28)
 
 - **Model:** Qwen3.8-Flash-Next GSQ-RCO Q2_0 (two shards, 99 GB), plus the Q4_K_M shared MTP draft checkpoint (1.9 GB).

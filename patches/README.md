@@ -83,6 +83,3 @@ patches are not applied and are excluded from build provenance manifests.
 - `experimental/ggml-cpu-act32-*.diff` — CPU activation-rounding experiment (32-value `Q8_0` blocks for IQ-quant expert dot products). Rejected on performance (+7-8% on the CPU expert op); see `docs/experiments/ggml-cpu-activation-rounding.md`. Not applied by any build.
 - `obsolete/ggml-cuda-cccl-iterators` — upstream now includes `<cuda/iterator>`
   inside its own CCCL guard; the CUDA-11 guard it added is irrelevant on CUDA 13.
-- `obsolete/exl3-runtime-cmake`, `obsolete/exl3-cuda-runtime-cmake` — edits to
-  ZeroMoE's own old `CMakeLists.txt`; no longer apply (the sources they added
-  are in the CMake file already).

@@ -2,7 +2,8 @@
 # GLM-5.3 UD-IQ2_M on two hosts, split 40: host A (this host, RTX 3090 + RTX 5060 Ti) runs layers [0, 40) and the
 # embedding; host B (RTX 3090 + RTX 2080 Ti) runs [40, 78) and the LM head. Every setting is in
 # configs/cluster/glm53_split40_{a,b}.toml; this script only copies them per run and sets the log paths.
-# Usage: [VARIANT=name] [EXTRA_A="key = value"] [EXTRA_B=...] [THREADS_A=6] [THREADS_B=6] [LIVE=32] [FORCED=<token-id file>] [PROMPT=<token-id file>] [OUT_ROOT=dir] [EXTRA="VAR=1 ..."] run-pair.sh <name>
+# CFG_BASE=glm53_split39 uses the split-39 configs (default glm53_split40).
+# Usage: [CFG_BASE=glm53_split40] [VARIANT=name] [EXTRA_A="key = value"] [EXTRA_B=...] [THREADS_A=6] [THREADS_B=6] [LIVE=32] [FORCED=<token-id file>] [PROMPT=<token-id file>] [OUT_ROOT=dir] [EXTRA="VAR=1 ..."] run-pair.sh <name>
 #   PROMPT: one prompt token id per line (default: the 22-token GLM chat prompt next to this script).
 #   FORCED: decode input ids (teacher forcing) to compare predictions across placements.
 # Host B: repository at REPO_B, built at the same commit (the handshake refuses a different or dirty build);
@@ -15,8 +16,8 @@ OUT_ROOT=${OUT_ROOT:-$REPO_A/logs/glm53-cluster}; OUT=$OUT_ROOT/$NAME; OUT_B=$RE
 PROMPT=${PROMPT:-$HERE/prompt-tokens.txt}
 SSH="ssh -o BatchMode=yes $CTL_B"
 mkdir -p "$OUT"
-sed "s#^log_path = .*#log_path = \"$OUT/master-engine.log\"#" "$REPO_A/configs/cluster/glm53_split40${VARIANT:+_$VARIANT}_a.toml" > "$OUT/node-a.toml"
-sed "s#^log_path = .*#log_path = \"$OUT_B/worker-engine.log\"#" "$REPO_A/configs/cluster/glm53_split40${VARIANT:+_$VARIANT}_b.toml" > "$OUT/node-b.toml"
+sed "s#^log_path = .*#log_path = \"$OUT/master-engine.log\"#" "$REPO_A/configs/cluster/${CFG_BASE:-glm53_split40}${VARIANT:+_$VARIANT}_a.toml" > "$OUT/node-a.toml"
+sed "s#^log_path = .*#log_path = \"$OUT_B/worker-engine.log\"#" "$REPO_A/configs/cluster/${CFG_BASE:-glm53_split40}${VARIANT:+_$VARIANT}_b.toml" > "$OUT/node-b.toml"
 # EXTRA_A / EXTRA_B: extra or replacement root config lines ("key = value", newline-separated) for one run, placed before [[gpus]].
 # A key already in the config is replaced.
 add_lines() {  # <extra lines> <toml>
