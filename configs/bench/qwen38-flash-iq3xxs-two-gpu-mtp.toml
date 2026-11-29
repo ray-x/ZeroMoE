@@ -61,8 +61,7 @@ qwen4exp_option_b_stage_count = 1
 # ever allocates: nvidia-smi peaks at 22.2 of 24.6 GiB. Taking 800 MiB off the reserves lets about 600 more experts stay resident
 # (12,082 against 11,475 requested-and-fitted; 1.5 GiB stays free). On identical text (ZEROMOE_MTP_FOLLOW_FILE): -2.9% ms/cycle at 64
 # tokens, -1.3% at 400. The planner clamps the request to what fits. Set graph_decode_reserve_trim_mib = 0 for the old reserves.
-graph_decode_reserve_trim_mib = 800
-qwen4exp_option_b_global_top_k = 14000
+qwen4exp_option_b_global_top_k = 12000
 qwen4exp_option_b_global_floor_per_layer = 1
 
 graph_device_expert_layers = 0
@@ -123,6 +122,11 @@ qwen4exp_track_router_usage = false
 qwen4exp_cpu_offload = false
 qwen4exp_cpu_offload_layers = []
 
+graph_decode_reserve_trim_mib = 800   # MTP only: with the draft reserve in place this lets
+                                   # the hot set grow to 8,179 experts (37.55 vs 35.74 tok/s
+                                   # without it). Plain decode cannot use it: the planner then
+                                   # asks for 23.77 GiB on a 23.30 GiB card and fails closed;
+                                   # drop this line (or lower global_top_k) for spec_type=none.
 graph_gpu1_min_layer = 36     # 12 trailing layers, each fully covered on GPU 1 (measured optimum)
 graph_gpu1_hot_gib = 11.5
 [[gpus]]
