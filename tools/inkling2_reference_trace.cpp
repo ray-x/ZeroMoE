@@ -34,13 +34,8 @@ struct Trace {
   std::string error;
   int conv_writes = 0;
   bool capture_conv = false;
-  bool capture_candidates = false;
   bool skip_boundaries = false;
   size_t max_bytes = 64u << 20;
-  int candidates = 0;
-  int candidate_tokens = 2;
-  std::string candidate_after;
-  std::string candidate_until = "Qcur-0";
 };
 
 bool wanted(const std::string &name) {
@@ -73,20 +68,12 @@ bool trace_callback(ggml_tensor *tensor, bool ask, void *data) {
   const bool conv = trace.capture_conv && tensor->op == GGML_OP_CPY &&
                     tensor->src[0] && tensor->src[0]->ne[0] == 3 &&
                     tensor->src[0]->type == GGML_TYPE_F32;
-  const bool candidate = trace.capture_candidates && trace.frame == 0 &&
-      tensor->type == GGML_TYPE_F32 && tensor->ne[1] == trace.candidate_tokens &&
-      tensor->ne[2] == 1 && (tensor->ne[0] == 32 || tensor->ne[0] == 1024 ||
-                              tensor->ne[0] == 2304 || tensor->ne[0] == 3072 ||
-                              tensor->ne[0] == 384);
   const std::string name = tensor->name;
   if (!trace.error.empty() || trace.skip_boundaries ||
-      (!conv && !candidate && !wanted(name)) || (conv && !only_match("conv")) ||
+      (!conv && !wanted(name)) || (conv && !only_match("conv")) ||
       (!conv && !only_match(name))) return false;
   if (ask) return true;
-  if (name == trace.candidate_until) trace.capture_candidates = false;
-  if (name == trace.candidate_after) trace.capture_candidates = true;
-  const std::string dump_name = conv ? "conv-write-" + std::to_string(trace.conv_writes++) :
-      candidate && !wanted(name) ? "candidate-" + std::to_string(trace.candidates++) : name;
+  const std::string dump_name = conv ? "conv-write-" + std::to_string(trace.conv_writes++) : name;
   if (conv) tensor = tensor->src[0];
   if (tensor->type != GGML_TYPE_F32 && tensor->type != GGML_TYPE_F16 &&
       tensor->type != GGML_TYPE_I32 && tensor->type != GGML_TYPE_I64) {
@@ -202,15 +189,6 @@ int main(int argc, char **argv) {
     trace.skip_boundaries = std::getenv("INKLING_TRACE_SKIP_BOUNDARIES") != nullptr;
     if (const char *limit = std::getenv("INKLING_TRACE_MAX_MIB"))
       trace.max_bytes = size_t(std::stoull(limit)) << 20;
-    trace.capture_candidates = std::getenv("INKLING_TRACE_CANDIDATES") != nullptr;
-    if (const char *tokens = std::getenv("INKLING_TRACE_CANDIDATE_TOKENS"))
-      trace.candidate_tokens = std::stoi(tokens);
-    if (const char *after = std::getenv("INKLING_TRACE_CANDIDATE_AFTER")) {
-      trace.candidate_after = after;
-      trace.capture_candidates = false;
-    }
-    if (const char *until = std::getenv("INKLING_TRACE_CANDIDATE_UNTIL"))
-      trace.candidate_until = until;
     auto cp = llama_context_default_params();
     cp.n_ctx = context; cp.n_batch = context; cp.n_ubatch = context;
     // An explicit ubatch smaller than the prompt makes llama.cpp split the

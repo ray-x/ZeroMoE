@@ -303,8 +303,8 @@ Two things were measured separately and are worth keeping apart:
   is 1024, 2048, 3072 wide for the first three ubatches: `llama_kv_cache::set_input_relative_pos`
   walks every used cell and masks by distance, and the SWA cache ends up as
   long as the base cache for this model. With the ring disabled
-  (`ZEROMOE_INKLING_SWA_RING=0`) a 3072-token prompt run as three 1024-token
-  batches matches the reference bitwise on all three frames, so the pre-ring
+  (an A/B override that has since been removed) a 3072-token prompt run as
+  three 1024-token batches matched the reference bitwise on all three frames, so the pre-ring
   span handling was already exact.
 - **Our per-kernel cost in that shared path is higher.** At 4096 tokens the
   reference and this adapter run the same kernels with the same call counts;
@@ -335,8 +335,6 @@ Because the window keeps the reference's key set and key order, it is bitwise:
 bit-identical to the teacher. The window start is part of the graph, so it
 applies to prefill batches; a one-token decode keeps the full span, whose start
 would otherwise change every token and force a graph rebuild per token.
-`ZEROMOE_INKLING_SWA_RING=0` widens the window back to the full span for A/B
-runs.
 
 An earlier attempt kept the same key set in a *rotating* ring (`cell = pos %
 ring`). It was as fast but changed the reduction order, so it diverged from the

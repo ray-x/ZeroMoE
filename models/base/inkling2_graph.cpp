@@ -16,7 +16,6 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -99,11 +98,6 @@ bool create_model(StreamingEngine &engine) {
                                     : inkling2_default_prefill_batch);
   state->swa_ring = std::min(state->capacity,
                              ((c.sliding_window + batch + 255) / 256) * 256);
-  // ZEROMOE_INKLING_SWA_RING=0 widens the sliding-window read back to the whole
-  // active span (the pre-window behaviour, for A/B runs).
-  if (const char *ring = std::getenv("ZEROMOE_INKLING_SWA_RING");
-      ring && *ring == '0')
-    state->swa_ring = state->capacity;
   if (!inkling2::state_layout(c, state->capacity, state->layout))
     throw std::runtime_error("invalid recurrent state layout");
   state->cuda = static_cast<ggml_backend_t>(ggml_shared_backend(engine.gpu->get_core_device()));
@@ -188,7 +182,6 @@ inkling2::LayerWeights layer_weights(ModelState &m, int layer) {
 
 std::unique_ptr<InklingGraph> create_graph(StreamingEngine &engine, int tokens, int active_kv,
                                            int swa_cells, int swa_key_offset) {
-  const auto build_start = std::chrono::steady_clock::now();
   const auto &c = engine.model_file.architecture_config;
   auto g = std::make_unique<InklingGraph>();
   g->engine = &engine; g->model = model.get(); g->S = tokens; g->D = c.hidden;
@@ -331,12 +324,10 @@ std::unique_ptr<InklingGraph> create_graph(StreamingEngine &engine, int tokens, 
   if (!ggml_backend_sched_alloc_graph(g->sched, g->graph))
     throw std::runtime_error("graph scheduler allocation failed");
   g->ready = true;
-  const auto build_done = std::chrono::steady_clock::now();
   LOG_INFO("[INKLING2-GRAPH] built S=%d active_kv=%d swa_window=[%d,%d) nodes=%d "
-           "workspace_bytes=%zu build_ms=%.1f\n", tokens, active_kv, swa_key_offset,
+           "workspace_bytes=%zu\n", tokens, active_kv, swa_key_offset,
            swa_key_offset + swa_cells, ggml_graph_n_nodes(g->graph),
-           ggml_backend_sched_get_buffer_size(g->sched, g->cuda),
-           std::chrono::duration<double, std::milli>(build_done - build_start).count());
+           ggml_backend_sched_get_buffer_size(g->sched, g->cuda));
   return g;
 }
 
