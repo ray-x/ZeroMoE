@@ -372,6 +372,31 @@ struct ArchitectureConfig {
   std::vector<int64_t> rope_sections; // rope.dimension_sections (4 entries)
   int rope_n_rot = 0;                 // rope.dimension_count (0 = full head)
 
+  // Inkling repeats its physical loop core with separate recurrent state.
+  int inkling_loop_start = 0;
+  int inkling_loop_end = 0;
+  int inkling_loop_count = 0;
+  int inkling_loop_gate_rank = 0;
+  bool inkling_loop_varying = false;
+  int inkling_shortconv_cache = 0;
+  int inkling_relative_length = 0;
+  int inkling_relative_extent = 0;
+  int inkling_res_block_size = 0;
+  int inkling_vocab_padded = 0;
+  int inkling_vocab_unpadded = 0;
+  std::vector<int64_t> inkling_head_counts;
+  std::vector<int64_t> inkling_kv_head_counts;
+  std::vector<int64_t> inkling_ffn_lengths;
+  std::vector<int64_t> inkling_swa_pattern;
+  float inkling_qk_clip = 0.0f;
+  float inkling_relative_clip = 0.0f;
+  int inkling_log_scale_floor = 0;
+  float inkling_log_scale_alpha = 0.0f;
+  float inkling_situ_beta = 0.0f;
+  float inkling_situ_linear_beta = 0.0f;
+  float inkling_expert_weights_scale = 0.0f;
+  float inkling_logit_softcap = 0.0f;
+
   int n_layers_total() const {
     return n_layers + std::max(0, n_layer_nextn);
   }

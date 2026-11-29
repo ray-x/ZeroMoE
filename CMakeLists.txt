@@ -38,6 +38,16 @@ add_test(NAME graph_settings COMMAND graph_settings_test
 add_executable(graph_settings_binding_test tests/test_graph_settings_binding.cpp)
 target_include_directories(graph_settings_binding_test PRIVATE core models/graph)
 find_package(Threads REQUIRED)
+find_package(PkgConfig QUIET)
+if(PkgConfig_FOUND)
+    pkg_check_modules(PCRE2 QUIET IMPORTED_TARGET libpcre2-8)
+endif()
+function(zeromoe_enable_inkling_tokenizer target visibility)
+    if(TARGET PkgConfig::PCRE2)
+        target_compile_definitions(${target} ${visibility} ZEROMOE_USE_PCRE2=1)
+        target_link_libraries(${target} ${visibility} PkgConfig::PCRE2)
+    endif()
+endfunction()
 target_link_libraries(graph_settings_binding_test PRIVATE Threads::Threads)
 add_test(NAME graph_settings_binding COMMAND graph_settings_binding_test)
 set_tests_properties(graph_settings_binding PROPERTIES LABELS
@@ -46,6 +56,18 @@ set_tests_properties(graph_settings_binding PROPERTIES LABELS
 add_executable(dsv41_layer_range_test tests/test_dsv41_layer_range.cpp)
 target_include_directories(dsv41_layer_range_test PRIVATE models/deepseek)
 add_test(NAME dsv41_layer_range COMMAND dsv41_layer_range_test)
+
+add_executable(inkling2_spec_test tests/test_inkling2_spec.cpp)
+target_include_directories(inkling2_spec_test PRIVATE models/base memory core models/graph backends/cpu)
+add_test(NAME inkling2_spec COMMAND inkling2_spec_test)
+if(TARGET PkgConfig::PCRE2)
+    add_executable(inkling2_tokenizer_test tests/test_inkling2_tokenizer.cpp)
+    target_include_directories(inkling2_tokenizer_test PRIVATE models/base memory core models/graph backends/cpu)
+    zeromoe_enable_inkling_tokenizer(inkling2_tokenizer_test PRIVATE)
+    add_test(NAME inkling2_tokenizer COMMAND inkling2_tokenizer_test)
+else()
+    message(STATUS "ZeroMoE: PCRE2 not found; Inkling tokenizer will reject models until rebuilt with libpcre2-8")
+endif()
 
 add_executable(mtp_graph_contract_test EXCLUDE_FROM_ALL
     tests/test_mtp_graph_contract.cpp)
@@ -502,6 +524,41 @@ else()
 endif()
 message(STATUS "ZeroMoE: using ggml at ${ZEROMOE_GGML_ROOT}")
 
+add_executable(inkling2_moe_test tests/test_inkling2_moe_ggml.cpp)
+target_include_directories(inkling2_moe_test PRIVATE models/graph models/base)
+target_link_libraries(inkling2_moe_test PRIVATE ggml)
+add_test(NAME inkling2_moe COMMAND inkling2_moe_test)
+
+add_executable(inkling2_layer_test tests/test_inkling2_layer.cpp)
+target_include_directories(inkling2_layer_test PRIVATE models/base)
+target_link_libraries(inkling2_layer_test PRIVATE ggml)
+add_test(NAME inkling2_layer COMMAND inkling2_layer_test)
+
+add_executable(inkling2_attention_test tests/test_inkling2_attention.cpp)
+target_include_directories(inkling2_attention_test PRIVATE models/base)
+target_link_libraries(inkling2_attention_test PRIVATE ggml)
+add_test(NAME inkling2_attention COMMAND inkling2_attention_test)
+
+add_executable(inkling2_stack_test tests/test_inkling2_stack.cpp)
+target_include_directories(inkling2_stack_test PRIVATE models/base models/graph memory core backends/cpu)
+target_link_libraries(inkling2_stack_test PRIVATE ggml)
+add_test(NAME inkling2_stack COMMAND inkling2_stack_test)
+
+add_executable(inkling2_layer0_reference EXCLUDE_FROM_ALL tests/inkling2_layer0_reference.cpp)
+target_include_directories(inkling2_layer0_reference PRIVATE models/base models/graph memory core backends/cpu)
+target_link_libraries(inkling2_layer0_reference PRIVATE ggml)
+
+if(GGML_CUDA)
+    add_executable(inkling2_fattn_test EXCLUDE_FROM_ALL tests/test_inkling2_fattn.cpp)
+    target_link_libraries(inkling2_fattn_test PRIVATE ggml ggml-cuda)
+    add_executable(inkling2_bf16_matvec_test EXCLUDE_FROM_ALL tests/test_inkling2_bf16_matvec.cpp)
+    target_link_libraries(inkling2_bf16_matvec_test PRIVATE ggml ggml-cuda)
+    add_executable(inkling2_head_precision_test EXCLUDE_FROM_ALL tests/test_inkling2_head_precision.cpp)
+    target_link_libraries(inkling2_head_precision_test PRIVATE ggml ggml-cuda)
+    add_executable(inkling2_q8_policy_test EXCLUDE_FROM_ALL tests/test_inkling2_q8_policy.cpp)
+    target_link_libraries(inkling2_q8_policy_test PRIVATE ggml ggml-cuda)
+endif()
+
 # ggml-quants.h lives in ggml/src/, not in the public include/ directory.
 # Expose it to our bridge translation unit.
 set(ZEROMOE_GGML_SRC_DIR "${ZEROMOE_GGML_ROOT}/src")
@@ -785,6 +842,7 @@ if(GGML_CUDA)
         models/base/model_factory.cpp
         models/base/family_ops.cpp
         models/mimo/ggml_mimo2_graph.cpp
+        models/base/inkling2_graph.cpp
         models/graph/full_graph_models.cpp
         ${ZEROMOE_CUDA_SRCS}
     )
@@ -811,6 +869,7 @@ if(GGML_CUDA)
         target_link_libraries(zeromoe PRIVATE OpenMP::OpenMP_CXX)
     endif()
     target_link_libraries(zeromoe PRIVATE ggml zeromoe_net)
+    zeromoe_enable_inkling_tokenizer(zeromoe PRIVATE)
     if(ZEROMOE_USE_GGML_CUDA)
         target_link_libraries(zeromoe PRIVATE ggml-cuda)
         # Gates backends/ggml/ggml_moe_backend.hpp's real implementation. Without
@@ -934,6 +993,7 @@ if(GGML_CUDA)
         models/base/model_factory.cpp
         models/base/family_ops.cpp
         models/mimo/ggml_mimo2_graph.cpp
+        models/base/inkling2_graph.cpp
         models/graph/full_graph_models.cpp
         ${ZEROMOE_CUDA_SRCS}
     )
@@ -956,6 +1016,7 @@ if(GGML_CUDA)
         target_link_libraries(zeromoe_tests PRIVATE OpenMP::OpenMP_CXX)
     endif()
     target_link_libraries(zeromoe_tests PRIVATE ggml)
+    zeromoe_enable_inkling_tokenizer(zeromoe_tests PRIVATE)
     if(ZEROMOE_USE_GGML_CUDA)
         target_link_libraries(zeromoe_tests PRIVATE ggml-cuda)
         target_compile_definitions(zeromoe_tests PRIVATE ZEROMOE_USE_GGML_CUDA=1)
@@ -1515,6 +1576,7 @@ else()
     endif()
 
     add_library(kernels_cpu STATIC ${ZEROMOE_CPU_KERNEL_SRCS})
+    zeromoe_enable_inkling_tokenizer(kernels_cpu PUBLIC)
     target_compile_options(kernels_cpu PRIVATE ${ZEROMOE_AVX512_FLAGS})
     target_include_directories(kernels_cpu PUBLIC
         ${ZEROMOE_INCLUDE_DIRS}

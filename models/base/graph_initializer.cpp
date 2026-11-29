@@ -2,7 +2,9 @@
 #include "dsv41_layer_range.hpp"
 #include "kquant_dequant.hpp" // gpu_type_supported
 #include "dense_dispatch.hpp" // set_swiglu_clamp_fused (GLM5Next)
+#include "full_graph_model.hpp"
 #include "logger.hpp"
+#include "inkling2_spec.hpp"
 #include "mimo2_spec.hpp"
 #include <algorithm>
 #include <cstring>
@@ -587,6 +589,26 @@ bool GGUFGraphInitializer::build_model_graph(StreamingEngine &engine,
       return false;
     }
     first_dense = c.first_dense;
+  }
+
+  if (fam == ModelFamily::Inkling2Loop) {
+    std::string reason;
+    if (!configure_inkling2(file, c, reason)) {
+      LOG_ERROR("[INKLING2] invalid model: %s\n", reason.c_str());
+      return false;
+    }
+    if (!full_graph_model(fam)) {
+      LOG_ERROR("[INKLING2] no full-graph adapter is registered; Inkling is not yet supported\n");
+      return false;
+    }
+    first_dense = c.first_dense;
+    LOG_STREAM_INFO()
+        << "[INKLING2] loop core=[" << c.inkling_loop_start << ","
+        << c.inkling_loop_end << ") passes=" << c.inkling_loop_count
+        << " gate_rank=" << c.inkling_loop_gate_rank
+        << " shortconv=" << c.inkling_shortconv_cache
+        << " relative=" << c.inkling_relative_length << "x"
+        << c.inkling_relative_extent << "\n";
   }
 
   // ---------- DeepSeek-V4 (Hyper-Connections, grouped output projection,
@@ -1632,7 +1654,9 @@ if (fam == ModelFamily::Qwen4Exp) {
     if (it != file.tensors.end() && !it->second.shape.empty()) {
       uint64_t real_numel = 1;
       for (auto d : it->second.shape) real_numel *= d;
-      uint64_t expected_numel = (uint64_t)c.vocab * (uint64_t)c.hidden;
+      const int embedding_vocab = fam == ModelFamily::Inkling2Loop
+                                      ? c.inkling_vocab_padded : c.vocab;
+      uint64_t expected_numel = (uint64_t)embedding_vocab * (uint64_t)c.hidden;
       if (real_numel != expected_numel) {
         std::string shape_str;
         for (auto d : it->second.shape) shape_str += std::to_string(d) + ",";
@@ -1644,7 +1668,7 @@ if (fam == ModelFamily::Qwen4Exp) {
             "row zero and producing fluent-but-garbage generation with no "
             "NaN/Inf anywhere to catch it. Check vocab_size-style KV keys and "
             "the shape[0]/shape[1] fallback logic just above in this file.\n",
-            (unsigned long long)real_numel, shape_str.c_str(), c.vocab,
+            (unsigned long long)real_numel, shape_str.c_str(), embedding_vocab,
             c.hidden, (unsigned long long)expected_numel);
       }
     }
@@ -1927,7 +1951,7 @@ if (fam == ModelFamily::Qwen4Exp) {
     // Norms (always present -- EXCEPT qwen4exp, whose low-rank
     // hyper-connections replace every layer norm; its per-layer norm weights
     // live inside the hc_* tensors pushed by its own branch below).
-    if (fam != ModelFamily::Qwen4Exp) {
+    if (fam != ModelFamily::Qwen4Exp && fam != ModelFamily::Inkling2Loop) {
       dense_preload_manifest.push_back(p + "attn_norm.weight");
       if (fam == ModelFamily::Qwen && arch0 == "qwen35moe")
         dense_preload_manifest.push_back(p + "post_attention_norm.weight");
@@ -1935,7 +1959,31 @@ if (fam == ModelFamily::Qwen4Exp) {
         dense_preload_manifest.push_back(p + "ffn_norm.weight");
     }
 
-    if (fam == ModelFamily::Qwen4Exp) {
+    if (fam == ModelFamily::Inkling2Loop) {
+      for (const char *name : {
+               "attn_q.weight", "attn_k.weight", "attn_v.weight",
+               "attn_output.weight", "attn_gate.weight", "attn_q_clip.weight",
+               "attn_sink_proj.weight", "attn_rel.weight", "attn_rel_bias.weight",
+               "attn_rel_clip.weight", "attn_k_conv.weight", "attn_v_conv.weight",
+               "attn_post_conv.weight", "ffn_post_conv.weight", "attn_norm.weight",
+               "ffn_norm.weight", "attn_q_inp_norm.weight", "attn_k_inp_norm.weight",
+               "attn_v_inp_norm.weight", "attn_k_conv_proj.weight", "attn_v_conv_proj.weight",
+               "ffn_gate_up_exps.scale", "ffn_down_exps.scale",
+               "attn_res_query.weight", "ffn_res_query.weight"}) {
+        if (file.tensors.count(p + name))
+          dense_preload_manifest.push_back(p + name);
+      }
+      if (l >= c.inkling_loop_start && l < c.inkling_loop_end) {
+        dense_preload_manifest.push_back(p + "loop_msg_query.weight");
+        for (const char *name : {
+                 "q_ctrl_down", "q_ctrl_gain", "q_ctrl_forget",
+                 "k_ctrl_down", "k_ctrl_gain", "k_ctrl_forget",
+                 "v_ctrl_down", "v_ctrl_gain", "v_ctrl_forget",
+                 "ffn_ctrl_down", "ffn_ctrl_gain", "ffn_ctrl_forget"}) {
+          dense_preload_manifest.push_back(p + "loop_" + std::string(name) + ".weight");
+        }
+      }
+    } else if (fam == ModelFamily::Qwen4Exp) {
       // Qwen3.8-Flash-Next hybrid: per-layer tensor set depends on the
       // layer type (attention.recurrent_layers / full_attention_interval).
       // Names confirmed against llama.cpp's qwen4exp.cpp load_arch_tensors
@@ -2226,17 +2274,20 @@ if (fam == ModelFamily::Qwen4Exp) {
         dense_preload_manifest.push_back(p + "exp_probs_b.bias");
       }
       // Shared expert
-      dense_preload_manifest.push_back(p + "ffn_gate_shexp.weight");
-      dense_preload_manifest.push_back(p + "ffn_up_shexp.weight");
-      dense_preload_manifest.push_back(p + "ffn_down_shexp.weight");
+      if (fam != ModelFamily::Inkling2Loop) {
+        dense_preload_manifest.push_back(p + "ffn_gate_shexp.weight");
+        dense_preload_manifest.push_back(p + "ffn_up_shexp.weight");
+        dense_preload_manifest.push_back(p + "ffn_down_shexp.weight");
+      }
       if (fam == ModelFamily::Qwen4Exp ||
           (fam == ModelFamily::Qwen && arch0 == "qwen35moe")) {
         // Both Qwen hybrid MoE architectures have their own per-token
         // sigmoid gate for the shared expert.
         dense_preload_manifest.push_back(p + "ffn_gate_inp_shexp.weight");
       }
-      // Packed routed experts (streamed from disk, NOT preloaded here)
-      // ffn_gate_exps, ffn_up_exps, ffn_down_exps are loaded on-demand
+      // Packed routed experts (streamed from disk, NOT preloaded here).
+      // Inkling stores gate+up in ffn_gate_up_exps rather than the separate
+      // gate/up tensors used by the other MoE families.
 
       engine.layers_experts[l].resize(std::max(1, c.n_experts));
       for (int e = 0; e < c.n_experts; ++e) {
@@ -2368,6 +2419,10 @@ if (fam == ModelFamily::Qwen4Exp) {
 
   // Global tensors
   dense_preload_manifest.push_back("token_embd.weight");
+  if (fam == ModelFamily::Inkling2Loop) {
+    dense_preload_manifest.push_back("token_embd_norm.weight");
+    dense_preload_manifest.push_back("output_res_query.weight");
+  }
   // qwen4exp has NO output_norm -- the final low-rank HC mixer
   // (output_hc_norm/down/up) replaces it (qwen4exp.cpp's graph tail).
   if (fam != ModelFamily::Qwen4Exp)

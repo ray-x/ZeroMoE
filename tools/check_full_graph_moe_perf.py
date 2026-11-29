@@ -86,7 +86,7 @@ def main() -> int:
     backend_threads = set()
     process_threads = set()
     for line in lines:
-        context_match = re.search(r"\b(?:kv_capacity|context_size|n_ctx)=([0-9]+)\b", line)
+        context_match = re.search(r"\b(?:kv_capacity|context_size|n_ctx|KV capacity)=([0-9]+)\b", line)
         if context_match:
             contexts.add(int(context_match.group(1)))
         thread_match = re.search(r"CPU backend configured(?: with)? ([0-9]+) threads\b", line)

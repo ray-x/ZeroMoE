@@ -2,11 +2,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import json
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
 GATE = ROOT / "tools" / "check_full_graph_moe_run.py"
+PERF_GATE = ROOT / "tools" / "check_full_graph_moe_perf.py"
 
 
 class FullGraphMoeGateTests(unittest.TestCase):
@@ -48,6 +50,32 @@ class FullGraphMoeGateTests(unittest.TestCase):
         )
         result = self.run_gate(log, "--full-fit")
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_inkling_perf_gate_uses_live_kv_capacity(self):
+        log = (
+            "[CONFIG] Model: /model.gguf\n"
+            "[CONFIG] OMP max threads (process-wide default): 8\n"
+            "[INKLING2-GRAPH] loaded 743 weights, 48 virtual state slots, KV capacity=256\n"
+            '[STATS] {"status":"ok","generated_tokens":255,"prompt_tokens":1}\n'
+            "[MOE-GRAPH-GATE] policy=required memory_plan=fits graph_decode_runs=255 "
+            "graph_decode_run_ms=4250 layered_s1_forwards=0 legacy_s1_expert_dispatches=0\n"
+        )
+        reference = [{"model_filename": "/model.gguf", "n_prompt": 1, "n_gen": 255,
+                      "n_depth": 0, "n_threads": 8, "devices": "CUDA0",
+                      "n_gpu_layers": 99, "n_cpu_moe": 0, "avg_ts": 60}]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir)
+            (path / "run.log").write_text(log)
+            (path / "llama.json").write_text(json.dumps(reference))
+            args = [sys.executable, str(PERF_GATE), str(path / "run.log"),
+                    str(path / "llama.json"), "--n-prompt", "1", "--n-gen", "255",
+                    "--context", "256", "--n-threads", "8", "--device", "CUDA0",
+                    "--n-gpu-layers", "99", "--n-cpu-moe", "0"]
+            result = subprocess.run(args, text=True, capture_output=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            (path / "run.log").write_text(log.replace("KV capacity=256", "KV capacity=512"))
+            result = subprocess.run(args, text=True, capture_output=True, check=False)
+            self.assertNotEqual(result.returncode, 0)
 
     def test_full_fit_rejects_legacy_layered_execution(self):
         log = (

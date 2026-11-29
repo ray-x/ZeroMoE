@@ -144,10 +144,16 @@ OMP_FLAGS=""
 if "$CXX" -std=c++23 -fopenmp -c -x c++ /dev/null -o /dev/null 2>/dev/null; then
     OMP_FLAGS="-fopenmp"
 fi
+TOKENIZER_FLAGS=""
+TOKENIZER_LIBS=""
+if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libpcre2-8; then
+    TOKENIZER_FLAGS="-DZEROMOE_USE_PCRE2=1 $(pkg-config --cflags libpcre2-8)"
+    TOKENIZER_LIBS="$(pkg-config --libs libpcre2-8)"
+fi
 
 mkdir -p "$(dirname "$BIN")"
-echo "[run_components] $CXX -std=c++23 -O2 $REPO_INC $INC_FLAGS $ARCH_FLAGS $METAL_FLAGS $OMP_FLAGS $SRC $SUPPORT_SRCS $KERNEL_SRC $EXTRA_SRCS $EXTRA_LDFLAGS -> $BIN"
-"$CXX" -std=c++23 -O2 $REPO_INC $INC_FLAGS $ARCH_FLAGS $METAL_FLAGS $OMP_FLAGS -o "$BIN" "$SRC" $SUPPORT_SRCS "$KERNEL_SRC" $EXTRA_SRCS $EXTRA_LDFLAGS
+echo "[run_components] $CXX -std=c++23 -O2 $REPO_INC $INC_FLAGS $ARCH_FLAGS $METAL_FLAGS $OMP_FLAGS $TOKENIZER_FLAGS $SRC $SUPPORT_SRCS $KERNEL_SRC $EXTRA_SRCS $EXTRA_LDFLAGS $TOKENIZER_LIBS -> $BIN"
+"$CXX" -std=c++23 -O2 $REPO_INC $INC_FLAGS $ARCH_FLAGS $METAL_FLAGS $OMP_FLAGS $TOKENIZER_FLAGS -o "$BIN" "$SRC" $SUPPORT_SRCS "$KERNEL_SRC" $EXTRA_SRCS $EXTRA_LDFLAGS $TOKENIZER_LIBS
 
 ROUTE_TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/zeromoe-route-test.XXXXXX")"
 trap 'rm -rf "$ROUTE_TEST_DIR"' EXIT

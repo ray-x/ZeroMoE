@@ -557,6 +557,15 @@ FamilyOps resolve_family_ops(ModelFamily fam, const ArchitectureConfig &c) {
   ops.family = fam;
   ops.graph_model = full_graph_model(fam);
   switch (fam) {
+  case ModelFamily::Inkling2Loop:
+    // Inkling-2 owns its recurrent/convolution/KV state inside the native
+    // full graph. Reaching the legacy layer executor is a hard error.
+    ops.attn_type = AttentionType::DenseQKV;
+    ops.cache_shape = CacheShape::GraphOwnedKV;
+    ops.default_gating = GatingFunc::Sigmoid;
+    ops.attention_fn = &graph_only_attention;
+    ops.alloc_cache_fn = &graph_owned_cache;
+    break;
   case ModelFamily::MiMo2:
     ops.attn_type = AttentionType::DenseQKV;
     ops.cache_shape = CacheShape::GraphOwnedKV;
