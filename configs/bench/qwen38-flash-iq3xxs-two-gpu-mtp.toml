@@ -1,4 +1,4 @@
-# Qwen 3.8 Flash starter profile: Q2_0 global expert hotset, single 3090.
+# Qwen 3.8 Flash starter profile: Q2_0 global expert hotset, RTX 3090 + RTX 5060 Ti (per-expert split).
 # The benchmark-specific profile and measured results are in configs/bench/.
 #
 # Same as qwen4exp_q2_0_option_b_rightsize_split44_x0_cov80.toml except that the hot set is
@@ -136,5 +136,4 @@ role = "dense+moe"
 dense_gb = 4.1
 kv_cache_gb = 2.0
 moe_cache_gb = 11.5
-# kv_bits = 4 # historical experiment note; runtime currently budgets KV through kv_cache_gb. llama.cpp uses separate K/V cache-type settings; this historical scalar is not wired.
 decode_async_prewarm_mode = "off"

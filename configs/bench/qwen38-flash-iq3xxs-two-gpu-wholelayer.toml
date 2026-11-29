@@ -16,28 +16,14 @@
 # (6 layers 33.55, 4 layers 31.64 tok/s at 32 tokens). Requires two GPUs;
 # decode-only (prefill keeps the existing path).
 #
-# Qwen 3.8 Flash starter profile: Q2_0 global expert hotset, single 3090.
-# The benchmark-specific profile and measured results are in configs/bench/.
+# Base values, model path and expert budget follow
+# qwen38-flash-iq3xxs-two-gpu-mtp.toml; only the placement lines below differ.
+# Layers 36-47 have no GPU-0 hot set here: all of their experts live in expert1
+# on the 5060 Ti, so the "all 48 layers are split layers" text in the base
+# profile does not apply to this variant.
 #
-# Same as qwen4exp_q2_0_option_b_rightsize_split44_x0_cov80.toml except that the hot set is
-# chosen from the pool of ALL layers' experts instead of 256 per layer in 44 layers:
-#   * all 48 layers are split layers (no plain-CPU layers), each keeps >= 1 hot expert
-#   * the top 14,000 experts of the survey ranking are VRAM-resident:
-#     experts the right-sized 0/44/4 config commits (10.84 GiB), so VRAM is equal; concentrated
-#     layers get more hot experts, flat layers fewer (survey: 132-246 per layer before)
-#   * qwen4exp_option_b_min_coverage / right_size_top_n are ignored in this mode
-# See include/option_b_global_hot.hpp. Survey-expected hit rate at equal VRAM: 73.4% -> 76.3%.
-# The card has ~3.7 GiB more free: K = 11264 (14.5 GiB) gives an expected 86.0%.
-# This is a hardware-tuned starting point, not a universal VRAM budget.
-# See configs/bench/perf-baselines.md for measured conditions and alternatives.
-#
-# No environment flags are required. Full-graph prefill/decode are enabled by
-# the engine defaults; expert placement is configured below. Advanced tuning
-# and compatibility aliases: docs/configuration.md and --help-settings.
-#
-# Requested device_expert_layers=0; all 48 layers receive static hot/cold
-# splits (0/48/0), including layers 0,1,2,22 that remain CPU in config A.
-# Configure model_path and use a matching supported ggml build.
+# device_expert_layers=0: layers 0-35 keep the global hot/cold split, layers
+# 36-47 are wholly on GPU 1. Configure model_path and use a matching ggml build.
 model_path = "/home/ray/vllm-workspace/qwen3.8-flash-next/UD-IQ3_XXS"
 
 cpu_affinity_layers = []
@@ -146,7 +132,6 @@ graph_decode_reserve_trim_mib = 800   # MTP only: with the draft reserve in plac
                                    # asks for 23.77 GiB on a 23.30 GiB card and fails closed;
                                    # drop this line (or lower global_top_k) for spec_type=none.
 graph_gpu1_layers = "12"   # whole-layer placement: blocks 36-47 run entirely on GPU 1
-#graph_gpu1_min_layer = 36
 graph_gpu1_hot_gib = 0.0
 [[gpus]]
 device_id = 0
@@ -155,5 +140,4 @@ role = "dense+moe"
 dense_gb = 4.1
 kv_cache_gb = 2.0
 moe_cache_gb = 11.5
-# kv_bits = 4 # historical experiment note; runtime currently budgets KV through kv_cache_gb. llama.cpp uses separate K/V cache-type settings; this historical scalar is not wired.
 decode_async_prewarm_mode = "off"
