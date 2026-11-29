@@ -185,6 +185,17 @@ dense1/expert1 across prefill, rebuild GPU0 arenas). Evidence:
 c1/c2/c4; c3 and w3/w5 were stalls from a neighbouring CUDA build and are
 excluded).
 
+MTP under whole-layer placement (same interleaved method): `spec_draft_n_max = 1`
+is the right setting -- n=1 measured 46.05 / 45.78 tok/s (steady 28.5-29) vs
+n=2 at 42.22 / 43.29 (steady 20.8), because two drafts drop acceptance from
+85.3% to 65.1% (56 cycles). Output identity: with MTP on, a 32-token REPL run
+produced byte-identical generated text on one 3090 and on whole-layer 2-GPU
+(`build_mtp_results/2026-11-29-wholelayer/ogen.log`, `wgen.log`); the only
+difference in the captured stream was the `[EXPERT-PROMOTION] promoting: N
+layers` log line (48 vs 36). The MTP draft head itself stays on GPU 0 in both
+arms (own 2.1 GB graph, ~267 ms build); only the target verify graph
+(6126 nodes, 1374 CUDA1) gets the block on GPU 1.
+
 ## Qwen 3.8 Flash Next, Q2_0-expert artefact, single RTX 3090, 16K prompt, plain and MTP (2026-11-26) -- CURRENT BASELINE (pre-gpu_unlock; gpu_unlock version: section above, within noise)
 Same model, draft, prompt, configs and command as the 2026-11-14 section below; re-baselined after the OS update of
 2026-11-15 and the decode CPU-headroom fix (`7a283ab`, `77dd050`). Investigation: `docs/experiments/qwen38-perf-drift-2026-11-26.md`.
