@@ -1,0 +1,71 @@
+--- a/src/ggml-cuda/mmq.cu
++++ b/src/ggml-cuda/mmq.cu
+@@ -305,7 +305,6 @@
+     // (a valid row index) for the forward gather map (rows outside every expert's range are never
+     // consumed). Zero dst so inactive slots read as 0, as the MMVQ decode path does.
+     CUDA_CHECK(cudaMemsetAsync(ids_src1.get(), dedup_bcast ? 0xFF : 0x00, ne_get_rows*sizeof(int32_t), stream));
+-    CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), stream));
+ 
+     {
+         GGML_ASSERT(ids->nb[0] == ggml_element_size(ids));
+@@ -315,6 +314,47 @@
+         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), expert_bounds.get(),
+             ne02, ne12, n_expert_used, ne11, si1, sis1, /*write_inverse =*/ dedup_bcast, stream);
+         CUDA_CHECK(cudaGetLastError());
++    }
++
++    // The kernel launches ntx = ceil(ncols_max/J) column tiles for EVERY expert
++    // and early-exits the tiles past that expert's own row range (col_diff).
++    // Sizing the grid against the global row count therefore over-launches by
++    // ~total/mean tiles per expert. Use the true maximum expert row count from
++    // the bounds the helper just wrote (measured +5.5% prefill on IQ3).
++    //
++    // The same bounds prove whether dst needs zeroing: an inactive slot only
++    // exists when some route was filtered out (negative id), which makes the
++    // last bound smaller than the route count. When every route maps, every
++    // (token, slot) of dst is written and the zero-fill (107 GiB per prefill)
++    // is pure traffic.
++    //
++    // Both need a device-to-host read of the bounds, so they are skipped inside
++    // a graph capture (where the async copies are illegal); the old, safe
++    // behaviour is kept there.
++    int64_t ncols_max = ne12;
++    bool zero_dst = true;
++    {
++        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
++        const bool capturing = stream != nullptr &&
++            cudaStreamIsCapturing(stream, &capture) == cudaSuccess &&
++            capture != cudaStreamCaptureStatusNone;
++        if (!capturing && ne02 > 0 && ne02 <= 4096) {
++            std::vector<int32_t> hb((size_t) ne02 + 1);
++            CUDA_CHECK(cudaMemcpyAsync(hb.data(), expert_bounds.get(),
++                hb.size()*sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
++            CUDA_CHECK(cudaStreamSynchronize(stream));
++            int64_t m = 0;
++            for (int64_t i = 0; i < ne02; ++i) {
++                m = std::max<int64_t>(m, (int64_t) hb[i + 1] - (int64_t) hb[i]);
++            }
++            if (m > 0) {
++                ncols_max = m;
++            }
++            zero_dst = (int64_t) hb[(size_t) ne02] != ne_get_rows;
++        }
++    }
++    if (zero_dst) {
++        CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), stream));
+     }
+ 
+     const size_t nbytes_src1_q8_1 = ne12*n_expert_used*ne10_padded * y_block_size/y_values_per_block + src1_q8_1_padding;
+@@ -365,10 +405,11 @@
+         ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
+         ne02, ne02, s02, s12, s2,
+         ne03, ne13, s03, s13, s3,
+-        ne12, J_best};
++        ncols_max, J_best};
+ 
+     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+ }
++
+ 
+ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {
+ #ifdef GGML_CUDA_FORCE_CUBLAS

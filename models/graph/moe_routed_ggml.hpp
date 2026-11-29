@@ -166,9 +166,18 @@ struct FfnNodes {
 inline FfnNodes expert_ffn_with_projection_ids(
     ggml_context *ctx, const ExpertWeights &w, ggml_tensor *input3,
     ggml_tensor *gate_ids, ggml_tensor *up_ids, ggml_tensor *down_ids,
-    float clamp = 0.0f, bool clamp_fused = false) {
+    float clamp = 0.0f, bool clamp_fused = false,
+    bool fuse_gate_up_pair = false) {
   FfnNodes n;
-  if (w.gate_up) {
+  if (fuse_gate_up_pair && !w.gate_up) {
+    n.gate_up = ggml_mul_mat_id_pair(ctx, w.gate, w.up, input3, gate_ids);
+    const int64_t tokens = input3->ne[2];
+    n.gate = ggml_view_3d(ctx, n.gate_up, n.gate_up->ne[0], n.gate_up->ne[1],
+                          tokens, n.gate_up->nb[1], n.gate_up->nb[2], 0);
+    n.up = ggml_view_3d(ctx, n.gate_up, n.gate_up->ne[0], n.gate_up->ne[1],
+                        tokens, n.gate_up->nb[1], n.gate_up->nb[2],
+                        static_cast<size_t>(tokens) * n.gate_up->nb[2]);
+  } else if (w.gate_up) {
     // One routed matmul for the adjacent gate+up planes, then zero-copy views.
     n.gate_up = ggml_mul_mat_id(ctx, w.gate_up, input3, gate_ids);
     const int64_t half = n.gate_up->ne[0] / 2;
@@ -207,9 +216,10 @@ inline FfnNodes expert_ffn_with_down_ids(
 
 inline FfnNodes expert_ffn(ggml_context *ctx, const ExpertWeights &w,
                            ggml_tensor *input3, ggml_tensor *ids,
-                           float clamp = 0.0f, bool clamp_fused = false) {
+                           float clamp = 0.0f, bool clamp_fused = false,
+                           bool fuse_gate_up_pair = false) {
   return expert_ffn_with_projection_ids(ctx, w, input3, ids, ids, ids, clamp,
-                                        clamp_fused);
+                                        clamp_fused, fuse_gate_up_pair);
 }
 
 // Sum over the top-k axis of `experts` ([D, topk, n_tokens]) -> [D, n_tokens].

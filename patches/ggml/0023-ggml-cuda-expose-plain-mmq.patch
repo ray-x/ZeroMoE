@@ -1,0 +1,96 @@
+ggml-cuda: expose the plain and routed MMQ entries plus a stream-taking overload (ZeroMoE hooks)
+
+Engine hooks and harnesses need to run the existing MMQ kernels on their own tensors and stream.
+The kernel and its math are unchanged; this adds the entry points and threads the stream through.
+
+--- a/src/ggml-cuda/mmq.cu
++++ b/src/ggml-cuda/mmq.cu
+@@ -136,14 +136,19 @@
+ 
+ void ggml_cuda_mul_mat_q(
+         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
++    ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst, ctx.stream());
++}
++
++// Stream-taking form: lets a ZeroMoE engine hook run the plain (id-free) MMQ
++// on its own stream with tensors it built itself. Same kernel, same math.
++void ggml_cuda_mul_mat_q(
++        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst, cudaStream_t stream) {
+     GGML_ASSERT(        src1->type == GGML_TYPE_F32);
+     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
+     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
+ 
+     GGML_TENSOR_BINARY_OP_LOCALS;
+ 
+-    cudaStream_t stream = ctx.stream();
+-
+     const int    id    = ggml_cuda_get_device();
+     const int    cc    = ggml_cuda_info().devices[id].cc;
+     const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
+--- a/src/ggml-cuda/mmq.cuh
++++ b/src/ggml-cuda/mmq.cuh
+@@ -1598,5 +1598,8 @@
+ 
+ void ggml_cuda_mul_mat_q(
+         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);
++void ggml_cuda_mul_mat_q(
++        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
++        cudaStream_t stream);
+ 
+ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts);
+--- a/src/ggml-cuda/ggml-cuda.cu
++++ b/src/ggml-cuda/ggml-cuda.cu
+@@ -1913,6 +1913,53 @@
+         const_cast<ggml_tensor *>(dst), nullptr, false);
+ }
+ 
++// ZeroMoE: expose the plain (id-free) MMQ path so an engine hook can run a
++// gathered matrix on its own stream. The caller builds the tensors (views of
++// its compact weight/activation buffers); the math is the existing kernel.
++extern "C" GGML_BACKEND_API int zeromoe_ggml_cuda_mul_mat_q(
++        ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1,
++        ggml_tensor * dst, void * stream) {
++    if (backend == nullptr || src0 == nullptr || src1 == nullptr || dst == nullptr) {
++        return 0;
++    }
++    auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
++    if (ctx == nullptr || !ggml_is_quantized(src0->type) ||
++        src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
++        return 0;
++    }
++    const int cc = ggml_cuda_info().devices[ctx->device].cc;
++    if (!ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[1], /*n_experts=*/0)) {
++        return 0;
++    }
++    ggml_cuda_mul_mat_q(*ctx, src0, src1, nullptr, dst,
++                        stream != nullptr ? (cudaStream_t) stream : ctx->stream());
++    return 1;
++}
++
++// ZeroMoE: same entry for the routed (ids) path, so a harness can measure the
++// current expert projection on captured data. Kernel and math unchanged.
++extern "C" GGML_BACKEND_API int zeromoe_ggml_cuda_mul_mat_id(
++        ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1,
++        const ggml_tensor * ids, ggml_tensor * dst, void * stream) {
++    if (backend == nullptr || src0 == nullptr || src1 == nullptr ||
++        ids == nullptr || dst == nullptr) {
++        return 0;
++    }
++    auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
++    if (ctx == nullptr || !ggml_is_quantized(src0->type) ||
++        src1->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
++        dst->type != GGML_TYPE_F32) {
++        return 0;
++    }
++    const int cc = ggml_cuda_info().devices[ctx->device].cc;
++    if (!ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[1], src0->ne[2])) {
++        return 0;
++    }
++    ggml_cuda_mul_mat_q(*ctx, src0, src1, ids, dst,
++                        stream != nullptr ? (cudaStream_t) stream : ctx->stream());
++    return 1;
++}
++
+ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
+     if (native_f32_quant_requested(tensor)) return false;
+     ggml_tensor *       src0 = tensor->src[0];
