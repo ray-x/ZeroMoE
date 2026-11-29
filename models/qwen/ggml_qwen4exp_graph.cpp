@@ -215,6 +215,22 @@ std::unique_ptr<FullGraph> extract_decode_arena_owner(
   return owner;
 }
 
+std::unique_ptr<FullGraph> extract_prefill_dense_owner(FullGraph &g) {
+  if (!g.dense.buffer || g.dense_source_graph)
+    return nullptr;
+  auto owner = std::make_unique<FullGraph>();
+  owner->ready = true;
+  owner->engine = g.engine;
+  owner->device = g.device;
+  owner->n_layers = g.n_layers;
+  owner->layer_lo = g.layer_lo;
+  owner->layer_hi = g.layer_hi;
+  owner->dense = g.dense;
+  g.dense = {};
+  owner->dense_addrs = std::move(g.dense_addrs);
+  return owner;
+}
+
 // The retained per-expert split arena (~13 GiB) makes the next decode graph
 // cheap to build, but it competes with the prefill workspace for VRAM. Keep it
 // resident for prompts whose workspace fits (and recover it from the live
@@ -559,30 +575,38 @@ bool qwen4exp_full_graph_prepare(StreamingEngine &engine, int S, int pos_base,
       g_graph_prefill_arena_owner->ready &&
       g_graph_prefill_arena_owner->engine == &engine &&
       g_graph_prefill_arena_owner->device == dev &&
-      g_graph_prefill_arena_owner->dense.buffer &&
-      (g_graph_prefill_arena_owner->expert.buffer ||
-       g->device_expert_layers == 0) &&
-      g_graph_prefill_arena_owner->device_expert_layers ==
-          g->device_expert_layers &&
-      g_graph_prefill_arena_owner->device_expert_trailing ==
-          g->device_expert_trailing &&
-      g_graph_prefill_arena_owner->device_expert_partial_gate_up ==
-          g->device_expert_partial_gate_up &&
-      g_graph_prefill_arena_owner->split_gpu_expert_ids ==
-          g->split_gpu_expert_ids) {
+      g_graph_prefill_arena_owner->layer_lo == g->layer_lo &&
+      g_graph_prefill_arena_owner->range_end() == g->range_end() &&
+      !g_graph_prefill_arena_owner->dense_source_graph &&
+      g_graph_prefill_arena_owner->dense.buffer) {
     prefill_weight_source = g_graph_prefill_arena_owner.get();
+    const bool reuse_experts =
+        prefill_weight_source->expert.buffer &&
+        prefill_weight_source->device_expert_layers == g->device_expert_layers &&
+        prefill_weight_source->device_expert_trailing == g->device_expert_trailing &&
+        prefill_weight_source->device_expert_partial_gate_up == g->device_expert_partial_gate_up &&
+        prefill_weight_source->split_gpu_expert_ids == g->split_gpu_expert_ids &&
+        prefill_weight_source->split_gpu1_expert_ids == g->split_gpu1_expert_ids &&
+        prefill_weight_source->gpu1_expert_layers == g->gpu1_expert_layers;
+    if (!reuse_experts && (prefill_weight_source->expert.buffer ||
+                          prefill_weight_source->expert1.buffer ||
+                          !prefill_weight_source->expert_soft.empty())) {
+      // The previous borrower is already gone. Preserve the dense buffer
+      // while dropping the incompatible expert arena and its tensor views.
+      auto dense_owner = extract_prefill_dense_owner(*prefill_weight_source);
+      g_graph_prefill_arena_owner = std::move(dense_owner);
+      prefill_weight_source = g_graph_prefill_arena_owner.get();
+    }
     if (prefill_weight_source->sched) {
       ggml_backend_sched_free(prefill_weight_source->sched);
       prefill_weight_source->sched = nullptr;
     }
     g->dense_source_graph = prefill_weight_source;
-    // A split config has no resident expert layers in the prefill graph, so the
-    // owner has no expert arena to lend; borrow the dense arena only.
-    if (prefill_weight_source->expert.buffer)
+    if (reuse_experts)
       g->expert_source_graph = prefill_weight_source;
     LOG_INFO("[GGML-QWEN-FULL] reusing retained dense%s weight arenas "
              "for new prompt shape S=%d\n",
-             prefill_weight_source->expert.buffer ? "/expert" : "", S);
+             reuse_experts ? "/expert" : "", S);
   } else if (g_graph_prefill_arena_owner) {
     // A different engine/device/residency layout cannot safely bind to these
     // addresses. g_graph (the borrower) was destroyed above, so the owner is

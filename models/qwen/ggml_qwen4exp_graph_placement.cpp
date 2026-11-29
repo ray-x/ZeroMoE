@@ -356,7 +356,11 @@ void plan_expert_vram_split(FullGraph &g) {
       qwen4exp_prefill_op_offload_enabled() &&
       g.engine->qwen4exp_gpu_stage_layers.empty() &&
       !g.engine->qwen4exp_cpu_offload;
-  if (option_b_prefill_phase && prefill_op_offload) {
+  // Opt-in for measuring whether the current scheduler avoids copying the
+  // resident expert rows again when it stages the cold branch.
+  if (option_b_prefill_phase && prefill_op_offload &&
+      !zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_EXPERIMENT_PREFILL_SURVEY_OFFLOAD") &&
+      !zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_EXPERIMENT_PREFILL_RESIDENT_RING")) {
     LOG_INFO("[OPTION-B] prefill hot set skipped: op-offload already copies "
              "the routed experts to the device\n");
     return;

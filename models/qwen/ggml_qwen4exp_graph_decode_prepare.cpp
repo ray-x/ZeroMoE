@@ -820,9 +820,13 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
                    decode_expert_budget_gb);
         }
         g_graph_prefill_state_owner.reset();
-        g_graph_prefill_arena_owner.reset();
+        auto dense_owner =
+            prefill_arena_source && prefill_arena_source == g_graph_prefill_arena_owner.get()
+                ? extract_prefill_dense_owner(*prefill_arena_source)
+                : nullptr;
+        g_graph_prefill_arena_owner = std::move(dense_owner);
         g_graph_decode_arena_owner.reset();
-        prefill_arena_source = nullptr;
+        prefill_arena_source = g_graph_prefill_arena_owner.get();
         prefill_state_source = nullptr;
         expert_source = nullptr;
       }
