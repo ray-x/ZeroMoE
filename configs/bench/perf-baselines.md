@@ -160,19 +160,30 @@ bench's steady loop-step rate (steps >= 3); with MTP n=1 a step emits ~1-1.8
 tokens, so it is not generated-tokens/s. Steady graph decode is
 `[MOE-GRAPH-GATE] graph_runs*1000/graph_run_ms`.
 
-| arm | steady graph decode | bench decode_tok_s | p95 ms | TTFT ms |
+| arm (interleaved) | steady graph decode | bench decode_tok_s | p95 ms | TTFT ms |
 |---|---:|---:|---:|---:|
+| 1x 3090, same MTP config | 24.74 / 27.43 | 39.24 / 42.66 | 55-59 | 6,870 |
 | 2x GPU, ml36 per-expert split | 26.65 / 26.73 / 26.24 | 39.61 / 42.44 / 41.83 | 54-58 | 8,400 |
-| 2x GPU, whole-layer 36-47 | **29.08 / 28.80 / 28.79 / 28.56** | **45.36 / 45.41 / 45.70 / 45.12** | 48-53 | 9,600 |
+| 2x GPU, whole-layer 36-47 | **28.56 / 28.63 / 28.79 / 28.80 / 29.08 / 29.38** | **45.12 / 45.29 / 45.36 / 45.41 / 45.60 / 45.70** | 48-53 | 9,580 |
 
-Both clean pairs favour whole-layer (+8-10% steady, +9% wall); `--full-fit`
-passes on every arm and step-0 logits are bit-identical (top-1 identical on all
-8 dumped steps). Partial blocks are worse: 6 layers 33.55, 4 layers 31.64 at 32
-tokens. TTFT is +1.2 s because this configuration rebuilds `dense1`/`expert1`
-per prompt; retaining and re-borrowing them across decodes measured 2.78 tok/s
-and was reverted, so the TTFT fix is open. Evidence:
-`build_mtp_results/2026-11-29-wholelayer/` (w1/w2/w6/w7 vs c1/c2/c4; c3 and
-w3/w5 were stalls from a neighbouring CUDA build and are excluded).
+Matched one-3090 vs whole-layer pairs (o3/w8, o4/w9): steady +18.8% and +4.4%,
+bench +16.2% and +6.2%; the 2-GPU arm is stable (28.6-29.4) while one 3090
+ranges 24.7-27.4. The 2-GPU ml36 split's +1.5-3 tok/s over one 3090 is inside
+that arm's spread, so the split alone is not a reliable win; whole-layer is.
+`--full-fit` passes on every arm; step-0 logits are bit-identical on all three
+arms (one 3090 vs whole-layer: top-1 8/8, min cosine 0.99920). Partial blocks
+are worse: 6 layers 33.55, 4 layers 31.64 at 32 tokens.
+
+TTFT cost, accepted for now: 9.58 s vs 6.87 s on one 3090 (+2.7 s) and 8.4 s on
+the split. Cause: the whole-layer config builds fresh `dense1` (0.83 GiB) and
+`expert1` (12.29 GiB) per prompt because prefill-to-decode arena borrowing is
+disabled (the prefill graph has no device-1 arenas). A retention attempt was a
+no-op (the borrow branch was never taken) and its slow readings were a
+neighbouring CUDA build; a correct fix needs GPU1-only retention (keep
+dense1/expert1 across prefill, rebuild GPU0 arenas). Evidence:
+`build_mtp_results/2026-11-29-wholelayer/` (o3/w8/o4/w9 and w1/w2/w6/w7 vs
+c1/c2/c4; c3 and w3/w5 were stalls from a neighbouring CUDA build and are
+excluded).
 
 ## Qwen 3.8 Flash Next, Q2_0-expert artefact, single RTX 3090, 16K prompt, plain and MTP (2026-11-26) -- CURRENT BASELINE (pre-gpu_unlock; gpu_unlock version: section above, within noise)
 Same model, draft, prompt, configs and command as the 2026-11-14 section below; re-baselined after the OS update of
