@@ -150,6 +150,88 @@ runs were not re-measured with the module (its RTX 2080 Ti needs to be left out 
 A rise in 3090 tensor-core throughput with F32 accumulation moved ZeroMoE's prefill by +2-3% and decode by nothing outside the noise; the
 workloads are bound by memory bandwidth, the CPU expert lane and integer (quantized) kernels, not by FP16/BF16/TF32 tensor math with F32 accumulation.
 
+## Qwen 3.8 Flash UD-IQ3_XXS, RTX 3090 + RTX 5060 Ti, mid.txt, MTP n=1 (2026-11-29) -- CURRENT BASELINE: two-GPU whole-layer decode
+Config `configs/bench/qwen38-flash-iq3xxs-two-gpu-wholelayer.toml`
+(`graph_gpu1_layers = "12"`, `graph_gpu1_hot_gib = 0`): decode runs layers
+36-47 wholly on the 5060 Ti, one handoff in and out. mid.txt 743-token prompt,
+128 generated tokens, 2 reps, interleaved, same binary. `decode_tok_s` is the
+steady loop-step rate; `steady` is `[MOE-GRAPH-GATE]` runs/ms.
+
+| metric | 1x 3090 | 2x GPU whole-layer |
+|---|---:|---:|
+| steady graph decode | 24.74 / 27.43 | **28.56-29.38** |
+| bench decode_tok_s | 39.24 / 42.66 | **45.12-45.70** |
+| p50 / p95 step ms | 34.1/58.8, 31.5/55.3 | 31.2-31.7 / 47.9-51.7 |
+| decode setup | 1.70 s | 3.96 s |
+| **decode wall tok/s (128 tok)** | **23.41 / 24.62** | **17.52 / 17.33** |
+| decode only (wall - setup) | 33.9 / 36.6 | 38.2 / 37.4 |
+| TTFT | 6.87 s | 9.58 s |
+
+The steady win is real (+4-19%, stable 2-GPU arm vs a 24.7-27.4 one-3090
+spread); the end-to-end 128-token wall is worse because of the +2.26 s
+per-prompt `expert1`+`dense1` upload. Break-even ~700-3,900 generated tokens.
+Gates: `--full-fit` PASS, step-0 logits bit-identical to one 3090, top-1 8/8,
+MTP output text identical at 32 tokens. `n_max=1` beats `n_max=2`
+(46.05/45.78 vs 42.22/43.29; acceptance 85.3% vs 65.1%).
+
+The measurement history behind this row (ml36 split control, per-arm p95,
+setup/wall breakdown, the retention attempt) is kept below.
+
+## Qwen 3.8 Flash UD-IQ3_XXS, RTX 3090 + RTX 5060 Ti, mid.txt 743-token prompt, MTP n=1 (2026-11-29) -- history (measurements behind the current baseline)
+Different artefact and workload from the Q2_0/16K baseline below; do not mix
+the rows. Config `configs/bench/qwen38-flash-iq3xxs-two-gpu-wholelayer.toml`
+(the last 12 layers, 36-47, run entirely on GPU 1) vs
+`qwen38-flash-iq3xxs-two-gpu-mtp.toml` (ml36 per-expert split). Same binary,
+same prompt, 128 generated tokens, 2 reps, interleaved. `decode_tok_s` is the
+bench's steady loop-step rate (steps >= 3); with MTP n=1 a step emits ~1-1.8
+tokens, so it is not generated-tokens/s. Steady graph decode is
+`[MOE-GRAPH-GATE] graph_runs*1000/graph_run_ms`.
+
+| arm (interleaved) | steady graph decode | bench decode_tok_s | p95 ms | TTFT ms |
+|---|---:|---:|---:|---:|
+| 1x 3090, same MTP config | 24.74 / 27.43 | 39.24 / 42.66 | 55-59 | 6,870 |
+| 2x GPU, ml36 per-expert split | 26.65 / 26.73 / 26.24 | 39.61 / 42.44 / 41.83 | 54-58 | 8,400 |
+| 2x GPU, whole-layer 36-47 | **28.56 / 28.63 / 28.79 / 28.80 / 29.08 / 29.38** | **45.12 / 45.29 / 45.36 / 45.41 / 45.60 / 45.70** | 48-53 | 9,580 |
+
+Matched one-3090 vs whole-layer pairs (o3/w8, o4/w9): steady +18.8% and +4.4%,
+bench +16.2% and +6.2%; the 2-GPU arm is stable (28.6-29.4) while one 3090
+ranges 24.7-27.4. The 2-GPU ml36 split's +1.5-3 tok/s over one 3090 is inside
+that arm's spread, so the split alone is not a reliable win; whole-layer is.
+`--full-fit` passes on every arm; step-0 logits are bit-identical on all three
+arms (one 3090 vs whole-layer: top-1 8/8, min cosine 0.99920). Partial blocks
+are worse: 6 layers 33.55, 4 layers 31.64 at 32 tokens.
+
+End-to-end at this 128-token length the 2-GPU arm is *slower*, because the
+per-request setup dominates: decode setup 3.96 s vs 1.70 s on one 3090 (+2.26 s,
+the 12.29 GiB expert1 + 0.83 GiB dense1 upload), so `decode_wall_tok_s` is
+17.52/17.33 vs 23.41/24.62. Excluding setup, the decode steps themselves are
+faster: (wall - setup) = 38.2/37.4 vs 33.9/36.6 tok/s. Break-even is roughly
+700-3,900 generated tokens depending on the one-3090 run, so the steady win is
+real but the short-run wall is not. Do not quote the bench `decode_tok_s` as
+end-to-end throughput.
+
+TTFT cost, accepted for now: 9.58 s vs 6.87 s on one 3090 (+2.7 s) and 8.4 s on
+the split. Cause: the whole-layer config builds fresh `dense1` (0.83 GiB) and
+`expert1` (12.29 GiB) per prompt because prefill-to-decode arena borrowing is
+disabled (the prefill graph has no device-1 arenas). A retention attempt was a
+no-op (the borrow branch was never taken) and its slow readings were a
+neighbouring CUDA build; a correct fix needs GPU1-only retention (keep
+dense1/expert1 across prefill, rebuild GPU0 arenas). Evidence:
+`build_mtp_results/2026-11-29-wholelayer/` (o3/w8/o4/w9 and w1/w2/w6/w7 vs
+c1/c2/c4; c3 and w3/w5 were stalls from a neighbouring CUDA build and are
+excluded).
+
+MTP under whole-layer placement (same interleaved method): `spec_draft_n_max = 1`
+is the right setting -- n=1 measured 46.05 / 45.78 tok/s (steady 28.5-29) vs
+n=2 at 42.22 / 43.29 (steady 20.8), because two drafts drop acceptance from
+85.3% to 65.1% (56 cycles). Output identity: with MTP on, a 32-token REPL run
+produced byte-identical generated text on one 3090 and on whole-layer 2-GPU
+(`build_mtp_results/2026-11-29-wholelayer/ogen.log`, `wgen.log`); the only
+difference in the captured stream was the `[EXPERT-PROMOTION] promoting: N
+layers` log line (48 vs 36). The MTP draft head itself stays on GPU 0 in both
+arms (own 2.1 GB graph, ~267 ms build); only the target verify graph
+(6126 nodes, 1374 CUDA1) gets the block on GPU 1.
+
 ## Qwen 3.8 Flash Next, Q2_0-expert artefact, single RTX 3090, 16K prompt, plain and MTP (2026-11-26) -- CURRENT BASELINE (pre-gpu_unlock; gpu_unlock version: section above, within noise)
 Same model, draft, prompt, configs and command as the 2026-11-14 section below; re-baselined after the OS update of
 2026-11-15 and the decode CPU-headroom fix (`7a283ab`, `77dd050`). Investigation: `docs/experiments/qwen38-perf-drift-2026-11-26.md`.
