@@ -681,13 +681,6 @@ std::vector<std::tuple<int, ggml_tensor *>> layer_input_taps;
   // Compact [cols,rows,M1] gate/up/down tensors for those ids, bound into expert1 on gpu1 (filled by expert_weight_split).
   struct Gpu1SplitWeights { ggml_tensor *gate = nullptr, *up = nullptr, *down = nullptr; };
   std::unordered_map<int, Gpu1SplitWeights> split_gpu1_weights;
-  struct PrefillResidentPlane {
-    const ggml_tensor *weights;
-    std::vector<int> row_by_expert;
-  };
-  std::unordered_map<const ggml_tensor *, PrefillResidentPlane> prefill_resident_planes;
-  size_t prefill_resident_h2d_bytes = 0;
-  size_t prefill_resident_d2d_bytes = 0;
   // While true, bind_or_allocate_expert() binds into expert1 instead of expert (set around build_split_gpu1_tensor).
   bool expert_bind_gpu1 = false;
   // Phase 2 suffix graphs borrow the immutable VRAM expert arena from the

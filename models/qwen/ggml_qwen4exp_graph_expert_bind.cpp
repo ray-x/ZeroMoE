@@ -827,29 +827,6 @@ SplitExpertWeight expert_weight_split(FullGraph &g, ggml_context *ctx,
   if (!m)
     return r;
   r.gpu = build_split_gpu_tensor(g, ctx, name, *m, it->second);
-  if (!g.decode_mode && g_qwen4exp_prefill_op_offload &&
-      zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_EXPERIMENT_PREFILL_RESIDENT_RING")) {
-    if (!r.gpu || !ggml_is_contiguous(r.cpu) ||
-        !ggml_is_contiguous(r.gpu) || r.cpu->nb[2] != r.gpu->nb[2] ||
-        r.cpu->ne[3] != 1 || r.gpu->ne[3] != 1 ||
-        r.gpu->ne[2] != static_cast<int64_t>(it->second.size())) {
-      LOG_ERROR("[GGML-QWEN-FULL] cannot stage resident prefill plane %s\n", name.c_str());
-      return {};
-    }
-    std::vector<int> rows(static_cast<size_t>(r.cpu->ne[2]), -1);
-    for (size_t row = 0; row < it->second.size(); ++row) {
-      const int expert = it->second[row];
-      if (expert < 0 || static_cast<size_t>(expert) >= rows.size() ||
-          rows[expert] >= 0)
-        return {};
-      rows[expert] = static_cast<int>(row);
-    }
-    g.prefill_resident_planes.emplace(
-        r.cpu, FullGraph::PrefillResidentPlane{r.gpu, std::move(rows)});
-    // The ring assembles the original plane. Keep the ordinary routed graph.
-    r.gpu = nullptr;
-    return r;
-  }
   if (r.gpu && g.gpu1 && g.expert1.buffer) {
     const auto it1 = g.split_gpu1_expert_ids.find(layer);
     if (it1 != g.split_gpu1_expert_ids.end() && !it1->second.empty()) {

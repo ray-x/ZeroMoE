@@ -7,9 +7,6 @@
 #if defined(__GNUC__) && !defined(_WIN32)
 extern "C" void zeromoe_ggml_cuda_set_graphs_disabled(int) __attribute__((weak));
 extern "C" void zeromoe_ggml_sched_set_ring_copies(int) __attribute__((weak));
-extern "C" void zeromoe_ggml_sched_set_ring_copy_override(
-    bool (*)(ggml_backend_t, const ggml_tensor *, ggml_tensor *, void *),
-    void *) __attribute__((weak));
 extern "C" void ggml_backend_sched_ring_release(void) __attribute__((weak));
 #endif
 #include "full_graph_boundary_probe.hpp"
@@ -19,66 +16,6 @@ extern "C" void ggml_backend_sched_ring_release(void) __attribute__((weak));
 #if defined(ZEROMOE_USE_GGML_CUDA)
 
 using namespace qwen4exp_graph;
-
-static bool copy_prefill_resident_plane(ggml_backend_t backend,
-                                        const ggml_tensor *input,
-                                        ggml_tensor *destination,
-                                        void *context) {
-  auto &g = *static_cast<FullGraph *>(context);
-  const auto it = g.prefill_resident_planes.find(input);
-  if (it == g.prefill_resident_planes.end())
-    return false;
-  const auto &plane = it->second;
-  const auto stream = zeromoe_ggml_backend_cuda_get_stream(backend);
-  const size_t stride = input->nb[2];
-  auto *dst = static_cast<char *>(destination->data);
-  size_t h2d_bytes = 0;
-  size_t d2d_bytes = 0;
-  std::vector<void *> destinations;
-  std::vector<const void *> sources;
-  std::vector<size_t> sizes;
-  std::vector<cudaMemcpyKind> kinds;
-  for (size_t begin = 0; begin < plane.row_by_expert.size();) {
-    const int row = plane.row_by_expert[begin];
-    size_t end = begin + 1;
-    while (end < plane.row_by_expert.size() &&
-           plane.row_by_expert[end] ==
-               (row < 0 ? -1 : row + static_cast<int>(end - begin)))
-      ++end;
-    const bool resident = row >= 0;
-    const char *src = resident
-        ? static_cast<const char *>(plane.weights->data) + row * stride
-        : static_cast<const char *>(input->data) + begin * stride;
-    const size_t bytes = (end - begin) * stride;
-    destinations.push_back(dst + begin * stride);
-    sources.push_back(src);
-    sizes.push_back(bytes);
-    kinds.push_back(resident ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice);
-    (resident ? d2d_bytes : h2d_bytes) += bytes;
-    begin = end;
-  }
-  bool submitted = false;
-#if CUDART_VERSION >= 13000
-  // The runs have disjoint destinations and both sources survive the graph.
-  // Stream ordering preserves the ring's existing producer and reuse events.
-  cudaMemcpyAttributes attributes{};
-  attributes.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
-  size_t attribute_index = 0;
-  submitted = cudaMemcpyBatchAsync(destinations.data(), sources.data(),
-                                  sizes.data(), sizes.size(), &attributes,
-                                  &attribute_index, 1, stream) == cudaSuccess;
-#endif
-  if (!submitted) {
-    for (size_t i = 0; i < sizes.size(); ++i) {
-      if (cudaMemcpyAsync(destinations[i], sources[i], sizes[i], kinds[i],
-                          stream) != cudaSuccess)
-        return false;
-    }
-  }
-  g.prefill_resident_h2d_bytes += h2d_bytes;
-  g.prefill_resident_d2d_bytes += d2d_bytes;
-  return true;
-}
 
 bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
                                     float *hidden_states, int pos_base,
@@ -904,36 +841,15 @@ bool qwen4exp_full_graph_run(StreamingEngine &engine, float *hidden_states,
     zeromoe_ggml_sched_set_ring_copies(1);
   if (zeromoe_ggml_cuda_set_graphs_disabled)
     zeromoe_ggml_cuda_set_graphs_disabled(g.decode_mode ? 0 : 1);
-  if (!g.prefill_resident_planes.empty()) {
-    if (!zeromoe_ggml_sched_set_ring_copy_override)
-      return fail("patched scheduler resident ring hook unavailable");
-    g.prefill_resident_h2d_bytes = 0;
-    g.prefill_resident_d2d_bytes = 0;
-    zeromoe_ggml_sched_set_ring_copy_override(copy_prefill_resident_plane, &g);
-  }
 #endif
   const auto t_compute_start = std::chrono::steady_clock::now();
   ggml_status st = ggml_backend_sched_graph_compute_async(g.sched, g.graph);
-#if defined(__GNUC__) && !defined(_WIN32)
-  if (!g.prefill_resident_planes.empty())
-    zeromoe_ggml_sched_set_ring_copy_override(nullptr, nullptr);
-#endif
   const auto t_submit_end = std::chrono::steady_clock::now();
   if (st != GGML_STATUS_SUCCESS) {
     LOG_ERROR("[GGML-QWEN-FULL] graph compute failed: status=%d\n", (int)st);
     return fail("scheduler compute failed");
   }
   ggml_backend_sched_synchronize(g.sched);
-  if (!g.prefill_resident_planes.empty()) {
-    size_t expected = 0;
-    for (const auto &[input, plane] : g.prefill_resident_planes)
-      expected += ggml_nbytes(plane.weights);
-    if (g.prefill_resident_d2d_bytes != expected)
-      return fail("resident prefill ring copied an unexpected number of bytes");
-    LOG_INFO("[PREFILL-RESIDENT-RING] planes=%zu h2d_bytes=%zu d2d_bytes=%zu\n",
-             g.prefill_resident_planes.size(), g.prefill_resident_h2d_bytes,
-             g.prefill_resident_d2d_bytes);
-  }
   if (!qsa_prefill_save(g, pos_base))
     return fail("sparse-attention key readback failed");
   if (!g.decode_mode && !prefill_state_carry_save(g, pos_base + S))
