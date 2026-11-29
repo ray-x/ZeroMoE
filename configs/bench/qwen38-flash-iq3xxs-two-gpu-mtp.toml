@@ -102,10 +102,13 @@ pin_ram_fraction = 0.9
 
 spec_type = "draft-mtp"
 spec_draft_model = "/home/ray/vllm-workspace/qwen3.8-flash-next/mtp-Qwen3.8-Flash-Next-shared-Q4_K_M.gguf"
-spec_draft_n_max = 1        # IQ3_XXS two-GPU decode: 1 beats 2 (36.4/37.0 vs 35.8 tok/s,
-                             # 78.5% vs 68.6% acceptance; the shorter verify batch keeps the
-                             # CPU cold set small). Q2_0 is the opposite (71.0 at 2 vs 68.5 at 1),
-                             # so this is per-model, not a global default.
+spec_draft_n_max = 1        # Interleaved A/B, 3 pairs, same binary+libs: 37.70 (37.60-37.80)
+                             # vs 37.28 (37.11-37.33) tok/s, all three pairs favouring 1
+                             # (-0.32/-0.47/-0.59, median -0.47 = +1.1%). Acceptance 78.5% vs
+                             # 68.6%: the shorter verify batch keeps the CPU cold set small,
+                             # and the cold lane is the decode critical path. Q2_0 is the
+                             # opposite (71.0 at 2 vs 68.5 at 1), so this is per-model, not a
+                             # global default.
 # The draft head scores only the tokens in this list (a little-endian u32 id file; this one is a curated draft vocabulary, 106,299 of the
 # 248,320 ids: English/code plus CJK). The full-vocabulary head is a third of a draft step. The target still verifies every token, so the
 # output is unchanged; only draft acceptance can move (identical on the 16K benchmark, within 4 accepted tokens on the 6-prompt suite).
