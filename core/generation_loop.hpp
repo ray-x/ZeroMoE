@@ -894,9 +894,17 @@ const bool token_loop_diag_enabled =
                     hc_expand_embedding(engine, row, 1, D);
                 // pos_base = pc_reuse + t: cached-prefix KV rows remain in
                 // place and each prompt token advances the recurrent state.
+                if (pc_fam == ModelFamily::Inkling2Loop) {
+                    engine.qwen4exp_full_graph_logits_target = logits.data();
+                    engine.qwen4exp_full_graph_logits_target_size = V;
+                }
                 layers_forward_gguf(engine, ram_mgr, prefetcher, row, 1,
                                     pc_reuse + (int)t,
                                     prompt_ids.data() + pc_reuse + t);
+                if (pc_fam == ModelFamily::Inkling2Loop) {
+                    engine.qwen4exp_full_graph_logits_target = nullptr;
+                    engine.qwen4exp_full_graph_logits_target_size = 0;
+                }
                 if (!engine.qwen4exp_full_graph_failure.empty())
                     return;
                 if (hc_active && !engine.full_graph_output_ready && !engine.qwen4exp_full_graph_output_ready &&
@@ -970,7 +978,15 @@ const bool token_loop_diag_enabled =
                     float *rows = hidden_states.data() + pc_n_batched * (size_t)D;
                     if (hc_active)
                         hc_expand_embedding(engine, rows, n, D);
+                    if (pc_fam == ModelFamily::Inkling2Loop) {
+                        engine.qwen4exp_full_graph_logits_target = logits.data();
+                        engine.qwen4exp_full_graph_logits_target_size = V;
+                    }
                     layers_forward_gguf(engine, ram_mgr, prefetcher, rows, n, pos, prompt_ids.data() + pos);
+                    if (pc_fam == ModelFamily::Inkling2Loop) {
+                        engine.qwen4exp_full_graph_logits_target = nullptr;
+                        engine.qwen4exp_full_graph_logits_target_size = 0;
+                    }
                     if (!engine.qwen4exp_full_graph_failure.empty())
                         return;
                     const bool graph_ran = engine.full_graph_output_ready || engine.glm5next_full_graph_output_ready ||
@@ -996,9 +1012,17 @@ const bool token_loop_diag_enabled =
                     float *row = hidden_states.data() + t * (size_t)D;
                     if (hc_active)
                         hc_expand_embedding(engine, row, 1, D);
+                    if (pc_fam == ModelFamily::Inkling2Loop) {
+                        engine.qwen4exp_full_graph_logits_target = logits.data();
+                        engine.qwen4exp_full_graph_logits_target_size = V;
+                    }
                     layers_forward_gguf(engine, ram_mgr, prefetcher, row, 1,
                                         pc_reuse + (int)t,
                                         prompt_ids.data() + pc_reuse + t);
+                    if (pc_fam == ModelFamily::Inkling2Loop) {
+                        engine.qwen4exp_full_graph_logits_target = nullptr;
+                        engine.qwen4exp_full_graph_logits_target_size = 0;
+                    }
                     if (!engine.qwen4exp_full_graph_failure.empty())
                         return;
                     if (hc_active && !engine.full_graph_output_ready && !engine.qwen4exp_full_graph_output_ready &&

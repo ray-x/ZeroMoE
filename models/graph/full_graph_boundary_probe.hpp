@@ -48,8 +48,8 @@ inline void capture_full_graph_boundary(GraphCore &graph, int layer,
 // Call after scheduler synchronization. Values are saved as raw GGML bytes;
 // metadata includes type, dimensions, strides, op, and backend so the same
 // comparator can consume dense or routed tensors from different families.
-inline bool dump_full_graph_boundary_taps(GraphCore &graph) {
-  const char *directory = std::getenv("ZEROMOE_FULL_GRAPH_PROBE_DIR");
+inline bool dump_full_graph_boundary_taps(GraphCore &graph, const char *directory_override = nullptr) {
+  const char *directory = directory_override ? directory_override : std::getenv("ZEROMOE_FULL_GRAPH_PROBE_DIR");
   if (!directory || !directory[0] || graph.boundary_taps.empty())
     return true;
 
@@ -113,6 +113,10 @@ inline bool dump_full_graph_boundary_taps(GraphCore &graph) {
              << "nb=" << tap.tensor->nb[0] << ',' << tap.tensor->nb[1] << ','
              << tap.tensor->nb[2] << ',' << tap.tensor->nb[3] << '\n'
              << "nbytes=" << bytes << '\n';
+    for (int i = 0; i < 2; ++i)
+      if (tap.tensor->src[i])
+        metadata << "src" << i << "_type="
+                 << ggml_type_name(tap.tensor->src[i]->type) << '\n';
     if (!metadata)
       return false;
   }

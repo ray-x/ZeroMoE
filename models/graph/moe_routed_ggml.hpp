@@ -28,6 +28,7 @@ struct RouterSpec {
   int n_groups_used = 0;
   bool weights_norm = false;  // divide by the sum of the selected weights
   float weights_scale = 0.0f; // 0 or 1 = no scaling
+  float weights_norm_epsilon = 0.0f; // positive: add epsilon instead of F16 clamp
 };
 
 // Optional node handles for teacher-forced router boundary traces. Passing a
@@ -122,7 +123,9 @@ inline ggml_tensor *route_weights(ggml_context *ctx, const RouterSpec &spec,
     ggml_tensor *sum = ggml_sum_rows(ctx, w2);
     if (nodes)
       nodes->sum = sum;
-    sum = ggml_clamp(ctx, sum, 6.103515625e-5f, INFINITY);
+    sum = spec.weights_norm_epsilon > 0.0f
+              ? ggml_scale_bias(ctx, sum, 1.0f, spec.weights_norm_epsilon)
+              : ggml_clamp(ctx, sum, 6.103515625e-5f, INFINITY);
     if (nodes)
       nodes->sum_clamped = sum;
     w2 = ggml_div(ctx, w2, sum);
@@ -158,6 +161,57 @@ struct FfnNodes {
   ggml_tensor *act = nullptr;
   ggml_tensor *down = nullptr;  // [D, topk, n_tokens], not yet weighted
 };
+
+inline ggml_tensor *situ(ggml_context *ctx, ggml_tensor *gate, ggml_tensor *up,
+                         float beta, float linear_beta) {
+  ggml_tensor *act =
+      ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, gate, 1.0f / beta)), beta);
+  act = ggml_mul(ctx, act, ggml_sigmoid(ctx, gate));
+  if (linear_beta > 0.0f)
+    up = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, up, 1.0f / linear_beta)),
+                    linear_beta);
+  return ggml_mul(ctx, act, up);
+}
+
+// Scale IDs refer to the original expert numbering, which may differ from
+// the placement-local IDs used by the matrix multiplications.
+inline ggml_tensor *scale_expert_projection(ggml_context *ctx, ggml_tensor *value,
+                                             ggml_tensor *scale, ggml_tensor *ids,
+                                             int64_t n_tokens) {
+  if (!scale) return value;
+  ggml_tensor *s = ggml_reshape_3d(ctx, scale, 1, scale->ne[0], 1);
+  s = ggml_repeat_4d(ctx, s, 1, scale->ne[0], n_tokens, 1);
+  return ggml_mul(ctx, value, ggml_get_rows(ctx, s, ids));
+}
+
+inline FfnNodes expert_ffn_situ(ggml_context *ctx, const ExpertWeights &w,
+                                 ggml_tensor *input3, ggml_tensor *projection_ids,
+                                 ggml_tensor *scale_ids, ggml_tensor *gate_up_scale,
+                                 ggml_tensor *down_scale, float beta,
+                                 float linear_beta) {
+  FfnNodes n;
+  n.gate_up = ggml_mul_mat_id(ctx, w.gate_up, input3, projection_ids);
+  if (w.gate_up->type == GGML_TYPE_NVFP4)
+    ggml_prec_set_acc(n.gate_up, GGML_PREC_BF16);
+  n.gate_up = scale_expert_projection(ctx, n.gate_up, gate_up_scale, scale_ids,
+                                      input3->ne[2]);
+  const int64_t half = n.gate_up->ne[0] / 2;
+  n.gate = ggml_view_3d(ctx, n.gate_up, half, n.gate_up->ne[1],
+                        n.gate_up->ne[2], n.gate_up->nb[1], n.gate_up->nb[2], 0);
+  n.up = ggml_view_3d(ctx, n.gate_up, half, n.gate_up->ne[1],
+                      n.gate_up->ne[2], n.gate_up->nb[1], n.gate_up->nb[2],
+                      static_cast<size_t>(half) * n.gate_up->nb[0]);
+  // The pinned ggml CPU scale kernel requires contiguous input, whereas the
+  // merged projection's split views have a gap between expert rows.
+  ggml_tensor *gate = ggml_is_contiguous(n.gate) ? n.gate : ggml_cont(ctx, n.gate);
+  ggml_tensor *up = ggml_is_contiguous(n.up) ? n.up : ggml_cont(ctx, n.up);
+  n.act = situ(ctx, gate, up, beta, linear_beta);
+  n.down = ggml_mul_mat_id(ctx, w.down, n.act, projection_ids);
+  if (w.down->type == GGML_TYPE_NVFP4)
+    ggml_prec_set_acc(n.down, GGML_PREC_BF16);
+  n.down = scale_expert_projection(ctx, n.down, down_scale, scale_ids, input3->ne[2]);
+  return n;
+}
 
 // gate/up -> SwiGLU -> down for the experts named by `ids` ([topk, n_tokens]).
 // `input3` is [D, 1, n_tokens]. `clamp` > 1e-6 applies the model's SwiGLU

@@ -1,0 +1,274 @@
+diff --git a/include/ggml.h b/include/ggml.h
+--- a/include/ggml.h
++++ b/include/ggml.h
+@@ -606,6 +606,10 @@
+         // each half is a contiguous view and the node owns the whole buffer.
+         GGML_OP_MOE_GATE_UP,
+ 
++        // ZeroMoE Inkling-2: fused (relative-bias table gather - sink + mask) -> F16.
++        // CUDA-only; see patches/ggml/0033-ggml-cuda-inkling-rel-mask.patch.
++        GGML_OP_INKLING_REL_MASK,
++
+         GGML_OP_COUNT,
+     };
+ 
+@@ -2503,6 +2507,38 @@
+     //   n_head % ne32      == 0
+     //   ne3    % ne33      == 0
+     //
++    // out[cell, token, head] = f16((table[positions[cell, token], head, token] - sinks[head, token]) + mask[cell, token])
++    //   table     [rows, heads, tokens] F32, row 0 is distance 0
++    //   sinks     [heads, tokens]       F32
++    //   positions [cells, tokens]       I32, row index into table
++    //   mask      [cells, tokens]       F32 (0 or -inf)
++    //   result    [cells, tokens, heads] F16
++    GGML_API struct ggml_tensor * ggml_inkling_rel_mask(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * table,
++            struct ggml_tensor  * sinks,
++            struct ggml_tensor  * positions,
++            struct ggml_tensor  * mask,
++            int64_t               heads,
++            int64_t               tokens,
++            int64_t               cells);
++
++    // out[cell, token, head] = f16((table[positions[cell, token], head, token] - sinks[head, token]) + mask[cell, token])
++    //   table     [rows, heads, tokens] F32, row 0 is distance 0
++    //   sinks     [heads, tokens]       F32
++    //   positions [cells, tokens]       I32, row index into table
++    //   mask      [cells, tokens]       F32 (0 or -inf)
++    //   result    [cells, tokens, heads] F16
++    GGML_API struct ggml_tensor * ggml_inkling_rel_mask(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * table,
++            struct ggml_tensor  * sinks,
++            struct ggml_tensor  * positions,
++            struct ggml_tensor  * mask,
++            int64_t               heads,
++            int64_t               tokens,
++            int64_t               cells);
++
+     GGML_API struct ggml_tensor * ggml_flash_attn_ext(
+             struct ggml_context * ctx,
+             struct ggml_tensor  * q,
+diff --git a/src/ggml-cpu/ggml-cpu.c b/src/ggml-cpu/ggml-cpu.c
+--- a/src/ggml-cpu/ggml-cpu.c
++++ b/src/ggml-cpu/ggml-cpu.c
+@@ -2065,6 +2065,10 @@
+         case GGML_OP_FLASH_ATTN_EXT:
+             {
+                 ggml_compute_forward_flash_attn_ext(params, tensor);
++            } break;
++        case GGML_OP_INKLING_REL_MASK:
++            {
++                GGML_ABORT("GGML_OP_INKLING_REL_MASK is implemented by the CUDA backend only");
+             } break;
+         case GGML_OP_FLASH_ATTN_BACK:
+             {
+diff --git a/src/ggml-cpu/ggml-cpu.cpp b/src/ggml-cpu/ggml-cpu.cpp
+--- a/src/ggml-cpu/ggml-cpu.cpp
++++ b/src/ggml-cpu/ggml-cpu.cpp
+@@ -442,6 +442,8 @@
+     switch (op->op) {
+         case GGML_OP_MOE_GATE_UP:
+             return false;
++        case GGML_OP_INKLING_REL_MASK:
++            return false; // fused Inkling mask builder: CUDA only
+         case GGML_OP_CPY:
+         case GGML_OP_SET_ROWS:
+             return
+diff --git a/src/ggml-cuda/ggml-cuda.cu b/src/ggml-cuda/ggml-cuda.cu
+--- a/src/ggml-cuda/ggml-cuda.cu
++++ b/src/ggml-cuda/ggml-cuda.cu
+@@ -71,6 +71,7 @@
+ #include "ggml-cuda/tri.cuh"
+ #include "ggml-cuda/cumsum.cuh"
+ #include "ggml-cuda/fill.cuh"
++#include "ggml-cuda/inkling-mask.cuh"
+ #include "ggml-cuda/lightning-indexer.cuh"
+ #include "ggml.h"
+ 
+@@ -2686,6 +2687,9 @@
+         case GGML_OP_FLASH_ATTN_EXT:
+             ggml_cuda_flash_attn_ext(ctx, dst);
+             break;
++        case GGML_OP_INKLING_REL_MASK:
++            ggml_cuda_inkling_rel_mask(ctx, dst);
++            break;
+         case GGML_OP_CROSS_ENTROPY_LOSS:
+             ggml_cuda_cross_entropy_loss(ctx, dst);
+             break;
+@@ -6267,6 +6271,8 @@
+                 op->type == GGML_TYPE_F32;
+         case GGML_OP_FLASH_ATTN_EXT:
+             return ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
++        case GGML_OP_INKLING_REL_MASK:
++            return true;
+         case GGML_OP_CROSS_ENTROPY_LOSS:
+         case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
+         case GGML_OP_OPT_STEP_ADAMW:
+diff --git a/src/ggml-cuda/inkling-mask.cu b/src/ggml-cuda/inkling-mask.cu
+new file mode 100644
+--- /dev/null
++++ b/src/ggml-cuda/inkling-mask.cu
+@@ -0,0 +1,79 @@
++#include "inkling-mask.cuh"
++
++// ZeroMoE Inkling-2 fused relative-bias mask builder.
++//
++// One pass replaces the four-op sequence project-then-subtract-sinks,
++// permute/cont to a batch-contiguous layout, get_rows over the projected table,
++// add the causal/sliding-window mask and cast to F16. Every output element is
++// computed by the same fp32 operations in the same order as that sequence, so
++// the result is bit-identical; the traffic drops because only the projected
++// table and the F16 mask cross memory.
++//
++// Layouts (GGML, fastest dimension first):
++//   table     [rows, heads, tokens] F32
++//   sinks     [heads, tokens]       F32
++//   positions [cells, tokens]       I32
++//   mask      [cells, tokens]       F32
++//   dst       [cells, tokens, heads] F16
++//
++// One thread handles (cell, head, token). Threads in a block walk consecutive
++// cells, so the table read (positions are consecutive for a causal window) and
++// the F16 write are both coalesced.
++
++static __global__ void inkling_rel_mask_kernel(
++        const float * __restrict__ table,
++        const float * __restrict__ sinks,
++        const int32_t * __restrict__ positions,
++        const float * __restrict__ mask,
++        half * __restrict__ dst,
++        const int64_t rows,
++        const int64_t heads,
++        const int64_t tokens,
++        const int64_t cells) {
++    const int64_t cell = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    if (cell >= cells) {
++        return;
++    }
++    const int64_t head  = blockIdx.y;
++    const int64_t token = blockIdx.z;
++
++    const int64_t idx = cell + cells*token;
++    const int64_t distance = positions[idx];
++    const float bias = table[distance + rows*(head + heads*token)] - sinks[head + heads*token];
++    const float value = bias + mask[idx];
++    dst[cell + cells*(token + tokens*head)] = __float2half(value);
++}
++
++void ggml_cuda_inkling_rel_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * table     = dst->src[0];
++    const ggml_tensor * sinks     = dst->src[1];
++    const ggml_tensor * positions = dst->src[2];
++    const ggml_tensor * mask      = dst->src[3];
++
++    GGML_ASSERT(table->type == GGML_TYPE_F32 && sinks->type == GGML_TYPE_F32);
++    GGML_ASSERT(positions->type == GGML_TYPE_I32 && mask->type == GGML_TYPE_F32);
++    GGML_ASSERT(dst->type == GGML_TYPE_F16);
++
++    const int64_t heads  = ggml_get_op_params_i32(dst, 0);
++    const int64_t tokens = ggml_get_op_params_i32(dst, 1);
++    const int64_t cells  = ggml_get_op_params_i32(dst, 2);
++    const int64_t rows   = table->ne[0];
++
++    GGML_ASSERT(table->ne[1] == heads && table->ne[2] == tokens);
++    GGML_ASSERT(sinks->ne[0] == heads && sinks->ne[1] == tokens);
++    GGML_ASSERT(positions->ne[0] == cells && positions->ne[1] == tokens);
++    GGML_ASSERT(mask->ne[0] == cells && mask->ne[1] == tokens);
++    GGML_ASSERT(dst->ne[0] == cells && dst->ne[1] == tokens && dst->ne[2] == heads);
++
++    const int threads = 256;
++    const dim3 block(threads, 1, 1);
++    const dim3 grid((unsigned) ((cells + threads - 1)/threads), (unsigned) heads, (unsigned) tokens);
++
++    inkling_rel_mask_kernel<<<grid, block, 0, ctx.stream()>>>(
++        (const float *) table->data,
++        (const float *) sinks->data,
++        (const int32_t *) positions->data,
++        (const float *) mask->data,
++        (half *) dst->data,
++        rows, heads, tokens, cells);
++}
+diff --git a/src/ggml-cuda/inkling-mask.cuh b/src/ggml-cuda/inkling-mask.cuh
+new file mode 100644
+--- /dev/null
++++ b/src/ggml-cuda/inkling-mask.cuh
+@@ -0,0 +1,6 @@
++#pragma once
++
++#include "common.cuh"
++
++// out[cell, token, head] = f16((table[positions[cell, token], head, token] - sinks[head, token]) + mask[cell, token])
++void ggml_cuda_inkling_rel_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+diff --git a/src/ggml.c b/src/ggml.c
+--- a/src/ggml.c
++++ b/src/ggml.c
+@@ -1111,9 +1111,11 @@
+ 
+     "GLU",
+     "MOE_GATE_UP",
++
++    "INKLING_REL_MASK",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
++static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+ 
+ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "none",
+@@ -1227,9 +1229,11 @@
+ 
+     "glu(x)",
+     "MOE_GATE_UP",
++
++    "inkling_rel_mask(table,sinks,positions,mask)",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
++static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+ 
+ static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
+ 
+@@ -5560,6 +5564,40 @@
+ }
+ 
+ // ggml_flash_attn_ext
++
++struct ggml_tensor * ggml_inkling_rel_mask(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * table,
++        struct ggml_tensor  * sinks,
++        struct ggml_tensor  * positions,
++        struct ggml_tensor  * mask,
++        int64_t               heads,
++        int64_t               tokens,
++        int64_t               cells) {
++    GGML_ASSERT(table->type == GGML_TYPE_F32 && table->ne[3] == 1);
++    GGML_ASSERT(sinks->type == GGML_TYPE_F32 && sinks->ne[2] == 1 && sinks->ne[3] == 1);
++    GGML_ASSERT(positions->type == GGML_TYPE_I32 && positions->ne[2] == 1 && positions->ne[3] == 1);
++    GGML_ASSERT(mask->type == GGML_TYPE_F32 && mask->ne[2] == 1 && mask->ne[3] == 1);
++    GGML_ASSERT(heads > 0 && tokens > 0 && cells > 0);
++    GGML_ASSERT(table->ne[1] == heads && table->ne[2] == tokens);
++    GGML_ASSERT(sinks->ne[0] == heads && sinks->ne[1] == tokens);
++    GGML_ASSERT(positions->ne[0] == cells && positions->ne[1] == tokens);
++    GGML_ASSERT(mask->ne[0] == cells && mask->ne[1] == tokens);
++
++    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, cells, tokens, heads);
++
++    result->op     = GGML_OP_INKLING_REL_MASK;
++    result->src[0] = table;
++    result->src[1] = sinks;
++    result->src[2] = positions;
++    result->src[3] = mask;
++
++    ggml_set_op_params_i32(result, 0, (int32_t) heads);
++    ggml_set_op_params_i32(result, 1, (int32_t) tokens);
++    ggml_set_op_params_i32(result, 2, (int32_t) cells);
++
++    return result;
++}
+ 
+ struct ggml_tensor * ggml_flash_attn_ext(
+         struct ggml_context * ctx,

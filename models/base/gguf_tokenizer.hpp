@@ -4,9 +4,13 @@
 #include <cctype>
 #include <climits>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
+#if defined(ZEROMOE_USE_PCRE2)
+#include "inkling2_tokenizer.hpp"
+#endif
 
 // Byte-level BPE tokenizer (GPT-2/Llama-3/GLM/DeepSeek-style — the vocab
 // convention this project's target architectures all use, per
@@ -15,14 +19,14 @@
 // tokenizer.ggml.model isn't a BPE variant, but encode() only implements
 // byte-level BPE.
 //
-// encode()'s pretokenizer is a pragmatic approximation of the reference
+// Most encode() pretokenizers are pragmatic approximations of the reference
 // regex-based splitter (llama.cpp/HF each model uses a specific Unicode-
 // property regex named by tokenizer.ggml.pre) — std::regex has no \p{L}/\p{N}
-// support and this project has no external Unicode library dependency, so
+// support, so
 // multi-byte UTF-8 runs are grouped as one opaque "word" rather than split by
 // Unicode category. Correct for plain ASCII/Latin input; produces valid
 // (in-vocab) tokens for anything else via BPE merging, just not necessarily
-// split identically to the reference tokenizer.
+// split identically to the reference tokenizer. Inkling uses PCRE2 when available.
 class GGUFTokenizer {
 public:
   std::vector<std::string> id_to_token;
@@ -213,6 +217,12 @@ public:
     LOG_STREAM_INFO() << "[Tokenizer] model=\"" << model_type
                       << "\" merges=" << merge_rank.size() << "\n";
 
+#if !defined(ZEROMOE_USE_PCRE2)
+    if (pre_type == "inkling2") {
+      LOG_ERROR("[Tokenizer] Inkling requires PCRE2 Unicode support; install libpcre2-8 development files and rebuild.\n");
+      return false;
+    }
+#endif
     detect_chat_special_tokens();
     if (has_chat_template()) {
       LOG_STREAM_INFO() << "[Tokenizer] Chat template detected: [gMASK]="
@@ -302,11 +312,22 @@ public:
   // Encodes raw text into token ids via byte-level BPE (see class comment
   // for the pretokenizer's known limitations).
   std::vector<int> encode(const std::string &text) {
+#if !defined(ZEROMOE_USE_PCRE2)
+    if (pre_type == "inkling2")
+      throw std::runtime_error("Inkling tokenizer requires PCRE2 Unicode support");
+#endif
     std::vector<int> out;
     for (const auto &chunk :
+#if defined(ZEROMOE_USE_PCRE2)
+         (pre_type == "inkling2" ? inkling2_pretokenize(text) :
+#endif
          ((pre_type == "glm4" || pre_type == "bailingmoe2")
               ? pretokenize_glm4(text, pre_type == "bailingmoe2" ? 1 : 3)
-              : pretokenize(text))) {
+              : pretokenize(text))
+#if defined(ZEROMOE_USE_PCRE2)
+         )
+#endif
+         ) {
       if (chunk.empty())
         continue;
       std::vector<std::string> symbols = to_unicode_symbols(chunk);

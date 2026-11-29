@@ -11,6 +11,9 @@ CPUModelBackend::create(const GGUFFile &model_file) {
   ModelFamily fam = detect_model_family(model_file);
 
   switch (fam) {
+  case ModelFamily::Inkling2Loop:
+    return nullptr;
+
   case ModelFamily::Qwen: {
     auto backend = std::make_unique<CPUQwenMoEBackend>();
     backend->traits.inspect_tensors(model_file);
