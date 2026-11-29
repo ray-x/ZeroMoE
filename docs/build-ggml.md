@@ -80,6 +80,33 @@ engine hooks: F32-precision quantized projections through cuBLAS, quantized-to-F
 toggle), 0020 (GQA split-KV flash attention for 2-4-token verify windows), host-node/0004 (scheduler: prefill
 expert-copy ring and the opt-in launch-ahead of the GPU split after an early CPU lane).
 
+## Qwen prefill fusion
+
+Patches 0027 and 0028 share the routed expert map and Q8_1 activation
+quantization across gate and up. They use GGML's existing CUDA MMQ kernels
+for both projections. Set `ZEROMOE_QWEN4EXP_EXPERIMENT_GATE_UP_PAIR=1` to
+enable this path for eligible IQ2_S and IQ3_XXS expert weights. The pinned
+GGML build supports this option.
+
+The GGML prefill baseline includes patch 0024. It sizes the MMQ grid from
+per-expert route bounds and skips destination zero-fill when every valid row
+will be written. On the 15,639-token IQ3 workload, patch 0024 moved prefill
+from 1,799–1,801 to 1,916–1,933 tok/s (+6.4–7%) with a bit-identical 64-token
+stream, SHA-256 edc0d4de969ebc014b6d575735312a4df99fb502417f1964fb86f9e34192fc55.
+The gate/up A/B below is a later source state and is a separate comparison.
+
+The 15,641-token IQ3_XXS benchmark on an RTX 3090 went from 2,174.48 to
+2,316.13 tok/s (+6.51%) on the experiment branch with its two-split copy
+scheduler. All six runs passed the full-graph checks and matched the 64-token
+reference output.
+
+Fusing SwiGLU into the down projection's Q8_1 quantization requires an
+upstream GGML revision containing
+[llama.cpp PR #30489](https://github.com/ggml-org/llama.cpp/pull/30489)
+and a scheduler layout that puts SwiGLU and the down projection in the same
+CUDA subgraph. Our Qwen trace placed them in separate splits, so the fusion
+did not activate. The build continues to pin its supported GGML revision.
+
 ## Choosing a ggml source tree
 
 Build from a clean upstream llama.cpp checkout at the pinned commit. Do not reuse

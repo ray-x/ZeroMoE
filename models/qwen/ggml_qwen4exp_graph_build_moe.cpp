@@ -1287,8 +1287,28 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
     ew.gate = gate_exps;
     ew.up = up_exps;
     ew.down = down_exps;
+    bool fuse_gate_up_pair = false;
+#if defined(__GNUC__) && !defined(_WIN32)
+    fuse_gate_up_pair =
+        !g.decode_mode && g.S > 8 && g_qwen4exp_prefill_op_offload &&
+        !ew.gate_up && ew.down && ew.gate && ew.up &&
+        ew.gate->type == ew.up->type &&
+        (ew.gate->type == GGML_TYPE_IQ3_XXS || ew.gate->type == GGML_TYPE_IQ2_S) &&
+        ggml_is_contiguous(ew.gate) && ggml_is_contiguous(ew.up) &&
+        ew.gate->ne[0] == ew.up->ne[0] && ew.gate->ne[1] == ew.up->ne[1] &&
+        ew.gate->ne[2] == ew.up->ne[2] && ew.gate->ne[2] >= 4 &&
+        ew.gate->ne[2] % 2 == 0 && ew.down->ne[0] == ew.gate->ne[1] &&
+        zeromoe::graphcfg::flag_on("ZEROMOE_QWEN4EXP_EXPERIMENT_GATE_UP_PAIR");
+#endif
     const moe_routed::FfnNodes ffn =
-        moe_routed::expert_ffn(ctx, ew, input3, ids);
+        moe_routed::expert_ffn(ctx, ew, input3, ids, 0.0f, false,
+                               fuse_gate_up_pair);
+#ifdef __GNUC__
+    if (fuse_gate_up_pair && ffn.gate_up) {
+      // The packed node owns both views and must execute on CUDA.
+      ggml_backend_sched_set_tensor_backend(g.sched, ffn.gate_up, g.cuda);
+    }
+#endif
     const char *probe_dump =
         zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_DUMP");
     const char *probe_layer_text =
