@@ -18,9 +18,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <cstdlib>
 #include <cstring>
-#include <filesystem>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -37,6 +35,7 @@ constexpr int kGraphNodes = 65536;
 
 struct ResidentLayer {
   ggml_tensor *cpu_ids = nullptr;
+  bool cpu_branch_empty = false;
   std::array<ggml_tensor *, 2> ids{};
   std::array<moe_routed::ExpertWeights, 2> experts{};
 };
@@ -167,6 +166,7 @@ void load_resident_experts(ModelState &state, const inkling2::Residency &plan) {
       slots[gpu] += ids.size();
     }
     if (layer.ids[0] || layer.ids[1]) {
+      layer.cpu_branch_empty = std::all_of(cpu.begin(), cpu.end(), [](int32_t id) { return id < 0; });
       layer.cpu_ids = resident_tensor(state, state.cuda, GGML_TYPE_I32, {1, experts});
       ggml_backend_tensor_set(layer.cpu_ids, cpu.data(), 0, cpu.size() * sizeof(int32_t));
     }
@@ -415,12 +415,15 @@ std::unique_ptr<InklingGraph> create_graph(StreamingEngine &engine, int tokens, 
               pin_expert_nodes(ffn.down, backend);
               return ffn.down;
             };
-            auto *routes = project(ew, resident->cpu_ids, g->cpu);
-            for (size_t gpu = 0; gpu < 2; ++gpu)
-              if (resident->ids[gpu])
-                routes = ggml_add(g->ctx, routes,
-                    project(resident->experts[gpu], resident->ids[gpu],
-                            gpu == 0 ? g->cuda : model->secondary));
+            ggml_tensor *routes = resident->cpu_branch_empty
+                ? nullptr : project(ew, resident->cpu_ids, g->cpu);
+            for (size_t gpu = 0; gpu < 2; ++gpu) {
+              if (!resident->ids[gpu]) continue;
+              auto *branch = project(resident->experts[gpu], resident->ids[gpu],
+                                     gpu == 0 ? g->cuda : model->secondary);
+              routes = routes ? ggml_add(g->ctx, routes, branch) : branch;
+            }
+            if (!routes) throw std::runtime_error("Inkling residency layer has no expert owner");
             result.output = moe_routed::sum_topk(g->ctx,
                 ggml_mul(g->ctx, routes, result.weights), c.hidden, tokens, c.topk);
           } else {
@@ -741,11 +744,7 @@ bool inkling2_graph_run(StreamingEngine &engine, float *hidden, int tokens,
     std::memcpy(g.input->data, hidden, bytes);
     const auto status = ggml_backend_sched_graph_compute(g.sched, g.graph);
     if (status != GGML_STATUS_SUCCESS) throw std::runtime_error("graph execution failed");
-    const char *probe_root = std::getenv("ZEROMOE_FULL_GRAPH_PROBE_DIR");
-    std::string position_dir;
-    if (probe_root && *probe_root && std::getenv("ZEROMOE_INKLING_PROBE_BY_POSITION"))
-      position_dir = (std::filesystem::path(probe_root) / ("pos-" + std::to_string(position))).string();
-    if (!dump_full_graph_boundary_taps(g, position_dir.empty() ? nullptr : position_dir.c_str()))
+    if (!dump_full_graph_boundary_taps(g))
       throw std::runtime_error("graph trace dump failed");
     ggml_backend_tensor_get(g.output, hidden, 0, bytes);
     if (logits) {

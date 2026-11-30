@@ -19,13 +19,32 @@ def fields(line: str) -> dict[str, str]:
     return dict(re.findall(r"([A-Za-z_][A-Za-z0-9_]*)=([^\s]+)", line))
 
 
+def same_gguf_dataset(zero_model: str, llama_model: str) -> bool:
+    zero_path = Path(zero_model).resolve()
+    llama_path = Path(llama_model).resolve()
+    if zero_path == llama_path:
+        return True
+    if not zero_path.is_dir() or llama_path.parent != zero_path:
+        return False
+    match = re.fullmatch(r"(.+)-(\d{5})-of-(\d{5})", llama_path.stem)
+    if not match or match.group(2) != "00001":
+        return False
+    prefix, total_s = match.group(1), match.group(3)
+    total = int(total_s)
+    expected = [zero_path / f"{prefix}-{index:05d}-of-{total:05d}.gguf"
+                for index in range(1, total + 1)]
+    return llama_path == expected[0] and all(path.is_file() for path in expected)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("zeromoe_log", type=Path, help="full-fit ZeroMoE run log")
-    parser.add_argument("llama_bench_json", type=Path, help="llama-bench JSON output for a combined pp/tg run")
+    parser.add_argument("llama_bench_json", type=Path,
+                        help="llama-bench JSON for the matching active prompt/decode workload")
     parser.add_argument("--llama-context-log", type=Path,
                         help="verbose llama-bench log proving active context and automatic device selection")
-    parser.add_argument("--n-prompt", type=int, required=True)
+    parser.add_argument("--n-prompt", type=int, required=True,
+                        help="active ZeroMoE prompt length; llama-bench may represent cached prompt tokens as n_depth")
     parser.add_argument("--n-gen", type=int, required=True)
     parser.add_argument("--context", type=int, required=True,
                         help="active context size in both engines")
@@ -147,9 +166,15 @@ def main() -> int:
     for row in rows:
         if not isinstance(row, dict):
             continue
-        if row.get("n_prompt") != args.n_prompt or row.get("n_gen") != args.n_gen:
+        try:
+            row_prompt = int(row.get("n_prompt", 0))
+            row_depth = int(row.get("n_depth", 0))
+            row_gen = int(row.get("n_gen", 0))
+        except (TypeError, ValueError):
             continue
-        workload_context = int(row.get("n_depth", 0)) + args.n_prompt + args.n_gen
+        if row_prompt + row_depth != args.n_prompt or row_gen != args.n_gen:
+            continue
+        workload_context = row_prompt + row_depth + row_gen
         if workload_context > args.context or (workload_context != args.context and not args.llama_context_log):
             continue
         if int(row.get("n_threads", 0)) != args.n_threads:
@@ -173,15 +198,15 @@ def main() -> int:
         candidates.append(row)
     if not candidates:
         return fail(
-            f"no llama-bench combined pp{args.n_prompt}+tg{args.n_gen} "
+            f"no llama-bench active-prompt{args.n_prompt}+tg{args.n_gen} "
             f"context={args.context} threads={args.n_threads} device={args.device} "
             f"n_gpu_layers={args.n_gpu_layers} n_cpu_moe={args.n_cpu_moe} row found"
         )
     model_paths = {str(Path(row["model_filename"]).resolve()) for row in candidates}
     if len(model_paths) != 1:
         return fail("matching llama-bench rows use different GGUF paths")
-    if str(Path(zero_model).resolve()) not in model_paths:
-        return fail("ZeroMoE and llama-bench logs do not name the same GGUF path")
+    if not same_gguf_dataset(zero_model, next(iter(model_paths))):
+        return fail("ZeroMoE and llama-bench paths do not resolve to the same GGUF file set")
     reference_tps = float(candidates[-1]["avg_ts"])
     if reference_tps <= 0:
         return fail("llama-bench reported a non-positive decode rate")

@@ -1,6 +1,7 @@
 # Inkling 2 Small onboarding
 
-Status **validated on RTX 3090**. The target is text generation from
+Status **validated for the IQ2_XXS split GGUF on RTX 3090 + RTX 2080 Ti**.
+The target is text generation from
 `/llm/models/Inkling-2-Small-GGUF/Inkling-2-Small-UD-IQ2_XXS-00001-of-00005.gguf`
 and its four sibling shards. Shard 1 holds only metadata. All five shards
 contain 1,092 tensors, including 172.046 GiB of routed experts and 5.438 GiB
@@ -45,188 +46,100 @@ for the shared operation map and Mini's trace history.
 | `build_moe_ffn` | `inkling2::moe` takes FP32 normed input, applies an FP32 router and sigmoid, adds selection bias for top-k, and normalizes the selected unbiased scores with epsilon 1e-20 and scale 8. Packed gate/up feeds SiTU with beta 4 and linear beta 25, then down projection, weighted top-k sum, convolution and residual. |
 | `build_output` | Final depth mix, weighted RMS norm (epsilon 1e-6), padded LM head, softcap 30, then vocabulary crop. |
 
-## Placement and gates
+## Supported runtime profiles
 
-Small schedules the routed expert FFN on CPU, using read-only GGUF mappings
-for its packed matrices. Dense layers, router, attention,
-and state allocations remain on the RTX 3090. The 2080 Ti is outside this
-initial profile. The model has 172 GiB of expert weights and the host has
-125 GiB total RAM, so full expert pinning and preload are disabled. The
-looped Mini keeps its existing all-device profile. Both use the graph-only
-adapter. The intended llama.cpp comparison uses the same mapped CPU expert
-placement, physical GPU, context, CPU threads and batch sizes.
+Small uses the registered `inkling2` full-graph adapter. The default profile
+uses the CPU-mapped expert path with dense weights, attention, routing, and
+recurrent state on the configured CUDA device. Static expert residency is
+available by setting `ZEROMOE_INKLING_EXPERT_PLACEMENT` to a placement TSV.
+When the map assigns experts to both devices, exactly two CUDA devices must be
+visible; the configured primary device owns dense work, and the secondary owns
+its listed expert slices. The planner accounts for both devices independently
+and rejects unsupported tensor types, placement rows, or insufficient VRAM
+before weight upload. Graph build/run errors are fatal; there is no layered
+fallback for this adapter.
 
-- [x] Load the actual split GGUF and validate its topology.
-- [x] Repeat the live memory plan and full-graph gate on the revised expert placement.
-- [x] Compare teacher-forced pre-MoE states, routing, logits and convolution state.
-- [x] Pass repeated matched decode at 90% or more of llama.cpp and retain provenance.
+The first-version dual-GPU map and benchmark were measured on the five-shard
+IQ2_XXS model using an RTX 3090 and RTX 2080 Ti. The map placed 1,585 experts
+(15.80 GB payload) on the 3090 and 1,103 (10.80 GB) on the 2080 Ti. This map was
+profiled from a repeated synthetic token pattern and is a reproducible
+benchmark fixture, not a general-purpose routing policy. Use a map built from
+the intended workload before treating its residency or throughput as typical.
+The map, profiling inputs, and generator are preserved in
+`build_mtp_results/2026-11-30-inkling-small-speed-target/hot-route-placement/`.
+The repo config remains independent of that host-specific placement file:
+`configs/inkling2-small.toml`.
 
-The first graph run used a 256-token context, two exact prompt tokens, two
-teacher-forced decode steps, and eight CPU threads on the RTX 3090. The
-planner reported 7,532,538,624 required and 25,012,338,688 available device
-bytes. The checker passed with one graph prefill, two graph decode replays,
-and zero layered forwards or legacy expert dispatches. The cold traced
-request took about 0.76 s to map and upload graph weights, 11 ms to build
-prefill, 10 ms to build decode, 44.39 s to execute prefill, and 26.67 s for
-the two decode replays. These are instrumented bring-up timings.
+The resident CUDA projections use the CPU-reference Q8_K quantization and dot
+order from GGML patch 0034. The planner accepts only IQ2_XXS, IQ3_XXS, IQ2_S,
+and IQ4_XS expert projections for this path and verifies that the loaded GGML
+build provides the marked operation. Other expert formats are rejected before
+large allocation. Patch 0035 supplies the few-column CUDA MMQ implementation
+needed by the target GGUF's small decode batches.
 
-Artifacts are under
-`build_mtp_results/2026-11-29-inkling-small-graph/` in the
-`feature/inkling2-small` worktree. The build manifest passed its check,
-and records ZeroMoE base `a025cfd313648a63780e4c398809d858edacaad5`, the
-worktree source digest, and GGML `8baabd53b77d1c48c6ef8d3b620436292f3f6231`
-(0.27.0) with the applied ZeroMoE patch manifest. The CUDA build used
-GCC 16.2.1, CUDA 13.4.92, driver 620.70.06, and native `sm_86`.
+## Numerical parity evidence
 
-The initial graph placed SiTU on CUDA between CPU expert projections.
-Against llama.cpp on the same tokens, layer 0 matched through the router
-and differed at FFN output (relative RMS 0.00019654). Expert ID arrays
-differed from layer 4 in prefill. The comparison also checks convolution
-state and logits. See `comparison-linear.log`.
+The exact current ZeroMoE binary used for the matched benchmark
+(`88416e133eeba31e06d3ae83305161e206f8110407a4842f46c61539fafe3218`) was also
+used for teacher-forced parity with the same dual-GPU placement TSV. At context
+256, the short prompt and three teacher-forced frames matched llama.cpp at all
+captured boundaries: 2,019 tensor metrics had relative RMS and maximum
+absolute error zero; all 144 router-ID comparisons had zero mismatches; all
+three logits frames were bitwise equal. The per-layer trace includes the
+pre-MoE hidden states, router logits/probabilities, selected IDs/weights,
+FFN/layer outputs, and convolution state. Evidence is in
+`build_mtp_results/2026-11-30-inkling-small-speed-target/mapped-parity-1024-map-short-host-gpu/`.
 
-A CPU boundary replay fed the captured ZeroMoE layer-0 router input and
-teacher IDs into the CPU FFN. Packed gate/up, SiTU, and down projection
-matched the teacher bitwise for both prompt tokens. The revised adapter
-places gate/up, SiTU, and down projection together on CPU and keeps
-the weighted reduction on CUDA. This split passed full-graph prefill
-and two decode replays with zero legacy dispatches, and the teacher-forced
-comparison passed for all 48 layers across three frames. The three logit
-frames matched bitwise. Final replay evidence is under the graph artifact
-directory in `recheck-9uGHiRjS`.
+The matched speed run replayed the same 1,024 prompt IDs and forced decode
+stream through both runtimes; that run measures performance and graph policy,
+not logits parity. Its exact inputs and logs are under
+`build_mtp_results/2026-11-30-inkling-small-speed-target/matched-benchmark-dual-gpu/fixed-context-no-fit/`.
 
-The matched measurement uses one prompt token plus eight generated tokens,
-a 256-token active context, eight CPU threads, and microbatch two. The
-reference uses all dense layers on the same RTX 3090 and all 48 expert
-layers in unpinned, memory-mapped CPU buffers, with repacking and host-op
-offload disabled. ZeroMoE uses the same expert storage and keeps routing
-and the final weighted reduction on CUDA. The reference internally pads
-its short workload's requested context, so the performance checker reads
-the real context from the verbose reference log.
+## Performance acceptance
 
-The RTX 3090 runs passed with no layered forwards or legacy expert
-dispatches. llama-bench measured 0.259527 tok/s on the combined workload
-(six samples, 0.164–0.399 tok/s). The ZeroMoE gate measures graph execution
-time. The separately timed request and startup rates are below.
+The user-set targets are decode >=10 tok/s and prefill >=20 tok/s, alongside
+the repo's >=90% matched llama.cpp steady decode requirement. The fixed-context
+comparison used a 1,024-token repeated synthetic prompt, 32 decode intervals,
+context 1,280, 16 CPU threads, batch/ubatch 1,024, and both GPUs:
 
-| ZeroMoE trial | Graph decode tok/s | Ratio to llama-bench | Prefill tok/s | End-to-end tok/s | Graph weight map/upload | Graph build |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Seed 1, first process | 0.334 | 1.289 | 0.21 | 0.33 | 2.276 s | 36 ms |
-| Seed 1, repeat | 3.596 | 13.855 | 2.29 | 3.30 | 0.774 s | 11 ms |
-| Seed 123 | 0.666 | 2.567 | 0.36 | 0.66 | 0.772 s | 10 ms |
+| Boundary | ZeroMoE | llama.cpp | Gate |
+| --- | ---: | ---: | --- |
+| Full-graph steady decode | 13.01 tok/s | 5.833 tok/s | 2.230x; passes >=0.90x and >=10 tok/s |
+| Prefill | 50.52 tok/s median (50.34–50.70) | 22.723 tok/s mean (16.55, 25.80, 25.82) | ZeroMoE passes >=20 tok/s; one reference trial is below it |
+| End to end, prompt + 32 decode intervals | 46.58 tok/s median | 23.496 tok/s | same active prompt/decode work |
 
-The seed-1 repeat benefited from reusing the same expert access pattern in
-the OS page cache. The ratios describe this storage-sensitive workload
-and cache history. ZeroMoE and llama-bench use their own random token
-streams. The separately captured teacher-forced runs used identical
-token IDs. Both binaries use the pinned GGML base, native sm_86,
-GCC 16.2.1, CUDA 13.4.92, and driver 620.70.06, with their recorded
-project-specific patches. The two sets of build provenance, commands,
-configs, raw samples, logs, and gate results are in
-`build_mtp_results/2026-11-29-inkling-small-perf/`.
+The graph gate passed with 128 graph decode runs, full-graph prefill, zero
+layered one-token forwards, and zero legacy per-expert dispatches. The
+performance gate passed with `--minimum-tps 10`. Prefill graph construction
+was logged at 0.884–0.950 ms. Decode graph setup isn't exposed separately by
+the current stats (`decode_setup_ms` is null); TTFT minus prefill was 18.6–
+23.1 ms, and graph retire/build log timestamps span about 30 ms. Do not treat
+these setup estimates as an upload-only measurement.
 
-The published 2,048-token profile passed a text-mode smoke test with five
-prompt tokens, one full-graph prefill, and two decode replays. The planner
-estimated 7,950,920,448 required device bytes against 25,012,338,688 available.
-The six Inkling component tests and four CUDA component tests passed.
-Teacher-forced parity and throughput were measured at context 256.
+The reference is llama.cpp commit
+`7b2356da0b80e133c46e5b42ade0cb4c13c2467f` from the supplied repository
+`/home/ray/github/unslothai/llama.cpp`; the current `b5981a2d` tree lacked Small
+support. Both builds use GGML base `8baabd53b77d1c48c6ef8d3b620436292f3f6231`.
+The reference includes a loader-only lazy-expert paging patch and a fixed-token
+benchmark-input patch. ZeroMoE places profiled experts on GPUs while the
+reference keeps all 48 MoE layers on CPU/mmap, so the throughput ratio measures
+these runtime placement strategies, not kernel-identical implementations.
+Reference prefill varied across its three samples; retain those samples with
+any quoted comparison.
 
-The `runtime-zero/` and `runtime-reference/` directories in the performance
-artifacts contain the measured executables and project-built libraries. Set
-`LD_LIBRARY_PATH` to the corresponding directory to load its archived
-libraries. The commands in the run scripts use the original build locations.
+## Validation scope and artifacts
 
-The full SHA-256 digests of the exact five shards are in
-`build_mtp_results/2026-11-29-inkling-small-perf/model-shards.sha256`.
-Their sizes, modification times, and header digests matched the pre-run
-identity record after benchmarking.
+Validated scope: this exact `inkling2` split IQ2_XXS GGUF, text generation,
+full-graph execution, the recorded RTX 3090 + RTX 2080 Ti host, and tested
+contexts 256 (parity) and 1,280 (performance). The 2,048-context config smoke
+and the single-GPU CPU-mapped profile are separate evidence. Other quants,
+GPU pairs, context paths, and multimodal use are not covered by these results.
 
-## Static expert residency experiment
-
-Set `ZEROMOE_INKLING_EXPERT_PLACEMENT` to the selected placement TSV
-to enable the experiment. The TSV assigns physical layer/expert pairs
-to the dense CUDA device (the RTX 3090) or the second visible device
-(the RTX 2080 Ti). Use a build with native `sm_75` and `sm_86` for both.
-The existing config can still put attention and state on the 3090.
-The planner checks the GPU budgets independently, with 128 MiB per
-resident device for allocation padding, route tables, and decode
-workspace. Invalid or duplicate entries fail before allocating weights.
-
-The candidate assigns approximately 14 GiB and 9 GiB of packed weights
-and uses full GGML graph execution on both CUDA devices and the CPU.
-Single-token steps remap the existing routed IDs to each tier and skip
-routes the tier does not own. CUDA receives activations and returns
-per-route outputs. The graph applies the original router weights and
-top-k reduction order on the 3090. Batched prefill keeps the validated
-CPU expert path. The experiment is opt-in pending parity and throughput.
-The reported DeepSeek 20 tok/s plain decode is the performance reference
-point for the optimization, with the matched llama.cpp gate retained.
-
-The first 3090-only run uploaded 1,500 selected experts (15,024,890,880
-payload bytes) and passed the full-graph runtime gate. The prefill frame
-remained bitwise identical to the teacher. The resident decode path
-failed parity at physical layer 6, with later routing changes. With
-identical captured inputs and expert 227's weights, the layer-6 IQ2_XXS
-gate/up projection on CUDA differed from CPU by 0.007572 relative RMS
-and 0.01532 maximum absolute error. The CPU kernel quantizes activations
-as Q8_K, while the CUDA MMVQ kernel uses Q8_1. The opt-in path remains
-experimental. See `build_mtp_results/2026-11-29-inkling-small-residency/`
-for the deployment list, profile, replay logs, and projection diagnostic.
-
-The native `sm_75;sm_86` dual-GPU run in
-`build_mtp_results/2026-11-29-inkling-small-residency/dual-xHlp2e/`
-loaded 1,500 experts on the RTX 3090 and 1,013 on the RTX 2080 Ti.
-Peak simultaneous usage sampled by nvidia-smi was 20,604 MiB and
-9,446 MiB, for 29.35 GiB of 35 GiB (83.8%). Both device memory plans
-fit, and the full-graph gate passed with one batched prefill, two
-decode replays and zero legacy dispatches. Prefill logits matched
-bitwise. Decode first differed at the layer-2 FFN and failed the
-routing/state comparison. The default path with residency unset passed
-the same replay bitwise. These residency runs are correctness diagnostics.
-
-The first dual-GPU decode difference is isolated to physical layer 2,
-expert 61, owned by the RTX 2080 Ti. The full graph and CPU baseline
-have bitwise-identical inputs to this expert, and match the teacher's
-router IDs and weights at that layer. A standalone replay of the same
-weights and activations on either CUDA device gives 0.007181 relative
-RMS error for the IQ2_XXS packed gate/up projection versus CPU and
-0.020523 for the IQ3_XXS down projection versus CPU. The down test uses
-a common activation computed from the CPU gate/up output, so its error
-is independent of the gate/up mismatch. Both projections differ before
-multi-GPU scheduling, PCIe transfer, or weighted expert reduction.
-The replay source and log are under `layer2-parity/` in the residency
-artifacts.
-
-### Resident decode parity fix
-
-GGML patch 0034 adds an opt-in CUDA expert projection that reproduces the
-x86 CPU Q8_K quantization and eight-lane accumulation order for IQ2_XXS,
-IQ3_XXS, IQ2_S, and IQ4_XS. The marked op executes on the GPU owning the
-resident weights. The planner rejects selected weights outside those four
-formats and rejects GGML builds that lack the marked operation. The
-`layer2-parity/integrated-q8k.log` replay verifies bitwise CPU equality for
-all four formats on both NVIDIA GPUs.
-
-Using exact CUDA matmuls alone reduced the first observed FFN difference
-to roughly 4.4e-7 relative RMS at layer 2, but later layers still diverged.
-The graph now schedules the SiTU activation on CPU between the two
-resident CUDA projections, which preserves the CPU reference math at the
-quantization boundary. The original expert weights remain on their owning
-GPUs, and the original route-weight and reduction order runs on the 3090.
-
-Final binary evidence under `build_mtp_results/2026-11-29-inkling-small-residency/`:
-
-- `dual-FqS6JW/` passed the full-fit graph gate and matched the pinned
-  llama.cpp teacher bitwise across all compared tensors, all 144 routing
-  comparisons, and the logits in all three frames.
-- `long-CE6A9O/` used the 2,048-token profile, eight prompt tokens, and
-  four teacher-forced decode steps. The CPU-mapped baseline and resident
-  path matched bitwise across 1,685 recorded tensors and all five logit
-  frames. The resident decode routed 217 selections to the RTX 3090,
-  105 to the RTX 2080 Ti, and 1,214 to the CPU. Both runs passed the
-  full-graph gate.
-- Both runs used the same verified binary, `c96876b1f1b2`, with GGML
-  base `8baabd53b77d`, patch manifest `1f173b5d0a10`, and native
-  `sm_75` and `sm_86`. The Inkling spec, MoE, and stack tests also passed.
-
-The resident path remains opt-in pending a matched throughput run. The
-paired parity runs use trace capture and serve as correctness evidence.
+The committed parity milestone is `08c8a51c`; the few-column MMQ source fix is
+`dbe8d775`. The matched run's ZeroMoE provenance passed for source base
+`dbe8d77537b94c8a19e4d919bc8189c43b896a56`, GGML patch manifest
+`de43e8d9638bd96fc5704cf2ebf8dbfb144b2f75c7f81f802617796aabb7885f`, CUDA
+13.4.92, driver 620.70.06, GCC 16.2.1, and native `sm_75`/`sm_86`. The full
+commands, TOML, prompt/token hashes, build manifests, raw logs, graph and
+performance gates, reference binary hashes, and local reference patches are
+in the persistent run directories listed above.

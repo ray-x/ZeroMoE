@@ -177,9 +177,10 @@ The same-input A/B in `head-ab/` showed that allowing Q8 activation restored
 bitwise teacher logits. Patch `0024` makes this source policy explicit while
 retaining F32 accumulation; default behavior for other models is unchanged.
 
-The current adapter requires all experts on one GPU and `direct_io=false`;
+This Mini result used an all-experts-on-one-GPU adapter and `direct_io=false`;
 it has no CPU/SSD offload path. Chat-template rendering, multimodal inputs,
-other quantizations and devices, and the Small model are unvalidated.
+other quantizations and devices were unvalidated in this Mini report. Small has
+separate validation; see [Inkling 2 Small onboarding](inkling2-small.md).
 
 ## Batched prefill
 
