@@ -37,8 +37,10 @@ it does not carry a modified copy of ggml.
 | `0029-ggml-cuda-per-head-attention-mask` | adapted from llama.cpp `5c008e00085f4d3e394f9a1be649284999de1326` for the pinned GGML base; per-head FlashAttention masks | `ggml-cuda/fattn*` |
 | `0030-ggml-cuda-bf16-small-matvec` | adapted from llama.cpp `459ab1cdd3c566168c814b6f50cb1a7e6eb79914` for the pinned GGML base | `ggml-cuda/mmvf.cu` |
 | `0031-ggml-cuda-explicit-q8-source-precision` | honor an explicit Q8 activation policy independently of F32 accumulation | `ggml-cuda/ggml-cuda.cu` |
-| `0032-ggml-cuda-reference-q8-matmul` | opt-in adaptation of llama.cpp `0fb8f1577` few-column MMQ and `8fc037672` Q8_1 correction sums; default policy unchanged | `ggml.c`, `ggml-cuda/` |
+| `0032-ggml-cuda-reference-q8-matmul` | opt-in adaptation of llama.cpp `0fb8f1577` few-column MMQ dispatch and `8fc037672` Q8_1 correction sums; default policy unchanged | `ggml.c`, `ggml-cuda/` |
 | `0033-ggml-cuda-inkling-rel-mask` | fused Inkling relative-bias mask builder (table gather - sink + mask -> F16) as one CUDA op; CPU backend rejects it | `ggml.h`, `ggml.c`, `ggml-cpu/`, `ggml-cuda/` |
+| `0034-ggml-cuda-cpu-reference-q8k-experts` | opt-in CPU-reference Q8_K quantization and dot order for resident Inkling expert projections | `ggml-cuda/reference-q8k.cuh` |
+| `0035-ggml-cuda-mmq-few-small-batches` | missing few-column MMQ implementation from llama.cpp `0fb8f1577`, vendored for patch `0032` | `ggml-cuda/mmq-few.cu`, `ggml-cuda/mmq-few.cuh` |
 | `0014-ggml-build-commit-provenance` | preserve the pinned GGML base revision in copied build trees without `.git` | `CMakeLists.txt` |
 | `0011-ggml-cuda-mestream-bridge-compat` | bridge-only compatibility hunk for newer upstream context | `ggml-cuda/ggml-cuda.cu` |
 | `0012-ggml-impl-export-graph-view` | export graph view from shared ggml | `ggml-impl.h` |
