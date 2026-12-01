@@ -167,30 +167,42 @@ std::atomic<uint64_t> g_engram_cache_hits{0};
 std::atomic<uint64_t> g_engram_cache_misses{0};
 
 const EngramTableMap *map_table(StreamingEngine &engine, const GGUFFile &source,
-                                const GGUFTensor &t, int row_dim) {
+                                const GGUFTensor &t, int row_dim,
+                                uint64_t first_row, uint64_t rows) {
   if (t.shape.size() != 2 ||
       t.shape[0] != (uint64_t)row_dim || t.shard_idx < 0 ||
-      (size_t)t.shard_idx >= source.shard_paths.size())
+      (size_t)t.shard_idx >= source.shard_paths.size() ||
+      first_row > t.shape[1] || rows == 0 || rows > t.shape[1] - first_row)
     return nullptr;
   const std::string shard_path = source.shard_paths[(size_t)t.shard_idx];
-  const std::string key = shard_path + "#" + t.name;
+  const std::string key = shard_path + "#" + t.name + "#" +
+                          std::to_string(first_row) + ":" +
+                          std::to_string(rows);
   std::lock_guard<std::mutex> lock(g_tables_mutex);
   auto found = g_tables.find(key);
   if (found != g_tables.end()) return &found->second;
 
-  // The converter's staging file uses Q8_0, but downstream Q2_K/Q3_K (and
-  // other row-aligned GGUF quants) must remain usable too. Every supported
-  // table type here has one independent quantized row of `row_dim` values.
+  // Every supported table type has one independent quantized row of
+  // `row_dim` values. For a concatenated sidecar, map/read only this layer's
+  // validated row slice rather than creating a full-table mapping per layer.
   const size_t rb = row_bytes(t.type, row_dim);
-  const uint64_t rows = t.shape[1];
-  if (rb == 0 || rows > SIZE_MAX / rb || rows * rb > t.size_bytes)
+  if (rb == 0 || first_row > UINT64_MAX / rb || rows > SIZE_MAX / rb)
     return nullptr;
+  const uint64_t row_offset_bytes = first_row * rb;
+  const uint64_t slice_bytes = rows * rb;
+  if (row_offset_bytes > UINT64_MAX - t.offset ||
+      row_offset_bytes > t.size_bytes ||
+      slice_bytes > t.size_bytes - row_offset_bytes)
+    return nullptr;
+  const uint64_t data_offset = t.offset + row_offset_bytes;
   const long page = sysconf(_SC_PAGESIZE);
   const uint64_t align = page > 0 ? (uint64_t)page : 4096;
-  const uint64_t base = t.offset & ~(align - 1);
-  const uint64_t delta = t.offset - base;
-  const uint64_t length = delta + rows * rb;
-  if (length > SIZE_MAX || base > (uint64_t)std::numeric_limits<off_t>::max())
+  const uint64_t base = data_offset & ~(align - 1);
+  const uint64_t delta = data_offset - base;
+  if (delta > SIZE_MAX || slice_bytes > SIZE_MAX - delta)
+    return nullptr;
+  const uint64_t length = delta + slice_bytes;
+  if (base > (uint64_t)std::numeric_limits<off_t>::max())
     return nullptr;
 
   const int fd = ::open(shard_path.c_str(), O_RDONLY);
@@ -217,7 +229,7 @@ const EngramTableMap *map_table(StreamingEngine &engine, const GGUFFile &source,
     entry.row_bytes = rb;
     entry.n_rows = rows;
     entry.shard_path = shard_path;
-    entry.data_offset = t.offset;
+    entry.data_offset = data_offset;
     entry.direct_fd = std::shared_ptr<int>(
         new int(fd), [](int *open_fd) {
           if (*open_fd >= 0) ::close(*open_fd);
@@ -363,6 +375,182 @@ bool hash_batch(StreamingEngine &engine, int S, int pos_base,
 
 } // namespace
 
+bool deepseek41_engram_resolve_table(const GGUFFile &table_file,
+                                     ArchitectureConfig &c,
+                                     size_t table_id,
+                                     DSV41EngramTableView &view,
+                                     std::string &error) {
+  view = {};
+  error.clear();
+  const size_t n_layers = c.dsv41_engram_layer_ids.size();
+  const int row_dim = c.dsv41_engram_head_dim;
+  const int n_hash_cols =
+      (c.dsv41_engram_max_ngram_size - 1) * c.dsv41_engram_n_heads;
+  if (n_layers == 0 || table_id >= n_layers || row_dim <= 0 ||
+      n_hash_cols <= 0) {
+    error = "invalid target Engram layer or row metadata";
+    return false;
+  }
+  if (c.dsv41_engram_offsets.size() != n_layers * (size_t)n_hash_cols ||
+      c.dsv41_engram_primes.size() != n_layers * (size_t)n_hash_cols) {
+    error = "incomplete target Engram bucket offsets/primes";
+    return false;
+  }
+  if (c.dsv41_engram_num_embeddings.empty())
+    c.dsv41_engram_num_embeddings.resize(n_layers, 0);
+  if (c.dsv41_engram_num_embeddings.size() != n_layers) {
+    error = "target Engram num_embeddings count does not match layer_ids";
+    return false;
+  }
+  for (int64_t rows : c.dsv41_engram_num_embeddings) {
+    if (rows < 0) {
+      error = "target Engram num_embeddings contains a negative count";
+      return false;
+    }
+  }
+
+  std::vector<const GGUFTensor *> layer_tables(n_layers, nullptr);
+  bool any_layer_table = false;
+  bool all_layer_tables = true;
+  std::unordered_set<int64_t> unique_layers;
+  for (size_t i = 0; i < n_layers; ++i) {
+    const int64_t layer = c.dsv41_engram_layer_ids[i];
+    if (layer < 0 || !unique_layers.insert(layer).second) {
+      error = "target Engram layer_ids contains a negative or duplicate id";
+      return false;
+    }
+    const std::string name =
+        "blk." + std::to_string(layer) + ".engram_embd.weight";
+    const auto it = table_file.tensors.find(name);
+    if (it == table_file.tensors.end()) {
+      all_layer_tables = false;
+    } else {
+      layer_tables[i] = &it->second;
+      any_layer_table = true;
+    }
+  }
+
+  const auto concatenated =
+      table_file.tensors.find("per_layer_token_embd.weight");
+  const bool has_concatenated = concatenated != table_file.tensors.end();
+  if (has_concatenated && any_layer_table) {
+    error = "Engram file mixes per-layer and concatenated table layouts";
+    return false;
+  }
+  if (!has_concatenated && (!any_layer_table || !all_layer_tables)) {
+    error = "Engram file is missing one or more expected layer tables";
+    return false;
+  }
+
+  const auto valid_storage = [row_dim, &table_file](const GGUFTensor &tensor,
+                                        uint64_t rows) {
+    if (tensor.shape.size() != 2 ||
+        tensor.shape[0] != (uint64_t)row_dim || tensor.shard_idx < 0 ||
+        (size_t)tensor.shard_idx >= table_file.shard_paths.size())
+      return false;
+    const size_t bytes_per_row = row_bytes(tensor.type, row_dim);
+    return bytes_per_row != 0 && rows <= SIZE_MAX / bytes_per_row &&
+           rows * bytes_per_row <= tensor.size_bytes;
+  };
+  const auto bucket_ranges_fit = [&](size_t layer_index, uint64_t rows) {
+    const size_t base = layer_index * (size_t)n_hash_cols;
+    for (int col = 0; col < n_hash_cols; ++col) {
+      const int64_t offset = c.dsv41_engram_offsets[base + (size_t)col];
+      const int64_t prime = c.dsv41_engram_primes[base + (size_t)col];
+      if (offset < 0 || prime <= 0 || (uint64_t)offset > rows ||
+          (uint64_t)prime > rows - (uint64_t)offset)
+        return false;
+    }
+    return true;
+  };
+
+  if (has_concatenated) {
+    const GGUFTensor &tensor = concatenated->second;
+    if (tensor.shape.size() != 2 ||
+        tensor.shape[0] != (uint64_t)row_dim) {
+      error = "per_layer_token_embd.weight has an incompatible row dimension";
+      return false;
+    }
+    uint64_t sum_rows = 0;
+    for (size_t i = 0; i < n_layers; ++i) {
+      uint64_t rows = c.dsv41_engram_num_embeddings[i] > 0
+                          ? (uint64_t)c.dsv41_engram_num_embeddings[i]
+                          : 0;
+      if (rows == 0) {
+        const size_t base = i * (size_t)n_hash_cols;
+        for (int col = 0; col < n_hash_cols; ++col) {
+          const int64_t offset = c.dsv41_engram_offsets[base + (size_t)col];
+          const int64_t prime = c.dsv41_engram_primes[base + (size_t)col];
+          if (offset < 0 || prime <= 0 ||
+              (uint64_t)offset > UINT64_MAX - (uint64_t)prime) {
+            error = "cannot derive a valid Engram layer table size from hash buckets";
+            return false;
+          }
+          rows = std::max(rows, (uint64_t)offset + (uint64_t)prime);
+        }
+        if (rows == 0 || rows > (uint64_t)std::numeric_limits<int64_t>::max()) {
+          error = "derived Engram layer table size is invalid";
+          return false;
+        }
+        c.dsv41_engram_num_embeddings[i] = (int64_t)rows;
+      }
+      if (!bucket_ranges_fit(i, rows)) {
+        error = "Engram hash bucket range exceeds the declared layer table size";
+        return false;
+      }
+      if (rows > UINT64_MAX - sum_rows) {
+        error = "Engram concatenated table row count overflows";
+        return false;
+      }
+      if (i == table_id) {
+        view.tensor = &tensor;
+        view.first_row = sum_rows;
+        view.row_count = rows;
+      }
+      sum_rows += rows;
+    }
+    if (sum_rows != tensor.shape[1]) {
+      error = "per_layer_token_embd.weight row count does not equal the sum of target Engram layer sizes";
+      view = {};
+      return false;
+    }
+    if (!valid_storage(tensor, sum_rows)) {
+      error = "per_layer_token_embd.weight has an unsupported type or truncated storage";
+      view = {};
+      return false;
+    }
+    return true;
+  }
+
+  for (size_t i = 0; i < n_layers; ++i) {
+    const GGUFTensor &tensor = *layer_tables[i];
+    if (tensor.shape.size() != 2 ||
+        tensor.shape[0] != (uint64_t)row_dim || tensor.shape[1] == 0) {
+      error = "per-layer Engram table has an incompatible shape";
+      return false;
+    }
+    const uint64_t rows = tensor.shape[1];
+    if (c.dsv41_engram_num_embeddings[i] == 0) {
+      if (rows > (uint64_t)std::numeric_limits<int64_t>::max()) {
+        error = "per-layer Engram table row count is too large";
+        return false;
+      }
+      c.dsv41_engram_num_embeddings[i] = (int64_t)rows;
+    } else if ((uint64_t)c.dsv41_engram_num_embeddings[i] != rows) {
+      error = "per-layer Engram tensor shape disagrees with target num_embeddings";
+      return false;
+    }
+    if (!valid_storage(tensor, rows) || !bucket_ranges_fit(i, rows)) {
+      error = "per-layer Engram table has unsupported storage or invalid bucket ranges";
+      return false;
+    }
+  }
+  view.tensor = layer_tables[table_id];
+  view.first_row = 0;
+  view.row_count = view.tensor->shape[1];
+  return true;
+}
+
 // TEMPORARY DIAGNOSTIC (2026-09-12) -- see g_engram_cache_hits/misses'
 // own comment above. Called from the shutdown report so real Engram
 // row-cache effectiveness is visible without adding a per-request line.
@@ -401,14 +589,6 @@ void deepseek41_engram_layer_input(StreamingEngine &engine, int layer_idx,
     return;
 
   const std::string prefix = "blk." + std::to_string(layer_idx) + ".";
-  const GGUFFile &table_file = engine.has_engram_model
-                                  ? engine.engram_model_file
-                                  : engine.model_file;
-  auto table_it = table_file.tensors.find(prefix + "engram_embd.weight");
-  if (table_it == table_file.tensors.end()) {
-    LOG_ERROR("[DSV41-ENGRAM] missing table for layer %d\n", layer_idx);
-    return;
-  }
   std::vector<float> embed;
   if (!deepseek41_engram_embedding_rows(engine, layer_idx, S, pos_base,
                                        token_ids, embed))
@@ -488,17 +668,22 @@ bool deepseek41_engram_embedding_rows(StreamingEngine &engine, int layer_idx,
               layer_idx);
     return false;
   }
-  const std::string prefix = "blk." + std::to_string(layer_idx) + ".";
   const GGUFFile &table_file = engine.has_engram_model
                                   ? engine.engram_model_file
                                   : engine.model_file;
-  auto table_it = table_file.tensors.find(prefix + "engram_embd.weight");
-  if (table_it == table_file.tensors.end()) {
-    LOG_ERROR("[DSV41-ENGRAM] missing table for layer %d\n", layer_idx);
+  DSV41EngramTableView table_view;
+  std::string table_error;
+  if (!deepseek41_engram_resolve_table(table_file,
+                                       engine.model_file.architecture_config,
+                                       (size_t)table_id, table_view,
+                                       table_error)) {
+    LOG_ERROR("[DSV41-ENGRAM] invalid table for layer %d: %s\n",
+              layer_idx, table_error.c_str());
     return false;
   }
   const EngramTableMap *table =
-      map_table(engine, table_file, table_it->second, head_dim);
+      map_table(engine, table_file, *table_view.tensor, head_dim,
+                table_view.first_row, table_view.row_count);
   if (!table) {
     LOG_ERROR("[DSV41-ENGRAM] cannot map table for layer %d\n", layer_idx);
     return false;
@@ -537,7 +722,7 @@ bool deepseek41_engram_embedding_rows(StreamingEngine &engine, int layer_idx,
         if (::pread(fd, buf.data(), table->row_bytes, off) ==
             (ssize_t)table->row_bytes) {
           posix_fadvise(fd, off, (off_t)table->row_bytes, POSIX_FADV_DONTNEED);
-          dequant_row(table_it->second.type, buf.data(),
+          dequant_row(table_view.tensor->type, buf.data(),
                       fetched.data() + (size_t)i * head_dim, head_dim);
           ok[(size_t)i] = 1;
         }
@@ -585,7 +770,7 @@ bool deepseek41_engram_embedding_rows(StreamingEngine &engine, int layer_idx,
             return false;
           }
         }
-        dequant_row(table_it->second.type, rowbuf.data(), dst, head_dim);
+        dequant_row(table_view.tensor->type, rowbuf.data(), dst, head_dim);
         g_row_cache.put(table_id, row, dst, head_dim);
       } else {
         g_engram_cache_hits.fetch_add(1, std::memory_order_relaxed);

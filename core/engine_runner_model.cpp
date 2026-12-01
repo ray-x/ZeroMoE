@@ -26,13 +26,9 @@ std::expected<void, std::string> EngineRunner::load_model() {
       return std::unexpected(
           "Failed to parse Engram sidecar GGUF (engram_model_path)");
     }
-    const auto sidecar_arch =
-        engine.engram_model_file.kv_string.find("general.architecture");
-    if (sidecar_arch == engine.engram_model_file.kv_string.end() ||
-        sidecar_arch->second != "deepseek41-engram") {
-      return std::unexpected(
-          "Engram sidecar must declare general.architecture=deepseek41-engram");
-    }
+    // Engram sidecars may be emitted without a GGUF architecture tag. Their
+    // compatibility is established from the target's layer/hash metadata and
+    // the sidecar tensor topology during graph initialization instead.
     engine.has_engram_model = true;
     LOG_STREAM_INFO() << "[DSV41-ENGRAM] separate lookup sidecar: "
                       << config.engram_model_path << " ("

@@ -2,6 +2,7 @@
 #include "dsv41_layer_range.hpp"
 #include "kquant_dequant.hpp" // gpu_type_supported
 #include "dense_dispatch.hpp" // set_swiglu_clamp_fused (GLM5Next)
+#include "dsv41_engram.hpp"
 #include "full_graph_model.hpp"
 #include "logger.hpp"
 #include "inkling2_spec.hpp"
@@ -1419,8 +1420,6 @@ if (fam == ModelFamily::Qwen4Exp) {
                              "to run without the converter's hash layout.\n";
         return false;
       }
-    if (c.dsv41_engram_num_embeddings.empty())
-      c.dsv41_engram_num_embeddings.resize(n_engram);
     for (size_t i = 0; i < n_engram; ++i) {
         const int l = (int)c.dsv41_engram_layer_ids[i];
         if (l < 0 || l >= c.n_layers) {
@@ -1429,39 +1428,21 @@ if (fam == ModelFamily::Qwen4Exp) {
           return false;
         }
         const std::string p = "blk." + std::to_string(l) + ".";
-      auto table = engram_file.tensors.find(p + "engram_embd.weight");
-      if (table != engram_file.tensors.end() &&
-          table->second.shape.size() == 2 &&
-          c.dsv41_engram_num_embeddings[i] == 0)
-        c.dsv41_engram_num_embeddings[i] =
-            (int64_t)table->second.shape[1];
-      bool bucket_ranges_fit = table != engram_file.tensors.end() &&
-                               table->second.shape.size() == 2;
-      if (bucket_ranges_fit) {
-        for (int col = 0; col < n_hash_cols; ++col) {
-          const size_t hi = i * (size_t)n_hash_cols + (size_t)col;
-          const int64_t offset = c.dsv41_engram_offsets[hi];
-          const int64_t prime = c.dsv41_engram_primes[hi];
-          if (offset < 0 || prime <= 0 ||
-              (uint64_t)offset + (uint64_t)prime > table->second.shape[1]) {
-            bucket_ranges_fit = false;
-            break;
-          }
+        DSV41EngramTableView table_view;
+        std::string table_error;
+        if (!deepseek41_engram_resolve_table(engram_file, c, i, table_view,
+                                             table_error)) {
+          LOG_STREAM_ERROR() << "[DSV41] Invalid Engram table layout at layer "
+                             << l << ": " << table_error << ".\n";
+          return false;
         }
-      }
-      if (table == engram_file.tensors.end() || table->second.shape.size() != 2 ||
-            table->second.shape[0] != (uint64_t)c.dsv41_engram_head_dim ||
-          table->second.shape[1] !=
-              (uint64_t)c.dsv41_engram_num_embeddings[i] ||
-          !bucket_ranges_fit ||
-            row_bytes(table->second.type, c.dsv41_engram_head_dim) == 0 ||
-          numel(p + "engram_gate.weight") !=
-              (uint64_t)c.hc_mult * c.hidden ||
-          numel(p + "engram_kv.weight") !=
+        if (numel(p + "engram_gate.weight") !=
+                (uint64_t)c.hc_mult * c.hidden ||
+            numel(p + "engram_kv.weight") !=
                 (uint64_t)(c.hc_mult + 1) * c.hidden * n_hash_cols *
                     c.dsv41_engram_head_dim) {
-          LOG_STREAM_ERROR() << "[DSV41] Engram tensors for layer " << l
-                             << " are missing or have incompatible shapes.\n";
+          LOG_STREAM_ERROR() << "[DSV41] Engram projection tensors for layer "
+                             << l << " are missing or have incompatible shapes.\n";
           return false;
         }
       }
