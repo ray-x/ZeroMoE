@@ -1138,6 +1138,14 @@ patches incl. 0021. Batch prefill profile: 3,316 tokens 267.6 tok/s (was 207-215
 Decode profile: 959-token prompt, 64 forced tokens, 32.05 tok/s median (was 31.10); long document plain decode (1,536
 forced tokens) 11.8 tok/s (NVMe-bound: DDR holds 101 of 132 GB). Raw logs: `build_mtp_results/2026-11-24-dsv41-single-host/`.
 
+### DeepSeek V4.1 Flash UD-IQ2_XXS target variant (checked 2026-12-01; no accepted performance baseline)
+
+Keep the measured GSQ-RCO results above as a separate, established baseline. The UD target lives on Cachy at `/home/ray/models/DeepSeek-V4.1-Flash-1017-UD/`, with shards `DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf` through `00005-of-00006.gguf`. Its Engram sidecar is `/home/ray/models/DeepSeek-V4.1-Flash-1017-UD/DeepSeek-V4.1-Flash-1017-engram-IQ4_NL.gguf`.
+
+The five target shards total 165,303,443,003 bytes. The Engram sidecar is 110,595,290,592 bytes, for 275,898,733,595 bytes combined. Host A currently has neither file set. It has 217 GB free on `/home` and 130 GB on `/mnt/usb-ssd`, so the complete UD set does not fit there. No model files were copied.
+
+The current ZeroMoE loader rejects the UD Engram sidecar because its GGUF header lacks `general.architecture=deepseek41-engram`. No UD target tap, acceptance, or decode benchmark is accepted yet. The replay experiment that paired a UD head with GSQ-RCO feature rows was discarded and contributes no UD result.
+
 ## DeepSeek V4.1 Flash two-host cluster (2026-11-24, 192a5d3 / 22b870a) -- CURRENT BEST PREFILL AND PLAIN LONG DECODE (performance only; not parity-validated)
 Host A RTX 3090 + RTX 5060 Ti (layers 0-19), host B RTX 3090 + RTX 2080 Ti (layers 20-39), 10 GbE; DeepSeek-V4.1-Flash-1017-
 GSQ-RCO-IQ2_XXS + Engram IQ4_NL; ggml 8baabd53b + patches incl. 0021 (IQ1_M MMQ). Driver `bench/deepseek41/cluster/run-pair.sh`.
