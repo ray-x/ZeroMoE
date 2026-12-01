@@ -2152,8 +2152,13 @@ bool deepseek_v41_decode_range_run(StreamingEngine &e, int lo, int hi, int pos, 
     ggml_backend_tensor_get(g.logits, io.logits, 0, ggml_nbytes(g.logits));
   read_dspark_taps(g, io.taps, 1);
   if (!g.dspark_taps.empty()) {  // same publication as deepseek_v41_full_graph_decode_run
+    const size_t tap_bytes = (size_t)g.D * g.dspark_taps.size() * sizeof(float);
     e.spec_taps.decode.resize((size_t)g.D * g.dspark_taps.size());
-    read_dspark_taps(g, e.spec_taps.decode.data(), 1);
+    if (io.taps) {
+      std::memcpy(e.spec_taps.decode.data(), io.taps, tap_bytes);
+    } else {
+      read_dspark_taps(g, e.spec_taps.decode.data(), 1);
+    }
     e.spec_taps.decode_pos = pos;
   }
   const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();

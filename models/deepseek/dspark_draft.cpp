@@ -132,7 +132,7 @@ struct Draft::Impl {
   ggml_cgraph *dgraph = nullptr;
   ggml_gallocr_t dalloc = nullptr;
   ggml_tensor *d_x = nullptr, *d_pos = nullptr, *d_mask = nullptr, *d_anchor = nullptr;
-  std::vector<ggml_tensor *> d_tok, d_conf;
+  ggml_tensor *d_tokens = nullptr, *d_confidences = nullptr;
   std::vector<ggml_tensor *> d_route_ids;            // per stage [topk, T] I32 (expert usage stats)
   std::vector<std::vector<long>> route_hist;         // per stage [n_exp]
   bool expert_stats = false;                         // DraftOptions::expert_stats
@@ -316,13 +316,16 @@ struct Draft::Impl {
       auto *h_i = ggml_cont(c, ggml_view_2d(c, hidden, D, 1, hidden->nb[1], (size_t)i * hidden->nb[1]));
       auto *conf = ggml_sigmoid(c, ggml_mul_mat(c, W("conf_proj.weight"), ggml_concat(c, h_i, w1, 0)));
       prev = ggml_argmax(c, col);
-      ggml_set_output(prev);
-      ggml_set_output(conf);
-      ggml_build_forward_expand(dgraph, prev);
-      ggml_build_forward_expand(dgraph, conf);
-      d_tok.push_back(prev);
-      d_conf.push_back(conf);
+      auto *token_value = ggml_reshape_1d(c, prev, 1);
+      auto *confidence_value = ggml_reshape_1d(c, conf, 1);
+      d_tokens = d_tokens ? ggml_concat(c, d_tokens, token_value, 0) : token_value;
+      d_confidences = d_confidences ? ggml_concat(c, d_confidences, confidence_value, 0)
+                                    : confidence_value;
     }
+    ggml_set_output(d_tokens);
+    ggml_set_output(d_confidences);
+    ggml_build_forward_expand(dgraph, d_tokens);
+    ggml_build_forward_expand(dgraph, d_confidences);
     dalloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be));
     if (!ggml_gallocr_alloc_graph(dalloc, dgraph)) { err = "draft graph allocation failed"; return false; }
     return true;
@@ -587,10 +590,8 @@ bool Draft::draft(int anchor, int anchor_pos, DraftResult &out) {
   if (ggml_backend_graph_compute(m.be, m.dgraph) != GGML_STATUS_SUCCESS) return false;
   out.tokens.resize((size_t)T);
   out.confidence.resize((size_t)T);
-  for (int t = 0; t < T; ++t) {
-    ggml_backend_tensor_get(m.d_tok[(size_t)t], &out.tokens[(size_t)t], 0, sizeof(int32_t));
-    ggml_backend_tensor_get(m.d_conf[(size_t)t], &out.confidence[(size_t)t], 0, sizeof(float));
-  }
+  ggml_backend_tensor_get(m.d_tokens, out.tokens.data(), 0, (size_t)T * sizeof(int32_t));
+  ggml_backend_tensor_get(m.d_confidences, out.confidence.data(), 0, (size_t)T * sizeof(float));
   out.ms = ms_since(t0);
   if (m.expert_stats) {
     if (m.route_hist.empty()) m.route_hist.assign(m.d_route_ids.size(), std::vector<long>((size_t)m.n_exp, 0));

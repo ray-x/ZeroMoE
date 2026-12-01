@@ -96,7 +96,7 @@ int main(int argc, char **argv) {
         if (o) {
           std::fprintf(o, "%d\t%d", pos[i], tok[i]);
           for (int k = 0; k < B; ++k) std::fprintf(o, "\t%d", r.tokens[(size_t)k]);
-          for (int k = 0; k < B; ++k) std::fprintf(o, "\t%.6f", r.confidence[(size_t)k]);
+          for (int k = 0; k < B; ++k) std::fprintf(o, "\t%.9g", r.confidence[(size_t)k]);
           for (int k = 0; k < B; ++k) std::fprintf(o, "\t%d", tok[i + 1 + (size_t)k]);
           std::fprintf(o, "\t%.4f\n", r.ms);
         }
