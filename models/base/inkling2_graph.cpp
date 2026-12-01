@@ -1,6 +1,7 @@
 #include "inkling2_residency.hpp"
 #include "mmid_route_skip.hpp"
 #include "inkling2_graph.hpp"
+#include "inkling2_draft_runtime.hpp"
 #include "inkling2_graph_cache.hpp"
 
 #include "engine.hpp"
@@ -18,6 +19,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -49,12 +51,19 @@ struct ModelState {
   inkling2::StateLayout layout;
   std::vector<ggml_backend_buffer_t> weights_buffers;
   bool mapped_experts = false;
+  std::unique_ptr<inkling2::SmallDraftWeights> draft_weights;
+  std::unique_ptr<inkling2::SmallDraftRunner> draft_runner;
+  ggml_tensor *draft_fold = nullptr;       // (lm_head * hidden_out)^T, [rank, vocab]
+  ggml_tensor *draft_fold_bias = nullptr;  // lm_head * hidden_out.bias, [vocab, 1]
+  std::string draft_path;
   ggml_backend_t secondary = nullptr;
   std::vector<ResidentLayer> resident;
   std::unordered_map<std::string, ggml_tensor *> weights;
   int capacity = 0;
   int swa_ring = 0;  // rows per KV head for the sliding-window slots
   int last_position = -1;
+  int verified_position = -1;
+  int verified_rows = 0;
   size_t host_reserved = 0;
   ~ModelState() {
     if (cuda) ggml_backend_synchronize(cuda);
@@ -75,6 +84,22 @@ struct InklingGraph : GraphCore {
   ggml_tensor *full_mask = nullptr, *swa_mask = nullptr;
   ggml_tensor *full_positions = nullptr, *swa_positions = nullptr;
   std::unordered_map<int, ggml_tensor *> kv_indices;  // absolute key positions
+  std::vector<int> tap_layers;
+  std::vector<ggml_tensor *> taps;
+  struct ConvCommit {
+    ggml_tensor *sequence;
+    ggml_tensor *destination;
+    size_t destination_offset;
+    size_t channels;
+    size_t history_rows;
+  };
+  std::vector<ConvCommit> conv_commit;
+  ggml_tensor *tap_concat = nullptr;
+  ggml_tensor *verification_ids = nullptr;
+  // Diagnostic-only: per-slot routed expert ids and the token-row hidden
+  // summary, used to compare a verification batch against sequential decode.
+  bool trace_routes = false;
+  std::vector<std::pair<int, ggml_tensor *>> route_taps;
   bool owns_cpu = false;
   ~InklingGraph() {
     if (sched) {
@@ -179,6 +204,62 @@ void load_resident_experts(ModelState &state, const inkling2::Residency &plan) {
                slots[gpu], payload[gpu]);
 }
 
+// Fold the Markov correction through the target head once:
+//   lm_head * (hidden_out * t + b) = (lm_head * hidden_out) * t + lm_head * b.
+// Each draft step then reads a [vocab, rank] matrix instead of the [vocab, hidden]
+// head. This mirrors mlx-dspark's inkling Markov fold and is draft-only.
+static void ensure_draft_fold(ModelState &state) {
+  if (state.draft_fold) return;
+  const auto &c = state.engine->model_file.architecture_config;
+  const int64_t hidden = c.hidden;
+  auto *head = weight(state, "output.weight");
+  // The head and the base logits are padded (vocab_size); the final logits are
+  // sliced to the unpadded vocabulary after the bias add.
+  const int64_t vocab = head->ne[1];
+  const int64_t rank = inkling2::SmallDraftCheckpoint::markov_rank;
+  auto *ho = state.draft_weights->at("markov_head.hidden_out.weight");
+  auto *hb = state.draft_weights->at("markov_head.hidden_out.bias");
+  std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(
+      ggml_init({2 << 20, nullptr, true}), ggml_free);
+  if (!ctx) throw std::runtime_error("cannot allocate Inkling fold metadata");
+  auto *ho_t = ggml_cont(ctx.get(), ggml_transpose(ctx.get(), ho));
+  auto *b2 = ggml_reshape_2d(ctx.get(), hb, hidden, 1);
+  auto *fold = ggml_mul_mat(ctx.get(), head, ho_t);  // [vocab, rank]
+  auto *fb = ggml_mul_mat(ctx.get(), head, b2);      // [vocab, 1]
+  auto *graph = ggml_new_graph(ctx.get());
+  ggml_set_output(fold);
+  ggml_set_output(fb);
+  ggml_build_forward_expand(graph, fold);
+  ggml_build_forward_expand(graph, fb);
+  std::unique_ptr<ggml_gallocr, decltype(&ggml_gallocr_free)> alloc(
+      ggml_gallocr_new(ggml_backend_get_default_buffer_type(state.cuda)),
+      ggml_gallocr_free);
+  if (!alloc || !ggml_gallocr_alloc_graph(alloc.get(), graph))
+    throw std::runtime_error("cannot allocate Inkling fold graph");
+  if (ggml_backend_graph_compute(state.cuda, graph) != GGML_STATUS_SUCCESS)
+    throw std::runtime_error("Inkling fold graph failed");
+  std::vector<float> folded(size_t(vocab) * rank);
+  std::vector<float> bias(size_t(vocab), 0.0f);
+  ggml_backend_tensor_get(fold, folded.data(), 0, folded.size() * sizeof(float));
+  ggml_backend_tensor_get(fb, bias.data(), 0, bias.size() * sizeof(float));
+  // The graph produces [vocab, rank]; the step matmul needs [rank, vocab].
+  std::vector<float> transposed(size_t(rank) * vocab);
+  for (int64_t r = 0; r < rank; ++r)
+    for (int64_t v = 0; v < vocab; ++v)
+      transposed[size_t(r) * vocab + size_t(v)] = folded[size_t(v) * rank + size_t(r)];
+  alloc.reset();
+  ctx.reset();
+  state.draft_fold = resident_tensor(state, state.cuda, GGML_TYPE_F32, {rank, vocab});
+  state.draft_fold_bias = resident_tensor(state, state.cuda, GGML_TYPE_F32, {vocab, 1});
+  ggml_backend_tensor_set(state.draft_fold, transposed.data(), 0,
+                          transposed.size() * sizeof(float));
+  ggml_backend_tensor_set(state.draft_fold_bias, bias.data(), 0,
+                          bias.size() * sizeof(float));
+  LOG_INFO("[INKLING-DRAFT] folded Markov correction: [%lld, %lld] (%zu MB)\n",
+           (long long) rank, (long long) vocab,
+           (size_t(vocab) * rank * sizeof(float)) >> 20);
+}
+
 bool create_model(StreamingEngine &engine) {
   const auto &c = engine.model_file.architecture_config;
   auto state = std::make_unique<ModelState>();
@@ -255,6 +336,14 @@ bool create_model(StreamingEngine &engine) {
     throw std::runtime_error("GPU KV or convolution state allocation failed");
   LOG_INFO("[INKLING2-GRAPH] loaded %zu weights, %zu virtual state slots, KV capacity=%d\n",
            state->weights.size(), state->layout.physical_by_slot.size(), state->capacity);
+  // Load the DSpark draft and fold the Markov correction while the request is
+  // still in prefill setup, so the one-time cost is not charged to decode.
+  if (const char *draft = std::getenv("ZEROMOE_INKLING_DRAFT_CHECKPOINT");
+      draft && *draft && c.n_layers == 48) {
+    state->draft_path = draft;
+    state->draft_weights = std::make_unique<inkling2::SmallDraftWeights>(draft, state->cuda);
+    ensure_draft_fold(*state);
+  }
   model = std::move(state);
   return true;
 }
@@ -291,13 +380,17 @@ inkling2::LayerWeights layer_weights(ModelState &m, int layer) {
 }
 
 std::unique_ptr<InklingGraph> create_graph(StreamingEngine &engine, int tokens, int active_kv,
-                                           int swa_cells, int swa_key_offset) {
+                                           int swa_cells, int swa_key_offset, bool verify) {
   const auto &c = engine.model_file.architecture_config;
   auto g = std::make_unique<InklingGraph>();
   g->engine = &engine; g->model = model.get(); g->S = tokens; g->D = c.hidden;
   g->device = engine.gpu->get_core_device(); g->n_layers = c.n_layers;
   g->cuda = model->cuda; g->kv_capacity = model->capacity; g->decode_mode = tokens == 1;
   g->active_kv = active_kv;
+  const char *cuda_situ_env = std::getenv("ZEROMOE_INKLING_CUDA_SITU");
+  const bool cuda_situ = cuda_situ_env && cuda_situ_env[0] && std::strcmp(cuda_situ_env, "0") != 0;
+  const char *trace_routes_env = std::getenv("ZEROMOE_INKLING_TRACE_ROUTES");
+  g->trace_routes = trace_routes_env && trace_routes_env[0] && std::strcmp(trace_routes_env, "0") != 0;
   g->swa_cells = swa_cells;
   g->swa_key_offset = swa_key_offset;
   g->cpu = ggml_backend_cpu_init(); g->owns_cpu = true;
@@ -339,10 +432,24 @@ std::unique_ptr<InklingGraph> create_graph(StreamingEngine &engine, int tokens, 
     ggml_build_forward_expand(g->graph, end);
     expert_nodes.resize(ggml_graph_n_nodes(g->graph), backend);
   };
+  g->tap_layers = engine.spec_tap_request.layers;
+  g->taps.resize(g->tap_layers.size());
+  if (!g->taps.empty() && (!model->mapped_experts || c.n_layers != 48))
+    throw std::runtime_error("Inkling speculative taps require the Small topology");
+  const auto capture_tap = [&](int slot, ggml_tensor *tensor) {
+    for (size_t i = 0; i < g->tap_layers.size(); ++i) {
+      if (g->tap_layers[i] != slot) continue;
+      auto *tap = ggml_dup(g->ctx, tensor);
+      ggml_set_output(tap);
+      ggml_build_forward_expand(g->graph, tap);
+      g->taps[i] = tap;
+    }
+  };
   auto stack = inkling2::build_loop_stack(
       g->ctx, normalized_embedding,
       c.n_layers, c.inkling_loop_start, c.inkling_loop_end, c.inkling_loop_count, c.hidden, tokens,
       [&](int slot, int physical, ggml_tensor *x, std::vector<ggml_tensor *> &blocks, ggml_tensor *messages) {
+        capture_tap(slot, x);
         const std::string p = "blk." + std::to_string(physical) + ".";
         const int h = int(c.inkling_head_counts[physical]);
         const int kv = int(c.inkling_kv_head_counts[physical]);
@@ -361,7 +468,16 @@ std::unique_ptr<InklingGraph> create_graph(StreamingEngine &engine, int tokens, 
           auto *history = model->conv.tensors[size_t(slot)];
           auto *dst = ggml_view_3d(g->ctx, history, c.inkling_shortconv_cache - 1, last->ne[1], 1,
                                    history->nb[1], history->nb[2], offset * history->nb[1]);
-          ggml_build_forward_expand(g->graph, ggml_cpy(g->ctx, last, dst));
+          if (verify) {
+            // The concatenation contains the old history followed by every
+            // provisional input. Keep it alive until the accepted length is known.
+            auto *sequence = last->view_src;
+            ggml_set_output(sequence);
+            g->conv_commit.push_back({sequence, history, size_t(offset) * history->nb[1],
+                                      size_t(last->ne[1]), size_t(last->ne[0])});
+          } else {
+            ggml_build_forward_expand(g->graph, ggml_cpy(g->ctx, last, dst));
+          }
         };
         hooks.attention = [&](ggml_tensor *q, ggml_tensor *k, ggml_tensor *v,
                               ggml_tensor *r, ggml_tensor *sink) {
@@ -391,29 +507,47 @@ std::unique_ptr<InklingGraph> create_graph(StreamingEngine &engine, int tokens, 
           auto *bias = optional(p + "exp_probs_b.bias");
           auto *gate_scale = optional(p + "ffn_gate_up_exps.scale");
           auto *down_scale = optional(p + "ffn_down_exps.scale");
-          const ResidentLayer *resident = tokens == 1 && !model->resident.empty()
+          const ResidentLayer *resident = (tokens == 1 || verify) && !model->resident.empty()
               ? &model->resident[physical] : nullptr;
           inkling2::MoeResult result;
           if (resident && resident->cpu_ids) {
             result = inkling2::route(g->ctx, g->graph, cur, router, bias,
                 c.n_experts, c.topk, tokens, c.inkling_expert_weights_scale);
             auto *input = ggml_reshape_3d(g->ctx, cur, c.hidden, 1, tokens);
-            auto project = [&](const moe_routed::ExpertWeights &weights, ggml_tensor *map,
-                               ggml_backend_t backend) {
-              auto *ids = ggml_reshape_2d(g->ctx,
-                  ggml_get_rows(g->ctx, map, result.ids), c.topk, tokens);
+            const auto project_rows = [&](const moe_routed::ExpertWeights &weights,
+                                          ggml_tensor *map, ggml_backend_t backend,
+                                          ggml_tensor *rows, ggml_tensor *routes) {
+              auto *indices = routes;
+              if (routes->ne[1] > 1) {
+                // The placement table is shared across token rows.
+                auto *contiguous = ggml_is_contiguous(routes) ? routes : ggml_cont(g->ctx, routes);
+                indices = ggml_reshape_1d(g->ctx, contiguous, ggml_nelements(routes));
+              }
+              auto *ids = ggml_reshape_2d(g->ctx, ggml_get_rows(g->ctx, map, indices),
+                                         c.topk, routes->ne[1]);
               ggml_build_forward_expand(g->graph, ids);
-              auto ffn = moe_routed::expert_ffn_situ(g->ctx, weights, input, ids,
-                  result.ids, gate_scale, down_scale, c.inkling_situ_beta,
+              auto ffn = moe_routed::expert_ffn_situ(g->ctx, weights, rows, ids,
+                  routes, gate_scale, down_scale, c.inkling_situ_beta,
                   c.inkling_situ_linear_beta);
               if (backend != g->cpu) {
                 pin_expert_nodes(ffn.gate_up, backend);
-                // CPU libm is the reference for SiTU. CUDA tanh and sigmoid
-                // round differently just before the down projection's Q8_K.
-                pin_expert_nodes(ffn.act, g->cpu);
+                // The default preserves CPU SiTU rounding before Q8_K. The
+                // opt-in CUDA path keeps this activation beside resident
+                // expert weights to test whether it removes GPU/CPU handoffs
+                // without changing the quantized activation blocks.
+                pin_expert_nodes(ffn.act, cuda_situ ? backend : g->cpu);
               }
               pin_expert_nodes(ffn.down, backend);
+              const char *owner = backend == g->cpu ? "cpu" : backend == g->cuda ? "cuda0" : "cuda1";
+              const std::string gate_stage = std::string("expert_gate_up_") + owner;
+              const std::string situ_stage = std::string("expert_situ_") + owner;
+              capture_full_graph_boundary(*g, slot, gate_stage.c_str(), ffn.gate_up);
+              capture_full_graph_boundary(*g, slot, situ_stage.c_str(), ffn.act);
               return ffn.down;
+            };
+            const auto project = [&](const moe_routed::ExpertWeights &weights,
+                                     ggml_tensor *map, ggml_backend_t backend) {
+              return project_rows(weights, map, backend, input, result.ids);
             };
             ggml_tensor *routes = resident->cpu_branch_empty
                 ? nullptr : project(ew, resident->cpu_ids, g->cpu);
@@ -436,6 +570,11 @@ std::unique_ptr<InklingGraph> create_graph(StreamingEngine &engine, int tokens, 
           capture_full_graph_boundary(*g, slot, "router_probs", result.probabilities);
           capture_full_graph_boundary(*g, slot, "router_ids", result.ids);
           capture_full_graph_boundary(*g, slot, "router_weights", result.weights);
+          if (g->trace_routes && result.ids) {
+            ggml_set_output(result.ids);
+            ggml_build_forward_expand(g->graph, result.ids);
+            g->route_taps.emplace_back(slot, result.ids);
+          }
           return result.output;
         };
         hooks.trace = [&](const char *stage, ggml_tensor *tensor) {
@@ -450,9 +589,26 @@ std::unique_ptr<InklingGraph> create_graph(StreamingEngine &engine, int tokens, 
       weight(*model, "output_res_query.weight"), c.hidden, tokens), c.hidden, tokens);
   ggml_set_output(g->output);
   ggml_build_forward_expand(g->graph, g->output);
+  if (std::find(g->tap_layers.begin(), g->tap_layers.end(), c.n_layers) != g->tap_layers.end()) {
+    auto *normalized = ggml_mul(g->ctx, ggml_rms_norm(g->ctx, g->output, c.eps),
+                                weight(*model, "output_norm.weight"));
+    capture_tap(c.n_layers, normalized);
+  }
+  if (std::find(g->taps.begin(), g->taps.end(), nullptr) != g->taps.end())
+    throw std::runtime_error("invalid Inkling speculative target layer");
+  if (g->taps.size() > 1) {
+    auto *joined = g->taps[0];
+    for (size_t i = 1; i < g->taps.size(); ++i)
+      joined = ggml_concat(g->ctx, joined, g->taps[i], 0);
+    ggml_set_output(joined);
+    ggml_build_forward_expand(g->graph, joined);
+    g->tap_concat = joined;
+  } else if (g->taps.size() == 1) {
+    g->tap_concat = g->taps[0];
+  }
   auto *last = ggml_view_2d(g->ctx, g->output, c.hidden, 1, g->output->nb[1],
                              size_t(tokens - 1) * g->output->nb[1]);
-  auto *norm = ggml_mul(g->ctx, ggml_rms_norm(g->ctx, last, c.eps), weight(*model, "output_norm.weight"));
+  auto *norm = ggml_mul(g->ctx, ggml_rms_norm(g->ctx, verify ? g->output : last, c.eps), weight(*model, "output_norm.weight"));
   capture_full_graph_boundary(*g, -1, "output_norm", norm);
   auto *logits = ggml_mul_mat(g->ctx, weight(*model, "output.weight"), norm);
   ggml_prec_set_acc(logits, GGML_PREC_F32);
@@ -461,14 +617,31 @@ std::unique_ptr<InklingGraph> create_graph(StreamingEngine &engine, int tokens, 
   if (c.inkling_logit_softcap != 0)
     logits = ggml_scale(g->ctx, ggml_tanh(g->ctx, ggml_scale(g->ctx, logits, 1.0f / c.inkling_logit_softcap)),
                         c.inkling_logit_softcap);
-  g->logits = ggml_cont(g->ctx, ggml_view_2d(g->ctx, logits, c.vocab, 1, logits->nb[1], 0));
+  g->logits = ggml_cont(g->ctx, ggml_view_2d(g->ctx, logits, c.vocab, verify ? tokens : 1, logits->nb[1], 0));
   capture_full_graph_boundary(*g, -1, "logits", g->logits);
   ggml_set_output(g->logits);
   ggml_build_forward_expand(g->graph, g->logits);
+  if (verify) {
+    g->verification_ids = ggml_argmax(g->ctx, g->logits);
+    ggml_set_output(g->verification_ids);
+    ggml_build_forward_expand(g->graph, g->verification_ids);
+  }
+  // The reference Q8_K path is a scalar CPU-order emulation kept for bit
+  // parity at S=1 and prefill. A verification graph may instead use the normal
+  // CUDA MMQ/MMVQ kernels: they process the small-M window (patch 0035) and
+  // read each weight tile once instead of once per row. This is the same 1-2
+  // ulp class mlx-dspark accepts for its small-M verify kernel; the target
+  // still verifies every token. Gate it to the verify shape so prefill and
+  // ordinary decode stay bit-exact.
+  const char *verify_mmq_env = std::getenv("ZEROMOE_INKLING_VERIFY_MMQ");
+  const bool verify_fast_mmq = verify && tokens >= 2 && tokens <= 8 &&
+      !(verify_mmq_env && verify_mmq_env[0] && std::strcmp(verify_mmq_env, "0") == 0);
+  if (verify_fast_mmq)
+    LOG_INFO("[INKLING2-GRAPH] verify fast-MMQ path for S=%d\n", tokens);
   for (int i = 0; i < ggml_graph_n_nodes(g->graph); ++i) {
     ggml_tensor *node = ggml_graph_node(g->graph, i);
     if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) &&
-        node->src[0] && ggml_is_quantized(node->src[0]->type) &&
+        node->src[0] && ggml_is_quantized(node->src[0]->type) && !verify_fast_mmq &&
         !zeromoe_ggml_set_reference_q8(node))
       throw std::runtime_error("cannot set Inkling reference Q8 policy");
     if (node->op == GGML_OP_NONE || node->op == GGML_OP_VIEW ||
@@ -603,6 +776,12 @@ GraphMemoryPlan inkling2_plan_decode_memory(const StreamingEngine &engine) {
   const size_t workspace = add(inkling2::kGraphWorkspaceReserve,
       mul(mul(mul(size_t(capacity), max_heads), layout.physical_by_slot.size()), 16));
   plan.required_device_bytes = add(add(add(bytes, layout.kv_bytes), layout.conv_bytes), workspace);
+  // The opt-in DSpark draft, its folded Markov correction and the draft graph
+  // live on the core device after the target graph is built. Reserve them so
+  // the planner's Fits verdict covers the whole request.
+  if (const char *draft = std::getenv("ZEROMOE_INKLING_DRAFT_CHECKPOINT");
+      draft && *draft)
+    plan.required_device_bytes = add(plan.required_device_bytes, 4ull << 30);
   try {
     const auto residency = inkling2::read_residency(engine.model_file, c);
     if (!residency.layers.empty() && (!zeromoe_cuda_reference_q8k_available ||
@@ -673,7 +852,7 @@ GraphMemoryPlan inkling2_plan_decode_memory(const StreamingEngine &engine) {
   return plan;
 }
 
-bool inkling2_graph_prepare(StreamingEngine &engine, int tokens, int position) {
+static bool inkling2_prepare(StreamingEngine &engine, int tokens, int position, bool verify) {
 #if defined(ZEROMOE_USE_GGML_CUDA)
   try {
     if (tokens <= 0 || position < 0 || tokens > engine.max_t ||
@@ -704,7 +883,7 @@ bool inkling2_graph_prepare(StreamingEngine &engine, int tokens, int position) {
     // appending the batch would evict keys its own first query still needs.
     if (graph_ring_check(engine, tokens))
       throw std::runtime_error("prefill batch exceeds the sliding-window ring");
-    if (!graph || graph->S != tokens || graph->active_kv != active_kv ||
+    if (!graph || bool(graph->verification_ids) != verify || graph->tap_layers != engine.spec_tap_request.layers || graph->S != tokens || graph->active_kv != active_kv ||
         graph->swa_cells != swa_cells || graph->swa_key_offset != swa_key_offset) {
       graph.reset();
       if (other && (tokens != 1 || !retain_prefill_for_decode(*other))) {
@@ -712,7 +891,7 @@ bool inkling2_graph_prepare(StreamingEngine &engine, int tokens, int position) {
                  other->S, tokens);
         other.reset();
       }
-      graph = create_graph(engine, tokens, active_kv, swa_cells, swa_key_offset);
+      graph = create_graph(engine, tokens, active_kv, swa_cells, swa_key_offset, verify);
     }
     set_inputs(*graph, position);
     return true;
@@ -727,11 +906,17 @@ bool inkling2_graph_prepare(StreamingEngine &engine, int tokens, int position) {
 #endif
 }
 
-bool inkling2_graph_run(StreamingEngine &engine, float *hidden, int tokens,
-                         int position, float *logits, int vocab) {
+bool inkling2_graph_prepare(StreamingEngine &engine, int tokens, int position) {
+  return inkling2_prepare(engine, tokens, position, false);
+}
+
+static bool inkling2_run(StreamingEngine &engine, float *hidden, int tokens,
+                         int position, float *logits, int vocab, int32_t *verification_ids) {
 #if defined(ZEROMOE_USE_GGML_CUDA)
-  if (!hidden || !inkling2_graph_prepare(engine, tokens, position)) return false;
+  if (!hidden || !inkling2_prepare(engine, tokens, position, verification_ids != nullptr)) return false;
   try {
+    model->verified_position = -1;
+    model->verified_rows = 0;
     if (position == 0) {
       ggml_backend_buffer_clear(model->kv.buffer, 0);
       ggml_backend_buffer_clear(model->conv.buffer, 0);
@@ -746,12 +931,100 @@ bool inkling2_graph_run(StreamingEngine &engine, float *hidden, int tokens,
     if (status != GGML_STATUS_SUCCESS) throw std::runtime_error("graph execution failed");
     if (!dump_full_graph_boundary_taps(g))
       throw std::runtime_error("graph trace dump failed");
+    if (const char *trace = std::getenv("ZEROMOE_INKLING_TRACE_LOGITS"); trace && trace[0]) {
+      const size_t vocab_size = size_t(g.logits->ne[0]);
+      const size_t rows = size_t(g.logits->ne[1]);
+      std::vector<float> scores(vocab_size * rows);
+      ggml_backend_tensor_get(g.logits, scores.data(), 0, scores.size() * sizeof(float));
+      for (size_t row = 0; row < rows; ++row) {
+        int top1 = -1, top2 = -1;
+        float value1 = -INFINITY, value2 = -INFINITY;
+        for (size_t token = 0; token < vocab_size; ++token) {
+          const float value = scores[row * vocab_size + token];
+          if (value > value1) {
+            value2 = value1; top2 = top1;
+            value1 = value; top1 = int(token);
+          } else if (value > value2) {
+            value2 = value; top2 = int(token);
+          }
+        }
+        const int query_position = verification_ids
+            ? position + int(row) : position + tokens - 1;
+        LOG_INFO("[INKLING-LOGITS] position=%d row=%zu top1=%d logit1=%.9g top2=%d logit2=%.9g margin=%.9g\n",
+                 query_position, row, top1, value1, top2, value2, value1 - value2);
+      }
+    }
     ggml_backend_tensor_get(g.output, hidden, 0, bytes);
+    if (g.trace_routes) {
+      const int topk = engine.model_file.architecture_config.topk;
+      for (const auto &[slot, tensor] : g.route_taps) {
+        const size_t routes = size_t(topk) * size_t(tokens);
+        std::vector<int32_t> ids(routes);
+        ggml_backend_tensor_get(tensor, ids.data(), 0, routes * sizeof(int32_t));
+        std::string text;
+        text.reserve(routes * 5);
+        for (size_t i = 0; i < routes; ++i) {
+          if (i) text += ',';
+          text += std::to_string(ids[i]);
+        }
+        LOG_INFO("[INKLING-ROUTES] position=%d tokens=%d layer=%d ids=[%s]\n",
+                 position, tokens, slot, text.c_str());
+      }
+      for (int row = 0; row < tokens; ++row) {
+        const float *values = hidden + size_t(row) * g.D;
+        double sum = 0.0, sumsq = 0.0;
+        float maxabs = 0.0f;
+        uint64_t hash = 1469598103934665603ull;
+        for (int i = 0; i < g.D; ++i) {
+          sum += values[i];
+          sumsq += double(values[i]) * double(values[i]);
+          maxabs = std::max(maxabs, std::fabs(values[i]));
+          const auto *raw = reinterpret_cast<const unsigned char *>(values + i);
+          for (size_t byte = 0; byte < sizeof(float); ++byte)
+            hash = (hash ^ raw[byte]) * 1099511628211ull;
+        }
+        LOG_INFO("[INKLING-HIDDEN] position=%d tokens=%d row=%d hash=%016llx sum=%.9g sumsq=%.9g maxabs=%.9g\n",
+                 position + row, tokens, row, static_cast<unsigned long long>(hash),
+                 sum, sumsq, maxabs);
+      }
+    }
     if (logits) {
       if (vocab != engine.model_file.architecture_config.vocab)
         throw std::runtime_error("logit buffer has wrong vocabulary size");
       ggml_backend_tensor_get(g.logits, logits, 0, size_t(vocab) * sizeof(float));
       engine.qwen4exp_full_graph_logits_ready = true;
+    }
+    if (verification_ids)
+      ggml_backend_tensor_get(g.verification_ids, verification_ids, 0, size_t(tokens) * sizeof(int32_t));
+    if (!g.taps.empty()) {
+      auto &published = engine.spec_taps;
+      const size_t rows = tokens == 1 ? 1 : std::clamp(engine.spec_tap_request.window, 1, tokens);
+      const size_t width = g.D;
+      const size_t first = tokens - rows;
+      auto &output = tokens == 1 ? published.decode : published.prefill;
+      output.resize(rows * g.taps.size() * width);
+      if (g.tap_concat) {
+        // One read: rows are [tap0 | tap1 | ...], exactly the feature layout.
+        const size_t tap_width = g.taps.size() * width;
+        ggml_backend_tensor_get(g.tap_concat, output.data(),
+                                first * tap_width * sizeof(float),
+                                rows * tap_width * sizeof(float));
+      } else {
+        std::vector<float> column(rows * width);
+        for (size_t tap = 0; tap < g.taps.size(); ++tap) {
+          ggml_backend_tensor_get(g.taps[tap], column.data(), first * width * sizeof(float),
+                                  column.size() * sizeof(float));
+          for (size_t row = 0; row < rows; ++row)
+            std::memcpy(output.data() + (row * g.taps.size() + tap) * width,
+                        column.data() + row * width, width * sizeof(float));
+        }
+      }
+      if (tokens == 1) {
+        published.decode_pos = position;
+      } else {
+        published.prefill_pos0 = position + static_cast<int>(first);
+        published.prefill_rows = static_cast<int>(rows);
+      }
     }
     model->last_position = position + tokens - 1;
     engine.full_graph_output_ready = true;
@@ -767,8 +1040,94 @@ bool inkling2_graph_run(StreamingEngine &engine, float *hidden, int tokens,
 #endif
 }
 
+bool inkling2_graph_run(StreamingEngine &engine, float *hidden, int tokens,
+                         int position, float *logits, int vocab) {
+  return inkling2_run(engine, hidden, tokens, position, logits, vocab, nullptr);
+}
+
+bool inkling2_graph_verify(StreamingEngine &engine, float *hidden, int tokens,
+                           int position, std::span<int32_t> next_tokens) {
+#if defined(ZEROMOE_USE_GGML_CUDA)
+  if (tokens <= 0 || next_tokens.size() != size_t(tokens) || !model ||
+      model->engine != &engine || position <= 0 || model->last_position != position - 1)
+    return false;
+  // Verification leaves the convolution history untouched. KV writes use
+  // absolute positions, so rejected rows are masked and then overwritten.
+  const bool ok = inkling2_run(engine, hidden, tokens, position, nullptr, 0, next_tokens.data());
+  model->last_position = position - 1;
+  engine.full_graph_output_ready = false;
+  if (ok) {
+    model->verified_position = position;
+    model->verified_rows = tokens;
+  }
+  return ok;
+#else
+  return false;
+#endif
+}
+
+bool inkling2_graph_commit_verified(StreamingEngine &engine, int position, int rows) {
+#if defined(ZEROMOE_USE_GGML_CUDA)
+  if (!model || model->engine != &engine || model->verified_position != position ||
+      rows <= 0 || rows > model->verified_rows || position != model->last_position + 1)
+    return false;
+  auto &graph = *(model->verified_rows == 1 ? decode : prefill);
+  for (const auto &commit : graph.conv_commit) {
+    auto *sequence = commit.sequence;
+    const size_t stride = sequence->nb[1] / sizeof(float);
+    std::vector<float> joined(stride * commit.channels);
+    std::vector<float> history(commit.history_rows * commit.channels);
+    ggml_backend_tensor_get(sequence, joined.data(), 0, joined.size() * sizeof(float));
+    for (size_t channel = 0; channel < commit.channels; ++channel)
+      std::copy_n(joined.data() + channel * stride + rows, commit.history_rows,
+                  history.data() + channel * commit.history_rows);
+    ggml_backend_tensor_set(commit.destination, history.data(), commit.destination_offset,
+                            history.size() * sizeof(float));
+  }
+  model->last_position = position + rows - 1;
+  model->verified_position = -1;
+  model->verified_rows = 0;
+  return true;
+#else
+  return false;
+#endif
+}
+
 void inkling2_graph_shutdown() {
 #if defined(ZEROMOE_USE_GGML_CUDA)
   decode.reset(); prefill.reset(); model.reset();
+#endif
+}
+
+InklingDraft inkling2_graph_draft(StreamingEngine &engine, const std::string &path,
+                                std::span<const float> anchor, int32_t anchor_id,
+                                std::span<const float> features,
+                                int32_t first_position, int32_t anchor_position,
+                                int max_rows, int n_proposals, bool reset) {
+#if defined(ZEROMOE_USE_GGML_CUDA)
+  if (!model || model->engine != &engine || !model->mapped_experts)
+    throw std::runtime_error("Inkling Small target must be prepared before drafting");
+  if (!model->draft_weights || model->draft_path != path) {
+    model->draft_runner.reset();
+    model->draft_weights.reset();
+    model->draft_path = path;
+    model->draft_weights = std::make_unique<inkling2::SmallDraftWeights>(path, model->cuda);
+  }
+  if (!model->draft_runner)
+    model->draft_runner = std::make_unique<inkling2::SmallDraftRunner>();
+  ensure_draft_fold(*model);
+  const auto &config = engine.model_file.architecture_config;
+  ggml_tensor *head = weight(*model, "output.weight");
+  auto result = model->draft_runner->run(
+      model->cuda, *model->draft_weights, weight(*model, "token_embd_norm.weight"),
+      head, model->draft_fold, model->draft_fold_bias,
+      config.vocab, config.inkling_logit_softcap,
+      max_rows, n_proposals, reset, anchor, anchor_id, features, first_position, anchor_position);
+  return {{result.tokens.begin(), result.tokens.begin() + result.count},
+          {result.margins.begin(), result.margins.begin() + result.count}};
+#else
+  (void)engine; (void)path; (void)anchor; (void)anchor_id; (void)features;
+  (void)first_position; (void)anchor_position; (void)max_rows; (void)n_proposals; (void)reset;
+  throw std::runtime_error("Inkling Small drafting requires CUDA");
 #endif
 }

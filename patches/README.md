@@ -41,6 +41,7 @@ it does not carry a modified copy of ggml.
 | `0033-ggml-cuda-inkling-rel-mask` | fused Inkling relative-bias mask builder (table gather - sink + mask -> F16) as one CUDA op; CPU backend rejects it | `ggml.h`, `ggml.c`, `ggml-cpu/`, `ggml-cuda/` |
 | `0034-ggml-cuda-cpu-reference-q8k-experts` | opt-in CPU-reference Q8_K quantization and dot order for resident Inkling expert projections | `ggml-cuda/reference-q8k.cuh` |
 | `0035-ggml-cuda-mmq-few-small-batches` | missing few-column MMQ implementation from llama.cpp `0fb8f1577`, vendored for patch `0032` | `ggml-cuda/mmq-few.cu`, `ggml-cuda/mmq-few.cuh` |
+| `0036-ggml-cuda-batched-reference-q8k-experts` | extend the opt-in reference projection over routed rows while retaining per-token Q8_K arithmetic | `ggml-cuda/reference-q8k.cuh` |
 | `0014-ggml-build-commit-provenance` | preserve the pinned GGML base revision in copied build trees without `.git` | `CMakeLists.txt` |
 | `0011-ggml-cuda-mestream-bridge-compat` | bridge-only compatibility hunk for newer upstream context | `ggml-cuda/ggml-cuda.cu` |
 | `0012-ggml-impl-export-graph-view` | export graph view from shared ggml | `ggml-impl.h` |

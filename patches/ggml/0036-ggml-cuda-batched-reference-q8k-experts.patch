@@ -1,0 +1,86 @@
+--- a/src/ggml-cuda/reference-q8k.cuh
++++ b/src/ggml-cuda/reference-q8k.cuh
+@@ -4,9 +4,13 @@
+ 
+ // The CPU uses a signed maximum and a 256-element FP32 scale for IQ weights.
+ static __global__ void quantize_reference_q8k(const char *input, block_q8_K *output,
+-                                               int blocks, size_t input_stride) {
+-    const auto *x = reinterpret_cast<const float *>(input + blockIdx.y * input_stride) + blockIdx.x * QK_K;
+-    auto &y = output[blockIdx.y * blocks + blockIdx.x];
++                                               int blocks, int input_rows,
++                                               size_t input_row_stride, size_t input_token_stride) {
++    const int row = blockIdx.y + blockIdx.z * input_rows;
++    const auto *x = reinterpret_cast<const float *>(
++        input + (row % input_rows) * input_row_stride + (row / input_rows) * input_token_stride)
++        + blockIdx.x * QK_K;
++    auto &y = output[row * blocks + blockIdx.x];
+     __shared__ float inverse;
+     if (threadIdx.x == 0) {
+         float peak = 0.0f;
+@@ -27,20 +31,24 @@
+ template <typename WeightBlock>
+ __global__ void project_reference_q8k(const WeightBlock *weights, const block_q8_K *input,
+                                       const int32_t *ids, char *output, int blocks, int rows,
+-                                      int input_rows, size_t expert_stride, size_t output_stride) {
++                                      int input_rows, size_t expert_stride, size_t id_token_stride,
++                                      size_t output_route_stride, size_t output_token_stride) {
+     const int row = (blockIdx.x * blockDim.x + threadIdx.x) / 8;
+     const int lane = threadIdx.x % 8;
+     if (row >= rows) return;
+     const int route = blockIdx.y;
+-    const int expert = ids[route];
+-    auto *dst = reinterpret_cast<float *>(output + route * output_stride);
++    const int token = blockIdx.z;
++    const auto *ids_token = reinterpret_cast<const int32_t *>(
++        reinterpret_cast<const char *>(ids) + token * id_token_stride);
++    const int expert = ids_token[route];
++    auto *dst = reinterpret_cast<float *>(output + token * output_token_stride + route * output_route_stride);
+     if (expert < 0) {
+         if (lane == 0) dst[row] = 0;
+         return;
+     }
+     const auto *x = reinterpret_cast<const WeightBlock *>(
+         reinterpret_cast<const char *>(weights) + expert * expert_stride) + row * blocks;
+-    input += (route % input_rows) * blocks;
++    input += (token * input_rows + route % input_rows) * blocks;
+     float accumulator = 0.0f;
+     for (int i = 0; i < blocks; ++i) {
+         int sum = 0;
+@@ -105,11 +113,12 @@
+ static void launch_reference_q8k(const ggml_tensor *weights, const ggml_tensor *input,
+                                  const ggml_tensor *ids, ggml_tensor *dst,
+                                  const block_q8_K *q8, cudaStream_t stream) {
+-    dim3 grid((dst->ne[0] + 15) / 16, ids->ne[0]);
++    dim3 grid((dst->ne[0] + 15) / 16, ids->ne[0], input->ne[2]);
+     project_reference_q8k<<<grid, 128, 0, stream>>>(
+         static_cast<const WeightBlock *>(weights->data), q8,
+         static_cast<const int32_t *>(ids->data), static_cast<char *>(dst->data),
+-        input->ne[0] / QK_K, dst->ne[0], input->ne[1], weights->nb[2], dst->nb[1]);
++        input->ne[0] / QK_K, dst->ne[0], input->ne[1], weights->nb[2],
++        ids->nb[1], dst->nb[1], dst->nb[2]);
+ }
+ 
+ // A marked single-token expert projection reproduces the x86 quantized CPU dot.
+@@ -118,15 +127,17 @@
+     const auto *weights = dst->src[0];
+     const auto *input = dst->src[1];
+     const auto *ids = dst->src[2];
+-    GGML_ASSERT(input->type == GGML_TYPE_F32 && input->ne[2] == 1 && input->ne[3] == 1);
++    GGML_ASSERT(input->type == GGML_TYPE_F32 && input->ne[3] == 1);
+     GGML_ASSERT(input->nb[0] == sizeof(float) && input->ne[0] % QK_K == 0);
+-    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids) && ids->ne[1] == 1);
++    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ids->ne[0] > 0 && ids->ne[1] == input->ne[2] &&
++                ids->ne[2] == 1 && ids->ne[3] == 1);
+     GGML_ASSERT(dst->type == GGML_TYPE_F32 && dst->nb[0] == sizeof(float));
+     const int blocks = input->ne[0] / QK_K;
+-    ggml_cuda_pool_alloc<block_q8_K> q8(ctx.pool(), blocks * input->ne[1]);
++    ggml_cuda_pool_alloc<block_q8_K> q8(ctx.pool(), blocks * input->ne[1] * input->ne[2]);
+     const auto stream = ctx.stream();
+-    quantize_reference_q8k<<<dim3(blocks, input->ne[1]), QK_K, 0, stream>>>(
+-        static_cast<const char *>(input->data), q8.get(), blocks, input->nb[1]);
++    quantize_reference_q8k<<<dim3(blocks, input->ne[1], input->ne[2]), QK_K, 0, stream>>>(
++        static_cast<const char *>(input->data), q8.get(), blocks, input->ne[1],
++        input->nb[1], input->nb[2]);
+     switch (weights->type) {
+         case GGML_TYPE_IQ2_XXS:
+             launch_reference_q8k<block_iq2_xxs>(weights, input, ids, dst, q8.get(), stream);
