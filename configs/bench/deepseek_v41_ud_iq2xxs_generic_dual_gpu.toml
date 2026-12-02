@@ -1,0 +1,123 @@
+# Generic-prompt variant of deepseek_v41_ud_iq2xxs_fullres_dual_gpu.toml (keep the DDR copy on promotion, 1,000 pins, half of the decode misses computed on the CPU lane instead of uploaded): unseen prompts 10-11 tok/s
+# against 3-6 with the survey-matched settings; the survey's own prompt 12.1 against 14.1.
+# DeepSeek V4.1 Flash UD-IQ2_XXS (+ Engram IQ4_NL), single host, RTX 3090 + RTX 5060 Ti. Measured 2026-12-02: 15.5-15.8 tok/s plain decode
+# (958-token prompt, 64 tokens). The model is NOT fully resident: 165 GB of experts against ~105 GB DDR + 28.7 GB VRAM (84-85% max coverage).
+# model_path is a folder holding symlinks to the five UD shards (DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-0000{1..5}-of-00006.gguf) and the Engram
+# file linked as DeepSeek-V4.1-Flash-1017-engram-IQ4_NL.gguf (the vllm-workspace copy ends in .gguf_file). Pin file = exact UD decode survey; the
+# GSQ-RCO survey stays in deepseek_v41_iq2xxs_decode_pins.txt. Run it under scripts/run_capped.sh (MemorySwapMax=0): with zram swap on this host the
+# kernel compresses the expert pool during load and the memory guard stops the run.
+# UD expert residency follow-up using routing frequencies captured from UD requests.
+# Full graph decode enabled with layer-local cache slots and a 64-token greeting request.
+# Host DDR and VRAM budgets are expanded to test whether more resident experts reduce storage misses.
+model_path = "/home/ray/vllm-workspace/ud-model-shards"
+engram_model_path = "/home/ray/vllm-workspace/ud-model-shards/DeepSeek-V4.1-Flash-1017-engram-IQ4_NL.gguf"
+graph_gpu_prefill = true
+graph_cache_moe_graph = true
+graph_cache_moe_decode = true
+graph_cache_moe_async_upload = true
+graph_cache_moe_async_bounce_upload = false
+graph_cache_moe_cpu_cold = true
+graph_cache_moe_cpu_cold_decode = true
+deepseek_v41_decode_moe_strategy = "split"
+deepseek_v41_strategy_test_isolation = false
+graph_full_graph_decode = true
+# Release the host copy of every dense tensor that lives on the GPU (about 4.4 GB for this model); host_ram_gb then counts only what the host still holds.
+free_dense_host_copies = true
+# Pins-only second GPU (2026-12-02, one repeat): startup pins fill the 5060 Ti first (floor 40 per layer fills its region), so the
+# dynamic slots are on the 3090, and decode-miss uploads prefer it (the 5060 Ti is on an x8 link). Bench prompt about +20%, unseen +2-7%.
+deepseek_pin_device = 1
+deepseek_miss_upload_device = 0
+graph_engram_storage_mode = 1
+graph_engram_cache_mb = 128
+log_level = "INFO"
+context_size = 20480
+max_new_tokens = 16384
+temperature = 0.0
+top_p = 1.0
+prompt_cache = false
+drop_pages = false
+direct_io = false
+io_uring = true
+host_ram_gb = 121.0
+host_ram_startup_margin_gib = 4.0
+graph_mem_guard_floor_mb = 4608
+# Separate emergency floor used only by host-pressure watchdog.
+host_pressure_watchdog_floor_mb = 1024
+mem_guard_warn_mb = 16384
+mem_guard_stop_mb = 4608
+mem_guard_poll_ms = 500
+mem_guard_swapout_mib_s = 128.0
+ram_cache_total_experts = 0
+ram_preload_all_experts = true
+require_full_moe_residency = false
+full_moe_vram_dynamic_slots = 160
+full_moe_host_headroom_gb = 5.0
+ram_pinned_budget_gb = 120.0
+freeze_usage_stats = true
+omp_max_threads = 10
+attn_score_threads = 8
+pin_file = "configs/bench/deepseek_v41_ud_iq2xxs_decode_pins.txt"
+prefill_pin_file = ""
+cpu_affinity_layers = []
+cpu_offload_max_experts = 6
+ram_cache_layer_adaptive = false
+moe_ggml_mul_mat_id = false
+pin_strategy = "global_topn"
+pin_global_floor_per_layer = 40
+pin_topk_per_layer = 0
+pin_vram_lru_fraction = 0.0
+pin_ram_fraction = 1.0
+pin_global_tiers = true
+pinned_vram_capacity = 1600
+prefetch_worker_threads = 6
+expert_fetch_threads = 10
+prefetch_attn_pilot = false
+prefetch_pilot_k_adaptive = true
+prefetch_pilot_k_adaptive_threshold = 0.50
+prefetch_pilot_k_adaptive_min_samples = 30
+promote_hit_threshold = 3
+pin_threshold = 8
+active_layer_capacity = 64
+use_active_layer_area = false
+move_on_promotion = false
+expert_gpu_activation = true
+moe_gpu_accum = true
+decode_async_prewarm_max_batch = 3
+decode_async_prewarm_mode = "off"
+active_layer_upload_worker_threads = 2
+ram_vram_promote_top_k = 2
+ram_vram_promote_layer_gate = true
+ram_vram_promote_layer_gate_threshold = 0.65
+ram_vram_promote_layer_gate_min_samples = 30
+ram_vram_promote_layer_gate_top_fraction = 0.3
+speculative_promote_to_active_layer = true
+ram_vram_promote_adaptive = false
+vram_evict_demote_to_ram = false
+
+log_path = "logs/deepseek_v41_ud_iq2xxs_generic.log"
+
+[[gpus]]
+device_id = 0
+name = "NVIDIA GeForce RTX 3090"
+role = "dense+moe"
+vram_gb = 24.0
+dense_gb = 7.9
+kv_cache_gb = 2.0
+# kv_bits = 4 # historical experiment note; runtime currently budgets KV through kv_cache_gb. llama.cpp uses separate K/V cache-type settings; this historical scalar is not wired.
+moe_cache_gb = 15.5
+active_layer_weight = 3
+active_layer_capacity_slots = 48
+
+
+[[gpus]]
+device_id = 1
+name = "NVIDIA GeForce RTX 5060 Ti"
+role = "moe"
+vram_gb = 16.0
+dense_gb = 0.0
+kv_cache_gb = 0.0
+# kv_bits = 4 # historical experiment note; runtime currently budgets KV through kv_cache_gb. llama.cpp uses separate K/V cache-type settings; this historical scalar is not wired.
+moe_cache_gb = 15.29
+active_layer_weight = 1
+active_layer_capacity_slots = 16
+
