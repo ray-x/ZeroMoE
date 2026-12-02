@@ -230,6 +230,7 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
     dsv41_trace::configure(config.deepseek_trace_dir,
                            config.deepseek_trace_layer,
                            config.deepseek_trace_pos);
+    dsv41_trace::open_route_trace(config.deepseek_route_trace_file);
   } catch (const std::exception &e) {
     return std::unexpected(e.what());
   }
@@ -333,6 +334,7 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
   engine.decode_async_prewarm = mode == "sync" || mode == "async";
   engine.decode_async_prewarm_max_batch = config.decode_async_prewarm_max_batch;
   engine.decode_async_prewarm_nonblocking = mode == "async";
+  engine.dsv41_miss_upload_device = config.deepseek_miss_upload_device;
   engine.dsv41_decode_moe_miss_strategy.store(
       config.deepseek_v41_decode_moe_strategy == "cpu" ? 1 :
       config.deepseek_v41_decode_moe_strategy == "split" ? 2 : 0,

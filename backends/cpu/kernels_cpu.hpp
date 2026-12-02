@@ -202,6 +202,12 @@ bool matmul_iq2_xs_ggml_q8k_grouped(
 bool matmul_iq3_xxs_ggml_q8k_grouped(
     float *const *y, const float *x, const uint8_t *const *W_quantized,
     int n_matrices, int S, int I, int O);
+bool matmul_iq2_s_ggml_q8k_grouped(
+    float *const *y, const float *x, const uint8_t *const *W_quantized,
+    int n_matrices, int S, int I, int O);
+bool matmul_iq1_s_ggml_q8k_grouped(
+    float *const *y, const float *x, const uint8_t *const *W_quantized,
+    int n_matrices, int S, int I, int O);
 bool matmul_iq4_nl_ggml_q8_0_grouped_inputs(
     float *const *y, const float *const *x,
     const uint8_t *const *W_quantized, int n_matrices, int S, int I, int O);

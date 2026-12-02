@@ -391,6 +391,7 @@ public:
     // DeepSeek V4.1 DDR-miss mode, reloaded at API request boundaries for
     // strategy A/B tests without rebuilding the model or cache pools.
     std::atomic<int> dsv41_decode_moe_miss_strategy{0};
+    int dsv41_miss_upload_device = -1;  // preferred CUDA device for decode-miss uploads (-1: round robin)
     bool dsv41_strategy_test_isolation = false;
 
     std::unordered_map<std::string, QuantizedTensor> resident_layers;

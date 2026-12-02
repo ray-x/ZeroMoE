@@ -104,7 +104,26 @@ std::expected<void, std::string> EngineRunner::plan_expert_cache() {
       expert_slab_bytes = std::max(expert_slab_bytes, raw_layer_bytes);
     }
     const size_t stride_alignment = engine.expert_cache_stride_alignment();
-    if (expert_slab_bytes > 0 &&
+    const auto largest_layer = std::max_element(expert_layer_slab_bytes.begin(),
+                                                expert_layer_slab_bytes.end());
+    const size_t max_layer_stride = largest_layer == expert_layer_slab_bytes.end()
+                                        ? 0 : *largest_layer;
+    const auto &tuning = zeromoe::graphsettings::active_settings().tun;
+    const bool dsv41_graph_cache =
+        engine.family_ops.family == ModelFamily::DeepSeek_V41 &&
+        (tuning.cache_moe_graph.value || tuning.cache_moe_decode.value);
+    // Compact graph views use each layer's own row stride. Keep one shared
+    // model-wide pool for strategy-isolation runs, which compare miss modes
+    // against a fixed shared reserve.
+    dsv41_layer_local_staging = dsv41_graph_cache &&
+                                !config.deepseek_v41_strategy_test_isolation &&
+                                max_layer_stride > 0;
+    if (dsv41_layer_local_staging) {
+      expert_slab_bytes = max_layer_stride;
+      LOG_INFO("[DSV41-CACHE-GRAPH] layer-local staging: max stride=%zu bytes; "
+               "model-wide row alignment=%zu bytes\n",
+               max_layer_stride, stride_alignment);
+    } else if (expert_slab_bytes > 0 &&
         engine.family_ops.family == ModelFamily::GLM_DSA &&
         !glm_graph_in_use(engine)) {
       // GLM_DSA dispatches one layer/expert at a time. It never exposes
@@ -334,7 +353,8 @@ if (graph_mode && qwen_hybrid_graph_placement && graph_model) {
              "max_slot=%zu bytes, summed_layer_stride=%zu bytes; "
              "shared dynamic slots=%d; graph-owned expert bytes=0\n",
              compact_layers, expert_slab_bytes, compact_bytes,
-             std::max(0, config.full_moe_vram_dynamic_slots));
+             dsv41_layer_local_staging
+                 ? 0 : std::max(0, config.full_moe_vram_dynamic_slots));
   }
   return {};
 }
@@ -617,8 +637,10 @@ std::expected<void, std::string> EngineRunner::setup_vram_expert_cache() {
     // GiB. Convert before comparing or the graph cap silently removes an
     // additional ~7% of the cache beyond its intended workspace reserve.
     const double fallback_config_gb = fallback_gb * kBytesPerGb / 1.0e9;
+    // The cap is the core GPU's free VRAM minus the graph's reserve: it only bounds the core GPU. Another card keeps its
+    // configured size (a 24 GB card next to a 16 GB core was cut to 9.3 GiB by the core's figure).
     for (auto &gc : fallback_config.gpus) {
-      if (gc.moe_cache_gb > fallback_config_gb)
+      if (gc.device_id == gpu.get_core_device() && gc.moe_cache_gb > fallback_config_gb)
         gc.moe_cache_gb = fallback_config_gb;
     }
     if (graph_engine_caps(engine).replaces_active_layer_area) {
@@ -680,7 +702,8 @@ std::expected<void, std::string> EngineRunner::setup_vram_expert_cache() {
         engine.family_ops.family == ModelFamily::DeepSeek_V41 &&
         (graph_tuning.cache_moe_graph.value != 0 ||
          graph_tuning.cache_moe_decode.value != 0);
-    const int compact_shared_dynamic_slots = dsv41_shared_dynamic_pool
+    const int compact_shared_dynamic_slots =
+        dsv41_shared_dynamic_pool && !dsv41_layer_local_staging
         ? std::max(0, config.full_moe_vram_dynamic_slots)
         : 0;
     const int compact_shared_dynamic_gpu_id =

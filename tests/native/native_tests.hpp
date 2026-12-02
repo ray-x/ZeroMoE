@@ -46,6 +46,7 @@ bool test_compute_expert_slab_bytes_max();
 bool test_compact_vram_slot_planner();
 bool test_ram_sync_promotion_capacity();
 bool test_ram_async_source_hold();
+bool test_ram_preload_history_retention();
 bool test_vram_cache_mixed_sizes();
 bool test_upload_async_already_pinned_src();
 bool test_expert_gpu_accum();

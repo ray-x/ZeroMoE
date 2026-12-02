@@ -270,7 +270,9 @@ inline const GGUFTensor *model_tensor(const StreamingEngine &engine,
 inline const QuantizedTensor *resident(const StreamingEngine &engine,
                                        const std::string &name) {
   auto it = engine.resident_layers.find(name);
-  if (it == engine.resident_layers.end() || !it->second.host_ptr)
+  // A tensor uploaded to the GPU whose host copy was released (free_dense_host_copies) is still resident; callers that read
+  // host_ptr check it themselves.
+  if (it == engine.resident_layers.end() || (!it->second.host_ptr && !it->second.device_ptr))
     return nullptr;
   return &it->second;
 }

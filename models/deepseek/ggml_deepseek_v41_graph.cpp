@@ -907,6 +907,8 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       throw std::runtime_error("Unexpected integrated router in DeepSeek cache graph");
   }
   const int trace_pos = site.decode_pos ? *site.decode_pos : 0;
+  if (dsv41_trace::route_trace_on())
+    dsv41_trace::route_trace_write(g.decode_mode, site.layer, trace_pos, g.S, c.topk, scratch->tok_topk_ids.data());
   if (dsv41_trace::enabled(site.layer, trace_pos)) {
     const size_t count = (size_t)g.S * c.topk;
     std::vector<float> ids(count);
@@ -1057,6 +1059,14 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       site.holds.push_back({topo, site.layer, expert, loc->device_ptr});
       held_locations[(size_t)expert] = loc;
     }
+  }
+  if (!load_ids.empty() && dsv41_trace::route_trace_on() && g.decode_mode) {
+    const int note_pos = site.decode_pos ? *site.decode_pos : 0;
+    dsv41_trace::route_trace_note(3, site.layer, note_pos, load_ids.data(), (int)load_ids.size());
+    std::vector<int> ssd;
+    for (int id : load_ids)
+      if (!ram->is_ram_resident(site.layer, id)) ssd.push_back(id);
+    dsv41_trace::route_trace_note(2, site.layer, note_pos, ssd.data(), (int)ssd.size());
   }
   if (!load_ids.empty()) {
     std::vector<MoEExpertBlock *> loaded(load_ids.size(), nullptr);
@@ -1215,7 +1225,10 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
         }
         const size_t bytes = block->gate_proj.meta.size_bytes + block->up_proj.meta.size_bytes +
                              block->down_proj.meta.size_bytes;
-        const int preferred = site.pools[(size_t)(gpu_misses++ % site.pools.size())].device;
+        // Round robin over the pools, unless a decode miss has a preferred upload GPU (deepseek_miss_upload_device): a slower link
+        // (this host's x8 5060 Ti) makes every second upload slower. A full preferred pool still falls back to any GPU below.
+        const int round_robin = site.pools[(size_t)(gpu_misses++ % site.pools.size())].device;
+        const int preferred = g.decode_mode && e.dsv41_miss_upload_device >= 0 ? e.dsv41_miss_upload_device : round_robin;
         if (async_upload && (!loc || !loc->device_ptr)) {
           bool upload_was_already_ready = false;
           {

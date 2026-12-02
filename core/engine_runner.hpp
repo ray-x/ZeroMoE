@@ -93,6 +93,7 @@ private:
 
   // State computed by plan_expert_cache() and consumed by later phases.
   size_t expert_slab_bytes = 0;
+  bool dsv41_layer_local_staging = false;
   int cache_layers = 0;
   std::vector<size_t> expert_layer_slab_bytes;
   bool graph_mode = false;

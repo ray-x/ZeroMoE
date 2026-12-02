@@ -125,6 +125,7 @@ int main(int argc, char **argv) {
     bool slab_bytes_max_ok = test_compute_expert_slab_bytes_max();
     bool compact_vram_planner_ok = test_compact_vram_slot_planner();
     bool ram_async_source_hold_ok = test_ram_async_source_hold();
+    bool ram_preload_history_retention_ok = test_ram_preload_history_retention();
     bool vram_mixed_sizes_ok = test_vram_cache_mixed_sizes();
     bool upload_async_pinned_src_ok = test_upload_async_already_pinned_src();
     bool glm5next_kda_gpu_ok = test_glm5next_kda_gpu();
@@ -259,6 +260,10 @@ int main(int argc, char **argv) {
     }
     if (!ram_async_source_hold_ok) {
         std::cout << "❌ RAM async source hold test FAILED -- see [Test 20c] output above.\n";
+        return 1;
+    }
+    if (!ram_preload_history_retention_ok) {
+        std::cout << "❌ RAM preload history-retention test FAILED -- see its [Test] output above.\n";
         return 1;
     }
     if (!vram_mixed_sizes_ok) {

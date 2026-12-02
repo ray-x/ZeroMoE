@@ -1452,7 +1452,12 @@ public:
         // contiguous resident-layer view when compact mode is active.
         expert_slab_size = expert_compact_layout ? 0 : expert_slab_bytes;
         if (expert_slab_bytes == 0) return;
-        init_bounce_pool(expert_slab_bytes);
+        // Bounce buffers copy bytes and never back a cross-layer graph view.
+        const size_t bounce_bytes = expert_compact_layout
+            ? *std::max_element(expert_layer_slab_bytes.begin(),
+                                expert_layer_slab_bytes.end())
+            : expert_slab_bytes;
+        init_bounce_pool(bounce_bytes);
 
         for (int vi : vault_gpus) {
             auto& dev = devices[vi];

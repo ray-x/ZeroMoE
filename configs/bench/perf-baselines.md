@@ -1138,13 +1138,84 @@ patches incl. 0021. Batch prefill profile: 3,316 tokens 267.6 tok/s (was 207-215
 Decode profile: 959-token prompt, 64 forced tokens, 32.05 tok/s median (was 31.10); long document plain decode (1,536
 forced tokens) 11.8 tok/s (NVMe-bound: DDR holds 101 of 132 GB). Raw logs: `build_mtp_results/2026-11-24-dsv41-single-host/`.
 
-### DeepSeek V4.1 Flash UD-IQ2_XXS target variant (checked 2026-12-01; no accepted performance baseline)
+### DeepSeek V4.1 Flash UD-IQ2_XXS target variant (checked 2026-12-02; no accepted performance baseline)
 
 Keep the measured GSQ-RCO results above as a separate, established baseline. The UD target lives on Cachy at `/home/ray/models/DeepSeek-V4.1-Flash-1017-UD/`, with shards `DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf` through `00005-of-00006.gguf`. Its Engram sidecar is `/home/ray/models/DeepSeek-V4.1-Flash-1017-UD/DeepSeek-V4.1-Flash-1017-engram-IQ4_NL.gguf`.
 
 The five target shards total 165,303,443,003 bytes. The Engram sidecar is 110,595,290,592 bytes, for 275,898,733,595 bytes combined. Host A currently has neither file set. It has 217 GB free on `/home` and 130 GB on `/mnt/usb-ssd`, so the complete UD set does not fit there. No model files were copied.
 
-The current ZeroMoE loader rejects the UD Engram sidecar because its GGUF header lacks `general.architecture=deepseek41-engram`. No UD target tap, acceptance, or decode benchmark is accepted yet. The replay experiment that paired a UD head with GSQ-RCO feature rows was discarded and contributes no UD result.
+Loader support for the architecture-less sidecar and its single `per_layer_token_embd.weight` tensor is implemented in commit `d664fbc6` on `feature/dspark-general-optimization`. The 2026-12-02 Cachy run accepted the actual UD headers and completed a 64-token end-to-end request. The sidecar tensor is `[256, 768022850]` IQ4_NL; target PLE metadata partitions it into 384,006,168 rows for layer 1 and 384,016,682 for layer 14. The full-fit gate passed (`memory_plan=fits`, 63 decode graph runs, zero layered single-token forwards and zero legacy per-expert dispatches).
+
+The first 64-token functional run used a memory-bounded CPU-cold profile (`host_ram_gb=50`, `ram_pinned_budget_gb=35`) and measured 0.32 prefill, 0.33 decode, and 0.29 overall tok/s. It completed the request and passed the full-fit graph gate.
+
+The allocator validation used H2D decode, the same 9-token prompt and 64-token output, and the actual UD target plus Engram sidecar. Its uncommitted source diff is saved in `build_mtp_results/2026-12-02-dsv41-ud-allocator-run-d664fbc6/source-final.patch` (SHA-256 `434b648e5247eab250ae0aaeb2896c620b7525a074b6505dd1fbab1602cd76ba`). Per-layer row-aligned slots use a maximum stride of 13,018,320 bytes. Four pinned bounce buffers are 13.0183 MB each, and at least six evictable slots are kept per routed layer. The model-wide row LCM still computes to 22,076,901,000 bytes, but it no longer sizes UD cache slots or bounce buffers. The run uploaded 61.11 GB to the GPUs, logged zero no-victim errors, generated 64 tokens, and passed the full-fit graph gate. It measured 0.33 prefill, 0.69 decode, and 0.54 overall tok/s with a 14 GB 3090 cache and 9.5 GB 2080 Ti cache.
+
+These are functional allocator runs, not accepted performance baselines. The allocator run also changed H2D strategy and effective GPU cache relative to the CPU-cold run, so the rate difference is directional rather than a matched allocator-only comparison. No matched llama.cpp UD comparison or teacher-forced parity run was done. Do not compare these rates to the established GSQ-RCO results. The replay experiment pairing a UD head with GSQ-RCO feature rows remains discarded and contributes no UD result.
+
+### UD on host A (RTX 3090 + RTX 5060 Ti), plain decode (2026-12-02; `d664fbc6-dirty`, ggml 8baabd53b + the branch's patch series; performance only, not parity-validated)
+
+Same model files, 958-token prompt, 64 tokens, temperature 0, `drop_pages=false`, host 118.6 GB / DDR pin 110 GB, run under `scripts/run_capped.sh`. The comparison to the 6.30 tok/s Cachy run is the same settings on different hardware. Full-graph gate (`check_full_graph_moe_run.py --full-fit --require-full-graph-prefill`) PASS on runs 3 and 4.
+
+| Run | 3090 / second GPU expert pools | VRAM pins | Decode first-to-last | Warm mean | Disk read | H2D |
+|---|---|---|---:|---:|---:|---:|
+| Cachy: 3090 + RTX 2080 Ti (model on a SATA SSD) | 15.5 + 9.75 GB | 2,130 | 6.30 tok/s | 142.5 ms | 74.7 ms/token, 1.95 GB | 20.2 GB |
+| Host A, same settings, 5060 Ti | 15.5 + 9.75 GB | 2,130 | **13.00** | 71.7 ms | 12.5 ms/token, 1.92 GB | 19.7 GB |
+| Host A, 5060 Ti pool 14.0 GB | 15.5 + 14.0 GB | 2,530 | **15.02** | 61.4 ms | 9.6 ms/token, 1.45 GB | 15.0 GB |
+| Host A, 5060 Ti pool 15.29 GB (`configs/bench/deepseek_v41_ud_iq2xxs_fullres_dual_gpu.toml`) | 15.5 + 15.29 GB | 2,650 | **15.79**, repeat 15.51 | 58.2 / 58.9 ms | 8.6 ms/token, 1.28 GB | 13.4 GB |
+
+RAM-tier retention (2026-12-02, same hardware and settings as the last row; `preload_ram_slot` now stamps usage-file experts above unlisted ones, hotter first, so prefill churn evicts unlisted experts first):
+
+| Survey | Decode first-to-last | Warm mean | Disk read | H2D | Host RAM-tier evictions |
+|---|---:|---:|---:|---:|---:|
+| exact decode-only survey of this request, before the change | 15.79 / 15.51 | 58.2 / 58.9 ms | 1.28 GB, 128 misses | 13.4 GB | 2,517 |
+| exact survey, flat retention bonus | **18.18** | 50.0 ms | 0.067 GB, 7 misses | 13.4 GB | 2,072 |
+| exact survey, count-ordered retention (kept) | **18.09** | about 50 ms | 0.067 GB, 7 misses | 13.4 GB | - |
+| 3-prompt UD seed survey (11,438 experts, not this request), count-ordered | **10.04** (flat bonus 9.99) | 94 ms | 1.34 GB | 35.8 GB | 201 |
+
+The exact survey is a decode histogram of the benchmark request itself, so 18.1 is an upper bound. The generic seed gives 10.0 tok/s: its VRAM pins match the request poorly (H2D 2.7x) and its disk misses are experts it does not list. No old-binary run on the seed survey exists on this host, so the retention change cannot be credited with any of the seed result. Full-graph gate PASS on every run above.
+
+Prefill 10.9-12.3 tok/s. Maximum DDR+VRAM coverage 12,575 (84.5%) -> 13,096 of 15,360 experts (85.3%). The 5060 Ti has 1.24 GB free at 15.29 GB.
+
+The recorded 32.05 tok/s of the GSQ-RCO section above is a DSpark (speculative) result, not plain decode; plain single-host GSQ-RCO decode is about 15-20 tok/s. Remeasured plain on this host, same binary and request set as the UD rows (GSQ-RCO shards on the USB drive, loaded once at startup, 0 disk reads in decode/prefill; repo config with 2,539 pins and `h2d`, `free_dense_host_copies`, `host_ram_gb` 121): bench prompt (the survey's own) 20.2 tok/s, unseen btree / math / review 13.3 / 9.0 / 9.4 tok/s, prefill 98 tok/s at 958 tokens. Surveys: GSQ-RCO `configs/bench/deepseek_v41_iq2xxs_decode_pins.txt` (4,960 rows, unchanged); UD `configs/bench/deepseek_v41_ud_iq2xxs_decode_pins.txt` (3,901 rows, decode-only histogram of this request; do not use the prefill histogram as `prefill_pin_file`). Analysis: `docs/experiments/dsv41-ud-single-host-decode-2026-12-02.md`.
+
+Unseen prompts (2026-12-02, host A, same binary; survey = the benchmark request's, so every request below except the first is a prompt the survey has not seen; temperature 0, natural stop, context 20,480; one session per row, requests in order, decode first-to-last):
+
+| Settings | bench (128 tok) | btree (256) | math (256) | review (256) | disk read per request (btree / math / review) | uploads to GPU (btree / math / review) |
+|---|---:|---:|---:|---:|---|---|
+| `move_on_promotion = true`, `vram_evict_demote_to_ram = false`, 2,650 pins (the config above) | 12.9 | 5.8 | 3.0 | 3.3 tok/s | 68 / 203 / 187 GB | 201 / 261 / 237 GB |
+| `move_on_promotion = false`, `vram_evict_demote_to_ram = true`, 2,650 pins | 14.1 | 8.4 | 7.1 | 6.7 | 5.5 / 5.1 / 9.9 GB | 200 / 267 / 276 GB |
+| same, `pinned_vram_capacity = 1500` | 13.5 | 10.9 | 10.5 | 10.0 | 9.7 / 13.4 / 17.5 GB | 125 / 139 / 145 GB |
+| same, `pinned_vram_capacity = 1000` | 12.1 | **11.0** | **11.3** | **10.1** | 12.5 / 15.3 / 21.0 GB | 116 / 116 / 127 GB |
+
+Flag separation and pin count (same session shape, 1,000 pins unless stated, decode tok/s bench / btree / math / review; SSD GB per request for btree / math / review):
+
+| Settings | tok/s | SSD GB |
+|---|---|---|
+| `move_on_promotion = false` only | 12.3 / 11.0 / 10.9 / 10.05 | 12.5 / 16.9 / 22.6 |
+| `vram_evict_demote_to_ram = true` only | 11.8 / 9.7 / 7.6 / 5.8 | 23.7 / 45.8 / 68.1 |
+| both, 750 pins | 11.5 / 10.9 / 11.1 / 9.7 | 15.1 / 16.9 / 22.1 |
+| both, 500 pins | 11.2 / 11.1 / 11.3 / 10.1 | 14.6 / 17.6 / 21.7 |
+
+`move_on_promotion = false` carries the gain; demotion alone is not enough and adds nothing on top of it. Speed is flat from 500 to 1,500 pins (single sessions; differences under about 0.5 tok/s are inside run-to-run noise).
+
+CPU lane for decode misses (`deepseek_v41_decode_moe_strategy`, 1,000 pins, copy kept; tok/s bench / btree / math / review; back-to-back runs on one binary with grouped IQ2_S / IQ1_S CPU kernels added):
+
+| Strategy | tok/s | warm ms/token |
+|---|---|---|
+| `h2d` | 12.3 / 11.1 / 11.0 / 10.1 | 77 / 88 / 88 / 97 |
+| `split` (every other miss on the CPU) | **13.1 / 11.9 / 12.0 / 10.4** (final cleaned build, repeat: 13.1 / 11.6 / 11.8 / 11.1) | 72 / 81 / 81 / 94 |
+| `cpu` | 11.8 / 10.5 / 11.0 / 8.7 | 80 / 92 / 88 / 112 |
+
+The CPU lane costs about 1.25 ms per call (1.2 experts: gate+up 0.79 ms, down 0.44 ms), compute-bound on the table-lookup IQ dots. `configs/bench/deepseek_v41_ud_iq2xxs_generic_dual_gpu.toml` now uses `split`.
+Best unseen-prompt settings so far: 12-13 tok/s on the survey-matched prompt, 10.4-12 on unseen ones (was 3-6 before the 2026-12-02 work). GSQ-RCO plain, same host and requests: 20.2 tok/s on the survey-matched prompt and 9-13 on unseen ones with its own untuned settings (the 32 tok/s on record is a DSpark figure).
+
+A 1,419-token natural-length decode under the first row's settings ran at 2.44 tok/s and read 1,329 GB from the SSD (about 88 experts per token), with no improvement over the decode. Full-graph gate PASS on every row. Free-running text differs between any two runs, including identical settings, so rates and traffic are the comparison here, not output text. Each row is one session; the two flags were changed together, so their separate effects are not measured. `configs/bench/deepseek_v41_ud_iq2xxs_generic_dual_gpu.toml` has the 1,000-pin variant.
+
+### UD residency follow-up (2026-12-02; exploratory, no accepted UD baseline)
+
+On Cachy (RTX 3090 + RTX 2080 Ti), the historical 958-token prompt / 64-token output measured 2.34 tok/s first-to-last decode with the old three-prompt UD seed, then 4.49 tok/s with the exact request's decode-only UD route histogram, and 6.30 tok/s with fit-safe 15.5 + 9.75 GB VRAM pools (2,130 pinned experts). The best run read 1.951 GB from storage and uploaded 20.187 GB to the GPUs during decode. It passed `check_full_graph_moe_run.py --full-fit --require-full-graph-prefill`.
+
+This is warm-file-cache evidence (`drop_pages=false`), not a direct GSQ-RCO comparison. The full-GPU HC prefetch experiment did not execute the new pilot: `graph_decode_gpu_hc` remained on, with zero pilot candidates/VRAM prefetch requests. The route/cache work improved decode substantially, but 6.30 tok/s remains below the ~30 tok/s target. Full run details and next steps: `build_mtp_results/2026-12-02-dsv41-ud-expert-residency/HANDOFF.md`. Keep this out of the accepted baseline until matched llama.cpp performance and parity checks exist.
 
 ## DeepSeek V4.1 Flash two-host cluster (2026-11-24, 192a5d3 / 22b870a) -- CURRENT BEST PREFILL AND PLAIN LONG DECODE (performance only; not parity-validated)
 Host A RTX 3090 + RTX 5060 Ti (layers 0-19), host B RTX 3090 + RTX 2080 Ti (layers 20-39), 10 GbE; DeepSeek-V4.1-Flash-1017-

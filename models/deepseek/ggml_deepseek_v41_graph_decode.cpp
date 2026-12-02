@@ -69,6 +69,22 @@ struct DecodeGraph : FullGraph {
   std::array<double, kDecodeTimerCount> first_node_ms{};
   std::vector<std::array<double, 3>> layer_attention_ms;
   std::vector<std::array<double, 3>> layer_moe_ms;
+  struct PendingPrefetchSource {
+    MoEExpertBlock *block = nullptr;
+    cudaEvent_t upload_event = nullptr;
+    int gpu_id = -1;
+  };
+  // RAM source slots remain pinned until their speculative H2D event completes.
+  // The target layer has a per-layer dynamic VRAM reserve, so its real route can
+  // consume the prefetched slot or evict it after the copy finishes.
+  std::vector<PendingPrefetchSource> pending_prefetch_sources;
+  uint64_t prefetch_candidates = 0;
+  uint64_t prefetch_disk_hints = 0;
+  uint64_t prefetch_ram_only = 0;
+  uint64_t prefetch_vram_requests = 0;
+  uint64_t prefetch_vram_bytes = 0;
+  uint64_t prefetch_vram_ready = 0;
+  uint64_t prefetch_vram_failures = 0;
   // DSpark feature taps: HC-mean of the residual stream entering each draft target layer.
   struct DsparkTap { int layer; ggml_tensor *value; };
   std::vector<DsparkTap> dspark_taps;
@@ -154,6 +170,46 @@ RAMSafetyManager *runtime_ram = nullptr;
 zeromoe::graph::CacheBackedMoeRuntime runtime_moe;
 LockFreePrefetcher *runtime_prefetch = nullptr;
 LayerScratch *runtime_scratch = nullptr;
+
+void release_decode_prefetch_sources(DecodeGraph &g) {
+  if (g.pending_prefetch_sources.empty()) return;
+  if (!g.ram)
+    throw std::runtime_error("DeepSeek decode prefetch lost its RAM manager");
+  int original_device = -1;
+  const bool restore_device = cudaGetDevice(&original_device) == cudaSuccess;
+  bool drain_failed = false;
+  for (auto &pending : g.pending_prefetch_sources) {
+    if (!pending.block) continue;
+    cudaError_t status = cudaSuccess;
+    if (pending.upload_event) {
+      if (pending.gpu_id >= 0 &&
+          cudaSetDevice(pending.gpu_id) != cudaSuccess) {
+        status = cudaGetLastError();
+      } else {
+        status = cudaEventQuery(pending.upload_event);
+        if (status == cudaErrorNotReady)
+          status = cudaEventSynchronize(pending.upload_event);
+      }
+      if (status != cudaSuccess) {
+        cudaGetLastError();
+        if (pending.gpu_id >= 0) cudaSetDevice(pending.gpu_id);
+        status = cudaDeviceSynchronize();
+      }
+    }
+    if (status != cudaSuccess) {
+      LOG_ERROR("[DSV41-DECODE-PREFETCH] could not drain H2D event on GPU %d; retaining its RAM source pin\n",
+                pending.gpu_id);
+      drain_failed = true;
+      continue;
+    }
+    g.ram->ram_unpin(*pending.block);
+    pending.block = nullptr;
+  }
+  if (restore_device) cudaSetDevice(original_device);
+  if (drain_failed)
+    throw std::runtime_error("DeepSeek decode speculative H2D did not complete safely");
+  g.pending_prefetch_sources.clear();
+}
 
 bool v41_grouped_outproj_gpu_enabled() {
   static const bool enabled = [] {
@@ -247,20 +303,23 @@ void hc_pre_node(ggml_tensor *dst, int ith, int, void *ud) {
 // cache-miss hints into the existing prefetcher; it never allocates expert
 // storage or copies weights into the graph.
 void prefetch_next_layer(DecodeGraph &g, int layer, const float *hidden) {
-  if (!hidden || !g.ram || !g.prefetch || !g.scratch ||
-      layer + 1 >= g.n_layers)
-    return;
+  if (!hidden || !g.ram || !g.prefetch || !g.scratch) return;
   auto &e = *g.engine;
   const auto &c = e.model_file.architecture_config;
-  const int target = layer + 1;
+  // The pilot looks one layer ahead. Depth 2-3 and separate VRAM/SSD-hint widths were measured on 2026-12-02 and lose to no pilot
+  // (docs/experiments/dsv41-ud-single-host-decode-2026-12-02.md), so the shape is fixed.
+  constexpr int depth = 1;
+  const int target = layer + depth;
+  if (target >= g.n_layers) return;
   int k = std::min(pilot_k_for_layer(target), c.topk);
   k = std::min(adaptive_pilot_k_for_layer(target, k), 8);
+  const int vram_k = k, n_rank = k;
   auto &scratch = *g.scratch;
   scratch.pilot_pred_count = 0;
   scratch.pilot_pred_layer = -1;
   scratch.pilot_pred_was_hint.fill(false);
   scratch.pilot_pred_was_ram_only.fill(false);
-  if (k <= 0 || scratch.pilot_nrm.size() < (size_t)g.D ||
+  if (n_rank <= 0 || scratch.pilot_nrm.size() < (size_t)g.D ||
       scratch.pilot_logits.size() < (size_t)c.n_experts)
     return;
 
@@ -285,24 +344,109 @@ void prefetch_next_layer(DecodeGraph &g, int layer, const float *hidden) {
       scratch.pilot_logits[(size_t)expert] += b[expert];
   }
 
-  scratch.pilot_pred_count = k;
+  if (dsv41_trace::route_trace_on() && depth == 1) {
+    // Study only: the same hidden state through the routers of layers l+1..l+3 (phases 4, 5, 6): top-16 ranked ids for recall by lead time.
+    for (int d = 1; d <= 3; ++d) {
+      const int tl = layer + d;
+      if (tl >= g.n_layers) break;
+      std::vector<float> lg((size_t)c.n_experts);
+      if (d == 1) {
+        lg.assign(scratch.pilot_logits.begin(), scratch.pilot_logits.begin() + c.n_experts);
+      } else {
+        const std::string tp = "blk." + std::to_string(tl) + ".";
+        const auto tnorm = e.resident_layers.find(tp + "ffn_norm.weight");
+        const auto trouter = e.resident_layers.find(tp + "ffn_gate_inp.weight");
+        if (tnorm == e.resident_layers.end() || trouter == e.resident_layers.end() ||
+            !tnorm->second.host_ptr || !trouter->second.host_ptr) continue;
+        std::vector<float> nrm((size_t)g.D);
+        rmsnorm_row(nrm.data(), hidden, reinterpret_cast<const float *>(tnorm->second.host_ptr), g.D, c.eps);
+        dense_proj(e, tp + "ffn_gate_inp.weight", nrm.data(), lg.data(), 1, g.D, c.n_experts);
+        apply_gating_activation(c.gating_func, lg.data(), c.n_experts);
+        const auto tb = e.resident_layers.find(tp + "exp_probs_b.bias");
+        if (tb != e.resident_layers.end() && tb->second.host_ptr && tb->second.meta.type == GGUFType::F32) {
+          const auto *bb = reinterpret_cast<const float *>(tb->second.host_ptr);
+          for (int ex = 0; ex < c.n_experts; ++ex) lg[(size_t)ex] += bb[ex];
+        }
+      }
+      int top[16];
+      for (int r = 0; r < 16; ++r) {
+        int best = 0;
+        for (int ex = 1; ex < c.n_experts; ++ex) if (lg[(size_t)ex] > lg[(size_t)best]) best = ex;
+        lg[(size_t)best] = -2e30f;
+        top[r] = best;
+      }
+      dsv41_trace::route_trace_note((uint8_t)(3 + d), tl, g.pos, top, 16);
+    }
+  }
+  scratch.pilot_pred_count = std::min(n_rank, 8);
   scratch.pilot_pred_layer = target;
-  for (int rank = 0; rank < k; ++rank) {
+  const bool vram_prefetch_enabled = g.ram->vram_cache &&
+      zeromoe::graphsettings::active_settings().tun.cache_moe_async_upload.value != 0 &&
+      e.dsv41_decode_moe_miss_strategy.load(std::memory_order_relaxed) == 0;
+  for (int rank = 0; rank < n_rank; ++rank) {
     int best = 0;
     for (int expert = 1; expert < c.n_experts; ++expert)
       if (scratch.pilot_logits[(size_t)expert] >
           scratch.pilot_logits[(size_t)best])
         best = expert;
     scratch.pilot_logits[(size_t)best] = -2e30f;
-    scratch.pilot_pred_ids[(size_t)rank] = best;
+    if (rank < 8) scratch.pilot_pred_ids[(size_t)rank] = best;
+    ++g.prefetch_candidates;
     const bool in_ram = g.ram->is_ram_resident(target, best);
     const bool in_vram = g.ram->vram_cache &&
         (g.ram->vram_cache->main_layer_has(target, best) ||
          g.ram->vram_cache->active_layer_has(target, best));
-    scratch.pilot_pred_was_ram_only[(size_t)rank] = in_ram && !in_vram;
-    scratch.pilot_pred_was_hint[(size_t)rank] = !in_ram && !in_vram;
-    if (!in_ram && !in_vram)
+    if (rank < 8) {
+      scratch.pilot_pred_was_ram_only[(size_t)rank] = in_ram && !in_vram;
+      scratch.pilot_pred_was_hint[(size_t)rank] = !in_ram && !in_vram;
+    }
+    if (!in_ram && !in_vram) {
+      ++g.prefetch_disk_hints;
       g.prefetch->push_hint(target, best);
+      continue;
+    }
+    if (rank >= vram_k || !in_ram || in_vram || !vram_prefetch_enabled) continue;
+
+    // Stage a predicted DDR-resident expert to the target layer's dynamic VRAM
+    // slots on the copy stream while earlier layers are running. Pin the DDR
+    // source until the upload event completes; the target cache node takes
+    // its normal compute hold only if the prediction is actually routed.
+    ++g.prefetch_ram_only;
+    MoEExpertBlock *block = g.ram->get_expert(e, target, best, true);
+    if (!block || !block->slab_buffer) {
+      if (block) g.ram->ram_unpin(*block);
+      ++g.prefetch_vram_failures;
+      continue;
+    }
+    const size_t bytes = block->gate_proj.meta.size_bytes +
+                         block->up_proj.meta.size_bytes +
+                         block->down_proj.meta.size_bytes;
+    auto *topo = g.ram->vram_cache;
+    ExpertLocation *loc = nullptr;
+    {
+      std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
+      loc = topo->upload_expert_async(target, best, block->slab_buffer,
+                                      bytes, -1, block->slab_pinned, false);
+    }
+    if (!loc || !loc->device_ptr) {
+      g.ram->ram_unpin(*block);
+      ++g.prefetch_vram_failures;
+      continue;
+    }
+    if (loc->upload_ready) {
+      g.ram->ram_unpin(*block);
+      ++g.prefetch_vram_ready;
+      continue;
+    }
+    if (!loc->upload_event || loc->gpu_id < 0) {
+      g.ram->ram_unpin(*block);
+      ++g.prefetch_vram_failures;
+      continue;
+    }
+    g.pending_prefetch_sources.push_back(
+        {block, loc->upload_event, loc->gpu_id});
+    ++g.prefetch_vram_requests;
+    g.prefetch_vram_bytes += bytes;
   }
 }
 
@@ -2006,6 +2150,8 @@ bool deepseek_v41_full_graph_decode_run(StreamingEngine &e, float *hidden,
       e.hc_pending_pre_mix.size() != static_cast<size_t>(g.HC)) return false;
   g.pos = pos; g.token = *ids;
   g.ram = runtime_ram; g.prefetch = runtime_prefetch; g.scratch = runtime_scratch;
+  if (g.pending_prefetch_sources.capacity() < (size_t)g.n_layers * 8)
+    g.pending_prefetch_sources.reserve((size_t)g.n_layers * 8);
   if (g.runs == 0) g.perf_at_first_run = perf().snapshot();
   const auto node_ms_before = g.node_ms_total;
   std::memcpy(g.input->data, e.hc_stream_data(), g.D * g.HC * sizeof(float));
@@ -2017,6 +2163,7 @@ bool deepseek_v41_full_graph_decode_run(StreamingEngine &e, float *hidden,
   if (status == GGML_STATUS_SUCCESS) raw_swa_after_compute(g, pos);
   if (g.cache_moe_graph)
     v41_cache_moe_sites_release_holds();
+  release_decode_prefetch_sources(g);
   v41_repin_after_pass();
   if (status != GGML_STATUS_SUCCESS) {
     // Host cache nodes may already have published this token. Replaying a
@@ -2126,6 +2273,8 @@ bool deepseek_v41_decode_range_run(StreamingEngine &e, int lo, int hi, int pos, 
   const bool last = g.layer_hi == g.n_layers;
   g.pos = pos; g.token = *ids;
   g.ram = runtime_ram; g.prefetch = runtime_prefetch; g.scratch = runtime_scratch;
+  if (g.pending_prefetch_sources.capacity() < (size_t)g.n_layers * 8)
+    g.pending_prefetch_sources.reserve((size_t)g.n_layers * 8);
   const auto node_ms_before = g.node_ms_total;
   std::memcpy(g.input->data, io.streams_in, (size_t)g.D * g.HC * sizeof(float));
   std::memcpy(g.hc_carry_in->data, io.carry_in, (size_t)g.HC * sizeof(float));
@@ -2134,6 +2283,7 @@ bool deepseek_v41_decode_range_run(StreamingEngine &e, int lo, int hi, int pos, 
   const auto status = ggml_backend_sched_graph_compute(g.sched, g.graph);
   if (status == GGML_STATUS_SUCCESS) raw_swa_after_compute(g, pos);
   if (g.cache_moe_graph) v41_cache_moe_sites_release_holds();
+  release_decode_prefetch_sources(g);
   v41_repin_after_pass();
   if (status != GGML_STATUS_SUCCESS)
     throw std::runtime_error("DeepSeek-V4.1 decode range graph compute failed");
@@ -2317,6 +2467,19 @@ bool deepseek_v41_split_decode_run(StreamingEngine &e, int split_layer, float *h
 }
 
 void deepseek_v41_full_graph_decode_shutdown() {
+  if (decode) {
+    try { release_decode_prefetch_sources(*decode); }
+    catch (const std::exception &e) {
+      LOG_ERROR("[DSV41-DECODE-PREFETCH] shutdown cleanup failed: %s\n", e.what());
+    }
+  }
+  for (auto &range : range_graphs) {
+    if (!range) continue;
+    try { release_decode_prefetch_sources(*range); }
+    catch (const std::exception &e) {
+      LOG_ERROR("[DSV41-DECODE-PREFETCH] range shutdown cleanup failed: %s\n", e.what());
+    }
+  }
   v41_cache_moe_sites_reset();
   for (const auto &range : range_graphs) {
     if (!range || range->runs == 0) continue;
@@ -2334,6 +2497,17 @@ void deepseek_v41_full_graph_decode_shutdown() {
              range->warm_node_ms_total[4] / warm_n,
              range->warm_node_ms_total[5] / warm_n);
   }
+  if (decode && decode->runs > 0)
+    LOG_INFO("[DSV41-DECODE-VRAM-PREFETCH] predicted=%llu disk_hints=%llu "
+             "ram_only=%llu upload_requests=%llu request_bytes=%.3f GB "
+             "already_ready=%llu failed=%llu\n",
+             static_cast<unsigned long long>(decode->prefetch_candidates),
+             static_cast<unsigned long long>(decode->prefetch_disk_hints),
+             static_cast<unsigned long long>(decode->prefetch_ram_only),
+             static_cast<unsigned long long>(decode->prefetch_vram_requests),
+             decode->prefetch_vram_bytes / 1.0e9,
+             static_cast<unsigned long long>(decode->prefetch_vram_ready),
+             static_cast<unsigned long long>(decode->prefetch_vram_failures));
   if (decode && decode->runs > 0)
     LOG_INFO("[GGML-DSV41-DECODE] summary runs=%llu first=%.3f ms "
              "warm_mean=%.3f ms (%llu runs); graph-owned MoE bytes=0\n",

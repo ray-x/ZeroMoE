@@ -114,8 +114,26 @@ bool expert_ffn_cpu_grouped_ddr(
     case GGUFType::IQ3_XXS:
       return matmul_iq3_xxs_ggml_q8k_grouped(dst, input, w, n, 1, D,
                                               moe_inter);
+    case GGUFType::IQ2_S:
+      return matmul_iq2_s_ggml_q8k_grouped(dst, input, w, n, 1, D,
+                                            moe_inter);
+    case GGUFType::IQ1_S:
+      return matmul_iq1_s_ggml_q8k_grouped(dst, input, w, n, 1, D,
+                                            moe_inter);
     default:
       return false;
+    }
+  };
+  // One down projection (this expert's own activation row) through the same multi-threaded ggml dots; false = type not covered.
+  const auto grouped_down_one = [&](GGUFType type, const uint8_t *w, const float *x, float *dst) {
+    const uint8_t *const ws[1] = {w};
+    float *const ys[1] = {dst};
+    switch (type) {
+    case GGUFType::IQ2_XXS: return matmul_iq2_xxs_ggml_q8k_grouped(ys, x, ws, 1, 1, moe_inter, D);
+    case GGUFType::IQ2_XS:  return matmul_iq2_xs_ggml_q8k_grouped(ys, x, ws, 1, 1, moe_inter, D);
+    case GGUFType::IQ3_XXS: return matmul_iq3_xxs_ggml_q8k_grouped(ys, x, ws, 1, 1, moe_inter, D);
+    case GGUFType::IQ2_S:   return matmul_iq2_s_ggml_q8k_grouped(ys, x, ws, 1, 1, moe_inter, D);
+    default: return false;
     }
   };
   const bool iq1m_gate_up_pair = gate_type == GGUFType::IQ1_M &&
@@ -145,6 +163,9 @@ bool expert_ffn_cpu_grouped_ddr(
         moe_inter, D);
   if (!grouped_down) {
     for (int i = 0; i < n; ++i) {
+      if (grouped_down_one(down_type, down_weights[(size_t)i],
+                           down_inputs[(size_t)i], down[(size_t)i]))
+        continue;
       if (!cpu_quant_matmul(down_type, down_weights[(size_t)i],
                             down_inputs[(size_t)i], down[(size_t)i],
                             1, moe_inter, D))

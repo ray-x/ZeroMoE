@@ -217,6 +217,31 @@ std::vector<StreamingEngine::UsageEntry> EngineRunner::sanitize_usage_entries(
 }
 
 std::expected<void, std::string> EngineRunner::preload_experts() {
+  std::unordered_map<int, int> compact_layer_capacity;
+  if (gpu.topology.expert_compact_layout) {
+    for (const auto &slot : gpu.topology.expert_vram_cache)
+      if (slot.pool_layer >= 0)
+        ++compact_layer_capacity[slot.pool_layer];
+  }
+  if (dsv41_layer_local_staging) {
+    const int active_layers = std::count_if(
+        expert_layer_slab_bytes.begin(), expert_layer_slab_bytes.end(),
+        [](size_t stride) { return stride != 0; });
+    const int requested = config.full_moe_vram_dynamic_slots;
+    const int reserve = std::max(engine.model_file.architecture_config.topk,
+        requested / active_layers + (requested % active_layers != 0));
+    for (size_t layer = 0; layer < expert_layer_slab_bytes.size(); ++layer) {
+      if (expert_layer_slab_bytes[layer] == 0) continue;
+      int &capacity = compact_layer_capacity[(int)layer];
+      if (capacity < reserve)
+        return std::unexpected("DeepSeek layer " + std::to_string(layer) +
+            " cannot reserve " + std::to_string(reserve) +
+            " GPU staging slots in its compact cache region");
+      capacity -= reserve;
+    }
+    LOG_INFO("[DSV41-CACHE-GRAPH] reserving at least %d evictable slots "
+             "per routed layer\n", reserve);
+  }
   int strict_pin_failures = 0;
   int tier1_pin_fail = 0, tier2_pin_fail = 0;
   std::vector<StreamingEngine::UsageEntry> strategy_test_manifest;
@@ -956,13 +981,6 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
       // without knowing that compact VRAM has independent per-layer
       // regions, so a hot layer could consume more than its region and
       // lose the excess as a no-victim upload rejection.
-      std::unordered_map<int, int> compact_layer_capacity;
-      if (ram_mgr.vram_cache->expert_compact_layout) {
-        for (const auto &loc : ram_mgr.vram_cache->expert_vram_cache) {
-          if (loc.pool_layer >= 0)
-            ++compact_layer_capacity[loc.pool_layer];
-        }
-      }
 
       // Graph paths that own separate expert storage deliberately avoid a
       // second VRAM expert pool. GLM is the exception: its reusable graph
@@ -1843,9 +1861,14 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
                 engine.release_slab(s);
                 continue;
               }
+              // deepseek_pin_device: pins fill that GPU's slots first (so its card can hold pins only), then any GPU.
+              const bool pin_first = config.deepseek_pin_device >= 0 && target_gpu < 0;
               ExpertLocation* loc = gpu.topology.upload_expert(
                   v[i + j].layer, v[i + j].expert, s.slab_buffer,
-                  s.slab_capacity, target_gpu, true);
+                  s.slab_capacity, pin_first ? config.deepseek_pin_device : target_gpu, true);
+              if (!loc && pin_first)
+                loc = gpu.topology.upload_expert(v[i + j].layer, v[i + j].expert,
+                                                 s.slab_buffer, s.slab_capacity, -1, true);
               if (loc && gpu.topology.pin_expert(v[i + j].layer, v[i + j].expert)) {
                 gpu.topology.mark_startup_preloaded(v[i + j].layer, v[i + j].expert);
                 ++pinned;
@@ -2064,7 +2087,8 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
               // (indistinguishable from "really not resident"),
               // see that function's own comment.
               ram_mgr.preload_ram_slot(engine, v[i].layer, v[i].expert,
-                                       (size_t)slot_idx);
+                                       (size_t)slot_idx,
+                                       static_cast<uint64_t>(v[i].count));
             }
           }
           off += chunk_n;

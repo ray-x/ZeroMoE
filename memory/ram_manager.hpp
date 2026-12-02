@@ -917,8 +917,9 @@ public:
       ram_gb = 8.0;
 
     double resident_bytes = 0;
+    // Only host copies that still exist count: free_dense_host_copies releases the copy of every uploaded dense tensor.
     for (const auto &[name, tensor] : engine.resident_layers)
-      resident_bytes += tensor.meta.size_bytes;
+      if (tensor.host_ptr) resident_bytes += tensor.meta.size_bytes;
 
     // Per-expert slab size, accounting for each projection's own quant
     // type (e.g. GLM-5.2 UD: gate/up=Q2_K, down=Q3_K -- NOT uniform).
@@ -3070,12 +3071,28 @@ public:
   // is called), no Loading transition needed.
   // The historical usage-file count selects which experts to preload;
   // each new slot starts with no in-session re-hits.
+  // An expert the usage file lists (history_count > 0) starts above every
+  // preloaded expert it does not list, whatever the load order. Preload walks
+  // each layer hottest first, so with plain ++global_clock the hottest decode
+  // experts were the oldest and LRU evicted them first when a long prefill
+  // pulled in its own experts (DeepSeek V4.1 UD, 2026-12-02: 2,517 evictions
+  // in prefill, then decode read the survey's experts back from the SSD).
+  // The bonus is lost as soon as the expert is used (its clock is then
+  // ++global_clock like any other), so only untouched survey experts are shielded.
+  // Listed experts are also ordered by their usage count (hotter = evicted later), recency only breaks ties:
+  // the count step (2^24) is larger than any clock value a session reaches.
+  static constexpr uint64_t kHistoryRetentionClock = uint64_t{1} << 40;
+  static constexpr uint64_t kHistoryCountStep = uint64_t{1} << 24;
+  static uint64_t preload_clock_bonus(uint64_t history_count) {
+    if (history_count == 0) return 0;
+    return kHistoryRetentionClock + std::min<uint64_t>(history_count, uint64_t{1} << 20) * kHistoryCountStep;
+  }
   void preload_ram_slot(StreamingEngine &engine, int layer, int expert_id,
-                        size_t slot_idx) {
+                        size_t slot_idx, uint64_t history_count = 0) {
     RAM_TIMED_LOCK(lock);
     auto &layer_slots = engine.layers_experts[layer];
     MoEExpertBlock &slot = layer_slots[slot_idx];
-    slot.last_used_clock = ++global_clock;
+    slot.last_used_clock = ++global_clock + preload_clock_bonus(history_count);
     slot.hit_count = 0;
     slot.ram_loading = false;
     ram_expert_index[swap_key(layer, expert_id)] = slot_idx;

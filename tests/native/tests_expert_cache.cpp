@@ -402,6 +402,35 @@ bool test_ram_sync_promotion_capacity() {
     return ok;
 }
 
+bool test_ram_preload_history_retention() {
+    std::cout << "[Test] RAM preload: usage-file experts outrank unlisted ones for eviction...\n";
+    StreamingEngine engine;
+    engine.layers_experts.resize(1);
+    engine.layers_experts[0].resize(3);
+    RAMSafetyManager ram;
+    ram.slots_per_layer = 3;
+    // Load order: the hot listed expert first (as preload does), then two unlisted ones.
+    ram.preload_ram_slot(engine, 0, 1, 0, /*history_count=*/50);
+    ram.preload_ram_slot(engine, 0, 2, 1, 0);
+    ram.preload_ram_slot(engine, 0, 3, 2, 0);
+    const auto listed = RAMSafetyManager::eviction_score(engine.layers_experts[0][0]);
+    const auto unlisted_a = RAMSafetyManager::eviction_score(engine.layers_experts[0][1]);
+    const auto unlisted_b = RAMSafetyManager::eviction_score(engine.layers_experts[0][2]);
+    // A prefill-loaded expert is stamped ++global_clock: it must also rank below the listed one.
+    const uint64_t fresh = ++ram.global_clock;
+    bool ok = listed > unlisted_a && listed > unlisted_b && listed > fresh && unlisted_a < unlisted_b;
+    // Among listed experts the hotter one ranks higher, whichever loaded first.
+    engine.layers_experts[0].resize(5);
+    ram.slots_per_layer = 5;
+    ram.preload_ram_slot(engine, 0, 4, 3, /*history_count=*/90);
+    ram.preload_ram_slot(engine, 0, 5, 4, /*history_count=*/3);
+    ok = ok && RAMSafetyManager::eviction_score(engine.layers_experts[0][3]) >
+                   RAMSafetyManager::eviction_score(engine.layers_experts[0][4]) &&
+         RAMSafetyManager::eviction_score(engine.layers_experts[0][4]) > unlisted_b;
+    std::cout << "  -> " << (ok ? "PASSED" : "FAILED") << "\n";
+    return ok;
+}
+
 bool test_ram_async_source_hold() {
     std::cout << "[Test 20c] RAM ready lookup holds an async source slab...\n";
 
