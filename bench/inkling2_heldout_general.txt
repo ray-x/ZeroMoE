@@ -1,0 +1,7 @@
+# Held-out general-knowledge prompts for the Inkling 2 MLX usage survey.
+# None of these appear in bench/mimo_survey_prompts.txt.
+What is the capital of France?
+Who wrote Hamlet, and when was it first performed?
+What causes earthquakes, and how are they measured?
+Explain the difference between DNA and RNA.
+Summarize the plot of The Great Gatsby in three sentences.

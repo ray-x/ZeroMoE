@@ -194,6 +194,27 @@ Held-out prompt (France, not in either survey), 32 decoded tokens:
 The broader 20-prompt survey (`inkling2_usage_20p.txt`, 2,927 rows) generalizes
 better to a held-out general-knowledge prompt than the 5-prompt set.
 
+Held-out general-knowledge set (`bench/inkling2_heldout_general.txt`, five
+prompts not in either survey), 51 prompt + 40 decoded tokens:
+
+| Residency (20-prompt survey unless noted) | Misses | Evictions | Decode |
+|---|---:|---:|---:|
+| cold, no usage file | 2,629 | 689 | 1.37 tok/s |
+| Tier-2 prewarm 30%, no pins | 2,095 | 731 | 1.81 tok/s |
+| 512 pins | 2,145 | 717 | 1.76 tok/s |
+| 1,024 pins, 5-prompt survey | 1,897 | 981 | 2.75 tok/s |
+| **1,024 pins, 20-prompt survey** | **1,764** | 848 | **3.03 tok/s** |
+
+The 20-prompt survey with 1,024 pins cuts misses by 33% versus cold and 16%
+versus Tier-2-only. A 512-pin budget is worse than Tier-2-only on this held-out
+set: the pinned-but-unused experts consume dynamic capacity. The pin budget
+must cover enough of the workload; 1,024 is the CUDA default and works best
+here. The 1,024-pin rows also pay a 1.8-2.4 s startup preload.
+
+Wall-clock varies with OS page-cache state; miss and eviction counts are
+deterministic and are the primary comparison. The earlier pinned 5-prompt
+wall-clock was discarded because the data volume was 99% full at the time.
+
 Eviction-policy A/B at 8 decoded tokens per prompt:
 
 | Policy | Misses | Evictions |
