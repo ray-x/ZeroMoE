@@ -1,5 +1,6 @@
 #include "mlx_inkling2.hpp"
 #include "inkling2_decode_kernels.hpp"
+#include "inkling2_flash_kernels.hpp"
 #include "mlx_json.hpp"
 
 #include <algorithm>
@@ -1412,6 +1413,38 @@ struct MlxInkling2::Impl {
     return folded[0];
   }
 
+  mx::array flash_banded_attention(const mx::array &q, const mx::array &k,
+                                   const mx::array &v, const mx::array &rel,
+                                   const mx::array &sink, float scale,
+                                   int window) {
+    static mx::fast::CustomKernelFunction fn;
+    if (!fn)
+      fn = mx::fast::metal_kernel(
+          "omlx_inkling2_flash_banded",
+          {"q", "k", "v", "rel", "sink", "dims", "scale"}, {"out"},
+          metal_src::kFlash, "", false);
+    const int b = static_cast<int>(q.shape(0));
+    const int hq = static_cast<int>(q.shape(1));
+    const int length = static_cast<int>(q.shape(2));
+    const int d = static_cast<int>(q.shape(3));
+    const int hkv = static_cast<int>(k.shape(1));
+    const int s = static_cast<int>(k.shape(2));
+    std::vector<int32_t> dims_data = {length, s};
+    mx::array dims(dims_data.data(), shape_of({2}), mx::int32);
+    mx::array scale_array({scale}, mx::float32);
+    std::vector<std::pair<std::string, mx::fast::TemplateArg>> tmpl = {
+        {"T", q.dtype()}, {"IS_BF16", q.dtype() == mx::bfloat16},
+        {"D", d}, {"HQ", hq}, {"HKV", hkv},
+        {"R", static_cast<int>(rel.shape(3))}, {"WINDOW", window}};
+    auto out = fn(
+        {q, k, v, mx::contiguous(rel),
+         mx::contiguous(mx::astype(sink, mx::float32)), dims, scale_array},
+        {shape_of({b, length, hq, d})}, {q.dtype()},
+        {((length + 31) / 32) * 128, hq, b}, {128, 1, 1}, tmpl,
+        std::nullopt, false, mx::StreamOrDevice{});
+    return mx::transpose(out[0], {0, 2, 1, 3});
+  }
+
   mx::array run_layer(const LayerWeights &lw, const mx::array &h,
                       std::vector<mx::array> &blocks, VisitState &state,
                       const mx::array *messages) {
@@ -1669,6 +1702,9 @@ struct MlxInkling2::Impl {
     } else if (length <= 32) {
       attn = gqa_flash_decode_attention(q, state.kv.keys, state.kv.values,
                                         rel, sink_seq, scale, sliding);
+    } else if (length >= 128 && q.dtype() == mx::bfloat16) {
+      attn = flash_banded_attention(q, state.kv.keys, state.kv.values, rel,
+                                    sink_seq, scale, sliding);
     } else {
       std::vector<mx::array> rows;
       rows.reserve(static_cast<size_t>(length));

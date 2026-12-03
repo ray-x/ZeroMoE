@@ -96,6 +96,11 @@ about 3.1 tok/s prefill and 3.1 tok/s decode for 32 generated tokens, up from
 (2.2 tok/s) on the same prompt. A 22-token chat prompt prefills at 4.5 tok/s and
 decodes at 3.0 tok/s.
 
+For prompts of 128 or more query tokens the runtime uses the ported oMLX flash
+prefill kernel; shorter prompts keep the exact decode kernel per row. The flash
+kernel is currently slower than the row-wise path at 41 tokens on this M3, so
+the threshold is 128.
+
 The store is generated outside the repository:
 
 ```
