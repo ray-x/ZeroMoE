@@ -532,17 +532,25 @@ struct ExpertCache {
     uint64_t hit_count = 0;
   };
   std::unordered_map<uint64_t, Entry> entries;
+  // Keys permanently excluded from eviction (CUDA ExpertLocation::pinned).
+  std::unordered_set<uint64_t> pinned;
   uint64_t access_clock = 0;
   uint64_t freq_bonus = 64;
+  int pin_threshold = 8;
+  size_t pin_capacity = 1024;
+  uint64_t pin_evictions = 0;
+  bool pin_warned = false;
   // Match the CUDA cache: halve every hit count periodically so a once-hot
   // expert does not stay pinned after the routing pattern changes.
   static constexpr uint64_t kHitDecayInterval = 4096;
   uint64_t hits_since_decay = 0;
 
   ExpertCache(const MlxTensorStore &s, const MlxConfig &c, size_t capacity,
-              MlxExpertStore *disk = nullptr, uint64_t bonus = 64)
+              MlxExpertStore *disk = nullptr, uint64_t bonus = 64,
+              int pin_threshold_ = 8, size_t pin_capacity_ = 1024)
       : store(s), config(c), disk_store(disk), capacity_bytes(capacity),
-        freq_bonus(bonus) {
+        freq_bonus(bonus), pin_threshold(pin_threshold_),
+        pin_capacity(pin_capacity_) {
     if (const char *v = std::getenv("ZEROMOE_MLX_EVICT_FREQ_BONUS"))
       freq_bonus = std::strtoull(v, nullptr, 10);
   }
@@ -564,32 +572,76 @@ struct ExpertCache {
     hits_since_decay = 0;
   }
 
-  void touch(Entry &e) {
+  void pin_key(uint64_t k) {
+    if (pinned.size() < pin_capacity)
+      pinned.insert(k);
+  }
+
+  void touch(uint64_t k, Entry &e) {
     if (e.hit_count < UINT64_MAX)
       ++e.hit_count;
     e.last_used = ++access_clock;
+    if (pin_threshold > 0 && e.hit_count >= (uint64_t)pin_threshold)
+      pin_key(k);
     if (++hits_since_decay >= kHitDecayInterval)
       decay_hit_counts();
+  }
+
+  void pin(int layer, int expert) {
+    const uint64_t k = key(layer, expert);
+    if (entries.count(k))
+      pin_key(k);
+  }
+
+  // Decode-time repin (CUDA expert_repin): let hot dynamic entries displace
+  // the coldest pins of their own layer.
+  void repin(int swaps, int min_hits) {
+    if (swaps <= 0 || min_hits <= 0 || pinned.empty())
+      return;
+    std::unordered_map<int, std::vector<std::pair<uint64_t, Entry *>>> by_layer;
+    for (auto &[k, e] : entries)
+      by_layer[static_cast<int>(k >> 32)].push_back({k, &e});
+    for (auto &[layer, vec] : by_layer) {
+      (void)layer;
+      std::vector<std::pair<uint64_t, Entry *>> hot;
+      std::vector<std::pair<uint64_t, Entry *>> cold;
+      for (auto &[k, e] : vec) {
+        if (pinned.count(k)) {
+          cold.push_back({k, e});
+        } else if (e->hit_count >= (uint64_t)min_hits) {
+          hot.push_back({k, e});
+        }
+      }
+      if (hot.empty() || cold.empty())
+        continue;
+      std::sort(hot.begin(), hot.end(), [](const auto &a, const auto &b) {
+        return a.second->hit_count > b.second->hit_count;
+      });
+      std::sort(cold.begin(), cold.end(), [](const auto &a, const auto &b) {
+        return a.second->hit_count < b.second->hit_count;
+      });
+      const size_t n = std::min<size_t>(
+          {static_cast<size_t>(swaps), hot.size(), cold.size()});
+      for (size_t i = 0; i < n; ++i) {
+        pinned.erase(cold[i].first);
+        pinned.insert(hot[i].first);
+      }
+    }
   }
 
   // Smallest eviction_score among entries not in `keep`. Falls back to the
   // whole cache when every candidate is in use, so callers always progress.
   bool pick_victim(const std::unordered_set<uint64_t> *keep,
-                   uint64_t &victim) const {
-    bool found = false;
-    uint64_t best = 0;
-    for (const auto &[k, e] : entries) {
-      if (keep && keep->count(k))
-        continue;
-      const uint64_t score = eviction_score(e);
-      if (!found || score < best) {
-        found = true;
-        best = score;
-        victim = k;
-      }
-    }
-    if (!found && keep) {
+                   uint64_t &victim) {
+    auto scan = [&](bool allow_pinned, bool respect_keep) {
+      bool found = false;
+      uint64_t best = 0;
       for (const auto &[k, e] : entries) {
+        if (respect_keep && keep && keep->count(k))
+          continue;
+        const bool is_pinned = pinned.count(k) != 0;
+        if (is_pinned && !allow_pinned)
+          continue;
         const uint64_t score = eviction_score(e);
         if (!found || score < best) {
           found = true;
@@ -597,8 +649,25 @@ struct ExpertCache {
           victim = k;
         }
       }
+      return found;
+    };
+    if (scan(false, true))
+      return true;
+    // All remaining candidates are pinned. Evict the coldest pin rather than
+    // fail the load; the startup budget normally keeps dynamic slots free.
+    if (scan(true, true)) {
+      ++pin_evictions;
+      if (!pin_warned) {
+        pin_warned = true;
+        std::fprintf(stderr,
+                     "[MLX] expert cache: all evictable slots pinned; "
+                     "evicting the coldest pin\n");
+      }
+      return true;
     }
-    return found;
+    if (keep && scan(false, false))
+      return true;
+    return keep && scan(true, false);
   }
 
   std::vector<ExpertWeights> load_many(int layer,
@@ -740,7 +809,7 @@ struct ExpertCache {
       auto it = entries.find(k);
       if (it != entries.end()) {
         ++hits;
-        touch(it->second);
+        touch(k, it->second);
         out[i] = &it->second.weights;
         keep.insert(k);
       } else {
@@ -766,6 +835,7 @@ struct ExpertCache {
       if (vit == entries.end())
         break;
       resident_bytes -= vit->second.weights.bytes;
+      pinned.erase(victim);
       entries.erase(vit);
       ++evictions;
     }
@@ -851,7 +921,7 @@ struct ExpertCache {
     auto it = entries.find(k);
     if (it != entries.end()) {
       ++hits;
-      touch(it->second);
+      touch(k, it->second);
       return it->second.weights;
     }
     ++misses;
@@ -869,6 +939,7 @@ struct ExpertCache {
       if (vit == entries.end())
         break;
       resident_bytes -= vit->second.weights.bytes;
+      pinned.erase(victim);
       entries.erase(vit);
       ++evictions;
       mx::clear_cache();
@@ -2118,9 +2189,16 @@ bool MlxInkling2::load(const std::string &model_dir,
     return false;
   impl_->init_visits();
   impl_->position = 0;
+  // Cap the pin budget at 75% of the estimated cache slots, so a small
+  // --expert-cache-gib cannot pin away the dynamic reserve.
+  const size_t est_slots = impl_->plan.expert_cache_bytes / 4500000ull;
+  const size_t pin_cap = std::min<size_t>(
+      static_cast<size_t>(std::max(0, options.pinned_experts)),
+      est_slots * 3 / 4);
   impl_->experts = std::make_unique<ExpertCache>(
       impl_->store, impl_->config, impl_->plan.expert_cache_bytes,
-      impl_->disk_store.get(), options.expert_evict_freq_bonus);
+      impl_->disk_store.get(), options.expert_evict_freq_bonus,
+      options.pin_threshold, pin_cap);
   // Bound MLX's transient buffer cache before the preload allocates experts.
   mx::set_cache_limit(256ull << 20);
   if (options.preload_experts_per_layer > 0)
@@ -2151,8 +2229,12 @@ bool MlxInkling2::load(const std::string &model_dir,
 bool MlxInkling2::forward(const std::vector<int> &tokens,
                           std::vector<float> &logits, std::string &error) {
   const bool ok = impl_->run(tokens, logits, error);
-  if (ok)
+  if (ok) {
     position_ = impl_->position;
+    if (impl_->options.expert_repin && impl_->experts)
+      impl_->experts->repin(impl_->options.expert_repin_swaps,
+                            impl_->options.expert_repin_min_hits);
+  }
   return ok;
 }
 
@@ -2281,71 +2363,139 @@ bool MlxInkling2::preload_usage(const std::string &path, double fraction,
     error = "usage file has no entries";
     return false;
   }
-  uint64_t total_count = 0;
-  std::unordered_map<int, uint64_t> layer_count;
   for (auto &[layer, vec] : by_layer) {
+    (void)layer;
     std::sort(vec.begin(), vec.end(), [](const auto &a, const auto &b) {
       if (a.first != b.first)
         return a.first > b.first;
       return a.second < b.second;
     });
-    uint64_t sum = 0;
-    for (const auto &entry : vec)
-      sum += entry.first;
-    layer_count[layer] = sum;
-    total_count += sum;
   }
-  const double clamped = std::clamp(fraction, 0.0, 0.99);
-  const size_t budget = static_cast<size_t>(
-      static_cast<double>(impl_->experts->capacity_bytes) * clamped);
+  const int n_layers = impl_->config.text.num_hidden_layers;
+  auto key = [](int layer, int expert) {
+    return (static_cast<uint64_t>(layer) << 32) |
+           static_cast<uint32_t>(expert);
+  };
+  const size_t pin_budget = impl_->experts->pin_capacity;
+  std::unordered_set<uint64_t> selected;
   const auto start = std::chrono::steady_clock::now();
-  size_t requested = 0;
-  for (int layer = 0; layer < impl_->config.text.num_hidden_layers; ++layer) {
+
+  // Tier 1: CUDA pinned_vram_capacity / pin_strategy. The selected experts
+  // are loaded and then excluded from LFRU eviction.
+  if (pin_budget > 0) {
+    if (impl_->options.pin_strategy == "global_topn") {
+      for (const auto &[layer, vec] : by_layer) {
+        const int take = std::min<int>(
+            std::max(0, impl_->options.pin_global_floor_per_layer),
+            static_cast<int>(vec.size()));
+        for (int i = 0; i < take && selected.size() < pin_budget; ++i)
+          selected.insert(key(layer, vec[i].second));
+      }
+      std::vector<std::tuple<uint64_t, int, int>> all;
+      for (const auto &[layer, vec] : by_layer)
+        for (const auto &[count, expert] : vec)
+          all.emplace_back(count, layer, expert);
+      std::sort(all.begin(), all.end(), [](const auto &a, const auto &b) {
+        if (std::get<0>(a) != std::get<0>(b))
+          return std::get<0>(a) > std::get<0>(b);
+        return std::tie(std::get<1>(a), std::get<2>(a)) <
+               std::tie(std::get<1>(b), std::get<2>(b));
+      });
+      for (const auto &[count, layer, expert] : all) {
+        (void)count;
+        if (selected.size() >= pin_budget)
+          break;
+        selected.insert(key(layer, expert));
+      }
+    } else {
+      int topk = impl_->options.pin_topk_per_layer;
+      if (topk <= 0)
+        topk = static_cast<int>((pin_budget + n_layers - 1) / n_layers);
+      for (int layer = 0; layer < n_layers && selected.size() < pin_budget;
+           ++layer) {
+        auto it = by_layer.find(layer);
+        if (it == by_layer.end())
+          continue;
+        const int take = std::min<int>(
+            {topk, static_cast<int>(it->second.size()),
+             static_cast<int>(pin_budget - selected.size())});
+        for (int i = 0; i < take; ++i)
+          selected.insert(key(layer, it->second[i].second));
+      }
+    }
+  }
+
+  size_t pinned_loaded = 0;
+  for (int layer = 0; layer < n_layers; ++layer) {
     auto it = by_layer.find(layer);
     if (it == by_layer.end())
       continue;
-    // Give each layer a byte budget proportional to its share of the survey
-    // routes, so the preload does not spend the whole pool on layer 0.
-    const uint64_t share = layer_count[layer];
-    const size_t quota = total_count
-                             ? static_cast<size_t>(
-                                   static_cast<double>(budget) *
-                                   (static_cast<double>(share) /
-                                    static_cast<double>(total_count)))
-                             : 0;
-    const size_t layer_start = impl_->experts->resident_bytes;
-    size_t layer_loaded = 0;
-    const auto &ranked = it->second;
-    for (size_t i = 0; i < ranked.size();) {
-      const size_t used = impl_->experts->resident_bytes - layer_start;
-      if (used >= quota)
-        break;
-      // Estimate bytes/expert from what this layer has loaded so far. Near
-      // the quota boundary shrink the chunk so the preload stops at the
-      // target instead of overshooting by up to 16 experts per layer.
-      const size_t estimate =
-          layer_loaded ? used / layer_loaded : (size_t{4} << 20);
-      const size_t room = (quota - used + estimate - 1) / estimate;
-      const size_t n =
-          std::max<size_t>(1, std::min<size_t>({16, room, ranked.size() - i}));
-      std::vector<int> ids;
-      ids.reserve(n);
-      for (size_t j = 0; j < n; ++j)
-        ids.push_back(ranked[i + j].second);
-      impl_->experts->get_many(layer, ids);
-      requested += n;
-      layer_loaded += n;
-      i += n;
+    std::vector<int> ids;
+    for (const auto &[count, expert] : it->second) {
+      (void)count;
+      if (selected.count(key(layer, expert)))
+        ids.push_back(expert);
+    }
+    for (size_t i = 0; i < ids.size(); i += 16) {
+      const size_t n = std::min<size_t>(16, ids.size() - i);
+      std::vector<int> chunk(ids.begin() + i, ids.begin() + i + n);
+      impl_->experts->get_many(layer, chunk);
+      for (int expert : chunk) {
+        impl_->experts->pin(layer, expert);
+        ++pinned_loaded;
+      }
     }
   }
+
+  // Tier 2: pin_vram_lru_fraction. Prewarm the next-ranked experts per layer
+  // but leave them evictable, so decode has a warm working set without
+  // permanently consuming the dynamic reserve.
+  size_t tier2_loaded = 0;
+  const double tier2_fraction = std::clamp(fraction, 0.0, 0.95);
+  if (tier2_fraction > 0.0) {
+    double avg_bytes = 4500000.0;
+    if (!impl_->experts->entries.empty()) {
+      const double measured =
+          static_cast<double>(impl_->experts->resident_bytes) /
+          static_cast<double>(impl_->experts->entries.size());
+      if (measured > 0)
+        avg_bytes = measured;
+    }
+    const size_t slots = static_cast<size_t>(
+        static_cast<double>(impl_->experts->capacity_bytes) / avg_bytes);
+    const int per_layer =
+        std::max(1, static_cast<int>(std::lround(
+                        tier2_fraction *
+                        (static_cast<double>(slots) / n_layers))));
+    for (int layer = 0; layer < n_layers; ++layer) {
+      auto it = by_layer.find(layer);
+      if (it == by_layer.end())
+        continue;
+      std::vector<int> ids;
+      for (const auto &[count, expert] : it->second) {
+        (void)count;
+        if (!selected.count(key(layer, expert)) &&
+            ids.size() < static_cast<size_t>(per_layer))
+          ids.push_back(expert);
+      }
+      for (size_t i = 0; i < ids.size(); i += 16) {
+        const size_t n = std::min<size_t>(16, ids.size() - i);
+        std::vector<int> chunk(ids.begin() + i, ids.begin() + i + n);
+        impl_->experts->get_many(layer, chunk);
+        tier2_loaded += n;
+      }
+    }
+  }
+
   const double seconds = std::chrono::duration<double>(
                              std::chrono::steady_clock::now() - start)
                              .count();
   std::fprintf(stderr,
-               "[MLX] usage preload: %zu experts requested, %zu resident "
-               "(%.2f GiB) in %.2f s\n",
-               requested, impl_->experts->entries.size(),
-               impl_->experts->resident_bytes / 1073741824.0, seconds);
+               "[MLX] usage preload: %zu pinned, %zu prewarmed, %zu resident "
+               "(%.2f GiB), %zu pinned total in %.2f s\n",
+               pinned_loaded, tier2_loaded, impl_->experts->entries.size(),
+               impl_->experts->resident_bytes / 1073741824.0,
+               impl_->experts->pinned.size(), seconds);
   return true;
 }
 
@@ -2362,6 +2512,8 @@ MlxInkling2::Stats MlxInkling2::stats() const {
     out.expert_copy_seconds = impl_->experts->copy_seconds;
     out.route_wait_seconds = impl_->route_wait_seconds;
     out.host_dispatch_seconds = impl_->host_dispatch_seconds;
+    out.pinned_experts = impl_->experts->pinned.size();
+    out.pin_evictions = impl_->experts->pin_evictions;
   }
   return out;
 }

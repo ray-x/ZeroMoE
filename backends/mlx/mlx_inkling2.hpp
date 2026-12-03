@@ -22,10 +22,22 @@ struct MlxSessionOptions {
   // Usage file in the project's "layer expert count" format. When set, the
   // top experts are preloaded into the unified-memory expert cache at load.
   std::string usage_file;
-  double usage_preload_fraction = 0.30;
+  // Tier 2 prewarm, as a fraction of the cache. Mirrors
+  // pin_vram_lru_fraction; these entries stay evictable.
+  double usage_preload_fraction = 0.0;
   // LFRU: one cache hit is worth this many accesses of recency. 64 is the
   // project default; long mixed sessions can use a larger value.
   uint64_t expert_evict_freq_bonus = 64;
+  // CUDA-compatible VRAM residency policy. Tier 1 pins the usage-ranked hot
+  // set; pinned entries are excluded from LFRU eviction.
+  int pinned_experts = 1024;
+  int pin_topk_per_layer = 0;
+  std::string pin_strategy = "per_layer_topk";
+  int pin_global_floor_per_layer = 1;
+  int pin_threshold = 8;
+  bool expert_repin = false;
+  int expert_repin_swaps = 4;
+  int expert_repin_min_hits = 2;
   // Fraction of the device's recommended working set the runtime may plan
   // for.  The rest is left to macOS and the page cache.
   float memory_fraction = 0.92f;
@@ -88,6 +100,8 @@ public:
     uint64_t expert_evictions = 0;
     size_t resident_expert_bytes = 0;
     size_t resident_experts = 0;
+    size_t pinned_experts = 0;
+    uint64_t pin_evictions = 0;
     double expert_load_seconds = 0.0;
     double expert_raw_seconds = 0.0;
     double expert_copy_seconds = 0.0;

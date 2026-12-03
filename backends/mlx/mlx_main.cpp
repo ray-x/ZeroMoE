@@ -37,7 +37,15 @@ struct Args {
   std::string prompt_file;
   std::string usage_file;
   std::string dump_usage;
-  double usage_preload_fraction = 0.30;
+  double usage_preload_fraction = 0.0;
+  int pinned_experts = 1024;
+  int pin_topk_per_layer = 0;
+  std::string pin_strategy = "per_layer_topk";
+  int pin_global_floor_per_layer = 1;
+  int pin_threshold = 8;
+  bool expert_repin = false;
+  int expert_repin_swaps = 4;
+  int expert_repin_min_hits = 2;
   uint64_t evict_freq_bonus = 64;
   uint64_t seed = 0;
   bool chat = false;
@@ -64,7 +72,14 @@ void usage(const char *argv0) {
       << "  --preload-experts N    Preload the first N experts of every layer\n"
       << "  --expert-store PATH    Compact expert store directory (manifest.json + experts.bin)\n"
       << "  --usage-file PATH      Preload top experts from a 'layer expert count' file\n"
-      << "  --usage-preload-fraction F  Expert-cache fraction to fill from usage (default 0.30)\n"
+      << "  --pinned-experts N     Startup pinned hot-set budget (default 1024, 0=off)\n"
+      << "  --pin-topk-per-layer N Per-layer pins; 0 = auto from the pinned budget\n"
+      << "  --pin-strategy S       per_layer_topk (default) or global_topn\n"
+      << "  --pin-global-floor-per-layer N  Global-strategy per-layer floor (default 1)\n"
+      << "  --pin-vram-lru-fraction F       Tier-2 unpinned prewarm fraction (default 0)\n"
+      << "  --pin-threshold N      Pin a cache entry after N hits (default 8, 0=off)\n"
+      << "  --expert-repin         Swap hot dynamic entries into cold pins per pass\n"
+      << "  --expert-repin-swaps N / --expert-repin-min-hits N\n"
       << "  --dump-usage PATH      Write the per-(layer,expert) route histogram\n"
       << "  --evict-freq-bonus N   LFRU hit bonus in access-clock ticks (default 64)\n"
       << "  --memory-fraction F    Fraction of the MLX recommended working set\n"
@@ -115,8 +130,25 @@ bool parse(int argc, char **argv, Args &out) {
       out.prompt_file = value(i);
     } else if (flag == "--usage-file") {
       out.usage_file = value(i);
-    } else if (flag == "--usage-preload-fraction") {
+    } else if (flag == "--usage-preload-fraction" ||
+               flag == "--pin-vram-lru-fraction") {
       out.usage_preload_fraction = std::stod(value(i));
+    } else if (flag == "--pinned-experts") {
+      out.pinned_experts = std::stoi(value(i));
+    } else if (flag == "--pin-topk-per-layer") {
+      out.pin_topk_per_layer = std::stoi(value(i));
+    } else if (flag == "--pin-strategy") {
+      out.pin_strategy = value(i);
+    } else if (flag == "--pin-global-floor-per-layer") {
+      out.pin_global_floor_per_layer = std::stoi(value(i));
+    } else if (flag == "--pin-threshold") {
+      out.pin_threshold = std::stoi(value(i));
+    } else if (flag == "--expert-repin") {
+      out.expert_repin = true;
+    } else if (flag == "--expert-repin-swaps") {
+      out.expert_repin_swaps = std::stoi(value(i));
+    } else if (flag == "--expert-repin-min-hits") {
+      out.expert_repin_min_hits = std::stoi(value(i));
     } else if (flag == "--dump-usage") {
       out.dump_usage = value(i);
     } else if (flag == "--evict-freq-bonus") {
@@ -149,6 +181,11 @@ bool parse(int argc, char **argv, Args &out) {
     return false;
   }
   out.prefill_chunk = std::min(out.prefill_chunk, out.context);
+  if (out.pin_strategy != "per_layer_topk" &&
+      out.pin_strategy != "global_topn") {
+    std::cerr << "invalid --pin-strategy (per_layer_topk|global_topn)\n";
+    return false;
+  }
   return true;
 }
 
@@ -194,6 +231,14 @@ int main(int argc, char **argv) {
   options.expert_store = args.expert_store;
   options.usage_file = args.usage_file;
   options.usage_preload_fraction = args.usage_preload_fraction;
+  options.pinned_experts = args.pinned_experts;
+  options.pin_topk_per_layer = args.pin_topk_per_layer;
+  options.pin_strategy = args.pin_strategy;
+  options.pin_global_floor_per_layer = args.pin_global_floor_per_layer;
+  options.pin_threshold = args.pin_threshold;
+  options.expert_repin = args.expert_repin;
+  options.expert_repin_swaps = args.expert_repin_swaps;
+  options.expert_repin_min_hits = args.expert_repin_min_hits;
   options.expert_evict_freq_bonus = args.evict_freq_bonus;
   options.memory_fraction = args.memory_fraction;
   options.verbose = true;
@@ -271,6 +316,8 @@ int main(int argc, char **argv) {
         b.host_dispatch_seconds - a.host_dispatch_seconds;
     d.resident_expert_bytes = b.resident_expert_bytes;
     d.resident_experts = b.resident_experts;
+    d.pinned_experts = b.pinned_experts;
+    d.pin_evictions = b.pin_evictions - a.pin_evictions;
     return d;
   };
 
@@ -386,7 +433,8 @@ int main(int argc, char **argv) {
               << d.expert_misses << " misses, " << d.expert_evictions
               << " evictions, " << d.resident_experts << " resident ("
               << d.resident_expert_bytes / 1073741824.0 << " GiB, "
-              << d.expert_load_seconds << " s loading)\n";
+              << d.expert_load_seconds << " s loading), "
+              << d.pinned_experts << " pinned\n";
     std::cerr << "[MLX] expert load split: raw=" << d.expert_raw_seconds
               << " s copy=" << d.expert_copy_seconds << " s\n";
     std::cerr << "[MLX] dispatch: route wait=" << d.route_wait_seconds
