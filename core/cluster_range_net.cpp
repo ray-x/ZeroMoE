@@ -243,7 +243,7 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
     const auto t_load = Clock::now();
     draft = zeromoe::spec::make_drafter({.kind = "dspark", .draft_path = config.dspark_draft, .target_path = config.dspark_target,
                                          .device = dv, .resident_experts_file = config.dspark_resident_experts,
-                                         .expert_stats = config.dspark_expert_stats}, why);
+                                         .expert_stats = config.dspark_expert_stats, .direct_io = config.direct_io}, why);
     if (!draft) return std::unexpected("net worker: DSpark draft: " + why);
     if (!engine.spec_tap_request.active())
       return std::unexpected("net worker: DSpark draft needs dspark_model_path (target taps) in the config");
@@ -813,7 +813,7 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
       std::string why;
       mdraft = zeromoe::spec::make_drafter({.kind = "dspark", .draft_path = config.dspark_master_draft, .target_path = config.dspark_target,
                                             .device = dv, .resident_experts_file = config.dspark_resident_experts,
-                                            .expert_stats = config.dspark_expert_stats}, why);
+                                            .expert_stats = config.dspark_expert_stats, .direct_io = config.direct_io}, why);
       if (!mdraft) return std::unexpected("net master: DSpark draft: " + why);
       LOG_INFO("[NET-MASTER-DSPARK] draft %s on CUDA%d (taps from the worker)\n", dp, dv);
     }

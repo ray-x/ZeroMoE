@@ -1,5 +1,8 @@
 // dspark_draft.cpp -- see dspark_draft.hpp. Op sequence follows tools/dspark_study/draft.py line by line.
 #include "dspark_draft.hpp"
+#include "direct_io.hpp"
+#include <fcntl.h>
+#include <unistd.h>
 
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -85,7 +88,14 @@ struct GgufFile {
   ggml_tensor *tensor(const std::string &name) const { return ggml_get_tensor(meta, name.c_str()); }
 };
 
-bool read_at(const std::string &path, size_t off, void *dst, size_t n) {
+bool read_at(const std::string &path, size_t off, void *dst, size_t n, bool direct) {
+  if (direct) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+    if (fd < 0) return false;
+    const bool got = direct_io::pread_direct_aware(fd, true, 4096, dst, n, off) == (ssize_t)n;
+    ::close(fd);
+    return got;
+  }
   FILE *f = std::fopen(path.c_str(), "rb");
   if (!f) return false;
   bool ok = fseeko(f, (off_t)off, SEEK_SET) == 0 && std::fread(dst, 1, n, f) == n;
@@ -471,7 +481,7 @@ std::unique_ptr<Draft> Draft::load(const std::string &draft_path, const std::str
     const size_t plane = sl.t->nb[2], off = df.offset(sl.name);
     stage.resize(plane);
     for (size_t j = 0; j < sl.experts.size(); ++j) {
-      if (off == SIZE_MAX || !read_at(df.path, off + (size_t)sl.experts[j] * plane, stage.data(), plane)) {
+      if (off == SIZE_MAX || !read_at(df.path, off + (size_t)sl.experts[j] * plane, stage.data(), plane, options.direct_io)) {
         err = "cannot read tensor " + sl.name;
         return nullptr;
       }
@@ -488,7 +498,7 @@ std::unique_ptr<Draft> Draft::load(const std::string &draft_path, const std::str
     const int64_t n0 = t->ne[0], n1 = t->ne[1];
     std::vector<ggml_fp16_t> h((size_t)(n0 * n1));
     const size_t off = df.offset(nm);
-    if (off == SIZE_MAX || !read_at(df.path, off, h.data(), h.size() * sizeof(ggml_fp16_t))) {
+    if (off == SIZE_MAX || !read_at(df.path, off, h.data(), h.size() * sizeof(ggml_fp16_t), options.direct_io)) {
       err = "cannot read tensor " + nm;
       return nullptr;
     }
@@ -503,7 +513,7 @@ std::unique_ptr<Draft> Draft::load(const std::string &draft_path, const std::str
     const size_t n = ggml_nbytes(t);
     stage.resize(n);
     const size_t off = src.first->offset(src.second);
-    if (off == SIZE_MAX || !read_at(src.first->path, off, stage.data(), n)) {
+    if (off == SIZE_MAX || !read_at(src.first->path, off, stage.data(), n, options.direct_io)) {
       err = "cannot read tensor " + src.second;
       return nullptr;
     }
@@ -526,7 +536,7 @@ std::unique_ptr<Draft> Draft::load(const std::string &draft_path, const std::str
   m->embd_row = ggml_row_size(te->type, m->D);
   m->embd_off = tf.offset("token_embd.weight");
   m->embd_raw.resize(m->embd_row * (size_t)m->n_vocab);
-  if (!read_at(target_path, m->embd_off, m->embd_raw.data(), m->embd_raw.size())) {
+  if (!read_at(target_path, m->embd_off, m->embd_raw.data(), m->embd_raw.size(), options.direct_io)) {
     err = "cannot read token_embd.weight";
     return nullptr;
   }

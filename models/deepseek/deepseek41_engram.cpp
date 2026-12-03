@@ -37,7 +37,9 @@ struct EngramTableMap {
   const uint8_t *rows = nullptr;
   size_t row_bytes = 0;
   uint64_t n_rows = 0;
-  // No-mmap mode: retain a descriptor for buffered positional row reads.
+  // No-mmap mode: retain a descriptor for positional row reads (O_DIRECT when `direct`, else buffered).
+  bool direct = false;
+  uint64_t alignment = 4096;
   std::string shard_path;
   uint64_t data_offset = 0;
   std::shared_ptr<int> direct_fd;
@@ -205,7 +207,9 @@ const EngramTableMap *map_table(StreamingEngine &engine, const GGUFFile &source,
   if (base > (uint64_t)std::numeric_limits<off_t>::max())
     return nullptr;
 
-  const int fd = ::open(shard_path.c_str(), O_RDONLY);
+  // direct_io: a mapping would go through the page cache, so rows are always read on demand with O_DIRECT.
+  const bool o_direct = source.direct_io_active_for(t);
+  const int fd = ::open(shard_path.c_str(), o_direct ? (O_RDONLY | O_DIRECT) : O_RDONLY);
   if (fd < 0) {
     LOG_ERROR("[DSV41-ENGRAM] cannot open shard %s: %s\n",
               shard_path.c_str(), std::strerror(errno));
@@ -223,13 +227,15 @@ const EngramTableMap *map_table(StreamingEngine &engine, const GGUFFile &source,
     else if (mem_avail_gb >= 0.4 * engram_gb + 1.0) storage_mode = 0;
     else storage_mode = 1;
   }
-  const bool direct_requested = (storage_mode == 1);
-  if (direct_requested) {
+  const bool on_demand = o_direct || storage_mode == 1;
+  if (on_demand) {
     EngramTableMap entry;
     entry.row_bytes = rb;
     entry.n_rows = rows;
     entry.shard_path = shard_path;
     entry.data_offset = data_offset;
+    entry.direct = o_direct;
+    entry.alignment = source.direct_io_alignment;
     entry.direct_fd = std::shared_ptr<int>(
         new int(fd), [](int *open_fd) {
           if (*open_fd >= 0) ::close(*open_fd);
@@ -238,7 +244,8 @@ const EngramTableMap *map_table(StreamingEngine &engine, const GGUFFile &source,
     auto inserted = g_tables.emplace(key, entry);
     LOG_STREAM_INFO() << "[DSV41-ENGRAM] on-demand pread " << t.name << ": " << rows
                       << " rows x " << row_dim
-                      << " (buffered positional reads, no mmap)\n";
+                      << (o_direct ? " (O_DIRECT positional reads, no mmap)\n"
+                                   : " (buffered positional reads, no mmap)\n");
     return &inserted.first->second;
   }
 
@@ -719,9 +726,11 @@ bool deepseek41_engram_embedding_rows(StreamingEngine &engine, int layer_idx,
         std::vector<uint8_t> buf(table->row_bytes);
         const off_t off = (off_t)(table->data_offset +
                                  (size_t)missing[(size_t)i] * table->row_bytes);
-        if (::pread(fd, buf.data(), table->row_bytes, off) ==
+        if (direct_io::pread_direct_aware(fd, table->direct, table->alignment, buf.data(),
+                                          table->row_bytes, (uint64_t)off) ==
             (ssize_t)table->row_bytes) {
-          posix_fadvise(fd, off, (off_t)table->row_bytes, POSIX_FADV_DONTNEED);
+          if (!table->direct)
+            posix_fadvise(fd, off, (off_t)table->row_bytes, POSIX_FADV_DONTNEED);
           dequant_row(table_view.tensor->type, buf.data(),
                       fetched.data() + (size_t)i * head_dim, head_dim);
           ok[(size_t)i] = 1;
@@ -759,10 +768,12 @@ bool deepseek41_engram_embedding_rows(StreamingEngine &engine, int layer_idx,
           }
           const off_t off = (off_t)(table->data_offset +
                                    (size_t)row * table->row_bytes);
-          const ssize_t r = ::pread(*table->direct_fd, rowbuf.data(),
-                                    table->row_bytes, off);
-          posix_fadvise(*table->direct_fd, off, (off_t)table->row_bytes,
-                        POSIX_FADV_DONTNEED);
+          const ssize_t r = direct_io::pread_direct_aware(
+              *table->direct_fd, table->direct, table->alignment, rowbuf.data(),
+              table->row_bytes, (uint64_t)off);
+          if (!table->direct)
+            posix_fadvise(*table->direct_fd, off, (off_t)table->row_bytes,
+                          POSIX_FADV_DONTNEED);
           if (r != (ssize_t)table->row_bytes) {
             LOG_ERROR("[DSV41-ENGRAM] short read row %lld for layer %d\n",
                       (long long)row, layer_idx);

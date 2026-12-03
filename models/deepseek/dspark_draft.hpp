@@ -29,6 +29,8 @@ struct DraftOptions {
   std::string resident_experts_file;
   // Count the routed experts per stage (Draft::expert_histogram()).
   bool expert_stats = false;
+  // Read tensor data with O_DIRECT (the engine's direct_io).
+  bool direct_io = false;
 };
 
 class Draft final : public zeromoe::spec::Drafter {

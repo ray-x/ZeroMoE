@@ -1492,8 +1492,8 @@ public:
             std::ostringstream o;
             o << "[ALIGN-WARN] general.alignment=" << file_align << " (< " << ALIGN
               << "): tensor ranges need aligned-window staging for O_DIRECT; "
-                 "the Ling bailingmoe3 loader can use it, while other "
-                 "architectures keep the aligned-file gate. "
+                 "the bailingmoe3 and deepseek41 loaders can use it, while "
+                 "other architectures keep the aligned-file gate. "
                  "Repacking with `tools/gguf_tool pack --align 4096` can "
                  "remove staging copies.\n";
             emit(o.str());

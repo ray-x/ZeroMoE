@@ -59,6 +59,15 @@ inline AlignedWindow compute_aligned_window(uint64_t real_offset, uint64_t real_
     return AlignedWindow{aligned_offset, aligned_end - aligned_offset, front_slack};
 }
 
+// Writes one byte in every page of a read destination. btrfs serves an O_DIRECT read into not-yet-faulted memory
+// through the page cache instead (measured on kernel 6.18: 40 x 5 MiB reads into untouched buffers left 200 MiB
+// cached, into written ones 0 MiB), so destinations are faulted in before the read. The contents are overwritten.
+inline void prefault_read_destination(void *dst, size_t len) {
+    volatile uint8_t *p = static_cast<volatile uint8_t *>(dst);
+    for (size_t off = 0; off < len; off += 4096) p[off] = 0;
+    if (len) p[len - 1] = 0;
+}
+
 // Thread-local, grow-only, aligned scratch buffer. Deliberately
 // thread_local (not a shared member) -- RAMSafetyManager::
 // get_experts_batch's Phase B calls StreamingEngine::load_expert_slab
@@ -90,6 +99,7 @@ struct AlignedScratch {
         // peak. The old buffer remains valid if allocation fails.
         if (buf) free(buf);
         MemoryGuard::release_host_bytes(reservation);
+        prefault_read_destination(replacement, need);
         buf = replacement;
         cap = need;
         reservation = need;

@@ -16,6 +16,7 @@ struct DrafterSpec {
   int device = 1;                 // CUDA ordinal the drafter runs on
   std::string resident_experts_file;  // dspark: "stage expert" lines kept resident on the device
   bool expert_stats = false;          // dspark: count routed experts per stage
+  bool direct_io = false;             // read the drafter's tensor data with O_DIRECT
 };
 
 // nullptr and `err` set on an unknown kind or a load failure.
@@ -24,6 +25,7 @@ inline std::unique_ptr<Drafter> make_drafter(const DrafterSpec &spec, std::strin
     zeromoe::dspark::DraftOptions options;
     options.resident_experts_file = spec.resident_experts_file;
     options.expert_stats = spec.expert_stats;
+    options.direct_io = spec.direct_io;
     return zeromoe::dspark::Draft::load(spec.draft_path, spec.target_path, spec.device, err, options);
   }
   err = "unknown drafter kind '" + spec.kind + "'";

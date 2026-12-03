@@ -30,6 +30,9 @@ std::expected<void, std::string> EngineRunner::load_model() {
     // compatibility is established from the target's layer/hash metadata and
     // the sidecar tensor topology during graph initialization instead.
     engine.has_engram_model = true;
+    // Row reads of the sidecar follow direct_io too (deepseek41_engram.cpp reads aligned windows).
+    if (config.direct_io)
+      engine.engram_model_file.enable_direct_io(4096, true);
     LOG_STREAM_INFO() << "[DSV41-ENGRAM] separate lookup sidecar: "
                       << config.engram_model_path << " ("
                       << engine.engram_model_file.tensors.size()
@@ -115,10 +118,11 @@ std::expected<void, std::string> EngineRunner::load_model() {
   }
   const auto allow_unaligned_direct_io = [](const GGUFFile &file) {
     const auto arch = file.kv_string.find("general.architecture");
-    return arch != file.kv_string.end() && arch->second == "bailingmoe3";
+    return arch != file.kv_string.end() &&
+           (arch->second == "bailingmoe3" || arch->second == "deepseek41");
   };
   // Opt-in only (config.direct_io, default false) -- see GGUFFile::
-  // enable_direct_io's Ling-only aligned-window staging and per-shard
+  // enable_direct_io's aligned-window staging (Ling, DeepSeek V4.1) and per-shard
   // test-read verification before trusting O_DIRECT on any
   // shard. Called right after load_header (all shard fds + KV metadata
   // are populated by then) and before anything starts reading experts.

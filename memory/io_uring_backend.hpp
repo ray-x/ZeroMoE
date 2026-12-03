@@ -267,6 +267,7 @@ public:
             windows[i].aligned_len == reqs[i].len && dst_aligned) {
           targets[i] =
               reqs[i].dst; // O_DIRECT straight into the caller's buffer
+          direct_io::prefault_read_destination(reqs[i].dst, reqs[i].len);
           perf().n_uring_direct_unstaged.fetch_add(1,
                                                    std::memory_order_relaxed);
           perf().bytes_uring_stage_memcpy_saved.fetch_add(
