@@ -28,10 +28,10 @@ add_lines() {  # <lines> <toml>: a key already in the config is replaced
   local k; for k in $(printf '%s\n' "$1" | sed -n 's/^\([a-z0-9_]*\) *=.*/\1/p'); do sed -i "/^$k *=/d" "$2"; done
   printf '%s\n' "$1" | cat - "$2" > "$2.tmp" && mv "$2.tmp" "$2"
 }
-DRAFT_B=/home/ray/models/Lucebox-DSpark-draft-Q2K-Q4K.dflash.sp.gguf
-TARGET_B=/home/ray/models/DeepSeek-V4.1-Flash-1017-GSQ-RCO/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00002-of-00006.gguf
-DRAFT_A=/home/ray/vllm-workspace/DeepSeek-V41-Flash/Lucebox-DSpark-draft-Q2K-Q4K.dflash.sp.gguf
-TARGET_A=/home/ray/vllm-workspace/DeepSeek-V41-Flash/GSQ-RCO-IQ2_XXS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00002-of-00006.gguf
+DRAFT_B="${DRAFT_B:-/home/ray/models/Lucebox-DSpark-draft-Q2K-Q4K.dflash.sp.gguf}"
+TARGET_B="${TARGET_B:-/home/ray/models/DeepSeek-V4.1-Flash-1017-GSQ-RCO/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00002-of-00006.gguf}"
+DRAFT_A="${DRAFT_A:-/home/ray/vllm-workspace/DeepSeek-V41-Flash/Lucebox-DSpark-draft-Q2K-Q4K.dflash.sp.gguf}"
+TARGET_A="${TARGET_A:-/home/ray/vllm-workspace/DeepSeek-V41-Flash/GSQ-RCO-IQ2_XXS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00002-of-00006.gguf}"
 LINES_B=""; LINES_A=""
 [ -n "${WDRAFT:-}" ] && LINES_B+=$'dspark_draft = "'$DRAFT_B$'"\ndspark_target = "'$TARGET_B$'"\ndspark_device = '${MDEV:-1}$'\n'
 [ -n "${MDRAFT:-}" ] && LINES_B+=$'dspark_send_taps = true\n'
@@ -53,10 +53,11 @@ $SSH "mkdir -p $OUT_B"; scp -F /dev/null -q -o BatchMode=yes "$OUT/node-b.toml" 
 python3 "$REPO_A/tools/build_provenance.py" check --binary "$BIN_A" --repo "$REPO_A" > "$OUT/provenance-a.log" 2>&1 || true
 $SSH "cd $REPO_B && python3 tools/build_provenance.py check --binary $BIN_B --repo ." > "$OUT/provenance-b.log" 2>&1 || true
 
-$SSH "cd $REPO_B && ulimit -c 0 && CUDA_VISIBLE_DEVICES=${B_GPUS:-0} ${NOGRAPH:+GGML_CUDA_DISABLE_GRAPHS=1} ${BOMP:+OMP_WAIT_POLICY=$BOMP} ${WARM:+ZEROMOE_GPU_KEEP_WARM_US=$WARM} NVIDIA_TF32_OVERRIDE=0 OMP_NUM_THREADS=10 scripts/run_capped.sh --limit-gb 100 -- $BIN_B --config $OUT_B/node-b.toml --cluster-serve ${LINK_B:-10.0.1.2}:17601 --log-file $OUT_B/worker-engine.log > $OUT_B/worker-stdout.log 2>&1" &
+if $SSH "pgrep -x zeromoe >/dev/null"; then echo "a zeromoe process is already running on host B; not starting" | tee -a "$OUT/master-stdout.log" >&2; exit 1; fi
+$SSH "cd $REPO_B && ulimit -c 0 && CUDA_VISIBLE_DEVICES=${B_GPUS:-0} ${NOGRAPH:+GGML_CUDA_DISABLE_GRAPHS=1} ${BOMP:+OMP_WAIT_POLICY=$BOMP} ${WARM:+ZEROMOE_GPU_KEEP_WARM_US=$WARM} NVIDIA_TF32_OVERRIDE=0 OMP_NUM_THREADS=10 scripts/run_capped.sh --limit-gb ${B_LIMIT_GB:-100} -- ${NSYS_B:+$NSYS_B profile -t cuda,osrt --cuda-graph-trace=node -s none --cpuctxsw=none -o $OUT_B/worker --force-overwrite true} $BIN_B --config $OUT_B/node-b.toml --cluster-serve ${LINK_B:-10.0.1.2}:17601 --log-file $OUT_B/worker-engine.log > $OUT_B/worker-stdout.log 2>&1" &
 worker=$!
 until $SSH 'ss -lnt 2>/dev/null | grep -q ":17601"'; do
-  kill -0 $worker 2>/dev/null || { echo "worker exited before listening" >> "$OUT/master-stdout.log"; break; }
+  kill -0 $worker 2>/dev/null || { echo "worker exited before listening (see $OUT_B/worker-engine.log on host B)" | tee -a "$OUT/master-stdout.log" >&2; exit 1; }
   sleep 3
 done
 cd "$REPO_A"
