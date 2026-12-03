@@ -32,6 +32,7 @@ struct Args {
   float reasoning_effort = 0.9f;
   size_t expert_cache_bytes = 0;
   int preload_experts_per_layer = 0;
+  std::string expert_store;
   uint64_t seed = 0;
   bool chat = false;
   bool verbose = false;
@@ -54,6 +55,7 @@ void usage(const char *argv0) {
       << "  --seed N               Sampling seed\n"
       << "  --expert-cache-gib F   Expert cache size in GiB (0 = auto)\n"
       << "  --preload-experts N    Preload the first N experts of every layer\n"
+      << "  --expert-store PATH    Compact expert store directory (manifest.json + experts.bin)\n"
       << "  --memory-fraction F    Fraction of the MLX recommended working set\n"
       << "  --accelerator MODE     auto|gpu|ane (ANE is scaffolded, not enabled)\n"
       << "  --dump-logits PATH     Write the final prefill top-k logits\n"
@@ -96,6 +98,8 @@ bool parse(int argc, char **argv, Args &out) {
           static_cast<size_t>(std::max(0.0, gib) * 1073741824.0);
     } else if (flag == "--preload-experts") {
       out.preload_experts_per_layer = std::stoi(value(i));
+    } else if (flag == "--expert-store") {
+      out.expert_store = value(i);
     } else if (flag == "--memory-fraction")
       out.memory_fraction = std::stof(value(i));
     else if (flag == "--reasoning-effort")
@@ -166,6 +170,7 @@ int main(int argc, char **argv) {
   options.context_size = args.context;
   options.expert_cache_bytes = args.expert_cache_bytes;
   options.preload_experts_per_layer = args.preload_experts_per_layer;
+  options.expert_store = args.expert_store;
   options.memory_fraction = args.memory_fraction;
   options.verbose = true;
 

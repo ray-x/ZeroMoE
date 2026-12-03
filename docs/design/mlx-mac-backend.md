@@ -88,13 +88,26 @@ with `gather_qmm`/`verify_experts` and a slot cache; this backend still runs one
 `quantized_matmul` per selected expert. Porting that gather path is required for
 teacher-forced route parity. The depth-mix kernel is already the oMLX kernel.
 
-On this 16 GiB M3 the expert table does not fit. After switching expert reads
-from random mmap faults to batched `pread`, batching MLX copies per layer, and
-using `gather_qmm` over the selected experts, the matched 5-token prompt runs at
-about 1.2 tok/s prefill and 1.5 tok/s decode for 32 generated tokens (from
-0.25/0.88 before). Expert loading is still 16-18 s of a 21-25 s run; the
-remaining gap to oMLX (2.2 tok/s) is expert read throughput and host-side route
-mapping, not MLX copies (copy time is ~0.1 s).
+On this 16 GiB M3 the expert table does not fit. Expert reads now use an
+optional compact store: one aligned record per expert, one `pread` per expert,
+and `gather_qmm` over the selected experts. The matched 5-token prompt runs at
+about 3.1 tok/s prefill and 3.1 tok/s decode for 32 generated tokens, up from
+0.25/0.88 with scattered safetensors reads. That is faster than oMLX 0.60
+(2.2 tok/s) on the same prompt. A 22-token chat prompt prefills at 4.5 tok/s and
+decodes at 3.0 tok/s.
+
+The store is generated outside the repository:
+
+```
+python3 tools/build_mlx_expert_store.py \
+  --model <model-dir> \
+  --out <cache-dir>/Inkling-2-Mini-oQ4e-mtp-expert-store
+```
+
+It is ~12.8 GiB. The runtime falls back to safetensors when `--expert-store` is
+not supplied. The remaining decode cost is the graph itself; teacher-forced
+expert parity is still ~4e-3 because oMLX uses its verify/gather kernel for
+short blocks.
 
 ## ANE
 

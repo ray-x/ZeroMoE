@@ -1,5 +1,6 @@
 #include "mlx_inkling2.hpp"
 #include "inkling2_decode_kernels.hpp"
+#include "mlx_json.hpp"
 
 #include <algorithm>
 #include <array>
@@ -10,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <cstring>
 #include <limits>
 #include <list>
@@ -298,9 +300,223 @@ struct ExpertWeights {
   size_t bytes = 0;
 };
 
+mx::Dtype expert_dtype(const std::string &name) {
+  if (name == "U32")
+    return mx::uint32;
+  if (name == "U8")
+    return mx::uint8;
+  if (name == "BF16")
+    return mx::bfloat16;
+  if (name == "F16")
+    return mx::float16;
+  if (name == "F32")
+    return mx::float32;
+  throw std::runtime_error("expert store: unsupported dtype " + name);
+}
+
+// Compact per-expert records: one pread loads w13/scales/w2/scales/(biases)
+// instead of five scattered safetensors rows.
+class MlxExpertStore {
+public:
+  struct Component {
+    uint64_t offset = 0;
+    size_t bytes = 0;
+    std::vector<int64_t> shape;
+    std::string dtype;
+  };
+  struct Layer {
+    uint64_t offset = 0;
+    size_t record_size = 0;
+    Component w13, s13, b13, w2, s2, b2, g13, g2;
+    bool has_bias = false;
+    bool nvfp4 = false;
+  };
+
+  ~MlxExpertStore() {
+    if (fd_ >= 0)
+      ::close(fd_);
+  }
+
+  bool open(const std::string &dir, std::string &error) {
+    namespace fs = std::filesystem;
+    const fs::path manifest = fs::path(dir) / "manifest.json";
+    const fs::path data = fs::path(dir) / "experts.bin";
+    std::ifstream in(manifest);
+    if (!in) {
+      error = "cannot read " + manifest.string();
+      return false;
+    }
+    std::string text((std::istreambuf_iterator<char>(in)),
+                     std::istreambuf_iterator<char>());
+    try {
+      json::Value root = json::Parser(text).parse();
+      hidden_ = json::int_or(root.find("hidden"), 0);
+      intermediate_ = json::int_or(root.find("intermediate"), 0);
+      const json::Value *layers = root.find("layers");
+      if (!layers || layers->type != json::Type::Array) {
+        error = "expert store manifest has no layers";
+        return false;
+      }
+      layers_.resize(layers->array_value.size());
+      for (size_t i = 0; i < layers->array_value.size(); ++i) {
+        const json::Value &entry = layers->array_value[i];
+        Layer &layer = layers_[i];
+        layer.offset = json::uint64_or(entry.find("offset"), 0);
+        layer.record_size = static_cast<size_t>(
+            json::int_or(entry.find("record_size"), 0));
+        const json::Value *components = entry.find("components");
+        if (!components || !components->is_object()) {
+          error = "expert store layer has no components";
+          return false;
+        }
+        auto read_component = [&](const char *name, Component &out) {
+          const json::Value *c = components->find(name);
+          if (!c)
+            return;
+          out.offset = json::uint64_or(c->find("offset"), 0);
+          out.bytes = static_cast<size_t>(json::int_or(c->find("bytes"), 0));
+          out.shape = json::int_array(c->find("shape"));
+          const json::Value *dtype = c->find("dtype");
+          if (dtype && dtype->type == json::Type::String)
+            out.dtype = dtype->string_value;
+        };
+        read_component("w13", layer.w13);
+        read_component("s13", layer.s13);
+        read_component("b13", layer.b13);
+        read_component("w2", layer.w2);
+        read_component("s2", layer.s2);
+        read_component("b2", layer.b2);
+        read_component("g13", layer.g13);
+        read_component("g2", layer.g2);
+        layer.has_bias = layer.b13.bytes != 0;
+        layer.nvfp4 = layer.g13.bytes != 0;
+      }
+    } catch (const std::exception &e) {
+      error = std::string("expert store manifest: ") + e.what();
+      return false;
+    }
+    fd_ = ::open(data.c_str(), O_RDONLY);
+    if (fd_ < 0) {
+      error = "cannot open " + data.string();
+      return false;
+    }
+    return true;
+  }
+
+  std::vector<ExpertWeights> load_many(int layer_idx,
+                                        const std::vector<int> &expert_ids) {
+    const Layer &layer = layers_.at(static_cast<size_t>(layer_idx));
+    std::vector<void *> records(expert_ids.size(), nullptr);
+    std::atomic<size_t> next{0};
+    const size_t workers =
+        std::min<size_t>(16, std::max<size_t>(1, expert_ids.size()));
+    auto worker = [&]() {
+      for (;;) {
+        const size_t i = next.fetch_add(1);
+        if (i >= expert_ids.size())
+          break;
+        void *ptr = nullptr;
+        if (::posix_memalign(&ptr, 64, layer.record_size) != 0 || !ptr)
+          throw std::runtime_error("expert store allocation failed");
+        size_t done = 0;
+        const uint64_t offset =
+            layer.offset + static_cast<uint64_t>(expert_ids[i]) * layer.record_size;
+        while (done < layer.record_size) {
+          const ssize_t n =
+              ::pread(fd_, static_cast<uint8_t *>(ptr) + done,
+                      layer.record_size - done,
+                      static_cast<off_t>(offset + done));
+          if (n > 0) {
+            done += static_cast<size_t>(n);
+          } else if (n < 0 && errno == EINTR) {
+            continue;
+          } else {
+            std::free(ptr);
+            throw std::runtime_error("expert store pread failed");
+          }
+        }
+        records[i] = ptr;
+      }
+    };
+    std::vector<std::thread> threads;
+    threads.reserve(workers);
+    for (size_t i = 0; i < workers; ++i)
+      threads.emplace_back(worker);
+    for (auto &t : threads)
+      t.join();
+
+    std::vector<mx::array> hosts;
+    std::vector<mx::array> gpus;
+    std::vector<ExpertWeights> out(expert_ids.size());
+    auto no_delete = [](void *) {};
+    auto view = [&](const Layer &l, const Component &c, void *record) {
+      if (c.bytes == 0)
+        return empty_array();
+      void *copy = nullptr;
+      if (::posix_memalign(&copy, 64, c.bytes) != 0 || !copy)
+        throw std::runtime_error("expert store component allocation failed");
+      std::memcpy(copy, static_cast<uint8_t *>(record) + c.offset, c.bytes);
+      mx::array host(copy, shape_of(c.shape), expert_dtype(c.dtype),
+                     [](void *p) { std::free(p); });
+      hosts.push_back(host);
+      mx::array gpu = mx::copy(host);
+      gpus.push_back(gpu);
+      return gpu;
+    };
+    for (size_t i = 0; i < expert_ids.size(); ++i) {
+      void *record = records[i];
+      mx::array w13 = view(layer, layer.w13, record);
+      mx::array s13 = view(layer, layer.s13, record);
+      mx::array b13 = view(layer, layer.b13, record);
+      mx::array w2 = view(layer, layer.w2, record);
+      mx::array s2 = view(layer, layer.s2, record);
+      mx::array b2 = view(layer, layer.b2, record);
+      out[i].w13 = MlxQuantizedWeight(w13, s13, b13, 2 * intermediate_,
+                                      hidden_, 16, 4, "nvfp4");
+      out[i].w2 = MlxQuantizedWeight(w2, s2, b2, hidden_, intermediate_, 16, 4,
+                                     "nvfp4");
+      if (layer.nvfp4) {
+        out[i].s13 = *reinterpret_cast<float *>(
+                         static_cast<uint8_t *>(record) + layer.g13.offset) /
+                     2688.0f;
+        out[i].s2 = *reinterpret_cast<float *>(
+                        static_cast<uint8_t *>(record) + layer.g2.offset) /
+                    2688.0f;
+      } else {
+        out[i].s13 = 1.0f;
+        out[i].s2 = 1.0f;
+      }
+      out[i].bytes = w13.nbytes() + s13.nbytes() + b13.nbytes() +
+                     w2.nbytes() + s2.nbytes() + b2.nbytes();
+    }
+    for (void *record : records)
+      std::free(record);
+    mx::eval(gpus);
+    mx::synchronize();
+    const char *dump_dir = std::getenv("ZEROMOE_MLX_DUMP_DIR");
+    if (dump_dir && *dump_dir && layer_idx == 0 && !expert_ids.empty()) {
+      std::ofstream idf(std::string(dump_dir) + "/store_expert_id.txt");
+      for (size_t di = 0; di < expert_ids.size(); ++di)
+        idf << expert_ids[di] << "\n";
+      mx::save(std::string(dump_dir) + "/store_w13.npy", out[0].w13.weight);
+      mx::save(std::string(dump_dir) + "/store_s13.npy", out[0].w13.scales);
+      mx::save(std::string(dump_dir) + "/store_w2.npy", out[0].w2.weight);
+      mx::save(std::string(dump_dir) + "/store_s2.npy", out[0].w2.scales);
+    }
+    return out;
+  }
+
+private:
+  std::vector<Layer> layers_;
+  int fd_ = -1;
+  int hidden_ = 0;
+  int intermediate_ = 0;
+};
+
 struct ExpertCache {
   const MlxTensorStore &store;
   const MlxConfig &config;
+  MlxExpertStore *disk_store = nullptr;
   size_t capacity_bytes = 0;
   size_t resident_bytes = 0;
   uint64_t hits = 0;
@@ -317,8 +533,9 @@ struct ExpertCache {
   };
   std::unordered_map<uint64_t, Entry> entries;
 
-  ExpertCache(const MlxTensorStore &s, const MlxConfig &c, size_t capacity)
-      : store(s), config(c), capacity_bytes(capacity) {}
+  ExpertCache(const MlxTensorStore &s, const MlxConfig &c, size_t capacity,
+              MlxExpertStore *disk = nullptr)
+      : store(s), config(c), disk_store(disk), capacity_bytes(capacity) {}
 
   static uint64_t key(int layer, int expert) {
     return (static_cast<uint64_t>(layer) << 32) |
@@ -327,6 +544,8 @@ struct ExpertCache {
 
   std::vector<ExpertWeights> load_many(int layer,
                                         const std::vector<int> &expert_ids) {
+    if (disk_store)
+      return disk_store->load_many(layer, expert_ids);
     const std::string pre =
         "model.layers." + std::to_string(layer) + ".mlp.experts.";
     const int f = config.text.intermediate_size;
@@ -493,7 +712,6 @@ struct ExpertCache {
       lru.remove(victim);
       ++evictions;
     }
-    mx::clear_cache();
     for (size_t j = 0; j < missing.size(); ++j) {
       const uint64_t k = key(layer, missing[j]);
       lru.push_front(k);
@@ -628,6 +846,7 @@ struct MlxInkling2::Impl {
   std::vector<std::pair<int, int>> schedule;
   std::vector<VisitState> visits;
   std::unique_ptr<ExpertCache> experts;
+  std::unique_ptr<MlxExpertStore> disk_store;
 
   mx::array embed_weight = empty_array();
   mx::array embed_scales = empty_array();
@@ -945,8 +1164,8 @@ struct MlxInkling2::Impl {
     mx::array denominator = mx::sum(weights, 1, true);
     weights = weights / (denominator + scalar(1e-20f)) *
               scalar(config.text.route_scale);
-    mx::eval(std::vector<mx::array>{indices, weights});
-    mx::synchronize();
+    mx::eval(indices);
+    indices.wait();
     const int32_t *ids = indices.data<int32_t>();
     const char *moe_dump = std::getenv("ZEROMOE_MLX_DUMP_DIR");
     auto moe_save = [&](const char *name, const mx::array &a) {
@@ -1652,7 +1871,7 @@ struct MlxInkling2::Impl {
                      static_cast<int>(tokens.size())),
           shape_of({static_cast<int64_t>(vocab)}));
       mx::eval(last);
-      mx::synchronize();
+      last.wait();
       const float *data = last.data<float>();
       logits.assign(data, data + vocab);
       if (std::getenv("ZEROMOE_MLX_DEBUG")) {
@@ -1722,6 +1941,28 @@ bool MlxInkling2::load(const std::string &model_dir,
   impl_->options = options;
   if (!impl_->store.open(model_dir, error))
     return false;
+  {
+    std::string store_dir = options.expert_store;
+    if (store_dir.empty()) {
+      const std::string candidate = model_dir + "/zeromoe_expert_store";
+      if (std::filesystem::exists(candidate + "/manifest.json"))
+        store_dir = candidate;
+    }
+    if (!store_dir.empty()) {
+      impl_->disk_store = std::make_unique<MlxExpertStore>();
+      if (!impl_->disk_store->open(store_dir, error)) {
+        impl_->disk_store.reset();
+        if (!options.expert_store.empty())
+          return false;
+        std::fprintf(stderr,
+                     "[MLX] expert store unavailable, using safetensors: %s\n",
+                     error.c_str());
+      } else {
+        std::fprintf(stderr, "[MLX] using compact expert store %s\n",
+                     store_dir.c_str());
+      }
+    }
+  }
   impl_->build_schedule();
   impl_->build_plan();
   plan_ = impl_->plan;
@@ -1730,7 +1971,8 @@ bool MlxInkling2::load(const std::string &model_dir,
   impl_->init_visits();
   impl_->position = 0;
   impl_->experts = std::make_unique<ExpertCache>(
-      impl_->store, impl_->config, impl_->plan.expert_cache_bytes);
+      impl_->store, impl_->config, impl_->plan.expert_cache_bytes,
+      impl_->disk_store.get());
   if (options.preload_experts_per_layer > 0)
     impl_->preload_experts(options.preload_experts_per_layer);
   position_ = 0;

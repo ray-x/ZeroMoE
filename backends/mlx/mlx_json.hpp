@@ -267,6 +267,21 @@ private:
   size_t pos_;
 };
 
+inline uint64_t uint64_or(const Value *v, uint64_t fallback) {
+  if (!v)
+    return fallback;
+  if (v->type == Type::Number)
+    return static_cast<uint64_t>(v->number_value);
+  if (v->type == Type::String) {
+    try {
+      return std::stoull(v->string_value);
+    } catch (...) {
+      return fallback;
+    }
+  }
+  return fallback;
+}
+
 inline int int_or(const Value *v, int fallback) {
   if (!v)
     return fallback;

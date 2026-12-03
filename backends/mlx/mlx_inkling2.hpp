@@ -18,6 +18,7 @@ struct MlxSessionOptions {
   // 0 selects a cache sized from the live MLX device budget.
   size_t expert_cache_bytes = 0;
   int preload_experts_per_layer = 0;
+  std::string expert_store;
   // Fraction of the device's recommended working set the runtime may plan
   // for.  The rest is left to macOS and the page cache.
   float memory_fraction = 0.92f;
@@ -33,6 +34,7 @@ struct MlxMemoryPlan {
   size_t workspace_bytes = 0;
   size_t expert_cache_bytes = 0;
   int preload_experts_per_layer = 0;
+  std::string expert_store;
   size_t expert_bytes_on_disk = 0;
 };
 
