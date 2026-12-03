@@ -121,6 +121,113 @@ option(ZEROMOE_METAL
        "Enable Apple Metal/MPS dispatch for prefill-sized F32 matmul (Apple Silicon)"
        ${_ZEROMOE_METAL_DEFAULT})
 
+# MLX is the native Apple-silicon tensor runtime (Metal GPU + unified memory).
+# It is an optional backend: the GGUF CPU engine remains the macOS default.
+set(_ZEROMOE_MLX_DEFAULT OFF)
+if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64")
+    set(_ZEROMOE_MLX_DEFAULT ON)
+endif()
+option(ZEROMOE_MLX
+       "Enable the native MLX backend for macOS safetensors models"
+       ${_ZEROMOE_MLX_DEFAULT})
+
+if(ZEROMOE_MLX AND NOT (APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64"))
+    message(STATUS "ZeroMoE: MLX backend is Apple-silicon only; disabling ZEROMOE_MLX")
+    set(ZEROMOE_MLX OFF CACHE BOOL "Enable the native MLX backend for macOS safetensors models" FORCE)
+endif()
+
+set(ZEROMOE_MLX_INCLUDE_DIR "" CACHE PATH "MLX include directory")
+set(ZEROMOE_MLX_LIBRARY "" CACHE FILEPATH "libmlx shared library")
+if(ZEROMOE_MLX)
+    find_path(_ZEROMOE_MLX_INCLUDE mlx/mlx.h
+        HINTS ${ZEROMOE_MLX_INCLUDE_DIR} ${MLX_ROOT}/include
+        PATHS /opt/homebrew/include /usr/local/include)
+    find_library(_ZEROMOE_MLX_LIBRARY mlx
+        HINTS ${ZEROMOE_MLX_LIBRARY} ${MLX_ROOT}/lib
+        PATHS /opt/homebrew/lib /usr/local/lib)
+    if(NOT _ZEROMOE_MLX_INCLUDE OR NOT _ZEROMOE_MLX_LIBRARY)
+        # Fall back to the Python wheel, which ships headers and libmlx.dylib.
+        find_package(Python3 COMPONENTS Interpreter QUIET)
+        if(Python3_Interpreter_FOUND)
+            execute_process(
+                COMMAND "${Python3_EXECUTABLE}" -c
+                    "import mlx.core,os;p=os.path.dirname(mlx.core.__file__);print(os.path.join(p,'include'));print(os.path.join(p,'lib'))"
+                OUTPUT_VARIABLE _ZEROMOE_MLX_PY_PATHS
+                OUTPUT_STRIP_TRAILING_WHITESPACE
+                ERROR_QUIET)
+            if(_ZEROMOE_MLX_PY_PATHS)
+                string(REPLACE "\n" ";" _ZEROMOE_MLX_PY_PATHS "${_ZEROMOE_MLX_PY_PATHS}")
+                list(GET _ZEROMOE_MLX_PY_PATHS 0 _ZEROMOE_MLX_PY_INCLUDE)
+                list(GET _ZEROMOE_MLX_PY_PATHS 1 _ZEROMOE_MLX_PY_LIB)
+                find_path(_ZEROMOE_MLX_INCLUDE mlx/mlx.h HINTS ${_ZEROMOE_MLX_PY_INCLUDE} NO_DEFAULT_PATH)
+                find_library(_ZEROMOE_MLX_LIBRARY mlx HINTS ${_ZEROMOE_MLX_PY_LIB} NO_DEFAULT_PATH)
+                if(_ZEROMOE_MLX_LIBRARY)
+                    get_filename_component(_ZEROMOE_MLX_RUNTIME_DIR "${_ZEROMOE_MLX_LIBRARY}" DIRECTORY)
+                endif()
+            endif()
+        endif()
+    endif()
+    if(_ZEROMOE_MLX_INCLUDE AND _ZEROMOE_MLX_LIBRARY)
+        set(ZEROMOE_MLX_INCLUDE_DIR "${_ZEROMOE_MLX_INCLUDE}" CACHE PATH "" FORCE)
+        set(ZEROMOE_MLX_LIBRARY "${_ZEROMOE_MLX_LIBRARY}" CACHE FILEPATH "" FORCE)
+        if(NOT _ZEROMOE_MLX_RUNTIME_DIR)
+            get_filename_component(_ZEROMOE_MLX_RUNTIME_DIR "${_ZEROMOE_MLX_LIBRARY}" DIRECTORY)
+        endif()
+        message(STATUS "ZeroMoE: MLX backend enabled (${ZEROMOE_MLX_LIBRARY})")
+    else()
+        message(STATUS "ZeroMoE: MLX not found; install mlx or set ZEROMOE_MLX_LIBRARY/INCLUDE_DIR")
+        set(ZEROMOE_MLX OFF)
+    endif()
+endif()
+
+option(ZEROMOE_MLX_ONLY
+       "Configure only the MLX backend (skip the GGML/CPU engine)"
+       OFF)
+if(ZEROMOE_MLX_ONLY AND ZEROMOE_MLX)
+    message(STATUS "ZeroMoE: MLX-only configure")
+    enable_testing()
+    add_library(zeromoe_mlx_runtime STATIC
+        backends/mlx/mlx_tokenizer.cpp
+        backends/mlx/mlx_config.cpp
+        backends/mlx/mlx_weights.cpp
+        backends/mlx/mlx_inkling2.cpp
+        backends/mlx/ane_bridge.mm
+        models/base/safetensors_adapter.cpp)
+    target_include_directories(zeromoe_mlx_runtime PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/models
+        ${CMAKE_CURRENT_SOURCE_DIR}/models/base
+        ${CMAKE_CURRENT_SOURCE_DIR}/core
+        ${CMAKE_CURRENT_SOURCE_DIR}/backends/mlx
+        ${ZEROMOE_MLX_INCLUDE_DIR})
+    target_link_libraries(zeromoe_mlx_runtime PUBLIC ${ZEROMOE_MLX_LIBRARY})
+    if(TARGET PkgConfig::PCRE2)
+        target_link_libraries(zeromoe_mlx_runtime PUBLIC PkgConfig::PCRE2)
+        target_compile_definitions(zeromoe_mlx_runtime PUBLIC ZEROMOE_USE_PCRE2=1)
+    endif()
+    find_library(COREML_FRAMEWORK CoreML REQUIRED)
+    find_library(FOUNDATION_FRAMEWORK Foundation REQUIRED)
+    target_link_libraries(zeromoe_mlx_runtime PUBLIC
+        ${COREML_FRAMEWORK} ${FOUNDATION_FRAMEWORK})
+    set_source_files_properties(backends/mlx/ane_bridge.mm
+        PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+
+    add_executable(zeromoe_mlx backends/mlx/mlx_main.cpp)
+    target_link_libraries(zeromoe_mlx PRIVATE zeromoe_mlx_runtime)
+    set_target_properties(zeromoe_mlx PROPERTIES
+        BUILD_RPATH "${_ZEROMOE_MLX_RUNTIME_DIR}")
+    if(TARGET PkgConfig::PCRE2)
+        add_executable(mlx_tokenizer_test tests/test_mlx_tokenizer.cpp)
+        target_link_libraries(mlx_tokenizer_test PRIVATE zeromoe_mlx_runtime)
+        add_test(NAME mlx_tokenizer COMMAND mlx_tokenizer_test)
+    endif()
+    add_executable(mlx_safetensors_test tests/test_mlx_safetensors.cpp)
+    target_link_libraries(mlx_safetensors_test PRIVATE zeromoe_mlx_runtime)
+    add_test(NAME mlx_safetensors COMMAND mlx_safetensors_test)
+    message(STATUS "ZeroMoE: MLX-only configure done")
+    return()
+endif()
+
 # Resolve the architecture list before add_subdirectory(ggml): ggml-cuda
 # creates its CUDA targets during that call, so detecting architectures later
 # would affect ZeroMoE's kernels but leave ggml-cuda with a different target.
@@ -1385,6 +1492,56 @@ else()
     endif()
     if(OpenMP_CXX_FOUND)
         target_link_libraries(zeromoe_cpu_runtime PUBLIC OpenMP::OpenMP_CXX)
+    endif()
+
+    # ------------------------------------------------------------------
+    # Native MLX backend (Apple silicon, safetensors)
+    # ------------------------------------------------------------------
+    if(ZEROMOE_MLX)
+        add_library(zeromoe_mlx_runtime STATIC
+            backends/mlx/mlx_tokenizer.cpp
+            backends/mlx/mlx_config.cpp
+            backends/mlx/mlx_weights.cpp
+            backends/mlx/mlx_inkling2.cpp
+            backends/mlx/ane_bridge.mm
+            models/base/safetensors_adapter.cpp)
+        target_include_directories(zeromoe_mlx_runtime PUBLIC
+            ${ZEROMOE_INCLUDE_DIRS}
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/models
+            ${CMAKE_CURRENT_SOURCE_DIR}/models/base
+            ${CMAKE_CURRENT_SOURCE_DIR}/core
+            ${CMAKE_CURRENT_SOURCE_DIR}/backends/mlx
+            ${ZEROMOE_MLX_INCLUDE_DIR})
+        target_link_libraries(zeromoe_mlx_runtime PUBLIC ${ZEROMOE_MLX_LIBRARY})
+        find_library(COREML_FRAMEWORK CoreML REQUIRED)
+        find_library(FOUNDATION_FRAMEWORK Foundation REQUIRED)
+        target_link_libraries(zeromoe_mlx_runtime PUBLIC
+            ${COREML_FRAMEWORK} ${FOUNDATION_FRAMEWORK})
+        zeromoe_enable_inkling_tokenizer(zeromoe_mlx_runtime PUBLIC)
+        if(TARGET PkgConfig::PCRE2)
+            target_compile_definitions(zeromoe_mlx_runtime PUBLIC ZEROMOE_USE_PCRE2=1)
+        endif()
+        set_source_files_properties(backends/mlx/ane_bridge.mm
+            PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+
+        add_executable(zeromoe_mlx backends/mlx/mlx_main.cpp)
+        target_link_libraries(zeromoe_mlx PRIVATE zeromoe_mlx_runtime)
+        target_compile_definitions(zeromoe_mlx PRIVATE
+            ZEROMOE_BUILD_TYPE="$<CONFIG>"
+            ${ZEROMOE_VERSION_DEFINITIONS})
+        set_target_properties(zeromoe_mlx PROPERTIES
+            BUILD_RPATH "${_ZEROMOE_MLX_RUNTIME_DIR}"
+            BUILD_WITH_INSTALL_RPATH OFF)
+
+        if(TARGET PkgConfig::PCRE2)
+            add_executable(mlx_tokenizer_test tests/test_mlx_tokenizer.cpp)
+            target_link_libraries(mlx_tokenizer_test PRIVATE zeromoe_mlx_runtime)
+            add_test(NAME mlx_tokenizer COMMAND mlx_tokenizer_test)
+        endif()
+        add_executable(mlx_safetensors_test tests/test_mlx_safetensors.cpp)
+        target_link_libraries(mlx_safetensors_test PRIVATE zeromoe_mlx_runtime)
+        add_test(NAME mlx_safetensors COMMAND mlx_safetensors_test)
     endif()
 
     # Tools

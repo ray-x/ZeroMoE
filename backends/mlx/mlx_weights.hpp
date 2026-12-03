@@ -1,0 +1,57 @@
+#pragma once
+
+#include "mlx_config.hpp"
+#include "mlx_ops.hpp"
+#include "safetensors_adapter.hpp"
+
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace zeromoe::mlx {
+
+// Read-only view over the model directory's safetensors shards.  Tensor
+// metadata comes from the existing SafetensorsAdapter; bytes are read with
+// pread so an expert slice never materializes the whole stacked tensor.
+class MlxTensorStore {
+public:
+  MlxTensorStore() = default;
+  ~MlxTensorStore();
+  MlxTensorStore(const MlxTensorStore &) = delete;
+  MlxTensorStore &operator=(const MlxTensorStore &) = delete;
+
+  bool open(const std::string &dir, std::string &error);
+  const SafetensorsTensorInfo *find(const std::string &name) const;
+  bool has(const std::string &name) const { return find(name) != nullptr; }
+  size_t tensor_bytes(const std::string &name) const;
+
+  // Load a row range of one tensor into MLX-owned device memory.  Bytes are
+  // read from a process-lifetime read-only mmap, so the source pages stay
+  // file-backed and can be reclaimed by macOS instead of being copied into a
+  // second host buffer.  For a rank-1 tensor row_begin/row_end are ignored
+  // when row_end == 0.
+  mx::array load_rows(const SafetensorsTensorInfo &info, int64_t row_begin,
+                      int64_t row_end) const;
+  mx::array load_rows(const std::string &name, int64_t row_begin,
+                      int64_t row_end) const;
+  mx::array load(const std::string &name) const;
+
+  MlxQuantizedWeight load_quantized(const std::string &base,
+                                    const MlxConfig &config) const;
+
+  const SafetensorsModelInfo &model() const { return model_; }
+
+private:
+  struct MappedFile {
+    void *base = nullptr;
+    size_t size = 0;
+    int fd = -1;
+  };
+  const MappedFile &map_for(const std::string &path) const;
+
+  SafetensorsModelInfo model_;
+  mutable std::unordered_map<std::string, MappedFile> maps_;
+};
+
+} // namespace zeromoe::mlx
