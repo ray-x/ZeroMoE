@@ -783,6 +783,9 @@ struct V41CacheMoeSite {
   const int *decode_pos = nullptr;
   bool cpu_cold_graph = false;
   bool cpu_cold_prefill = false;
+  // Prefill with a CPU lane: src[1] is the next layer's router top-12 on this layer's FFN input; the route node asks
+  // the prefetch workers to read the predicted experts that are only on disk (deepseek_prefill_read_ahead).
+  bool read_ahead = false;
   // Decode: the router (ffn_norm, gate, sqrt-softplus, bias, top-k, weight
   // normalization) runs as graph ops on the GPU. The node receives only the
   // top-k ids (src[0], I32) and weights (src[1], F32) and the payload carries
@@ -824,11 +827,33 @@ struct V41CacheMoeSite {
   size_t cpu_ggml_grouped_experts = 0;
   size_t cpu_quant_grouped_experts = 0;
   size_t cpu_scalar_experts = 0;
+  // Prefill expert rounds (deepseek_prefill_expert_rounds): experts that got no VRAM slot in the route node are
+  // uploaded and computed in further GPU rounds on the graph GPU instead of on the CPU lane. deferred is in upload
+  // order (most routed first); deferred_pins holds their DDR blocks, pinned until uploaded.
+  int rounds = 0;          // extra rounds built into this layer's graph
+  int round_capacity = 0;  // slots one round fills: this layer's unpinned slots on the graph GPU
+  // deepseek_prefill_helper_slots: staging on the second GPU (not cache slots). Each round also loads this many deferred
+  // experts there and computes them; their routes are the second half of the round node's output.
+  V41CachePool helper;
+  std::vector<int> deferred;
+  std::vector<MoEExpertBlock *> deferred_pins;
+  size_t deferred_next = 0;
+  RAMSafetyManager *deferred_ram = nullptr;
+  struct RoundNode { V41CacheMoeSite *site = nullptr; int round = 0; };
+  std::vector<std::unique_ptr<RoundNode>> round_nodes;
+  void drop_deferred() {  // normally empty after the last round; unpins what an aborted request left
+    for (size_t i = deferred_next; i < deferred_pins.size(); ++i)
+      if (deferred_pins[i]) deferred_ram->ram_unpin(*deferred_pins[i]);
+    deferred.clear();
+    deferred_pins.clear();
+    deferred_next = 0;
+  }
   void release() {
     for (auto &h : holds) h.topo->release_hold(h.layer, h.expert, h.ptr, false);
     holds.clear();
   }
   ~V41CacheMoeSite() {
+    drop_deferred();
     release();
     for (auto &x : xfers) {
       if (x->ev) cudaEventDestroy(x->ev);
@@ -856,6 +881,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   auto &e = *g.engine;
   const auto &c = e.model_file.architecture_config;
   if (site.cpu_job.valid()) site.cpu_job.get();
+  site.drop_deferred();
   RAMSafetyManager *ram = nullptr;
   LockFreePrefetcher *prefetch = nullptr;
   LayerScratch *scratch = nullptr;
@@ -1080,6 +1106,28 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       ram_pins.blocks[(size_t)load_ids[i]] = block;
       batch_blocks[(size_t)load_ids[i]] = block;
     }
+  }
+  // After this layer's own reads, so they are not delayed by the next layer's.
+  if (site.read_ahead && prefetch && dst->src[1]) {
+    const int next = site.layer + 1;
+    const int min_votes = g.engine->dsv41_prefill_read_ahead;
+    const auto *pid = static_cast<const int32_t *>(dst->src[1]->data);
+    const int64_t n_ids = ggml_nelements(dst->src[1]);
+    std::vector<int> votes((size_t)c.n_experts, 0);
+    for (int64_t i = 0; i < n_ids; ++i)
+      if (pid[i] >= 0 && pid[i] < c.n_experts) ++votes[(size_t)pid[i]];
+    std::vector<std::pair<int, int>> cand;
+    for (int expert = 0; expert < c.n_experts; ++expert) {
+      if (votes[(size_t)expert] < min_votes || ram->is_ram_resident(next, expert)) continue;
+      {
+        std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
+        if (topo->find_expert(next, expert)) continue;
+      }
+      cand.push_back({votes[(size_t)expert], expert});
+    }
+    std::stable_sort(cand.begin(), cand.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+    for (const auto &[count, expert] : cand) prefetch->push_hint(next, expert);
+    LOG_INFO("[DSV41-PREFILL-READAHEAD] layer=%d next_layer_reads=%zu\n", site.layer, cand.size());
   }
   if (site.cpu_cold_prefill) {
     int staged = 0;
@@ -1577,6 +1625,25 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
     }
   }
 
+  // Prefill rounds take the spill first; what exceeds their capacity stays on the CPU lane. Deferred experts keep
+  // owner < 0, so this round's payload masks their routes like any other spilled expert.
+  if (site.cpu_cold_prefill && site.rounds > 0 && !site.cpu_experts.empty()) {
+    int capacity = 0;
+    {
+      std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
+      for (const auto &slot : topo->expert_vram_cache)
+        if (slot.gpu_id == g.device && slot.pool_layer == site.layer && !slot.pinned && !slot.memcpy_broken)
+          ++capacity;
+    }
+    site.round_capacity = capacity;
+    const size_t n = std::min(site.cpu_experts.size(), (size_t)site.rounds * (size_t)(capacity + site.helper.slots));
+    site.deferred.assign(site.cpu_experts.begin(), site.cpu_experts.begin() + n);
+    site.deferred_pins.reserve(n);
+    for (int expert : site.deferred) site.deferred_pins.push_back(cpu_spill_pins.take((size_t)expert));
+    site.cpu_experts.erase(site.cpu_experts.begin(), site.cpu_experts.begin() + n);
+    site.deferred_ram = ram;
+  }
+
   if (site.cpu_cold_graph && !site.cpu_experts.empty()) {
     if (!site.cpu_cold_prefill) {
       site.cpu_route_weights.assign(site.cpu_experts.size(), 0.0f);
@@ -1909,12 +1976,125 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
     return std::chrono::duration<double, std::milli>(b - a).count();
   };
   LOG_INFO("[DSV41-CACHE-MOE] layer=%d tokens=%d held=%zu misses=%d "
-           "staged=%d cpu_spill=%zu "
+           "staged=%d cpu_spill=%zu deferred=%zu round_capacity=%d helper_slots=%d "
            "route_ms=%.3f upload_ms=%.3f payload_ms=%.3f prefetched=%d "
            "graph-owned expert bytes=0\n",
            site.layer, g.S, site.holds.size(), misses, staged_misses,
-           site.cpu_experts.size(),
+           site.cpu_experts.size(), site.deferred.size(), site.round_capacity, site.helper.slots,
            ms(start, routed), ms(routed, uploaded), ms(uploaded, done), prefetched);
+}
+
+// One extra prefill round of a layer. Its input depends on the previous round's kernels, so that round's slots can be
+// reused: release them, upload the next batch of deferred experts into the graph GPU's slots of this layer and write
+// the routes [2 * topk, S] (slot id or -1, weight) this round computes. With a helper GPU the batch is shared: its
+// experts go into the helper staging over its own link at the same time, and the output is [4 * topk, S].
+void v41_prefill_round_node(ggml_tensor *dst, int ith, int, void *ud) {
+  if (ith) return;
+  auto &rn = *static_cast<V41CacheMoeSite::RoundNode *>(ud);
+  auto &site = *rn.site;
+  auto &g = *site.g;
+  const auto &c = g.engine->model_file.architecture_config;
+  RAMSafetyManager *ram = nullptr;
+  LockFreePrefetcher *prefetch = nullptr;
+  LayerScratch *scratch = nullptr;
+  if (!deepseek_v41_graph_runtime(*g.engine, ram, prefetch, scratch) || !ram->vram_cache)
+    throw std::runtime_error("DeepSeek prefill round needs bound VRAM slot pools");
+  auto *topo = ram->vram_cache;
+  const V41CachePool *pool = nullptr;
+  for (const auto &p : site.pools)
+    if (p.backend == g.cuda && !p.shared_dynamic) pool = &p;
+  if (!pool) throw std::runtime_error("DeepSeek prefill round has no graph-GPU slot pool");
+  std::vector<int> physical((size_t)c.n_experts, -1);
+  std::vector<int> helper_slot((size_t)c.n_experts, -1);
+  const size_t total = (size_t)(site.round_capacity + site.helper.slots);
+  const size_t take = std::min(site.deferred.size() - site.deferred_next, total);
+  // The helper's share follows its slot count and comes from the end of the batch (the least routed experts).
+  const size_t on_helper = total ? take * (size_t)site.helper.slots / total : 0;
+  const size_t on_graph = take - on_helper;
+  if (take) site.release();
+  cudaStream_t helper_stream = nullptr;
+  if (on_helper) {
+    for (const auto &dev : topo->devices)
+      if (dev.id == site.helper.device) helper_stream = dev.copy_stream;
+    int previous = 0;
+    cudaGetDevice(&previous);
+    cudaSetDevice(site.helper.device);
+    bool ok = helper_stream != nullptr;
+    for (size_t i = 0; ok && i < on_helper; ++i) {
+      const size_t at = site.deferred_next + on_graph + i;
+      auto *block = site.deferred_pins[at];
+      const size_t bytes = block && block->slab_buffer
+          ? block->gate_proj.meta.size_bytes + block->up_proj.meta.size_bytes + block->down_proj.meta.size_bytes : 0;
+      ok = bytes && bytes <= site.helper.stride &&
+           cudaMemcpyAsync(site.helper.base + i * site.helper.stride, block->slab_buffer, bytes,
+                           cudaMemcpyHostToDevice, helper_stream) == cudaSuccess;
+      helper_slot[(size_t)site.deferred[at]] = (int)i;
+    }
+    cudaSetDevice(previous);
+    if (!ok) throw std::runtime_error("DeepSeek prefill round could not load the helper GPU, layer " +
+                                      std::to_string(site.layer));
+  }
+  for (size_t i = 0; i < on_graph; ++i) {
+    const int expert = site.deferred[site.deferred_next];
+    auto *block = site.deferred_pins[site.deferred_next];
+    if (!block || !block->slab_buffer)
+      throw std::runtime_error("DeepSeek prefill round lost a pinned DDR expert");
+    const size_t bytes = block->gate_proj.meta.size_bytes + block->up_proj.meta.size_bytes +
+                         block->down_proj.meta.size_bytes;
+    {
+      std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
+      auto *loc = topo->find_expert(site.layer, expert);
+      if (!loc || !loc->device_ptr)
+        loc = topo->upload_expert(site.layer, expert, block->slab_buffer, bytes, pool->device);
+      if (!loc || !loc->device_ptr || !loc->upload_ready || loc->gpu_id != pool->device ||
+          !topo->hold_for_compute(site.layer, expert, loc->device_ptr, false))
+        throw std::runtime_error("DeepSeek prefill round could not stage layer " + std::to_string(site.layer) +
+                                 " expert " + std::to_string(expert));
+      site.holds.push_back({topo, site.layer, expert, loc->device_ptr});
+      if (!v41_cache_pool_slot(*pool, loc->device_ptr, physical[(size_t)expert]))
+        throw std::runtime_error("DeepSeek prefill round slot is outside the graph-GPU pool");
+    }
+    ram->ram_unpin(*block);
+    site.deferred_pins[site.deferred_next] = nullptr;
+    ++site.deferred_next;
+  }
+  if (on_helper) {
+    if (cudaStreamSynchronize(helper_stream) != cudaSuccess)
+      throw std::runtime_error("DeepSeek prefill helper upload failed, layer " + std::to_string(site.layer));
+    for (size_t i = 0; i < on_helper; ++i) {
+      ram->ram_unpin(*site.deferred_pins[site.deferred_next]);
+      site.deferred_pins[site.deferred_next] = nullptr;
+      ++site.deferred_next;
+    }
+  }
+  if (rn.round + 1 == site.rounds && site.deferred_next < site.deferred.size())
+    throw std::runtime_error("DeepSeek prefill rounds left experts uncomputed at layer " + std::to_string(site.layer));
+  float *out = static_cast<float *>(dst->data);
+  const size_t width = (size_t)dst->ne[0];  // [ids, weights] for the graph pool, then for the helper if there is one
+  for (int t = 0; t < g.S; ++t)
+    for (int k = 0; k < c.topk; ++k) {
+      const size_t flat = (size_t)t * c.topk + k;
+      const int expert = scratch->tok_topk_ids[flat];
+      const int slot = physical[(size_t)expert];
+      out[(size_t)t * width + k] = (float)slot;
+      out[(size_t)t * width + c.topk + k] = slot >= 0 ? scratch->tok_topk_weights[flat] : 0.0f;
+      if (width > (size_t)(2 * c.topk)) {
+        const int helper = helper_slot[(size_t)expert];
+        out[(size_t)t * width + 2 * c.topk + k] = (float)helper;
+        out[(size_t)t * width + 3 * c.topk + k] = helper >= 0 ? scratch->tok_topk_weights[flat] : 0.0f;
+      }
+    }
+}
+
+// Expert types whose batched CUDA MUL_MAT_ID takes the MMQ path, which skips negative ids (patches/ggml 0006).
+bool v41_type_skips_masked_routes(int type) {
+  switch (type) {
+  case GGML_TYPE_Q4_0: case GGML_TYPE_Q8_0: case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K: case GGML_TYPE_Q4_K:
+  case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K: case GGML_TYPE_IQ1_S: case GGML_TYPE_IQ1_M: case GGML_TYPE_IQ2_XXS:
+  case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ4_XS:
+  case GGML_TYPE_IQ4_NL: return true;
+  default: return false;
+  }
 }
 
 void v41_cache_cpu_merge_node(ggml_tensor *dst, int ith, int, void *ud) {
@@ -2236,6 +2416,21 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
       }
     }
     ptr->gpu_routes = true;
+  } else if (ptr->cpu_cold_prefill && g.engine->dsv41_prefill_read_ahead > 0 && g.S >= 64 &&
+             layer + 1 < g.dsv41_layer_hi) {
+    const std::string q = "blk." + std::to_string(layer + 1) + ".";
+    auto *nw = v41_weight(g, g.ctx, q + "ffn_norm.weight");
+    auto *rw = v41_weight(g, g.ctx, q + "ffn_gate_inp.weight");
+    ggml_tensor *bias = resident(*g.engine, q + "exp_probs_b.bias")
+                            ? v41_weight(g, g.ctx, q + "exp_probs_b.bias") : nullptr;
+    if (nw && rw) {
+      auto *px = ggml_mul(g.ctx, ggml_rms_norm(g.ctx, cur, c.eps), nw);
+      auto *pp = ggml_sqrt(g.ctx, ggml_softplus(g.ctx, ggml_mul_mat(g.ctx, rw, px)));
+      if (bias) pp = ggml_add(g.ctx, pp, bias);
+      route_args[1] = ggml_cont(g.ctx, ggml_argsort_top_k(g.ctx, pp, 12));
+      n_route_args = 2;
+      ptr->read_ahead = true;
+    }
   }
   const int x_width = ptr->gpu_routes ? 0 : g.D;
   const int width = x_width + int(ptr->pools.size()) * 2 * c.topk;
@@ -2256,11 +2451,12 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
   if (!x) x = ggml_cont(g.ctx, ggml_view_2d(g.ctx, payload, g.D, g.S, payload->nb[1], 0));
   auto *x3 = ggml_reshape_3d(g.ctx, x, g.D, 1, g.S);
   ggml_tensor *sum = nullptr;
+  moe_routed::ExpertWeights graph_pool_weights;  // the graph GPU's compact pool, reused by the prefill rounds
+  bool has_graph_pool = false;
   std::vector<std::pair<ggml_tensor *, V41CachePool>> remote;
   std::map<ggml_backend_t, ggml_tensor *> payload_copy;
-  for (size_t b = 0; b < ptr->pools.size(); ++b) {
-    const auto &pool = ptr->pools[b];
-    auto tensor = [&](const GGUFTensor *m, size_t offset, int ne0, int ne1) {
+  // A view of one weight plane over a slot pool (one expert per slot), bound to the pool's backend.
+  auto pool_tensor = [&](const V41CachePool &pool, const GGUFTensor *m, size_t offset, int ne0, int ne1) {
       auto *t = ggml_new_tensor_3d(g.ctx, (ggml_type)m->type, ne0, ne1, pool.slots);
       if (!t || !pool.base || ne0 <= 0 || ne1 <= 0 ||
           pool.slots <= 0 || pool.stride == 0 ||
@@ -2295,6 +2491,11 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
       t->data = pool.base + offset; t->buffer = pool.marker;
       ggml_set_name(t, ("dsv41_cache_view_gpu" + std::to_string(pool.device)).c_str());
       return t;
+  };
+  for (size_t b = 0; b < ptr->pools.size(); ++b) {
+    const auto &pool = ptr->pools[b];
+    auto tensor = [&](const GGUFTensor *m, size_t offset, int ne0, int ne1) {
+      return pool_tensor(pool, m, offset, ne0, ne1);
     };
     moe_routed::ExpertWeights ew;
     ew.gate = tensor(gm, 0, g.D, c.moe_inter);
@@ -2305,6 +2506,10 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
                 layer, pool.device, (void *)ew.gate, (void *)ew.up,
                 (void *)ew.down, pool.stride, pool.slots, gb, ub, db);
       return nullptr;
+    }
+    if (pool.backend == g.cuda && !pool.shared_dynamic) {
+      graph_pool_weights = ew;
+      has_graph_pool = true;
     }
     const int route_width = width - x_width;
     // A host-built payload reaches each GPU as one copy of the whole row, sliced there, instead of the scheduler copying
@@ -2409,7 +2614,8 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
     shared_act = ggml_swiglu_split(g.ctx, gate, up);
   auto *shared = v41_matmul(g.ctx, sd, shared_act);
   auto *combined = sum ? ggml_add(g.ctx, sum, shared) : shared;
-  for (auto &[branch, pool] : remote) {
+  // Adds another GPU's [D, S] partial sum to `combined` through the send/recv markers.
+  auto add_remote = [&](ggml_tensor *branch, const V41CachePool &pool) -> bool {
     auto x = std::make_unique<V41CacheMoeSite::Xfer>();
     x->bytes = (size_t)g.D * g.S * sizeof(float);
     int prev = 0;
@@ -2418,7 +2624,7 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
     const bool ok = cudaEventCreateWithFlags(&x->ev, cudaEventDisableTiming) == cudaSuccess &&
                     cudaHostAlloc(reinterpret_cast<void **>(&x->host), x->bytes, cudaHostAllocPortable) == cudaSuccess;
     cudaSetDevice(prev);
-    if (!ok) { LOG_ERROR("[DSV41-CACHE-MOE] layer=%d cross-GPU transfer setup failed\n", layer); return nullptr; }
+    if (!ok) { LOG_ERROR("[DSV41-CACHE-MOE] layer=%d cross-GPU transfer setup failed\n", layer); return false; }
     x->send.enqueue = v41_xfer_send; x->send.user = x.get();
     x->recv.enqueue = v41_xfer_recv; x->recv.user = x.get();
     auto *send = v41_xfer_marker(g, x->send, branch, pool.backend, "dsv41_xfer_send_l", layer, false);
@@ -2438,6 +2644,103 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
     combined = ggml_add(g.ctx, combined, recv);
     ggml_backend_sched_set_tensor_backend(g.sched, combined, g.cuda);
     ptr->xfers.push_back(std::move(x));
+    return true;
+  };
+  for (auto &[branch, pool] : remote)
+    if (!add_remote(branch, pool)) return nullptr;
+  const int rounds = !g.decode_mode && g.S > 1 && ptr->cpu_cold_graph ? g.engine->dsv41_prefill_expert_rounds : 0;
+  if (rounds > 0 && has_graph_pool && mmid_inactive_route_id(false, true) == -1 &&
+      v41_type_skips_masked_routes((int)gm->type) && v41_type_skips_masked_routes((int)um->type) &&
+      v41_type_skips_masked_routes((int)dm->type)) {
+    ptr->rounds = rounds;
+    const float clamp = layer < (int)c.swiglu_clamp_exp.size() ? c.swiglu_clamp_exp[layer] : 0.0f;
+    // The helper: staging slots on the second GPU with this layer's slot stride, so rounds also run there.
+    moe_routed::ExpertWeights helper_weights;
+    ggml_tensor *helper_x = nullptr, *helper_sum = nullptr;
+    if (g.engine->dsv41_prefill_helper_slots > 0 && g.gpu1 && topo.expert_compact_layout &&
+        (size_t)layer < topo.expert_layer_slab_bytes.size()) {
+      for (int vi : topo.vault_gpus) {
+        const int device = topo.devices[(size_t)vi].id;
+        if (device == g.device) continue;
+        const size_t stride = topo.expert_layer_slab_bytes[(size_t)layer];
+        const size_t bytes = (size_t)g.engine->dsv41_prefill_helper_slots * topo.expert_max_slab_size;
+        uint8_t *base = topo.ensure_prefill_staging(device, bytes, (size_t)256 << 20);
+        auto marker = base && stride >= required_bytes ? ggml_backend_alloc_buffer(g.gpu1, 256) : nullptr;
+        if (!marker) {
+          LOG_WARN("[DSV41-CACHE-MOE] layer=%d no prefill staging of %zu MiB on GPU %d; rounds stay on the graph GPU\n",
+                   layer, bytes >> 20, device);
+          break;
+        }
+        g.gpu1_buffers.push_back(marker);
+        ggml_backend_buffer_set_usage(marker, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ptr->helper = {device, g.gpu1, marker, base, stride,
+                       (int)std::min<size_t>((size_t)g.engine->dsv41_prefill_helper_slots, bytes / stride), false};
+        helper_weights.gate = pool_tensor(ptr->helper, gm, 0, g.D, c.moe_inter);
+        helper_weights.up = pool_tensor(ptr->helper, um, gb, g.D, c.moe_inter);
+        helper_weights.down = pool_tensor(ptr->helper, dm, gb + ub, c.moe_inter, g.D);
+        if (!helper_weights.valid()) return nullptr;
+        // One copy of the layer's FFN input on the helper, shared by all its rounds.
+        helper_x = ggml_cont(g.ctx, x3);
+        ggml_backend_sched_set_tensor_backend(g.sched, helper_x, g.gpu1);
+        break;
+      }
+    }
+    const int route_width = (helper_x ? 4 : 2) * c.topk;
+    for (int round = 0; round < rounds; ++round) {
+      auto node = std::make_unique<V41CacheMoeSite::RoundNode>();
+      node->site = ptr;
+      node->round = round;
+      // One element of the running sum: orders the round node after the previous round on both GPUs.
+      auto *dep = ggml_cont(g.ctx, ggml_view_1d(g.ctx, combined, 1, 0));
+      ggml_backend_sched_set_tensor_backend(g.sched, dep, g.cuda);
+      ggml_tensor *args[2] = {dep};
+      int n_args = 1;
+      if (helper_sum) {  // the helper's previous round must finish before its slots are overwritten
+        auto *helper_dep = ggml_cont(g.ctx, ggml_view_1d(g.ctx, helper_sum, 1, 0));
+        ggml_backend_sched_set_tensor_backend(g.sched, helper_dep, g.gpu1);
+        args[n_args++] = helper_dep;
+      }
+      auto *routes = ggml_custom_4d(g.ctx, GGML_TYPE_F32, route_width, g.S, 1, 1, args, n_args,
+                                    v41_prefill_round_node, 1, node.get());
+      if (!routes) return nullptr;
+      ggml_backend_sched_set_tensor_backend(g.sched, routes, g.cpu);
+      ptr->round_nodes.push_back(std::move(node));
+      auto *src = ggml_cont(g.ctx, routes);
+      auto *ids_f = ggml_cont(g.ctx, ggml_view_2d(g.ctx, src, c.topk, g.S, src->nb[1], 0));
+      auto *ids = ggml_cast(g.ctx, ids_f, GGML_TYPE_I32);
+      auto *weights_2d = ggml_cont(g.ctx, ggml_view_2d(g.ctx, src, c.topk, g.S, src->nb[1], c.topk * sizeof(float)));
+      auto *weights = ggml_reshape_3d(g.ctx, weights_2d, 1, c.topk, g.S);
+      for (ggml_tensor *t : {src, ids_f, ids, weights_2d})
+        ggml_backend_sched_set_tensor_backend(g.sched, t, g.cuda);
+      auto ffn = moe_routed::expert_ffn(g.ctx, graph_pool_weights, x3, ids, clamp, swiglu_clamp_fused());
+      if (!ffn.down) return nullptr;
+      auto *weighted = ggml_mul(g.ctx, ffn.down, weights);
+      auto *branch = moe_routed::sum_topk(g.ctx, weighted, g.D, g.S, c.topk);
+      for (ggml_tensor *t : {ffn.gate_up, ffn.gate, ffn.up, ffn.act, ffn.down})
+        if (t) ggml_backend_sched_set_tensor_backend(g.sched, t, g.cuda);
+      ggml_backend_sched_set_tensor_backend(g.sched, weighted, g.cuda);
+      ggml_backend_sched_set_tensor_backend(g.sched, branch, g.cuda);
+      combined = ggml_add(g.ctx, combined, branch);
+      ggml_backend_sched_set_tensor_backend(g.sched, combined, g.cuda);
+      if (helper_x) {
+        auto *h_src = ggml_cont(g.ctx, routes);
+        auto *h_ids_f = ggml_cont(g.ctx, ggml_view_2d(g.ctx, h_src, c.topk, g.S, h_src->nb[1],
+                                                      (size_t)2 * c.topk * sizeof(float)));
+        auto *h_ids = ggml_cast(g.ctx, h_ids_f, GGML_TYPE_I32);
+        auto *h_weights_2d = ggml_cont(g.ctx, ggml_view_2d(g.ctx, h_src, c.topk, g.S, h_src->nb[1],
+                                                           (size_t)3 * c.topk * sizeof(float)));
+        auto *h_weights = ggml_reshape_3d(g.ctx, h_weights_2d, 1, c.topk, g.S);
+        auto h_ffn = moe_routed::expert_ffn(g.ctx, helper_weights, helper_x, h_ids, clamp, swiglu_clamp_fused());
+        if (!h_ffn.down) return nullptr;
+        auto *h_weighted = ggml_mul(g.ctx, h_ffn.down, h_weights);
+        auto *h_branch = moe_routed::sum_topk(g.ctx, h_weighted, g.D, g.S, c.topk);
+        helper_sum = helper_sum ? ggml_add(g.ctx, helper_sum, h_branch) : h_branch;
+        for (ggml_tensor *t : {h_src, h_ids_f, h_ids, h_weights_2d, h_ffn.gate_up, h_ffn.gate, h_ffn.up, h_ffn.act,
+                               h_ffn.down, h_weighted, h_branch, helper_sum})
+          if (t) ggml_backend_sched_set_tensor_backend(g.sched, t, g.gpu1);
+      }
+    }
+    if (helper_sum && !add_remote(helper_sum, ptr->helper)) return nullptr;
   }
   if (!ptr->cpu_cold_graph) return combined;
   ggml_tensor *merge_args[] = {combined};

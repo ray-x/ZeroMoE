@@ -335,6 +335,9 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
   engine.decode_async_prewarm_max_batch = config.decode_async_prewarm_max_batch;
   engine.decode_async_prewarm_nonblocking = mode == "async";
   engine.dsv41_miss_upload_device = config.deepseek_miss_upload_device;
+  engine.dsv41_prefill_expert_rounds = config.deepseek_prefill_expert_rounds;
+  engine.dsv41_prefill_helper_slots = config.deepseek_prefill_helper_slots;
+  engine.dsv41_prefill_read_ahead = config.deepseek_prefill_read_ahead;
   engine.dsv41_decode_moe_miss_strategy.store(
       config.deepseek_v41_decode_moe_strategy == "cpu" ? 1 :
       config.deepseek_v41_decode_moe_strategy == "split" ? 2 : 0,

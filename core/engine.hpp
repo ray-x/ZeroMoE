@@ -392,6 +392,9 @@ public:
     // strategy A/B tests without rebuilding the model or cache pools.
     std::atomic<int> dsv41_decode_moe_miss_strategy{0};
     int dsv41_miss_upload_device = -1;  // preferred CUDA device for decode-miss uploads (-1: round robin)
+    int dsv41_prefill_expert_rounds = 0;  // extra GPU rounds per layer for prefill experts without a VRAM slot
+    int dsv41_prefill_helper_slots = 0;  // those rounds also on the second GPU, with this many staging slots there
+    int dsv41_prefill_read_ahead = 0;  // prefill: read next-layer experts with at least this many pilot votes (0: off)
     bool dsv41_strategy_test_isolation = false;
 
     std::unordered_map<std::string, QuantizedTensor> resident_layers;

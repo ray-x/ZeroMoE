@@ -2213,6 +2213,10 @@ std::string deepseek_trace_dir;
 bool free_dense_host_copies = false;  // free the host copy of every dense tensor that was uploaded to the GPU (except those host paths read)
 int deepseek_miss_upload_device = -1;  // DeepSeek decode: preferred CUDA device for expert uploads on a VRAM miss (-1: round robin over the GPUs)
 int deepseek_pin_device = -1;  // DeepSeek startup pins fill this CUDA device's slots first (-1: no preference)
+int deepseek_prefill_expert_rounds = 0;  // DeepSeek prefill: extra GPU rounds per layer for experts without a VRAM slot (0: CPU lane)
+int deepseek_prefill_read_ahead = 0;  // DeepSeek prefill: read next-layer experts the router pilot names this often (0: off)
+// DeepSeek prefill rounds also on the second GPU: staging slots there, loaded over its own PCIe link (0: off).
+int deepseek_prefill_helper_slots = 0;
 std::string deepseek_route_trace_file;  // diagnostic: ordered routed-expert ids for offline cache-policy replay
 int deepseek_trace_layer = -1;
 int deepseek_trace_pos = -1;
@@ -2465,6 +2469,9 @@ inline bool EngineConfig::load(const std::string &path) {
   engram_model_path = doc.root.get_str("engram_model_path");
   deepseek_route_trace_file = doc.root.get_str("deepseek_route_trace_file");
   deepseek_pin_device = (int)doc.root.get_int("deepseek_pin_device", -1);
+  deepseek_prefill_expert_rounds = (int)std::clamp<long long>(doc.root.get_int("deepseek_prefill_expert_rounds", 0), 0, 16);
+  deepseek_prefill_read_ahead = (int)std::max<long long>(doc.root.get_int("deepseek_prefill_read_ahead", 0), 0);
+  deepseek_prefill_helper_slots = (int)std::clamp<long long>(doc.root.get_int("deepseek_prefill_helper_slots", 0), 0, 256);
   deepseek_miss_upload_device = (int)doc.root.get_int("deepseek_miss_upload_device", -1);
   free_dense_host_copies = doc.root.get_bool("free_dense_host_copies", false);
   dspark_model_path = doc.root.get_str("dspark_model_path");

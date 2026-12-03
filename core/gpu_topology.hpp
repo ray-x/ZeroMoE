@@ -180,6 +180,10 @@ int clock_rate_khz = 0;
     // Persistent VRAM allocations
     uint8_t* expert_cache_pool = nullptr;  // For ExpertVault role
     size_t expert_cache_size = 0;
+    // Prefill-only expert staging outside the cache (deepseek_prefill_helper_slots): no slot bookkeeping, the prefill
+    // rounds that run on this GPU overwrite it every round.
+    uint8_t* prefill_staging = nullptr;
+    size_t prefill_staging_size = 0;
 };
 
 enum class HardwareProfile {
@@ -1056,6 +1060,10 @@ public:
             if (dev.expert_cache_pool) {
                 cudaSetDevice(dev.id);
                 cudaFree(dev.expert_cache_pool);
+            }
+            if (dev.prefill_staging) {
+                cudaSetDevice(dev.id);
+                cudaFree(dev.prefill_staging);
             }
         }
         if (h_xfer_pinned) cudaFreeHost(h_xfer_pinned);
@@ -2500,6 +2508,28 @@ public:
     // active_layer_capacity, typically 256 -- small enough that a linear
     // scan of ONLY that pool, with the O(1322) main-cache scan skipped
     // entirely, is cheap).
+    // Allocate (once) `bytes` of prefill staging on a GPU, keeping `margin` bytes of it free for graph buffers.
+    uint8_t* ensure_prefill_staging(int device_id, size_t bytes, size_t margin) {
+        GPU_TOPO_TIMED_LOCK(lock);
+        for (auto& dev : devices) {
+            if (dev.id != device_id) continue;
+            if (dev.prefill_staging) return dev.prefill_staging_size >= bytes ? dev.prefill_staging : nullptr;
+            int previous = 0;
+            cudaGetDevice(&previous);
+            cudaSetDevice(dev.id);
+            size_t free_bytes = 0, total_bytes = 0;
+            if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess && free_bytes >= bytes + margin &&
+                cudaMalloc(&dev.prefill_staging, bytes) == cudaSuccess) {
+                dev.prefill_staging_size = bytes;
+            } else {
+                dev.prefill_staging = nullptr;
+                cudaGetLastError();
+            }
+            cudaSetDevice(previous);
+            return dev.prefill_staging;
+        }
+        return nullptr;
+    }
     bool hold_for_compute(int layer, int expert_id, const uint8_t* device_ptr, bool from_active_layer) {
         GPU_TOPO_TIMED_LOCK(lock);
         PERF_SCOPE(t_hold_for_compute);
