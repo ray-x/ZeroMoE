@@ -216,9 +216,14 @@ mx::array l2_clip(const mx::array &x, const mx::array *scale, float threshold) {
 
 mx::array softcapped_swiglu(const mx::array &gate, const mx::array &up,
                             float gate_cap, float up_cap) {
-  mx::array g = mx::tanh(gate / scalar(gate_cap)) * scalar(gate_cap) *
-                mx::sigmoid(gate);
-  mx::array u = mx::tanh(up / scalar(up_cap)) * scalar(up_cap);
+  // oMLX applies the NVFP4 tensor scale in the matmul output dtype first, then
+  // evaluates the activation in float32. Cast here so callers can pass the
+  // scaled bf16 tensors directly without an intervening float32 promotion.
+  mx::array gf = mx::astype(gate, mx::float32);
+  mx::array uf = mx::astype(up, mx::float32);
+  mx::array g = mx::tanh(gf / scalar(gate_cap)) * scalar(gate_cap) *
+                mx::sigmoid(gf);
+  mx::array u = mx::tanh(uf / scalar(up_cap)) * scalar(up_cap);
   return g * u;
 }
 
@@ -478,11 +483,11 @@ public:
                                      "nvfp4");
       if (layer.nvfp4) {
         out[i].s13 = *reinterpret_cast<float *>(
-                         static_cast<uint8_t *>(record) + layer.g13.offset) /
-                     2688.0f;
+                         static_cast<uint8_t *>(record) + layer.g13.offset) *
+                     (1.0f / kNvfp4Denominator);
         out[i].s2 = *reinterpret_cast<float *>(
-                        static_cast<uint8_t *>(record) + layer.g2.offset) /
-                    2688.0f;
+                        static_cast<uint8_t *>(record) + layer.g2.offset) *
+                    (1.0f / kNvfp4Denominator);
       } else {
         out[i].s13 = 1.0f;
         out[i].s2 = 1.0f;
@@ -494,16 +499,6 @@ public:
       std::free(record);
     mx::eval(gpus);
     mx::synchronize();
-    const char *dump_dir = std::getenv("ZEROMOE_MLX_DUMP_DIR");
-    if (dump_dir && *dump_dir && layer_idx == 0 && !expert_ids.empty()) {
-      std::ofstream idf(std::string(dump_dir) + "/store_expert_id.txt");
-      for (size_t di = 0; di < expert_ids.size(); ++di)
-        idf << expert_ids[di] << "\n";
-      mx::save(std::string(dump_dir) + "/store_w13.npy", out[0].w13.weight);
-      mx::save(std::string(dump_dir) + "/store_s13.npy", out[0].w13.scales);
-      mx::save(std::string(dump_dir) + "/store_w2.npy", out[0].w2.weight);
-      mx::save(std::string(dump_dir) + "/store_s2.npy", out[0].w2.scales);
-    }
     return out;
   }
 
@@ -646,11 +641,13 @@ struct ExpertCache {
         RawTensor gs = store.read_rows_raw(
             store.find(pre + "w13.global_scale")[0], expert_ids[i],
             expert_ids[i] + 1);
-        g13v[i] = *static_cast<float *>(gs.data) / kNvfp4Denominator;
+        g13v[i] = *static_cast<float *>(gs.data) *
+                  (1.0f / kNvfp4Denominator);
         RawTensor gs2 = store.read_rows_raw(
             store.find(pre + "w2.global_scale")[0], expert_ids[i],
             expert_ids[i] + 1);
-        g2v[i] = *static_cast<float *>(gs2.data) / kNvfp4Denominator;
+        g2v[i] = *static_cast<float *>(gs2.data) *
+                 (1.0f / kNvfp4Denominator);
       } else {
         g13v[i] = 1.0f;
         g2v[i] = 1.0f;
@@ -775,12 +772,12 @@ struct ExpertCache {
     if (nvfp4) {
       out.s13 = scalar_f32(
                     store.load_rows(pre + "w13.global_scale", expert,
-                                    expert + 1)) /
-                kNvfp4Denominator;
+                                    expert + 1)) *
+                (1.0f / kNvfp4Denominator);
       out.s2 = scalar_f32(
                    store.load_rows(pre + "w2.global_scale", expert,
-                                   expert + 1)) /
-               kNvfp4Denominator;
+                                   expert + 1)) *
+               (1.0f / kNvfp4Denominator);
     } else {
       out.s13 = 1.0f;
       out.s2 = 1.0f;
@@ -848,6 +845,8 @@ struct MlxInkling2::Impl {
   std::vector<VisitState> visits;
   std::unique_ptr<ExpertCache> experts;
   std::unique_ptr<MlxExpertStore> disk_store;
+  double route_wait_seconds = 0.0;
+  double host_dispatch_seconds = 0.0;
 
   mx::array embed_weight = empty_array();
   mx::array embed_scales = empty_array();
@@ -1111,10 +1110,16 @@ struct MlxInkling2::Impl {
     const int length = static_cast<int>(x.shape(1));
     mx::array xf = mx::astype(x, mx::float32);
     mx::array context = mx::concatenate({state, xf}, 1);
-    mx::array w_static = mx::transpose(static_weight, {1, 0});
+    // oMLX's kernel adds the bf16 static taps and bf16 dynamic taps in
+    // float32; adding them as bf16 rounds every tap and diverges at the first
+    // full-attention layer.
+    mx::array w_static = mx::astype(mx::transpose(static_weight, {1, 0}),
+                                    mx::float32);
     w_static = mx::reshape(w_static,
                            shape_of({kv_heads, head_dim, width}));
-    mx::array dyn = mx::reshape(dynamic, shape_of({1, length, kv_heads, 1, width}));
+    mx::array dyn = mx::astype(
+        mx::reshape(dynamic, shape_of({1, length, kv_heads, 1, width})),
+        mx::float32);
     mx::array weights = dyn + w_static;
     mx::array out = mx::zeros(shape_of({1, length, kv_heads, head_dim}),
                               mx::float32);
@@ -1127,6 +1132,10 @@ struct MlxInkling2::Impl {
       out = out + values * tap;
     }
     out = (mx::reshape(out, shape_of({1, length, channels})) + xf) * scalar(scale);
+    // oMLX's dynamic-conv kernel rounds to the activation dtype before the
+    // requested output dtype (k: bf16, v: float32 then unit-RMS). Skipping the
+    // intermediate bf16 rounding diverges from the first full-attention layer.
+    out = mx::astype(out, x.dtype());
     mx::array combined = mx::concatenate({state, xf}, 1);
     state = mx::contiguous(slice_axis(
         combined, 1, static_cast<int>(combined.shape(1)) - (width - 1),
@@ -1165,12 +1174,20 @@ struct MlxInkling2::Impl {
     mx::array denominator = mx::sum(weights, 1, true);
     weights = weights / (denominator + scalar(1e-20f)) *
               scalar(config.text.route_scale);
+    const auto route_wait_start = std::chrono::steady_clock::now();
     mx::eval(indices);
     indices.wait();
+    const auto route_wait_end = std::chrono::steady_clock::now();
+    route_wait_seconds += std::chrono::duration<double>(
+                             route_wait_end - route_wait_start)
+                             .count();
     const int32_t *ids = indices.data<int32_t>();
     const char *moe_dump = std::getenv("ZEROMOE_MLX_DUMP_DIR");
+    int moe_dump_layer = 0;
+    if (const char *dl = std::getenv("ZEROMOE_MLX_DUMP_LAYER"))
+      moe_dump_layer = std::atoi(dl);
     auto moe_save = [&](const char *name, const mx::array &a) {
-      if (!moe_dump || !*moe_dump || lw.index != 0)
+      if (!moe_dump || !*moe_dump || lw.index != moe_dump_layer)
         return;
       std::filesystem::create_directories(moe_dump);
       mx::save(std::string(moe_dump) + "/cpp_" + name + ".npy", a);
@@ -1255,8 +1272,12 @@ struct MlxInkling2::Impl {
         mx::take(g13_arr, slot_arr, 0), shape_of({length, topk, 1}));
     mx::array s2_route = mx::reshape(
         mx::take(g2_arr, slot_arr, 0), shape_of({length, topk, 1}));
-    gate = mx::astype(gate, mx::float32) * s13_route;
-    up = mx::astype(up, mx::float32) * s13_route;
+    // oMLX scales in the matmul output dtype (bf16), so the product rounds to
+    // bf16 before the fp32 activation. Scaling in fp32 here leaves a ~4e-3
+    // layer-0 expert mismatch.
+    mx::array s13_out = mx::astype(s13_route, x.dtype());
+    gate = gate * s13_out;
+    up = up * s13_out;
     mx::array act = softcapped_swiglu(gate, up, config.text.mlp_gate_softcap,
                                       config.text.mlp_up_softcap);
     act = mx::astype(act, x.dtype());
@@ -1266,10 +1287,14 @@ struct MlxInkling2::Impl {
         stack_w2, stack_s2, stack_b2, std::nullopt, slot_arr, true,
         spec2.group_size, spec2.bits, spec2.mode, std::nullopt, false);
     down = mx::reshape(down, shape_of({length, topk, hidden}));
-    mx::array weighted = mx::astype(down, mx::float32) *
-                         mx::reshape(weights, shape_of({length, topk, 1})) *
-                         s2_route;
+    // oMLX folds the w2 tensor scale into the FP32 route weights first, then
+    // multiplies the expert output, so keep that operand order.
+    mx::array route = mx::reshape(weights, shape_of({length, topk, 1})) * s2_route;
+    mx::array weighted = mx::astype(down, mx::float32) * route;
     mx::array out = mx::sum(weighted, 1, false);
+    host_dispatch_seconds += std::chrono::duration<double>(
+                                 std::chrono::steady_clock::now() - route_wait_end)
+                                 .count();
     return mx::reshape(out, shape_of({1, length, hidden}));
   }
 
@@ -1468,8 +1493,11 @@ struct MlxInkling2::Impl {
         debug_check(name, a);
     };
     const char *dump_dir = std::getenv("ZEROMOE_MLX_DUMP_DIR");
+    int dump_layer = 0;
+    if (const char *dl = std::getenv("ZEROMOE_MLX_DUMP_LAYER"))
+      dump_layer = std::atoi(dl);
     auto dump = [&](const char *name, const mx::array &a) {
-      if (!dump_dir || !*dump_dir || lw.index != 0)
+      if (!dump_dir || !*dump_dir || lw.index != dump_layer)
         return;
       std::filesystem::create_directories(dump_dir);
       mx::save(std::string(dump_dir) + "/cpp_" + name + ".npy", a);
@@ -1549,7 +1577,9 @@ struct MlxInkling2::Impl {
     tap("xq_norm", xq);
     dump("xq_norm", xq);
     tap("xk_norm", xk);
+    dump("xk_norm", xk);
     tap("xv_norm", xv);
+    dump("xv_norm", xv);
     mx::array q = empty_array();
     mx::array k = empty_array();
     mx::array v = empty_array();
@@ -1599,6 +1629,10 @@ struct MlxInkling2::Impl {
       auto vparts = mx::split(qmatmul(xv, lw.v_proj), mx::Shape{dkv}, -1);
       v = vparts[0];
       mx::array vdyn = vparts[1];
+      dump("k_pre", k);
+      dump("k_dyn", kdyn);
+      dump("v_pre", v);
+      dump("v_dyn", vdyn);
       const float scale = 1.0f / std::sqrt(static_cast<float>(
                                      2 * config.text.sconv_kernel_size + 1));
       k = dynamic_conv(k, kdyn, lw.k_static, state.conv[0], kv_heads, scale,
@@ -1868,8 +1902,13 @@ struct MlxInkling2::Impl {
                 : nullptr;
         h = run_layer(layers[static_cast<size_t>(layer)], h, blocks,
                       visits[visit], msg);
-        if (visit == 0) {
-          if (const char *dd = std::getenv("ZEROMOE_MLX_DUMP_DIR"); dd && *dd)
+        if (const char *dd = std::getenv("ZEROMOE_MLX_DUMP_DIR"); dd && *dd) {
+          std::filesystem::create_directories(dd);
+          char path[512];
+          std::snprintf(path, sizeof(path), "%s/cpp_visit_%02zu.npy", dd,
+                        visit);
+          mx::save(path, h);
+          if (visit == 0)
             mx::save(std::string(dd) + "/cpp_layer0_out.npy", h);
         }
         if (debug && (visit < 3 || visit == schedule.size() - 1)) {
@@ -1881,6 +1920,10 @@ struct MlxInkling2::Impl {
           mx::clear_cache();
       }
 
+      if (const char *dd = std::getenv("ZEROMOE_MLX_DUMP_DIR"); dd && *dd) {
+        std::filesystem::create_directories(dd);
+        mx::save(std::string(dd) + "/cpp_final_h.npy", h);
+      }
       mx::array h_n = unit_rms(mx::astype(h, mx::float32));
       mx::array final_mix = attn_res_mix(blocks, h_n, final_query,
                                          config.text.hidden_size);
@@ -1902,6 +1945,10 @@ struct MlxInkling2::Impl {
       const int vocab = std::min(config.text.unpadded_vocab_size,
                                  config.text.vocab_size);
       all = mx::contiguous(slice_axis(all, 2, 0, vocab));
+      if (const char *dd = std::getenv("ZEROMOE_MLX_DUMP_DIR"); dd && *dd) {
+        std::filesystem::create_directories(dd);
+        mx::save(std::string(dd) + "/cpp_logits_all.npy", all);
+      }
       mx::array last = mx::reshape(
           slice_axis(all, 1, static_cast<int>(tokens.size()) - 1,
                      static_cast<int>(tokens.size())),
@@ -2117,6 +2164,8 @@ MlxInkling2::Stats MlxInkling2::stats() const {
     out.expert_load_seconds = impl_->experts->load_seconds;
     out.expert_raw_seconds = impl_->experts->raw_seconds;
     out.expert_copy_seconds = impl_->experts->copy_seconds;
+    out.route_wait_seconds = impl_->route_wait_seconds;
+    out.host_dispatch_seconds = impl_->host_dispatch_seconds;
   }
   return out;
 }

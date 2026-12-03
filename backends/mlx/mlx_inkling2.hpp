@@ -76,6 +76,8 @@ public:
     double expert_load_seconds = 0.0;
     double expert_raw_seconds = 0.0;
     double expert_copy_seconds = 0.0;
+    double route_wait_seconds = 0.0;
+    double host_dispatch_seconds = 0.0;
   };
   Stats stats() const;
 

@@ -290,6 +290,9 @@ int main(int argc, char **argv) {
             << stats.expert_load_seconds << " s loading)\n";
   std::cerr << "[MLX] expert load split: raw=" << stats.expert_raw_seconds
             << " s copy=" << stats.expert_copy_seconds << " s\n";
+  std::cerr << "[MLX] dispatch: route wait=" << stats.route_wait_seconds
+            << " s host dispatch=" << stats.host_dispatch_seconds
+            << " s (incl. loading)\n";
   if (generated.empty())
     std::cerr << "[MLX] warning: no tokens generated (first token was EOS)\n";
   (void)dtype_name;

@@ -1,10 +1,10 @@
 # MLX backend on macOS
 
-Status: **working smoke path, parity in progress**. The backend loads the oQ
-MLX checkpoint, tokenizes it, pages routed experts from the safetensors shards,
-and generates coherent short-prompt text. Layer-0 teacher-forced parity is exact
-through the MLP input; the routed-expert gather path remains ~4e-3 relative and
-full-model teacher-forced parity has not been accepted yet.
+Status: **working path, layer-0 parity exact, full-model parity in progress**.
+The backend loads the oQ MLX checkpoint, tokenizes it, pages routed experts from
+the safetensors shards or the compact store, and generates coherent text.
+Layer-0 teacher-forced parity is now bit-exact through the routed experts and
+the layer output; full-model teacher-forced parity has not been accepted yet.
 
 ## Scope
 
@@ -69,10 +69,24 @@ Against an independent MLX layer-0 reference and the oMLX Python model:
 - Attention: exact after porting oMLX's decode/verify Metal kernel and fixing
   the short-convolution weight-dtype rounding.
 - Post-attention conv / MLP input: exact for the layer-0 trace.
-- Expert math: ~4e-3 relative RMS for the same routes; the remaining gap is the
-  reference's expert gather path (`gather_qmm`/`verify_experts`) versus the
-  per-expert `quantized_matmul` used here.
-- Layer-0 output: ~3.7e-3 relative RMS, amplified by the MLP short convolution.
+- Router logits, route IDs and route weights: exact for the layer-0 trace.
+- Expert math: 8.2e-8 relative RMS (float32 summation noise) with the same
+  routes. The earlier 4e-3 gap was not the gather kernel: oMLX's
+  `verify_experts.gather` is designed to reproduce `gather_qmm` bit for bit.
+  It was the NVFP4 tensor-scale placement. oMLX applies
+  `global_scale / (448 * 6)` in the matmul output dtype (bf16) before the fp32
+  activation, and folds the w2 scale into the fp32 route weights before the
+  weighted sum. Matching that placement closed the gap.
+- Layer-0 output: bit-exact after the MLP short convolution.
+- Full 48-visit trace (5 prompt tokens): visits 0-6 are bit-exact. Divergence
+  starts at visit 7 with 1.6e-5 relative RMS. It is two bf16 output elements
+  flipping by one ulp because oMLX's router normalization and the expert sum
+  reduce in a different float32 association order (7.6e-8 on the route
+  weights); there is no structural mismatch. Full-model logits agree on the
+  argmax at every prompt position, with 3e-3 to 1e-2 relative RMS.
+- The first full-attention layer (layer 5) needed two dynamic-conv fixes:
+  adding the bf16 static and dynamic taps in float32, and rounding the conv
+  result to the activation dtype before casting to the output dtype.
 - Coherent smoke: `The capital of France is` -> ` Paris.`; a 41-token country
   prompt answered ` Brussels.`. This is a smoke check, not parity acceptance.
 
@@ -83,10 +97,11 @@ For prefill blocks longer than 32 queries the current fallback runs the decode
 kernel per query row; it is coherent but slower, and does not yet use oMLX's
 `flash_banded_attention` prefill kernel.
 
-The remaining numerical gap is the routed-expert path. oMLX gathers experts
-with `gather_qmm`/`verify_experts` and a slot cache; this backend still runs one
-`quantized_matmul` per selected expert. Porting that gather path is required for
-teacher-forced route parity. The depth-mix kernel is already the oMLX kernel.
+The routed-expert path uses `gather_qmm` over a per-layer stack of the selected
+experts, matching oMLX's short-block math. oMLX's `verify_experts.gather` only
+reorders the same per-pair arithmetic to reuse weights, so it is a throughput
+optimization, not a parity requirement. The depth-mix kernel is already the
+oMLX kernel.
 
 On this 16 GiB M3 the expert table does not fit. Expert reads now use an
 optional compact store: one aligned record per expert, one `pread` per expert,
@@ -110,9 +125,16 @@ python3 tools/build_mlx_expert_store.py \
 ```
 
 It is ~12.8 GiB. The runtime falls back to safetensors when `--expert-store` is
-not supplied. The remaining decode cost is the graph itself; teacher-forced
-expert parity is still ~4e-3 because oMLX uses its verify/gather kernel for
-short blocks.
+not supplied.
+
+The decode loop still waits on the router indices once per layer to discover
+cache misses. Instrumentation on the matched 32-token run puts that wait at
+7.4-8.0 s (GPU work for the preceding attention/router segment) and host
+dispatch at 3.7-4.3 s, of which 3.6-4.2 s is blocking expert loading; pure
+slot-map and stack bookkeeping is ~0.08 s. A device-side slot map would
+therefore save under 1%, so it is not worth implementing on its own. The useful
+target is overlapping the NVMe expert loads with GPU work, for example by
+prefetching each layer's previous-token experts during decode.
 
 ## ANE
 
