@@ -3,8 +3,9 @@
 // First supported family: Inkling 2 Mini / Inkling 2 Loop MLX checkpoints
 // (model_type "inkling2_loop").  The backend keeps dense weights resident in
 // unified memory and pages routed experts from the safetensors shards with an
-// LRU cache, so the device's single memory pool is treated as the old
-// "VRAM+DDR" tier and the remainder of the expert tables live on NVMe.
+// LFRU (recency + frequency) cache, so the device's single memory pool is
+// treated as the old "VRAM+DDR" tier and the remainder of the expert tables
+// lives on NVMe.
 #include "mlx_inkling2.hpp"
 
 #include <algorithm>
@@ -33,6 +34,11 @@ struct Args {
   size_t expert_cache_bytes = 0;
   int preload_experts_per_layer = 0;
   std::string expert_store;
+  std::string prompt_file;
+  std::string usage_file;
+  std::string dump_usage;
+  double usage_preload_fraction = 0.30;
+  uint64_t evict_freq_bonus = 64;
   uint64_t seed = 0;
   bool chat = false;
   bool verbose = false;
@@ -45,6 +51,7 @@ void usage(const char *argv0) {
   std::cerr
       << "Usage: " << argv0 << " --model <mlx-model-dir> [options]\n"
       << "  --prompt TEXT          Prompt (default: Hello, my name is)\n"
+      << "  --prompt-file PATH     Run each non-empty line as a prompt\n"
       << "  --chat                 Wrap the prompt in Inkling's text chat template\n"
       << "  --reasoning-effort F   Chat thinking effort in [0,0.99] (default 0.9)\n"
       << "  --ctx-size N           KV/context capacity (default 2048)\n"
@@ -56,6 +63,10 @@ void usage(const char *argv0) {
       << "  --expert-cache-gib F   Expert cache size in GiB (0 = auto)\n"
       << "  --preload-experts N    Preload the first N experts of every layer\n"
       << "  --expert-store PATH    Compact expert store directory (manifest.json + experts.bin)\n"
+      << "  --usage-file PATH      Preload top experts from a 'layer expert count' file\n"
+      << "  --usage-preload-fraction F  Expert-cache fraction to fill from usage (default 0.30)\n"
+      << "  --dump-usage PATH      Write the per-(layer,expert) route histogram\n"
+      << "  --evict-freq-bonus N   LFRU hit bonus in access-clock ticks (default 64)\n"
       << "  --memory-fraction F    Fraction of the MLX recommended working set\n"
       << "  --accelerator MODE     auto|gpu|ane (ANE is scaffolded, not enabled)\n"
       << "  --dump-logits PATH     Write the final prefill top-k logits\n"
@@ -100,6 +111,16 @@ bool parse(int argc, char **argv, Args &out) {
       out.preload_experts_per_layer = std::stoi(value(i));
     } else if (flag == "--expert-store") {
       out.expert_store = value(i);
+    } else if (flag == "--prompt-file") {
+      out.prompt_file = value(i);
+    } else if (flag == "--usage-file") {
+      out.usage_file = value(i);
+    } else if (flag == "--usage-preload-fraction") {
+      out.usage_preload_fraction = std::stod(value(i));
+    } else if (flag == "--dump-usage") {
+      out.dump_usage = value(i);
+    } else if (flag == "--evict-freq-bonus") {
+      out.evict_freq_bonus = std::stoull(value(i));
     } else if (flag == "--memory-fraction")
       out.memory_fraction = std::stof(value(i));
     else if (flag == "--reasoning-effort")
@@ -171,6 +192,9 @@ int main(int argc, char **argv) {
   options.expert_cache_bytes = args.expert_cache_bytes;
   options.preload_experts_per_layer = args.preload_experts_per_layer;
   options.expert_store = args.expert_store;
+  options.usage_file = args.usage_file;
+  options.usage_preload_fraction = args.usage_preload_fraction;
+  options.expert_evict_freq_bonus = args.evict_freq_bonus;
   options.memory_fraction = args.memory_fraction;
   options.verbose = true;
 
@@ -184,49 +208,42 @@ int main(int argc, char **argv) {
   const auto load_end = std::chrono::steady_clock::now();
   const double load_s = std::chrono::duration<double>(load_end - load_start).count();
 
-  std::string prompt = args.prompt;
-  if (args.chat)
-    prompt = model.tokenizer().chat_prompt(prompt, args.reasoning_effort);
-  const std::vector<int> prompt_ids = model.tokenizer().encode(prompt);
-  if (prompt_ids.empty()) {
-    std::cerr << "[MLX] tokenizer produced an empty prompt\n";
-    return 1;
-  }
-  if (static_cast<int>(prompt_ids.size()) >= args.context) {
-    std::cerr << "[MLX] prompt (" << prompt_ids.size()
-              << " tokens) does not fit in --ctx-size " << args.context << "\n";
-    return 1;
-  }
 
-  std::cerr << "[MLX] prompt tokens=" << prompt_ids.size()
-            << " (load " << load_s << " s)\n";
-
-  std::vector<float> logits;
-  const auto prefill_start = std::chrono::steady_clock::now();
-  int consumed = 0;
-  while (consumed < static_cast<int>(prompt_ids.size())) {
-    const int n = std::min(args.prefill_chunk,
-                           static_cast<int>(prompt_ids.size()) - consumed);
-    std::vector<int> chunk(prompt_ids.begin() + consumed,
-                           prompt_ids.begin() + consumed + n);
-    if (!model.forward(chunk, logits, error)) {
-      std::cerr << "[MLX] prefill failed at token " << consumed << ": " << error
-                << "\n";
+  std::vector<std::string> prompts;
+  if (!args.prompt_file.empty()) {
+    std::ifstream in(args.prompt_file);
+    if (!in) {
+      std::cerr << "[MLX] cannot read prompt file " << args.prompt_file << "\n";
       return 1;
     }
-    consumed += n;
-    if (args.verbose)
-      std::cerr << "[MLX] prefill " << consumed << "/" << prompt_ids.size()
-                << "\n";
+    std::string line;
+    while (std::getline(in, line)) {
+      if (!line.empty() && line.back() == '\r')
+        line.pop_back();
+      if (line.empty() || line[0] == '#')
+        continue;
+      prompts.push_back(line);
+    }
+    if (prompts.empty()) {
+      std::cerr << "[MLX] prompt file has no prompts\n";
+      return 1;
+    }
+  } else {
+    prompts.push_back(args.prompt);
   }
-  const auto prefill_end = std::chrono::steady_clock::now();
-  const double prefill_s =
-      std::chrono::duration<double>(prefill_end - prefill_start).count();
 
-  auto dump = [&](const std::vector<float> &values) {
+  zeromoe::mlx::MlxSamplingOptions sampling;
+  sampling.temperature = args.temperature;
+  sampling.top_p = args.top_p;
+  sampling.seed = args.seed;
+
+  auto dump_logits = [&](const std::vector<float> &values, size_t index) {
     if (args.dump_logits.empty())
       return;
-    std::ofstream out(args.dump_logits, std::ios::trunc);
+    std::string path = args.dump_logits;
+    if (prompts.size() > 1)
+      path += "." + std::to_string(index);
+    std::ofstream out(path, std::ios::trunc);
     if (!out)
       return;
     std::vector<int> order(values.size());
@@ -239,62 +256,166 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < top; ++i)
       out << order[i] << " " << values[static_cast<size_t>(order[i])] << "\n";
   };
-  dump(logits);
 
-  zeromoe::mlx::MlxSamplingOptions sampling;
-  sampling.temperature = args.temperature;
-  sampling.top_p = args.top_p;
-  sampling.seed = args.seed;
+  auto stats_delta = [](const zeromoe::mlx::MlxInkling2::Stats &a,
+                        const zeromoe::mlx::MlxInkling2::Stats &b) {
+    zeromoe::mlx::MlxInkling2::Stats d;
+    d.expert_hits = b.expert_hits - a.expert_hits;
+    d.expert_misses = b.expert_misses - a.expert_misses;
+    d.expert_evictions = b.expert_evictions - a.expert_evictions;
+    d.expert_load_seconds = b.expert_load_seconds - a.expert_load_seconds;
+    d.expert_raw_seconds = b.expert_raw_seconds - a.expert_raw_seconds;
+    d.expert_copy_seconds = b.expert_copy_seconds - a.expert_copy_seconds;
+    d.route_wait_seconds = b.route_wait_seconds - a.route_wait_seconds;
+    d.host_dispatch_seconds =
+        b.host_dispatch_seconds - a.host_dispatch_seconds;
+    d.resident_expert_bytes = b.resident_expert_bytes;
+    d.resident_experts = b.resident_experts;
+    return d;
+  };
 
-  std::vector<int> generated;
-  std::string emitted;
+  uint64_t total_prompt_tokens = 0;
+  uint64_t total_generated = 0;
+  double total_prefill_s = 0.0;
+  double total_decode_s = 0.0;
+  zeromoe::mlx::MlxInkling2::Stats total;
   const int eos = model.config().eos_token_id;
-  const auto decode_start = std::chrono::steady_clock::now();
-  int next = model.sample(logits, sampling);
-  for (int step = 0; step < args.predict; ++step) {
-    if (next == eos)
-      break;
-    generated.push_back(next);
-    const std::string text =
-        model.tokenizer().decode(generated, /*skip_special=*/true);
-    if (text.size() > emitted.size() &&
-        text.compare(0, emitted.size(), emitted) == 0) {
-      std::cout << text.substr(emitted.size());
-      std::cout.flush();
-      emitted = text;
-    }
-    if (step + 1 >= args.predict)
-      break;
-    if (!model.forward({next}, logits, error)) {
-      std::cerr << "\n[MLX] decode failed: " << error << "\n";
+
+  for (size_t pi = 0; pi < prompts.size(); ++pi) {
+    if (pi > 0)
+      model.reset();
+    std::string prompt = prompts[pi];
+    if (args.chat)
+      prompt = model.tokenizer().chat_prompt(prompt, args.reasoning_effort);
+    const std::vector<int> prompt_ids = model.tokenizer().encode(prompt);
+    if (prompt_ids.empty()) {
+      std::cerr << "[MLX] tokenizer produced an empty prompt\n";
       return 1;
     }
-    next = model.sample(logits, sampling);
-  }
-  const auto decode_end = std::chrono::steady_clock::now();
-  const double decode_s =
-      std::chrono::duration<double>(decode_end - decode_start).count();
-  std::cout << "\n";
+    if (static_cast<int>(prompt_ids.size()) >= args.context) {
+      std::cerr << "[MLX] prompt (" << prompt_ids.size()
+                << " tokens) does not fit in --ctx-size " << args.context
+                << "\n";
+      return 1;
+    }
+    if (prompts.size() > 1)
+      std::cerr << "[MLX] prompt " << (pi + 1) << "/" << prompts.size()
+                << ": " << prompt_ids.size() << " tokens\n";
+    else
+      std::cerr << "[MLX] prompt tokens=" << prompt_ids.size() << " (load "
+                << load_s << " s)\n";
+    const auto before = model.stats();
 
-  const auto stats = model.stats();
-  std::cerr << "[MLX] prompt " << prompt_ids.size() << " tokens, prefill "
-            << prefill_s << " s (" << (prefill_s > 0 ? prompt_ids.size() / prefill_s : 0)
-            << " tok/s), decoded " << generated.size() << " tokens in "
-            << decode_s << " s ("
-            << (decode_s > 0 ? generated.size() / decode_s : 0)
-            << " tok/s)\n";
-  std::cerr << "[MLX] expert cache: " << stats.expert_hits << " hits, "
-            << stats.expert_misses << " misses, " << stats.expert_evictions
-            << " evictions, " << stats.resident_experts << " resident ("
-            << stats.resident_expert_bytes / 1073741824.0 << " GiB, "
-            << stats.expert_load_seconds << " s loading)\n";
-  std::cerr << "[MLX] expert load split: raw=" << stats.expert_raw_seconds
-            << " s copy=" << stats.expert_copy_seconds << " s\n";
-  std::cerr << "[MLX] dispatch: route wait=" << stats.route_wait_seconds
-            << " s host dispatch=" << stats.host_dispatch_seconds
-            << " s (incl. loading)\n";
-  if (generated.empty())
-    std::cerr << "[MLX] warning: no tokens generated (first token was EOS)\n";
+    std::vector<float> logits;
+    const auto prefill_start = std::chrono::steady_clock::now();
+    int consumed = 0;
+    while (consumed < static_cast<int>(prompt_ids.size())) {
+      const int n = std::min(args.prefill_chunk,
+                             static_cast<int>(prompt_ids.size()) - consumed);
+      std::vector<int> chunk(prompt_ids.begin() + consumed,
+                             prompt_ids.begin() + consumed + n);
+      if (!model.forward(chunk, logits, error)) {
+        std::cerr << "[MLX] prefill failed at token " << consumed << ": "
+                  << error << "\n";
+        return 1;
+      }
+      consumed += n;
+      if (args.verbose)
+        std::cerr << "[MLX] prefill " << consumed << "/" << prompt_ids.size()
+                  << "\n";
+    }
+    const auto prefill_end = std::chrono::steady_clock::now();
+    const double prefill_s =
+        std::chrono::duration<double>(prefill_end - prefill_start).count();
+    dump_logits(logits, pi);
+
+    std::vector<int> generated;
+    std::string emitted;
+    const auto decode_start = std::chrono::steady_clock::now();
+    int next = model.sample(logits, sampling);
+    for (int step = 0; step < args.predict; ++step) {
+      if (next == eos)
+        break;
+      generated.push_back(next);
+      const std::string text =
+          model.tokenizer().decode(generated, /*skip_special=*/true);
+      if (text.size() > emitted.size() &&
+          text.compare(0, emitted.size(), emitted) == 0) {
+        std::cout << text.substr(emitted.size());
+        std::cout.flush();
+        emitted = text;
+      }
+      if (step + 1 >= args.predict)
+        break;
+      if (!model.forward({next}, logits, error)) {
+        std::cerr << "\n[MLX] decode failed: " << error << "\n";
+        return 1;
+      }
+      next = model.sample(logits, sampling);
+    }
+    const auto decode_end = std::chrono::steady_clock::now();
+    const double decode_s =
+        std::chrono::duration<double>(decode_end - decode_start).count();
+    std::cout << "\n";
+
+    const auto after = model.stats();
+    const auto d = stats_delta(before, after);
+    total_prompt_tokens += prompt_ids.size();
+    total_generated += generated.size();
+    total_prefill_s += prefill_s;
+    total_decode_s += decode_s;
+    total.expert_hits += d.expert_hits;
+    total.expert_misses += d.expert_misses;
+    total.expert_evictions += d.expert_evictions;
+    total.expert_load_seconds += d.expert_load_seconds;
+    total.expert_raw_seconds += d.expert_raw_seconds;
+    total.expert_copy_seconds += d.expert_copy_seconds;
+    total.route_wait_seconds += d.route_wait_seconds;
+    total.host_dispatch_seconds += d.host_dispatch_seconds;
+    total.resident_expert_bytes = d.resident_expert_bytes;
+    total.resident_experts = d.resident_experts;
+
+    std::cerr << "[MLX] prompt " << prompt_ids.size() << " tokens, prefill "
+              << prefill_s << " s ("
+              << (prefill_s > 0 ? prompt_ids.size() / prefill_s : 0)
+              << " tok/s), decoded " << generated.size() << " tokens in "
+              << decode_s << " s ("
+              << (decode_s > 0 ? generated.size() / decode_s : 0)
+              << " tok/s)\n";
+    std::cerr << "[MLX] expert cache: " << d.expert_hits << " hits, "
+              << d.expert_misses << " misses, " << d.expert_evictions
+              << " evictions, " << d.resident_experts << " resident ("
+              << d.resident_expert_bytes / 1073741824.0 << " GiB, "
+              << d.expert_load_seconds << " s loading)\n";
+    std::cerr << "[MLX] expert load split: raw=" << d.expert_raw_seconds
+              << " s copy=" << d.expert_copy_seconds << " s\n";
+    std::cerr << "[MLX] dispatch: route wait=" << d.route_wait_seconds
+              << " s host dispatch=" << d.host_dispatch_seconds
+              << " s (incl. loading)\n";
+    if (generated.empty())
+      std::cerr << "[MLX] warning: no tokens generated (first token was EOS)\n";
+  }
+
+  if (prompts.size() > 1) {
+    std::cerr << "[MLX] session: " << prompts.size() << " prompts, "
+              << total_prompt_tokens << " prompt tokens, " << total_generated
+              << " decoded tokens, prefill " << total_prefill_s << " s, decode "
+              << total_decode_s << " s ("
+              << (total_decode_s > 0 ? total_generated / total_decode_s : 0)
+              << " tok/s aggregate)\n";
+    std::cerr << "[MLX] session cache: " << total.expert_hits << " hits, "
+              << total.expert_misses << " misses, " << total.expert_evictions
+              << " evictions, " << total.expert_load_seconds
+              << " s loading\n";
+  }
+
+  if (!args.dump_usage.empty()) {
+    if (!model.dump_usage(args.dump_usage, error)) {
+      std::cerr << "[MLX] usage dump failed: " << error << "\n";
+      return 1;
+    }
+    std::cerr << "[MLX] usage written to " << args.dump_usage << "\n";
+  }
   (void)dtype_name;
   return 0;
 }

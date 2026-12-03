@@ -127,14 +127,85 @@ python3 tools/build_mlx_expert_store.py \
 It is ~12.8 GiB. The runtime falls back to safetensors when `--expert-store` is
 not supplied.
 
+### Expert cache policy: LFRU
+
+The unified-memory expert cache is the machine's DDR pool. It uses the same
+recency + frequency score as the CUDA cache:
+
+```
+score = last_used + hit_count * expert_evict_freq_bonus
+```
+
+`expert_evict_freq_bonus` defaults to 64 (`--evict-freq-bonus`, or
+`ZEROMOE_MLX_EVICT_FREQ_BONUS`). Hit counts halve every 4096 hits, matching the
+CUDA cache's decay so a once-hot expert does not stay pinned after a topic
+change. A frequently used expert therefore survives a burst of newer accesses
+that plain LRU would evict for.
+
+### Usage collection and preload
+
+`--dump-usage PATH` writes the per-(layer, expert) route histogram in the shared
+`layer expert count` format used by `core/route_usage.hpp`. `--prompt-file PATH`
+runs each non-empty line as a prompt in one process, resetting the model state
+between prompts but keeping the expert cache (a session). `--usage-file PATH`
+preloads the highest-count experts at load; each layer gets a byte quota
+proportional to its share of the survey routes, and the preload stops at
+`--usage-preload-fraction` (default 0.30) so decode still has headroom.
+
+The survey set is `bench/inkling2_survey_prompts.txt` (the first five entries of
+the project's mixed survey set). In-sample results on the 16 GiB M3, five
+prompts, 85 prompt tokens and 160 decoded tokens:
+
+| Run | Expert misses | Evictions | Load time | Decode |
+|---|---:|---:|---:|---:|
+| cold, no usage file | 5,173 | 3,233 | 79.1 s | 1.19 tok/s |
+| usage preload to 80% | 3,979 | 3,611 | 73.9 s | 1.20 tok/s |
+| usage preload to 30% | 4,655 | 3,315 | 75.2 s | **1.63 tok/s** |
+
+A preload that filled the cache (80%) was counterproductive: it read 6.56 GiB
+before the first token and left no room, so the first prompt still evicted 259
+entries. At 30% (600 experts, 2.50 GiB) the first prompt has zero evictions and
+runs at 3.19 tok/s, and the session improves from 1.19 to 1.63 tok/s. Prompts
+2-5 still do not improve: the five prompts touch 2,879 distinct experts against
+1,940 cache slots, so the cache is capacity-bound and the survey's top set is
+mostly the shared cold-start set. Wall time is NVMe-bound, and the run-to-run
+spread is dominated by whether the OS page cache still holds the 12.8 GiB
+store.
+
+Held-out check (the France prompt is not in the survey), 32 decoded tokens,
+same 8.14 GiB cache:
+
+| Preload | Misses | Evictions | Preload time | Load time | Decode |
+|---|---:|---:|---:|---:|---:|
+| none (warm page cache) | 1,709 | 0 | - | 3.68 s | 3.25 tok/s |
+| 30% (612 experts, 2.55 GiB) | 1,241 | 0 | 1.10 s | 2.57 s | **4.11 tok/s** |
+| 50% (984 experts, 4.10 GiB) | 1,005 | 38 | 1.69 s | 2.59 s | 3.53 tok/s |
+| 80% (1,572 experts, 6.56 GiB) | 745 | 366 | 3.10 s | 7.68 s | 1.93 tok/s |
+
+A modest preload pays for itself on a held-out prompt; filling the cache does
+not. The default is 0.30.
+
+At 8 decoded tokens per prompt, the eviction policy A/B is:
+
+| Policy | Misses | Evictions |
+|---|---:|---:|
+| LRU (`--evict-freq-bonus 0`) | 3,428 | 1,488 |
+| LFRU, bonus 64 (default) | 3,418 | 1,478 |
+| LFRU, bonus 4096 | 3,397 | 1,457 |
+
+The policy difference is small at this cache size; the frequency term matters
+for longer, single-topic sessions where the working set fits and repeated hits
+compete with new experts. The default stays at the project's 64.
+
 The decode loop still waits on the router indices once per layer to discover
 cache misses. Instrumentation on the matched 32-token run puts that wait at
 7.4-8.0 s (GPU work for the preceding attention/router segment) and host
 dispatch at 3.7-4.3 s, of which 3.6-4.2 s is blocking expert loading; pure
 slot-map and stack bookkeeping is ~0.08 s. A device-side slot map would
-therefore save under 1%, so it is not worth implementing on its own. The useful
-target is overlapping the NVMe expert loads with GPU work, for example by
-prefetching each layer's previous-token experts during decode.
+therefore save under 1%, so it is not worth implementing on its own. Usage
+preload is a cold-start optimization, not a steady-state fix. The useful target
+is overlapping the NVMe expert loads with GPU work, for example by prefetching
+each layer's previous-token experts during decode.
 
 ## ANE
 

@@ -16,6 +16,7 @@
 #include <cstring>
 #include <limits>
 #include <list>
+#include <sstream>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -522,20 +523,82 @@ struct ExpertCache {
   double raw_seconds = 0.0;
   double copy_seconds = 0.0;
 
-  std::list<uint64_t> lru;
+  // Recency + frequency (LFRU) eviction, matching the CUDA expert cache:
+  // score = last_used + hit_count * freq_bonus_ticks. A frequently used expert
+  // resists a burst of newer accesses than plain LRU would evict it for.
   struct Entry {
     ExpertWeights weights;
-    std::list<uint64_t>::iterator position;
+    uint64_t last_used = 0;
+    uint64_t hit_count = 0;
   };
   std::unordered_map<uint64_t, Entry> entries;
+  uint64_t access_clock = 0;
+  uint64_t freq_bonus = 64;
+  // Match the CUDA cache: halve every hit count periodically so a once-hot
+  // expert does not stay pinned after the routing pattern changes.
+  static constexpr uint64_t kHitDecayInterval = 4096;
+  uint64_t hits_since_decay = 0;
 
   ExpertCache(const MlxTensorStore &s, const MlxConfig &c, size_t capacity,
-              MlxExpertStore *disk = nullptr)
-      : store(s), config(c), disk_store(disk), capacity_bytes(capacity) {}
+              MlxExpertStore *disk = nullptr, uint64_t bonus = 64)
+      : store(s), config(c), disk_store(disk), capacity_bytes(capacity),
+        freq_bonus(bonus) {
+    if (const char *v = std::getenv("ZEROMOE_MLX_EVICT_FREQ_BONUS"))
+      freq_bonus = std::strtoull(v, nullptr, 10);
+  }
 
   static uint64_t key(int layer, int expert) {
     return (static_cast<uint64_t>(layer) << 32) |
            static_cast<uint32_t>(expert);
+  }
+
+  uint64_t eviction_score(const Entry &e) const {
+    return e.last_used + e.hit_count * freq_bonus;
+  }
+
+  void decay_hit_counts() {
+    for (auto &[k, e] : entries) {
+      (void)k;
+      e.hit_count /= 2;
+    }
+    hits_since_decay = 0;
+  }
+
+  void touch(Entry &e) {
+    if (e.hit_count < UINT64_MAX)
+      ++e.hit_count;
+    e.last_used = ++access_clock;
+    if (++hits_since_decay >= kHitDecayInterval)
+      decay_hit_counts();
+  }
+
+  // Smallest eviction_score among entries not in `keep`. Falls back to the
+  // whole cache when every candidate is in use, so callers always progress.
+  bool pick_victim(const std::unordered_set<uint64_t> *keep,
+                   uint64_t &victim) const {
+    bool found = false;
+    uint64_t best = 0;
+    for (const auto &[k, e] : entries) {
+      if (keep && keep->count(k))
+        continue;
+      const uint64_t score = eviction_score(e);
+      if (!found || score < best) {
+        found = true;
+        best = score;
+        victim = k;
+      }
+    }
+    if (!found && keep) {
+      for (const auto &[k, e] : entries) {
+        const uint64_t score = eviction_score(e);
+        if (!found || score < best) {
+          found = true;
+          best = score;
+          victim = k;
+        }
+      }
+    }
+    return found;
   }
 
   std::vector<ExpertWeights> load_many(int layer,
@@ -677,7 +740,7 @@ struct ExpertCache {
       auto it = entries.find(k);
       if (it != entries.end()) {
         ++hits;
-        lru.splice(lru.begin(), lru, it->second.position);
+        touch(it->second);
         out[i] = &it->second.weights;
         keep.insert(k);
       } else {
@@ -695,26 +758,21 @@ struct ExpertCache {
     size_t add = 0;
     for (const auto &w : loaded)
       add += w.bytes;
-    std::vector<uint64_t> candidates;
-    for (auto it = lru.rbegin(); it != lru.rend(); ++it)
-      if (!keep.count(*it))
-        candidates.push_back(*it);
-    for (uint64_t victim : candidates) {
-      if (entries.empty() || resident_bytes + add <= capacity_bytes)
+    while (!entries.empty() && resident_bytes + add > capacity_bytes) {
+      uint64_t victim = 0;
+      if (!pick_victim(&keep, victim))
         break;
       auto vit = entries.find(victim);
       if (vit == entries.end())
-        continue;
+        break;
       resident_bytes -= vit->second.weights.bytes;
       entries.erase(vit);
-      lru.remove(victim);
       ++evictions;
     }
     for (size_t j = 0; j < missing.size(); ++j) {
       const uint64_t k = key(layer, missing[j]);
-      lru.push_front(k);
       resident_bytes += loaded[j].bytes;
-      entries.emplace(k, Entry{std::move(loaded[j]), lru.begin()});
+      entries.emplace(k, Entry{std::move(loaded[j]), ++access_clock, 0});
     }
     for (size_t i = 0; i < expert_ids.size(); ++i) {
       if (!out[i]) {
@@ -793,7 +851,7 @@ struct ExpertCache {
     auto it = entries.find(k);
     if (it != entries.end()) {
       ++hits;
-      lru.splice(lru.begin(), lru, it->second.position);
+      touch(it->second);
       return it->second.weights;
     }
     ++misses;
@@ -804,18 +862,18 @@ struct ExpertCache {
                         .count();
     const size_t needed = loaded.bytes;
     while (!entries.empty() && resident_bytes + needed > capacity_bytes) {
-      const uint64_t victim = lru.back();
-      lru.pop_back();
+      uint64_t victim = 0;
+      if (!pick_victim(nullptr, victim))
+        break;
       auto vit = entries.find(victim);
       if (vit == entries.end())
-        continue;
+        break;
       resident_bytes -= vit->second.weights.bytes;
       entries.erase(vit);
       ++evictions;
       mx::clear_cache();
     }
-    lru.push_front(k);
-    Entry entry{std::move(loaded), lru.begin()};
+    Entry entry{std::move(loaded), ++access_clock, 0};
     resident_bytes += entry.weights.bytes;
     auto [pos, ok] = entries.emplace(k, std::move(entry));
     return pos->second.weights;
@@ -847,6 +905,7 @@ struct MlxInkling2::Impl {
   std::unique_ptr<MlxExpertStore> disk_store;
   double route_wait_seconds = 0.0;
   double host_dispatch_seconds = 0.0;
+  std::unordered_map<uint64_t, uint64_t> usage_counts;
 
   mx::array embed_weight = empty_array();
   mx::array embed_scales = empty_array();
@@ -1182,6 +1241,12 @@ struct MlxInkling2::Impl {
                              route_wait_end - route_wait_start)
                              .count();
     const int32_t *ids = indices.data<int32_t>();
+    for (int i = 0; i < length * topk; ++i) {
+      const int e = ids[i];
+      if (e >= 0 && e < n_experts)
+        ++usage_counts[(static_cast<uint64_t>(lw.index) << 32) |
+                       static_cast<uint32_t>(e)];
+    }
     const char *moe_dump = std::getenv("ZEROMOE_MLX_DUMP_DIR");
     int moe_dump_layer = 0;
     if (const char *dl = std::getenv("ZEROMOE_MLX_DUMP_LAYER"))
@@ -2055,11 +2120,16 @@ bool MlxInkling2::load(const std::string &model_dir,
   impl_->position = 0;
   impl_->experts = std::make_unique<ExpertCache>(
       impl_->store, impl_->config, impl_->plan.expert_cache_bytes,
-      impl_->disk_store.get());
+      impl_->disk_store.get(), options.expert_evict_freq_bonus);
+  // Bound MLX's transient buffer cache before the preload allocates experts.
+  mx::set_cache_limit(256ull << 20);
   if (options.preload_experts_per_layer > 0)
     impl_->preload_experts(options.preload_experts_per_layer);
+  if (!options.usage_file.empty() &&
+      !preload_usage(options.usage_file, options.usage_preload_fraction,
+                     error))
+    return false;
   position_ = 0;
-  mx::set_cache_limit(256ull << 20);
   if (options.verbose) {
     std::fprintf(stderr,
                  "[MLX] %s: dense %.2f GiB, expert store %.2f GiB, "
@@ -2151,6 +2221,132 @@ int MlxInkling2::sample(const std::vector<float> &logits,
       return static_cast<int>(i);
   }
   return static_cast<int>(probs.size()) - 1;
+}
+
+bool MlxInkling2::dump_usage(const std::string &path,
+                              std::string &error) const {
+  if (!impl_)
+    return false;
+  std::unordered_map<int, std::vector<std::pair<int, uint64_t>>> by_layer;
+  for (const auto &[key, count] : impl_->usage_counts) {
+    const int layer = static_cast<int>(key >> 32);
+    const int expert = static_cast<int>(key & 0xffffffffu);
+    by_layer[layer].push_back({expert, count});
+  }
+  std::ofstream out(path);
+  if (!out) {
+    error = "cannot write usage file " + path;
+    return false;
+  }
+  std::vector<int> layers;
+  layers.reserve(by_layer.size());
+  for (const auto &[layer, _] : by_layer)
+    layers.push_back(layer);
+  std::sort(layers.begin(), layers.end());
+  for (int layer : layers) {
+    auto &vec = by_layer[layer];
+    std::sort(vec.begin(), vec.end(), [](const auto &a, const auto &b) {
+      if (a.second != b.second)
+        return a.second > b.second;
+      return a.first < b.first;
+    });
+    for (const auto &[expert, count] : vec)
+      out << layer << " " << expert << " " << count << "\n";
+  }
+  return true;
+}
+
+bool MlxInkling2::preload_usage(const std::string &path, double fraction,
+                                std::string &error) {
+  if (!impl_ || !impl_->experts)
+    return false;
+  std::ifstream in(path);
+  if (!in) {
+    error = "cannot read usage file " + path;
+    return false;
+  }
+  std::unordered_map<int, std::vector<std::pair<uint64_t, int>>> by_layer;
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.empty() || line[0] == '#')
+      continue;
+    std::istringstream ss(line);
+    int layer = 0, expert = 0;
+    uint64_t count = 0;
+    if (!(ss >> layer >> expert >> count))
+      continue;
+    by_layer[layer].push_back({count, expert});
+  }
+  if (by_layer.empty()) {
+    error = "usage file has no entries";
+    return false;
+  }
+  uint64_t total_count = 0;
+  std::unordered_map<int, uint64_t> layer_count;
+  for (auto &[layer, vec] : by_layer) {
+    std::sort(vec.begin(), vec.end(), [](const auto &a, const auto &b) {
+      if (a.first != b.first)
+        return a.first > b.first;
+      return a.second < b.second;
+    });
+    uint64_t sum = 0;
+    for (const auto &entry : vec)
+      sum += entry.first;
+    layer_count[layer] = sum;
+    total_count += sum;
+  }
+  const double clamped = std::clamp(fraction, 0.0, 0.99);
+  const size_t budget = static_cast<size_t>(
+      static_cast<double>(impl_->experts->capacity_bytes) * clamped);
+  const auto start = std::chrono::steady_clock::now();
+  size_t requested = 0;
+  for (int layer = 0; layer < impl_->config.text.num_hidden_layers; ++layer) {
+    auto it = by_layer.find(layer);
+    if (it == by_layer.end())
+      continue;
+    // Give each layer a byte budget proportional to its share of the survey
+    // routes, so the preload does not spend the whole pool on layer 0.
+    const uint64_t share = layer_count[layer];
+    const size_t quota = total_count
+                             ? static_cast<size_t>(
+                                   static_cast<double>(budget) *
+                                   (static_cast<double>(share) /
+                                    static_cast<double>(total_count)))
+                             : 0;
+    const size_t layer_start = impl_->experts->resident_bytes;
+    size_t layer_loaded = 0;
+    const auto &ranked = it->second;
+    for (size_t i = 0; i < ranked.size();) {
+      const size_t used = impl_->experts->resident_bytes - layer_start;
+      if (used >= quota)
+        break;
+      // Estimate bytes/expert from what this layer has loaded so far. Near
+      // the quota boundary shrink the chunk so the preload stops at the
+      // target instead of overshooting by up to 16 experts per layer.
+      const size_t estimate =
+          layer_loaded ? used / layer_loaded : (size_t{4} << 20);
+      const size_t room = (quota - used + estimate - 1) / estimate;
+      const size_t n =
+          std::max<size_t>(1, std::min<size_t>({16, room, ranked.size() - i}));
+      std::vector<int> ids;
+      ids.reserve(n);
+      for (size_t j = 0; j < n; ++j)
+        ids.push_back(ranked[i + j].second);
+      impl_->experts->get_many(layer, ids);
+      requested += n;
+      layer_loaded += n;
+      i += n;
+    }
+  }
+  const double seconds = std::chrono::duration<double>(
+                             std::chrono::steady_clock::now() - start)
+                             .count();
+  std::fprintf(stderr,
+               "[MLX] usage preload: %zu experts requested, %zu resident "
+               "(%.2f GiB) in %.2f s\n",
+               requested, impl_->experts->entries.size(),
+               impl_->experts->resident_bytes / 1073741824.0, seconds);
+  return true;
 }
 
 MlxInkling2::Stats MlxInkling2::stats() const {

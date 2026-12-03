@@ -19,6 +19,13 @@ struct MlxSessionOptions {
   size_t expert_cache_bytes = 0;
   int preload_experts_per_layer = 0;
   std::string expert_store;
+  // Usage file in the project's "layer expert count" format. When set, the
+  // top experts are preloaded into the unified-memory expert cache at load.
+  std::string usage_file;
+  double usage_preload_fraction = 0.30;
+  // LFRU: one cache hit is worth this many accesses of recency. 64 is the
+  // project default; long mixed sessions can use a larger value.
+  uint64_t expert_evict_freq_bonus = 64;
   // Fraction of the device's recommended working set the runtime may plan
   // for.  The rest is left to macOS and the page cache.
   float memory_fraction = 0.92f;
@@ -61,6 +68,14 @@ public:
 
   int sample(const std::vector<float> &logits,
              const MlxSamplingOptions &options) const;
+
+  // Writes the accumulated per-(layer, expert) route histogram in the shared
+  // "layer expert count" format (RouteUsage::dump in core/route_usage.hpp).
+  bool dump_usage(const std::string &path, std::string &error) const;
+  // Preloads the highest-count experts from a usage file until the expert
+  // cache reaches `fraction` of its capacity.
+  bool preload_usage(const std::string &path, double fraction,
+                     std::string &error);
 
   int position() const { return position_; }
   const MlxConfig &config() const { return config_; }
