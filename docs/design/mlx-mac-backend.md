@@ -1,10 +1,10 @@
 # MLX backend on macOS
 
-Status: **in progress**. The backend loads the oQ MLX checkpoint, tokenizes it,
-pages routed experts from the safetensors shards, and produces non-NaN logits.
-Teacher-forced layer-0 parity is not complete yet because the reference runtime
-uses custom Metal kernels whose accumulation order differs from equivalent MLX
-ops.
+Status: **working smoke path, parity in progress**. The backend loads the oQ
+MLX checkpoint, tokenizes it, pages routed experts from the safetensors shards,
+and generates coherent short-prompt text. Layer-0 teacher-forced parity is exact
+through the MLP input; the routed-expert gather path remains ~4e-3 relative and
+full-model teacher-forced parity has not been accepted yet.
 
 ## Scope
 
@@ -66,28 +66,32 @@ Against an independent MLX layer-0 reference and the oMLX Python model:
 
 - Embedding, Q/K/V/R projection, clipping, relative table, mask and sink:
   exact.
-- Attention: ~3.1e-3 relative RMS difference (manual contraction vs oMLX's
-  custom banded/sink kernels).
-- Post-attention conv / MLP input: ~4e-3.
-- Router selection: exact for the same input, but the selection margin is as
-  low as 8e-4, so the upstream 4e-3 difference flips expert routes.
-- Expert math: ~3e-3 to 5e-3 for the same input; route flips then dominate.
-- Generated text is therefore not coherent yet. A coherent sample is only a
-  smoke check; parity requires the reference operation order.
+- Attention: exact after porting oMLX's decode/verify Metal kernel and fixing
+  the short-convolution weight-dtype rounding.
+- Post-attention conv / MLP input: exact for the layer-0 trace.
+- Expert math: ~4e-3 relative RMS for the same routes; the remaining gap is the
+  reference's expert gather path (`gather_qmm`/`verify_experts`) versus the
+  per-expert `quantized_matmul` used here.
+- Layer-0 output: ~3.7e-3 relative RMS, amplified by the MLP short convolution.
+- Coherent smoke: `The capital of France is` -> ` Paris.`; a 41-token country
+  prompt answered ` Brussels.`. This is a smoke check, not parity acceptance.
 
 ## Next parity work
 
-The reference runtime (`omlx/patches/inkling2/kernels.py`) dispatches three
-attention kernels by shape:
+The decode and short-prefill attention paths now use the oMLX Metal kernels.
+For prefill blocks longer than 32 queries the current fallback runs the decode
+kernel per query row; it is coherent but slower, and does not yet use oMLX's
+`flash_banded_attention` prefill kernel.
 
-- `_decode_attention` for one query,
-- `gqa_flash_decode_attention` for short verify/prefill blocks,
-- `flash_banded_attention` for prefill blocks of 32 or more queries.
+The remaining numerical gap is the routed-expert path. oMLX gathers experts
+with `gather_qmm`/`verify_experts` and a slot cache; this backend still runs one
+`quantized_matmul` per selected expert. Porting that gather path is required for
+teacher-forced route parity. The depth-mix kernel is already the oMLX kernel.
 
-It also uses custom short-convolution, depth-mix, routing and expert kernels.
-Bitwise parity requires porting those kernels (or calling the reference
-runtime). Equivalent `matmul + softmax` is close but not enough for this model's
-near-tie routing.
+On this 16 GiB M3 the expert table does not fit: prefill reads several GiB from
+NVMe and runs at roughly 0.4-0.8 tok/s for short prompts, decode around
+0.5-1.3 tok/s. A 32 GiB Mac should keep the full table resident and remove the
+NVMe read cost; per-expert dispatch still needs batching.
 
 ## ANE
 

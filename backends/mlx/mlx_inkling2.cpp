@@ -1,4 +1,5 @@
 #include "mlx_inkling2.hpp"
+#include "inkling2_decode_kernels.hpp"
 
 #include <algorithm>
 #include <array>
@@ -73,61 +74,107 @@ mx::array transpose_last2(const mx::array &x) {
 }
 
 // Weighted mixture over completed attention-residual blocks plus the current
-// partial block.  `query` is [Q, H] FP32; blocks and partial are unit-RMS
-// FP32 [1, L, H].  Returns [1, L, Q, H] FP32.
+// partial block.  This mirrors oMLX's `attn_res_mix` kernel: one threadgroup
+// per token row, source/query dot products reduced in FP32, softmax over
+// sources, then the weighted source sum.  The source list is fixed per
+// (blocks, queries) shape, so the generated kernel is cached.
 mx::array attn_res_mix(const std::vector<mx::array> &blocks,
                        const mx::array &partial, const mx::array &query,
                        int hidden) {
-  std::vector<mx::array> states = blocks;
-  states.push_back(partial);
-  mx::array stacked = mx::stack(states, -2);
-  mx::array keys = mx::fast::rms_norm(stacked, std::nullopt, kUnitEps);
-  keys = mx::copy(keys);
-  mx::eval(keys);
-  mx::array q = mx::reshape(query, shape_of({query.shape(0), hidden}));
-  q = mx::copy(q);
-  mx::eval(q);
-  const int queries = static_cast<int>(q.shape(0));
-  std::vector<mx::array> score_parts;
-  score_parts.reserve(static_cast<size_t>(queries));
-  for (int qi = 0; qi < queries; ++qi) {
-    mx::array qv = mx::reshape(slice_axis(q, 0, qi, qi + 1),
-                               shape_of({1, 1, 1, hidden}));
-    qv = mx::copy(qv);
-    mx::eval(qv);
-    debug_check("arm_qv", qv);
-    mx::array qv_full = mx::repeat(
-        mx::repeat(qv, static_cast<int>(keys.shape(1)), 1),
-        static_cast<int>(keys.shape(2)), 2);
-    qv_full = mx::copy(qv_full);
-    mx::eval(qv_full);
-    if (qi == 0)
-      debug_check("arm_qv_full", qv_full);
-    if (qi == 0) {
-      debug_check("arm_qvfull2", qv_full * scalar(2.0f));
-      debug_check("arm_qvfullsq", qv_full * qv_full);
+  struct Kernel {
+    mx::fast::CustomKernelFunction fn;
+  };
+  static std::unordered_map<uint64_t, Kernel> kernels;
+  const int nsrc = static_cast<int>(blocks.size()) + 1;
+  const int nq = static_cast<int>(query.shape(0));
+  const uint64_t key = (static_cast<uint64_t>(nsrc) << 32) |
+                       static_cast<uint32_t>(nq);
+  auto it = kernels.find(key);
+  if (it == kernels.end()) {
+    std::vector<std::string> srcs;
+    std::string loads, dots, mix;
+    for (int i = 0; i < nsrc; ++i) {
+      const std::string name = i == nsrc - 1 ? "p" : ("b" + std::to_string(i));
+      srcs.push_back(name);
+      loads += "        float s" + std::to_string(i) + " = " + name +
+               "[base + h];\n";
+      dots += "        acc[" + std::to_string(i) + " * Q + qi] += s" +
+              std::to_string(i) + " * qv;\n";
+      if (i)
+        mix += " + ";
+      mix += "w[" + std::to_string(i) + " * Q + qi] * s" +
+             std::to_string(i);
     }
-    mx::array product = keys * qv_full;                    // [1,L,N,H]
-    if (qi == 0)
-      debug_check("arm_product", product);
-    score_parts.push_back(mx::sum(product, -1, false));    // [1,L,N]
+    std::string source =
+        "    constexpr uint NS = " + std::to_string(nsrc) + ";\n"
+        "    uint row = threadgroup_position_in_grid.x;\n"
+        "    uint tid = thread_position_in_threadgroup.x;\n"
+        "    uint lane = thread_index_in_simdgroup;\n"
+        "    uint sg = simdgroup_index_in_threadgroup;\n"
+        "    size_t base = (size_t)row * H;\n"
+        "    float acc[NS * Q];\n"
+        "    for (uint i = 0; i < NS * Q; ++i) acc[i] = 0.0f;\n"
+        "    for (uint h = tid; h < H; h += TG) {\n" + loads +
+        "        for (uint qi = 0; qi < Q; ++qi) {\n"
+        "            float qv = query[qi * H + h];\n" + dots +
+        "        }\n"
+        "    }\n"
+        "    threadgroup float red[NS * Q][TG / 32];\n"
+        "    for (uint i = 0; i < NS * Q; ++i) {\n"
+        "        float v = simd_sum(acc[i]);\n"
+        "        if (lane == 0) red[i][sg] = v;\n"
+        "    }\n"
+        "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        "    float w[NS * Q];\n"
+        "    for (uint i = 0; i < NS * Q; ++i) {\n"
+        "        float t = 0.0f;\n"
+        "        for (uint j = 0; j < TG / 32; ++j) t += red[i][j];\n"
+        "        w[i] = t * scale[0];\n"
+        "    }\n"
+        "    for (uint qi = 0; qi < Q; ++qi) {\n"
+        "        float m = -INFINITY;\n"
+        "        for (uint n = 0; n < NS; ++n) m = max(m, w[n * Q + qi]);\n"
+        "        float z = 0.0f;\n"
+        "        for (uint n = 0; n < NS; ++n) {\n"
+        "            w[n * Q + qi] = metal::exp(w[n * Q + qi] - m);\n"
+        "            z += w[n * Q + qi];\n"
+        "        }\n"
+        "        for (uint n = 0; n < NS; ++n) w[n * Q + qi] /= z;\n"
+        "    }\n"
+        "    for (uint h = tid; h < H; h += TG) {\n" + loads +
+        "        for (uint qi = 0; qi < Q; ++qi) {\n"
+        "            out[((size_t)row * Q + qi) * H + h] = " + mix + ";\n"
+        "        }\n"
+        "    }\n";
+    std::vector<std::string> inputs = srcs;
+    inputs.push_back("query");
+    inputs.push_back("scale");
+    Kernel kernel;
+    kernel.fn = mx::fast::metal_kernel(
+        "omlx_inkling2_attn_res_" + std::to_string(nsrc) + "_" +
+            std::to_string(nq),
+        inputs, {"out"}, source);
+    it = kernels.emplace(key, std::move(kernel)).first;
   }
-  mx::array scores = mx::stack(score_parts, -1);           // [1,L,N,Q]
-  scores = scores * scalar(1.0f / std::sqrt(static_cast<float>(hidden)));
-  mx::array weights = mx::softmax(scores, std::vector<int>{-2});
-  std::vector<mx::array> out_parts;
-  out_parts.reserve(static_cast<size_t>(queries));
-  for (int qi = 0; qi < queries; ++qi) {
-    mx::array w = slice_axis(weights, 3, qi, qi + 1);       // [1,L,N,1]
-    mx::array w_full = mx::repeat(w, hidden, 3);            // [1,L,N,H]
-    out_parts.push_back(mx::sum(keys * w_full, 2, false));  // [1,L,H]
-  }
-  debug_check("arm_states", stacked);
-  debug_check("arm_keys", keys);
-  debug_check("arm_q", q);
-  debug_check("arm_scores", scores);
-  debug_check("arm_weights", weights);
-  return mx::stack(out_parts, -2);                         // [1,L,Q,H]
+  const int rows = static_cast<int>(partial.shape(0) *
+                                    partial.shape(1));
+  std::vector<mx::array> inputs;
+  inputs.reserve(static_cast<size_t>(nsrc) + 2);
+  for (const auto &block : blocks)
+    inputs.push_back(mx::astype(block, mx::float32));
+  inputs.push_back(mx::astype(partial, mx::float32));
+  inputs.push_back(mx::astype(query, mx::float32));
+  inputs.push_back(mx::array(
+      {1.0f / std::sqrt(static_cast<float>(hidden))}, mx::float32));
+  auto result = it->second.fn(
+      inputs,
+      {shape_of({partial.shape(0), partial.shape(1), nq, hidden})},
+      {mx::float32}, {rows * 256, 1, 1}, {256, 1, 1},
+      {std::make_pair(std::string("H"), mx::fast::TemplateArg(hidden)),
+       std::make_pair(std::string("Q"), mx::fast::TemplateArg(nq)),
+       std::make_pair(std::string("TG"), mx::fast::TemplateArg(256))},
+      std::nullopt, false, mx::StreamOrDevice{});
+  return result[0];
 }
 
 // [N, B, L, H] controller blend.  down is [N, 2, H, rank] and
@@ -653,15 +700,19 @@ struct MlxInkling2::Impl {
           mx::reshape(slice_axis(wf, 1, lag, lag + 1), shape_of({1, 1, channels}));
       out = out + values * tap;
     }
+    // The reference rounds the depthwise conv to the weight dtype before
+    // adding the input and scaling.  That rounding is visible in BF16
+    // activations and changes near-tie expert routes downstream.
+    out = mx::astype(mx::astype(out, weight.dtype()), mx::float32);
     out = (out + xf) * scalar(scale);
+    out = mx::astype(out, x.dtype());
     mx::array combined = mx::concatenate({state, xf}, 1);
     state = mx::contiguous(slice_axis(
         combined, 1, static_cast<int>(combined.shape(1)) - (width - 1),
         static_cast<int>(combined.shape(1))));
-    if (residual) {
-      mx::eval(out);
-      out = out + mx::astype(*residual, mx::float32);
-    }
+    if (residual)
+      out = mx::astype(*residual, mx::float32) +
+            mx::astype(out, mx::float32);
     return mx::astype(out, out_dtype);
   }
 
@@ -798,10 +849,7 @@ struct MlxInkling2::Impl {
                                         config.text.mlp_up_softcap);
       act = mx::astype(act, x.dtype());
       mx::array down = mx::astype(qmatmul(act, ew.w2), mx::float32);
-      mx::array weight_array(
-          rw.data(), shape_of({static_cast<int64_t>(rw.size()), 1}),
-          mx::float32);
-      mx::array contribution = down * weight_array * scalar(ew.s2);
+      mx::array contribution = down * scalar(ew.s2);
       if (lw.index == 0 && expert == ids[0]) {
         moe_save("expert_gate", gate);
         moe_save("expert_up", up);
@@ -817,10 +865,151 @@ struct MlxInkling2::Impl {
     }
     mx::array stacked = mx::stack(route_out, 0);
     stacked = mx::reshape(stacked, shape_of({1, length, topk, hidden}));
+    moe_save("route_out", stacked);
     mx::array route_weights =
         mx::reshape(weights, shape_of({1, length, topk, 1}));
     mx::array out = mx::sum(stacked * route_weights, 2, false);
     return mx::reshape(out, shape_of({1, length, hidden}));
+  }
+
+  mx::array decode_attention(const mx::array &q, const mx::array &k,
+                              const mx::array &v, const mx::array &rel,
+                              const mx::array &sink, float scale,
+                              int window) {
+    const int s = static_cast<int>(k.shape(2));
+    const int lo = window > 0 ? std::max(0, s - window) : 0;
+    mx::array kk = k;
+    mx::array vv = v;
+    if (lo > 0) {
+      kk = mx::contiguous(slice_axis(k, 2, lo, s));
+      vv = mx::contiguous(slice_axis(v, 2, lo, s));
+    }
+    const int sv = s - lo;
+    const int r = static_cast<int>(rel.shape(3));
+    const int n = std::min(r, sv);
+    mx::array rel_row = slice_axis(rel, 3, 0, n);  // [1,1,H,R]
+    std::vector<int32_t> reverse(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i)
+      reverse[static_cast<size_t>(i)] = n - 1 - i;
+    mx::array reverse_idx(
+        reverse.data(), shape_of({static_cast<int64_t>(n)}), mx::int32);
+    mx::array tail = mx::take(rel_row, reverse_idx, 3);
+    const int heads = static_cast<int>(q.shape(1));
+    tail = mx::reshape(tail, shape_of({heads, n}));
+    if (n < sv) {
+      mx::array pad = mx::zeros(shape_of({heads, sv - n}), tail.dtype());
+      tail = mx::concatenate({pad, tail}, 1);
+    }
+    mx::array mask = mx::reshape(tail, shape_of({1, heads, 1, sv}));
+    mask = mx::astype(mask, q.dtype());
+    mx::array sink_vec = mx::reshape(sink, shape_of({heads}));
+    return mx::fast::scaled_dot_product_attention(
+        q, kk, vv, scale, /*window_size=*/-1, "", mask,
+        std::optional<mx::array>(sink_vec));
+  }
+
+  mx::fast::CustomKernelFunction decode_part_kernel(const std::string &variant) {
+    static std::unordered_map<std::string, mx::fast::CustomKernelFunction> cache;
+    auto it = cache.find(variant);
+    if (it != cache.end())
+      return it->second;
+    const char *source = metal_src::kPart;
+    if (variant == "rows")
+      source = metal_src::kRows;
+    else if (variant == "window_rows")
+      source = metal_src::kWindowRows;
+    auto fn = mx::fast::metal_kernel(
+        "omlx_inkling2_" + variant, {"q", "k", "v", "rel", "dims", "scale"},
+        {"part_o", "part_m", "part_l"}, source, "", false);
+    cache.emplace(variant, fn);
+    return fn;
+  }
+
+  mx::fast::CustomKernelFunction decode_fold_kernel() {
+    static mx::fast::CustomKernelFunction fn;
+    if (!fn)
+      fn = mx::fast::metal_kernel(
+          "omlx_inkling2_flash_decode_fold",
+          {"part_o", "part_m", "part_l", "sink", "fdims"}, {"out"},
+          metal_src::kFold, "", false);
+    return fn;
+  }
+
+  // oMLX's batched/short-block decode attention.  For 1 < L <= 32 the
+  // reference uses this instead of a row-wise SDPA call; its window/rows
+  // variants are the exact operation order used by the checkpoint runtime.
+  mx::array gqa_flash_decode_attention(const mx::array &q,
+                                       const mx::array &k,
+                                       const mx::array &v,
+                                       const mx::array &rel,
+                                       const mx::array &sink, float scale,
+                                       int window) {
+    const int b = static_cast<int>(q.shape(0));
+    const int hq = static_cast<int>(q.shape(1));
+    const int length = static_cast<int>(q.shape(2));
+    const int d = static_cast<int>(q.shape(3));
+    const int hkv = static_cast<int>(k.shape(1));
+    const int s = static_cast<int>(k.shape(2));
+    const int g = hq / hkv;
+    const bool sliding = window > 0;
+    bool shared = false;
+    std::string variant = "part";
+    if (length == 1) {
+      variant = "part";
+    } else if (sliding) {
+      shared = length <= 8 && g <= 8;
+      variant = shared ? "window_rows" : "part";
+    } else {
+      shared = length * g <= 8 * 32;
+      variant = shared ? "rows" : "part";
+    }
+    const int chunk = sliding ? 128 : 1024;
+    const int span = sliding ? std::min(s, window) : s;
+    const int ns = std::max(1, (span + chunk - 1) / chunk);
+    int nsg = 0;
+    int blocks = 0;
+    if (shared && sliding) {
+      nsg = std::max(length, 2);
+      blocks = 1;
+    } else if (shared) {
+      const int groups = (length * g + 7) / 8;
+      blocks = (groups + 7) / 8;
+      nsg = std::max((groups + blocks - 1) / blocks, 2);
+    } else {
+      nsg = std::max((g + 7) / 8, 2);
+      blocks = length;
+    }
+    std::vector<int32_t> dims_data = {length, s, ns};
+    for (int i = 0; i < b; ++i)
+      dims_data.push_back(0);
+    mx::array dims(dims_data.data(),
+                   shape_of({static_cast<int64_t>(dims_data.size())}),
+                   mx::int32);
+    mx::array scale_array({scale}, mx::float32);
+    std::vector<mx::fast::TemplateArg> tv = {
+        q.dtype(), q.dtype() == mx::bfloat16, d, hq, g,
+        static_cast<int>(rel.shape(3)), window, chunk, nsg, false};
+    std::vector<std::pair<std::string, mx::fast::TemplateArg>> tmpl = {
+        {"T", tv[0]}, {"IS_BF16", tv[1]}, {"D", tv[2]}, {"HQ", tv[3]},
+        {"G", tv[4]}, {"R", tv[5]}, {"WINDOW", tv[6]}, {"CHUNK", tv[7]},
+        {"NSG", tv[8]}, {"RAGGED", tv[9]}};
+    auto parts = decode_part_kernel(variant)(
+        {q, k, v, mx::contiguous(rel), dims, scale_array},
+        {shape_of({b, hq, length, ns, d}),
+         shape_of({b, hq, length, ns}), shape_of({b, hq, length, ns})},
+        {mx::float32, mx::float32, mx::float32},
+        {ns * nsg * 32, hkv * blocks, b}, {nsg * 32, 1, 1}, tmpl,
+        std::nullopt, false, mx::StreamOrDevice{});
+    std::vector<int32_t> fd = {length, ns};
+    mx::array fdims(fd.data(), shape_of({2}), mx::int32);
+    std::vector<std::pair<std::string, mx::fast::TemplateArg>> fold_tmpl = {
+        {"T", q.dtype()}, {"D", d}, {"HQ", hq}};
+    auto folded = decode_fold_kernel()(
+        {parts[0], parts[1], parts[2], mx::contiguous(sink), fdims},
+        {shape_of({b, hq, length, d})}, {q.dtype()},
+        {b * hq * length * 32, 1, 1}, {32, 1, 1}, fold_tmpl,
+        std::nullopt, false, mx::StreamOrDevice{});
+    return folded[0];
   }
 
   mx::array run_layer(const LayerWeights &lw, const mx::array &h,
@@ -1066,15 +1255,36 @@ struct MlxInkling2::Impl {
       values_with_sink = expand_heads(values_with_sink);
     }
     const float scale = 1.0f / std::sqrt(static_cast<float>(dim));
-    // Inkling needs a per-head additive mask (relative bias + causal/window
-    // mask + a query-dependent sink).  The generic MLX SDPA path does not
-    // reliably handle that mask layout on this Metal backend, so contract the
-    // small [B,H,L,S] score matrix explicitly.
-    mx::array scores = mx::matmul(
-        q, mx::contiguous(mx::transpose(keys_with_sink, {0, 1, 3, 2})));
-    scores = scores * scalar(scale) + mask;
-    mx::array probs = mx::softmax(scores, std::vector<int>{-1});
-    mx::array attn = mx::matmul(probs, values_with_sink);
+    mx::array sink_seq = mx::transpose(
+        mx::reshape(sink3, shape_of({1, heads, length})), {0, 2, 1});
+    mx::array attn = empty_array();
+    if (length == 1) {
+      mx::array qr = mx::contiguous(slice_axis(q, 2, 0, 1));
+      mx::array kr = mx::contiguous(slice_axis(state.kv.keys, 2, 0, keys));
+      mx::array vr = mx::contiguous(slice_axis(state.kv.values, 2, 0, keys));
+      mx::array rr = slice_axis(rel, 1, 0, 1);
+      mx::array sr = mx::reshape(slice_axis(sink_seq, 1, 0, 1),
+                                 shape_of({1, 1, heads}));
+      attn = decode_attention(qr, kr, vr, rr, sr, scale, sliding);
+    } else if (length <= 32) {
+      attn = gqa_flash_decode_attention(q, state.kv.keys, state.kv.values,
+                                        rel, sink_seq, scale, sliding);
+    } else {
+      std::vector<mx::array> rows;
+      rows.reserve(static_cast<size_t>(length));
+      for (int row = 0; row < length; ++row) {
+        mx::array qr = mx::contiguous(slice_axis(q, 2, row, row + 1));
+        mx::array kr = mx::contiguous(
+            slice_axis(state.kv.keys, 2, 0, keys - length + 1 + row));
+        mx::array vr = mx::contiguous(
+            slice_axis(state.kv.values, 2, 0, keys - length + 1 + row));
+        mx::array rr = slice_axis(rel, 1, row, row + 1);
+        mx::array sr = mx::reshape(slice_axis(sink_seq, 1, row, row + 1),
+                                   shape_of({1, 1, heads}));
+        rows.push_back(decode_attention(qr, kr, vr, rr, sr, scale, sliding));
+      }
+      attn = mx::concatenate(rows, 2);
+    }
     tap("attn", attn); dump("attn", attn);
     probe("attention");
     attn = mx::reshape(mx::transpose(attn, {0, 2, 1, 3}),
@@ -1122,8 +1332,13 @@ struct MlxInkling2::Impl {
     tap("mlp_normed", mlp_normed); dump("mlp_normed", mlp_normed);
     mx::array expert_out = moe(mlp_normed, lw);
     tap("expert_out", expert_out); dump("expert_out", expert_out);
+    // The MLP convolution residual is the attention-convolution output
+    // (`post_attn`), which already contains the layer residual where the
+    // layer is not a block boundary.  Passing the layer `residual` optional
+    // here drops it on boundaries and adds `h` instead of `post_attn`
+    // elsewhere.
     return short_conv(mx::astype(expert_out, h.dtype()), lw.mlp_conv,
-                      state.conv[3], conv_scale, residual, h.dtype());
+                      state.conv[3], conv_scale, post_attn, h.dtype());
   }
 
   mx::array message_bank(const std::vector<mx::array> &blocks,
