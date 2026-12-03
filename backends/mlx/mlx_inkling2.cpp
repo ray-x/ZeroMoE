@@ -3,6 +3,9 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <thread>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -287,8 +290,8 @@ struct LayerWeights {
 };
 
 struct ExpertWeights {
-  MlxQuantizedWeight gate;
-  MlxQuantizedWeight up;
+  // Fused [2F, packed] gate/up rows, interleaved gate0/up0/gate1/up1.
+  MlxQuantizedWeight w13;
   MlxQuantizedWeight w2;
   float s13 = 1.0f;
   float s2 = 1.0f;
@@ -303,6 +306,9 @@ struct ExpertCache {
   uint64_t hits = 0;
   uint64_t misses = 0;
   uint64_t evictions = 0;
+  double load_seconds = 0.0;
+  double raw_seconds = 0.0;
+  double copy_seconds = 0.0;
 
   std::list<uint64_t> lru;
   struct Entry {
@@ -317,6 +323,191 @@ struct ExpertCache {
   static uint64_t key(int layer, int expert) {
     return (static_cast<uint64_t>(layer) << 32) |
            static_cast<uint32_t>(expert);
+  }
+
+  std::vector<ExpertWeights> load_many(int layer,
+                                        const std::vector<int> &expert_ids) {
+    const std::string pre =
+        "model.layers." + std::to_string(layer) + ".mlp.experts.";
+    const int f = config.text.intermediate_size;
+    const int h = config.text.hidden_size;
+    const bool has_bias = store.has(pre + "w13.biases");
+    const bool nvfp4 = store.has(pre + "w13.global_scale");
+    struct RawParts {
+      RawTensor w13, s13, w2, s2, b13, b2;
+    };
+    std::vector<RawParts> raw(expert_ids.size());
+    std::atomic<size_t> next{0};
+    const size_t workers =
+        std::min<size_t>(32, std::max<size_t>(1, expert_ids.size()));
+    auto worker = [&]() {
+      for (;;) {
+        const size_t i = next.fetch_add(1);
+        if (i >= expert_ids.size())
+          break;
+        const int e = expert_ids[i];
+        RawParts &p = raw[i];
+        p.w13 = store.read_rows_raw(store.find(pre + "w13.weight")[0], e, e + 1);
+        p.s13 = store.read_rows_raw(store.find(pre + "w13.scales")[0], e, e + 1);
+        p.w2 = store.read_rows_raw(store.find(pre + "w2.weight")[0], e, e + 1);
+        p.s2 = store.read_rows_raw(store.find(pre + "w2.scales")[0], e, e + 1);
+        if (has_bias) {
+          p.b13 = store.read_rows_raw(store.find(pre + "w13.biases")[0], e, e + 1);
+          p.b2 = store.read_rows_raw(store.find(pre + "w2.biases")[0], e, e + 1);
+        }
+      }
+    };
+    const auto raw_start = std::chrono::steady_clock::now();
+    std::vector<std::thread> threads;
+    threads.reserve(workers);
+    for (size_t i = 0; i < workers; ++i)
+      threads.emplace_back(worker);
+    for (auto &t : threads)
+      t.join();
+    const auto raw_end = std::chrono::steady_clock::now();
+
+    std::vector<mx::array> hosts;
+    std::vector<mx::array> gpus;
+    hosts.reserve(expert_ids.size() * (has_bias ? 7 : 5));
+    gpus.reserve(hosts.capacity());
+    std::vector<ExpertWeights> out(expert_ids.size());
+    std::vector<float> g13v(expert_ids.size()), g2v(expert_ids.size());
+    for (size_t i = 0; i < expert_ids.size(); ++i) {
+      RawParts &p = raw[i];
+      const int packed13 = static_cast<int>(p.w13.shape[2]);
+      const int groups13 = static_cast<int>(p.s13.shape[2]);
+      const int packed2 = static_cast<int>(p.w2.shape[2]);
+      const int groups2 = static_cast<int>(p.s2.shape[2]);
+      mx::array h13 = store.to_array(std::move(p.w13));
+      mx::array hs13 = store.to_array(std::move(p.s13));
+      mx::array h2 = store.to_array(std::move(p.w2));
+      mx::array hs2 = store.to_array(std::move(p.s2));
+      hosts.push_back(h13);
+      hosts.push_back(hs13);
+      hosts.push_back(h2);
+      hosts.push_back(hs2);
+      mx::array g13 = mx::copy(h13);
+      mx::array gs13 = mx::copy(hs13);
+      mx::array g2 = mx::copy(h2);
+      mx::array gs2 = mx::copy(hs2);
+      gpus.push_back(g13);
+      gpus.push_back(gs13);
+      gpus.push_back(g2);
+      gpus.push_back(gs2);
+      mx::array b13 = empty_array();
+      mx::array b2 = empty_array();
+      if (has_bias) {
+        b13 = store.to_array(std::move(p.b13));
+        b2 = store.to_array(std::move(p.b2));
+        hosts.push_back(b13);
+        hosts.push_back(b2);
+        gpus.push_back(mx::copy(b13));
+        gpus.push_back(mx::copy(b2));
+      }
+      out[i].w13 = MlxQuantizedWeight(
+          mx::reshape(g13, shape_of({2 * f, packed13})),
+          mx::reshape(gs13, shape_of({2 * f, groups13})),
+          has_bias ? mx::reshape(gpus[gpus.size() - 2],
+                                 shape_of({2 * f, groups13}))
+                   : empty_array(),
+          2 * f, h, config.quant_for(pre + "w13.weight").group_size,
+          config.quant_for(pre + "w13.weight").bits,
+          config.quant_for(pre + "w13.weight").mode);
+      out[i].w2 = MlxQuantizedWeight(
+          mx::reshape(g2, shape_of({h, packed2})),
+          mx::reshape(gs2, shape_of({h, groups2})),
+          has_bias ? mx::reshape(gpus[gpus.size() - 1],
+                                 shape_of({h, groups2}))
+                   : empty_array(),
+          h, f, config.quant_for(pre + "w2.weight").group_size,
+          config.quant_for(pre + "w2.weight").bits,
+          config.quant_for(pre + "w2.weight").mode);
+      if (nvfp4) {
+        RawTensor gs = store.read_rows_raw(
+            store.find(pre + "w13.global_scale")[0], expert_ids[i],
+            expert_ids[i] + 1);
+        g13v[i] = *static_cast<float *>(gs.data) / kNvfp4Denominator;
+        RawTensor gs2 = store.read_rows_raw(
+            store.find(pre + "w2.global_scale")[0], expert_ids[i],
+            expert_ids[i] + 1);
+        g2v[i] = *static_cast<float *>(gs2.data) / kNvfp4Denominator;
+      } else {
+        g13v[i] = 1.0f;
+        g2v[i] = 1.0f;
+      }
+      out[i].s13 = g13v[i];
+      out[i].s2 = g2v[i];
+      out[i].bytes = out[i].w13.weight.nbytes() + out[i].w13.scales.nbytes() +
+                     out[i].w13.biases.nbytes() + out[i].w2.weight.nbytes() +
+                     out[i].w2.scales.nbytes() + out[i].w2.biases.nbytes();
+    }
+    mx::eval(gpus);
+    mx::synchronize();
+    raw_seconds += std::chrono::duration<double>(raw_end - raw_start).count();
+    copy_seconds += std::chrono::duration<double>(
+                        std::chrono::steady_clock::now() - raw_end)
+                        .count();
+    return out;
+  }
+
+  std::vector<ExpertWeights *> get_many(int layer,
+                                         const std::vector<int> &expert_ids) {
+    std::vector<ExpertWeights *> out(expert_ids.size(), nullptr);
+    std::vector<int> missing;
+    std::unordered_set<uint64_t> keep;
+    for (size_t i = 0; i < expert_ids.size(); ++i) {
+      const uint64_t k = key(layer, expert_ids[i]);
+      auto it = entries.find(k);
+      if (it != entries.end()) {
+        ++hits;
+        lru.splice(lru.begin(), lru, it->second.position);
+        out[i] = &it->second.weights;
+        keep.insert(k);
+      } else {
+        missing.push_back(expert_ids[i]);
+      }
+    }
+    if (missing.empty())
+      return out;
+    misses += missing.size();
+    const auto load_start = std::chrono::steady_clock::now();
+    auto loaded = load_many(layer, missing);
+    load_seconds += std::chrono::duration<double>(
+                        std::chrono::steady_clock::now() - load_start)
+                        .count();
+    size_t add = 0;
+    for (const auto &w : loaded)
+      add += w.bytes;
+    std::vector<uint64_t> candidates;
+    for (auto it = lru.rbegin(); it != lru.rend(); ++it)
+      if (!keep.count(*it))
+        candidates.push_back(*it);
+    for (uint64_t victim : candidates) {
+      if (entries.empty() || resident_bytes + add <= capacity_bytes)
+        break;
+      auto vit = entries.find(victim);
+      if (vit == entries.end())
+        continue;
+      resident_bytes -= vit->second.weights.bytes;
+      entries.erase(vit);
+      lru.remove(victim);
+      ++evictions;
+    }
+    mx::clear_cache();
+    for (size_t j = 0; j < missing.size(); ++j) {
+      const uint64_t k = key(layer, missing[j]);
+      lru.push_front(k);
+      resident_bytes += loaded[j].bytes;
+      entries.emplace(k, Entry{std::move(loaded[j]), lru.begin()});
+    }
+    for (size_t i = 0; i < expert_ids.size(); ++i) {
+      if (!out[i]) {
+        auto it = entries.find(key(layer, expert_ids[i]));
+        if (it != entries.end())
+          out[i] = &it->second.weights;
+      }
+    }
+    return out;
   }
 
   ExpertWeights load(int layer, int expert) const {
@@ -343,50 +534,23 @@ struct ExpertCache {
     w2_raw = mx::reshape(w2_raw, shape_of({h, packed2}));
     s2_raw = mx::reshape(s2_raw, shape_of({h, groups2}));
 
-    mx::array b13_raw = empty_array();
+    mx::array b13 = empty_array();
     if (store.has(pre + "w13.biases")) {
-      b13_raw = store.load_rows(pre + "w13.biases", expert, expert + 1);
-      b13_raw = mx::reshape(b13_raw, shape_of({2 * f, groups13}));
+      b13 = store.load_rows(pre + "w13.biases", expert, expert + 1);
+      b13 = mx::reshape(b13, shape_of({2 * f, groups13}));
     }
-    mx::array b2_raw = empty_array();
+    mx::array b2 = empty_array();
     if (store.has(pre + "w2.biases")) {
-      b2_raw = store.load_rows(pre + "w2.biases", expert, expert + 1);
-      b2_raw = mx::reshape(b2_raw, shape_of({h, groups2}));
+      b2 = store.load_rows(pre + "w2.biases", expert, expert + 1);
+      b2 = mx::reshape(b2, shape_of({h, groups2}));
     }
 
-    auto gate_w = mx::reshape(
-        slice_axis(mx::reshape(w13_raw, shape_of({f, 2, packed13})), 1, 0, 1),
-        shape_of({f, packed13}));
-    auto up_w = mx::reshape(
-        slice_axis(mx::reshape(w13_raw, shape_of({f, 2, packed13})), 1, 1, 2),
-        shape_of({f, packed13}));
-    auto gate_s = mx::reshape(
-        slice_axis(mx::reshape(s13_raw, shape_of({f, 2, groups13})), 1, 0, 1),
-        shape_of({f, groups13}));
-    auto up_s = mx::reshape(
-        slice_axis(mx::reshape(s13_raw, shape_of({f, 2, groups13})), 1, 1, 2),
-        shape_of({f, groups13}));
-    mx::array gate_b = empty_array();
-    mx::array up_b = empty_array();
-    if (b13_raw.ndim() > 0) {
-      gate_b = mx::reshape(
-          slice_axis(mx::reshape(b13_raw, shape_of({f, 2, groups13})), 1, 0, 1),
-          shape_of({f, groups13}));
-      up_b = mx::reshape(
-          slice_axis(mx::reshape(b13_raw, shape_of({f, 2, groups13})), 1, 1, 2),
-          shape_of({f, groups13}));
-    }
-
-    out.gate = MlxQuantizedWeight(std::move(gate_w), std::move(gate_s),
-                                  std::move(gate_b), f, h,
-                                  w13_spec.group_size, w13_spec.bits,
-                                  w13_spec.mode);
-    out.up = MlxQuantizedWeight(std::move(up_w), std::move(up_s),
-                                std::move(up_b), f, h,
-                                w13_spec.group_size, w13_spec.bits,
-                                w13_spec.mode);
+    out.w13 = MlxQuantizedWeight(std::move(w13_raw), std::move(s13_raw),
+                                 std::move(b13), 2 * f, h,
+                                 w13_spec.group_size, w13_spec.bits,
+                                 w13_spec.mode);
     out.w2 = MlxQuantizedWeight(std::move(w2_raw), std::move(s2_raw),
-                                std::move(b2_raw), h, f, w2_spec.group_size,
+                                std::move(b2), h, f, w2_spec.group_size,
                                 w2_spec.bits, w2_spec.mode);
 
     if (nvfp4) {
@@ -402,11 +566,9 @@ struct ExpertCache {
       out.s13 = 1.0f;
       out.s2 = 1.0f;
     }
-    out.bytes = out.gate.weight.nbytes() + out.gate.scales.nbytes() +
-                out.gate.biases.nbytes() + out.up.weight.nbytes() +
-                out.up.scales.nbytes() + out.up.biases.nbytes() +
-                out.w2.weight.nbytes() + out.w2.scales.nbytes() +
-                out.w2.biases.nbytes();
+    out.bytes = out.w13.weight.nbytes() + out.w13.scales.nbytes() +
+                out.w13.biases.nbytes() + out.w2.weight.nbytes() +
+                out.w2.scales.nbytes() + out.w2.biases.nbytes();
     return out;
   }
 
@@ -419,7 +581,11 @@ struct ExpertCache {
       return it->second.weights;
     }
     ++misses;
+    const auto load_start = std::chrono::steady_clock::now();
     ExpertWeights loaded = load(layer, expert);
+    load_seconds += std::chrono::duration<double>(
+                        std::chrono::steady_clock::now() - load_start)
+                        .count();
     const size_t needed = loaded.bytes;
     while (!entries.empty() && resident_bytes + needed > capacity_bytes) {
       const uint64_t victim = lru.back();
@@ -779,11 +945,9 @@ struct MlxInkling2::Impl {
     mx::array denominator = mx::sum(weights, 1, true);
     weights = weights / (denominator + scalar(1e-20f)) *
               scalar(config.text.route_scale);
-    mx::eval(indices);
-    mx::eval(weights);
+    mx::eval(std::vector<mx::array>{indices, weights});
     mx::synchronize();
     const int32_t *ids = indices.data<int32_t>();
-    const float *w = weights.data<float>();
     const char *moe_dump = std::getenv("ZEROMOE_MLX_DUMP_DIR");
     auto moe_save = [&](const char *name, const mx::array &a) {
       if (!moe_dump || !*moe_dump || lw.index != 0)
@@ -794,81 +958,98 @@ struct MlxInkling2::Impl {
     moe_save("router_logits", logits);
     moe_save("router_indices", indices);
     moe_save("router_weights", weights);
-    if (moe_dump && *moe_dump && lw.index == 0) {
-      ExpertWeights &e0 = experts->get(lw.index, 0);
-      mx::array g0 = mx::astype(qmatmul(xflat, e0.gate), mx::float32) *
-                     scalar(e0.s13);
-      mx::array u0 = mx::astype(qmatmul(xflat, e0.up), mx::float32) *
-                     scalar(e0.s13);
-      mx::array a0 = softcapped_swiglu(g0, u0, config.text.mlp_gate_softcap,
-                                       config.text.mlp_up_softcap);
-      mx::array d0 = mx::astype(qmatmul(mx::astype(a0, x.dtype()), e0.w2),
-                                mx::float32) * scalar(e0.s2);
-      moe_save("expert0_gate", g0);
-      moe_save("expert0_up", u0);
-      moe_save("expert0_act", a0);
-      moe_save("expert0_down", d0);
+    const int n_routes = length * topk;
+    std::unordered_map<int, int> slot_of;
+    std::vector<int> uniq;
+    std::vector<int32_t> slot_ids(static_cast<size_t>(n_routes));
+    for (int i = 0; i < n_routes; ++i) {
+      const int e = ids[i];
+      if (e < 0 || e >= n_experts) {
+        slot_ids[static_cast<size_t>(i)] = 0;
+        continue;
+      }
+      auto [it, inserted] = slot_of.emplace(e, static_cast<int>(uniq.size()));
+      if (inserted)
+        uniq.push_back(e);
+      slot_ids[static_cast<size_t>(i)] = it->second;
     }
+    if (uniq.empty())
+      return mx::zeros(shape_of({1, length, hidden}), x.dtype());
 
-    struct Route {
-      int token = 0;
-      int route = 0;
-      float weight = 0.0f;
-    };
-    std::unordered_map<int, std::vector<Route>> routes;
-    routes.reserve(static_cast<size_t>(n_experts));
-    for (int t = 0; t < length; ++t) {
-      for (int k = 0; k < topk; ++k) {
-        const int e = ids[t * topk + k];
-        if (e < 0 || e >= n_experts)
-          continue;
-        routes[e].push_back(Route{t, t * topk + k, w[t * topk + k]});
+    std::vector<mx::array> w13s, s13s, b13s, w2s, s2s, b2s;
+    std::vector<float> g13v, g2v;
+    w13s.reserve(uniq.size());
+    s13s.reserve(uniq.size());
+    w2s.reserve(uniq.size());
+    s2s.reserve(uniq.size());
+    g13v.reserve(uniq.size());
+    g2v.reserve(uniq.size());
+    bool has_bias = false;
+    auto batch = experts->get_many(lw.index, uniq);
+    for (size_t bi = 0; bi < uniq.size(); ++bi) {
+      ExpertWeights &ew = *batch[bi];
+      w13s.push_back(ew.w13.weight);
+      s13s.push_back(ew.w13.scales);
+      w2s.push_back(ew.w2.weight);
+      s2s.push_back(ew.w2.scales);
+      if (ew.w13.has_biases) {
+        has_bias = true;
+        b13s.push_back(ew.w13.biases);
+        b2s.push_back(ew.w2.biases);
       }
+      g13v.push_back(ew.s13);
+      g2v.push_back(ew.s2);
     }
-
-    std::vector<mx::array> route_out(static_cast<size_t>(length * topk),
-                                     empty_array());
-    for (auto &[expert, route] : routes) {
-      std::vector<int32_t> rows;
-      std::vector<float> rw;
-      rows.reserve(route.size());
-      rw.reserve(route.size());
-      for (const auto &entry : route) {
-        rows.push_back(static_cast<int32_t>(entry.token));
-        rw.push_back(entry.weight);
-      }
-      mx::array row_array(
-          rows.data(), shape_of({static_cast<int64_t>(rows.size())}), mx::int32);
-      mx::array xe = mx::take(xflat, row_array, 0);
-      ExpertWeights &ew = experts->get(lw.index, expert);
-      mx::array gate = mx::astype(qmatmul(xe, ew.gate), mx::float32);
-      mx::array up = mx::astype(qmatmul(xe, ew.up), mx::float32);
-      gate = gate * scalar(ew.s13);
-      up = up * scalar(ew.s13);
-      mx::array act = softcapped_swiglu(gate, up, config.text.mlp_gate_softcap,
-                                        config.text.mlp_up_softcap);
-      act = mx::astype(act, x.dtype());
-      mx::array down = mx::astype(qmatmul(act, ew.w2), mx::float32);
-      mx::array contribution = down * scalar(ew.s2);
-      if (lw.index == 0 && expert == ids[0]) {
-        moe_save("expert_gate", gate);
-        moe_save("expert_up", up);
-        moe_save("expert_act", act);
-        moe_save("expert_down", down);
-      }
-      for (size_t j = 0; j < route.size(); ++j) {
-        route_out[static_cast<size_t>(route[j].route)] =
-            mx::reshape(slice_axis(contribution, 0, static_cast<int>(j),
-                                   static_cast<int>(j + 1)),
-                        shape_of({hidden}));
-      }
+    mx::array slot_arr(slot_ids.data(), shape_of({length, topk}), mx::int32);
+    mx::array stack_w13 = mx::stack(w13s, 0);
+    mx::array stack_s13 = mx::stack(s13s, 0);
+    mx::array stack_w2 = mx::stack(w2s, 0);
+    mx::array stack_s2 = mx::stack(s2s, 0);
+    std::optional<mx::array> stack_b13;
+    std::optional<mx::array> stack_b2;
+    if (has_bias) {
+      stack_b13 = mx::stack(b13s, 0);
+      stack_b2 = mx::stack(b2s, 0);
     }
-    mx::array stacked = mx::stack(route_out, 0);
-    stacked = mx::reshape(stacked, shape_of({1, length, topk, hidden}));
-    moe_save("route_out", stacked);
-    mx::array route_weights =
-        mx::reshape(weights, shape_of({1, length, topk, 1}));
-    mx::array out = mx::sum(stacked * route_weights, 2, false);
+    const QuantSpec spec13 = config.quant_for(
+        "model.layers." + std::to_string(lw.index) + ".mlp.experts.w13.weight");
+    const QuantSpec spec2 = config.quant_for(
+        "model.layers." + std::to_string(lw.index) + ".mlp.experts.w2.weight");
+    mx::array x4 = mx::reshape(xflat, shape_of({length, 1, 1, hidden}));
+    mx::array y = mx::gather_qmm(
+        x4, stack_w13, stack_s13, stack_b13, std::nullopt, slot_arr, true,
+        spec13.group_size, spec13.bits, spec13.mode, std::nullopt, false);
+    y = mx::reshape(y, shape_of({length, topk, 2 * config.text.intermediate_size}));
+    mx::array gu = mx::reshape(
+        y, shape_of({length, topk, config.text.intermediate_size, 2}));
+    auto gate_up = mx::split(gu, 2, -1);
+    mx::array gate = mx::reshape(
+        gate_up[0], shape_of({length, topk, config.text.intermediate_size}));
+    mx::array up = mx::reshape(
+        gate_up[1], shape_of({length, topk, config.text.intermediate_size}));
+    mx::array g13_arr(g13v.data(), shape_of({static_cast<int64_t>(g13v.size())}),
+                      mx::float32);
+    mx::array g2_arr(g2v.data(), shape_of({static_cast<int64_t>(g2v.size())}),
+                     mx::float32);
+    mx::array s13_route = mx::reshape(
+        mx::take(g13_arr, slot_arr, 0), shape_of({length, topk, 1}));
+    mx::array s2_route = mx::reshape(
+        mx::take(g2_arr, slot_arr, 0), shape_of({length, topk, 1}));
+    gate = mx::astype(gate, mx::float32) * s13_route;
+    up = mx::astype(up, mx::float32) * s13_route;
+    mx::array act = softcapped_swiglu(gate, up, config.text.mlp_gate_softcap,
+                                      config.text.mlp_up_softcap);
+    act = mx::astype(act, x.dtype());
+    mx::array down = mx::gather_qmm(
+        mx::reshape(act, shape_of({length, topk, 1,
+                                   config.text.intermediate_size})),
+        stack_w2, stack_s2, stack_b2, std::nullopt, slot_arr, true,
+        spec2.group_size, spec2.bits, spec2.mode, std::nullopt, false);
+    down = mx::reshape(down, shape_of({length, topk, hidden}));
+    mx::array weighted = mx::astype(down, mx::float32) *
+                         mx::reshape(weights, shape_of({length, topk, 1})) *
+                         s2_route;
+    mx::array out = mx::sum(weighted, 1, false);
     return mx::reshape(out, shape_of({1, length, hidden}));
   }
 
@@ -1502,6 +1683,26 @@ struct MlxInkling2::Impl {
     }
   }
 
+  void preload_experts(int per_layer) {
+    if (!experts || per_layer <= 0)
+      return;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int layer = 0; layer < config.text.num_hidden_layers; ++layer) {
+      const int n = std::min(per_layer, config.text.n_routed_experts);
+      std::vector<int> ids(static_cast<size_t>(n));
+      for (int i = 0; i < n; ++i)
+        ids[static_cast<size_t>(i)] = i;
+      experts->get_many(layer, ids);
+      mx::clear_cache();
+    }
+    const double s =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
+            .count();
+    std::fprintf(stderr,
+                 "[MLX] preloaded %d experts/layer in %.2f s (%.2f GiB)\n",
+                 per_layer, s, experts->resident_bytes / 1073741824.0);
+  }
+
   void reset() {
     init_visits();
     position = 0;
@@ -1530,6 +1731,8 @@ bool MlxInkling2::load(const std::string &model_dir,
   impl_->position = 0;
   impl_->experts = std::make_unique<ExpertCache>(
       impl_->store, impl_->config, impl_->plan.expert_cache_bytes);
+  if (options.preload_experts_per_layer > 0)
+    impl_->preload_experts(options.preload_experts_per_layer);
   position_ = 0;
   mx::set_cache_limit(256ull << 20);
   if (options.verbose) {
@@ -1633,6 +1836,9 @@ MlxInkling2::Stats MlxInkling2::stats() const {
     out.expert_evictions = impl_->experts->evictions;
     out.resident_expert_bytes = impl_->experts->resident_bytes;
     out.resident_experts = impl_->experts->entries.size();
+    out.expert_load_seconds = impl_->experts->load_seconds;
+    out.expert_raw_seconds = impl_->experts->raw_seconds;
+    out.expert_copy_seconds = impl_->experts->copy_seconds;
   }
   return out;
 }

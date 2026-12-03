@@ -11,6 +11,22 @@
 
 namespace zeromoe::mlx {
 
+// One host slice read from a safetensors tensor, aligned for MLX's vector
+// copy paths.  The buffer is owned until it is handed to an mx::array.
+struct RawTensor {
+  void *data = nullptr;
+  size_t bytes = 0;
+  std::vector<int64_t> shape;
+  std::string dtype;
+  bool owned = true;
+  RawTensor() = default;
+  RawTensor(const RawTensor &) = delete;
+  RawTensor &operator=(const RawTensor &) = delete;
+  RawTensor(RawTensor &&o) noexcept;
+  RawTensor &operator=(RawTensor &&o) noexcept;
+  ~RawTensor();
+};
+
 // Read-only view over the model directory's safetensors shards.  Tensor
 // metadata comes from the existing SafetensorsAdapter; bytes are read with
 // pread so an expert slice never materializes the whole stacked tensor.
@@ -36,6 +52,11 @@ public:
   mx::array load_rows(const std::string &name, int64_t row_begin,
                       int64_t row_end) const;
   mx::array load(const std::string &name) const;
+
+  // Read rows into an aligned host buffer without creating an MLX array yet.
+  RawTensor read_rows_raw(const SafetensorsTensorInfo &info, int64_t row_begin,
+                          int64_t row_end) const;
+  mx::array to_array(RawTensor &&raw) const;
 
   MlxQuantizedWeight load_quantized(const std::string &base,
                                     const MlxConfig &config) const;

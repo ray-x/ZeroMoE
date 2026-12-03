@@ -31,6 +31,7 @@ struct Args {
   float memory_fraction = 0.92f;
   float reasoning_effort = 0.9f;
   size_t expert_cache_bytes = 0;
+  int preload_experts_per_layer = 0;
   uint64_t seed = 0;
   bool chat = false;
   bool verbose = false;
@@ -52,6 +53,7 @@ void usage(const char *argv0) {
       << "  --top-p F              Nucleus sampling threshold\n"
       << "  --seed N               Sampling seed\n"
       << "  --expert-cache-gib F   Expert cache size in GiB (0 = auto)\n"
+      << "  --preload-experts N    Preload the first N experts of every layer\n"
       << "  --memory-fraction F    Fraction of the MLX recommended working set\n"
       << "  --accelerator MODE     auto|gpu|ane (ANE is scaffolded, not enabled)\n"
       << "  --dump-logits PATH     Write the final prefill top-k logits\n"
@@ -92,6 +94,8 @@ bool parse(int argc, char **argv, Args &out) {
       const double gib = std::stod(value(i));
       out.expert_cache_bytes =
           static_cast<size_t>(std::max(0.0, gib) * 1073741824.0);
+    } else if (flag == "--preload-experts") {
+      out.preload_experts_per_layer = std::stoi(value(i));
     } else if (flag == "--memory-fraction")
       out.memory_fraction = std::stof(value(i));
     else if (flag == "--reasoning-effort")
@@ -161,6 +165,7 @@ int main(int argc, char **argv) {
   zeromoe::mlx::MlxSessionOptions options;
   options.context_size = args.context;
   options.expert_cache_bytes = args.expert_cache_bytes;
+  options.preload_experts_per_layer = args.preload_experts_per_layer;
   options.memory_fraction = args.memory_fraction;
   options.verbose = true;
 
@@ -276,7 +281,10 @@ int main(int argc, char **argv) {
   std::cerr << "[MLX] expert cache: " << stats.expert_hits << " hits, "
             << stats.expert_misses << " misses, " << stats.expert_evictions
             << " evictions, " << stats.resident_experts << " resident ("
-            << stats.resident_expert_bytes / 1073741824.0 << " GiB)\n";
+            << stats.resident_expert_bytes / 1073741824.0 << " GiB, "
+            << stats.expert_load_seconds << " s loading)\n";
+  std::cerr << "[MLX] expert load split: raw=" << stats.expert_raw_seconds
+            << " s copy=" << stats.expert_copy_seconds << " s\n";
   if (generated.empty())
     std::cerr << "[MLX] warning: no tokens generated (first token was EOS)\n";
   (void)dtype_name;

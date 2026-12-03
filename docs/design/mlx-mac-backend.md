@@ -88,10 +88,13 @@ with `gather_qmm`/`verify_experts` and a slot cache; this backend still runs one
 `quantized_matmul` per selected expert. Porting that gather path is required for
 teacher-forced route parity. The depth-mix kernel is already the oMLX kernel.
 
-On this 16 GiB M3 the expert table does not fit: prefill reads several GiB from
-NVMe and runs at roughly 0.4-0.8 tok/s for short prompts, decode around
-0.5-1.3 tok/s. A 32 GiB Mac should keep the full table resident and remove the
-NVMe read cost; per-expert dispatch still needs batching.
+On this 16 GiB M3 the expert table does not fit. After switching expert reads
+from random mmap faults to batched `pread`, batching MLX copies per layer, and
+using `gather_qmm` over the selected experts, the matched 5-token prompt runs at
+about 1.2 tok/s prefill and 1.5 tok/s decode for 32 generated tokens (from
+0.25/0.88 before). Expert loading is still 16-18 s of a 21-25 s run; the
+remaining gap to oMLX (2.2 tok/s) is expert read throughput and host-side route
+mapping, not MLX copies (copy time is ~0.1 s).
 
 ## ANE
 
