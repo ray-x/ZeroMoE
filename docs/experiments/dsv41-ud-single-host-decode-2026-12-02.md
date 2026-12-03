@@ -213,6 +213,10 @@ Config problems hit on the way (each cost a run): 800 / 4,000 pinned slots left 
 
 ## Cold-expert mirror on the second NVMe (2026-12-02, created and measured; not enabled in any config)
 
+**Correction (2026-12-03): this mirror is not on a second drive.** `/home/ray/zeromoe-mirror-ud` is on `/home`
+(Samsung 980 PRO, the model's own drive); the KIOXIA is mounted at `/data`. The comparison below therefore never tested
+reading from two drives, and says nothing about whether a second drive helps. The reads were also buffered.
+
 `gguf_tool mirror-subset ... --hot-gib 126 --fraction 1.0` wrote 2,071 cold experts (20.11 GiB) to `/home/ray/zeromoe-mirror-ud` (KIOXIA KXG60ZNV1T02), sparse files; `--verify` compared all 2,071: 0 failures. Usage ranking: decode routes of the 11-request trace.
 Back-to-back runs, same binary, best single-host config with and without `mirror_model_path` (tok/s bench / btree / math / review):
 
@@ -269,3 +273,505 @@ and 15.19 GB uploaded to the 5060 Ti in both. The UD change that D makes (keep d
 (layout D runs: 16.0 / 13.35 / 13.8 / 12.7 and 16.6 / 13.5 / 13.4 / 12.65), prefill of the 958-token prompt 15.96 tok/s, all four requests answered, exit 0.
 Two blemishes: its `log_path` is under `logs/`, which the logger does not create, so in a checkout without that folder the log goes to stderr; and the memory guard logged one
 "blocking host allocations" line near the end of the load (MemAvailable 27 GB, PSI some avg10 4.17%) that the two layout D runs did not log.
+
+## Two-host UD at 1d26f646: pins on the slow cards, and the first DSpark run (2026-12-02, one run each)
+
+`bench/deepseek41/cluster/run-pair.sh`, split 20/20, 10 GbE, 959-token prompt, 512 free-running decode tokens, both binaries clean at 1d26f646. "Layout D" on both hosts: `deepseek_pin_device = 1`,
+`deepseek_miss_upload_device = 0`; host A 1,600 pins, floor 80/layer (5060 Ti); host B 800 pins, floor 40/layer (2080 Ti). DSpark: Lucebox Q2K/Q4K draft on the 5060 Ti (`MDRAFT=1 PIPE=1 DSPARK=0.55`),
+target shard UD 00002, 5060 Ti cache 14.5 -> 9.5 GB, host A 1,040 pins, floor 52.
+
+| run | tok/s, warm | tok/s, decode wall incl. warm-up | A / B ms per token | H2D GB to 3090 + second card, A | same, B |
+|---|---:|---:|---|---|---|
+| plain, previous settings (1,000 pins) | 16.5 | 16.3 | 22.7 / 37.3 | 23.6 + 20.5 | 30.7 + 17.3 |
+| plain, layout D on both | 17.0 | 16.7 | 21.4 / 36.8 | 26.9 + 14.0 | 38.7 + 8.2 |
+| DSpark pipelined, layout D | 24.1 | 23.7 | (pipelined) | 36.7 + 9.2 | 40.0 + 8.2 |
+
+- Pins on the 2080 Ti: host B 37.3 -> 36.8 ms (-1%). Its uploads moved from the 2080 Ti to the 3090 (total 48.0 -> 46.9 GB), so B's time is not set by the upload link.
+- DSpark: 394 of 511 guesses hit (77%), 271 draft passes at 5.5 ms; +42% over the layout D plain run, +45% over the control (decode wall). The recorded GSQ-RCO two-host figures are 41.5 against 29.2.
+- Caveats: the three runs generate different text (first difference at token 11 or 17; the UD setting computes some experts on the CPU lane, whose rounding differs from CUDA), so tokens and routes are not
+  matched and the DSpark run is not shown to be token-identical to plain. All three texts are coherent on the same task. The layout D +3% is within what one unmatched pair can resolve.
+- Prefill of the 959-token prompt is about 31 tok/s in the plain runs.
+
+## Why UD prefill is 6x slower than GSQ-RCO (2026-12-03, single host, 958-token prompt)
+
+`graph_cache_moe_cpu_cold = false` (prefill only; decode has its own switch) on the generic config does not work: all four requests failed, `evict_lru found NO victim for layer=0`. Each layer's prefill needs
+its VRAM-missing experts either on the CPU lane or in free slots, and the GPU-only path does not run them in rounds.
+
+| prefill, from the logs of earlier runs | UD (generic config) | GSQ-RCO (tuned) |
+|---|---:|---:|
+| time | 60.0 s | 9.9 s |
+| layer 0: routed experts already in VRAM / staged / spilled to CPU | 70 / 33 / 241 | 245 / 160 / 69 |
+| expert computations on the CPU lane | 7,346 (40 layers) | 408 (18 layers) |
+| CPU lane worker time, per expert | 47.2 s, 6.4 ms | 1.4 s, 3.4 ms |
+
+UD's compact layout gives each layer its own VRAM region (about 72 slots, 33 free beside the pins), so prefill can stage only 33 experts per layer. GSQ-RCO has a 160-slot staging pool shared by all layers and
+holds far more of each layer's experts. The earlier wording "SSD-bound CPU-lane work" was wrong: the time is mostly CPU compute (a run with only 150 SSD reads still took 22 tok/s). Both use the lane's scalar path.
+
+## UD prefill: upload experts in rounds (2026-12-03, `deepseek_prefill_expert_rounds`, default 0)
+
+Experts that get no VRAM slot in a layer's route step are no longer computed on the CPU lane. The layer's graph has N extra rounds on the graph GPU: each releases the previous round's slots, uploads the next batch
+of those experts from DDR into this layer's slots and runs the expert FFN with the other routes masked (negative expert ids, batched MMQ skip, patches/ggml/0006). What exceeds N x slots stays on the CPU lane.
+Prefill graphs with the CPU lane only; decode graphs are unchanged. Rounds are built only if all three expert types of the layer take the MMQ path.
+
+Host A (RTX 3090 + RTX 5060 Ti), UD-IQ2_XXS, generic dual-GPU config with and without `deepseek_prefill_expert_rounds = 12` (root key), build 1d26f646 plus this change. Four-request session, two runs per arm,
+decode tokens forced to the first run's tokens (`ZEROMOE_GENERATED_TOKEN_DIR` / `ZEROMOE_TEACHER_FORCE_REQUEST_DIR`).
+
+| request (prompt tokens) | prefill s, CPU lane | prefill s, rounds | decode tok/s, CPU lane | decode tok/s, rounds |
+|---|---:|---:|---:|---:|
+| bench (958) | 60.20 / 59.97 | 22.14 / 22.09 | 15.99 / 15.99 | 16.21 / 15.77 |
+| btree (39) | 3.90 / 3.80 | 2.81 / 2.80 | 13.54 / 13.58 | 13.20 / 13.24 |
+| math (73) | 7.21 / 7.21 | 4.25 / 4.28 | 13.67 / 13.78 | 13.67 / 13.43 |
+| review (107) | 10.59 / 10.77 | 5.90 / 5.85 | 12.27 / 12.09 | 12.19 / 12.09 |
+| all (896 decode tokens) | 81.9 | 34.9 | 13.31 / 13.28 | 13.19 / 13.06 |
+
+- Prefill: 14.4 -> 33.7 tok/s over the 1,177 prompt tokens, 15.9 -> 43.3 on the 958-token prompt. No expert went to the CPU lane; a layer needed at most 8 rounds, so 4 of the 12 built were empty.
+- Decode with forced tokens: -1.3% over all requests (btree -2.5%). The free-running runs had read 3-7% lower; that was different generated text.
+- Numerics, layer-0 MoE output of all 958 tokens (identical input), CPU lane vs rounds: cosine median 0.999999, min 0.99984; relative L2 median 1.4e-3, max 1.8e-2. The CPU lane vs a run with no rounds on layer 0
+  was bit-identical. The difference is in the range expected from CPU vs CUDA activation rounding (`ggml-cpu-activation-rounding.md`). Only layer 0 was compared, and not against llama.cpp.
+- The first version left IQ1_S out of the allowed types, so layers 0-9 stayed on the CPU lane: 30.1 s on the 958-token prompt.
+- Not tried: other round counts, building only the rounds needed, rounds on the second GPU's slots, longer prompts, two hosts, GSQ-RCO.
+
+## Follow-up (2026-12-03): read-ahead, prefill survey, long prompts, two hosts
+
+Common setup: build 1d26f646 plus uncommitted changes, UD-IQ2_XXS, governors `performance` on both hosts. Single host =
+RTX 3090 + RTX 5060 Ti; two hosts add RTX 3090 + RTX 2080 Ti (layers 20-39) over 10 GbE. One run per arm unless noted.
+
+### Single-host prefill, tok/s (rounds = 12 in every arm)
+
+Original requests (the survey may have been recorded on them; its provenance is not known):
+
+| prompt tokens | rounds | read-ahead 1 | read-ahead 4 | survey | survey + read-ahead 4 |
+|---:|---:|---:|---:|---:|---:|
+| 958 | 43.4 | 45.6 | 47.6 | 67.9 | 63.9 |
+| 39 | 13.8 | 14.2 | 13.7 | 12.7 | 14.4 |
+| 73 | 17.3 | 19.2 | 18.9 | 17.8 | 19.6 |
+| 107 | 18.4 | 21.3 | 20.2 | 18.1 | 20.8 |
+
+Prompts written after the survey (system Python source, license text, bash manual), in run order:
+
+| prompt tokens | rounds | read-ahead 4 | survey | survey + read-ahead 4 |
+|---:|---:|---:|---:|---:|
+| 1040 | 43.0 | 46.6 | 48.9 | 54.9 |
+| 867 | 59.6 | 66.4 | 61.2 | 68.0 |
+| 1060 | 70.0 | 75.7 | 69.7 | 75.5 |
+
+- `deepseek_prefill_read_ahead = N`: the next layer's pilot router pushes experts with at least N votes to the SSD
+  prefetcher. 8-11% on unseen prompts; total SSD reads rise (2,555 -> 3,800 on the 958-token prompt).
+- The survey as `prefill_pin_file` mostly helped the original 958-token prompt; on unseen text it helped the first
+  request (+14%) and little afterwards. It also took decode from 13.3 to 12.2-12.5 tok/s (free-running, not matched).
+- The first request after startup is the slow one; later ~1k-token prompts reach 60-70 with rounds alone.
+
+### Long prompts (4,462 and 3,793 tokens)
+
+- Whole-prompt prefill (the default) fails with the generic config: the graph needs 2.9-3.4 GiB on the 3090.
+- `prefill_batch_tokens` is a trap on this model: only the first chunk is batched, the rest runs one token at a time
+  (no prefill continuation in the graph). 512: 13.4 / 13.5 tok/s; 1024: 15.1 / 15.8; 2048: killed by the host OOM killer
+  during startup (cause not established).
+- `moe_cache_gb` 11 (3090) and 13 (5060 Ti), `host_ram_gb = 100`, rounds 16: whole prompt works, 82 / 110 tok/s. Not a
+  usable default: with forced decode tokens decode fell 13.26 -> 9.25 tok/s and the 958-token prefill 43.4 -> 35.3
+  (DDR held 8,920 experts instead of 10,960; four settings changed at once).
+
+### Two hosts, 959-token prompt, 512 free-running decode tokens, rounds = 12
+
+| host B config | prefill tok/s | plain decode | pipelined DSpark |
+|---|---:|---:|---:|
+| `host_ram_gb = 94`, no rounds, B on `powersave` (2026-12-02) | 31.1 | 17.0 | 24.1 (77% accepted) |
+| `host_ram_gb = 94`, rounds | 41.2 | 19.7 | - |
+| `host_ram_gb = 94`, no rounds, `performance` | - | - | 30.45 (77%) |
+| `host_ram_gb = 110`, `ram_pinned_budget_gb = 80` | 70.2 | 20.8 | 21.8, 21.7 (74%) |
+| `host_ram_gb = 110`, `ram_pinned_budget_gb = 100` | 67.6 | 21.0 | 29.1 (74%) |
+
+- With 110 GB neither host reads an expert from SSD in prefill or decode.
+- Pitfall: `ram_pinned_budget_gb` must cover the DDR cache. At 80 GB, 214 expert slabs stayed pageable on host B and
+  deferred `cudaHostUnregister` cost 5.7 s over 512 tokens (DSpark wait for host B 12.2 ms per token instead of 1.2).
+  Check `[RAM slab persistent pin] ... stayed pageable` is 0.
+- The last two rows had a model download running on host B over Wi-Fi (about 26 MB/s, 0.16 core).
+- Free-running text differs between configs (acceptance 74% vs 77%), so these are not matched A/B runs.
+
+### Two-host decode: per-host miss strategy (2026-12-03)
+
+`nsys` on host A (plain decode, `split`): GPUs busy about half of host A's turn; about 55 MB of experts copied from pinned
+DDR to the 3090 per token, only 4% of that copy time overlapping any kernel. The copies come from
+`v41_cache_routes_node` (`upload_expert_async` for misses, and RAM-to-VRAM promotion inside `claim_or_wait`); the graph
+stream waits for the needed ones, which queue behind the others on one copy stream.
+
+Plain decode, fixed decode tokens (512), `host_ram_gb = 110` / `ram_pinned_budget_gb = 100` on host B, rounds = 12:
+
+| `deepseek_v41_decode_moe_strategy` A / B | tok/s | A ms/token | B ms/token |
+|---|---:|---:|---:|
+| split / split | 20.7, 20.7 | 24.0 | 23.7-23.8 |
+| cpu / cpu | 18.6 | 28.0 | 25.2 |
+| h2d / h2d | 20.6 | 21.5 | 26.5 |
+| **h2d / split** | **22.2, 22.0** | 21.1 | 23.5-23.7 |
+| h2d / split, `promote_hit_threshold = 1000000` | 21.6 | 21.3 | 24.4 |
+
+Pipelined DSpark, free-running, one run each: split/split 28.98 tok/s (74% accepted), h2d/split 30.12 (71% accepted).
+The model download on host B had finished for these two DSpark runs.
+
+### Rejected: early next-layer expert upload in decode (removed)
+
+The next layer's router was run on this layer's FFN input and its top-k experts that were in DDR but not in VRAM were
+uploaded one layer early (`deepseek_decode_prefetch_experts`). The first runs did nothing (`prefetched=0`): the decode
+graph never set the layer bound the code tested. With that fixed, fixed decode tokens:
+
+| single host (3090 + 5060 Ti, `split`), k | 0 | 4 | 8 | 16 | 0 again |
+|---|---:|---:|---:|---:|---:|
+| decode tok/s | 12.98 | 12.46 | 9.34 | 4.75 | 13.03 |
+| uploaded ahead / used, per token | - | 27 / 19 | 74 / 33 | 199 / 45 | - |
+
+| two hosts, host A `h2d` with the pilot, host B unchanged | 0 | 4 | 8 | 0 again |
+|---|---:|---:|---:|---:|
+| plain decode tok/s | 22.1 | 21.2 | 19.3 | 22.0 |
+| host A ms/token | 21.05 | 22.80 | 27.31 | 21.20 |
+
+Wrong guesses cost more copy time than right guesses saved. The code and the setting are removed.
+
+### Miss upload device (no effect)
+
+`deepseek_miss_upload_device = -1` (round robin over both GPUs) instead of 0, on host A, host B or both: 22.0, 22.0,
+22.1 tok/s two-host plain decode, the same as the control.
+
+### Two-host decode: settings with no gain (fixed decode tokens, one run each, control 22.0-22.1)
+
+| change | decode tok/s | prefill tok/s |
+|---|---:|---:|
+| host B `pinned_vram_capacity` 800 -> 1600 | 21.3 | 74.3 |
+| host B `omp_max_threads` 10 -> 16 | 22.1 | 69.1 |
+| host B `full_moe_vram_dynamic_slots` 160 -> 320 | 22.0 | 68.9 |
+| host B `promote_hit_threshold` 3 -> 16 / 64 / 256 | 21.8 / 21.7 / 21.7 | - |
+| host A `promote_hit_threshold` 3 -> 64 | 22.0 | - |
+
+`nsys` on host B (copied there temporarily): in decode, about 133 MB per token go host -> 3090 (11.5 expert-sized
+copies, while 10.5 of 14 misses are computed on the CPU lane: promotion of DDR hits). In the 959-token prefill, 52 GB go
+host -> 3090 (4.2 s busy at link speed) while any GPU runs a kernel for only 1.45 s of 7.9 s. Extra prefill rounds use
+only the graph GPU; the second GPU's slots are all pinned on both hosts, so it cannot take rounds as configured.
+
+### Single host: what must come from SSD
+
+146.1 GiB of experts; VRAM holds 28.7 GiB, DDR 98-105 GiB at `host_ram_gb = 121`, so at most 86-90% can be resident.
+`host_ram_gb = 124`, `host_ram_startup_margin_gib = 3` (fixed decode tokens, one run each):
+
+| | 121 | 124 |
+|---|---:|---:|
+| experts in DDR | 112.4 GB | 115.2 GB |
+| SSD expert reads, decode (896 tokens) | 2,555 | 1,932 |
+| SSD reads on the first 958-token prompt | 2,555 | 2,329 |
+| decode tok/s | 12.98 | 13.43 |
+| prefill tok/s, 958 tokens | 43.3 | 44.6 |
+| lowest MemAvailable warning | 15.8 GB | 16.0 GB |
+
+**124 is not usable.** That run had short prompts only. With the held-out prompts (1,040 / 867 / 1,060 tokens) and
+read-ahead 4, the kernel OOM killer killed the server during the second request, with and without the survey (anon RSS
+about 112 GiB). The first request gave 47.8 tok/s (55.2 with the survey), against 46.6 (54.9) at 121. Keep 121.
+
+### Two-host prefill: copy rounds against the CPU lane (959 tokens, one run each)
+
+Host A `deepseek_prefill_expert_rounds = 12` throughout; host B varied. The CPU lane runs while the rounds copy and compute.
+
+| host B rounds | 0 | 1 | 2 | 4 | 12 |
+|---|---:|---:|---:|---:|---:|
+| prefill tok/s | 53.0 | 73.1 | 71.4 | 69.6 | 68.5 |
+| experts computed in rounds / on the CPU lane | - | 1405 / 1581 | 2726 / 273 | 2989 / 0 | 2989 / 0 |
+
+### Single host: `host_ram_gb` between 121 and 124 (held-out prompts, read-ahead 4 + survey, `drop_pages = false`)
+
+| host_ram_gb | outcome | lowest MemAvailable | first request, 1,040 tokens |
+|---:|---|---:|---:|
+| 121 | all three prompts served | not logged | 54.9 tok/s |
+| 122 | no kill, but the memory guard blocked host allocations on the second request and the graph build failed | 6.7 GiB | 53.8 tok/s |
+| 123 | kernel OOM kill | 5.9 GiB (0.5 s samples) | - |
+| 124 | kernel OOM kill | not logged | 55.2 tok/s |
+
+121 is the highest setting that served the whole set.
+
+`drop_pages = true` at 124 (same prompts) was still OOM-killed. At the lowest sampled MemAvailable (6.0 GiB): anonymous
+memory 111.3 GiB, unreclaimable kernel slab 3.3 GiB, file cache about 5.1 GiB, shared (`/dev/zero` mapping in ZeroMoE)
+1.0 GiB, free 0.65 GiB.
+
+Host A rounds, with host B at 1 round:
+
+| host A rounds | 0 | 1 | 2 | 4 | 12 |
+|---|---:|---:|---:|---:|---:|
+| prefill tok/s | 64.4 | 76.1 | 74.9 | 74.5 | 73.1 |
+
+Best: 1 round on both hosts, 76.1 tok/s (68.5 with 12 on both). Host B with `omp_max_threads = 16` at 1 round: 72.6 with
+host A at 12 (73.1 with 10 threads), no gain. These runs generate only 32 tokens, so their decode rates are not used.
+
+### Linux file cache: `drop_pages` (held-out prompts, `host_ram_gb = 121`, model files evicted before each run, one run each)
+
+| | `drop_pages = false` | `drop_pages = true` |
+|---|---:|---:|
+| model files still cached after exit | 2.72 GiB (shards 2-5) | 1.28 GiB (shards 3-4) |
+| prefill tok/s, 1,040 / 867 / 1,060 tokens | 54.5 / 67.6 / 75.5 | 50.8 / 59.6 / 67.7 |
+
+`drop_pages` leaves some pages behind and cost 7-12% prefill here. Cache size was measured after the process exited; it is
+larger while loading (about 14.7 GiB of shard data part-way through one load) and the kernel reclaims it under pressure.
+
+### `direct_io = true` for DeepSeek V4.1 (aligned-window staging, uncommitted), `host_ram_gb = 121`, one run
+
+6/6 shards opened with O_DIRECT, no read errors. The kernel OOM-killed the server on the third held-out prompt (buffered
+121 served all three in four earlier runs). First two prompts: 51.5 / 60.1 tok/s (buffered with the same settings:
+54.9 / 68.0). Model files cached after exit: 1.09 GiB. At the kill: anonymous 112 GiB, unreclaimable slab 3.3 GiB,
+reclaimable slab 1.6 GiB, **file cache still about 5.0 GiB**, shared 1.0 GiB, free 0.55 GiB. So the file cache seen at
+these OOM kills is not mainly expert reads; its owner is not identified. Output equality with buffered reads not checked.
+
+### All model reads with O_DIRECT (2026-12-03, uncommitted code)
+
+Changes: `direct_io = true` now also covers the Engram sidecar (never mmap'd then) and the DSpark draft, in addition to
+the DeepSeek V4.1 shards and the mirror. Verification run (`host_ram_gb = 118`, mirror on the KIOXIA, held-out prompts):
+every open .gguf descriptor O_DIRECT, none mmap'd, no OOM, no errors, prefill 48.6 / 59.6 / 67.2 tok/s, 87% / 13% of
+expert bytes from model / mirror.
+
+It still left 1.2 GiB of expert planes cached. Cause: on this btrfs volume (kernel 6.18.60) an O_DIRECT read into memory
+whose pages are not yet faulted is served through the page cache (40 x 5 MiB into untouched buffers: 200 MiB cached; into
+written buffers: 0 MiB; xfs left nothing in a similar test). The engine's staging buffers were first written by the read
+itself. Fix: `direct_io::prefault_read_destination` touches staging buffers at allocation and unstaged io_uring
+destinations before the read. The model files also carry the btrfs compression attribute (`lsattr` `c`; 1.1 MiB of
+extents actually compressed).
+
+After the prefault fix (same settings): **7.2 MiB** of the model cached after the run (5.6 MiB headers and metadata,
+1.1 MiB `ffn_gate_inp`, 0.5 MiB other), 0 of the mirror, against 1.2 GiB before. No OOM, no errors, prefill 48.8 / 59.7 /
+67.4 tok/s (unchanged by the fix). Not yet checked: output equality with buffered reads, decode rate, a same-RAM buffered
+control (buffered at 121 gave 53.4 / 66.4 / 76.3).
+
+### Direct against normal reads at `host_ram_gb = 118` (mirror on the KIOXIA, evicted cache, one run each unless noted)
+
+Forced decode tokens, four trace requests, normal / direct / normal: the same sampled token at all 896 decode steps in both
+comparisons; logits are not bitwise identical even between the two normal runs, so bitwise equality cannot be used.
+
+| | normal | direct | normal again |
+|---|---:|---:|---:|
+| decode tok/s | 12.09 | 11.21 | 12.02 |
+| prefill tok/s, 958 / 39 / 73 / 107 tokens | 63.7 / 15.0 / 19.2 / 20.7 | 64.0 / 14.2 / 18.1 / 17.2 | 64.1 / 14.7 / 19.3 / 20.7 |
+| prefill tok/s, held-out 1,040 / 867 / 1,060 | 53.7 / 65.3 / 74.3 | 48.8 / 59.7 / 67.4 | |
+
+Direct reads cost about 7% decode and 9% held-out prefill. Normal reads at 118 served every set with no OOM and matched
+121 on the held-out prompts (53.4 / 66.4 / 76.3). The 958-token trace prompt is part of the survey, so its 64 tok/s is
+not an unseen-prompt figure.
+
+### One drive against two, cold-expert mirror really on the second drive (KIOXIA `/data`, 2026-12-03)
+
+2,071 cold experts (20.11 GiB), verified 0 failures. Normal reads, `host_ram_gb = 118`, evicted cache before each run.
+
+| | one drive | two drives |
+|---|---:|---:|
+| decode, forced tokens, 4 requests | 12.26 | 12.09 / 12.02 |
+| prefill, held-out 1,040 | 54.6 / 54.4 | 53.7 / 53.6 |
+| prefill, held-out 867 | 66.6 / 66.7 | 65.3 / 65.0 |
+| prefill, held-out 1,060 | 75.5 / 75.3 | 74.3 / 74.3 |
+
+Held-out decode: one drive 10.83 / 10.58, two drives 10.78 / 10.81. No gain from the second drive; prefill was 1.5-2% lower
+with it in both repeats.
+
+### Direct reads with a larger expert pool (2026-12-03, mirror on the KIOXIA, one run each)
+
+| `host_ram_gb`, reads | pool slots | held-out prefill 1,040 / 867 / 1,060 | held-out decode | forced-token decode | lowest MemAvailable |
+|---|---:|---:|---:|---:|---:|
+| 118 normal | 10,680 | 53.7 / 65.3 / 74.3 | 10.8 | 12.0-12.1 | |
+| 118 direct | 10,680 | 48.8 / 59.7 / 67.4 | | 11.2 | |
+| 120 direct | 10,880 | 50.5 / 60.4 / 68.7 | 10.3 | 11.5 | 7.3-8.2 GiB |
+| 121 direct | 10,960-11,000 | 51.8 / 60.6 / 68.9 | 10.6 | 11.7 | 6.5-7.3 GiB |
+
+No OOM kill and no errors at 120 or 121. A larger pool recovers part of the direct-read cost, not all of it.
+
+### Drive speed (2026-12-03)
+
+The report's `Disk read (expert)` GB/s divides bytes by per-call read times added up, so it is not what a drive delivers
+(1.1-1.9 GB/s there). Idle drives, O_DIRECT, same cold-expert byte ranges (3 MiB pieces):
+
+| reads in flight | 1 | 6 | 32 |
+|---|---:|---:|---:|
+| Samsung 980 PRO (PCIe 3.0 x4 here) | 2.29 | 3.48 | 3.56 GB/s |
+| KIOXIA KXG60 | 2.17 | 3.05 | 3.06 GB/s |
+
+During a direct-read engine run the drive counters showed bursts: 55 GB from the Samsung in 90 s, about 3.4 GB/s while
+busy (approximate counter), at most 2.8 GB/s over any quarter-second.
+
+### Expert read layout, DDR size and where decode time goes (2026-12-03, no engine change)
+
+All 46,080 expert planes of the UD shards start off a 4 KiB boundary (alignment 32; most per-expert sizes are 2,048 mod
+4,096), so the direct runs staged 100% of reads (51,417 of 51,417) through a scratch buffer. `mirror_subset.tsv` mirrors
+send a whole expert to one drive (`resolve_replica`), so the two-drive test never read one expert from both drives. Both
+NVMe drives sit on separate CPU root ports (PCIe 3.0 x4 each).
+
+Emulation (`reademu.py` in the results directory; Python, O_DIRECT, idle drives, cold experts, three planes at once),
+ms per expert at 1 / 2 / 8 experts per batch:
+
+| read | 1 | 2 | 8 |
+|---|---:|---:|---:|
+| staged copy, one drive (today) | 4.67 | 4.47 | 4.19 |
+| rounded window straight into place, one drive | 3.56 | 3.34 | 3.07 |
+| staged copy, gate+up Samsung / down KIOXIA | 3.49 | 3.31 | 3.06 |
+| straight into place, split | 2.35 | 2.15 | 1.93 |
+
+The engine already has the split (`REPLICA_SPLIT` + `mirror_coverage_file`); it needs a KIOXIA copy of all `down` planes
+(56.5 GiB, not created). "Straight into place" needs no repack: the rounded window can be read into the slot with a few
+KiB of slack per plane (upload paths that assume contiguous planes must be checked).
+
+Held-out decode at 118 (10.8 tok/s, about 93 ms/token): SSD reads about 10 ms/token (2.5 experts), uploads 375 MB/token.
+DDR size (trace `t3-routes`, 1,600 pins, 2,896 VRAM slots, `ddrsize.py`), SSD expert reads per decode token at 101.6 /
+104.6 / 110.3 / 114.1 GiB of DDR experts: 1.10 / 0.94 / 0.65 / 0.49 (survey = first request).
+Idle host: 6.0 GiB `Cached`; files over 50 MiB account for 1.0 GiB; btrfs metadata on `/home` is 3.2 GiB (share in
+cache not measured).
+
+### Dropped caches, and the cost of pinning (2026-12-03)
+
+`drop_caches` on the idle host: `Cached` 5.81 -> 0.34 GiB, `SReclaimable` 3.86 -> 0.06, `MemFree` 112.0 -> 121.9, but
+`MemAvailable` only 120.6 -> 121.3. A direct-read run at `host_ram_gb = 121` started from that state: cache at the
+tightest point 2.2 GiB (4.5-5.3 before), lowest `MemAvailable` 6.7 GiB (6.5-7.3 before), prefill 51.8 / 61.1 / 69.3 and
+decode 10.61, as before. Leftover file cache is not what limits the expert pool.
+
+At the tightest point: anonymous 111.2 GiB, unreclaimable slab 3.07 GiB (0.18 idle), growing with the pool.
+`pinoverhead.py`, 16 GiB registered with `cuMemHostRegister`: one range costs 198 MiB and no slab; 1,681 separate
+9.7 MiB ranges cost 329 MiB (slab +344 MiB, about 210 KiB each). Huge pages do not change either (registration is
+faster). The engine registers 12,280 expert slabs one by one, so the slab growth is mostly that; one large arena would
+save about 1 GiB (extrapolated, not built).
+
+### Down planes of the cold experts on the second drive (2026-12-03): no gain
+
+`/data/zeromoe-mirror-ud-split` (KIOXIA, 13.68 GiB, `mk-cold-split.py`, 3,720 down planes verified): the experts
+`generic-buf118.toml` does not preload (93 per layer), used through `mirror_model_path` + `mirror_coverage_file`
+(`REPLICA_SPLIT`). `host_ram_gb = 118`, model evicted before each run, one run each. KIOXIA read nothing during
+startup (0.00-0.05 GB) and 13.4-18.1 GB during requests; same sampled token at all 896 forced steps in every comparison.
+
+| | held-out prefill 1,040 / 867 / 1,060 | held-out decode | forced-token decode |
+|---|---:|---:|---:|
+| normal, one drive | 54.1 / 67.7 / 75.8 | 10.49 | 12.16 |
+| normal, split | 51.3 / 66.1 / 74.7 | 10.72 | 12.34 |
+| direct, one drive | 49.0 / 58.6 / 66.4 | 10.58 | 11.30 |
+| direct, split | 48.8 / 59.1 / 67.1 | 10.33 | 11.47 |
+
+The read emulation predicted about 1.4x per cold expert; why the engine shows none is not known.
+
+### What the DDR tier re-reads, and per-layer slots (2026-12-03, replay of `t3-routes`, `ddr-alloc.py`)
+
+Both the cold set and the DDR cache are per layer (top 40 pinned, next 251 preloaded of 267 slots; `global_topn` with a
+floor of 40 uses up all 1,600 pins). Replayed SSD expert reads:
+
+| | loaded at startup, pushed out | read in the run, pushed out again | never loaded, first read |
+|---|---:|---:|---:|
+| prefill | 38% | 30% | 32% |
+| decode | 32% | 38% | 30% |
+
+| DDR allocation (same total) | prefill reads | decode reads / token |
+|---|---:|---:|
+| 267 slots per layer (today) | 6,093 | 1.18 |
+| layers sized by global survey ranking (264-300) | -4% | -5% |
+| best per-layer sizes with hindsight (bound) | -12% | -12% |
+| one shared LRU pool | -6% | +5% |
+
+### VRAM pins: global top-N against 40 per layer (2026-12-03): no gain
+
+`pin_global_floor_per_layer` 40 (all 1,600 pins fixed per layer), 8 (320 fixed, 1,280 global) and 1 (40 fixed, 1,560
+global), `generic-buf118.toml`, normal reads, one run each, evicted cache; same sampled token at all 896 forced steps.
+
+| floor | held-out prefill 1,040 / 867 / 1,060 | decode held-out / forced | uploads GB held-out / forced | SSD expert reads held-out / forced |
+|---:|---:|---:|---:|---:|
+| 40 | 54.1 / 67.7 / 75.8 | 10.49 / 12.16 | 144.1 / 271.5 | 1,303 / 3,428 |
+| 8 | 54.7 / 67.5 / 75.4 | 10.48 / 12.16 | 145.6 / 276.0 | 1,163 / 3,563 |
+| 1 | 54.2 / 67.4 / 76.3 | 10.69 / 12.03 | 143.4 / 278.7 | 1,175 / 3,513 |
+
+Average share of each layer's recorded traffic covered by its pins: 65.13% (40), 65.05% (8 and 1); the most uniform
+layer fell from 54% to 49%. The floor stays at 40.
+
+## 2026-12-04: profile of one unseen request (nsys, prompt `02-prose`, 867 tokens; tracing costs about 20% in decode)
+
+Prefill, 12.8 s:
+
+- Kernels busy: 3090 14%, 5060 Ti 4%. Copies: 52% / 2%. Some kernel or copy in flight: 72%. No kernel/copy overlap.
+- 80 GB host to the 3090 at 12.4 GB/s (6.42 s, 8,254 copies). 3090 kernels 1.83 s, about 1.1 s of it expert MUL_MAT_ID.
+- Main thread: `pread` 9.7%; the prefill round node's synchronous `upload_expert` about 36%; host router and cache
+  bookkeeping with both GPUs idle.
+
+Decode:
+
+- Kernels busy 20% / 3%, copies 29% / 0%; both GPUs idle about half the time; no overlap.
+- CPU-lane merge wait 21.5% of wall; SSD about 10 ms per token; ggml `sched_copy_input` stream syncs 22%.
+- CPU lane: 6 threads 33-47% busy, about 49 experts and 50-58 ms of lane time per token, 1.05 ms per expert; upload plus
+  GPU is also about 1 ms per expert.
+
+### Split strategy with the CPU lane taking floor(n/2) instead of ceil(n/2) (tried, reverted)
+
+| run | decode ceil -> floor | merge wait ms | uploads MB/token |
+|---|---|---|---|
+| forced tokens, 1 | 12.38 -> 12.49 | 26.1 -> 3.8 | 530 -> 786 |
+| forced tokens, 2 | 12.38 -> 12.62 | 25.5 -> 3.2 | 529 -> 781 |
+| unseen prompts, 1 | 11.01 -> 11.08 | 17.2 -> 2.5 | 362 -> 524 |
+| unseen prompts, 2 | 10.82 -> 11.24 | 17.6 -> 2.5 | 374 -> 512 |
+
+The wait moved from the CPU lane to PCIe. No gain beyond noise; all 896 forced tokens matched. Reverted.
+
+## 2026-12-04: replays for plan items 2 and 4 (trace `t3-routes`, 11 requests, no engine run)
+
+Item 2, which experts DDR keeps (SSD expert reads; today: 6,093 in prefill, 1.18 per decode token):
+
+| policy | prefill | decode |
+|---|---:|---:|
+| do not keep prefill misses | -20% | +24% |
+| survey count as a standing priority | -4% | +46% |
+| segmented LRU, 50% / 80% protected | +1% / -6% | +2% / +1% |
+| least-used out (several variants) | -14..-15% | +21..+45% |
+| perfect foresight (bound) | -57% | -56% |
+
+Nothing beats today's policy in both phases. Closed; today's policy stays.
+
+Item 4, survey built from half of the requests and scored on the other half:
+
+| | decode VRAM misses | SSD reads decode | SSD reads prefill |
+|---|---:|---:|---:|
+| whole survey from routes | -11% / -18% | 0% / +46% | +14% / +39% |
+| VRAM pins from routes, DDR order unchanged | -10..-11% / -17..-18% | 0% / 0% | 0% / 0% |
+
+### VRAM pins from recorded decode routes (engine A/B, unseen prompts, fixed decode tokens, two runs each)
+
+`mk-route-pins.py` takes each layer's 40 pins from the decode routes of `t3-routes` (1,119 of 1,600 differ from the
+current file); the rest of the file keeps its order. RTX 3090 + RTX 5060 Ti, UD-IQ2_XXS, `1d26f646` plus the
+uncommitted changes.
+
+| | current file | route pins |
+|---|---|---|
+| decode tok/s | 10.59 / 10.65 | 10.87 / 11.07 |
+| uploads MB per token | 372 / 372 | 343 / 343 |
+| CPU-lane experts per token | 49.7 / 49.7 | 47.3 / 47.2 |
+| SSD expert reads per token | 3.09 / 3.09 | 3.20 / 3.13 |
+| prefill tok/s (1,040 / 867 / 1,060) | 54.5 / 67.1 / 76.1 | 55.1 / 66.8 / 76.3 |
+
+Same sampled token at all 384 forced steps. About +3% decode, at the noise bar; not made the default.
+
+### Prefill rounds also on the 5060 Ti (`deepseek_prefill_helper_slots`, default 0)
+
+Each prefill round also loads part of its deferred experts into staging slots on the 5060 Ti, over that card's own
+link, computes them there and returns one partial sum per layer. 24 slots; unseen prompts, fixed decode tokens.
+
+| prompt tokens | off, two runs | 24 slots, two runs | gain |
+|---:|---|---|---:|
+| 1,040 | 54.0 / 54.0 | 56.0 / 56.2 | +4% |
+| 867 | 66.7 / 66.5 | 71.0 / 70.7 | +6% |
+| 1,060 | 75.9 / 75.7 | 78.8 / 79.0 | +4% |
+
+Decode is unaffected (10.3-10.8 in all four runs). Same sampled token at all 384 forced steps in both pairs. Per-layer
+merge outputs (867-token prompt) differ between off and on by no more than between two off runs; layer 0 differs by
+9.5e-5 relative RMS. The estimate before the change was +18%.
+
+#### Why 24 slots gained so little, and the better settings
+
+nsys, 867-token prompt, 24 slots: the two cards' uploads overlap (3.45 s at once; 3090 3.84 s, 5060 Ti 4.53 s), but
+
+- the batch is split by slot count (33 : 24) while the links run at about 11.4 and 6.3 GB/s, so every round waits about
+  9 ms for the 5060 Ti's copies;
+- 12 rounds are always built. With a helper about 5 are used, and each empty round still runs kernels on both cards
+  (about 2.7 ms; roughly 0.9 s of a 12.4 s prefill).
+
+Unseen prompts, fixed decode tokens, two runs each; no expert went to the CPU lane in any run; 384/384 sampled tokens
+equal to the helper-off run.
+
+| rounds / helper slots | 1,040 | 867 | 1,060 | decode |
+|---|---|---|---|---|
+| 12 / 0 (before) | 54.2 / 53.8 | 67.0 / 66.8 | 75.6 / 76.0 | 10.54 / 10.59 |
+| 9 / 0 | 54.6 / 54.7 | 67.7 / 67.7 | 76.5 / 76.8 | 10.56 / 10.59 |
+| 12 / 18 | 58.0 / 58.0 | 74.3 / 74.2 | 83.1 / 83.6 | 10.44 / 10.42 |
+| **7 / 18** | **60.3 / 60.2** | **77.6 / 77.6** | **87.6 / 87.4** | 10.34 / 10.41 |
+
+7 / 18 is +11%, +16% and +15% on prefill. Decode read 1-2% lower in every helper run (all six, 10.32-10.50, against
+10.54-10.83 without): under the 3% noise bar, cause not looked at. 7 rounds x (33 + 18) = 357 covers the 344 experts a
+layer can have without a pin on the 3090; a smaller count would put the overflow on the CPU lane.

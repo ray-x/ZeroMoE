@@ -1328,3 +1328,21 @@ MiMo's first prefill 45 s). Build and patch recipe: `docs/build-ggml.md`.
 
 Ling long-prompt prefill (1,771 tokens, 64 GiB DDR pool, 2026-10-23): 22.2 tok/s as one graph, 21.4 tok/s in 512-token
 chunks, 21.6 tok/s with chunks and `PREFILL_OP_OFFLOAD=1` (no effect: the Ling graph does not engage op-offload).
+
+## DeepSeek-V4.1 Flash UD-IQ2_XXS, two hosts, DSpark (2026-12-02, 1d26f646, one run)
+
+Host A RTX 3090 + RTX 5060 Ti (layers 0-19, draft on the 5060 Ti), host B RTX 3090 + RTX 2080 Ti (layers 20-39), 10 GbE, 959-token prompt, 512 free-running tokens, pins on each host's second card.
+Plain 17.0 tok/s (16.5 with the previous pin settings), pipelined DSpark (Lucebox Q2K/Q4K, threshold 0.55) 24.1 tok/s, 77% of guesses accepted. Free-running text differs between runs, so this is not a matched A/B.
+Details: `docs/experiments/dsv41-ud-single-host-decode-2026-12-02.md`.
+
+DeepSeek-V4.1 Flash UD-IQ2_XXS prefill, RTX 3090 + RTX 5060 Ti (2026-12-03, 1d26f646 plus uncommitted change, two runs per arm, forced decode tokens): `deepseek_prefill_expert_rounds = 12` takes the 958-token prompt
+from 60.1 s (15.9 tok/s) to 22.1 s (43.3 tok/s); four-request prefill 14.4 -> 33.7 tok/s; decode 13.30 -> 13.13 tok/s (-1.3%). Off by default. Same experiment doc.
+
+DeepSeek-V4.1 Flash UD-IQ2_XXS, two hosts (A: RTX 3090 + RTX 5060 Ti, B: RTX 3090 + RTX 2080 Ti, both governors `performance`), 2026-12-03, 1d26f646 plus uncommitted change, rounds = 12, host B `host_ram_gb = 110`
+and `ram_pinned_budget_gb = 100`, 959-token prompt, 512 free-running tokens, one run: prefill 67.6 tok/s, plain decode 21.0 tok/s, pipelined DSpark 29.1 tok/s (74% accepted). Same experiment doc, 2026-12-03 follow-up.
+
+Same setup, 2026-12-03, `deepseek_v41_decode_moe_strategy` = `h2d` on host A and `split` on host B: plain decode with fixed tokens 22.2 / 22.0 tok/s (split on both: 20.7 / 20.7), pipelined DSpark 30.12 tok/s free-running (split on both: 28.98), one DSpark run each.
+
+DeepSeek-V4.1 Flash UD-IQ2_XXS prefill, RTX 3090 + RTX 5060 Ti, 2026-12-04, 1d26f646 plus uncommitted changes, `generic-buf118` config, two runs per arm, three unseen prompts (1,040 / 867 / 1,060 tokens),
+forced decode tokens: `deepseek_prefill_expert_rounds = 7` + `deepseek_prefill_helper_slots = 18` (rounds also on the 5060 Ti) gives 60.3 / 77.6 / 87.5 tok/s against 54.0 / 66.9 / 75.8 with 12 rounds and
+no helper (+11% / +16% / +15%); decode 10.37 against 10.56 (-2%, within noise). Off by default. Same experiment doc.
