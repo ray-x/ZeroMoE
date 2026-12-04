@@ -46,6 +46,8 @@ struct Args {
   bool expert_repin = false;
   int expert_repin_swaps = 4;
   int expert_repin_min_hits = 2;
+  bool expert_prefetch = true;
+  int expert_prefetch_window = 4;
   uint64_t evict_freq_bonus = 64;
   uint64_t seed = 0;
   bool chat = false;
@@ -80,6 +82,8 @@ void usage(const char *argv0) {
       << "  --pin-threshold N      Pin a cache entry after N hits (default 8, 0=off)\n"
       << "  --expert-repin         Swap hot dynamic entries into cold pins per pass\n"
       << "  --expert-repin-swaps N / --expert-repin-min-hits N\n"
+      << "  --expert-prefetch-window N  Visits to prefetch ahead (default 4)\n"
+      << "  --no-expert-prefetch   Disable background expert I/O prefetch\n"
       << "  --dump-usage PATH      Write the per-(layer,expert) route histogram\n"
       << "  --evict-freq-bonus N   LFRU hit bonus in access-clock ticks (default 64)\n"
       << "  --memory-fraction F    Fraction of the MLX recommended working set\n"
@@ -149,6 +153,10 @@ bool parse(int argc, char **argv, Args &out) {
       out.expert_repin_swaps = std::stoi(value(i));
     } else if (flag == "--expert-repin-min-hits") {
       out.expert_repin_min_hits = std::stoi(value(i));
+    } else if (flag == "--expert-prefetch-window") {
+      out.expert_prefetch_window = std::stoi(value(i));
+    } else if (flag == "--no-expert-prefetch") {
+      out.expert_prefetch = false;
     } else if (flag == "--dump-usage") {
       out.dump_usage = value(i);
     } else if (flag == "--evict-freq-bonus") {
@@ -239,6 +247,8 @@ int main(int argc, char **argv) {
   options.expert_repin = args.expert_repin;
   options.expert_repin_swaps = args.expert_repin_swaps;
   options.expert_repin_min_hits = args.expert_repin_min_hits;
+  options.expert_prefetch = args.expert_prefetch;
+  options.expert_prefetch_window = args.expert_prefetch_window;
   options.expert_evict_freq_bonus = args.evict_freq_bonus;
   options.memory_fraction = args.memory_fraction;
   options.verbose = true;
@@ -318,6 +328,11 @@ int main(int argc, char **argv) {
     d.resident_experts = b.resident_experts;
     d.pinned_experts = b.pinned_experts;
     d.pin_evictions = b.pin_evictions - a.pin_evictions;
+    d.prefetch_added = b.prefetch_added - a.prefetch_added;
+    d.prefetch_used = b.prefetch_used - a.prefetch_used;
+    d.prefetch_dropped = b.prefetch_dropped - a.prefetch_dropped;
+    d.prefetch_jobs = b.prefetch_jobs - a.prefetch_jobs;
+    d.prefetch_seconds = b.prefetch_seconds - a.prefetch_seconds;
     return d;
   };
 
@@ -440,6 +455,10 @@ int main(int argc, char **argv) {
     std::cerr << "[MLX] dispatch: route wait=" << d.route_wait_seconds
               << " s host dispatch=" << d.host_dispatch_seconds
               << " s (incl. loading)\n";
+    std::cerr << "[MLX] prefetch: " << d.prefetch_added << " staged, "
+              << d.prefetch_dropped << " dropped, " << d.prefetch_used
+              << " consumed, " << d.prefetch_jobs << " jobs in "
+              << d.prefetch_seconds << " s\n";
     if (generated.empty())
       std::cerr << "[MLX] warning: no tokens generated (first token was EOS)\n";
   }

@@ -38,6 +38,10 @@ struct MlxSessionOptions {
   bool expert_repin = false;
   int expert_repin_swaps = 4;
   int expert_repin_min_hits = 2;
+  // Overlap the next layers' predicted expert reads (previous decode token's
+  // routes) with GPU work. Window = visits to stay ahead by.
+  bool expert_prefetch = true;
+  int expert_prefetch_window = 4;
   // Fraction of the device's recommended working set the runtime may plan
   // for.  The rest is left to macOS and the page cache.
   float memory_fraction = 0.92f;
@@ -102,6 +106,11 @@ public:
     size_t resident_experts = 0;
     size_t pinned_experts = 0;
     uint64_t pin_evictions = 0;
+    uint64_t prefetch_added = 0;
+    uint64_t prefetch_used = 0;
+    uint64_t prefetch_dropped = 0;
+    uint64_t prefetch_jobs = 0;
+    double prefetch_seconds = 0.0;
     double expert_load_seconds = 0.0;
     double expert_raw_seconds = 0.0;
     double expert_copy_seconds = 0.0;

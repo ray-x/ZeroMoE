@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <thread>
 #include <atomic>
 #include <cmath>
@@ -14,6 +15,8 @@
 #include <filesystem>
 #include <fstream>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <limits>
 #include <list>
 #include <sstream>
@@ -410,24 +413,34 @@ public:
     return true;
   }
 
-  std::vector<ExpertWeights> load_many(int layer_idx,
-                                        const std::vector<int> &expert_ids) {
+  size_t record_size(int layer_idx) const {
+    return layers_.at(static_cast<size_t>(layer_idx)).record_size;
+  }
+
+  // Read raw expert records only. This is the I/O half of load_many and is
+  // safe to call from the prefetch worker: it performs no MLX operations.
+  std::vector<void *> read_records(int layer_idx,
+                                   const std::vector<int> &expert_ids) const {
     const Layer &layer = layers_.at(static_cast<size_t>(layer_idx));
     std::vector<void *> records(expert_ids.size(), nullptr);
     std::atomic<size_t> next{0};
     const size_t workers =
         std::min<size_t>(16, std::max<size_t>(1, expert_ids.size()));
+    std::atomic<bool> failed{false};
     auto worker = [&]() {
       for (;;) {
         const size_t i = next.fetch_add(1);
-        if (i >= expert_ids.size())
+        if (i >= expert_ids.size() || failed.load())
           break;
         void *ptr = nullptr;
-        if (::posix_memalign(&ptr, 64, layer.record_size) != 0 || !ptr)
-          throw std::runtime_error("expert store allocation failed");
+        if (::posix_memalign(&ptr, 64, layer.record_size) != 0 || !ptr) {
+          failed.store(true);
+          break;
+        }
         size_t done = 0;
         const uint64_t offset =
-            layer.offset + static_cast<uint64_t>(expert_ids[i]) * layer.record_size;
+            layer.offset +
+            static_cast<uint64_t>(expert_ids[i]) * layer.record_size;
         while (done < layer.record_size) {
           const ssize_t n =
               ::pread(fd_, static_cast<uint8_t *>(ptr) + done,
@@ -438,9 +451,13 @@ public:
           } else if (n < 0 && errno == EINTR) {
             continue;
           } else {
-            std::free(ptr);
-            throw std::runtime_error("expert store pread failed");
+            failed.store(true);
+            break;
           }
+        }
+        if (done != layer.record_size) {
+          std::free(ptr);
+          break;
         }
         records[i] = ptr;
       }
@@ -451,12 +468,27 @@ public:
       threads.emplace_back(worker);
     for (auto &t : threads)
       t.join();
+    if (failed.load()) {
+      for (void *p : records)
+        std::free(p);
+      throw std::runtime_error("expert store pread failed");
+    }
+    return records;
+  }
 
+  // Build MLX expert weights from raw records and free them. The main thread
+  // calls this; the prefetch worker only ever uses read_records.
+  std::vector<ExpertWeights> materialize(int layer_idx,
+                                         const std::vector<int> &expert_ids,
+                                         std::vector<void *> records) {
+    const Layer &layer = layers_.at(static_cast<size_t>(layer_idx));
+    if (records.size() != expert_ids.size())
+      throw std::runtime_error("expert store record count mismatch");
     std::vector<mx::array> hosts;
     std::vector<mx::array> gpus;
     std::vector<ExpertWeights> out(expert_ids.size());
-    auto no_delete = [](void *) {};
     auto view = [&](const Layer &l, const Component &c, void *record) {
+      (void)l;
       if (c.bytes == 0)
         return empty_array();
       void *copy = nullptr;
@@ -503,6 +535,12 @@ public:
     return out;
   }
 
+  std::vector<ExpertWeights> load_many(int layer_idx,
+                                        const std::vector<int> &expert_ids) {
+    return materialize(layer_idx, expert_ids,
+                       read_records(layer_idx, expert_ids));
+  }
+
 private:
   std::vector<Layer> layers_;
   int fd_ = -1;
@@ -534,6 +572,21 @@ struct ExpertCache {
   std::unordered_map<uint64_t, Entry> entries;
   // Keys permanently excluded from eviction (CUDA ExpertLocation::pinned).
   std::unordered_set<uint64_t> pinned;
+  // Prefetch staging: the worker reads raw 4.5 MiB records here; the main
+  // thread materializes them without touching NVMe. Bounded so a slow token
+  // cannot grow host memory without limit.
+  struct Pending {
+    void *ptr = nullptr;
+    size_t bytes = 0;
+  };
+  std::mutex pending_mutex;
+  std::unordered_map<uint64_t, Pending> pending;
+  std::deque<uint64_t> pending_order;
+  size_t pending_bytes = 0;
+  size_t pending_limit = 256ull << 20;
+  uint64_t prefetch_used = 0;
+  uint64_t prefetch_dropped = 0;
+  uint64_t prefetch_added = 0;
   uint64_t access_clock = 0;
   uint64_t freq_bonus = 64;
   int pin_threshold = 8;
@@ -553,6 +606,13 @@ struct ExpertCache {
         pin_capacity(pin_capacity_) {
     if (const char *v = std::getenv("ZEROMOE_MLX_EVICT_FREQ_BONUS"))
       freq_bonus = std::strtoull(v, nullptr, 10);
+  }
+
+  ~ExpertCache() {
+    for (auto &[k, p] : pending) {
+      (void)k;
+      std::free(p.ptr);
+    }
   }
 
   static uint64_t key(int layer, int expert) {
@@ -591,6 +651,66 @@ struct ExpertCache {
     const uint64_t k = key(layer, expert);
     if (entries.count(k))
       pin_key(k);
+  }
+
+  bool is_resident(int layer, int expert) const {
+    return entries.count(key(layer, expert)) != 0;
+  }
+
+  void add_pending(int layer, int expert, void *record, size_t bytes) {
+    if (!record)
+      return;
+    const uint64_t k = key(layer, expert);
+    std::lock_guard<std::mutex> lock(pending_mutex);
+    if (pending.count(k)) {
+      std::free(record);
+      return;
+    }
+    while (!pending_order.empty() && pending_bytes + bytes > pending_limit) {
+      const uint64_t old = pending_order.front();
+      pending_order.pop_front();
+      auto it = pending.find(old);
+      if (it == pending.end())
+        continue;
+      pending_bytes -= it->second.bytes;
+      std::free(it->second.ptr);
+      pending.erase(it);
+      ++prefetch_dropped;
+    }
+    pending.emplace(k, Pending{record, bytes});
+    pending_order.push_back(k);
+    pending_bytes += bytes;
+    ++prefetch_added;
+  }
+
+  bool take_pending(int layer, int expert, void *&record) {
+    const uint64_t k = key(layer, expert);
+    std::lock_guard<std::mutex> lock(pending_mutex);
+    auto it = pending.find(k);
+    if (it == pending.end())
+      return false;
+    record = it->second.ptr;
+    pending_bytes -= it->second.bytes;
+    pending.erase(it);
+    for (size_t i = 0; i < pending_order.size(); ++i) {
+      if (pending_order[i] == k) {
+        pending_order.erase(pending_order.begin() + i);
+        break;
+      }
+    }
+    ++prefetch_used;
+    return true;
+  }
+
+  void drop_pending(int layer, int expert) {
+    const uint64_t k = key(layer, expert);
+    std::lock_guard<std::mutex> lock(pending_mutex);
+    auto it = pending.find(k);
+    if (it == pending.end())
+      return;
+    pending_bytes -= it->second.bytes;
+    std::free(it->second.ptr);
+    pending.erase(it);
   }
 
   // Decode-time repin (CUDA expert_repin): let hot dynamic entries displace
@@ -799,10 +919,11 @@ struct ExpertCache {
     return out;
   }
 
-  std::vector<ExpertWeights *> get_many(int layer,
-                                         const std::vector<int> &expert_ids) {
-    std::vector<ExpertWeights *> out(expert_ids.size(), nullptr);
+  std::vector<ExpertWeights> get_many(int layer,
+                                       const std::vector<int> &expert_ids) {
+    std::vector<ExpertWeights> out(expert_ids.size());
     std::vector<int> missing;
+    std::vector<size_t> missing_pos;
     std::unordered_set<uint64_t> keep;
     for (size_t i = 0; i < expert_ids.size(); ++i) {
       const uint64_t k = key(layer, expert_ids[i]);
@@ -810,17 +931,39 @@ struct ExpertCache {
       if (it != entries.end()) {
         ++hits;
         touch(k, it->second);
-        out[i] = &it->second.weights;
+        out[i] = it->second.weights;
         keep.insert(k);
+        drop_pending(layer, expert_ids[i]);
       } else {
         missing.push_back(expert_ids[i]);
+        missing_pos.push_back(i);
       }
     }
     if (missing.empty())
       return out;
     misses += missing.size();
     const auto load_start = std::chrono::steady_clock::now();
-    auto loaded = load_many(layer, missing);
+    std::vector<ExpertWeights> loaded(missing.size());
+    std::vector<int> read_ids;
+    std::vector<size_t> read_pos;
+    for (size_t j = 0; j < missing.size(); ++j) {
+      void *record = nullptr;
+      if (disk_store &&
+          take_pending(layer, missing[j], record)) {
+        auto one = disk_store->materialize(
+            layer, std::vector<int>{missing[j]},
+            std::vector<void *>{record});
+        loaded[j] = std::move(one[0]);
+      } else {
+        read_ids.push_back(missing[j]);
+        read_pos.push_back(j);
+      }
+    }
+    if (!read_ids.empty()) {
+      auto rest = load_many(layer, read_ids);
+      for (size_t k = 0; k < rest.size(); ++k)
+        loaded[read_pos[k]] = std::move(rest[k]);
+    }
     load_seconds += std::chrono::duration<double>(
                         std::chrono::steady_clock::now() - load_start)
                         .count();
@@ -843,13 +986,7 @@ struct ExpertCache {
       const uint64_t k = key(layer, missing[j]);
       resident_bytes += loaded[j].bytes;
       entries.emplace(k, Entry{std::move(loaded[j]), ++access_clock, 0});
-    }
-    for (size_t i = 0; i < expert_ids.size(); ++i) {
-      if (!out[i]) {
-        auto it = entries.find(key(layer, expert_ids[i]));
-        if (it != entries.end())
-          out[i] = &it->second.weights;
-      }
+      out[missing_pos[j]] = entries.find(k)->second.weights;
     }
     return out;
   }
@@ -977,6 +1114,84 @@ struct MlxInkling2::Impl {
   double route_wait_seconds = 0.0;
   double host_dispatch_seconds = 0.0;
   std::unordered_map<uint64_t, uint64_t> usage_counts;
+
+  // Expert I/O prefetch: the worker only reads raw records (no MLX calls);
+  // the main thread materializes them from the bounded staging buffer.
+  std::vector<std::vector<int>> last_routes;
+  int current_visit = -1;
+  std::thread prefetch_thread;
+  std::mutex prefetch_mutex;
+  std::condition_variable prefetch_cv;
+  std::deque<std::pair<int, std::vector<int>>> prefetch_queue;
+  bool prefetch_stop = false;
+  std::atomic<uint64_t> prefetch_jobs{0};
+  std::atomic<uint64_t> prefetch_ns{0};
+
+  ~Impl() { stop_prefetch(); }
+
+  void start_prefetch() {
+    if (!options.expert_prefetch || !disk_store)
+      return;
+    prefetch_thread = std::thread([this] {
+      for (;;) {
+        std::pair<int, std::vector<int>> job;
+        {
+          std::unique_lock<std::mutex> lock(prefetch_mutex);
+          prefetch_cv.wait(lock, [&] {
+            return prefetch_stop || !prefetch_queue.empty();
+          });
+          if (prefetch_stop && prefetch_queue.empty())
+            return;
+          job = std::move(prefetch_queue.front());
+          prefetch_queue.pop_front();
+        }
+        const auto start = std::chrono::steady_clock::now();
+        try {
+          auto records = disk_store->read_records(job.first, job.second);
+          const size_t bytes = disk_store->record_size(job.first);
+          for (size_t i = 0; i < job.second.size(); ++i)
+            experts->add_pending(job.first, job.second[i], records[i], bytes);
+        } catch (const std::exception &) {
+          // Prefetch is a hint; the demand path retries synchronously.
+        }
+        prefetch_ns.fetch_add(
+            static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - start)
+                    .count()),
+            std::memory_order_relaxed);
+        prefetch_jobs.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+  }
+
+  void stop_prefetch() {
+    {
+      std::lock_guard<std::mutex> lock(prefetch_mutex);
+      prefetch_stop = true;
+    }
+    prefetch_cv.notify_all();
+    if (prefetch_thread.joinable())
+      prefetch_thread.join();
+  }
+
+  void enqueue_prefetch(int layer, const std::vector<int> &ids) {
+    if (!options.expert_prefetch || !disk_store || ids.empty())
+      return;
+    std::vector<int> missing;
+    for (int expert : ids)
+      if (!experts->is_resident(layer, expert))
+        missing.push_back(expert);
+    if (missing.empty())
+      return;
+    {
+      std::lock_guard<std::mutex> lock(prefetch_mutex);
+      if (prefetch_stop || prefetch_queue.size() >= 16)
+        return;
+      prefetch_queue.emplace_back(layer, std::move(missing));
+    }
+    prefetch_cv.notify_one();
+  }
 
   mx::array embed_weight = empty_array();
   mx::array embed_scales = empty_array();
@@ -1318,6 +1533,14 @@ struct MlxInkling2::Impl {
         ++usage_counts[(static_cast<uint64_t>(lw.index) << 32) |
                        static_cast<uint32_t>(e)];
     }
+    if (current_visit >= 0 &&
+        current_visit < static_cast<int>(last_routes.size())) {
+      auto &dst = last_routes[static_cast<size_t>(current_visit)];
+      dst.resize(static_cast<size_t>(topk));
+      const int row = (length - 1) * topk;
+      for (int j = 0; j < topk; ++j)
+        dst[static_cast<size_t>(j)] = ids[row + j];
+    }
     const char *moe_dump = std::getenv("ZEROMOE_MLX_DUMP_DIR");
     int moe_dump_layer = 0;
     if (const char *dl = std::getenv("ZEROMOE_MLX_DUMP_LAYER"))
@@ -1360,7 +1583,7 @@ struct MlxInkling2::Impl {
     bool has_bias = false;
     auto batch = experts->get_many(lw.index, uniq);
     for (size_t bi = 0; bi < uniq.size(); ++bi) {
-      ExpertWeights &ew = *batch[bi];
+      ExpertWeights &ew = batch[bi];
       w13s.push_back(ew.w13.weight);
       s13s.push_back(ew.w13.scales);
       w2s.push_back(ew.w2.weight);
@@ -2004,6 +2227,15 @@ struct MlxInkling2::Impl {
       const int core_end = config.text.loop.core_end;
       const bool looped = config.text.loop.num_passes > 0 &&
                           core_start > 0 && core_end > core_start;
+      const bool decode_step = tokens.size() == 1;
+      const size_t prefetch_window = static_cast<size_t>(
+          std::clamp(options.expert_prefetch_window, 1, 16));
+      if (decode_step && options.expert_prefetch && !last_routes.empty()) {
+        const size_t n = std::min(prefetch_window, schedule.size());
+        for (size_t v = 0; v < n; ++v)
+          if (!last_routes[v].empty())
+            enqueue_prefetch(schedule[v].first, last_routes[v]);
+      }
 
       for (size_t visit = 0; visit < schedule.size(); ++visit) {
         const int layer = schedule[visit].first;
@@ -2036,8 +2268,15 @@ struct MlxInkling2::Impl {
              layer < core_end)
                 ? &messages
                 : nullptr;
+        current_visit = static_cast<int>(visit);
         h = run_layer(layers[static_cast<size_t>(layer)], h, blocks,
                       visits[visit], msg);
+        if (decode_step && options.expert_prefetch) {
+          const size_t next_visit = visit + prefetch_window;
+          if (next_visit < schedule.size() && !last_routes[next_visit].empty())
+            enqueue_prefetch(schedule[next_visit].first,
+                             last_routes[next_visit]);
+        }
         if (const char *dd = std::getenv("ZEROMOE_MLX_DUMP_DIR"); dd && *dd) {
           std::filesystem::create_directories(dd);
           char path[512];
@@ -2207,6 +2446,8 @@ bool MlxInkling2::load(const std::string &model_dir,
       !preload_usage(options.usage_file, options.usage_preload_fraction,
                      error))
     return false;
+  impl_->last_routes.resize(impl_->schedule.size());
+  impl_->start_prefetch();
   position_ = 0;
   if (options.verbose) {
     std::fprintf(stderr,
@@ -2514,6 +2755,13 @@ MlxInkling2::Stats MlxInkling2::stats() const {
     out.host_dispatch_seconds = impl_->host_dispatch_seconds;
     out.pinned_experts = impl_->experts->pinned.size();
     out.pin_evictions = impl_->experts->pin_evictions;
+    out.prefetch_added = impl_->experts->prefetch_added;
+    out.prefetch_used = impl_->experts->prefetch_used;
+    out.prefetch_dropped = impl_->experts->prefetch_dropped;
+    out.prefetch_jobs = impl_->prefetch_jobs.load(std::memory_order_relaxed);
+    out.prefetch_seconds =
+        static_cast<double>(impl_->prefetch_ns.load(std::memory_order_relaxed)) /
+        1e9;
   }
   return out;
 }

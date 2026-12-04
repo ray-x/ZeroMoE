@@ -232,6 +232,36 @@ data disk was at 99% capacity (5.2 GiB free) during that run, and expert reads
 degraded from ~2 ms to 20-50 ms per 4.3 MiB record. Miss counts are
 deterministic and remain comparable; rerun wall-clock after freeing disk space.
 
+### Expert I/O prefetch
+
+`--no-expert-prefetch` disables the background reader; it is on by default.
+During decode, the runtime records each visit's routed experts and, on the next
+token, prefetches the previous token's routes for visits up to
+`--expert-prefetch-window` ahead (default 4). The worker only performs `pread`
+into a 256 MiB host staging buffer; it makes no MLX calls. The main thread
+materializes staged records when it needs them, so no MLX object is touched
+from two threads.
+
+Measured behavior:
+
+- On the 8.14 GiB default cache, a single prompt's working set fits and the
+  previous token's experts are the most recently used; they are still resident,
+  so prefetch stages nothing. It does not help a workload that already fits.
+- Under 2 GiB cache pressure, the previous token's experts are evicted. Over 32
+  decode tokens prefetch staged 104 records, dropped 22, and consumed 60 (35
+  jobs, 0.13-0.23 s of background read). In the first cold pair, load time fell
+  from 17.4 s to 15.6 s and decode rose from 1.16 to 1.29 tok/s. Alternating
+  16-token warm runs were within noise.
+- Ceiling: when the compact store is page-cached, a miss is dominated by host
+  component copies and `mx::copy` to the GPU, not `pread`. Prefetch removes only
+  the read. It matters most when the disk is cold or throttled, which is exactly
+  when the earlier 20-50 ms/miss runs occurred.
+
+The remaining stall is new experts that were not in the previous token's route
+set; those cannot be predicted from token-to-token reuse. A pilot that predicts
+from the previous router candidates, or staging materialized host components in
+the worker, is the next step if this path needs more.
+
 The decode loop still waits on the router indices once per layer to discover
 cache misses. Instrumentation on the matched 32-token run puts that wait at
 7.4-8.0 s (GPU work for the preceding attention/router segment) and host
