@@ -273,10 +273,19 @@ Matched France decode, 32 tokens, 8.14 GiB cache: expert load fell from
 3.59-3.61 s to 3.26 s. At 2 GiB cache, 16 tokens: load fell from 4.36-4.50 s
 to 2.58 s and decode rose from 2.67-2.71 to 3.85 tok/s. The 2 GiB comparison
 also benefited from a warmer page cache; the change itself is strictly fewer
-copies. Output and tests are unchanged.
+copies.
 
-The next materialization lever is the GPU upload (`mx::copy`), which is still
-one copy per component and must run on the main thread.
+The GPU upload then became the next lever. Each expert record is now copied to
+the GPU **once** as a `uint8` array and its components are typed `mx::view`
+slices of that buffer, replacing 4-6 separate `mx::copy` calls per expert.
+Matched France decode: 8.14 GiB load 3.26 -> 2.99 s and 32-token decode
+3.40 -> 4.23 tok/s; 2 GiB 16-token load 2.58 -> 2.44 s and decode
+3.85 -> 4.24 tok/s. Full-model logits against oMLX are unchanged (same
+relative RMS and argmax at every prompt position), so the typed views are
+value-identical.
+
+The upload still runs on the main thread; overlapping it would require a
+second MLX stream with an explicit event dependency.
 
 The decode loop still waits on the router indices once per layer to discover
 cache misses. Instrumentation on the matched 32-token run puts that wait at

@@ -498,26 +498,31 @@ public:
           static_cast<uint8_t *>(records[i]),
           [](uint8_t *p) { std::free(p); });
     }
-    auto view = [&](const Component &c, uint8_t *record,
-                    const std::shared_ptr<uint8_t> &owner) {
-      if (c.bytes == 0)
-        return empty_array();
-      mx::array host(record + c.offset, shape_of(c.shape),
-                     expert_dtype(c.dtype), [owner](void *) {});
-      hosts.push_back(host);
-      mx::array gpu = mx::copy(host);
-      gpus.push_back(gpu);
-      return gpu;
-    };
+    const size_t record_size = layer.record_size;
     for (size_t i = 0; i < expert_ids.size(); ++i) {
       uint8_t *record = owners[i].get();
       const auto &owner = owners[i];
-      mx::array w13 = view(layer.w13, record, owner);
-      mx::array s13 = view(layer.s13, record, owner);
-      mx::array b13 = view(layer.b13, record, owner);
-      mx::array w2 = view(layer.w2, record, owner);
-      mx::array s2 = view(layer.s2, record, owner);
-      mx::array b2 = view(layer.b2, record, owner);
+      // One GPU upload per expert record, then typed zero-copy views.
+      mx::array host(record, shape_of({static_cast<int64_t>(record_size)}),
+                     mx::uint8, [owner](void *) {});
+      hosts.push_back(host);
+      mx::array gpu = mx::copy(host);
+      gpus.push_back(gpu);
+      auto component = [&](const Component &c) {
+        if (c.bytes == 0)
+          return empty_array();
+        mx::array bytes = mx::slice(
+            gpu, {static_cast<int>(c.offset)},
+            {static_cast<int>(c.offset + c.bytes)}, {1});
+        mx::array typed = mx::view(bytes, expert_dtype(c.dtype));
+        return mx::reshape(typed, shape_of(c.shape));
+      };
+      mx::array w13 = component(layer.w13);
+      mx::array s13 = component(layer.s13);
+      mx::array b13 = component(layer.b13);
+      mx::array w2 = component(layer.w2);
+      mx::array s2 = component(layer.s2);
+      mx::array b2 = component(layer.b2);
       out[i].w13 = MlxQuantizedWeight(w13, s13, b13, 2 * intermediate_,
                                       hidden_, 16, 4, "nvfp4");
       out[i].w2 = MlxQuantizedWeight(w2, s2, b2, hidden_, intermediate_, 16, 4,
