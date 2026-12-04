@@ -169,6 +169,19 @@ pin budget is capped at 75% of the estimated cache slots so a small
 stops at that budget. If every dynamic slot is ever exhausted, the cache evicts
 the coldest pin and logs a warning rather than failing the load.
 
+On the 16 GiB M3 the automatic plan gives an 8.14 GiB expert cache. Held-out
+five-prompt misses (20-prompt survey, 1,024 pins):
+
+| `--expert-cache-gib` | Misses | Evictions | Swap used after |
+|---:|---:|---:|---:|
+| 8.14 (auto) | 1,764 | 848 | 3.8 GB |
+| 9.5 | 1,407 | 154 | 3.8 GB |
+| 10.5 | 1,376 | 0 | 5.3 GB |
+
+9.5 GiB cuts misses 20% with no extra pressure; 10.5 GiB adds only 2% and
+starts swapping. The default stays conservative for other apps, but 9.5 GiB is
+the recommended ceiling for this 16 GiB machine.
+
 `--dump-usage PATH` writes the per-(layer, expert) route histogram in the shared
 `layer expert count` format. `--prompt-file PATH` runs each non-empty line as a
 prompt in one process, resetting the model state between prompts but keeping
