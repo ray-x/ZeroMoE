@@ -487,39 +487,45 @@ public:
     std::vector<mx::array> hosts;
     std::vector<mx::array> gpus;
     std::vector<ExpertWeights> out(expert_ids.size());
-    auto view = [&](const Layer &l, const Component &c, void *record) {
-      (void)l;
+    // Each component is a 64-byte-aligned view into the record. A shared
+    // owner keeps the single record alive until the last host view is
+    // released, avoiding a per-component memcpy on the critical path.
+    std::vector<std::shared_ptr<uint8_t>> owners(records.size());
+    for (size_t i = 0; i < records.size(); ++i) {
+      if (!records[i])
+        throw std::runtime_error("expert store null record");
+      owners[i] = std::shared_ptr<uint8_t>(
+          static_cast<uint8_t *>(records[i]),
+          [](uint8_t *p) { std::free(p); });
+    }
+    auto view = [&](const Component &c, uint8_t *record,
+                    const std::shared_ptr<uint8_t> &owner) {
       if (c.bytes == 0)
         return empty_array();
-      void *copy = nullptr;
-      if (::posix_memalign(&copy, 64, c.bytes) != 0 || !copy)
-        throw std::runtime_error("expert store component allocation failed");
-      std::memcpy(copy, static_cast<uint8_t *>(record) + c.offset, c.bytes);
-      mx::array host(copy, shape_of(c.shape), expert_dtype(c.dtype),
-                     [](void *p) { std::free(p); });
+      mx::array host(record + c.offset, shape_of(c.shape),
+                     expert_dtype(c.dtype), [owner](void *) {});
       hosts.push_back(host);
       mx::array gpu = mx::copy(host);
       gpus.push_back(gpu);
       return gpu;
     };
     for (size_t i = 0; i < expert_ids.size(); ++i) {
-      void *record = records[i];
-      mx::array w13 = view(layer, layer.w13, record);
-      mx::array s13 = view(layer, layer.s13, record);
-      mx::array b13 = view(layer, layer.b13, record);
-      mx::array w2 = view(layer, layer.w2, record);
-      mx::array s2 = view(layer, layer.s2, record);
-      mx::array b2 = view(layer, layer.b2, record);
+      uint8_t *record = owners[i].get();
+      const auto &owner = owners[i];
+      mx::array w13 = view(layer.w13, record, owner);
+      mx::array s13 = view(layer.s13, record, owner);
+      mx::array b13 = view(layer.b13, record, owner);
+      mx::array w2 = view(layer.w2, record, owner);
+      mx::array s2 = view(layer.s2, record, owner);
+      mx::array b2 = view(layer.b2, record, owner);
       out[i].w13 = MlxQuantizedWeight(w13, s13, b13, 2 * intermediate_,
                                       hidden_, 16, 4, "nvfp4");
       out[i].w2 = MlxQuantizedWeight(w2, s2, b2, hidden_, intermediate_, 16, 4,
                                      "nvfp4");
       if (layer.nvfp4) {
-        out[i].s13 = *reinterpret_cast<float *>(
-                         static_cast<uint8_t *>(record) + layer.g13.offset) *
+        out[i].s13 = *reinterpret_cast<float *>(record + layer.g13.offset) *
                      (1.0f / kNvfp4Denominator);
-        out[i].s2 = *reinterpret_cast<float *>(
-                        static_cast<uint8_t *>(record) + layer.g2.offset) *
+        out[i].s2 = *reinterpret_cast<float *>(record + layer.g2.offset) *
                     (1.0f / kNvfp4Denominator);
       } else {
         out[i].s13 = 1.0f;
@@ -528,8 +534,6 @@ public:
       out[i].bytes = w13.nbytes() + s13.nbytes() + b13.nbytes() +
                      w2.nbytes() + s2.nbytes() + b2.nbytes();
     }
-    for (void *record : records)
-      std::free(record);
     mx::eval(gpus);
     mx::synchronize();
     return out;

@@ -258,9 +258,25 @@ Measured behavior:
   when the earlier 20-50 ms/miss runs occurred.
 
 The remaining stall is new experts that were not in the previous token's route
-set; those cannot be predicted from token-to-token reuse. A pilot that predicts
-from the previous router candidates, or staging materialized host components in
-the worker, is the next step if this path needs more.
+set; those cannot be predicted from token-to-token reuse.
+
+### Zero-copy expert records
+
+The compact store already returns one aligned record per expert. Materializing
+an expert used to copy every component (`w13`, scales, `w2`, ...) into a
+separate host buffer before the GPU upload. The components are now zero-copy
+host views into that one record, kept alive by a shared owner until the last
+view is released. This removes a ~4.3 MiB memcpy per miss from the critical
+path; the same bytes are uploaded.
+
+Matched France decode, 32 tokens, 8.14 GiB cache: expert load fell from
+3.59-3.61 s to 3.26 s. At 2 GiB cache, 16 tokens: load fell from 4.36-4.50 s
+to 2.58 s and decode rose from 2.67-2.71 to 3.85 tok/s. The 2 GiB comparison
+also benefited from a warmer page cache; the change itself is strictly fewer
+copies. Output and tests are unchanged.
+
+The next materialization lever is the GPU upload (`mx::copy`), which is still
+one copy per component and must run on the main thread.
 
 The decode loop still waits on the router indices once per layer to discover
 cache misses. Instrumentation on the matched 32-token run puts that wait at
