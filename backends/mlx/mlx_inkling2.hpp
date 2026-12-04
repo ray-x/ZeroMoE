@@ -42,6 +42,7 @@ struct MlxSessionOptions {
   // routes) with GPU work. Window = visits to stay ahead by.
   bool expert_prefetch = true;
   int expert_prefetch_window = 4;
+  int flash_prefill_min_tokens = 128;
   // Fraction of the device's recommended working set the runtime may plan
   // for.  The rest is left to macOS and the page cache.
   float memory_fraction = 0.92f;

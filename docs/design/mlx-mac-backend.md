@@ -111,10 +111,18 @@ about 3.1 tok/s prefill and 3.1 tok/s decode for 32 generated tokens, up from
 (2.2 tok/s) on the same prompt. A 22-token chat prompt prefills at 4.5 tok/s and
 decodes at 3.0 tok/s.
 
-For prompts of 128 or more query tokens the runtime uses the ported oMLX flash
-prefill kernel; shorter prompts keep the exact decode kernel per row. The flash
-kernel is currently slower than the row-wise path at 41 tokens on this M3, so
-the threshold is 128.
+For prefill blocks of 128 or more query tokens, sliding layers use the ported
+oMLX flash prefill kernel; full-attention layers stay on the row-wise decode
+kernel. The threshold is tunable with `--flash-prefill-min-tokens`.
+
+Layer-0 flash attention is bit-exact with oMLX on a 242-token prompt. At the
+full-model level the mixed path (flash on sliding layers, row-wise on full
+layers) is closest to oMLX: 4.7e-2 relative RMS at the last position, versus
+5.8e-2 for row-wise everywhere and 1.35e-1 for flash on every layer; argmax
+matches in all three. Full-attention layers avoid the flash kernel because
+oMLX's long full-attention path uses NAX, which the flash kernel does not
+reproduce. Long-prompt wall time varies with system load and is not used to
+rank the kernels.
 
 The store is generated outside the repository:
 

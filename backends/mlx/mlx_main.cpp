@@ -48,6 +48,7 @@ struct Args {
   int expert_repin_min_hits = 2;
   bool expert_prefetch = true;
   int expert_prefetch_window = 4;
+  int flash_prefill_min_tokens = 128;
   uint64_t evict_freq_bonus = 64;
   uint64_t seed = 0;
   bool chat = false;
@@ -84,6 +85,7 @@ void usage(const char *argv0) {
       << "  --expert-repin-swaps N / --expert-repin-min-hits N\n"
       << "  --expert-prefetch-window N  Visits to prefetch ahead (default 4)\n"
       << "  --no-expert-prefetch   Disable background expert I/O prefetch\n"
+      << "  --flash-prefill-min-tokens N  Flash prefill threshold (default 128)\n"
       << "  --dump-usage PATH      Write the per-(layer,expert) route histogram\n"
       << "  --evict-freq-bonus N   LFRU hit bonus in access-clock ticks (default 64)\n"
       << "  --memory-fraction F    Fraction of the MLX recommended working set\n"
@@ -157,6 +159,8 @@ bool parse(int argc, char **argv, Args &out) {
       out.expert_prefetch_window = std::stoi(value(i));
     } else if (flag == "--no-expert-prefetch") {
       out.expert_prefetch = false;
+    } else if (flag == "--flash-prefill-min-tokens") {
+      out.flash_prefill_min_tokens = std::stoi(value(i));
     } else if (flag == "--dump-usage") {
       out.dump_usage = value(i);
     } else if (flag == "--evict-freq-bonus") {
@@ -249,6 +253,7 @@ int main(int argc, char **argv) {
   options.expert_repin_min_hits = args.expert_repin_min_hits;
   options.expert_prefetch = args.expert_prefetch;
   options.expert_prefetch_window = args.expert_prefetch_window;
+  options.flash_prefill_min_tokens = args.flash_prefill_min_tokens;
   options.expert_evict_freq_bonus = args.evict_freq_bonus;
   options.memory_fraction = args.memory_fraction;
   options.verbose = true;

@@ -2104,7 +2104,8 @@ struct MlxInkling2::Impl {
     } else if (length <= 32) {
       attn = gqa_flash_decode_attention(q, state.kv.keys, state.kv.values,
                                         rel, sink_seq, scale, sliding);
-    } else if (length >= 128 && q.dtype() == mx::bfloat16) {
+    } else if (length >= options.flash_prefill_min_tokens && lw.sliding &&
+               q.dtype() == mx::bfloat16) {
       attn = flash_banded_attention(q, state.kv.keys, state.kv.values, rel,
                                     sink_seq, scale, sliding);
     } else {
