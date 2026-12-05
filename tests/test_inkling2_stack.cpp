@@ -13,51 +13,72 @@
 namespace {
 constexpr int D = 2, E = 2, capacity = 8, slots = 8;
 
-void test_shared_loop_messages() {
-  constexpr int hidden = 8, tokens = 2, queries = 4;
+// mix() over two blocks against a float reference of its [queries, hidden, tokens]
+// result, with the state stacks shared between graphs and without.
+void test_depth_mix() {
+  constexpr int hidden = 8, tokens = 2, queries = 4, depth = 3;
   ggml_context *ctx = ggml_init({4 << 20, nullptr, true});
   ggml_backend_t cpu = ggml_backend_cpu_init();
   if (!ctx || !cpu) throw std::runtime_error("mix test initialization failed");
-  auto *current = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden, tokens);
-  auto *block = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden, tokens);
+  // depth order of the mixed states: block1, block0, cur
+  ggml_tensor *rows[depth];
+  for (auto &row : rows) row = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden, tokens);
   auto *q1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden, queries);
   auto *q2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden, queries);
-  const std::vector<ggml_tensor *> blocks{block};
-  auto *independent1 = inkling2::mix(ctx, blocks, current, q1, hidden, tokens);
-  auto *independent2 = inkling2::mix(ctx, blocks, current, q2, hidden, tokens);
-  const auto shared = inkling2::mix_states(ctx, blocks, current, hidden, tokens);
-  auto *reused1 = inkling2::mix_query(ctx, shared, q1, hidden, tokens);
-  auto *reused2 = inkling2::mix_query(ctx, shared, q2, hidden, tokens);
+  const std::vector<ggml_tensor *> blocks{rows[1], rows[0]};
+  inkling2::MixCache cache;
+  auto *alone1 = inkling2::mix(ctx, blocks, rows[2], q1, hidden, tokens);
+  auto *alone2 = inkling2::mix(ctx, blocks, rows[2], q2, hidden, tokens);
+  auto *cached1 = inkling2::mix(ctx, blocks, rows[2], q1, hidden, tokens, &cache);
+  auto *cached2 = inkling2::mix(ctx, blocks, rows[2], q2, hidden, tokens, &cache);
   auto *graph = ggml_new_graph(ctx);
-  for (auto *output : {independent1, independent2, reused1, reused2})
+  for (auto *output : {alone1, alone2, cached1, cached2})
     ggml_build_forward_expand(graph, output);
   auto *buffer = ggml_backend_alloc_ctx_tensors(ctx, cpu);
   if (!buffer) throw std::runtime_error("mix test allocation failed");
-  std::vector<float> x(hidden * tokens), b(x.size()), a(hidden * queries), q(a.size());
-  for (size_t i = 0; i < x.size(); ++i) {
-    x[i] = float(i + 1) / 7.0f;
-    b[i] = float(int(i % 5) - 2) / 3.0f;
+  std::vector<float> x[depth], query[2];
+  for (int n = 0; n < depth; ++n) {
+    for (int i = 0; i < hidden * tokens; ++i)
+      x[n].push_back(float((i * (n + 2) + n) % 9 - 4) / 3.0f);
+    ggml_backend_tensor_set(rows[n], x[n].data(), 0, x[n].size() * sizeof(float));
   }
-  for (size_t i = 0; i < a.size(); ++i) {
-    a[i] = float(int(i % 7) - 3) / 5.0f;
-    q[i] = float(int((i * 3) % 11) - 5) / 6.0f;
+  for (int i = 0; i < hidden * queries; ++i) {
+    query[0].push_back(float(i % 7 - 3) / 5.0f);
+    query[1].push_back(float((i * 3) % 11 - 5) / 6.0f);
   }
-  ggml_backend_tensor_set(q1, a.data(), 0, a.size() * sizeof(float));
-  ggml_backend_tensor_set(q2, q.data(), 0, q.size() * sizeof(float));
-  for (int pass = 0; pass < 2; ++pass) {
-    ggml_backend_tensor_set(current, x.data(), 0, x.size() * sizeof(float));
-    ggml_backend_tensor_set(block, b.data(), 0, b.size() * sizeof(float));
-    if (ggml_backend_graph_compute(cpu, graph) != GGML_STATUS_SUCCESS)
-      throw std::runtime_error("mix test graph failed");
-    std::vector<float> expected(hidden * queries * tokens), actual(expected.size());
-    for (auto pair : {std::pair{independent1, reused1}, std::pair{independent2, reused2}}) {
-      ggml_backend_tensor_get(pair.first, expected.data(), 0, expected.size() * sizeof(float));
-      ggml_backend_tensor_get(pair.second, actual.data(), 0, actual.size() * sizeof(float));
-      if (expected != actual)
-        throw std::runtime_error("shared loop messages differ from independent mixes");
+  ggml_backend_tensor_set(q1, query[0].data(), 0, query[0].size() * sizeof(float));
+  ggml_backend_tensor_set(q2, query[1].data(), 0, query[1].size() * sizeof(float));
+  if (ggml_backend_graph_compute(cpu, graph) != GGML_STATUS_SUCCESS)
+    throw std::runtime_error("mix test graph failed");
+  for (int which = 0; which < 2; ++which) {
+    std::vector<float> alone(hidden * queries * tokens), cached(alone.size());
+    ggml_backend_tensor_get(which ? alone2 : alone1, alone.data(), 0, alone.size() * sizeof(float));
+    ggml_backend_tensor_get(which ? cached2 : cached1, cached.data(), 0, cached.size() * sizeof(float));
+    if (alone != cached) throw std::runtime_error("cached mix differs from an independent mix");
+    for (int t = 0; t < tokens; ++t) {
+      float state[depth][hidden];
+      for (int n = 0; n < depth; ++n) {
+        float sum = 0;
+        for (int h = 0; h < hidden; ++h) sum += x[n][t * hidden + h] * x[n][t * hidden + h];
+        for (int h = 0; h < hidden; ++h)
+          state[n][h] = x[n][t * hidden + h] / std::sqrt(sum / hidden + 1e-6f);
+      }
+      for (int q = 0; q < queries; ++q) {
+        float p[depth], total = 0;
+        for (int n = 0; n < depth; ++n) {
+          float score = 0;
+          for (int h = 0; h < hidden; ++h) score += state[n][h] * query[which][q * hidden + h];
+          p[n] = std::exp(score / std::sqrt(float(hidden)));
+          total += p[n];
+        }
+        for (int h = 0; h < hidden; ++h) {
+          float expected = 0;
+          for (int n = 0; n < depth; ++n) expected += p[n] / total * state[n][h];
+          if (std::fabs(alone[q + queries * (h + hidden * t)] - expected) > 1e-5f)
+            throw std::runtime_error("depth mix differs from the float reference");
+        }
+      }
     }
-    for (float &v : x) v = 0.5f - v;
-    for (float &v : b) v *= -2.0f;
   }
   ggml_backend_buffer_free(buffer);
   ggml_backend_free(cpu);
@@ -228,7 +249,7 @@ struct Fixture {
 
 int main() {
   try {
-    test_shared_loop_messages();
+    test_depth_mix();
     Fixture fixture;
     const auto batch = fixture.build(2);
     const auto step = fixture.build(1);

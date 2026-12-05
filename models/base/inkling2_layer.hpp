@@ -34,6 +34,9 @@ struct LayerHooks {
                               ggml_tensor *, ggml_tensor *)> attention;
   std::function<ggml_tensor *(ggml_tensor *)> moe;
   std::function<void(const char *, ggml_tensor *)> trace;
+  // places a tensor in the graph now (ggml_build_forward_expand)
+  std::function<void(ggml_tensor *)> expand;
+  MixCache *mix_cache = nullptr;
 };
 
 inline ggml_tensor *layer(ggml_context *ctx, ggml_tensor *cur,
@@ -44,27 +47,30 @@ inline ggml_tensor *layer(ggml_context *ctx, ggml_tensor *cur,
   auto norm = [&](ggml_tensor *x, ggml_tensor *weight) {
     return ggml_mul(ctx, ggml_rms_norm(ctx, x, c.eps), weight);
   };
-  auto message = [&](int i) {
-    return ggml_cont(ctx, ggml_view_2d(ctx, messages, c.hidden, c.tokens,
-                                       messages->nb[2], i * messages->nb[1]));
+  auto message = [&](int i) { return mix_row(ctx, messages, i, c.hidden, c.tokens); };
+  auto expand = [&](ggml_tensor *tensor) {
+    if (hooks.expand) hooks.expand(tensor);
+    return tensor;
   };
+  MixCache local_cache;
+  MixCache *cache = hooks.mix_cache ? hooks.mix_cache : &local_cache;
   auto trace = [&](const char *name, ggml_tensor *tensor) {
     if (hooks.trace) hooks.trace(name, tensor);
   };
   auto conv = [&](ggml_tensor *x, ggml_tensor *weight, ggml_tensor *dynamic,
                   int64_t offset) {
-    const auto result = convolve(ctx, x, weight, dynamic, history, offset, c.tokens, 1);
-    hooks.store_conv(result.last, offset);
-    return result.output;
+    ConvOrder order;
+    order.expand = hooks.expand;
+    order.store = [&](ggml_tensor *last) { hooks.store_conv(last, offset); };
+    return convolve(ctx, x, weight, dynamic, history, offset, c.tokens, 1, order).output;
   };
 
   ggml_tensor *input = cur;
   ggml_tensor *inputs[3] = {cur, cur, cur};
   if (w.attn_res_query) {
-    ggml_tensor *mixed = mix(ctx, blocks, cur, w.attn_res_query, c.hidden, c.tokens);
+    ggml_tensor *mixed = mix(ctx, blocks, cur, w.attn_res_query, c.hidden, c.tokens, cache);
     for (int j = 0; j < 3; ++j)
-      inputs[j] = ggml_cont(ctx, ggml_view_2d(ctx, mixed, c.hidden, c.tokens,
-                                              mixed->nb[2], (c.sliding ? 0 : j) * mixed->nb[1]));
+      inputs[j] = mix_row(ctx, mixed, c.sliding ? 0 : j, c.hidden, c.tokens);
   }
   if (messages)
     for (int j = 0; j < 3; ++j)
@@ -116,10 +122,10 @@ inline ggml_tensor *layer(ggml_context *ctx, ggml_tensor *cur,
   trace("attention_out", cur);
 
   if (c.physical % c.res_block_size == 0) blocks.push_back(input);
-  else cur = ggml_add(ctx, input, cur);
+  else cur = expand(ggml_add(ctx, input, cur));
   ggml_tensor *ffn_input = cur;
   trace("pre_moe", ffn_input);
-  cur = ggml_reshape_2d(ctx, mix(ctx, blocks, cur, w.ffn_res_query, c.hidden, c.tokens),
+  cur = ggml_reshape_2d(ctx, mix(ctx, blocks, cur, w.ffn_res_query, c.hidden, c.tokens, cache),
                         c.hidden, c.tokens);
   if (messages)
     cur = control(ctx, cur, message(3), w.control.down[3], w.control.gain[3], w.control.forget[3]);
@@ -127,7 +133,7 @@ inline ggml_tensor *layer(ggml_context *ctx, ggml_tensor *cur,
   trace("router_input", cur);
   cur = conv(hooks.moe(cur), w.ffn_conv, nullptr, 2 * kv_width + c.hidden);
   trace("ffn_out", cur);
-  return ggml_add(ctx, ffn_input, cur);
+  return expand(ggml_add(ctx, ffn_input, cur));
 }
 
 } // namespace inkling2

@@ -402,6 +402,9 @@ std::unique_ptr<InklingGraph> create_graph(StreamingEngine &engine, int tokens, 
       g->kv_indices[int(h)] = input(GGML_TYPE_I32, {h * tokens}, "inkling_kv_indices");
   ggml_tensor *tau = inkling2::position_scale(g->ctx, g->positions, tokens,
                                                c.inkling_log_scale_floor, c.inkling_log_scale_alpha);
+  // computed up front so its nodes never land inside a fused clip chain
+  ggml_build_forward_expand(g->graph, tau);
+  inkling2::MixCache mix_cache;
   capture_full_graph_boundary(*g, -1, "embedding", g->input);
   ggml_tensor *normalized_embedding =
       inkling2::token_input(g->ctx, g->input, weight(*model, "token_embd_norm.weight"), c.eps);
@@ -446,8 +449,9 @@ std::unique_ptr<InklingGraph> create_graph(StreamingEngine &engine, int tokens, 
           if (conv_index >= 4) throw std::runtime_error("unexpected convolution state count");
           capture_full_graph_boundary(*g, slot, names[conv_index++], last);
           auto *history = model->conv.tensors[size_t(slot)];
-          auto *dst = ggml_view_3d(g->ctx, history, c.inkling_shortconv_cache - 1, last->ne[1], 1,
-                                   history->nb[1], history->nb[2], offset * history->nb[1]);
+          // one flat row per sequence, the layout the fused conv kernel writes
+          auto *dst = ggml_view_2d(g->ctx, history, (c.inkling_shortconv_cache - 1) * last->ne[1], 1,
+                                   history->nb[2], offset * history->nb[1]);
           ggml_build_forward_expand(g->graph, ggml_cpy(g->ctx, last, dst));
         };
         hooks.attention = [&](ggml_tensor *q, ggml_tensor *k, ggml_tensor *v,
@@ -543,13 +547,16 @@ std::unique_ptr<InklingGraph> create_graph(StreamingEngine &engine, int tokens, 
         hooks.trace = [&](const char *stage, ggml_tensor *tensor) {
           capture_full_graph_boundary(*g, slot, stage, tensor);
         };
+        hooks.expand = [&](ggml_tensor *tensor) { ggml_build_forward_expand(g->graph, tensor); };
+        hooks.mix_cache = &mix_cache;
         auto *out = inkling2::layer(g->ctx, x, blocks, messages, model->conv.tensors[size_t(slot)],
                                     tau, lc, w, hooks);
         capture_full_graph_boundary(*g, slot, "layer_out", out);
         return out;
-      }, [&](int l) { return weight(*model, "blk." + std::to_string(l) + ".loop_msg_query.weight"); });
+      }, [&](int l) { return weight(*model, "blk." + std::to_string(l) + ".loop_msg_query.weight"); },
+      &mix_cache);
   g->output = ggml_reshape_2d(g->ctx, inkling2::mix(g->ctx, stack.blocks, stack.output,
-      weight(*model, "output_res_query.weight"), c.hidden, tokens), c.hidden, tokens);
+      weight(*model, "output_res_query.weight"), c.hidden, tokens, &mix_cache), c.hidden, tokens);
   ggml_set_output(g->output);
   ggml_build_forward_expand(g->graph, g->output);
   if (std::find(g->tap_layers.begin(), g->tap_layers.end(), c.n_layers) != g->tap_layers.end()) {
