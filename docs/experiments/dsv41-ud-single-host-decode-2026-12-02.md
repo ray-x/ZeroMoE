@@ -1058,8 +1058,20 @@ Commit `891ab125`, the repo config, same host, prompts and forced tokens as the 
 | 4 | 384/384 | 13.66/14.36/12.31 | 13.39 | 64.7/72.6/80.6 | no block |
 
 Runs 1 and 2 came after an Inkling-2-Mini check had read a 15.7 GB model file; for runs 3 and 4 the model files were
-dropped from the file cache first (`posix_fadvise`) after five quiet minutes. The stale cache is the likely cause of the
-blocks but was not tested by re-creating it. The lowest MemAvailable in runs 3 and 4 was 7.8 and 8.1 GB.
+dropped from the file cache first (`posix_fadvise`) after five quiet minutes. The lowest MemAvailable in runs 3 and 4
+was 7.8 and 8.1 GB.
+
+Merged `master` build `5bdaa395` (ggml series without 0022), 2026-12-06, same prompts and forced tokens:
+
+| run | `host_ram_gb` | tokens | result |
+|---|---:|---|---|
+| 5 | 119 | 0/384 | memory guard blocked during the RAM preload (MemAvailable 18.0 GB, swap-out 151 MiB/s); other model files cached |
+| 6 | 119 | 0/384 | file cache dropped first; kernel OOM kill (`global_oom`) during the first prefill: engine anonymous memory 112 GB, kernel slab about 7 GB, inactive file pages about 5 GB |
+| 7 | 114 (pinned 113) | 384/384 | decode 13.20/13.73/12.01, all three 12.94; prefill 57.9/68.4/74.9; SSD reads 5.72 per token (4.71 at 119); lowest MemAvailable 11.9 GB; no block |
+
+Stale file cache was first taken to be the cause. Run 6 shows it is not the whole cause: the config leaves too little
+margin on a 125.5 GiB host, and a GB or two of other memory use decides the outcome. In run 7 another session's server
+start was refused by the preflight check while this one was loading, so its rates may be slightly perturbed.
 
 Decode-lane reads (`[DSV41-DECODE-LANE-READS]`, per decode token, three prompts of run 3): 3.4-6.2 experts read from the
 SSD by the lane, 7.0-12.9 ms reading against 31.3-38.3 ms for the rest of the lane, so reads are 16-25% of the lane's

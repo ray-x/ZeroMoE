@@ -1376,5 +1376,10 @@ completed run. Decode is per request (`REQUEST-DECODE-WALL`); "all three" is 384
 
 Details: `docs/experiments/dsv41-ud-single-host-decode-2026-12-02.md`.
 
-Start with a clean file cache: the run leaves only 7.8-8.1 GB of MemAvailable, and two runs started after another model
-had been read into the cache were stopped by the memory guard (swap-out above 128 MiB/s).
+**Memory margin: this config can fail on this host.** With `host_ram_gb = 119`, completed runs left 7.8-8.1 GB of
+MemAvailable at the lowest sample. Four runs failed on 2026-12-05/06: three memory-guard blocks (swap-out above
+128 MiB/s) and one system-wide kernel OOM kill of the engine. Other model files were in the file cache before the three
+guard blocks but had been dropped before the OOM run, so a clean cache does not make it safe. Startup MemAvailable was
+130.1-130.4 GB in completed runs and 128.7-130.0 GB in failed ones. One check of the merged build at
+`host_ram_gb = 114` (pinned 113) completed with 11.9 GB spare, at 12.94 tok/s decode (13.40 at 119) and 57.9 / 68.4 /
+74.9 prefill; this is a single run, not a matched comparison. The repo config is unchanged.
