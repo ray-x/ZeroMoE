@@ -344,40 +344,6 @@ void prefetch_next_layer(DecodeGraph &g, int layer, const float *hidden) {
       scratch.pilot_logits[(size_t)expert] += b[expert];
   }
 
-  if (dsv41_trace::route_trace_on() && depth == 1) {
-    // Study only: the same hidden state through the routers of layers l+1..l+3 (phases 4, 5, 6): top-16 ranked ids for recall by lead time.
-    for (int d = 1; d <= 3; ++d) {
-      const int tl = layer + d;
-      if (tl >= g.n_layers) break;
-      std::vector<float> lg((size_t)c.n_experts);
-      if (d == 1) {
-        lg.assign(scratch.pilot_logits.begin(), scratch.pilot_logits.begin() + c.n_experts);
-      } else {
-        const std::string tp = "blk." + std::to_string(tl) + ".";
-        const auto tnorm = e.resident_layers.find(tp + "ffn_norm.weight");
-        const auto trouter = e.resident_layers.find(tp + "ffn_gate_inp.weight");
-        if (tnorm == e.resident_layers.end() || trouter == e.resident_layers.end() ||
-            !tnorm->second.host_ptr || !trouter->second.host_ptr) continue;
-        std::vector<float> nrm((size_t)g.D);
-        rmsnorm_row(nrm.data(), hidden, reinterpret_cast<const float *>(tnorm->second.host_ptr), g.D, c.eps);
-        dense_proj(e, tp + "ffn_gate_inp.weight", nrm.data(), lg.data(), 1, g.D, c.n_experts);
-        apply_gating_activation(c.gating_func, lg.data(), c.n_experts);
-        const auto tb = e.resident_layers.find(tp + "exp_probs_b.bias");
-        if (tb != e.resident_layers.end() && tb->second.host_ptr && tb->second.meta.type == GGUFType::F32) {
-          const auto *bb = reinterpret_cast<const float *>(tb->second.host_ptr);
-          for (int ex = 0; ex < c.n_experts; ++ex) lg[(size_t)ex] += bb[ex];
-        }
-      }
-      int top[16];
-      for (int r = 0; r < 16; ++r) {
-        int best = 0;
-        for (int ex = 1; ex < c.n_experts; ++ex) if (lg[(size_t)ex] > lg[(size_t)best]) best = ex;
-        lg[(size_t)best] = -2e30f;
-        top[r] = best;
-      }
-      dsv41_trace::route_trace_note((uint8_t)(3 + d), tl, g.pos, top, 16);
-    }
-  }
   scratch.pilot_pred_count = std::min(n_rank, 8);
   scratch.pilot_pred_layer = target;
   const bool vram_prefetch_enabled = g.ram->vram_cache &&
@@ -2159,9 +2125,10 @@ bool deepseek_v41_full_graph_decode_run(StreamingEngine &e, float *hidden,
     std::memcpy(g.hc_carry_in->data, e.hc_pending_pre_mix.data(), g.HC * sizeof(float));
   raw_swa_before_compute(g, pos);
   const auto start = std::chrono::steady_clock::now();
-  if (e.dsv41_cpu_lane_pin) v41_pin_decode_main_thread(true);
+  const bool pin_main = g.S == 1 && g.cache_moe_graph;
+  if (pin_main) v41_pin_decode_main_thread(true);
   const auto status = ggml_backend_sched_graph_compute(g.sched, g.graph);
-  if (e.dsv41_cpu_lane_pin) v41_pin_decode_main_thread(false);
+  if (pin_main) v41_pin_decode_main_thread(false);
   if (status == GGML_STATUS_SUCCESS) raw_swa_after_compute(g, pos);
   if (g.cache_moe_graph)
     v41_cache_moe_sites_release_holds();

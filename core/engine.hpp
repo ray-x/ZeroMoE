@@ -8,6 +8,7 @@
 #include "dspark_config.hpp"
 #include "taps.hpp"
 #include "direct_io.hpp"
+#include "expert_pack.hpp"
 #include "io_uring_backend.hpp"
 #include "posix_fadvise_compat.hpp"
 #include "perf_timer.hpp"
@@ -397,9 +398,6 @@ public:
     // Threads of the DeepSeek decode CPU lane; 0 = physical cores minus one, which stays free for the main thread
     // (graph submission, HTTP, monitoring).
     int dsv41_cpu_lane_threads = 0;
-    bool dsv41_cpu_lane_pin = false;
-    bool dsv41_decode_lane_reads = false;
-    bool dsv41_decode_gpu_merge = false;
     int dsv41_prefill_read_ahead = 0;  // prefill: read next-layer experts with at least this many pilot votes (0: off)
     bool dsv41_strategy_test_isolation = false;
 
@@ -1930,7 +1928,9 @@ public:
             // malloc fails, the caller keeps a usable old slot and the new
             // reservation is discharged immediately.
             void* nb = nullptr;
-            const int pmerr = posix_memalign(&nb, 4096, total);
+            // Whole 4 KiB blocks are allocated so a direct read of the last (padded) block of an expert pack record
+            // stays inside the buffer; slab_capacity stays `total`, which the upload paths use as the exact size.
+            const int pmerr = posix_memalign(&nb, 4096, (total + 4095) & ~(size_t)4095);
             if (pmerr != 0 || !nb) {
                 if (ledgered) MemoryGuard::release_host_bytes(total);
                 LOG_ERROR("[RAM] posix_memalign(%.2f MB) failed (errno=%d) -- this slot is "
@@ -2203,6 +2203,72 @@ public:
     // or empty list means "nothing covered", never "complete": the set is
     // keyed by (layer, expert) so it needs no model dimensions (they are not
     // populated yet when the mirror is opened).
+    // Expert pack files (expert_pack_gate_up / expert_pack_down, memory/expert_pack.hpp): 4 KiB-aligned gate+up and
+    // down records per expert, read with one direct read each straight into the slab. pack_layer_ok marks the layers
+    // both files hold with the model's own geometry; every other layer reads the GGUF as before.
+    zeromoe::ExpertPackFile pack_gate_up, pack_down;
+    std::vector<uint8_t> pack_layer_ok;
+    bool pack_layer(int layer) const {
+        return layer >= 0 && (size_t)layer < pack_layer_ok.size() && pack_layer_ok[(size_t)layer];
+    }
+    // Returns an empty string on success, else why the pack cannot be used (startup fails then).
+    std::string open_expert_pack(const std::string &gate_up_path, const std::string &down_path, bool direct) {
+        if (std::string err = pack_gate_up.open(gate_up_path, zeromoe::ExpertPackFile::kGateUp, direct); !err.empty())
+            return err;
+        if (std::string err = pack_down.open(down_path, zeromoe::ExpertPackFile::kDown, direct); !err.empty())
+            return err;
+        const int n_exp = model_file.architecture_config.n_experts;
+        if (pack_gate_up.n_experts() != n_exp || pack_down.n_experts() != n_exp)
+            return "expert pack expert count differs from the model";
+        const int n_layers = (int)model_file.architecture_config.n_layers;
+        pack_layer_ok.assign((size_t)std::max(0, n_layers), 0);
+        int covered = 0;
+        for (int l = 0; l < n_layers; ++l) {
+            const auto *G = pack_gate_up.layer(l);
+            const auto *D = pack_down.layer(l);
+            if (!G && !D) continue;
+            size_t gb, ub, db;
+            const GGUFTensor *gM, *uM, *dM;
+            if (!G || !D || layer_is_unpacked(l) || !packed_slab_geometry(l, gb, ub, db, gM, uM, dM))
+                return "expert pack layer " + std::to_string(l) + " has no matching packed expert layer";
+            if (G->payload != gb + ub || G->stride != gb + ub || G->source_offset != gM->offset ||
+                D->payload != db || D->source_offset != dM->offset)
+                return "expert pack layer " + std::to_string(l) + " does not match the model's tensors";
+            pack_layer_ok[(size_t)l] = 1;
+            ++covered;
+        }
+        if (covered == 0) return "expert pack holds no layer of this model";
+        register_mirror_fd(pack_down.fd());  // per-drive read attribution in the perf report
+        LOG_INFO("[EXPERT-PACK] %d layer(s): gate+up %s, down %s (%s reads)\n", covered, gate_up_path.c_str(),
+                 down_path.c_str(), pack_gate_up.direct() && pack_down.direct() ? "direct" : "buffered");
+        return {};
+    }
+    // The two pack reads of one expert: gate+up to the slab start, down to slab + gate + up. False when the layer is
+    // not in the pack or the slab cannot hold the 4 KiB-rounded down read (the caller then reads the GGUF).
+    bool expert_pack_requests(int layer_idx, int expert_id, MoEExpertBlock &slot,
+                              io_uring_backend::ReadRequest *out, int &out_n, size_t &out_total) {
+        if (!pack_layer(layer_idx)) return false;
+        size_t gb, ub, db;
+        const GGUFTensor *gM, *uM, *dM;
+        if (!packed_slab_geometry(layer_idx, gb, ub, db, gM, uM, dM)) return false;
+        const auto &G = *pack_gate_up.layer(layer_idx);
+        const auto &D = *pack_down.layer(layer_idx);
+        const size_t total = gb + ub + db;
+        // The down read writes D.stride bytes at slab + gate + up. Our own slabs are allocated in whole 4 KiB blocks
+        // (ensure_slab_capacity); a shared-arena slice must hold the padded record itself or it would hit its neighbour.
+        if (slot.slab_from_shared_arena && slot.slab_capacity < gb + ub + D.stride) return false;
+        ensure_slab_capacity(slot, total);
+        if (!slot.slab_buffer || slot.slab_capacity < total) return false;
+        out_n = 0;
+        out_reqs_pack(out, out_n, pack_gate_up, slot.slab_buffer, G.stride, pack_gate_up.offset(G, expert_id));
+        out_reqs_pack(out, out_n, pack_down, slot.slab_buffer + gb + ub, D.stride, pack_down.offset(D, expert_id));
+        out_total = total;
+        return true;
+    }
+    static void out_reqs_pack(io_uring_backend::ReadRequest *out, int &n, const zeromoe::ExpertPackFile &f,
+                              uint8_t *dst, size_t len, uint64_t off) {
+        out[n++] = {f.fd(), f.direct(), zeromoe::ExpertPackFile::kAlign, dst, len, off};
+    }
     bool mirror_coverage_configured = false;
     std::unordered_set<uint64_t> mirror_down_cover; // (layer << 32) | expert
     bool mirror_split_allowed(int layer, int expert) const {
@@ -2353,6 +2419,8 @@ public:
             return true;
         }
 
+        if (expert_pack_requests(layer_idx, expert_id, target_slot, out_reqs, out_n, out_total))
+            return true;
         size_t gb, ub, db;
         const GGUFTensor *gM, *uM, *dM;
         if (!packed_slab_geometry(layer_idx, gb, ub, db, gM, uM, dM)) return false;
@@ -2577,6 +2645,24 @@ public:
         const GGUFTensor *gM, *uM, *dM;
         if (!layer_is_unpacked(layer_idx) && packed_slab_geometry(layer_idx, gb, ub, db, gM, uM, dM)) {
             const size_t total = gb + ub + db;
+            io_uring_backend::ReadRequest pack_reqs[2];
+            int pack_n = 0;
+            size_t pack_total = 0;
+            if (expert_pack_requests(layer_idx, expert_id, target_slot, pack_reqs, pack_n, pack_total)) {
+                PERF_START(disk);
+                auto read_req = [&](const io_uring_backend::ReadRequest &q) {
+                    const ssize_t r = direct_io::pread_direct_aware(q.fd, q.is_direct, q.alignment, q.dst, q.len, q.offset);
+                    if (r != (ssize_t)q.len)
+                        LOG_WARN("[WARN] expert pack short read L%d E%d: %zd/%zu\n", layer_idx, expert_id, r, q.len);
+                };
+                auto down_read = std::async(std::launch::async, [&] { read_req(pack_reqs[1]); });
+                read_req(pack_reqs[0]);
+                down_read.get();
+                PERF_END(disk, t_disk_read);
+                perf().bytes_disk_read.fetch_add(total, std::memory_order_relaxed);
+                populate_packed_slab(target_slot, expert_id, gb, ub, db, *gM, *uM, *dM);
+                return;
+            }
             ensure_slab_capacity(target_slot, total);
 
             uint8_t* dst_gate = target_slot.slab_buffer;

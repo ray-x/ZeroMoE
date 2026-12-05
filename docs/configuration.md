@@ -77,11 +77,34 @@ treated as ordinary tuning switches:
 | Usage and pin profiles | `pin_file`, `prefill_pin_file`, `graph_offload_usage_file`, `graph_usage_record_file` | Create/consume route-frequency profiles to choose resident experts |
 | Per-device MoE topology | `[[gpus]]` roles, cache sizes, reservations, and active-layer pools | Assigns trunk, hotset, and expert-cache responsibilities per GPU |
 | Expert-storage I/O | `direct_io`, `io_uring`, `drop_pages` | Selects ZeroMoE's expert-slab I/O path; no direct llama.cpp CLI equivalent |
+| Expert pack files | `expert_pack_gate_up`, `expert_pack_down` | 4 KiB-aligned second copy of the routed experts, see below |
 | Host resource safety | `host_ram_gb`, memory guard and pinned-memory budgets | Bounds ZeroMoE's host expert tier and startup admission |
 | Phase reuse | `graph_phase_cache_mib`, `graph_phase_cache_reserve_mib` | Optional decode-hot expert allocation with explicit phase lifetime |
 
 Unlisted experiment flags should move into developer-only tools or be removed
 after their result is finalized. They should not grow the normal run interface.
+
+## Expert pack files
+
+For a packed-expert GGUF, `tools/build_expert_pack.py` writes a second copy of the routed expert weights in which each
+expert's record starts on a 4 KiB boundary: one file with every expert's gate+up bytes and one with its down bytes. With
+`direct_io = true` the engine reads each record straight into the expert's RAM slab (two reads per expert, no staging
+copy). The bytes are verbatim, so results do not change.
+
+```sh
+python3 tools/build_expert_pack.py <model_dir> <gate_up_out> <down_out> --dry-run   # sizes first
+python3 tools/build_expert_pack.py <model_dir> <gate_up_out> <down_out> --verify
+```
+
+```toml
+# Root settings, before [[gpus]]; both or neither
+expert_pack_gate_up = "/fast-drive-a/gate_up.zmx"
+expert_pack_down = "/fast-drive-b/down.zmx"
+```
+
+The two files together are about as large as the routed experts themselves. Putting them on two drives splits every
+expert read across them. Startup fails if a pack does not match the model's tensors; rebuild it after changing the
+model files. Layers whose per-expert gate+up size is not a multiple of 4096 are left out and read from the GGUF.
 
 ## Advanced graph tuning and precedence
 

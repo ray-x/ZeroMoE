@@ -240,6 +240,16 @@ std::expected<void, std::string> EngineRunner::load_model() {
   // stderr as well as the log -- see the function's own comment for why.
   engine.warn_if_expert_tensors_unaligned();
 
+  // After build_model_graph for the same reason: the pack is checked against the model's expert count and per-layer
+  // tensor sizes. Before anything below loads an expert.
+  if (config.expert_pack_gate_up.empty() != config.expert_pack_down.empty())
+    return std::unexpected("expert_pack_gate_up and expert_pack_down must be set together");
+  if (!config.expert_pack_gate_up.empty())
+    if (std::string err = engine.open_expert_pack(config.expert_pack_gate_up, config.expert_pack_down,
+                                                  config.direct_io);
+        !err.empty())
+      return std::unexpected("expert pack: " + err);
+
   // Whole-shard mmap for the prefill expert-streaming path. Enabled here
   // rather than lazily so a failure is visible at startup and simply
   // leaves moe_prefill_stream inert (moe_forward_gguf checks

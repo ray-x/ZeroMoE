@@ -11,6 +11,7 @@
 #undef NDEBUG
 #endif
 #include "direct_io.hpp" // the REAL O_DIRECT alignment-window arithmetic (no CUDA deps)
+#include "expert_pack.hpp" // expert pack reader (no CUDA deps)
 #include "gguf_loader.hpp" // DeepSeek-V4 compression metadata validation helper
 #include "gguf_tokenizer.hpp"
 #include "dsv4_compressed_attention.hpp"
@@ -32,6 +33,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -2158,6 +2160,52 @@ void test_expert_vram_index_logic() {
 // arithmetic, so it's tested directly rather than via a reimplemented
 // stand-in -- there's no "portable oracle" gap to bridge here the way
 // there is for CUDA-entangled code elsewhere in this file.
+// Expert pack files (memory/expert_pack.hpp, written by tools/build_expert_pack.py): header parsing, record offsets,
+// rejection of the wrong or a misaligned file, and the aligned direct-read path that fills a destination in place.
+static void test_expert_pack_file() {
+  std::cout << "[TEST] expert pack file header and aligned read..." << std::flush;
+  constexpr size_t kBlock = zeromoe::ExpertPackFile::kAlign;
+  const std::string path =
+      (std::filesystem::temp_directory_path() / ("zeromoe-pack-test-" + std::to_string(::getpid()))).string();
+  const auto write_pack = [&](const char *magic, uint32_t kind, uint64_t stride) {
+    std::vector<uint8_t> file(kBlock + 4 * kBlock, 0);
+    std::memcpy(file.data(), magic, 8);
+    const uint32_t head[4] = {kind, 2, 2, 0};  // kind, n_layers, n_experts, reserved
+    std::memcpy(file.data() + 8, head, sizeof(head));
+    const uint64_t layer1[4] = {kBlock, stride, 100, 777};  // base, stride, payload, source_offset; layer 0 absent
+    std::memcpy(file.data() + 24 + 32, layer1, sizeof(layer1));
+    for (size_t i = kBlock; i < file.size(); ++i) file[i] = (uint8_t)(i * 31 + i / kBlock);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write((const char *)file.data(), (std::streamsize)file.size());
+    return file;
+  };
+
+  const auto file = write_pack("ZMXPACK1", zeromoe::ExpertPackFile::kDown, 2 * kBlock);
+  zeromoe::ExpertPackFile pack;
+  assert(pack.open(path, zeromoe::ExpertPackFile::kDown, false).empty());
+  assert(pack.is_open() && pack.n_experts() == 2);
+  assert(pack.layer(0) == nullptr && pack.layer(2) == nullptr && pack.layer(-1) == nullptr);
+  const auto *layer = pack.layer(1);
+  assert(layer && layer->payload == 100 && layer->source_offset == 777);
+  assert(pack.offset(*layer, 1) == 3 * kBlock);
+
+  void *buffer = nullptr;
+  assert(posix_memalign(&buffer, kBlock, 2 * kBlock) == 0);
+  const ssize_t got = direct_io::pread_direct_aware(pack.fd(), true, kBlock, buffer, 2 * kBlock, pack.offset(*layer, 1));
+  assert(got == (ssize_t)(2 * kBlock));
+  assert(std::memcmp(buffer, file.data() + 3 * kBlock, 2 * kBlock) == 0);
+  std::free(buffer);
+
+  assert(!pack.open(path, zeromoe::ExpertPackFile::kGateUp, false).empty() && !pack.is_open());
+  write_pack("ZMXPACK1", zeromoe::ExpertPackFile::kDown, kBlock + 1);
+  assert(!pack.open(path, zeromoe::ExpertPackFile::kDown, false).empty());
+  write_pack("NOTAPACK", zeromoe::ExpertPackFile::kDown, 2 * kBlock);
+  assert(!pack.open(path, zeromoe::ExpertPackFile::kDown, false).empty());
+  std::remove(path.c_str());
+  assert(!pack.open(path, zeromoe::ExpertPackFile::kDown, false).empty());
+  std::cout << " OK\n";
+}
+
 void test_direct_io_aligned_window_logic() {
   std::cout << "[TEST] direct_io::compute_aligned_window arithmetic..."
             << std::flush;
@@ -3001,6 +3049,7 @@ int main(int argc, char **argv) {
       {"bf16_roundtrip", test_bf16_roundtrip_logic},
       {"expert_vram_index", test_expert_vram_index_logic},
       {"direct_io_aligned_window", test_direct_io_aligned_window_logic},
+      {"expert_pack_file", test_expert_pack_file},
       {"cpu_matmul_f32", test_cpu_matmul_f32},
       {"cpu_matmul_f32_large", test_cpu_matmul_f32_large},
       {"cpu_dot_f32", test_cpu_dot_f32},

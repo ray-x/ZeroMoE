@@ -1413,6 +1413,11 @@ struct EngineConfig {
   // (see bench/dsv41_pack_cold_mirror.py); every other expert reads from the
   // primary alone. Empty = the mirror is a complete copy.
   std::string mirror_coverage_file;
+  // Expert pack files (tools/build_expert_pack.py, memory/expert_pack.hpp): every expert's gate+up and down bytes,
+  // each record 4 KiB-aligned, so a direct read lands straight in the RAM slab. Both or neither; put them on two
+  // drives to split each expert read. Layers they hold override the GGUF and the mirror for expert reads.
+  std::string expert_pack_gate_up;
+  std::string expert_pack_down;
 
   // How many host-cache re-hits before triggering an async H2D promotion
   // into the GPU expert cache. Lower values promote earlier (lower latency),
@@ -2215,13 +2220,9 @@ int deepseek_miss_upload_device = -1;  // DeepSeek decode: preferred CUDA device
 int deepseek_pin_device = -1;  // DeepSeek startup pins fill this CUDA device's slots first (-1: no preference)
 int deepseek_prefill_expert_rounds = 0;  // DeepSeek prefill: extra GPU rounds per layer for experts without a VRAM slot (0: CPU lane)
 int deepseek_cpu_lane_threads = 0;  // decode CPU lane threads; 0 = physical cores - 1
-bool deepseek_cpu_lane_pin = false;  // temporary A/B: one decode lane thread per physical core
-bool deepseek_decode_lane_reads = false;
-bool deepseek_decode_gpu_merge = false;
 int deepseek_prefill_read_ahead = 0;  // DeepSeek prefill: read next-layer experts the router pilot names this often (0: off)
 // DeepSeek prefill rounds also on the second GPU: staging slots there, loaded over its own PCIe link (0: off).
 int deepseek_prefill_helper_slots = 0;
-std::string deepseek_route_trace_file;  // diagnostic: ordered routed-expert ids for offline cache-policy replay
 int deepseek_trace_layer = -1;
 int deepseek_trace_pos = -1;
 
@@ -2471,13 +2472,9 @@ inline bool EngineConfig::load(const std::string &path) {
   deepseek_v41_strategy_test_isolation = doc.root.get_bool(
       "deepseek_v41_strategy_test_isolation", deepseek_v41_strategy_test_isolation);
   engram_model_path = doc.root.get_str("engram_model_path");
-  deepseek_route_trace_file = doc.root.get_str("deepseek_route_trace_file");
   deepseek_pin_device = (int)doc.root.get_int("deepseek_pin_device", -1);
   deepseek_prefill_expert_rounds = (int)std::clamp<long long>(doc.root.get_int("deepseek_prefill_expert_rounds", 0), 0, 16);
   deepseek_cpu_lane_threads = (int)std::clamp<long long>(doc.root.get_int("deepseek_cpu_lane_threads", 0), 0, 64);
-  deepseek_cpu_lane_pin = doc.root.get_bool("deepseek_cpu_lane_pin", false);
-  deepseek_decode_lane_reads = doc.root.get_bool("deepseek_decode_lane_reads", false);
-  deepseek_decode_gpu_merge = doc.root.get_bool("deepseek_decode_gpu_merge", false);
   deepseek_prefill_read_ahead = (int)std::max<long long>(doc.root.get_int("deepseek_prefill_read_ahead", 0), 0);
   deepseek_prefill_helper_slots = (int)std::clamp<long long>(doc.root.get_int("deepseek_prefill_helper_slots", 0), 0, 256);
   deepseek_miss_upload_device = (int)doc.root.get_int("deepseek_miss_upload_device", -1);
@@ -2916,6 +2913,8 @@ inline bool EngineConfig::load(const std::string &path) {
   full_moe_host_headroom_gb_explicit = doc.root.has("full_moe_host_headroom_gb");
   mirror_model_path = doc.root.get_str("mirror_model_path", mirror_model_path);
   mirror_coverage_file = doc.root.get_str("mirror_coverage_file", mirror_coverage_file);
+  expert_pack_gate_up = doc.root.get_str("expert_pack_gate_up", expert_pack_gate_up);
+  expert_pack_down = doc.root.get_str("expert_pack_down", expert_pack_down);
   ram_pinned_budget_gb = doc.root.get_double("ram_pinned_budget_gb", ram_pinned_budget_gb);
   ram_pinned_budget_gb_explicit = doc.root.has("ram_pinned_budget_gb");
   ram_pin_eager_preregister =
@@ -3327,8 +3326,6 @@ inline void EngineConfig::print() const {
   LOG_STREAM_INFO() << "[CONFIG] Model: " << model_path << "\n";
   if (!dense_model_path.empty() && dense_model_path != model_path)
     LOG_STREAM_INFO() << "[CONFIG] Dense model: " << dense_model_path << "\n";
-  if (!deepseek_route_trace_file.empty())
-    LOG_STREAM_INFO() << "[CONFIG] Route trace file: " << deepseek_route_trace_file << "\n";
   if (!engram_model_path.empty())
     LOG_STREAM_INFO() << "[CONFIG] Engram sidecar: " << engram_model_path << "\n";
   if (!dspark_model_path.empty())

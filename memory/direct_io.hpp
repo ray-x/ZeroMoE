@@ -127,6 +127,11 @@ inline ssize_t pread_direct_aware(int fd, bool is_direct, uint64_t alignment,
     if (!is_direct || len == 0) {
         return pread(fd, dst, len, (off_t)offset);
     }
+    // Offset, length and destination all aligned (expert pack files): read straight into place, no staging copy.
+    if (alignment && offset % alignment == 0 && len % alignment == 0 &&
+        reinterpret_cast<uintptr_t>(dst) % alignment == 0) {
+        return pread(fd, dst, len, (off_t)offset);
+    }
 
     AlignedWindow win = compute_aligned_window(offset, len, alignment);
 

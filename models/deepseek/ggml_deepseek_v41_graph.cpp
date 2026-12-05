@@ -130,13 +130,14 @@ const V41CpuTopology &v41_cpu_topology() {
   return topo;
 }
 
-// deepseek_cpu_lane_pin: give each decode lane thread its own physical core, leaving the first core to the main
-// thread. Without it two lane threads often run on SMT siblings. threads = 0 restores the full mask.
+// Single-token decode: give each lane thread its own physical core, leaving the first core to the main thread.
+// Without it two lane threads often run on SMT siblings. threads = 0, or no core left over, restores the full mask.
 void v41_pin_lane_team(int threads) {
   static thread_local int pinned = 0;
-  if (threads == pinned) return;
   const V41CpuTopology &topo = v41_cpu_topology();
   if (topo.cores.size() < 2) return;
+  if (threads >= (int)topo.cores.size()) threads = 0;
+  if (threads == pinned) return;
   const int team = std::max(threads, pinned);
 #pragma omp parallel num_threads(team)
   {
@@ -165,6 +166,10 @@ namespace {
 struct V41DecodeLaneStats {
   uint64_t layers = 0, misses = 0, cpu_experts = 0, cpu_jobs = 0;
   double worker_ms = 0.0, merge_wait_ms = 0.0;
+  // Jobs that first read SSD-only experts: how many, their experts, the time spent reading, their whole job time
+  // (worker_ms includes the reads), and the DDR misses of those layers, which all go to the GPU.
+  uint64_t read_jobs = 0, read_experts = 0, read_layer_ddr_misses = 0;
+  double read_ms = 0.0, read_job_ms = 0.0;
 } g_v41_decode_lane_stats;
 
 struct V41PrefillSite {
@@ -884,7 +889,7 @@ struct V41CacheMoeSite {
   float *payload_host = nullptr;
   size_t payload_floats = 0;
   struct PayloadOp { zeromoe::graph::CudaDeviceOpContext op; V41CacheMoeSite *site = nullptr; ggml_tensor *marker = nullptr; };
-  // Decode GPU merge (deepseek_decode_gpu_merge): the CPU lane writes its sum into mapped pinned memory and sets
+  // Decode GPU merge (single-token decode): the CPU lane writes its sum into mapped pinned memory and sets
   // lane_flag_host[0]; a kernel in the GPU split waits for it and adds the sum, so no CPU split ends the layer.
   // lane_flag_host[1] is set by that kernel if it gave up waiting.
   float *lane_out_host = nullptr;
@@ -904,6 +909,8 @@ struct V41CacheMoeSite {
   float *cpu_output_data = nullptr;
   size_t cpu_output_elements = 0;
   double cpu_job_ms = 0.0;
+  double cpu_read_ms = 0.0;  // SSD reads at the start of the lane job (part of cpu_job_ms)
+  size_t cpu_read_experts = 0;
   size_t cpu_ggml_grouped_experts = 0;
   size_t cpu_quant_grouped_experts = 0;
   size_t cpu_scalar_experts = 0;
@@ -949,6 +956,19 @@ struct V41CacheMoeSite {
 void v41_lane_signal(unsigned *flag, unsigned value) {
   std::atomic_ref<unsigned>(*flag).store(value, std::memory_order_release);
 }
+// Adds one finished decode lane job to the DSV41-DECODE-LANE totals.
+void v41_count_lane_job(const V41CacheMoeSite &site) {
+  auto &st = g_v41_decode_lane_stats;
+  ++st.cpu_jobs;
+  st.cpu_experts += site.cpu_experts.size();
+  st.worker_ms += site.cpu_job_ms;
+  if (site.cpu_read_experts) {
+    ++st.read_jobs;
+    st.read_experts += site.cpu_read_experts;
+    st.read_ms += site.cpu_read_ms;
+    st.read_job_ms += site.cpu_job_ms;
+  }
+}
 // Prefill and decode graphs own separate site lists: the decode graph is shut
 // down and rebuilt around each prefill, and must not free the sites of a
 // prefill graph that was prepared before it.
@@ -970,9 +990,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   if (site.cpu_job.valid()) {
     site.cpu_job.get();
     if (site.lane_flag_host) {  // GPU merge: no merge node to count the job
-      ++g_v41_decode_lane_stats.cpu_jobs;
-      g_v41_decode_lane_stats.cpu_experts += site.cpu_experts.size();
-      g_v41_decode_lane_stats.worker_ms += site.cpu_job_ms;
+      v41_count_lane_job(site);
     }
   }
   if (site.lane_flag_host) {
@@ -1032,8 +1050,6 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       throw std::runtime_error("Unexpected integrated router in DeepSeek cache graph");
   }
   const int trace_pos = site.decode_pos ? *site.decode_pos : 0;
-  if (dsv41_trace::route_trace_on())
-    dsv41_trace::route_trace_write(g.decode_mode, site.layer, trace_pos, g.S, c.topk, scratch->tok_topk_ids.data());
   if (dsv41_trace::enabled(site.layer, trace_pos)) {
     const size_t count = (size_t)g.S * c.topk;
     std::vector<float> ids(count);
@@ -1195,7 +1211,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   // only the DDR-resident misses and starts their uploads without waiting for the SSD.
   std::vector<uint8_t> lane_read((size_t)c.n_experts, 0);
   std::vector<int> lane_read_ids;
-  if (g.decode_mode && site.cpu_cold_graph && e.dsv41_decode_lane_reads &&
+  if (g.decode_mode && g.S == 1 && site.cpu_cold_graph &&
       static_cast<zeromoe::deepseek_graph::DecodeMissStrategy>(
           e.dsv41_decode_moe_miss_strategy.load(std::memory_order_relaxed)) ==
           zeromoe::deepseek_graph::DecodeMissStrategy::Split) {
@@ -1205,14 +1221,6 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       else { lane_read[(size_t)id] = 1; lane_read_ids.push_back(id); }
     }
     load_ids.swap(ddr);
-  }
-  if (!load_ids.empty() && dsv41_trace::route_trace_on() && g.decode_mode) {
-    const int note_pos = site.decode_pos ? *site.decode_pos : 0;
-    dsv41_trace::route_trace_note(3, site.layer, note_pos, load_ids.data(), (int)load_ids.size());
-    std::vector<int> ssd;
-    for (int id : load_ids)
-      if (!ram->is_ram_resident(site.layer, id)) ssd.push_back(id);
-    dsv41_trace::route_trace_note(2, site.layer, note_pos, ssd.data(), (int)ssd.size());
   }
   if (!load_ids.empty()) {
     std::vector<MoEExpertBlock *> loaded(load_ids.size(), nullptr);
@@ -1349,6 +1357,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
           cpu_miss = lane_read[(size_t)expert] != 0 ||
               (lane_read_ids.empty() && zeromoe::deepseek_graph::decode_miss_uses_cpu(
                   strategy, decode_ddr_miss_ordinal++));
+          if (!cpu_miss && !lane_read_ids.empty()) ++g_v41_decode_lane_stats.read_layer_ddr_misses;
         }
         if (cpu_miss && lane_read[(size_t)expert]) {
           ++misses;
@@ -1831,6 +1840,8 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
         ~RaiseOnExit() { if (flag) v41_lane_signal(flag, 1); }
       } raise_on_exit{lane_flag};
       const auto cpu_begin = std::chrono::steady_clock::now();
+      site.cpu_read_ms = 0.0;
+      site.cpu_read_experts = 0;
       // Decode misses are bandwidth-bound single-token dots. SMT siblings
       // only add contention, so use at most one OpenMP thread per physical
       // core, and by default leave one core to the main thread. The worker
@@ -1840,7 +1851,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
           : std::max(1, (int)std::thread::hardware_concurrency() / 2 - 1);
       omp_set_num_threads(cpu_prefill ? V41CpuLaneWorker::instance().default_threads()
                                       : decode_threads);
-      v41_pin_lane_team(!cpu_prefill && e.dsv41_cpu_lane_pin ? decode_threads : 0);
+      v41_pin_lane_team(!cpu_prefill && token_count == 1 ? decode_threads : 0);
       std::vector<int> worker_expert_ids;
       std::vector<MoEExpertBlock *> blocks;
       if (cpu_prefill) {
@@ -1878,7 +1889,9 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
                     layer, cpu_expert_ids.size(), worker_expert_ids.size());
         }
       } else {
+        site.cpu_read_experts = lane_read_ids.size();
         if (!lane_read_ids.empty()) {
+          const auto read_begin = std::chrono::steady_clock::now();
           // SSD-only misses: load them all at once (each load reads its three tensors in parallel too); the guard
           // releases the pins get_expert takes.
           std::vector<std::future<MoEExpertBlock *>> reads;
@@ -1889,6 +1902,8 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
           cpu_spill_pins.blocks[(size_t)lane_read_ids[0]] = ram->get_expert(e, layer, lane_read_ids[0], true);
           for (size_t i = 1; i < lane_read_ids.size(); ++i)
             cpu_spill_pins.blocks[(size_t)lane_read_ids[i]] = reads[i - 1].get();
+          site.cpu_read_ms = std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - read_begin).count();
         }
         worker_expert_ids = std::move(cpu_expert_ids);
         blocks.assign(worker_expert_ids.size(), nullptr);
@@ -2262,9 +2277,7 @@ void v41_cache_cpu_merge_node(ggml_tensor *dst, int ith, int, void *ud) {
     wait_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - wait_begin).count();
   if (!site.cpu_cold_prefill) {
-    ++g_v41_decode_lane_stats.cpu_jobs;
-    g_v41_decode_lane_stats.cpu_experts += site.cpu_experts.size();
-    g_v41_decode_lane_stats.worker_ms += site.cpu_job_ms;
+    v41_count_lane_job(site);
     g_v41_decode_lane_stats.merge_wait_ms += wait_ms;
   }
   Logger::instance().log(site.cpu_cold_prefill ? LogLevel::INFO : LogLevel::DEBUG,
@@ -2915,7 +2928,7 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
     if (helper_sum && !add_remote(helper_sum, ptr->helper)) return nullptr;
   }
   if (!ptr->cpu_cold_graph) return combined;
-  if (g.decode_mode && g.engine->dsv41_decode_gpu_merge) {
+  if (g.decode_mode && g.S == 1) {  // single-token decode: the GPU adds the lane's result
     const size_t n = (size_t)g.D * g.S;
     if (!ptr->lane_out_host) {
       if (cudaHostAlloc(reinterpret_cast<void **>(&ptr->lane_out_host), n * sizeof(float),
@@ -3262,6 +3275,12 @@ void v41_decode_lane_stats_log_and_reset(uint64_t tokens) {
              (unsigned long long)s.cpu_experts, (unsigned long long)s.cpu_jobs, s.worker_ms, s.merge_wait_ms,
              s.misses / n, s.cpu_experts / n, s.merge_wait_ms / n,
              s.cpu_experts ? s.worker_ms / (double)s.cpu_experts : 0.0);
+    LOG_INFO("[DSV41-DECODE-LANE-READS] read_jobs=%llu read_experts=%llu read_ms=%.1f read_job_ms=%.1f "
+             "ddr_misses_to_gpu=%llu (per token: reading jobs %.2f, SSD experts %.2f, reading %.2f ms, rest of lane "
+             "%.2f ms)\n",
+             (unsigned long long)s.read_jobs, (unsigned long long)s.read_experts, s.read_ms, s.read_job_ms,
+             (unsigned long long)s.read_layer_ddr_misses, s.read_jobs / n, s.read_experts / n, s.read_ms / n,
+             (s.worker_ms - s.read_ms) / n);
   }
   s = V41DecodeLaneStats{};
 }
