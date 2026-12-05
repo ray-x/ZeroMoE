@@ -745,6 +745,10 @@ bool qwen4exp_full_graph_prepare(StreamingEngine &engine, int S, int pos_base,
                                          g.get());
   }
 
+  // Weights are resident now: refuse a batch that cannot fit before paying for it.
+  if (!prefill_batch_fits(*g))
+    return false;
+
   // The model graph starts from the already expanded HC embedding.  PLE's
   // hash gather is prepared once here, outside the measured prefill window;
   // learned PLE projections and its causal convolution remain graph nodes.

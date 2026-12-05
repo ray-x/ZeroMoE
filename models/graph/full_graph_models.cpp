@@ -176,15 +176,23 @@ class Qwen4ExpGraphModel final : public FullGraphModelBase<Qwen4ExpGraphModel> {
                           "blk." + std::to_string(layer) + "." + stem, shape);
     };
 
+    // pairs of projections come merged ([a | b] rows) or separate
+    const auto present = [&](int layer, const char *stem) {
+      return engine.model_file.tensors.count("blk." + std::to_string(layer) + "." + stem) != 0;
+    };
+    const auto hc_pair = [&](int layer, const std::string &prefix) {
+      if (present(layer, (prefix + "_down_inject.weight").c_str()))
+        return has(layer, (prefix + "_down_inject.weight").c_str(), {hc_dim, hc_lr + HC});
+      return has(layer, (prefix + "_down.weight").c_str(), {hc_dim, hc_lr}) &&
+             has(layer, (prefix + "_inject.weight").c_str(), {hc_dim, HC});
+    };
     for (int layer = 0; layer < c.n_layers; ++layer) {
       if (!has(layer, "hc_attn_norm.weight", {hc_dim}) ||
-          !has(layer, "hc_attn_down.weight", {hc_dim, hc_lr}) ||
+          !hc_pair(layer, "hc_attn") ||
           !has(layer, "hc_attn_up.weight", {hc_lr, hc_dim}) ||
-          !has(layer, "hc_attn_inject.weight", {hc_dim, HC}) ||
           !has(layer, "hc_ffn_norm.weight", {hc_dim}) ||
-          !has(layer, "hc_ffn_down.weight", {hc_dim, hc_lr}) ||
+          !hc_pair(layer, "hc_ffn") ||
           !has(layer, "hc_ffn_up.weight", {hc_lr, hc_dim}) ||
-          !has(layer, "hc_ffn_inject.weight", {hc_dim, HC}) ||
           !has(layer, "ffn_gate_inp.weight", {D, E}) ||
           !has(layer, "ffn_gate_exps.weight", {D, F, E}) ||
           !has(layer, "ffn_up_exps.weight", {D, F, E}) ||
@@ -196,13 +204,18 @@ class Qwen4ExpGraphModel final : public FullGraphModelBase<Qwen4ExpGraphModel> {
         return false;
 
       if (qwen4exp_is_gdn_layer(c, layer)) {
-        if (!has(layer, "attn_qkv.weight", {D, conv}) ||
-            !has(layer, "attn_gate.weight",
-                 {D, static_cast<uint64_t>(c.ssm_inner_size)}) ||
-            !has(layer, "ssm_alpha.weight",
-                 {D, static_cast<uint64_t>(c.ssm_time_step_rank)}) ||
-            !has(layer, "ssm_beta.weight",
-                 {D, static_cast<uint64_t>(c.ssm_time_step_rank)}) ||
+        const uint64_t inner = static_cast<uint64_t>(c.ssm_inner_size);
+        const uint64_t rank = static_cast<uint64_t>(c.ssm_time_step_rank);
+        const bool projections =
+            (present(layer, "attn_qkv_gate.weight")
+                 ? has(layer, "attn_qkv_gate.weight", {D, conv + inner})
+                 : has(layer, "attn_qkv.weight", {D, conv}) &&
+                       has(layer, "attn_gate.weight", {D, inner})) &&
+            (present(layer, "ssm_beta_alpha.weight")
+                 ? has(layer, "ssm_beta_alpha.weight", {D, 2 * rank})
+                 : has(layer, "ssm_alpha.weight", {D, rank}) &&
+                       has(layer, "ssm_beta.weight", {D, rank}));
+        if (!projections ||
             !has(layer, "ssm_dt.bias",
                  {static_cast<uint64_t>(c.ssm_time_step_rank)}) ||
             !has(layer, "ssm_a",

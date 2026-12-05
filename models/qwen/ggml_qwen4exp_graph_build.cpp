@@ -344,6 +344,58 @@ static bool build_decode_timing_marker(FullGraph &g, ggml_tensor *src,
   return true;
 }
 
+// Size check against the prefill batch: the scheduler workspace is reserved in one
+// piece and scales with the prompt. With the GDN snapshots expanded in layer
+// order, measured no-probe reserves are 0.55 / 0.73 / 1.02 GiB at S=64 / 512 /
+// 1088. Refuse an oversized batch and suggest the size that fits. Called before
+// anything is built for the batch (embedding rows, mask and nodes grow with it)
+// and again before the reserve.
+bool prefill_batch_fits(const FullGraph &g) {
+  if (g.decode_mode || g.S <= 1)
+    return true;
+  size_t free_b = 0, total_b = 0;
+  int prev_device = -1;
+  cudaGetDevice(&prev_device);
+  cudaSetDevice(g.device);
+  const cudaError_t err = cudaMemGetInfo(&free_b, &total_b);
+  if (prev_device >= 0)
+    cudaSetDevice(prev_device);
+  if (err != cudaSuccess)
+    return true; // the reserve check reports the failure
+  // The decode graph is built right after prefill; its workspace is ~0.12 GiB, and the allocator admission floor
+  // is 1 GiB, so that much stays out of what the prefill batch may use. (6 GiB here refused even a 16-token
+  // batch on configs that keep many expert layers resident.)
+  // The graph's recurrent snapshots are now copied beside each GDN layer,
+  // so the old per-token estimate substantially overstated its buffer.
+  // This padded estimate gates the allocation; the scheduler's no-allocation
+  // sizing API is not safe to call before reserve on this GGML revision.
+  const bool oo = g_qwen4exp_prefill_op_offload;
+  const double fixed = prefill_fixed_bytes(oo), per_token = prefill_per_token_bytes(oo);
+  constexpr double kGiB = 1024.0 * 1024.0 * 1024.0, kMiB = 1024.0 * 1024.0;
+  const double need = static_cast<double>(estimate_prefill_workspace_bytes(g.S, oo));
+  const double host_avail = std::max(0.0, (double)MemoryGuard::read_available_mb() * kMiB);
+  const double host_need = 20.0 * kGiB + 1.2 * kMiB * g.S;
+  int fit = g.S;
+  if (need > (double)free_b)
+    fit = (int)std::max(0.0, ((double)free_b / 1.05 - fixed) / per_token);
+  if (host_avail > 0 && host_avail < host_need)
+    fit = 0;
+  if (fit < g.S) {
+    fit = (int)(fit * 0.9) / 8 * 8; // headroom: later batches see slightly less free memory than this one
+    g_qwen4exp_suggested_batch = fit >= 8 ? fit : 0;
+    LOG_ERROR("[GGML-QWEN-FULL] refusing graph allocator reserve before any allocation: a batch of %d tokens "
+              "needs ~%.2f GiB of device workspace and %.1f GiB of host memory; %.2f GiB VRAM free, %.1f GiB "
+              "host available%s\n",
+              g.S, need / kGiB, host_need / kGiB, (double)free_b / kGiB, host_avail / kGiB,
+              g_qwen4exp_suggested_batch > 0
+                  ? ("; a batch of " + std::to_string(g_qwen4exp_suggested_batch) + " tokens fits").c_str()
+                  : "");
+    return false;
+  }
+  g_qwen4exp_suggested_batch = 0;
+  return true;
+}
+
 bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
   g_qwen4exp_build_graph_retry_smaller_expert_layers = false;
   // Decode token-boundary markers are diagnostic-only and opt-in.
@@ -496,8 +548,7 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
     }
   }
   if (g.decode_mode) {
-    for (size_t k = 0; k < static_cast<size_t>(g.kv_capacity) * g.S; ++k)
-      mask[k] = ggml_fp32_to_fp16(0.0f);
+    std::fill_n(mask, static_cast<size_t>(g.kv_capacity) * g.S, ggml_fp32_to_fp16(0.0f));
     auto *indices = static_cast<int32_t *>(g.decode_indices->data);
     // k_cache/v_cache are [hd, kv_capacity * Hkv]; the later
     // ggml_reshape_4d(..., hd, kv_capacity, Hkv, 1) makes kv_capacity the
@@ -510,12 +561,16 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
       for (int h = 0; h < g.Hkv; ++h)
         indices[t * g.Hkv + h] = h * g.kv_capacity + t;
   } else {
-    const int kv_len = g.pos_base + g.S;
+    // S rows of kv_pad entries, tens of millions late in a long prompt: fill each
+    // row's two runs instead of converting element by element
     const int kv_pad = static_cast<int>(g.attn_kv_pad);
-    for (int q = 0; q < g.S; ++q)
-      for (int k = 0; k < kv_pad; ++k)
-        mask[static_cast<size_t>(q) * kv_pad + k] =
-            ggml_fp32_to_fp16(k <= g.pos_base + q ? 0.0f : -INFINITY);
+    const ggml_fp16_t keep = ggml_fp32_to_fp16(0.0f), drop = ggml_fp32_to_fp16(-INFINITY);
+    for (int q = 0; q < g.S; ++q) {
+      ggml_fp16_t *row = mask + static_cast<size_t>(q) * kv_pad;
+      const int visible = std::clamp(g.pos_base + q + 1, 0, kv_pad);
+      std::fill_n(row, visible, keep);
+      std::fill_n(row + visible, kv_pad - visible, drop);
+    }
   }
 
   ggml_tensor *res = g.input;
@@ -727,26 +782,34 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
     // hc_ffn_* weights -- must stay in scope across the
     // phase2_suffix_skip_attn guard.
     ggml_tensor *hn = nullptr, *hdn = nullptr, *hup = nullptr, *hinj = nullptr;
+  // either form of each projection pair, as llama.cpp loads it: merged [a | b]
+  // (one matmul) when the file has it, else the two separate weights
+  auto has = [&](const char *stem) {
+    return g.engine->model_file.tensors.count(p + stem) != 0;
+  };
+  const bool hc_attn_merged = has("hc_attn_down_inject.weight");
   hn = resident_tensor(g, g.ctx, p + "hc_attn_norm.weight");
-  hdn = resident_tensor(g, g.ctx, p + "hc_attn_down.weight");
+  hdn = resident_tensor(g, g.ctx, p + (hc_attn_merged ? "hc_attn_down_inject.weight" : "hc_attn_down.weight"));
   hup = resident_tensor(g, g.ctx, p + "hc_attn_up.weight");
-  hinj = resident_tensor(g, g.ctx, p + "hc_attn_inject.weight");
-  if (!hn || !hdn || !hup || !hinj)
+  hinj = hc_attn_merged ? nullptr : resident_tensor(g, g.ctx, p + "hc_attn_inject.weight");
+  if (!hn || !hdn || !hup || (!hc_attn_merged && !hinj))
     return false;
   ggml_tensor *attn_in =
       hc_mix(g, g.ctx, res, hn, hdn, hup, hinj, &inject);
   ggml_tensor *attn_out = nullptr;
   if (qwen4exp_is_gdn_layer(c, l)) {
-    ggml_tensor *qkv = resident_tensor(g, g.ctx, p + "attn_qkv.weight");
-    ggml_tensor *zg = resident_tensor(g, g.ctx, p + "attn_gate.weight");
-    ggml_tensor *al = resident_tensor(g, g.ctx, p + "ssm_alpha.weight");
-    ggml_tensor *be = resident_tensor(g, g.ctx, p + "ssm_beta.weight");
+    const bool qkvz_merged = has("attn_qkv_gate.weight");
+    const bool ba_merged = has("ssm_beta_alpha.weight");
+    ggml_tensor *qkv = resident_tensor(g, g.ctx, p + (qkvz_merged ? "attn_qkv_gate.weight" : "attn_qkv.weight"));
+    ggml_tensor *zg = qkvz_merged ? nullptr : resident_tensor(g, g.ctx, p + "attn_gate.weight");
+    ggml_tensor *al = ba_merged ? nullptr : resident_tensor(g, g.ctx, p + "ssm_alpha.weight");
+    ggml_tensor *be = resident_tensor(g, g.ctx, p + (ba_merged ? "ssm_beta_alpha.weight" : "ssm_beta.weight"));
     ggml_tensor *dt = resident_tensor(g, g.ctx, p + "ssm_dt.bias");
     ggml_tensor *aa = resident_tensor(g, g.ctx, p + "ssm_a");
     ggml_tensor *cv = resident_tensor(g, g.ctx, p + "ssm_conv1d.weight");
     ggml_tensor *nm = resident_tensor(g, g.ctx, p + "ssm_norm.weight");
     ggml_tensor *oo = resident_tensor(g, g.ctx, p + "ssm_out.weight");
-    if (!qkv || !zg || !al || !be || !dt || !aa || !cv || !nm || !oo)
+    if (!qkv || (!qkvz_merged && !zg) || (!ba_merged && !al) || !be || !dt || !aa || !cv || !nm || !oo)
       return false;
     const int hist = g.d_conv - 1;
     ggml_tensor *hi = nullptr;
@@ -862,11 +925,12 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
 
     const auto t_moe_start = std::chrono::steady_clock::now();
     inject = nullptr;
+    const bool hc_ffn_merged = has("hc_ffn_down_inject.weight");
     hn = resident_tensor(g, g.ctx, p + "hc_ffn_norm.weight");
-    hdn = resident_tensor(g, g.ctx, p + "hc_ffn_down.weight");
+    hdn = resident_tensor(g, g.ctx, p + (hc_ffn_merged ? "hc_ffn_down_inject.weight" : "hc_ffn_down.weight"));
     hup = resident_tensor(g, g.ctx, p + "hc_ffn_up.weight");
-    hinj = resident_tensor(g, g.ctx, p + "hc_ffn_inject.weight");
-    if (!hn || !hdn || !hup || !hinj)
+    hinj = hc_ffn_merged ? nullptr : resident_tensor(g, g.ctx, p + "hc_ffn_inject.weight");
+    if (!hn || !hdn || !hup || (!hc_ffn_merged && !hinj))
       return false;
     ggml_tensor *ffn_in =
         hc_mix(g, g.ctx, res, hn, hdn, hup, hinj, &inject);
@@ -1330,47 +1394,8 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
     size_t kMinGraphAllocHeadroomBytes =
         floor_mib > 0 ? static_cast<size_t>(floor_mib) * 1024ull * 1024ull
                       : 1ull * 1024ull * 1024ull * 1024ull;
-    // Size check against the batch: scheduler workspace is reserved in one
-    // piece and scales with the prompt. With the GDN snapshots expanded in
-    // layer order, measured no-probe reserves are 0.55 / 0.73 / 1.02 GiB at
-    // S=64 / 512 / 1088. The padded estimate below refuses an oversized batch
-    // before cudaMalloc and suggests a smaller retry.
-    if (!g.decode_mode && g.S > 1 && err == cudaSuccess) {
-      constexpr double kGiB = 1024.0 * 1024.0 * 1024.0, kMiB = 1024.0 * 1024.0;
-      // The decode graph is built right after prefill; its workspace is ~0.12 GiB, and the allocator admission floor
-      // above is 1 GiB, so that much stays out of what the prefill batch may use. (6 GiB here refused even a 16-token
-      // batch on configs that keep many expert layers resident.)
-      // The graph's recurrent snapshots are now copied beside each GDN layer,
-      // so the old per-token estimate substantially overstated its buffer.
-      // This padded estimate gates the allocation; the scheduler's no-allocation
-      // sizing API is not safe to call before reserve on this GGML revision.
-      const bool oo = g_qwen4exp_prefill_op_offload;
-      const double fixed = prefill_fixed_bytes(oo),
-                   per_token = prefill_per_token_bytes(oo);
-      const double need =
-          static_cast<double>(estimate_prefill_workspace_bytes(g.S, oo));
-      const double host_avail =
-          std::max(0.0, (double)MemoryGuard::read_available_mb() * kMiB);
-      const double host_need = 20.0 * kGiB + 1.2 * kMiB * g.S;
-      int fit = g.S;
-      if (need > (double)free_b)
-        fit = (int)std::max(0.0, ((double)free_b / 1.05 - fixed) / per_token);
-      if (host_avail > 0 && host_avail < host_need)
-        fit = 0;
-      if (fit < g.S) {
-        fit = (int)(fit * 0.9) / 8 * 8; // headroom: later batches see slightly less free memory than this one
-        g_qwen4exp_suggested_batch = fit >= 8 ? fit : 0;
-        LOG_ERROR("[GGML-QWEN-FULL] refusing graph allocator reserve before any allocation: a batch of %d tokens "
-                  "needs ~%.2f GiB of device workspace and %.1f GiB of host memory; %.2f GiB VRAM free, %.1f GiB "
-                  "host available%s\n",
-                  g.S, need / kGiB, host_need / kGiB, (double)free_b / kGiB, host_avail / kGiB,
-                  g_qwen4exp_suggested_batch > 0
-                      ? ("; a batch of " + std::to_string(g_qwen4exp_suggested_batch) + " tokens fits").c_str()
-                      : "");
-        return false;
-      }
-      g_qwen4exp_suggested_batch = 0;
-    }
+    if (!prefill_batch_fits(g))
+      return false;
     if (err != cudaSuccess || free_b < kMinGraphAllocHeadroomBytes) {
       LOG_ERROR(
           "[GGML-QWEN-FULL] refusing graph allocator reserve: device %d "

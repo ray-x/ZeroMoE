@@ -1,0 +1,19 @@
+# Qwen4-35B-A3B (arch qwen4exp, UD-IQ4_NL), one 24 GB card: every expert layer on the GPU.
+# Under bring-up: first-token logits checked against llama.cpp, per-layer and route parity not yet.
+# The graph runs dense full attention (no sparse-attention indexer); the model matches that only
+# within the indexer's top_k (2048 tokens), and decode slows as the context grows past it.
+model_path = "/data/models/Qwen4-35B-A3B/Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf"
+
+context_size = 512
+max_new_tokens = 40
+temperature = 0.0
+log_level = "INFO"
+
+graph_device_expert_layers = 40
+graph_device_expert_trailing = false
+# Keep the recurrent state on the GPU between prefill chunks and into decode.
+qwen4exp_prefill_state_handoff = true
+
+[[gpus]]
+device_id = 0
+role = "dense+moe"

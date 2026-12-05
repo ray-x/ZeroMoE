@@ -16,6 +16,15 @@ struct HcShape {
   float eps;
 };
 
+// Rows [first, first + n) of a [n_out, S] projection, contiguous. llama.cpp keeps
+// pairs of projections that read the same input as one [a | b] weight: one matmul,
+// then the two row blocks of its output.
+inline ggml_tensor *output_rows(ggml_context *ctx, ggml_tensor *out, int64_t first,
+                                int64_t n) {
+  ggml_tensor *view = ggml_view_2d(ctx, out, n, out->ne[1], out->nb[1], first * out->nb[0]);
+  return ggml_is_contiguous(view) ? view : ggml_cont(ctx, view);
+}
+
 inline ggml_tensor *hc_mix(const HcShape &g, ggml_context *ctx, ggml_tensor *x,
                           ggml_tensor *norm, ggml_tensor *down, ggml_tensor *up,
                           ggml_tensor *inject, ggml_tensor **inject_out) {
@@ -45,7 +54,14 @@ inline ggml_tensor *hc_mix(const HcShape &g, ggml_context *ctx, ggml_tensor *x,
   }
   xn = ggml_mul(ctx, xn, norm_dhc);
   xn = ggml_reshape_2d(ctx, xn, g.D * g.HC, g.S);
+  // merged hc_*_down_inject weight: the hc_down rows, then HC hc_inject rows
+  const bool merged = !inject && down->ne[1] == up->ne[0] + g.HC;
   ggml_tensor *lo = ggml_mul_mat(ctx, down, xn);
+  ggml_tensor *merged_inject = nullptr;
+  if (merged) {
+    merged_inject = output_rows(ctx, lo, up->ne[0], g.HC);
+    lo = output_rows(ctx, lo, 0, up->ne[0]);
+  }
   lo = ggml_silu(ctx, ggml_scale(ctx, lo, 1.0f / static_cast<float>(g.HC)));
   ggml_tensor *gate_logits = ggml_mul_mat(ctx, up, lo);
   ggml_tensor *mixed;
@@ -72,7 +88,7 @@ inline ggml_tensor *hc_mix(const HcShape &g, ggml_context *ctx, ggml_tensor *x,
   mixed = ggml_scale(ctx, mixed, 1.0f / static_cast<float>(g.HC));
   }
   if (inject_out)
-    *inject_out = inject ? ggml_mul_mat(ctx, inject, xn) : nullptr;
+    *inject_out = merged ? merged_inject : inject ? ggml_mul_mat(ctx, inject, xn) : nullptr;
   return mixed;
 }
 

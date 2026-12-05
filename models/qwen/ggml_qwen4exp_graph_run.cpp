@@ -129,8 +129,9 @@ bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
     positions[0] = pos_base;
   }
   auto *mask = static_cast<ggml_fp16_t *>(g.attn_mask->data);
-  for (int k = 0; k < g.kv_capacity; ++k)
-    mask[k] = ggml_fp32_to_fp16(k <= pos_base ? 0.0f : -INFINITY);
+  const int visible = std::clamp(pos_base + 1, 0, g.kv_capacity);
+  std::fill_n(mask, visible, ggml_fp32_to_fp16(0.0f));
+  std::fill_n(mask + visible, g.kv_capacity - visible, ggml_fp32_to_fp16(-INFINITY));
   auto *indices = static_cast<int32_t *>(g.decode_indices->data);
   // See build_graph()'s initial decode_indices fill for why this must be
   // h * kv_capacity + pos_base, not pos_base * Hkv + h.

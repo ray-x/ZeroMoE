@@ -1970,25 +1970,30 @@ if (fam == ModelFamily::Qwen4Exp) {
       // Names confirmed against llama.cpp's qwen4exp.cpp load_arch_tensors
       // + llama-arch.cpp tensor table. Low-rank HC tensors (every layer,
       // both sub-blocks) replace the fn/base/scale set DeepSeek-V4 uses.
+      // a pair of projections is one merged [a | b] weight or two weights
+      const auto push_pair = [&](const char *merged, const char *a, const char *b) {
+        if (file.tensors.count(p + merged)) {
+          dense_preload_manifest.push_back(p + merged);
+        } else {
+          dense_preload_manifest.push_back(p + a);
+          dense_preload_manifest.push_back(p + b);
+        }
+      };
       dense_preload_manifest.push_back(p + "hc_attn_norm.weight");
-      dense_preload_manifest.push_back(p + "hc_attn_down.weight");
       dense_preload_manifest.push_back(p + "hc_attn_up.weight");
-      dense_preload_manifest.push_back(p + "hc_attn_inject.weight");
+      push_pair("hc_attn_down_inject.weight", "hc_attn_down.weight", "hc_attn_inject.weight");
       dense_preload_manifest.push_back(p + "hc_ffn_norm.weight");
-      dense_preload_manifest.push_back(p + "hc_ffn_down.weight");
       dense_preload_manifest.push_back(p + "hc_ffn_up.weight");
-      dense_preload_manifest.push_back(p + "hc_ffn_inject.weight");
+      push_pair("hc_ffn_down_inject.weight", "hc_ffn_down.weight", "hc_ffn_inject.weight");
       if (qwen4exp_is_gdn_layer(c, l)) {
         // Recurrent GDN layer: fused QKV projection + z-gate projection +
         // one fused short-conv weight + per-value-head decay/beta
         // projections + gated output norm.
-        dense_preload_manifest.push_back(p + "attn_qkv.weight");
-        dense_preload_manifest.push_back(p + "attn_gate.weight");
+        push_pair("attn_qkv_gate.weight", "attn_qkv.weight", "attn_gate.weight");
         dense_preload_manifest.push_back(p + "ssm_conv1d.weight");
         dense_preload_manifest.push_back(p + "ssm_dt.bias");
         dense_preload_manifest.push_back(p + "ssm_a"); // no .weight suffix
-        dense_preload_manifest.push_back(p + "ssm_beta.weight");
-        dense_preload_manifest.push_back(p + "ssm_alpha.weight");
+        push_pair("ssm_beta_alpha.weight", "ssm_beta.weight", "ssm_alpha.weight");
         dense_preload_manifest.push_back(p + "ssm_norm.weight");
         dense_preload_manifest.push_back(p + "ssm_out.weight");
       } else {

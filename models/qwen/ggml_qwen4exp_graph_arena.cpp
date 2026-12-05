@@ -218,6 +218,12 @@ bool graph_dense_weight_name(const std::string &name) {
 // True when a graph weight belongs to the other node of a cluster layer range: "blk.N.*" outside [layer_lo, range_end),
 // and the output head (norm, hyper-connection head, projection) on a range that does not end at the last layer. A whole
 // model graph keeps everything.
+// "blk.N.*" past the trunk: the NextN (MTP) block a file may carry, which this graph does not run.
+static bool past_trunk(const StreamingEngine &engine, const std::string &name) {
+  return name.rfind("blk.", 0) == 0 &&
+         std::atoi(name.c_str() + 4) >= engine.model_file.architecture_config.n_layers;
+}
+
 static bool weight_outside_range(const FullGraph &g, const std::string &name) {
   if (!g.ranged())
     return false;
@@ -257,7 +263,8 @@ bool init_device_dense_arena(FullGraph &g) {
   size_t bytes = 0, bytes1 = 0;
   int tensors = 0, tensors1 = 0;
   for (const auto &[name, q] : g.engine->resident_layers) {
-    if (!q.host_ptr || !graph_dense_weight_name(name) || weight_outside_range(g, name))
+    if (!q.host_ptr || !graph_dense_weight_name(name) || weight_outside_range(g, name) ||
+        past_trunk(*g.engine, name))
       continue;
     constexpr size_t kTensorSlack = 4096;
     const int layer = name.rfind("blk.", 0) == 0 ? std::atoi(name.c_str() + 4) : -1;
@@ -1019,7 +1026,8 @@ size_t qwen35moe_full_graph_dense_weight_bytes(
     const StreamingEngine &engine) {
   size_t total = 0;
   for (const auto &[name, tensor] : engine.resident_layers) {
-    if (!tensor.host_ptr || !qwen4exp_graph::graph_dense_weight_name(name))
+    if (!tensor.host_ptr || !qwen4exp_graph::graph_dense_weight_name(name) ||
+        qwen4exp_graph::past_trunk(engine, name))
       continue;
     const size_t bytes = static_cast<size_t>(tensor.meta.size_bytes);
     if (bytes > SIZE_MAX - total)

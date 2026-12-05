@@ -5,6 +5,8 @@
 // declarations live in ggml_qwen4exp_graph_internal.hpp.
 
 #include "ggml_qwen4exp_graph_internal.hpp"
+#include <atomic>
+#include <fcntl.h>
 #include "full_graph_boundary_probe.hpp"
 
 #if defined(ZEROMOE_USE_GGML_CUDA)
@@ -67,7 +69,15 @@ ggml_tensor *build_gdn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
                        ggml_tensor *w_norm, ggml_tensor *w_out,
                        ggml_tensor *hist_in, ggml_tensor *state_in,
                        ggml_tensor **state_out, ggml_tensor **hist_out) {
+  // Without w_gate, w_qkv is the merged [qkv | gate] weight; without w_alpha,
+  // w_beta is the merged [beta | alpha] weight.
   ggml_tensor *qkv = ggml_mul_mat(ctx, w_qkv, cur);
+  ggml_tensor *merged_z = nullptr;
+  if (!w_gate) {
+    const int64_t n_qkv = 2 * g.key_dim + g.value_dim;
+    merged_z = qwen4exp_ops::output_rows(ctx, qkv, n_qkv, qkv->ne[0] - n_qkv);
+    qkv = qwen4exp_ops::output_rows(ctx, qkv, 0, n_qkv);
+  }
   auto diag = [&](const char *label, ggml_tensor *value) {
     if (!value || !g.graph || !qwen_probe_dump_enabled_for_layer(layer))
       return;
@@ -84,11 +94,19 @@ ggml_tensor *build_gdn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
   // present after the recurrent block; these boundaries separate qkv GEMM,
   // convolution, GDN/state update, and the final output projection.
   diag("gdn_qkv", qkv);
-  ggml_tensor *z = ggml_mul_mat(ctx, w_gate, cur);
+  ggml_tensor *z = w_gate ? ggml_mul_mat(ctx, w_gate, cur) : merged_z;
   diag("gdn_z", z);
-  ggml_tensor *alpha = ggml_mul_mat(ctx, w_alpha, cur);
+  ggml_tensor *alpha = nullptr, *beta_raw = nullptr;
+  if (w_alpha) {
+    alpha = ggml_mul_mat(ctx, w_alpha, cur);
+    beta_raw = ggml_mul_mat(ctx, w_beta, cur);
+  } else {
+    ggml_tensor *both = ggml_mul_mat(ctx, w_beta, cur);
+    const int64_t half = both->ne[0] / 2;
+    beta_raw = qwen4exp_ops::output_rows(ctx, both, 0, half);
+    alpha = qwen4exp_ops::output_rows(ctx, both, half, half);
+  }
   diag("gdn_alpha", alpha);
-  ggml_tensor *beta_raw = ggml_mul_mat(ctx, w_beta, cur);
   diag("gdn_beta_raw", beta_raw);
   ggml_tensor *glog =
       ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, alpha, w_dt)), w_a);
@@ -503,39 +521,49 @@ bool prepare_ple_embedding(FullGraph &g, std::vector<float> &embedding, int S,
     }
   }
 
-  std::unordered_map<int32_t, std::vector<float>> cache;
-  void *raw_mem = nullptr;
-  if (posix_memalign(&raw_mem, 4096, static_cast<size_t>(rb)) != 0 ||
-      !raw_mem)
-    return false;
-  std::unique_ptr<uint8_t, decltype(&std::free)> raw_guard(
-      static_cast<uint8_t *>(raw_mem), &std::free);
-  auto *raw = raw_guard.get();
+  // A prompt needs ple_n_heads rows per token from a table too large to count on
+  // the page cache, and one blocking read per row costs a full device round trip
+  // each. Request every row first so the reads overlap, then read and dequantize
+  // them on the OpenMP team.
+  std::unordered_map<int32_t, size_t> slot_of;
+  std::vector<int32_t> unique;
+  slot_of.reserve(rows.size());
+  for (int32_t r : rows)
+    if (slot_of.emplace(r, unique.size()).second)
+      unique.push_back(r);
   const int fd = g.engine->model_file.fd_for_tensor(*table);
-  for (int32_t r : rows) {
-    if (cache.count(r))
-      continue;
-    const ssize_t got = direct_io::pread_direct_aware(
-        fd, g.engine->model_file.direct_io_active_for(*table),
-        g.engine->model_file.direct_io_alignment, raw, static_cast<size_t>(rb),
-        table->offset + static_cast<uint64_t>(r) * static_cast<size_t>(rb));
-    if (got != static_cast<ssize_t>(rb))
-      return false;
-    std::vector<float> row(static_cast<size_t>(row_dim));
-    if (!dequant_row(table->type, raw, row.data(), row_dim))
-      return false;
-    cache.emplace(r, std::move(row));
-  }
-  embedding.resize(static_cast<size_t>(S) * c.ple_n_heads * row_dim);
-  for (int i = 0; i < S; ++i) {
-    for (int h = 0; h < c.ple_n_heads; ++h) {
-      const auto &row =
-          cache.at(rows[static_cast<size_t>(i) * c.ple_n_heads + h]);
-      std::memcpy(embedding.data() +
-                      (static_cast<size_t>(i) * c.ple_n_heads + h) * row_dim,
-                  row.data(), static_cast<size_t>(row_dim) * sizeof(float));
+  const bool direct = g.engine->model_file.direct_io_active_for(*table);
+  const auto row_offset = [&](int32_t r) {
+    return table->offset + static_cast<uint64_t>(r) * static_cast<size_t>(rb);
+  };
+  if (!direct)
+    for (int32_t r : unique)
+      (void)posix_fadvise(fd, static_cast<off_t>(row_offset(r)), rb, POSIX_FADV_WILLNEED);
+
+  std::vector<float> values(unique.size() * static_cast<size_t>(row_dim));
+  std::atomic<bool> ok{true};
+#pragma omp parallel if (unique.size() > 32)
+  {
+    void *raw_mem = nullptr;
+    if (posix_memalign(&raw_mem, 4096, static_cast<size_t>(rb)) != 0)
+      raw_mem = nullptr;
+    auto *raw = static_cast<uint8_t *>(raw_mem);
+#pragma omp for schedule(dynamic, 16)
+    for (int64_t i = 0; i < static_cast<int64_t>(unique.size()); ++i) {
+      if (!raw ||
+          direct_io::pread_direct_aware(fd, direct, g.engine->model_file.direct_io_alignment, raw,
+                                        static_cast<size_t>(rb), row_offset(unique[i])) != static_cast<ssize_t>(rb) ||
+          !dequant_row(table->type, raw, values.data() + static_cast<size_t>(i) * row_dim, row_dim))
+        ok.store(false, std::memory_order_relaxed);
     }
+    std::free(raw_mem);
   }
+  if (!ok.load())
+    return false;
+  embedding.resize(static_cast<size_t>(S) * c.ple_n_heads * row_dim);
+  for (size_t i = 0; i < rows.size(); ++i)
+    std::memcpy(embedding.data() + i * row_dim, values.data() + slot_of.at(rows[i]) * row_dim,
+                static_cast<size_t>(row_dim) * sizeof(float));
   return true;
 }
 
