@@ -92,15 +92,24 @@ inline void check_hidden_finite(const char* label, const float* data, size_t n) 
     if (trace_gate("HIDDEN")) trace_row("HIDDEN", -1, label, data, n);
 }
 
-// Diagnostic-only oracle support.  When set, write the unmodified decode
-// logits (before repetition penalty and sampling) as a small binary record
-// per generation step.  This is intentionally opt-in and outside the hot
-// path when unset; it lets a baseline and a hybrid run be compared by max
-// absolute logit delta instead of relying only on sampled text.
+// Diagnostic-only oracle support: write the unmodified decode logits (before
+// repetition penalty and sampling) as one binary record per generation step
+// (uint32 step, uint32 n, n floats; each request restarts the file), so two runs
+// or llama.cpp can be compared by logits instead of sampled text
+// (tools/compare_logits.py). On when graph_decode_logits_dump names a file, or
+// at VERBOSE level with a log file, which writes <log file>.logits.bin.
 inline void dump_decode_logits_if_enabled(int step, const float *logits,
                                           size_t n) {
-    static const std::string path_setting =
-        zeromoe::graphsettings::active_settings().diag.decode_logits_dump.value;
+    static const std::string path_setting = [] {
+        std::string file =
+            zeromoe::graphsettings::active_settings().diag.decode_logits_dump.value;
+        const Logger &logger = Logger::instance();
+        if (file.empty() && logger.would_log(LogLevel::VERBOSE) && !logger.file_path().empty())
+            file = logger.file_path() + ".logits.bin";
+        if (!file.empty())
+            LOG_INFO("[DECODE-LOGITS] writing raw decode logits to %s\n", file.c_str());
+        return file;
+    }();
     const char *path = path_setting.empty() ? nullptr : path_setting.c_str();
     if (!path || !logits || n == 0)
         return;

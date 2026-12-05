@@ -52,6 +52,7 @@ public:
             if (f) {
                 file_ = f;
                 owns_file_ = true;
+                path_ = path;
             } else {
                 std::fprintf(stderr, "[LOGGER] Could not open log_path '%s' — falling back to stderr\n",
                              path.c_str());
@@ -85,6 +86,9 @@ public:
     // per-expert (thousands of times a decode) rather than once at startup.
     bool would_log(LogLevel lvl) const { return lvl >= threshold_; }
 
+    // The open log file, or empty when logging to stderr.
+    const std::string& file_path() const { return path_; }
+
 private:
     Logger() = default;
     Logger(const Logger&) = delete;
@@ -117,6 +121,7 @@ private:
     }
 
     FILE* file_ = nullptr;
+    std::string path_;
     bool owns_file_ = false;
     LogLevel threshold_ = LogLevel::INFO;
     std::mutex mutex_;

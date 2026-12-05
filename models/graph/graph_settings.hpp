@@ -782,7 +782,7 @@ inline const char *meaning(const std::string &name) {
       {"usage_record_file", "Diagnostic route-survey output path; empty disables recording. Excluded from default hashes."},
       {"diag_dump_dir", "Diagnostic CPU graph boundary snapshot directory; empty disables snapshots."},
       {"prefill_boundary_dump", "Prefill boundary dump directory; empty disables."},
-      {"decode_logits_dump", "Decode logits dump file path; empty disables."},
+      {"decode_logits_dump", "Decode logits dump file; empty writes <log file>.logits.bin at VERBOSE level, else off."},
       {"prefill_final_hidden_dump", "Prefill final hidden dump file path; empty disables."},
       {"hc_compare_dump", "HC compare dump directory; empty disables."},
       {"hc_compare", "HC compare oracle (default off)."},
