@@ -51,7 +51,7 @@ for the shared operation map and Mini's trace history.
 Small uses the registered `inkling2` full-graph adapter. The default profile
 uses the CPU-mapped expert path with dense weights, attention, routing, and
 recurrent state on the configured CUDA device. Static expert residency is
-available by setting `ZEROMOE_INKLING_EXPERT_PLACEMENT` to a placement TSV.
+available by setting the config key `inkling_expert_placement` to a placement TSV.
 When the map assigns experts to both devices, exactly two CUDA devices must be
 visible; the configured primary device owns dense work, and the secondary owns
 its listed expert slices. The planner accounts for both devices independently
@@ -133,33 +133,35 @@ The official Small draft is the BF16 safetensors checkpoint
 `/llm/models/inklink-small-mtp.safesensors` (5-layer block + Markov head, block
 size 8). It is opt-in and does not change the target graph.
 
-`ZEROMOE_INKLING_DRAFT_CHECKPOINT=<path>` plus
-`ZEROMOE_INKLING_DRAFT_COMMIT=1` enables the **exact sequential
+The root-level config key `inkling_draft_checkpoint = "<path>"` enables **exact sequential
 draft-follow**: every emitted token is the one-token target argmax, so the
-output is identical to plain decoding. It costs the draft only (measured
-3-5% warm overhead; the default cadence is 12 tokens via
-`ZEROMOE_INKLING_DRAFT_PERIOD`, steps via `ZEROMOE_INKLING_DRAFT_STEPS`,
-optional top1-top2 margin gate via `ZEROMOE_INKLING_DRAFT_MIN_MARGIN`). The
-draft and its folded Markov correction are preloaded during prefill setup and
-the memory plan reserves 4 GiB for them when the checkpoint is set.
+output is identical to plain decoding. It applies to Inkling-2-Small at
+temperature 0 without repetition penalty or prompt-cache reuse, and costs the
+draft only (measured 3-5% warm overhead). Each drafted block has up to 7
+proposals, one block every 12 tokens. The draft and its folded Markov
+correction are preloaded during prefill setup, and the memory plan reserves
+4 GiB for them when the key is set.
 
-`ZEROMOE_INKLING_BATCH_VERIFY=1` enables the **experimental batched verify**.
-It is not parity-safe: the 8-row verifier's K/V and convolution state differ
-from the one-token graph (near-tie routing), and the output can diverge from
-plain. `ZEROMOE_INKLING_VERIFY_WIDTH` is 2/4/8; `ZEROMOE_INKLING_VERIFY_MMQ=1`
-(the default for verification shapes) uses the normal CUDA MMQ/MMVQ kernels
-instead of the bit-exact reference-Q8 path, accepting the same 1-2 ulp class
-as mlx-dspark. `ZEROMOE_INKLING_PROBE=1` runs the verifier as a plain-output
-acceptance probe.
+`inkling_expert_placement = "<path to TSV>"` selects the static resident-expert
+map (see "Supported runtime profiles"); the workload map improves plain decode
+1.27-1.34x (the balanced map covers 57%, a larger plain-only map about 65%).
 
-Measured limits on the recorded host: the exact path is ~3-5% slower than
-plain; the batched path is slower and divergent because an 8-row verify selects
-64 unique experts per layer, so expert weights do not amortize, and 39-43% of
-routes are cold (CPU). `ZEROMOE_INKLING_EXPERT_PLACEMENT` selects the static
-resident map (the balanced map covers 57%, a larger plain-only map ~65%); the
-workload map improves plain decode 1.27-1.34x. Diagnostics:
-`ZEROMOE_INKLING_TRACE_ROUTES`, `_TRACE_TOKENS`, `_TRACE_LOGITS`;
-`ZEROMOE_GENERATED_TOKEN_DIR` writes one token file per request.
+Measured limits on the recorded host: exact draft-follow is about 3-5% slower
+than plain. A batched verifier was also built and measured: it was slower and
+could change the output, because an 8-row verify selects 64 unique experts per
+layer, so expert weights do not amortize, 39-43% of routes are cold (CPU), and
+its K/V and convolution state differ from the one-token graph at near-tie
+routing.
+
+2026-12-05 cleanup: the batched verifier was removed, together with every
+`ZEROMOE_INKLING_*` environment variable and `ZEROMOE_GENERATED_TOKEN_DIR`.
+The two keys above replace `ZEROMOE_INKLING_DRAFT_CHECKPOINT` and
+`ZEROMOE_INKLING_EXPERT_PLACEMENT`; the old variables are ignored. The removed
+code is in git history at `f116dee1`. Checked after the change on
+Inkling-2-Mini IQ4_XS, RTX 3090: 128/128 tokens and decode logit hashes equal
+to the previous binary, and both keys reach the engine. **Small itself was not
+re-run** (its model files are incomplete on that host), so the draft-follow
+loop and expert placement are not re-validated.
 
 ## Validation scope and artifacts
 

@@ -338,6 +338,8 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
   engine.dsv41_prefill_helper_slots = config.deepseek_prefill_helper_slots;
   engine.dsv41_prefill_read_ahead = config.deepseek_prefill_read_ahead;
   engine.dsv41_cpu_lane_threads = config.deepseek_cpu_lane_threads;
+  engine.inkling_draft_checkpoint = config.inkling_draft_checkpoint;
+  engine.inkling_expert_placement = config.inkling_expert_placement;
   engine.dsv41_decode_moe_miss_strategy.store(
       config.deepseek_v41_decode_moe_strategy == "cpu" ? 1 :
       config.deepseek_v41_decode_moe_strategy == "split" ? 2 : 0,

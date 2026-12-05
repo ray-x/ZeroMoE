@@ -182,33 +182,6 @@ inline void log_decode_logits_hash(int step, uint64_t hash, int sampled_token,
 // dumps its own logits, but the next input token is taken from the reference
 // sequence so autoregressive divergence cannot hide a numerical mismatch.
 inline void dump_generated_token_if_enabled(int step, int token) {
-    // Multi-prompt benchmark suites need one authoritative output stream per
-    // request. Keep the single-file switch below for existing callers.
-    static const char *directory = zeromoe::graphcfg::env("ZEROMOE_GENERATED_TOKEN_DIR");
-    if (directory && directory[0]) {
-        static size_t request = 0;
-        static std::ofstream out;
-        if (step == 0) {
-            out.close();
-            std::error_code ec;
-            std::filesystem::create_directories(directory, ec);
-            if (ec) {
-                LOG_WARN("[TOKEN-DUMP] cannot create directory '%s': %s\n",
-                         directory, ec.message().c_str());
-                return;
-            }
-            const auto path = std::filesystem::path(directory) /
-                ("request-" + std::to_string(request++) + ".tokens");
-            out.open(path, std::ios::trunc);
-            if (!out) {
-                LOG_WARN("[TOKEN-DUMP] cannot write '%s'\n", path.string().c_str());
-                return;
-            }
-        }
-        if (out) out << token << '\n';
-        return;
-    }
-
     static const char *path = zeromoe::graphcfg::env("ZEROMOE_GENERATED_TOKEN_FILE");
     if (!path || !path[0]) {
         return;
@@ -757,29 +730,15 @@ const bool token_loop_diag_enabled =
     } request_host_reservation{request_bytes};
 
     // Measure draft acceptance while ordinary decode remains the output authority.
-    const char *inkling_draft_path = std::getenv("ZEROMOE_INKLING_DRAFT_CHECKPOINT");
-    const char *batch_verify_env = std::getenv("ZEROMOE_INKLING_BATCH_VERIFY");
-    const bool want_batch_verify = batch_verify_env && batch_verify_env[0] &&
-        std::strcmp(batch_verify_env, "0") != 0;
-    const char *probe_env = std::getenv("ZEROMOE_INKLING_PROBE");
-    const bool want_probe = probe_env && probe_env[0] &&
-        std::strcmp(probe_env, "0") != 0;
-    const bool inkling_mtp_requested = inkling_draft_path && *inkling_draft_path &&
+    const bool inkling_draft_active = !engine.inkling_draft_checkpoint.empty() &&
         engine.family_ops.family == ModelFamily::Inkling2Loop &&
         engine.model_file.architecture_config.n_layers == 48 &&
         temperature <= 0.0f && repeat_penalty == 1.0f && pc_reuse == 0 &&
         !engine.mtp_enabled && std::getenv("ZEROMOE_TEACHER_FORCE_TOKEN_FILE") == nullptr;
-    // Exact sequential draft-follow is the default MTP mode: the draft only
-    // supplies tokens to compare, while every emitted token is still the
-    // one-token target argmax. It cannot diverge and costs only the draft.
-    const bool inkling_sequential = inkling_mtp_requested && !want_batch_verify && !want_probe;
-    // The batched verifier advances K/V and convolution state with row-batched
-    // arithmetic that is not bit-identical to a one-token decode: near-tie
-    // routing already differs on the first row from the same prefill state.
-    // Keep plain decode as the output authority unless the caller explicitly
-    // opts into the fast experimental path or a measurement probe.
-    const bool inkling_draft_probe = inkling_mtp_requested;
-    if (inkling_sequential)
+    // Exact sequential draft-follow: the draft only supplies tokens to compare,
+    // while every emitted token is still the one-token target argmax. It cannot
+    // diverge and costs only the draft.
+    if (inkling_draft_active)
         LOG_INFO("[INKLING-DRAFT] exact sequential draft-follow: every emitted "
                  "token is the one-token target argmax\n");
     const auto prior_tap_request = engine.spec_tap_request;
@@ -788,8 +747,8 @@ const bool token_loop_diag_enabled =
         const zeromoe::spec::TapRequest &prior;
         bool active;
         ~InklingTapRestore() { if (active) engine.spec_tap_request = prior; }
-    } inkling_tap_restore{engine, prior_tap_request, inkling_draft_probe};
-    if (inkling_draft_probe) {
+    } inkling_tap_restore{engine, prior_tap_request, inkling_draft_active};
+    if (inkling_draft_active) {
         const auto &layers = inkling2::SmallDraftCheckpoint::target_layers;
         engine.spec_tap_request.layers.assign(layers.begin(), layers.end());
         engine.spec_tap_request.window = std::max(static_cast<int>(prompt_ids.size()),
@@ -1385,92 +1344,22 @@ const bool token_loop_diag_enabled =
         engine.qwen4exp_full_graph_failure = "MTP failed after emitting output";
         return;
     }
-    const bool inkling_commit = inkling_draft_probe &&
-        std::getenv("ZEROMOE_INKLING_DRAFT_COMMIT") != nullptr;
-    const bool inkling_batch_verify = inkling_commit && want_batch_verify;
+    constexpr int kInklingDraftSteps = 7;    // proposals per drafted block
+    constexpr int kInklingDraftPeriod = 12;  // decode tokens between drafts
     bool inkling_spec_off = false;
-    if (inkling_batch_verify)
-        LOG_WARN("[INKLING-DRAFT] experimental batch verification: output may "
-                 "diverge from plain decode at near-tie routing\n");
-    const bool inkling_trace_tokens = inkling_draft_probe &&
-        std::getenv("ZEROMOE_INKLING_TRACE_TOKENS") != nullptr;
-    int inkling_verify_width = 8;
-    if (inkling_draft_probe) {
-        if (const char *width = std::getenv("ZEROMOE_INKLING_VERIFY_WIDTH")) {
-            char *end = nullptr;
-            const long parsed = std::strtol(width, &end, 10);
-            if (end == width || *end != '\0' || (parsed != 2 && parsed != 4 && parsed != 8)) {
-                engine.qwen4exp_full_graph_failure =
-                    "ZEROMOE_INKLING_VERIFY_WIDTH must be 2, 4, or 8";
-                LOG_ERROR("[INKLING-DRAFT] %s\n", engine.qwen4exp_full_graph_failure.c_str());
-                return;
-            }
-            inkling_verify_width = static_cast<int>(parsed);
-        }
-    }
-    // Optional confidence gate on the draft's own margin (top1 - top2 logit):
-    // stop the block after the last proposal whose margin clears the bar.
-    float inkling_min_margin = 0.0f;
-    if (inkling_draft_probe) {
-        if (const char *margin = std::getenv("ZEROMOE_INKLING_DRAFT_MIN_MARGIN")) {
-            char *end = nullptr;
-            const float parsed = std::strtof(margin, &end);
-            if (end == margin || *end != '\0' || !(parsed >= 0.0f)) {
-                engine.qwen4exp_full_graph_failure =
-                    "ZEROMOE_INKLING_DRAFT_MIN_MARGIN must be a non-negative number";
-                LOG_ERROR("[INKLING-DRAFT] %s\n", engine.qwen4exp_full_graph_failure.c_str());
-                return;
-            }
-            inkling_min_margin = parsed;
-        }
-    }
-    int inkling_draft_steps = 7;
-    int inkling_draft_period = 12;
-    if (inkling_draft_probe) {
-        if (const char *steps = std::getenv("ZEROMOE_INKLING_DRAFT_STEPS")) {
-            char *end = nullptr;
-            const long parsed = std::strtol(steps, &end, 10);
-            if (end == steps || *end != '\0' || parsed < 1 || parsed > 7) {
-                engine.qwen4exp_full_graph_failure =
-                    "ZEROMOE_INKLING_DRAFT_STEPS must be 1..7";
-                LOG_ERROR("[INKLING-DRAFT] %s\n", engine.qwen4exp_full_graph_failure.c_str());
-                return;
-            }
-            inkling_draft_steps = static_cast<int>(parsed);
-        }
-        if (const char *period = std::getenv("ZEROMOE_INKLING_DRAFT_PERIOD")) {
-            char *end = nullptr;
-            const long parsed = std::strtol(period, &end, 10);
-            if (end == period || *end != '\0' || parsed < 1 || parsed > 64) {
-                engine.qwen4exp_full_graph_failure =
-                    "ZEROMOE_INKLING_DRAFT_PERIOD must be 1..64";
-                LOG_ERROR("[INKLING-DRAFT] %s\n", engine.qwen4exp_full_graph_failure.c_str());
-                return;
-            }
-            inkling_draft_period = static_cast<int>(parsed);
-        }
-    }
-    std::deque<int32_t> inkling_verified_queue;
-    double inkling_commit_ms = 0;
     std::vector<float> inkling_features;
-    int inkling_proposed = 0, inkling_accepted = 0, inkling_rounds = 0;
-    std::array<int, 7> inkling_position_eligible{};
-    std::array<int, 7> inkling_position_matched{};
     int inkling_next_probe = 0;
-    int inkling_previous_verify = -1;
-    int inkling_verify_disagreements = 0;
     std::deque<int32_t> inkling_follow;
     bool inkling_follow_active = false;
     bool inkling_follow_first_pending = false;
     int inkling_follow_blocks = 0, inkling_follow_offered = 0, inkling_follow_matched = 0;
     int inkling_follow_first_hits = 0, inkling_follow_first_misses = 0;
     double inkling_follow_draft_ms = 0;
-    double inkling_draft_ms = 0, inkling_verify_ms = 0;
-    if (inkling_draft_probe && engine.spec_taps.prefill_pos0 == 0 &&
+    if (inkling_draft_active && engine.spec_taps.prefill_pos0 == 0 &&
         engine.spec_taps.prefill_rows == static_cast<int>(prompt_ids.size()))
         inkling_features = std::move(engine.spec_taps.prefill);
-    else if (inkling_draft_probe)
-        LOG_INFO("[INKLING-DRAFT] acceptance probe requires a single batched prefill\n");
+    else if (inkling_draft_active)
+        LOG_INFO("[INKLING-DRAFT] draft requires a single batched prefill\n");
     std::vector<float> diag_decode_core_ms;  // per-token forward (graph submit+sync)
     if (!mtp_started) for (int step = 0; step < max_new_tokens; ++step) {
         auto diag_loop_iter_start = std::chrono::high_resolution_clock::now();
@@ -1492,9 +1381,7 @@ const bool token_loop_diag_enabled =
         // Full decode graphs can publish next-token logits while executing
         // the trunk. Qwen and DeepSeek V4.1 use this shared destination;
         // consume it once before the normal layered lm-head dispatch.
-        const bool inkling_queued = !inkling_verified_queue.empty();
-        const bool have_full_graph_logits =
-            engine.qwen4exp_full_graph_logits_ready || inkling_queued;
+        const bool have_full_graph_logits = engine.qwen4exp_full_graph_logits_ready;
         if (have_full_graph_logits) {
             engine.qwen4exp_full_graph_logits_ready = false;
         } else {
@@ -1633,9 +1520,7 @@ const bool token_loop_diag_enabled =
                 LOG_STREAM_DEBUG() << "[TF-NLL] step=" << step << " nll=" << nll << "\n";
             }
         }
-        const int sampled_token = inkling_queued ? inkling_verified_queue.front() :
-            has_teacher_token ? teacher_tokens[step] : sampler.sample(logits, temperature, top_p);
-        if (inkling_queued) inkling_verified_queue.pop_front();
+        const int sampled_token = has_teacher_token ? teacher_tokens[step] : sampler.sample(logits, temperature, top_p);
         // Exact sequential draft-follow: compare the target's own one-token
         // argmax with the draft. The output is never changed; a mismatch only
         // ends the block and, after repeated first-slot misses, stops drafting.
@@ -1675,12 +1560,6 @@ const bool token_loop_diag_enabled =
                                   << "ZEROMOE_TEACHER_FORCE_TOKEN_FILE\n";
             }
         }
-        if (inkling_previous_verify >= 0 && inkling_previous_verify != next_token) {
-            ++inkling_verify_disagreements;
-            LOG_INFO("[INKLING-DRAFT] anchor position=%zu batched_next=%d plain_next=%d\n",
-                     prompt_ids.size() + step - 1, inkling_previous_verify, next_token);
-        }
-        inkling_previous_verify = -1;
         log_decode_logits_hash(step, raw_logits_hash, sampled_token, next_token);
         sequence.push_back(next_token);
         perf().n_tokens_generated.fetch_add(1, std::memory_order_relaxed);
@@ -1771,13 +1650,6 @@ const bool token_loop_diag_enabled =
         if (is_stop_now || step + 1 >= max_new_tokens)
             break;
 
-        if (!inkling_verified_queue.empty()) {
-            stats_scope.s.step_ms.push_back(static_cast<float>(
-                std::chrono::duration<double, std::milli>(
-                    std::chrono::high_resolution_clock::now() - diag_loop_iter_start).count()));
-            continue;
-        }
-
         double diag_preproc_ms = std::chrono::duration<double, std::milli>(
             std::chrono::high_resolution_clock::now() - diag_loop_iter_start).count();
 
@@ -1795,141 +1667,36 @@ const bool token_loop_diag_enabled =
             try {
                 const auto round_start = Clock::now();
                 const size_t requested_drafts = std::min(
-                    size_t(inkling_verify_width - 1), size_t(max_new_tokens - step - 1));
-                const int draft_steps = static_cast<int>(std::min<size_t>(
-                    requested_drafts, size_t(inkling_draft_steps)));
-                auto draft = inkling2_graph_draft(engine, inkling_draft_path,
+                    size_t(kInklingDraftSteps), size_t(max_new_tokens - step - 1));
+                auto draft = inkling2_graph_draft(engine, engine.inkling_draft_checkpoint,
                     decode_hidden, next_token, inkling_features, 0, pos,
                     static_cast<int>(prompt_ids.size() + max_new_tokens),
-                    draft_steps, step == 0);
+                    static_cast<int>(requested_drafts), step == 0);
                 const double draft_round_ms =
                     std::chrono::duration<double, std::milli>(Clock::now() - round_start).count();
-                inkling_draft_ms += draft_round_ms;
-                size_t keep = std::min(draft.tokens.size(), requested_drafts);
-                if (inkling_min_margin > 0.0f) {
-                    for (size_t i = 0; i < keep; ++i) {
-                        if (draft.margins[i] < inkling_min_margin) {
-                            keep = i;
-                            break;
-                        }
-                    }
-                }
+                const size_t keep = std::min(draft.tokens.size(), requested_drafts);
                 std::vector<int32_t> proposals(draft.tokens.begin(), draft.tokens.begin() + keep);
                 if (std::any_of(proposals.begin(), proposals.end(), [&](int id) { return id < 0 || id >= V; }))
                     throw std::runtime_error("draft returned an invalid token");
-                std::string margin_text;
-                if (inkling_trace_tokens) {
-                    for (size_t i = 0; i < draft.tokens.size(); ++i) {
-                        if (i) margin_text += ',';
-                        margin_text += std::to_string(proposals.size() > i ? 1 : 0) + ":" +
-                                       std::to_string(draft.margins[i]);
-                    }
-                }
-                if (inkling_sequential) {
-                    inkling_follow.assign(proposals.begin(), proposals.end());
-                    inkling_follow_active = !inkling_follow.empty();
-                    inkling_follow_first_pending = inkling_follow_active;
-                    inkling_follow_offered += proposals.size();
-                    ++inkling_follow_blocks;
-                    inkling_follow_draft_ms += draft_round_ms;
-                    inkling_draft_ms += draft_round_ms;
-                    inkling_next_probe = step + std::max<int>(
-                        inkling_draft_period, int(proposals.size()) + 1);
-                    LOG_INFO("[INKLING-DRAFT] position=%d sequential proposed=%zu draft_ms=%.3f first=%d period=%d\n",
-                             pos, proposals.size(), draft_round_ms,
-                             proposals.empty() ? -1 : proposals.front(),
-                             inkling_draft_period);
-                    if (inkling_trace_tokens) {
-                        std::string draft_ids;
-                        for (size_t i = 0; i < proposals.size(); ++i) {
-                            if (i) draft_ids += ',';
-                            draft_ids += std::to_string(proposals[i]);
-                        }
-                        LOG_INFO("[INKLING-DRAFT-TOKENS] position=%d anchor=%d proposal=[%s] margins=[%s]\n",
-                                 pos, next_token, draft_ids.c_str(), margin_text.c_str());
-                    }
-                    // Fall through to the ordinary one-token forward below.
-                } else if (!proposals.empty()) {
-                    std::vector<float> block((proposals.size() + 1) * D);
-                    std::copy_n(decode_hidden.data(), D, block.data());
-                    for (size_t i = 0; i < proposals.size(); ++i)
-                        embed_token(engine, proposals[i], D, block.data() + (i + 1) * D);
-                    std::vector<int32_t> target(proposals.size() + 1);
-                    auto verify_start = Clock::now();
-                    if (!inkling2_graph_verify(engine, block.data(), static_cast<int>(target.size()), pos, target))
-                        throw std::runtime_error("target verification failed");
-                    const double verify_round_ms =
-                        std::chrono::duration<double, std::milli>(Clock::now() - verify_start).count();
-                    inkling_verify_ms += verify_round_ms;
-                    size_t accepted = 0;
-                    while (accepted < proposals.size() && proposals[accepted] == target[accepted]) ++accepted;
-                    inkling_proposed += proposals.size();
-                    inkling_accepted += accepted;
-                    ++inkling_rounds;
-                    for (size_t i = 0; i < proposals.size(); ++i) {
-                        if (accepted >= i) ++inkling_position_eligible[i];
-                        if (accepted > i) ++inkling_position_matched[i];
-                    }
-                    inkling_next_probe = step + 1 + accepted;
-                    LOG_INFO("[INKLING-DRAFT] position=%d width=%d proposed=%zu accepted=%zu emitted=%zu draft_ms=%.3f verify_ms=%.3f first_draft=%d first_target=%d gate=%zu\n",
-                             pos, inkling_verify_width, proposals.size(), accepted, accepted + 1,
-                             draft_round_ms, verify_round_ms,
-                             proposals.empty() ? -1 : proposals.front(), target.front(), keep);
-                    if (inkling_trace_tokens) {
-                        std::string draft_ids, target_ids;
-                        for (size_t i = 0; i < proposals.size(); ++i) {
-                            if (i) draft_ids += ',';
-                            draft_ids += std::to_string(proposals[i]);
-                        }
-                        for (size_t i = 0; i < target.size(); ++i) {
-                            if (i) target_ids += ',';
-                            target_ids += std::to_string(target[i]);
-                        }
-                        LOG_INFO("[INKLING-DRAFT-TOKENS] position=%d anchor=%d proposal=[%s] target=[%s] margins=[%s]\n",
-                                 pos, next_token, draft_ids.c_str(), target_ids.c_str(),
-                                 margin_text.c_str());
-                    }
-                    if (inkling_batch_verify) {
-                        // Fast experimental path: trust the verifier's bonus
-                        // row and commit the matched prefix plus that row.
-                        const size_t committed = accepted + 1;
-                        const size_t width =
-                            size_t(D) * inkling2::SmallDraftCheckpoint::target_layers.size();
-                        const auto &taps = engine.spec_taps;
-                        if (taps.prefill_pos0 != pos || taps.prefill.size() < committed * width)
-                            throw std::runtime_error(
-                                "Inkling verifier did not publish the committed features");
-                        const auto commit_start = Clock::now();
-                        if (!inkling2_graph_commit_verified(engine, pos, static_cast<int>(committed)))
-                            throw std::runtime_error("Inkling target prefix commit failed");
-                        inkling_commit_ms += std::chrono::duration<double, std::milli>(
-                            Clock::now() - commit_start).count();
-                        inkling_features.insert(inkling_features.end(), taps.prefill.begin(),
-                                                taps.prefill.begin() + committed * width);
-                        for (size_t i = 0; i < committed; ++i)
-                            inkling_verified_queue.push_back(target[i]);
-                        ++engine.full_graph_decode_runs;
-                        engine.full_graph_decode_run_ns +=
-                            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                Clock::now() - verify_start).count();
-                        stats_scope.s.step_ms.push_back(static_cast<float>(
-                            std::chrono::duration<double, std::milli>(
-                                std::chrono::high_resolution_clock::now() -
-                                diag_loop_iter_start).count()));
-                        continue;
-                    }
-                    inkling_previous_verify = target.front();
-                } else {
-                    inkling_next_probe = step + 1;
-                    LOG_INFO("[INKLING-DRAFT] position=%d confidence gate kept no proposals\n", pos);
-                }
+                inkling_follow.assign(proposals.begin(), proposals.end());
+                inkling_follow_active = !inkling_follow.empty();
+                inkling_follow_first_pending = inkling_follow_active;
+                inkling_follow_offered += proposals.size();
+                ++inkling_follow_blocks;
+                inkling_follow_draft_ms += draft_round_ms;
+                inkling_next_probe = step + std::max<int>(
+                    kInklingDraftPeriod, int(proposals.size()) + 1);
+                LOG_INFO("[INKLING-DRAFT] position=%d sequential proposed=%zu draft_ms=%.3f first=%d period=%d\n",
+                         pos, proposals.size(), draft_round_ms,
+                         proposals.empty() ? -1 : proposals.front(),
+                         kInklingDraftPeriod);
+                // The ordinary one-token forward below stays the output authority.
             } catch (const std::exception &error) {
                 engine.qwen4exp_full_graph_failure = error.what();
                 LOG_ERROR("[INKLING-DRAFT] %s\n", error.what());
                 return;
             }
         }
-
 
         // Per-token latency breakdown: diff perf() counters across just this
         // one decode step so each line reflects that token's own cost, not
@@ -2018,22 +1785,6 @@ const bool token_loop_diag_enabled =
                      ? double(inkling_follow_matched) / inkling_follow_offered : 0.0,
                  inkling_follow_first_hits, inkling_follow_first_misses,
                  inkling_follow_draft_ms, inkling_spec_off ? 1 : 0);
-    if (inkling_rounds) {
-        LOG_INFO("[INKLING-DRAFT] position_acceptance width=%d\n", inkling_verify_width);
-        for (int i = 0; i < inkling_verify_width - 1; ++i)
-            LOG_INFO("[INKLING-DRAFT] offset=%d matched=%d eligible=%d conditional_acceptance=%.4f\n",
-                     i + 1, inkling_position_matched[i], inkling_position_eligible[i],
-                     inkling_position_eligible[i]
-                         ? double(inkling_position_matched[i]) / inkling_position_eligible[i]
-                         : 0.0);
-        LOG_INFO("[INKLING-DRAFT] rounds=%d accepted=%d proposed=%d acceptance=%.4f draft_ms=%.3f verify_ms=%.3f commit_ms=%.3f anchor_disagreements=%d adaptive_stop=%d\n",
-                 inkling_rounds, inkling_accepted, inkling_proposed,
-                 inkling_proposed ? double(inkling_accepted) / inkling_proposed : 0.0,
-                 inkling_draft_ms, inkling_verify_ms,
-                 inkling_commit_ms, inkling_verify_disagreements,
-                 inkling_spec_off ? 1 : 0);
-    }
-
     // prefetcher is caller-owned (started once for the whole session by
     // main.cpp) -- not stopped here.
     // Profiler-free split of a decode step: the forward call (graph submit plus

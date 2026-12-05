@@ -27,9 +27,3 @@ InklingDraft inkling2_graph_draft(StreamingEngine &engine, const std::string &pa
                                   int32_t first_position, int32_t anchor_position,
                                   int max_rows, int n_proposals, bool reset);
 
-// Provisional batched greedy verification. Retains the convolution inputs
-// for a subsequent prefix commit without advancing the target cursor.
-bool inkling2_graph_verify(StreamingEngine &engine, float *hidden, int tokens,
-                           int position, std::span<int32_t> next_tokens);
-
-bool inkling2_graph_commit_verified(StreamingEngine &engine, int position, int rows);

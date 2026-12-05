@@ -1,5 +1,9 @@
 # Inkling 2 Small DSpark implementation and test plan
 
+> Historical record. Since 2026-12-05 the `ZEROMOE_INKLING_*` variables, `ZEROMOE_GENERATED_TOKEN_DIR` and the
+> batched verifier described below no longer exist; current usage is in `docs/models/inkling2-small.md`.
+
+
 Work in `/home/ray/ZeroMoE/worktrees/inkling_mtp` on `feature/inkling2-small-mtp`, based on `f585de426b5f51fd5943a42de2c95952c7570cde`. This is the handoff for Luna. Preserve the existing uncommitted draft and target verification work. Work through the stages in order and save a checkpoint after each stage that passes. Read `AGENTS.md` and [the full graph contract](full-graph-model-onboarding.md) first.
 
 ## Baseline and setup

@@ -400,6 +400,8 @@ public:
     int dsv41_cpu_lane_threads = 0;
     int dsv41_prefill_read_ahead = 0;  // prefill: read next-layer experts with at least this many pilot votes (0: off)
     bool dsv41_strategy_test_isolation = false;
+    std::string inkling_draft_checkpoint;  // config keys of the same names
+    std::string inkling_expert_placement;
 
     std::unordered_map<std::string, QuantizedTensor> resident_layers;
     std::vector<std::vector<MoEExpertBlock>> layers_experts;

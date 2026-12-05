@@ -78,6 +78,8 @@ treated as ordinary tuning switches:
 | Per-device MoE topology | `[[gpus]]` roles, cache sizes, reservations, and active-layer pools | Assigns trunk, hotset, and expert-cache responsibilities per GPU |
 | Expert-storage I/O | `direct_io`, `io_uring`, `drop_pages` | Selects ZeroMoE's expert-slab I/O path; no direct llama.cpp CLI equivalent |
 | Expert pack files | `expert_pack_gate_up`, `expert_pack_down` | 4 KiB-aligned second copy of the routed experts, see below |
+| Inkling DSpark draft | `inkling_draft_checkpoint` | Inkling-2-Small draft safetensors: exact draft-follow (`docs/models/inkling2-small.md`) |
+| Inkling expert placement | `inkling_expert_placement` | TSV map of experts kept on the GPUs |
 | Host resource safety | `host_ram_gb`, memory guard and pinned-memory budgets | Bounds ZeroMoE's host expert tier and startup admission |
 | Phase reuse | `graph_phase_cache_mib`, `graph_phase_cache_reserve_mib` | Optional decode-hot expert allocation with explicit phase lifetime |
 

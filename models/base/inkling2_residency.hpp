@@ -3,10 +3,10 @@
 #include "inkling2_spec.hpp"
 
 #include <array>
-#include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
+#include <string>
 
 namespace inkling2 {
 
@@ -16,10 +16,9 @@ struct Residency {
   std::array<size_t, 2> device_bytes{};
 };
 
-inline Residency read_residency(const GGUFFile &file, const ArchitectureConfig &c) {
+inline Residency read_residency(const GGUFFile &file, const ArchitectureConfig &c, const std::string &path) {
   Residency plan;
-  const char *path = std::getenv("ZEROMOE_INKLING_EXPERT_PLACEMENT");
-  if (!path || !*path) return plan;
+  if (path.empty()) return plan;
   if (!inkling2_uses_mapped_experts(file))
     throw std::runtime_error("static residency requires the inkling2 architecture");
   std::ifstream stream(path);

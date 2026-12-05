@@ -2220,6 +2220,8 @@ int deepseek_miss_upload_device = -1;  // DeepSeek decode: preferred CUDA device
 int deepseek_pin_device = -1;  // DeepSeek startup pins fill this CUDA device's slots first (-1: no preference)
 int deepseek_prefill_expert_rounds = 0;  // DeepSeek prefill: extra GPU rounds per layer for experts without a VRAM slot (0: CPU lane)
 int deepseek_cpu_lane_threads = 0;  // decode CPU lane threads; 0 = physical cores - 1
+std::string inkling_draft_checkpoint;  // Inkling-2-Small DSpark draft (safetensors): exact draft-follow; empty: off
+std::string inkling_expert_placement;  // Inkling static resident-expert map (TSV); empty: experts stay on the CPU
 int deepseek_prefill_read_ahead = 0;  // DeepSeek prefill: read next-layer experts the router pilot names this often (0: off)
 // DeepSeek prefill rounds also on the second GPU: staging slots there, loaded over its own PCIe link (0: off).
 int deepseek_prefill_helper_slots = 0;
@@ -2472,6 +2474,8 @@ inline bool EngineConfig::load(const std::string &path) {
   deepseek_v41_strategy_test_isolation = doc.root.get_bool(
       "deepseek_v41_strategy_test_isolation", deepseek_v41_strategy_test_isolation);
   engram_model_path = doc.root.get_str("engram_model_path");
+  inkling_draft_checkpoint = doc.root.get_str("inkling_draft_checkpoint");
+  inkling_expert_placement = doc.root.get_str("inkling_expert_placement");
   deepseek_pin_device = (int)doc.root.get_int("deepseek_pin_device", -1);
   deepseek_prefill_expert_rounds = (int)std::clamp<long long>(doc.root.get_int("deepseek_prefill_expert_rounds", 0), 0, 16);
   deepseek_cpu_lane_threads = (int)std::clamp<long long>(doc.root.get_int("deepseek_cpu_lane_threads", 0), 0, 64);
@@ -3328,6 +3332,10 @@ inline void EngineConfig::print() const {
     LOG_STREAM_INFO() << "[CONFIG] Dense model: " << dense_model_path << "\n";
   if (!engram_model_path.empty())
     LOG_STREAM_INFO() << "[CONFIG] Engram sidecar: " << engram_model_path << "\n";
+  if (!inkling_draft_checkpoint.empty())
+    LOG_STREAM_INFO() << "[CONFIG] Inkling DSpark draft: " << inkling_draft_checkpoint << "\n";
+  if (!inkling_expert_placement.empty())
+    LOG_STREAM_INFO() << "[CONFIG] Inkling expert placement: " << inkling_expert_placement << "\n";
   if (!dspark_model_path.empty())
     LOG_STREAM_INFO() << "[CONFIG] DSpark draft: " << dspark_model_path << "\n";
   if (!dspark_draft.empty() || !dspark_master_draft.empty() || dspark_send_taps || dspark_threshold >= 0.0 || dspark_pipe)
