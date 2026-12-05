@@ -1399,3 +1399,19 @@ Same host, model, prompts and forced tokens as the table above; binary SHA256 `f
 uploaded, 46.5 CPU experts. The second run's prompt 2 is disturbed: its CPU lane took 1.289 ms per expert against 0.983
 on the same work while snapper's cleanup and a btrfs qgroup scan ran. A run on a quiet box without emptying the caches
 was OOM-killed (about 4 GiB of reclaimable kernel cache and 4.8 GiB of inactive file pages were not freed).
+
+## Qwen 3.8 Flash UD-IQ3_XXS, prefill: gate/up pair on by default (2026-12-06)
+
+RTX 3090 only, governor `performance`. Model `Qwen3.8-Flash-Next-UD-IQ3_XXS`, 4 shards, 83.63 GB, 176.9 B parameters,
+3.781 bits/weight. Prompt `bench/prompts/long_context/p16k_s2.txt` (15,641 tokens), 64 generated tokens, context 16,384,
+config as `build_mtp_results/2026-11-29-ggml-packed-pair-isolated/config.toml`, ggml `8baabd53b` with the 35-patch
+series. Prefill and decode are the bench tool's rates; one request per run, run alone.
+
+| code | pair | prefill tok/s | decode tok/s |
+|---|---|---|---|
+| `5bdaa395` | off | 1,933.7 / 1,929.0 | 34.30 / 34.45 |
+| `5bdaa395` | on (experiment variable) | 2,184.8 / 2,187.7 | 34.52 / 34.65 |
+| `d1194496` | on by default | **2,193.8** | 34.58 |
+
+All five runs: identical 64 tokens (SHA-256 `edc0d4de969e...`), full-graph gate passed. Pair on gives +13% prefill; the
+pair kernel ran 47 times per run (never with it off). IQ2_S, the other eligible type, was not measured on a model.
