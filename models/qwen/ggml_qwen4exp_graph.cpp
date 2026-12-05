@@ -147,6 +147,7 @@ void qwen4exp_full_graph_state_shutdown();  // checkpoint pool (graph_checkpoint
 void qwen4exp_full_graph_shutdown() {
   zeromoe::graphcfg::log_consulted("qwen4exp-full-graph");
   qwen4exp_full_graph_state_shutdown();
+  prefill_state_carry_release();
   // Explicit, EARLY teardown (before the CUDA driver itself starts
   // shutting down) is why this function exists at all -- see g_graph's
   // own destroy()'s comment. The two Phase 2 suffix globals are exactly

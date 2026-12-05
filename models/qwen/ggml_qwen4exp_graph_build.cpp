@@ -1571,6 +1571,104 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
   return true;
 }
 
+namespace {
+struct PrefillStateCarry {
+  void *data = nullptr;
+  size_t capacity = 0;
+  int pos_end = -1;
+  const StreamingEngine *engine = nullptr;
+} g_state_carry;
+
+// Pairs every recurrent input of a prefill graph with the output that continues it, in carry-buffer order.
+bool recurrent_state_pairs(const FullGraph &g, std::vector<std::pair<ggml_tensor *, ggml_tensor *>> &pairs,
+                           size_t &bytes) {
+  const size_t n = g.gdn_layers.size();
+  if (g.gdn_hist_storage.size() != n || g.gdn_state_storage.size() != n || g.gdn_hist_out.size() != n ||
+      g.gdn_state_out.size() != n)
+    return false;
+  bytes = 0;
+  for (size_t i = 0; i < n; ++i) {
+    pairs.emplace_back(g.gdn_hist_storage[i], g.gdn_hist_out[i]);
+    pairs.emplace_back(g.gdn_state_storage[i], g.gdn_state_out[i]);
+  }
+  for (const auto &[in, out] : pairs) {
+    if (!in || !out || !in->data || !out->data || !ggml_is_contiguous(in) || !ggml_is_contiguous(out) ||
+        ggml_nbytes(in) != ggml_nbytes(out))
+      return false;
+    bytes += ggml_nbytes(in);
+  }
+  return true;
+}
+} // namespace
+
+bool prefill_state_carry_load(FullGraph &g, int pos_base) {
+  if (!g.prefill_device_state_inputs)
+    return true;
+  std::vector<std::pair<ggml_tensor *, ggml_tensor *>> pairs;
+  size_t bytes = 0;
+  // Outputs are only allocated once the graph is; the inputs alone decide the zero start.
+  if (pos_base != 0) {
+    if (!recurrent_state_pairs(g, pairs, bytes) || g_state_carry.engine != g.engine ||
+        g_state_carry.pos_end != pos_base || g_state_carry.capacity < bytes) {
+      LOG_ERROR("[GGML-QWEN-FULL] no recurrent state for a prefill chunk at position %d (held: %d)\n", pos_base,
+                g_state_carry.pos_end);
+      return false;
+    }
+  }
+  cudaError_t err = cudaSetDevice(g.device);
+  size_t offset = 0;
+  if (pos_base == 0) {
+    for (const auto *tensors : {&g.gdn_hist_storage, &g.gdn_state_storage})
+      for (ggml_tensor *in : *tensors)
+        if (err == cudaSuccess)
+          err = cudaMemset(in->data, 0, ggml_nbytes(in));
+  } else {
+    for (const auto &[in, out] : pairs) {
+      if (err == cudaSuccess)
+        err = cudaMemcpy(in->data, static_cast<const char *>(g_state_carry.data) + offset, ggml_nbytes(in),
+                         cudaMemcpyDefault);
+      offset += ggml_nbytes(in);
+    }
+  }
+  if (err == cudaSuccess)
+    err = cudaDeviceSynchronize();
+  return err == cudaSuccess;
+}
+
+bool prefill_state_carry_save(FullGraph &g, int pos_end) {
+  if (!g.prefill_device_state_inputs)
+    return true;
+  g_state_carry.pos_end = -1;
+  std::vector<std::pair<ggml_tensor *, ggml_tensor *>> pairs;
+  size_t bytes = 0;
+  if (!recurrent_state_pairs(g, pairs, bytes) || cudaSetDevice(g.device) != cudaSuccess)
+    return false;
+  if (g_state_carry.capacity < bytes) {
+    prefill_state_carry_release();
+    if (cudaMalloc(&g_state_carry.data, bytes) != cudaSuccess)
+      return false;
+    g_state_carry.capacity = bytes;
+  }
+  size_t offset = 0;
+  for (const auto &[in, out] : pairs) {
+    if (cudaMemcpy(static_cast<char *>(g_state_carry.data) + offset, out->data, ggml_nbytes(out), cudaMemcpyDefault) !=
+        cudaSuccess)
+      return false;
+    offset += ggml_nbytes(out);
+  }
+  if (cudaDeviceSynchronize() != cudaSuccess)
+    return false;
+  g_state_carry.pos_end = pos_end;
+  g_state_carry.engine = g.engine;
+  return true;
+}
+
+void prefill_state_carry_release() {
+  if (g_state_carry.data)
+    cudaFree(g_state_carry.data);
+  g_state_carry = {};
+}
+
 bool sync_prefill_recurrent_state_to_host(FullGraph &g) {
   if (g.decode_mode || !g.ready || !g.engine)
     return false;

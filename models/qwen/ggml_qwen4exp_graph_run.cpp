@@ -806,6 +806,8 @@ bool qwen4exp_full_graph_run(StreamingEngine &engine, float *hidden_states,
     std::memcpy(pk.v, engine.Vc[pk.layer], n);
   }
 
+  if (!prefill_state_carry_load(g, pos_base))
+    return fail("recurrent state of the earlier chunks is not available");
   for (size_t i = 0; i < g.gdn_layers.size(); ++i) {
     const int l = g.gdn_layers[i];
     if (!g.prefill_device_state_inputs &&
@@ -922,6 +924,8 @@ bool qwen4exp_full_graph_run(StreamingEngine &engine, float *hidden_states,
              g.prefill_resident_planes.size(), g.prefill_resident_h2d_bytes,
              g.prefill_resident_d2d_bytes);
   }
+  if (!g.decode_mode && !prefill_state_carry_save(g, pos_base + S))
+    return fail("could not keep the recurrent state for the next chunk");
   qwen_probe_dump(g);
   if (!dump_full_graph_boundary_taps(g))
     return fail("boundary probe dump failed");

@@ -246,6 +246,13 @@ inline size_t estimate_prefill_workspace_bytes(int S, bool op_offload) {
   return static_cast<size_t>((prefill_fixed_bytes(op_offload) + prefill_per_token_bytes(op_offload) * S) * 1.05);
 }
 void manage_decode_arena_for_prefill(StreamingEngine &engine, int S);
+// With prefill device-state inputs, each chunk of a prompt is a new graph: the recurrent state at the end of one chunk
+// stays in a device buffer, and the next chunk loads its inputs from it (zeros at position 0).
+bool prefill_state_carry_load(FullGraph &g, int pos_base);
+bool prefill_state_carry_save(FullGraph &g, int pos_end);
+void prefill_state_carry_release();
+// False when a prefill batch of g.S tokens does not fit; sets g_qwen4exp_suggested_batch.
+bool prefill_batch_fits(const FullGraph &g);
 bool feed_decode_common_inputs(FullGraph &g, int pos_base);
 bool qwen4exp_stage_layer13_before_graph(FullGraph &g, int pos_base);
 

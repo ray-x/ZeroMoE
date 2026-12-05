@@ -106,6 +106,9 @@ See `tests/option_b_split_reverify_howto.md` section 18 for measurements.
 
 ## Qwen full-graph prefill state handoff
 
+A chunked prompt keeps the state at the end of each chunk in a device buffer, which the next chunk loads. Before
+2026-12-06 every chunk after the first started from zero state with this setting on.
+
 For Qwen full-graph inference, `qwen4exp_prefill_state_handoff = true` keeps
 prefill GDN state on the GPU for decode and defers host readback until a layered
 fallback needs it. The default is `false`. It retains the prefill scheduler's
