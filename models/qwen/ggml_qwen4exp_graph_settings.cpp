@@ -111,7 +111,11 @@ int env_decode_kv_capacity(int max_t, int required) {
   // Headroom when the prompt already exceeds the floor: sizing to exactly `required` rebuilt the whole decode graph (~2.4 s) on
   // every generated token after a long prefill (15.6K-token prompt: 0.29 tok/s).
   constexpr int kGrowthHeadroom = 1024;
-  return std::min(max_t, std::max(required + kGrowthHeadroom, clamped));
+  const int capacity = std::min(max_t, std::max(required + kGrowthHeadroom, clamped));
+  // Flash attention shares one K/V read across the heads of a group, and takes sparse masks, only on a KV length whose
+  // F16 mask rows are 16-byte aligned; pad to its 256-cell stride, past max_t if need be (the cells are never attended).
+  constexpr int kStride = 256;
+  return (capacity + kStride - 1) / kStride * kStride;
 }
 
 // Host-node mode runs the CPU MoE inside a CUDA host callback, so a CUDA driver thread

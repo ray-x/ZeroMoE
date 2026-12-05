@@ -1428,3 +1428,21 @@ RTX 3090, governor `performance`, identical token IDs and 64 forced decode token
 
 Known, present before this change: on the same config a second 16K request in one process fails (CUDA illegal memory
 access, or the memory cap kills it on an older build).
+
+## Qwen full-graph decode: KV capacity padded to 256 cells (2026-12-06)
+
+Past 2,048 cells the decode KV capacity was prompt + 1,024, so the F16 mask rows were usually unaligned and ggml ran
+flash attention without sharing a K/V read across a group's query heads. Between the tokenizer change above and this fix
+the workload of the 34.58 row measured 30.7 tok/s (11% below it): its prompt had been long enough to clamp the capacity to
+the 16,384 context, an aligned length, and no longer was.
+
+Qwen 3.8 Flash UD-IQ3_XXS, RTX 3090, governor `performance`, `bench/prompts/long_context/p16k_s2.txt` (14,539 tokens),
+64 generated tokens, config `build_mtp_results/2026-12-06-qwen38-fix-check/config.toml`, one request per run.
+
+| code | prefill tok/s | decode tok/s |
+|---|---|---|
+| `c188f557`, unpadded | 2,147.3 / 2,150.2 | 30.68 / 30.72 |
+| padded | 2,151.4 / 2,153.7 / 2,132.5 / 2,129.1 | 36.31 / 34.67 / 36.65 / **36.46** |
+
+Qwen4-35B-A3B UD-IQ4_NL (branch `feat/qwen4-35b`), same card, dense attention, 128 generated tokens: at 5,873 / 14,527 /
+29,693 prompt tokens, decode 104.98 / 88.66 / 71.60 tok/s before and 119.83 / 115.93 / 111.02 after.
