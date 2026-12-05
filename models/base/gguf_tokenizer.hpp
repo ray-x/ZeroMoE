@@ -317,12 +317,15 @@ public:
       throw std::runtime_error("Inkling tokenizer requires PCRE2 Unicode support");
 #endif
     std::vector<int> out;
+    // Qwen3.5 and Qwen4 split like llama.cpp's QWEN35 pre type: the GLM4 shape with single digits. Qwen4 also keeps a
+    // chunk that is itself a vocabulary entry whole (llama.cpp's ignore_merges).
+    const bool qwen35_split = pre_type == "qwen35" || pre_type == "qwen4";
     for (const auto &chunk :
 #if defined(ZEROMOE_USE_PCRE2)
          (pre_type == "inkling2" ? inkling2_pretokenize(text) :
 #endif
-         ((pre_type == "glm4" || pre_type == "bailingmoe2")
-              ? pretokenize_glm4(text, pre_type == "bailingmoe2" ? 1 : 3)
+         ((pre_type == "glm4" || pre_type == "bailingmoe2" || qwen35_split)
+              ? pretokenize_glm4(text, pre_type == "glm4" ? 3 : 1)
               : pretokenize(text))
 #if defined(ZEROMOE_USE_PCRE2)
          )
@@ -331,6 +334,15 @@ public:
       if (chunk.empty())
         continue;
       std::vector<std::string> symbols = to_unicode_symbols(chunk);
+      if (pre_type == "qwen4") {
+        std::string whole;
+        for (const auto &sym : symbols)
+          whole += sym;
+        if (const auto it = token_to_id.find(whole); it != token_to_id.end()) {
+          out.push_back(it->second);
+          continue;
+        }
+      }
       bpe_merge(symbols);
 
       bool all_found = true;
