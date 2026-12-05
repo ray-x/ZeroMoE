@@ -1346,3 +1346,35 @@ Same setup, 2026-12-03, `deepseek_v41_decode_moe_strategy` = `h2d` on host A and
 DeepSeek-V4.1 Flash UD-IQ2_XXS prefill, RTX 3090 + RTX 5060 Ti, 2026-12-04, 1d26f646 plus uncommitted changes, `generic-buf118` config, two runs per arm, three unseen prompts (1,040 / 867 / 1,060 tokens),
 forced decode tokens: `deepseek_prefill_expert_rounds = 7` + `deepseek_prefill_helper_slots = 18` (rounds also on the 5060 Ti) gives 60.3 / 77.6 / 87.5 tok/s against 54.0 / 66.9 / 75.8 with 12 rounds and
 no helper (+11% / +16% / +15%); decode 10.37 against 10.56 (-2%, within noise). Off by default. Same experiment doc.
+
+## DeepSeek-V4.1 Flash UD-IQ2_XXS, single host: pack files + IQ2_S AVX-512 (2026-12-05)
+
+**Peak, single host, since the 2026-12-04 wrong-expert-weights fix** (older UD rates are not comparable):
+
+| | peak | how it was measured |
+|---|---:|---|
+| plain decode, held-out prompt | **14.48 tok/s** | 867-token prompt, 128 forced tokens, the settings below, one request |
+| plain decode, long request | **20.5 tok/s** | 12,317 tokens, free-running long-form text, 2026-12-04, earlier settings (GGUF + down mirror, direct reads, `host_ram_gb = 118`), one run |
+| prefill | **81.0 tok/s** | 1,060-token prompt, the settings below |
+
+The long-request figure is not a matched rate: free-running text revisits the same experts and its output differs between
+runs. Use the held-out table for comparisons.
+
+Host: RTX 3090 (CUDA 0, x16) + RTX 5060 Ti (CUDA 1, x8), Xeon W-2235 (governor `performance`), 125 GiB, `vm.swappiness = 150`,
+driver 620.70.06, kernel 6.18.60. Model: `DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS`, 5 shards, 165.30 GB, 2.396 bits/weight
+(551.9 B parameters; gate/up IQ1_S 10 layers, IQ2_XXS 15, IQ2_S 15; down IQ2_S 15, IQ3_XXS 15, IQ2_XS 6, IQ2_XXS 3,
+Q2_K 1), plus Engram IQ4_NL (110.60 GB, 4.5 bits/weight). Config:
+`configs/bench/deepseek_v41_ud_iq2xxs_generic_dual_gpu.toml`; ggml with `patches/ggml` through 0037.
+Three held-out prompts (1,040 / 867 / 1,060 tokens), 128 forced decode tokens each, 384/384 tokens equal in every
+completed run. Decode is per request (`REQUEST-DECODE-WALL`); "all three" is 384 tokens over the three walls.
+
+| code | decode per prompt | all three | prefill |
+|---|---|---:|---|
+| before: GGUF + down mirror, AVX2 IQ2_S, f116dee1 + pack code (mean of 2) | 12.92 / 13.33 / 11.34 | 12.47 | 63.7 / 71.5 / 79.3 |
+| pack + IQ2_S AVX-512, f116dee1 + pack code (mean of 2) | 13.79 / 14.47 / 12.42 | **13.50** | 65.2 / 72.7 / 81.0 |
+| 891ab125 (after cleanup), repo config (mean of 2) | 13.68 / 14.38 / 12.31 | 13.40 | 63.5 / 72.6 / 80.5 |
+
+Details: `docs/experiments/dsv41-ud-single-host-decode-2026-12-02.md`.
+
+Start with a clean file cache: the run leaves only 7.8-8.1 GB of MemAvailable, and two runs started after another model
+had been read into the cache were stopped by the memory guard (swap-out above 128 MiB/s).

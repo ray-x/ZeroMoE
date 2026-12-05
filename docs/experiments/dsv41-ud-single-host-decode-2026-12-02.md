@@ -1,5 +1,9 @@
 # DeepSeek V4.1 Flash UD-IQ2_XXS, single host A: plain decode 6.3 -> 15.8 tok/s and where the rest goes (2026-12-02)
 
+> This is a dated log. Current settings and rates: the last two sections ("Expert pack files and the IQ2_S AVX-512 kernel"
+> and "Cleanup for merge", 2026-12-05). Rates before 2026-12-04 predate a DDR pin leak that gave wrong expert weights.
+> Peak rates: `configs/bench/perf-baselines.md`, "pack files + IQ2_S AVX-512".
+
 Host A: RTX 3090 (PCIe x16) + RTX 5060 Ti (x8), Xeon W-2235 (**PCIe 3.0**: `nvidia-smi` max link gen 3 on both), 125 GiB RAM, model on a Samsung 980 PRO NVMe.
 Binary `d664fbc6-dirty` (branch `feature/dspark-general-optimization` + the uncommitted allocator/prefetch diff), ggml 8baabd53b + this branch's patch series.
 Workload: 958-token prompt, 64 tokens, temperature 0, plain decode (no speculation). Artifacts (untracked): `build_mtp_results/2026-12-02-dsv41-ud-host-a/`
@@ -73,7 +77,7 @@ VRAM-evicted expert is not demoted back (`vram_evict_demote_to_ram = false`), an
 Setting `move_on_promotion = false` and `vram_evict_demote_to_ram = true` cut SSD reads 10-40x (203 -> 5 GB on the math prompt) and raised unseen-prompt decode from 3-6 to 7-8 tok/s; lowering
 `pinned_vram_capacity` to 1,000-1,500 cut uploads about 2x more and reached 10-11 tok/s (table in `configs/bench/perf-baselines.md`). The survey-matched prompt loses about 1-2 tok/s (14.1 -> 12.1-13.5).
 
-Tooling: `deepseek_route_trace_file` (root key) writes an ordered binary route trace (`ZRT1`: prefill/decode route ids per layer, plus records of the real VRAM misses and SSD reads of every decode call);
+Tooling (removed 2026-12-05, see "Cleanup for merge"): `deepseek_route_trace_file` (root key) wrote an ordered binary route trace (`ZRT1`: prefill/decode route ids per layer, plus records of the real VRAM misses and SSD reads of every decode call);
 `tools/expert_cache_policy_sim.py` replays it. With the DDR copy kept, the simulator reproduces the engine: SSD reads within about 1-2 per token and uploads within about 10%. On a 11-request trace it estimates
 the miss cost per token (4.3 ms per SSD read, 0.9 ms per upload) at 94 ms with 2,650 pins and 6 dynamic slots per layer, 55 ms with 2,000 pins, 45 ms with 1,000 pins, and 45 ms with no pins; LRU beat LRFU for the dynamic slots
 at every split. The simulator's drop-on-promotion mode over-predicts the engine's SSD reads (it bounds them), so only the keep-the-copy mode is calibrated.
@@ -992,3 +996,87 @@ request, no growth over 33 minutes; lowest MemAvailable 8.2 GiB. Direct: file ca
 7.3 GiB (anonymous memory 1 GiB higher). Neither was killed or blocked by the memory guard. Decode was faster with
 direct reads in all 13 completed requests (+1-5%, e.g. 14.49 -> 14.68, 10.89 -> 11.48 tok/s). The 16k long-form
 request stopped at the server's 600 s limit in both runs (12,317 tokens at 20.5 tok/s with direct reads).
+
+### `host_ram_gb` 120 and 121 with `vm.swappiness = 150` (2026-12-05, one run each)
+
+RTX 3090 + RTX 5060 Ti, UD-IQ2_XXS, commit `f116dee1`, direct reads + full down copy, three unseen prompts, 128 forced
+tokens each.
+
+| `host_ram_gb` | result | prefill tok/s | decode tok/s per prompt |
+|---|---|---|---|
+| 119 (2026-12-04, swappiness 100) | 384/384 tokens | 62.9 / 71.3 / 79.1 | 12.93 / 13.33 / 11.33 |
+| 120 | 384/384 tokens, no OOM kill | 64.7 / 72.0 / 80.3 | 12.87 / 13.03 / 10.37 |
+| 121 | third request failed, `native graph runtime scratch allocation failed` | 66.2 / 72.5 / - | 13.12 / 13.47 / - |
+
+120 fits again but shows no decode gain: total 11.12 against 11.58 tok/s, with the third prompt 8% slower. The cause is
+not established. The user accepted 13-14 tok/s decode as good enough for now (2026-12-05); decode work stops here.
+
+### Expert pack files and the IQ2_S AVX-512 kernel (2026-12-05)
+
+Two 4 KiB-aligned files (gate+up, down), one record per expert, so a direct read lands in the RAM slab with no staging
+copy (`memory/expert_pack.hpp`, `tools/build_expert_pack.py`, config keys `expert_pack_gate_up`, `expert_pack_down`).
+Full files: 89.65 GiB gate+up on the Samsung (`/home`) and 56.49 GiB down on the KIOXIA (`/data`), verified against the
+model with 0 mismatches. `patches/ggml/0037` adds an AVX-512BW+VL path to ggml's IQ2_S x Q8_K dot: bit-identical (0 of
+56,033,280 IQ2_S expert rows of this model differ, synthetic activations), 1.17-1.18x on one core.
+
+Host A: RTX 3090 (CUDA 0) + RTX 5060 Ti (CUDA 1), Xeon W-2235 (governor `performance`), 125 GiB, `vm.swappiness = 150`,
+driver 620.70.06, kernel 6.18.60. Model `DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS` (5 shards, 165.30 GB, 2.396 bits/weight)
+plus Engram IQ4_NL. Commit `f116dee1` plus the uncommitted pack code. `host_ram_gb = 119`, direct reads, split strategy,
+5 lane threads, three unseen prompts (1,040 / 867 / 1,060 tokens), 128 forced decode tokens each; every run sampled the
+same token at all 384 steps and ran with no compiler on the host. Decode is per request (`REQUEST-DECODE-WALL`), "all
+three" is 384 tokens over the three walls. The A side reads gate+up from the GGUF and down from the full down mirror;
+the pack side reads both from the pack.
+
+| expert reads | IQ2_S kernel | decode per prompt, run 1 / run 2 | all three | prefill, run 1 | SSD wait per token |
+|---|---|---|---:|---|---:|
+| GGUF + mirror | AVX2 | 13.03/13.36/11.33, 12.80/13.30/11.34 | 12.51 / 12.42 | 63.7/71.5/79.3 | 17.4-17.8 ms |
+| GGUF + mirror | AVX-512 | 13.09/13.50/11.40, 13.17/13.56/11.37 | 12.60 / 12.62 | 63.6/71.4/79.2 | 17.0-17.6 ms |
+| pack | AVX2 | 13.65/14.35/12.24, 13.61/13.91/12.14 | 13.35 / 13.17 | 64.5/72.7/80.8 | 11.5-11.6 ms |
+| pack | AVX-512 | 13.84/14.48/12.42, 13.73/14.45/12.42 | **13.52 / 13.48** | 65.2/72.7/81.0 | 11.5 ms |
+
+Means of two runs: pack +6.4%, IQ2_S kernel +1.2%, both +8.3% (13.50 against 12.47 tok/s). SSD reads 4.71, uploads 381 MB
+and CPU experts 46.5 per token in every arm.
+
+CPU time (`perf record -e task-clock:u`, three requests each, GGUF + mirror): the IQ2_S kernel's CPU time fell from
+22.6 to 19.4 s (1.16x), the other dot kernels did not move (IQ2_XXS 14.0 -> 13.9 s, IQ1_S 9.6 -> 9.5, IQ3_XXS 8.0 -> 8.0,
+IQ2_XS 3.1 -> 3.1), the five lane threads together 63.0 -> 59.5 s and the lane's elapsed time 20.2 -> 19.6 s. The main
+thread spends about 45% of all CPU time spinning in the CUDA driver. IQ2_XXS already had AVX-512 (patch 0009). An IQ2_XS
+AVX-512 prototype reached only 1.03x and was not turned into a patch. The "ms per CPU expert" log figure includes the
+time the lane spends reading SSD-only experts, so it is not a pure compute figure.
+
+The `nsys` trace of this build recorded no kernel table on this host, so there is no new per-kernel split of the token.
+
+### Verification of the cleaned-up build (2026-12-05)
+
+Commit `891ab125`, the repo config, same host, prompts and forced tokens as the table above.
+
+| run | tokens | decode per prompt | all three | prefill | memory guard |
+|---|---|---|---:|---|---|
+| 1 | 0/384 | - | - | - | blocked during startup (swap-out 210 MiB/s), all requests refused |
+| 2 | 113/384 | - | - | 63.7 / - / - | blocked after the first prefill (MemAvailable 6.0 GB, swap-out 181 MiB/s) |
+| 3 | 384/384 | 13.69/14.39/12.30 | 13.40 | 62.2/72.5/80.4 | no block |
+| 4 | 384/384 | 13.66/14.36/12.31 | 13.39 | 64.7/72.6/80.6 | no block |
+
+Runs 1 and 2 came after an Inkling-2-Mini check had read a 15.7 GB model file; for runs 3 and 4 the model files were
+dropped from the file cache first (`posix_fadvise`) after five quiet minutes. The stale cache is the likely cause of the
+blocks but was not tested by re-creating it. The lowest MemAvailable in runs 3 and 4 was 7.8 and 8.1 GB.
+
+Decode-lane reads (`[DSV41-DECODE-LANE-READS]`, per decode token, three prompts of run 3): 3.4-6.2 experts read from the
+SSD by the lane, 7.0-12.9 ms reading against 31.3-38.3 ms for the rest of the lane, so reads are 16-25% of the lane's
+time. DDR misses sent to the GPU in layers with lane reads: 730-1,399 per 127 tokens. Overlapping these reads with
+computing some of those misses on the CPU has not been tried.
+
+### Cleanup for merge (2026-12-05)
+
+- `deepseek_cpu_lane_pin`, `deepseek_decode_lane_reads` and `deepseek_decode_gpu_merge`, named in the sections above, are
+  no longer config keys: all three behaviours are always on for single-token decode (lane reads need the `split`
+  strategy). Pinning is skipped when the lane would not leave a physical core free.
+- The route trace (`deepseek_route_trace_file`, format `ZRT1`) and the six scripts that read it
+  (`tools/expert_cache_policy_sim.py`, `expert_prefetch_study.py`, `expert_prefetch_replay.py`,
+  `expert_block_verify_study.py`, `expert_vram_study.py`, `expert_pilot_recall.py`) are removed; they are in git history
+  at `f116dee1`. Earlier sections that cite them describe that code.
+- The untracked run directories under `build_mtp_results/2026-12-02-dsv41-ud-host-a` that this document cites (run logs,
+  traces, helper scripts) are deleted. Only the inputs of the held-out benchmark are kept there: `bench3.sh`,
+  `generic-run.sh`, `bench3-report.py`, `req-heldout/`, `forced-heldout/`, `fixed1.tok`.
+- The best measured settings are now in `configs/bench/deepseek_v41_ud_iq2xxs_generic_dual_gpu.toml`; the prefill pin
+  survey it uses is `configs/bench/deepseek_v41_ud_iq2xxs_prefill_pins.txt`.
