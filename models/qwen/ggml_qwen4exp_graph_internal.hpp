@@ -68,6 +68,8 @@ extern "C" cudaGraph_t zeromoe_ggml_cuda_get_captured_graph(
     ggml_backend_t backend, const ggml_tensor *first_node);
 extern "C" void *zeromoe_qwen4exp_unpack_staged_payload_kernel_ptr();
 
+#include "qwen4exp_qsa.hpp"
+
 namespace qwen4exp_graph {
 
 inline bool full_graph_enabled_for_engine(const StreamingEngine &engine) {
@@ -512,6 +514,9 @@ struct FullGraph : zeromoe::graph::GraphCore {
     float *k = nullptr, *v = nullptr;
   };
   std::vector<PrevKv> prev_kv_inputs;
+  // Sparse attention: the key inputs and outputs of the indexer layers (qwen4exp_qsa.hpp).
+  std::vector<QsaPrefillIO> qsa_prefill;
+  QsaShared qsa_shared;
 
   uint64_t graph_generation = 0;
   int Hkv = 0;
@@ -1091,6 +1096,9 @@ struct CompletionPayloadBinding {
     kv_k.clear();
     kv_v.clear();
     kv_layers.clear();
+    qsa_prefill.clear();
+    qsa_shared = {};
+    prev_kv_inputs.clear();
     gdn_state_out.clear();
     gdn_hist_out.clear();
     kv_state_k.clear();

@@ -1998,9 +1998,13 @@ if (fam == ModelFamily::Qwen4Exp) {
         dense_preload_manifest.push_back(p + "ssm_out.weight");
       } else {
         // Full-attention layer: fused Q|gate projection (interleaved per
-        // head), per-head QK norms, plain K/V, output projection. Indexer
-        // tensors (indexer.*) deliberately NOT preloaded -- QSA is deferred;
-        // these layers run dense over the full KV cache in v1.
+        // head), per-head QK norms, plain K/V, output projection. The indexer
+        // is loaded only for sparse attention; without it these layers run
+        // dense over the full KV cache.
+        if (engine.qwen4exp_sparse_attention && file.tensors.count(p + "indexer.k_proj.weight"))
+          for (const char *name : {"indexer.k_proj.weight", "indexer.q_proj.weight", "indexer.k_norm.weight",
+                                   "indexer.q_norm.weight"})
+            dense_preload_manifest.push_back(p + name);
         dense_preload_manifest.push_back(p + "attn_q.weight");
         dense_preload_manifest.push_back(p + "attn_k.weight");
         dense_preload_manifest.push_back(p + "attn_v.weight");

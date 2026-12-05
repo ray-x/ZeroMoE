@@ -902,6 +902,7 @@ if(GGML_CUDA)
         models/qwen/ggml_qwen4exp_graph_placement.cpp
         models/qwen/ggml_qwen4exp_graph_run.cpp
         models/qwen/ggml_qwen4exp_graph_window.cpp
+        models/qwen/qwen4exp_qsa.cpp
         models/qwen/ggml_qwen4exp_graph_promote.cpp
         models/qwen/cold_ffn_fused.cpp
         models/qwen/remote_expert_lane.cpp
@@ -1036,6 +1037,7 @@ if(GGML_CUDA)
         models/qwen/ggml_qwen4exp_graph_placement.cpp
         models/qwen/ggml_qwen4exp_graph_run.cpp
         models/qwen/ggml_qwen4exp_graph_window.cpp
+        models/qwen/qwen4exp_qsa.cpp
         models/qwen/ggml_qwen4exp_graph_promote.cpp
         models/qwen/cold_ffn_fused.cpp
         models/qwen/remote_expert_lane.cpp

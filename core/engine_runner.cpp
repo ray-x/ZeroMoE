@@ -303,6 +303,7 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
   qwen4exp_full_graph_configure(config.qwen4exp_full_graph,
                                 config.qwen4exp_full_graph_decode,
                                 config.qwen4exp_prefill_state_handoff);
+  engine.qwen4exp_sparse_attention = config.qwen4exp_sparse_attention;
   ram_mgr.configured_total_experts =
       std::max(0, config.ram_cache_total_experts);
   // Must be set BEFORE the [PIN] preload block below -- that's where the

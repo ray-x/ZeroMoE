@@ -190,16 +190,17 @@ ggml_tensor *resident_tensor(
 
 bool graph_dense_weight_name(const std::string &name) {
   // Keep this list aligned with the names consumed by build_graph(). Routed
-  // *_exps tensors have their own residency policy; indexer/NextN tensors are
-  // not part of this v1 graph, and absorbed-MLA tensors are unused here.
+  // *_exps tensors have their own residency policy; NextN tensors are not part
+  // of this graph, and absorbed-MLA tensors are unused here. Indexer tensors are
+  // resident only when sparse attention loads them.
   if (name.find("_exps.weight") != std::string::npos ||
-      name.find("indexer") != std::string::npos ||
       name.find("nextn") != std::string::npos ||
       name.find("attn_k_b.weight") != std::string::npos ||
       name.find("attn_v_b.weight") != std::string::npos ||
       name.find("attn_output_a.weight") != std::string::npos)
     return false;
   return name.find("attn") != std::string::npos ||
+         name.find(".indexer.") != std::string::npos ||
          name.find("hc_") != std::string::npos ||
          name.find("ssm_") != std::string::npos ||
          name.find("ple_") != std::string::npos ||

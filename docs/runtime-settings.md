@@ -124,3 +124,24 @@ reproduction commands, measured timings, and the memory tradeoff.
 Full-GPU Qwen graphs omit the artificial CPU staging node and compute the
 prefill output projection on GPU. `tests/qwen4exp_bee_fullgpu_compare.sh`
 checks warm prefill and matched first-to-last decode performance against Bee.
+
+## Qwen4 sparse attention
+
+`qwen4exp_sparse_attention = true` (default `false`) runs a full-attention layer that carries an indexer the way
+llama.cpp does: each token scores the mean key of every earlier block of 4 positions, keeps the best `top_k / 4` blocks
+and its own incomplete block, and attends to those cells only. Up to `top_k` (2048) tokens of context this is dense
+attention, with bitwise identical output. It works with plain prefill and decode; MTP, the prompt cache, a decode
+window, a second GPU and layer ranges are refused. The decode key cache adds 640 bytes per context position per
+indexer layer (0.24 GiB for 10 layers at 40K context).
+
+Qwen4-35B-A3B UD-IQ4_NL, RTX 3090, 2026-12-06 (dense / sparse, tok/s):
+
+| Prompt tokens | Prefill | Decode |
+|---|---|---|
+| 5,873 | 4562 / 4415 | 119.8 / 110.6 |
+| 14,527 | 4189 / 4058 | 115.9 / 108.5 |
+| 29,693 | 3443 / 3199 | 111.0 / 107.7 |
+
+On a 13,425-token prompt, teacher-forced for 16 frames against llama.cpp `a105b192`, the mean logit cosine was
+0.961-0.975 sparse and 0.941-0.956 dense across four prefill chunk sizes. The first frame
+is about 0.97 in both modes; per-layer parity of this model is not yet established.

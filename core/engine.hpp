@@ -1080,6 +1080,8 @@ public:
     };
     PromptStateCache prompt_state_cache;
     bool prompt_cache = false;
+    // Qwen4 sparse attention (models/qwen/qwen4exp_qsa.hpp), from the config key of the same name.
+    bool qwen4exp_sparse_attention = false;
     double attn_score_gpu_max_vram_gb = 2.0;
     // Set from EngineConfig::attn_score_gpu_max_context -- see that field's
     // own comment. 0 = no cap (mirror sized to the full context_size).

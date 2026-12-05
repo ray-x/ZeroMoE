@@ -148,6 +148,7 @@ void qwen4exp_full_graph_shutdown() {
   zeromoe::graphcfg::log_consulted("qwen4exp-full-graph");
   qwen4exp_full_graph_state_shutdown();
   prefill_state_carry_release();
+  qsa_release();
   // Explicit, EARLY teardown (before the CUDA driver itself starts
   // shutting down) is why this function exists at all -- see g_graph's
   // own destroy()'s comment. The two Phase 2 suffix globals are exactly
@@ -925,6 +926,13 @@ size_t qwen4exp_full_graph_decode_state_bytes(const StreamingEngine &engine,
       const size_t layer_kv =
           kv * Hkv * hd * ggml_type_size(qwen4exp_decode_kv_type());
       if (!add(layer_kv) || !add(layer_kv))
+        return 0;
+    }
+    if (qwen4exp_graph::qsa_layer(engine, l)) {
+      // Sparse attention's key cache: one F32 key per position and one per block of 4 (qwen4exp_qsa.cpp).
+      const size_t key = static_cast<size_t>(std::max(0, engine.model_file.get_config_int("attention.indexer.key_length"))) *
+                         sizeof(float);
+      if (!add(kv * key) || !add((kv / 4 + 1) * key))
         return 0;
     }
     if (qwen4exp_is_ple_layer(c, l)) {

@@ -138,7 +138,7 @@ inline ggml_tensor *attention_decode(
     ggml_tensor *v_storage, ggml_tensor *positions, ggml_tensor *indices,
     ggml_tensor *mask, std::vector<ggml_tensor *> *norm_nodes = nullptr,
     const std::function<void(const char *, ggml_tensor *)> &probe = {},
-    int n_tokens = 1) {
+    int n_tokens = 1, int n_kv_max = 0) {
   // n_tokens > 1 is a decode window: positions has n entries, indices has
   // Hkv * n rows (token-major), mask is [capacity, n] with causal rows.
   const int n = n_tokens;
@@ -199,6 +199,8 @@ inline ggml_tensor *attention_decode(
   ggml_tensor *attn = ggml_flash_attn_ext(
       ctx, q, kcache, vcache, mask,
       1.0f / std::sqrt(static_cast<float>(g.hd)), 0.0f, 0.0f);
+  if (n_kv_max > 0)  // sparse attention: the mask's finite entries are the cells to read
+    ggml_flash_attn_ext_set_n_kv_max(attn, n_kv_max);
   diag("full_attn", attn);
   ggml_tensor *gate = ggml_view_3d(
       ctx, qfull, g.hd, g.H, n, sizeof(float) * g.hd * 2,

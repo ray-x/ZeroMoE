@@ -137,6 +137,8 @@ bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
   // h * kv_capacity + pos_base, not pos_base * Hkv + h.
   for (int h = 0; h < g.Hkv; ++h)
     indices[h] = h * g.kv_capacity + pos_base;
+  if (!qsa_decode_inputs(g, pos_base))
+    return false;
   const auto t_prep = std::chrono::steady_clock::now();
 
   if (g.layer_timing_enabled) {
@@ -601,6 +603,7 @@ bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
     ggml_backend_tensor_get(g.final_streams, engine.qwen4exp_wide_out.data(), 0,
                             wide_n * sizeof(float));
   }
+  qsa_decode_done(g, pos_base);
   g.decode_last_pos = pos_base;
   g.decode_host_state_dirty = prefill_state_handoff_enabled();
 
@@ -809,6 +812,8 @@ bool qwen4exp_full_graph_run(StreamingEngine &engine, float *hidden_states,
 
   if (!prefill_state_carry_load(g, pos_base))
     return fail("recurrent state of the earlier chunks is not available");
+  if (!qsa_prefill_inputs(g, pos_base))
+    return fail("sparse-attention keys of the earlier chunks are not available");
   for (size_t i = 0; i < g.gdn_layers.size(); ++i) {
     const int l = g.gdn_layers[i];
     if (!g.prefill_device_state_inputs &&
@@ -925,6 +930,8 @@ bool qwen4exp_full_graph_run(StreamingEngine &engine, float *hidden_states,
              g.prefill_resident_planes.size(), g.prefill_resident_h2d_bytes,
              g.prefill_resident_d2d_bytes);
   }
+  if (!qsa_prefill_save(g, pos_base))
+    return fail("sparse-attention key readback failed");
   if (!g.decode_mode && !prefill_state_carry_save(g, pos_base + S))
     return fail("could not keep the recurrent state for the next chunk");
   qwen_probe_dump(g);

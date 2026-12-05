@@ -726,6 +726,8 @@ struct EngineConfig {
   bool qwen4exp_full_graph = true;
   bool qwen4exp_full_graph_decode = true;
   bool qwen4exp_prefill_state_handoff = false;
+  // Qwen4 sparse attention over the indexer-picked blocks, as llama.cpp runs it. Off: dense attention.
+  bool qwen4exp_sparse_attention = false;
 
   // Decode-time (S==1) CPU-offload cap for genuine disk-cold misses:
   // instead of a REAL cache miss (not RAM- nor VRAM-resident, would need
@@ -2554,6 +2556,7 @@ inline bool EngineConfig::load(const std::string &path) {
       "qwen4exp_full_graph_decode", qwen4exp_full_graph_decode);
   qwen4exp_prefill_state_handoff = doc.root.get_bool(
       "qwen4exp_prefill_state_handoff", qwen4exp_prefill_state_handoff);
+  qwen4exp_sparse_attention = doc.root.get_bool("qwen4exp_sparse_attention", qwen4exp_sparse_attention);
   if (qwen4exp_option_b_layer < -1) {
     LOG_WARN("[CONFIG] qwen4exp_option_b_layer=%d is invalid -- disabling\n",
              qwen4exp_option_b_layer);
@@ -3867,6 +3870,8 @@ drop_pages     = false    # true = evict expert pages from OS cache after use
 # qwen4exp_full_graph = true
 # qwen4exp_full_graph_decode = true
 qwen4exp_prefill_state_handoff = false
+# Qwen4 sparse attention (indexer-picked blocks past top_k tokens of context)
+qwen4exp_sparse_attention = false
 
 # qwen4exp_graph_expert_vram_budget_gb: full-graph decode only. Generalizes
 # cpu_affinity_layers/device_expert_layers' whole-layer choice into a real

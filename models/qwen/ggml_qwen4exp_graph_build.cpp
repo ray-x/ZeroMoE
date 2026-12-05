@@ -1201,6 +1201,7 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
     }
   }
   if (!g.decode_mode) {
+    qsa_mark_prefill_outputs(g);
     for (ggml_tensor *t : g.kv_k) {
       ggml_set_output(t);
       ggml_build_forward_expand(g.graph, t);
