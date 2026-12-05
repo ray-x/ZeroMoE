@@ -10,7 +10,7 @@ index 21cd631..6caeb51 100644
  
  #define GROUP_MAX_EPS 1e-15f
  #define GROUP_MAX_EPS_IQ3_XXS 1e-8f
-@@ -22,6 +23,192 @@
+@@ -22,6 +23,190 @@
  
  #define UNUSED GGML_UNUSED
  
@@ -155,9 +155,7 @@ index 21cd631..6caeb51 100644
 +    int enabled = __atomic_load_n(&cached, __ATOMIC_RELAXED);
 +    if (enabled < 0) {
 +        __builtin_cpu_init();
-+        const char *disable = getenv("ZEROMOE_GGML_Q2_0_DISABLE_VNNI");
-+        const int detected = (!disable || disable[0] != '1') &&
-+            __builtin_cpu_supports("avx512vnni");
++        const int detected = __builtin_cpu_supports("avx512vnni") != 0;
 +        int expected = -1;
 +        __atomic_compare_exchange_n(&cached, &expected, detected, 0,
 +                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED);
@@ -203,7 +201,7 @@ index 21cd631..6caeb51 100644
  // some compilers don't provide _mm256_set_m128i, e.g. gcc 7
  #define MM256_SET_M128I(a, b) _mm256_insertf128_si256(_mm256_castsi128_si256(b), (a), 1)
  
-@@ -732,6 +919,9 @@ static inline __m256 q2_0_acc_block_avx2(const block_q2_0 * x, const block_q8_0
+@@ -732,6 +917,9 @@ static inline __m256 q2_0_acc_block_avx2(const block_q2_0 * x, const block_q8_0
  #endif
  
  void ggml_vec_dot_q2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
