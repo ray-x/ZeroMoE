@@ -1383,3 +1383,10 @@ guard blocks but had been dropped before the OOM run, so a clean cache does not 
 130.1-130.4 GB in completed runs and 128.7-130.0 GB in failed ones. One check of the merged build at
 `host_ram_gb = 114` (pinned 113) completed with 11.9 GB spare, at 12.94 tok/s decode (13.40 at 119) and 57.9 / 68.4 /
 74.9 prefill; this is a single run, not a matched comparison. The repo config is unchanged.
+
+**Update 2026-12-06: 119 stays the benchmark setting. Empty the caches first** (`sudo sh -c 'sync; echo 3 >
+/proc/sys/vm/drop_caches'`). A retry on a quiet box without that was OOM-killed (about 4 GiB of reclaimable kernel cache
+and 4.8 GiB of inactive file pages were not freed). A run right after emptying them passed: 384/384 tokens, decode
+13.70 / 12.70 / 12.27 (all three 12.86), prefill 64.8 / 72.5 / 80.8, lowest MemAvailable 8.2 GiB. Prompt 2 is 12% below
+the earlier 14.38: its CPU lane took 1.289 ms per expert against 0.983 on the same work, while snapper's hourly cleanup
+and a btrfs qgroup scan were running. Treat it as a disturbed sample, not a new baseline, and avoid the hourly timer.
