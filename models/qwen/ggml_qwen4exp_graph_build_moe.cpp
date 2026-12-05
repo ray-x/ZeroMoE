@@ -1297,8 +1297,7 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
         ggml_is_contiguous(ew.gate) && ggml_is_contiguous(ew.up) &&
         ew.gate->ne[0] == ew.up->ne[0] && ew.gate->ne[1] == ew.up->ne[1] &&
         ew.gate->ne[2] == ew.up->ne[2] && ew.gate->ne[2] >= 4 &&
-        ew.gate->ne[2] % 2 == 0 && ew.down->ne[0] == ew.gate->ne[1] &&
-        zeromoe::graphcfg::flag_on("ZEROMOE_QWEN4EXP_EXPERIMENT_GATE_UP_PAIR");
+        ew.gate->ne[2] % 2 == 0 && ew.down->ne[0] == ew.gate->ne[1];
 #endif
     const moe_routed::FfnNodes ffn =
         moe_routed::expert_ffn(ctx, ew, input3, ids, 0.0f, false,
