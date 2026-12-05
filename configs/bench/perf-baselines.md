@@ -1415,3 +1415,16 @@ series. Prefill and decode are the bench tool's rates; one request per run, run 
 
 All five runs: identical 64 tokens (SHA-256 `edc0d4de969e...`), full-graph gate passed. Pair on gives +13% prefill; the
 pair kernel ran 47 times per run (never with it off). IQ2_S, the other eligible type, was not measured on a model.
+
+## Qwen3.5/Qwen4 tokenizer change: text-prompt rows are not comparable across it (2026-12-06)
+
+The tokenizer now splits pre types `qwen35` and `qwen4` like llama.cpp; before, it produced more tokens than the model
+was trained with. `bench` drops newlines from a prompt file, and on that text `p16k_s1`/`p16k_s2` now encode to
+llama.cpp's 14,525/14,527 tokens (plus the chat template) instead of 15,627/15,629. Qwen 3.8 Flash UD-IQ3_XXS on
+`p16k_s2` is now 14,539 tokens, not 15,641, and generates different text.
+
+RTX 3090, governor `performance`, identical token IDs and 64 forced decode tokens, 1,450-token prompt: decode
+33.9 / 33.4 tok/s before and 34.3 / 34.4 after (the "after" build also has the always-on Q2_0 VNNI dot).
+
+Known, present before this change: on the same config a second 16K request in one process fails (CUDA illegal memory
+access, or the memory cap kills it on an older build).
