@@ -1355,7 +1355,7 @@ no helper (+11% / +16% / +15%); decode 10.37 against 10.56 (-2%, within noise). 
 |---|---:|---|
 | plain decode, held-out prompt | **14.48 tok/s** | 867-token prompt, 128 forced tokens, the settings below, one request |
 | plain decode, long request | **20.5 tok/s** | 12,317 tokens, free-running long-form text, 2026-12-04, earlier settings (GGUF + down mirror, direct reads, `host_ram_gb = 118`), one run |
-| prefill | **81.0 tok/s** | 1,060-token prompt, the settings below |
+| prefill | **81.3 tok/s** | 1,060-token prompt, the settings below (2026-12-06, `5bdaa395`) |
 
 The long-request figure is not a matched rate: free-running text revisits the same experts and its output differs between
 runs. Use the held-out table for comparisons.
@@ -1384,9 +1384,18 @@ guard blocks but had been dropped before the OOM run, so a clean cache does not 
 `host_ram_gb = 114` (pinned 113) completed with 11.9 GB spare, at 12.94 tok/s decode (13.40 at 119) and 57.9 / 68.4 /
 74.9 prefill; this is a single run, not a matched comparison. The repo config is unchanged.
 
-**Update 2026-12-06: 119 stays the benchmark setting. Empty the caches first** (`sudo sh -c 'sync; echo 3 >
-/proc/sys/vm/drop_caches'`). A retry on a quiet box without that was OOM-killed (about 4 GiB of reclaimable kernel cache
-and 4.8 GiB of inactive file pages were not freed). A run right after emptying them passed: 384/384 tokens, decode
-13.70 / 12.70 / 12.27 (all three 12.86), prefill 64.8 / 72.5 / 80.8, lowest MemAvailable 8.2 GiB. Prompt 2 is 12% below
-the earlier 14.38: its CPU lane took 1.289 ms per expert against 0.983 on the same work, while snapper's hourly cleanup
-and a btrfs qgroup scan were running. Treat it as a disturbed sample, not a new baseline, and avoid the hourly timer.
+### Baseline 2026-12-06: `5bdaa395`, `host_ram_gb = 119`, from emptied caches
+
+**Compare against this row.** 119 stays the benchmark setting. Empty the caches first (`sudo sh -c 'sync; echo 3 >
+/proc/sys/vm/drop_caches'`), and avoid snapper's hourly timer.
+
+| run (2026-12-06) | decode per prompt | all three | prefill | tokens | lowest MemAvailable |
+|---|---|---:|---|---|---:|
+| **baseline, 01:46** | **13.63 / 14.32 / 12.27** | **13.35** | **64.9 / 72.7 / 81.3** | 384/384 | 8.4 GiB |
+| second run, 01:56 | 13.70 / 12.70 / 12.27 | 12.86 | 64.8 / 72.5 / 80.8 | 384/384 | 8.0 GiB |
+
+Same host, model, prompts and forced tokens as the table above; binary SHA256 `f3fa049d7150`, ggml `8baabd53b` with the
+35-patch series (0022 dropped; manifest `b2df3ce90f72`), 118 GB pinned. Per decode token: 4.71 SSD expert reads, 381 MB
+uploaded, 46.5 CPU experts. The second run's prompt 2 is disturbed: its CPU lane took 1.289 ms per expert against 0.983
+on the same work while snapper's cleanup and a btrfs qgroup scan ran. A run on a quiet box without emptying the caches
+was OOM-killed (about 4 GiB of reclaimable kernel cache and 4.8 GiB of inactive file pages were not freed).

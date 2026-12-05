@@ -1073,6 +1073,19 @@ Stale file cache was first taken to be the cause. Run 6 shows it is not the whol
 margin on a 125.5 GiB host, and a GB or two of other memory use decides the outcome. In run 7 another session's server
 start was refused by the preflight check while this one was loading, so its rates may be slightly perturbed.
 
+Later runs of the same build at `host_ram_gb = 119`:
+
+| run | caches before | tokens | result |
+|---|---|---:|---|
+| 8 (01:28, quiet box) | model files dropped only; 4.0 GiB reclaimable slab | 0/384 | kernel OOM kill in `cudaHostRegister` during the first prefill |
+| 9 (01:46) | `drop_caches` = 3 | 384/384 | decode 13.63/14.32/12.27, all three 13.35; prefill 64.9/72.7/81.3; no block or kill |
+| 10 (01:56) | `drop_caches` = 3 | 384/384 | decode 13.70/12.70/12.27, all three 12.86; prefill 64.8/72.5/80.8; no block or kill |
+
+In runs 9 and 10, sampled every second: engine RSS peaked at 110.8 GiB; unreclaimable kernel memory rose from 0.2 to
+3.0-3.2 GiB while the engine pinned its RAM, and was 0.2 GiB again after exit. In run 10 `slabtop` accounted for only
+about 0.6 GiB of it. Why the reclaimable slab and file pages in runs 6 and 8 were not freed is not known. Decision: 119
+stays the benchmark setting, run from emptied caches; run 9 is the baseline.
+
 Decode-lane reads (`[DSV41-DECODE-LANE-READS]`, per decode token, three prompts of run 3): 3.4-6.2 experts read from the
 SSD by the lane, 7.0-12.9 ms reading against 31.3-38.3 ms for the rest of the lane, so reads are 16-25% of the lane's
 time. DDR misses sent to the GPU in layers with lane reads: 730-1,399 per 127 tokens. Overlapping these reads with
