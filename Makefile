@@ -19,7 +19,7 @@ else
     BUILD_DIR ?= build
 endif
 
-.PHONY: all build test check clean clean-all configure reconfigure test-components test-settings inventory-settings bench-io gguf-tool qwen4exp-pointer-spike bench-pointer-spike qwen4exp-staging-spike bench-staging-spike qwen-cpu-offload-graph-sandbox bench-cpu-offload-graph-sandbox
+.PHONY: all build test check clean clean-all configure reconfigure test-components test-settings inventory-settings bench-io gguf-tool qwen4exp-pointer-spike bench-pointer-spike qwen4exp-staging-spike bench-staging-spike qwen-cpu-offload-graph-sandbox bench-cpu-offload-graph-sandbox mlx
 
 all: build
 
@@ -66,6 +66,11 @@ check: test
 # Optional substring filters: make test-components ARGS="rope dequant".
 test-components:
 	tests/run_components.sh $(ARGS)
+
+# Native MLX backend (Apple silicon): build without the GGML/CPU engine.
+mlx:
+	cmake -S . -B build-mlx -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) -DZEROMOE_MLX_ONLY=ON
+	cmake --build build-mlx -j$(JOBS)
 
 test-settings: configure
 	cmake --build $(BUILD_DIR) --target graph_settings_test graph_settings_binding_test -j$(JOBS)

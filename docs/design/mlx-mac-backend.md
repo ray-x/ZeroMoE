@@ -1,0 +1,337 @@
+# MLX backend on macOS
+
+Status: **working path, layer-0 parity exact, full-model parity in progress**.
+The backend loads the oQ MLX checkpoint, tokenizes it, pages routed experts from
+the safetensors shards or the compact store, and generates coherent text.
+Layer-0 teacher-forced parity is now bit-exact through the routed experts and
+the layer output; full-model teacher-forced parity has not been accepted yet.
+
+## Scope
+
+- Platform: Apple Silicon, macOS.
+- Format: MLX safetensors directories with `config.json` and `tokenizer.json`.
+- First family: `inkling2_loop` (Inkling 2 Mini / Inkling 2 Small).
+- Entry point: `zeromoe_mlx` (`ZEROMOE_MLX_ONLY=ON` builds it without the GGML
+  CPU engine).
+
+## Memory policy
+
+Apple Silicon has one physical memory pool. The backend budgets the MLX
+recommended working set and treats it as the old "VRAM+DDR" tier; the rest of
+the expert table stays on NVMe.
+
+| Class | Size (Mini oQ4e) | Residency |
+|---|---:|---|
+| Dense + attention + router + controllers + norms | 1.69 GiB | Unified memory, **wired** by default; read on every layer visit |
+| Routed experts | 12.81 GiB | LRU cache in unified memory; cold experts read from the safetensors mmap on NVMe |
+| KV + convolution state | 0.06 GiB at 256 ctx | Unified memory, wired; grows with context |
+| Vision tower / DSpark MTP | ~1.2 GiB | DDR/NVMe; load only when requested |
+
+The default plan on a 16 GiB M3:
+
+```
+device budget             10.89 GiB  (92% of the 11.84 GiB recommended set)
+dense/attention            1.69 GiB
+state + workspace          1.06 GiB
+expert cache               8.14 GiB
+expert store on disk      12.81 GiB
+```
+
+`--expert-cache-gib` overrides the cache size. `--memory-fraction` moves the
+wired budget. A 32 GiB Mac fits the full expert table and should disable NVMe
+paging.
+
+## Loading and alignment
+
+Safetensors tensor offsets are only 8-byte aligned (often `6 mod 16`). MLX's
+vectorized copy paths assume a more aligned source and silently produced
+garbage/NaNs. `MlxTensorStore` copies each mapped tensor slice through a
+64-byte-aligned staging buffer before handing it to MLX. Expert slices are read
+directly from a process-lifetime read-only mmap, so the source pages remain
+file-backed and reclaimable by macOS.
+
+## Kernel layout
+
+The oQ layout is the oMLX runtime layout:
+
+- Sliding `attn.in_proj` rows: `q | k | v | r | gate | sink`.
+- Full `attn.q_proj` rows: `q | r | gate | sink`.
+- Full `k_proj`/`v_proj`: projection rows followed by dynamic-conv taps.
+- `mlp.experts.w13`: interleaved `[gate0, up0, gate1, up1, ...]` rows.
+- NVFP4 experts: `global_scale / (448 * 6)` is applied after the matmul.
+
+## Current validation
+
+Against an independent MLX layer-0 reference and the oMLX Python model:
+
+- Embedding, Q/K/V/R projection, clipping, relative table, mask and sink:
+  exact.
+- Attention: exact after porting oMLX's decode/verify Metal kernel and fixing
+  the short-convolution weight-dtype rounding.
+- Post-attention conv / MLP input: exact for the layer-0 trace.
+- Router logits, route IDs and route weights: exact for the layer-0 trace.
+- Expert math: 8.2e-8 relative RMS (float32 summation noise) with the same
+  routes. The earlier 4e-3 gap was not the gather kernel: oMLX's
+  `verify_experts.gather` is designed to reproduce `gather_qmm` bit for bit.
+  It was the NVFP4 tensor-scale placement. oMLX applies
+  `global_scale / (448 * 6)` in the matmul output dtype (bf16) before the fp32
+  activation, and folds the w2 scale into the fp32 route weights before the
+  weighted sum. Matching that placement closed the gap.
+- Layer-0 output: bit-exact after the MLP short convolution.
+- Full 48-visit trace (5 prompt tokens): visits 0-6 are bit-exact. Divergence
+  starts at visit 7 with 1.6e-5 relative RMS. It is two bf16 output elements
+  flipping by one ulp because oMLX's router normalization and the expert sum
+  reduce in a different float32 association order (7.6e-8 on the route
+  weights); there is no structural mismatch. Full-model logits agree on the
+  argmax at every prompt position, with 3e-3 to 1e-2 relative RMS.
+- The first full-attention layer (layer 5) needed two dynamic-conv fixes:
+  adding the bf16 static and dynamic taps in float32, and rounding the conv
+  result to the activation dtype before casting to the output dtype.
+- Coherent smoke: `The capital of France is` -> ` Paris.`; a 41-token country
+  prompt answered ` Brussels.`. This is a smoke check, not parity acceptance.
+
+## Next parity work
+
+The decode and short-prefill attention paths now use the oMLX Metal kernels.
+For prefill blocks longer than 32 queries the current fallback runs the decode
+kernel per query row; it is coherent but slower, and does not yet use oMLX's
+`flash_banded_attention` prefill kernel.
+
+The routed-expert path uses `gather_qmm` over a per-layer stack of the selected
+experts, matching oMLX's short-block math. oMLX's `verify_experts.gather` only
+reorders the same per-pair arithmetic to reuse weights, so it is a throughput
+optimization, not a parity requirement. The depth-mix kernel is already the
+oMLX kernel.
+
+On this 16 GiB M3 the expert table does not fit. Expert reads now use an
+optional compact store: one aligned record per expert, one `pread` per expert,
+and `gather_qmm` over the selected experts. The matched 5-token prompt runs at
+about 3.1 tok/s prefill and 3.1 tok/s decode for 32 generated tokens, up from
+0.25/0.88 with scattered safetensors reads. That is faster than oMLX 0.60
+(2.2 tok/s) on the same prompt. A 22-token chat prompt prefills at 4.5 tok/s and
+decodes at 3.0 tok/s.
+
+For prefill blocks of 128 or more query tokens, sliding layers use the ported
+oMLX flash prefill kernel; full-attention layers stay on the row-wise decode
+kernel. The threshold is tunable with `--flash-prefill-min-tokens`.
+
+Layer-0 flash attention is bit-exact with oMLX on a 242-token prompt. At the
+full-model level the mixed path (flash on sliding layers, row-wise on full
+layers) is closest to oMLX: 4.7e-2 relative RMS at the last position, versus
+5.8e-2 for row-wise everywhere and 1.35e-1 for flash on every layer; argmax
+matches in all three. Full-attention layers avoid the flash kernel because
+oMLX's long full-attention path uses NAX, which the flash kernel does not
+reproduce. Long-prompt wall time varies with system load and is not used to
+rank the kernels.
+
+The store is generated outside the repository:
+
+```
+python3 tools/build_mlx_expert_store.py \
+  --model <model-dir> \
+  --out <cache-dir>/Inkling-2-Mini-oQ4e-mtp-expert-store
+```
+
+It is ~12.8 GiB. The runtime falls back to safetensors when `--expert-store` is
+not supplied.
+
+### Expert cache policy: CUDA-matched LFRU + pinning
+
+The unified-memory expert cache uses the CUDA VRAM cache's policy:
+
+```
+score = last_used + hit_count * expert_evict_freq_bonus
+```
+
+- `expert_evict_freq_bonus` defaults to 64 (`--evict-freq-bonus`, or
+  `ZEROMOE_MLX_EVICT_FREQ_BONUS`). Hit counts halve every 4096 hits, matching
+  the CUDA cache's decay so a once-hot expert does not stay sticky after a
+  topic change.
+- Eviction picks the minimum score among entries that are not pinned.
+- A pinned set is excluded from eviction, mirroring `ExpertLocation::pinned`.
+
+The residency tiers also mirror the CUDA settings:
+
+| Setting | MLX flag | Default |
+|---|---|---|
+| Pinned hot-set budget | `--pinned-experts N` | 1024 |
+| Per-layer pins (0 = auto) | `--pin-topk-per-layer N` | 0 |
+| Pin distribution | `--pin-strategy per_layer_topk\|global_topn` | `per_layer_topk` |
+| Global-strategy floor | `--pin-global-floor-per-layer N` | 1 |
+| Tier-2 unpinned prewarm | `--pin-vram-lru-fraction F` | 0.0 |
+| Runtime pin after N hits | `--pin-threshold N` | 8 |
+| Decode-time repin | `--expert-repin`, `--expert-repin-swaps`, `--expert-repin-min-hits` | off, 4, 2 |
+
+`--usage-file PATH` ranks the startup set. Tier 1 loads and pins the selected
+experts; Tier 2 prewarms the next-ranked experts but leaves them evictable. The
+pin budget is capped at 75% of the estimated cache slots so a small
+`--expert-cache-gib` cannot consume the dynamic reserve. Runtime pinning also
+stops at that budget. If every dynamic slot is ever exhausted, the cache evicts
+the coldest pin and logs a warning rather than failing the load.
+
+On the 16 GiB M3 the automatic plan gives an 8.14 GiB expert cache. Held-out
+five-prompt misses (20-prompt survey, 1,024 pins):
+
+| `--expert-cache-gib` | Misses | Evictions | Swap used after |
+|---:|---:|---:|---:|
+| 8.14 (auto) | 1,764 | 848 | 3.8 GB |
+| 9.5 | 1,407 | 154 | 3.8 GB |
+| 10.5 | 1,376 | 0 | 5.3 GB |
+
+9.5 GiB cuts misses 20% with no extra pressure; 10.5 GiB adds only 2% and
+starts swapping. The default stays conservative for other apps, but 9.5 GiB is
+the recommended ceiling for this 16 GiB machine.
+
+`--dump-usage PATH` writes the per-(layer, expert) route histogram in the shared
+`layer expert count` format. `--prompt-file PATH` runs each non-empty line as a
+prompt in one process, resetting the model state between prompts but keeping
+the expert cache (a session).
+
+### Survey and residency results
+
+The initial survey set is `bench/inkling2_survey_prompts.txt` (the first five
+entries of the project's mixed survey set). Five-prompt session on the 16 GiB
+M3, 85 prompt tokens and 160 decoded tokens:
+
+| Residency | Expert misses | Evictions |
+|---|---:|---:|
+| cold, no usage file | 5,173 | 3,233 |
+| Tier-2 prewarm only, 30% (unpinned) | 4,655 | 3,315 |
+| CUDA-matched: 1,024 pinned + no Tier 2 | **4,102** | **3,186** |
+
+Pinning cuts misses by 12% versus the unpinned prewarm and 21% versus cold.
+The five prompts touch 2,879 distinct experts against 1,940 cache slots, so the
+cache remains capacity-bound; most of the remaining misses are prompt-specific
+experts outside the shared hot set.
+
+Held-out prompt (France, not in either survey), 32 decoded tokens:
+
+| Residency | Misses | Evictions |
+|---|---:|---:|
+| cold | 1,709 | 0 |
+| 5-prompt survey, unpinned 30% | 1,241 | 0 |
+| 20-prompt survey, 1,024 pinned | **941** | 14 |
+
+The broader 20-prompt survey (`inkling2_usage_20p.txt`, 2,927 rows) generalizes
+better to a held-out general-knowledge prompt than the 5-prompt set.
+
+Held-out general-knowledge set (`bench/inkling2_heldout_general.txt`, five
+prompts not in either survey), 51 prompt + 40 decoded tokens:
+
+| Residency (20-prompt survey unless noted) | Misses | Evictions | Decode |
+|---|---:|---:|---:|
+| cold, no usage file | 2,629 | 689 | 1.37 tok/s |
+| Tier-2 prewarm 30%, no pins | 2,095 | 731 | 1.81 tok/s |
+| 512 pins | 2,145 | 717 | 1.76 tok/s |
+| 1,024 pins, 5-prompt survey | 1,897 | 981 | 2.75 tok/s |
+| **1,024 pins, 20-prompt survey** | **1,764** | 848 | **3.03 tok/s** |
+
+The 20-prompt survey with 1,024 pins cuts misses by 33% versus cold and 16%
+versus Tier-2-only. A 512-pin budget is worse than Tier-2-only on this held-out
+set: the pinned-but-unused experts consume dynamic capacity. The pin budget
+must cover enough of the workload; 1,024 is the CUDA default and works best
+here. The 1,024-pin rows also pay a 1.8-2.4 s startup preload.
+
+Wall-clock varies with OS page-cache state; miss and eviction counts are
+deterministic and are the primary comparison. The earlier pinned 5-prompt
+wall-clock was discarded because the data volume was 99% full at the time.
+
+Eviction-policy A/B at 8 decoded tokens per prompt:
+
+| Policy | Misses | Evictions |
+|---|---:|---:|
+| LRU (`--evict-freq-bonus 0`) | 3,428 | 1,488 |
+| LFRU, bonus 64 (default) | 3,418 | 1,478 |
+| LFRU, bonus 4096 | 3,397 | 1,457 |
+
+The policy difference is small at this cache size; the frequency term matters
+for longer, single-topic sessions where the working set fits and repeated hits
+compete with new experts.
+
+Wall-clock numbers for the pinning run are omitted deliberately: the internal
+data disk was at 99% capacity (5.2 GiB free) during that run, and expert reads
+degraded from ~2 ms to 20-50 ms per 4.3 MiB record. Miss counts are
+deterministic and remain comparable; rerun wall-clock after freeing disk space.
+
+### Expert I/O prefetch
+
+`--no-expert-prefetch` disables the background reader; it is on by default.
+During decode, the runtime records each visit's routed experts and, on the next
+token, prefetches the previous token's routes for visits up to
+`--expert-prefetch-window` ahead (default 4). The worker only performs `pread`
+into a 256 MiB host staging buffer; it makes no MLX calls. The main thread
+materializes staged records when it needs them, so no MLX object is touched
+from two threads.
+
+Measured behavior:
+
+- On the 8.14 GiB default cache, a single prompt's working set fits and the
+  previous token's experts are the most recently used; they are still resident,
+  so prefetch stages nothing. It does not help a workload that already fits.
+- Under 2 GiB cache pressure, the previous token's experts are evicted. Over 32
+  decode tokens prefetch staged 104 records, dropped 22, and consumed 60 (35
+  jobs, 0.13-0.23 s of background read). In the first cold pair, load time fell
+  from 17.4 s to 15.6 s and decode rose from 1.16 to 1.29 tok/s. Alternating
+  16-token warm runs were within noise.
+- Ceiling: when the compact store is page-cached, a miss is dominated by host
+  component copies and `mx::copy` to the GPU, not `pread`. Prefetch removes only
+  the read. It matters most when the disk is cold or throttled, which is exactly
+  when the earlier 20-50 ms/miss runs occurred.
+
+The remaining stall is new experts that were not in the previous token's route
+set; those cannot be predicted from token-to-token reuse.
+
+### Zero-copy expert records
+
+The compact store already returns one aligned record per expert. Materializing
+an expert used to copy every component (`w13`, scales, `w2`, ...) into a
+separate host buffer before the GPU upload. The components are now zero-copy
+host views into that one record, kept alive by a shared owner until the last
+view is released. This removes a ~4.3 MiB memcpy per miss from the critical
+path; the same bytes are uploaded.
+
+Matched France decode, 32 tokens, 8.14 GiB cache: expert load fell from
+3.59-3.61 s to 3.26 s. At 2 GiB cache, 16 tokens: load fell from 4.36-4.50 s
+to 2.58 s and decode rose from 2.67-2.71 to 3.85 tok/s. The 2 GiB comparison
+also benefited from a warmer page cache; the change itself is strictly fewer
+copies.
+
+The GPU upload then became the next lever. Each expert record is now copied to
+the GPU **once** as a `uint8` array and its components are typed `mx::view`
+slices of that buffer, replacing 4-6 separate `mx::copy` calls per expert.
+Matched France decode: 8.14 GiB load 3.26 -> 2.99 s and 32-token decode
+3.40 -> 4.23 tok/s; 2 GiB 16-token load 2.58 -> 2.44 s and decode
+3.85 -> 4.24 tok/s. Full-model logits against oMLX are unchanged (same
+relative RMS and argmax at every prompt position), so the typed views are
+value-identical.
+
+The upload still runs on the main thread; overlapping it would require a
+second MLX stream with an explicit event dependency.
+
+The decode loop still waits on the router indices once per layer to discover
+cache misses. Instrumentation on the matched 32-token run puts that wait at
+7.4-8.0 s (GPU work for the preceding attention/router segment) and host
+dispatch at 3.7-4.3 s, of which 3.6-4.2 s is blocking expert loading; pure
+slot-map and stack bookkeeping is ~0.08 s. A device-side slot map would
+therefore save under 1%, so it is not worth implementing on its own. Usage
+pinning/preload is a cold-start optimization, not a steady-state fix. The useful target
+is overlapping the NVMe expert loads with GPU work, for example by prefetching
+each layer's previous-token experts during decode.
+
+## ANE
+
+MLX does not expose the Apple Neural Engine. `backends/mlx/ane_bridge.mm` reports
+ANE availability through Core ML and is the boundary for a future
+MLProgram/Core ML subgraph path. The first milestone runs the graph on the Metal
+GPU.
+
+## Build
+
+```bash
+cmake -S . -B build-mlx -DCMAKE_BUILD_TYPE=Release -DZEROMOE_MLX_ONLY=ON
+cmake --build build-mlx -j
+./build-mlx/zeromoe_mlx --model /path/to/mlx-model --prompt "Hello" --ctx-size 2048
+```
+
+The full build also adds `zeromoe_mlx` on Apple Silicon when `ZEROMOE_MLX=ON`
+and MLX is found.

@@ -1,0 +1,9 @@
+# Inkling 2 Mini MLX expert-usage survey prompts.
+# First five entries of the project's standard mixed survey set
+# (bench/mimo_survey_prompts.txt); kept here so the MLX usage run is
+# reproducible and does not drift if that file is reordered.
+Explain how a hash table handles collisions and compare chaining with open addressing.
+Write a Python function that merges overlapping intervals, and explain its complexity.
+Summarize the causes and consequences of the French Revolution in five bullet points.
+What is the difference between TCP and UDP, and when would you choose each?
+Translate to French and German: "The meeting has been moved to Thursday afternoon because of the storm."
