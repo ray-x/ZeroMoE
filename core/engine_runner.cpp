@@ -338,6 +338,10 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
   engine.dsv41_prefill_expert_rounds = config.deepseek_prefill_expert_rounds;
   engine.dsv41_prefill_helper_slots = config.deepseek_prefill_helper_slots;
   engine.dsv41_prefill_read_ahead = config.deepseek_prefill_read_ahead;
+  engine.dsv41_cpu_lane_threads = config.deepseek_cpu_lane_threads;
+  engine.dsv41_cpu_lane_pin = config.deepseek_cpu_lane_pin;
+  engine.dsv41_decode_lane_reads = config.deepseek_decode_lane_reads;
+  engine.dsv41_decode_gpu_merge = config.deepseek_decode_gpu_merge;
   engine.dsv41_decode_moe_miss_strategy.store(
       config.deepseek_v41_decode_moe_strategy == "cpu" ? 1 :
       config.deepseek_v41_decode_moe_strategy == "split" ? 2 : 0,

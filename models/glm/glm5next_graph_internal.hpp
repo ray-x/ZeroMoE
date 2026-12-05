@@ -670,6 +670,8 @@ void v41_cache_moe_sites_drop(const FullGraph *g);
 // Largest S of a multi-token decode (verify) graph.
 constexpr int kV41MaxVerifyTokens = 8;
 void v41_cache_moe_sites_release_holds();
+void v41_decode_lane_stats_log_and_reset(uint64_t tokens);
+void v41_pin_decode_main_thread(bool pin);  // decode main thread on the core the pinned CPU lane leaves free  // per-request decode CPU-lane totals
 ggml_tensor *v41_build_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
                                  const int *token_ids,
                                  const int *decode_pos = nullptr);

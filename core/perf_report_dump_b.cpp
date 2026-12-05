@@ -413,17 +413,16 @@ void PerfCounters::dump_report_part5(double session_elapsed_s) const {
         uint64_t dok = n_decode_uring_ok.load();
         uint64_t dna = n_decode_uring_not_available.load();
         uint64_t dnp = n_decode_uring_not_packed.load();
-        uint64_t dtl = n_decode_uring_too_large.load();
         uint64_t dsf = n_decode_uring_submit_failed.load();
         uint64_t dsr = n_decode_uring_short_read.load();
-        uint64_t dtotal = dok + dna + dnp + dtl + dsf + dsr;
+        uint64_t dtotal = dok + dna + dnp + dsf + dsr;
         if (dtotal > 0) {
-            LOG_INFO("Decode-thread io_uring batches: %lu/%lu batched (%.1f%%) -- fallback cause: "
+            LOG_INFO("Decode-thread batch reads: %lu/%lu batched (%.1f%%; ring, or fetch threads above 64 requests) -- fallback cause: "
                      "%lu ring-not-available / %lu layer-not-packed (check gguf_tool verify!) / "
-                     "%lu batch-too-large / %lu submit-failed / %lu short-read\n",
+                     "%lu submit-failed / %lu short-read\n",
                      (unsigned long)dok, (unsigned long)dtotal,
                      100.0 * dok / dtotal,
-                     (unsigned long)dna, (unsigned long)dnp, (unsigned long)dtl,
+                     (unsigned long)dna, (unsigned long)dnp,
                      (unsigned long)dsf, (unsigned long)dsr);
         }
     }

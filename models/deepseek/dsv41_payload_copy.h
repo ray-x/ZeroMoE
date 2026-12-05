@@ -8,6 +8,10 @@
 extern "C" {
 #endif
 bool dsv41_copy_mapped_launch(const float *mapped_src, float *dst, size_t n, void *stream);
+// Decode lane merge: waits (on the GPU) until the CPU lane sets flag[0], then dst = gpu + lane and clears flag[0].
+// lane and flag are mapped pinned host memory. After 30 s without the flag it sets flag[1] and adds nothing.
+bool dsv41_lane_merge_launch(const float *gpu, float *dst, const float *mapped_lane, unsigned *mapped_flag, size_t n,
+                             void *stream);
 #ifdef __cplusplus
 }
 #endif

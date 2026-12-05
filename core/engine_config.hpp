@@ -2214,6 +2214,10 @@ bool free_dense_host_copies = false;  // free the host copy of every dense tenso
 int deepseek_miss_upload_device = -1;  // DeepSeek decode: preferred CUDA device for expert uploads on a VRAM miss (-1: round robin over the GPUs)
 int deepseek_pin_device = -1;  // DeepSeek startup pins fill this CUDA device's slots first (-1: no preference)
 int deepseek_prefill_expert_rounds = 0;  // DeepSeek prefill: extra GPU rounds per layer for experts without a VRAM slot (0: CPU lane)
+int deepseek_cpu_lane_threads = 0;  // decode CPU lane threads; 0 = physical cores - 1
+bool deepseek_cpu_lane_pin = false;  // temporary A/B: one decode lane thread per physical core
+bool deepseek_decode_lane_reads = false;
+bool deepseek_decode_gpu_merge = false;
 int deepseek_prefill_read_ahead = 0;  // DeepSeek prefill: read next-layer experts the router pilot names this often (0: off)
 // DeepSeek prefill rounds also on the second GPU: staging slots there, loaded over its own PCIe link (0: off).
 int deepseek_prefill_helper_slots = 0;
@@ -2470,6 +2474,10 @@ inline bool EngineConfig::load(const std::string &path) {
   deepseek_route_trace_file = doc.root.get_str("deepseek_route_trace_file");
   deepseek_pin_device = (int)doc.root.get_int("deepseek_pin_device", -1);
   deepseek_prefill_expert_rounds = (int)std::clamp<long long>(doc.root.get_int("deepseek_prefill_expert_rounds", 0), 0, 16);
+  deepseek_cpu_lane_threads = (int)std::clamp<long long>(doc.root.get_int("deepseek_cpu_lane_threads", 0), 0, 64);
+  deepseek_cpu_lane_pin = doc.root.get_bool("deepseek_cpu_lane_pin", false);
+  deepseek_decode_lane_reads = doc.root.get_bool("deepseek_decode_lane_reads", false);
+  deepseek_decode_gpu_merge = doc.root.get_bool("deepseek_decode_gpu_merge", false);
   deepseek_prefill_read_ahead = (int)std::max<long long>(doc.root.get_int("deepseek_prefill_read_ahead", 0), 0);
   deepseek_prefill_helper_slots = (int)std::clamp<long long>(doc.root.get_int("deepseek_prefill_helper_slots", 0), 0, 256);
   deepseek_miss_upload_device = (int)doc.root.get_int("deepseek_miss_upload_device", -1);

@@ -274,7 +274,6 @@ struct PerfCountersPart07 : PerfCountersPart06 {
     std::atomic<uint64_t> n_decode_uring_ok{0};
     std::atomic<uint64_t> n_decode_uring_not_available{0};
     std::atomic<uint64_t> n_decode_uring_not_packed{0};
-    std::atomic<uint64_t> n_decode_uring_too_large{0};
     std::atomic<uint64_t> n_decode_uring_submit_failed{0};
     std::atomic<uint64_t> n_decode_uring_short_read{0};
 

@@ -775,3 +775,220 @@ equal to the helper-off run.
 7 / 18 is +11%, +16% and +15% on prefill. Decode read 1-2% lower in every helper run (all six, 10.32-10.50, against
 10.54-10.83 without): under the 3% noise bar, cause not looked at. 7 rounds x (33 + 18) = 357 covers the 344 experts a
 layer can have without a pin on the 3090; a smaller count would put the overflow on the CPU lane.
+
+## 2026-12-04: two DDR-load bugs (wrong expert weights); earlier numbers are affected
+
+- `ggml_deepseek_v41_graph.cpp` pinned every batch-loaded DDR block twice and released it once. Slots stayed pinned
+  until none was evictable.
+- `RAMSafetyManager::claim_or_wait` then silently reused slot 0, even pinned or loading. Several experts shared one
+  block and all but the last were computed with another expert's weights, in prefill and decode.
+
+Both are fixed: the extra pin is gone, and a claim that finds no evictable slot now returns `NoSlot`, which loads into a
+temporary block. Verified against the CPU-lane reference (867-token prompt): layer 0 routes identical, layer-1 outputs
+differ by more than 0.02 only where routes flipped (31 of 31, plus one token at 0.024), 128/128 decode tokens equal.
+
+Every DeepSeek V4.1 rate above this section was measured with the leak. It also froze the DDR cache on the experts
+preloaded or used first, which halved decode SSD reads on short sessions.
+
+Fixed build, three unseen prompts with forced decode tokens (RTX 3090 + RTX 5060 Ti, UD-IQ2_XXS):
+
+| variant | prefill 1040 / 867 / 1060 tok/s | decode tok/s | decode SSD reads/token |
+|---|---|---:|---:|
+| flagged DDR slots evicted first (old rule) | 53 / 55 / 63 | 9.00 | 6.06 |
+| old rule in prefill only (kept, `keep_copied_experts`) | 53 / 56 / 63 | 9.38 | 4.92 |
+| rule off everywhere | 53 / 51 / 58 | 10.0 | 3.44 |
+| helper, 7 rounds / 18 slots (two runs) | 59-60 / 63 / 71 | 9.3 | 5.0 |
+| helper + overlap, 14 rounds (two runs) | 58 / 60-61 / 68 | 9.3 | |
+| overlap without helper, 22 rounds | 57 / 59 / 67 | 9.4 | |
+
+- "Flagged" is `also_in_vram` (the expert was also copied to VRAM); such slots were the first DDR victims.
+- Tried and removed: protecting the hottest preloaded experts from prefill (replay predicted -40% SSD reads, engine
+  showed none); clearing the flag when VRAM evicts the expert (5.7-5.8 reads, little gain); overlapping prefill uploads
+  with compute (slower; the upload wait fell but the total did not).
+- The DDR replay does not reproduce the engine's misses (3.86 predicted, 6.06 measured): do not rely on it alone.
+
+### Prefill SSD reads
+
+With the helper, prefill waits 3.7-4.5 s of 14-18 s on SSD reads. The Samsung 980 PRO reads about 25 GB per prompt,
+busy in 97-98% of 0.25 s samples at 1.7 GB/s on average (raw O_DIRECT on idle drives: 2.3 GB/s at 1 read in flight,
+3.5 GB/s at 6). The main batch read fell back to primary-only preads above 64 requests (about 21 experts), so a mirror
+was mostly unused there. Large batches are now read by the `expert_fetch_threads` threads (one request each, same
+two-drive split, own O_DIRECT copy-out); batches up to 64 requests stay on the ring.
+
+Held-out prompts 1,040 / 867 / 1,060, RTX 3090 + 5060 Ti helper (7 rounds, 18 slots), UD-IQ2_XXS,
+`host_ram_gb = 118`, split copy `/data/zeromoe-mirror-ud-split` (14 GiB, 3,720 down planes), model evicted before
+each run, one run each, uncommitted code on 8a5e15bb. Same 384/384 forced-decode tokens in every run.
+
+| prefill tok/s | one drive | split |
+|---|---:|---:|
+| buffered | 60.0 / 63.4 / 71.3 | 61.1 / 64.6 / 73.4 |
+| direct | 54.3 / 62.9 / 71.2 | 59.4 / 64.4 / 73.1 |
+
+Decode 9.27-9.45 tok/s in all four. The split copy carried 29 / 13 / 14% of prefill bytes. Sending large batches
+through the ring in 64-request groups instead gave 48.8 / 57.5 / 64.9 direct on one drive (buffered 59.2 / 63.5 /
+70.4): the ring runs 8 io-wq workers, and every direct read is staged (experts are not 4 KiB-aligned) and copied out
+by one thread after the group completes. Which of the two costs more was not separated.
+
+Raw O_DIRECT reads of down planes: Samsung 3.56 GB/s, KIOXIA 3.15, both at once 6.68 (6 reads in flight each).
+
+### One expert on the CPU
+
+Standalone (`ggml_vec_dot_iq2_xxs_q8_K`, D 5120, F 2560, one token, warm OpenMP team): 2.62 ms on 1 thread, 0.73 on 4,
+0.51 on 6, 0.49 on 12; grouping 2-8 experts per call changes nothing (0.50-0.51). The engine's decode lane takes
+1.08 ms per expert (18,980 experts). The cause of the gap is not known yet.
+
+## 2026-12-04: plain decode, where a token goes and what was tried
+
+Goal set by the user: prefill 80, plain decode about 15, DSpark about 20 tok/s on host A. DSpark has no single-host
+decode loop (only `core/cluster_range_net.cpp`), so plain decode comes first.
+
+`nsys` on the current build (5 s of decode, forced tokens, `host_ram_gb = 120`, split strategy, 5 lane threads, 105
+ms/token): 3090 kernels 19.4 ms, host->3090 uploads 337 MB in 27.7 ms (12.2 GB/s), 5060 Ti kernels 2.8 ms, either GPU
+doing anything 48.9 ms; `cudaStreamSynchronize` blocked 41 ms over 374 calls. Engine counters for the same setting: SSD
+wait 18 ms/token (4.5 reads), CPU-lane merge wait 17-19 ms/token (49.7 experts on the CPU of 79 misses).
+
+Held-out prompts, one run per row unless noted, same 384/384 tokens in every completed run:
+
+| setting | decode tok/s | prefill 1,040 / 867 / 1,060 |
+|---|---:|---|
+| split, uploads to the 3090 (5 runs) | 9.56-9.75 | 59.9-60.2 / 64.7-65.2 / 73.3-73.4 |
+| no promotion (`promote_hit_threshold = 1e9`, `ram_vram_promote_top_k = 0`), 2 runs | 10.24, 10.42 | 59.9-60.1 / 58.7-58.9 / 67.0 |
+| all misses on the CPU (`cpu`) | 7.34 | 60.4 / 76.1 / 79.2 |
+| upload every miss (`h2d`) | 8.97 | 60.4 / 61.2 / 70.0 |
+| uploads round-robin over both GPUs | 9.72 | 60.2 / 64.9 / 73.2 |
+| no promotion + `cpu` | 5.37 | 59.9 / 59.4 / 68.8 |
+
+CPU lane. 4, 5 and 6 threads gave the same decode rate (9.58 / 9.65 / 9.56, two runs each) and 1.00-1.04 ms per expert.
+The UD shards mix quant types per layer (gate/up IQ1_S, IQ2_XXS or IQ2_S; down IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, one
+Q2_K), so the earlier IQ2_XXS-only standalone figure (0.51 ms) did not describe this model: with the real types the
+standalone kernel takes about 0.61 ms on 6 threads and 0.70 on 5. The engine uses about 2.39 instructions per cycle
+against 2.97 standalone for about the same instructions. Not the cause: 4 KiB pages, forced OpenMP spinning, extra idle
+OpenMP teams. In the thread samples, two lane threads shared a physical core in 69% of samples with two or more running.
+
+Pinning one lane thread per physical core, first core left to the main thread (temporary key `deepseek_cpu_lane_pin`):
+decode 9.90 / 9.93 against 9.75 in the same session, 0.943-0.949 ms per expert against 0.975, merge wait 14.0 ms against
+16.1. About +2%. Pinning through `OMP_PLACES`/`OMP_PROC_BIND` instead stopped both runs at load in the memory guard.
+
+Pinned lane + no promotion, 2 runs: decode 10.56 / 10.52 tok/s, prefill 59.7-59.9 / 58.6-58.8 / 67.0, same tokens.
+
+One layer on the 3090 (nsys event order): attention and routing 0.33 ms, then the layer's expert uploads one after the
+other (10.6 MB, 0.87 ms each), then expert compute 0.23 ms (it starts only after the last upload), then about 0.45 ms
+waiting for the CPU lane. Overlapping resident-expert compute with the uploads would save at most about that 0.2 ms per
+layer. Estimate (not measured): plain decode tops out around 11-12 tok/s with this quant on this host.
+
+Prefill depends on the decode before it. After a `cpu`-strategy decode the next prompts prefilled at 76.1 / 79.3 and
+75.8 / 79.1 tok/s (2 runs), against 64.7 / 73.1 after a pinned split decode in the same session; the first prompt was
+60 in all. The difference is SSD wait in those prefills (2.2 and 2.8 s against 4.2 and 3.9 s). What differs in DDR is
+not established (`cpu` decode also reads more from the SSD, 6.7 against 4.5 experts per token, and runs at 7.2 tok/s,
+so it is not a usable setting).
+
+Decode read-ahead (not kept). The next layer's router on this layer's FFN input, top-N ids, experts found only on disk
+handed to the prefetch workers. Same tokens in all runs:
+
+| variant | decode tok/s | SSD reads/token | main-thread own-read ms/token | ms per CPU expert |
+|---|---:|---:|---:|---:|
+| off (4 runs) | 9.81-10.10 | 4.5 | 18.4 | 0.89-0.93 |
+| top-6, pinned lane (1 run) | 9.89 | 6.2 | 9.1 | 1.02 |
+| top-3, pinned lane (1 run) | 9.99 | 4.8 | 12.8 | 0.97 |
+| top-6, unpinned lane (1 run) | 9.24 | 6.2 | 8.7 | 1.19 |
+
+The own-read time falls, but one layer of lead (about 2.6 ms) is less than an expert read, so the main thread then
+waits for reads still in flight, and the read threads slow the CPU lane.
+
+### Main thread, lane reads, GPU merge (2026-12-04, later)
+
+RTX 3090 (CUDA 0) + RTX 5060 Ti (CUDA 1), `DeepSeek-V4.1-Flash-UD-IQ2_XXS` (`/home/ray/vllm-workspace/ud-model-shards`),
+branch `feature/dspark-general-optimization` at `8a5e15bb` plus the uncommitted changes. Three unseen prompts
+(1,040 / 867 / 1,060 tokens), 128 forced decode tokens each; every run below sampled the same token at all 384 steps.
+
+- Blocking CUDA sync (`graph_cuda_schedule = "blocking"`): decode 9.76 / 9.83 against 9.90, prefill 3-8% lower, but the
+  CPU expert fell from 0.94 to 0.82 ms: the spinning main thread takes a lane core. Not kept.
+- Main thread pinned to the first core during decode compute (part of `deepseek_cpu_lane_pin`), and the per-layer
+  decode log lines moved to DEBUG (one summary line per request, `[DSV41-DECODE-LANE]`): **10.52 / 10.50** tok/s,
+  0.78-0.80 ms per CPU expert, prefill unchanged.
+- Lane reads (`deepseek_decode_lane_reads`): experts found only on disk are read by the CPU lane and computed there,
+  instead of being read by the main thread before the GPU uploads: **10.74 / 10.72**.
+- GPU merge (`deepseek_decode_gpu_merge`): the CPU lane writes into mapped pinned memory and raises a flag; a one-block
+  kernel in the CUDA graph waits on the flag and adds the lane's sum, instead of a CPU merge node that split the graph
+  (splits per token 201 -> 121): **10.93 / 10.94 / 10.96** (three runs), per prompt 12.4-12.5 / 12.7-12.9 / 10.4.
+  Prefill 59.8-60.0 / 64.2-64.6 / 73.9-74.1.
+
+nsys, GPU merge, per decode token: the merge kernel spends 21.1 ms waiting for the lane, 219 uploads take 32.2 ms of
+the 3090's copy engine, `mul_mat_vec_q` 18.4 ms. The lane (CPU experts plus the SSD reads it now does, 4.3 reads and
+about 22 ms per token) and the PCIe uploads are the critical path.
+
+Decode read-ahead on top of the GPU merge (top-3 / top-6, one and two runs): 10.82 / 10.79 / 10.80 against 10.93 / 10.96.
+Again not kept; the code is removed.
+
+Exclusive DDR / VRAM tiers (one run each, same session as a 10.95 GPU-merge run): about 1,290 experts (13 GB) are
+in DDR and VRAM at once. That is the 1,296 dynamic VRAM slots; the preload already leaves the pinned ones out of DDR.
+A replay (`ddr-exclusive.py`, `t3-routes`) gives DDR SSD reads per decode token of 1.18 / 0.83 / 0.56 / 0.33 / 0.16
+for 0 / 16 / 32 / 48 / 64 extra slots per layer, so the copies cost real capacity. The existing switches do not
+recover it:
+
+| | decode tok/s | SSD reads per token |
+|---|---:|---:|
+| copy on promotion (today) | 10.95 | 4.34 |
+| `move_on_promotion = true` | 10.12 | 6.29 |
+| plus `vram_evict_demote_to_ram = true` | 10.59 | 5.10 |
+
+Moving frees the DDR copy, but an expert later evicted from VRAM is lost: demotion runs only for the synchronous
+upload path, as a blocking D2H copy. Exclusive tiers would need demotion from the async upload path too (about 37
+evictions, 380 MB D2H per token); not done.
+
+Cost-based three-way miss split (lane 1.0 ms, lane with SSD read 3.0, upload 0.9 on the 3090 / 1.6 on the 5060 Ti per
+expert; one run each): 10.58 tok/s with the usual pin layout (lane experts 24.5 per token instead of 46.7, uploads 533
+MB instead of 381), against 10.95. Pins without a device preference and round-robin uploads: 10.12, prefill 54-65 (10%
+lower); both together 9.84. Not kept; the code is removed. Halving the lane's share moves the wait onto the 3090 link.
+
+Async demotion (2026-12-04, not kept). In decode, DDR copies of experts in VRAM became the first DDR victims, and an
+expert evicted from VRAM whose DDR copy was gone was copied back on the GPU copy stream before the upload that
+overwrote its slot (DDR slot held as loading until the copy's event). `host_ram_gb = 118` (120 is OOM-killed in the
+first prefill since the 21:03 reboot, the unchanged baseline included), two runs each, 384/384 forced tokens in all:
+
+| | decode tok/s | SSD reads per token | VRAM+DDR overlap after each prompt / at exit |
+|---|---:|---:|---|
+| baseline | 10.58 / 10.77 | 4.95 / 4.95 | 1,296 / 1,296 |
+| demotion | 10.67 / 10.63 | 4.84 / 4.95 | 1,296 / about 1,100 |
+
+No gain. The overlap does not cost DDR capacity when it is needed: prefill already evicts the copies first, and each
+prefill refills the dynamic VRAM slots with copies again; 128 decode tokens free only about 200 of them. The 13 GB is
+a reserve DDR gives up first, not lost capacity. The code is removed.
+
+### Full down copy on the second drive (2026-12-04, evening)
+
+`/data/zeromoe-mirror-ud-down-all` (KIOXIA, `mk-down-all.py`): the down slice of all 15,360 experts, 56.5 GiB, sparse
+files at the original offsets, verified byte for byte with direct reads (0 mismatches). Used through
+`mirror_model_path` + `mirror_coverage_file` (`REPLICA_SPLIT`: gate+up from the original shards on the Samsung, down
+from the KIOXIA). The older mirrors (`/home/ray/zeromoe-mirror-ud`, `/data/zeromoe-mirror-ud`, the 3,720-expert
+`/data/zeromoe-mirror-ud-split`) are deleted.
+
+Single-expert loads (`load_expert_slab`, the decode lane's own reads) read only the primary file before; they now read
+down from the mirror when the coverage file lists the expert. RTX 3090 + RTX 5060 Ti, UD-IQ2_XXS, `host_ram_gb = 118`,
+GPU merge + lane reads, three unseen prompts, 128 forced tokens each, 384/384 same tokens in every run, two runs each.
+KIOXIA share from `/proc/diskstats` (`drive-traffic.py`).
+
+| | prefill 1,040 / 867 / 1,060 | decode tok/s | disk wait per token | KIOXIA share prefill / decode |
+|---|---|---:|---:|---|
+| buffered, one drive | 60.0-60.3 / 63.3-63.5 / 69.9 | 10.73-10.75 | 25.1-25.4 ms | 0 / 0% |
+| buffered, split (before the decode fix) | 64.1-64.3 / 71.2-71.3 / 77.9-78.2 | 10.68-10.73 | 25.3-25.4 ms | 40 / 0% |
+| direct, one drive | 53.8-55.0 / 62.8-63.0 / 69.4-69.8 | 11.00-11.04 | 23.2-23.5 ms | 0 / 0% |
+| direct, split (before the decode fix) | 61.7-62.0 / 70.9-71.0 / 77.8-78.0 | 11.03-11.04 | 23.1-23.4 ms | 38-39 / 0% |
+| **direct, split, decode fix** | **62.3-62.5 / 70.8 / 77.5-77.8** | **11.51 / 11.57** | **18.0-18.6 ms** | **39 / 39%** |
+
+Per prompt, direct split with the fix: 12.94-12.96 / 13.14-13.28 / 11.26-11.31 tok/s. The earlier partial copy
+reached the KIOXIA with 10-30% of prefill bytes because most SSD reads were of preloaded experts pushed out of DDR,
+which it did not hold. Direct reads are now ahead of buffered in decode (+3%) and keep the file cache small; buffered
+is still ahead on the first prompt's prefill.
+
+`host_ram_gb` with direct reads + split (one run each): 119 served all three prompts (prefill 62.9 / 71.3 / 79.1,
+decode 11.58, 4.71 SSD reads per token, 384/384 tokens); 120 was OOM-killed in the first prefill, as with buffered
+reads since the 21:03 reboot. Direct reads do not let the pool grow: the kill is on anonymous memory, and the file
+cache was reclaimable anyway.
+
+Long session (one server, 14 requests: `trace-reqs` + the three held-out prompts, free-running, split, 118; `/proc/meminfo`
+every 2 s, `memsample.py`). Buffered: file cache 65 GiB at the end of the startup preload, then 7.5-8.3 GiB in every
+request, no growth over 33 minutes; lowest MemAvailable 8.2 GiB. Direct: file cache 4.3-6.8 GiB, lowest MemAvailable
+7.3 GiB (anonymous memory 1 GiB higher). Neither was killed or blocked by the memory guard. Decode was faster with
+direct reads in all 13 completed requests (+1-5%, e.g. 14.49 -> 14.68, 10.89 -> 11.48 tok/s). The 16k long-form
+request stopped at the server's 600 s limit in both runs (12,317 tokens at 20.5 tok/s with direct reads).

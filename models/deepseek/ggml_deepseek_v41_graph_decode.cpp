@@ -2159,7 +2159,9 @@ bool deepseek_v41_full_graph_decode_run(StreamingEngine &e, float *hidden,
     std::memcpy(g.hc_carry_in->data, e.hc_pending_pre_mix.data(), g.HC * sizeof(float));
   raw_swa_before_compute(g, pos);
   const auto start = std::chrono::steady_clock::now();
+  if (e.dsv41_cpu_lane_pin) v41_pin_decode_main_thread(true);
   const auto status = ggml_backend_sched_graph_compute(g.sched, g.graph);
+  if (e.dsv41_cpu_lane_pin) v41_pin_decode_main_thread(false);
   if (status == GGML_STATUS_SUCCESS) raw_swa_after_compute(g, pos);
   if (g.cache_moe_graph)
     v41_cache_moe_sites_release_holds();
@@ -2508,6 +2510,7 @@ void deepseek_v41_full_graph_decode_shutdown() {
              decode->prefetch_vram_bytes / 1.0e9,
              static_cast<unsigned long long>(decode->prefetch_vram_ready),
              static_cast<unsigned long long>(decode->prefetch_vram_failures));
+  v41_decode_lane_stats_log_and_reset(decode ? decode->runs : 0);
   if (decode && decode->runs > 0)
     LOG_INFO("[GGML-DSV41-DECODE] summary runs=%llu first=%.3f ms "
              "warm_mean=%.3f ms (%llu runs); graph-owned MoE bytes=0\n",

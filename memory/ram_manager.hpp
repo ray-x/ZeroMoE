@@ -76,7 +76,8 @@ constexpr double SLOW_RAM_WAIT_MS = 250.0;
 
 // Outcome of RAMSafetyManager::claim_or_wait -- see that function's own
 // comment for the full design.
-enum class RamClaimStatus { Hit, Loading, Claimed };
+// NoSlot: not resident, and every slot of the layer is pinned, loading or otherwise not evictable.
+enum class RamClaimStatus { Hit, Loading, Claimed, NoSlot };
 struct RamClaimResult {
   RamClaimStatus status;
   MoEExpertBlock *slot = nullptr; // valid for Hit/Claimed; nullptr for Loading
@@ -408,6 +409,13 @@ public:
   // it to -1 (empty, never needs an index entry) and execution_layer.cpp's
   // pilot-prefetch "already resident" check is read-only.
   std::unordered_map<uint64_t, size_t> ram_expert_index;
+
+  // Set by a graph during single-token decode. A slot whose expert was copied
+  // to VRAM (also_in_vram) then keeps its normal eviction score instead of being
+  // evicted first: the VRAM copy is often gone by the next use, and evicting the
+  // DDR copy early turns that use into a disk read. Prompt processing keeps the
+  // old order, which is faster there.
+  std::atomic<bool> keep_copied_experts{false};
 
   // Shared lookup used by every RAM-tier hit-check site (get_expert Step
   // 1, get_experts_batch Phase A, demote_from_vram's already-resident
@@ -2311,6 +2319,50 @@ public:
     }
   }
 
+  // Expert blocks outside the LRU slots, for a caller that holds more of one
+  // layer's experts at once than the layer can keep. They are not indexed (no
+  // later lookup finds them) and are reused once nothing pins them or copies
+  // from them.
+  struct OverflowBlocks {
+    std::vector<std::unique_ptr<MoEExpertBlock>> blocks;
+    ~OverflowBlocks() {
+      for (auto &b : blocks) {
+        if (b->slab_pinned) cudaHostUnregister(b->slab_buffer);
+        std::free(b->slab_buffer);
+        MemoryGuard::release_host_bytes(b->host_reservation_bytes);
+      }
+    }
+  } overflow_;
+
+  // Reads an expert into an overflow block; pinned on return if asked.
+  MoEExpertBlock *load_overflow_block(StreamingEngine &engine, int layer,
+                                      int expert_id, bool pin) {
+    MoEExpertBlock *block = nullptr;
+    {
+      RAM_TIMED_LOCK(lock);
+      for (auto &b : overflow_.blocks)
+        if (b->ram_temp_pin_count == 0 && !b->ram_loading &&
+            !b->copy_still_pending()) {
+          block = b.get();
+          break;
+        }
+      if (!block) {
+        overflow_.blocks.push_back(std::make_unique<MoEExpertBlock>());
+        block = overflow_.blocks.back().get();
+      }
+      block->ram_loading = true;
+      block->expert_id = expert_id;
+      block->hit_count = 0;
+      block->also_in_vram = false;
+      block->consumed_by_vram_upload = false;
+    }
+    engine.load_expert_slab(layer, expert_id, *block);
+    RAM_TIMED_LOCK(lock);
+    block->ram_loading = false;
+    if (pin) ++block->ram_temp_pin_count;
+    return block;
+  }
+
   // Returns Hit (slot is the resident block, ready to use -- for Decode,
   // hit_count/last_used_clock/promotion bookkeeping already applied; for
   // PrefetchWorker, this is a pure "already resident, don't fetch" signal,
@@ -2472,35 +2524,30 @@ public:
       bool excluded = extra_exclude &&
                       std::find(extra_exclude->begin(), extra_exclude->end(),
                                 i) != extra_exclude->end();
-      // 2026-08-17: pilot-confirmed exclusion, same safety argument
-      // as the D2H-salvage victim scan above and GpuTopology::
-      // evict_lru (see either's comment) -- counted separately so
-      // this specific path's protection rate is visible too.
       bool pilot_protected =
           was_pilot_confirmed_resident(layer, layer_slots[i].expert_id);
       if (pilot_protected)
         perf().n_pilot_protected_eviction_skips_ram.fetch_add(
             1, std::memory_order_relaxed);
-      bool never_pick = excluded || layer_slots[i].copy_still_pending() ||
-                        layer_slots[i].ram_temp_pin_count > 0 ||
-                        layer_slots[i].ram_loading || pilot_protected;
-      uint64_t score = never_pick ? UINT64_MAX
-                                  : (layer_slots[i].also_in_vram
-                                         ? 0
-                                         : eviction_score(layer_slots[i]));
+      // In use (this batch's victim, an async copy, a holder, a loader) or
+      // named by the router pilot: never a victim.
+      if (excluded || layer_slots[i].copy_still_pending() ||
+          layer_slots[i].ram_temp_pin_count > 0 || layer_slots[i].ram_loading ||
+          pilot_protected)
+        continue;
+      const uint64_t score =
+          layer_slots[i].also_in_vram && !keep_copied_experts.load(std::memory_order_relaxed)
+              ? 0
+              : eviction_score(layer_slots[i]);
       if (lru_idx < 0 || score < lru_score) {
         lru_score = score;
         lru_idx = (int)i;
       }
     }
-    if (lru_idx < 0) {
-      LOG_WARN("[RAM-CLAIM] layer=%d: no eviction-eligible slot available "
-               "(every slot pending/loading) "
-               "-- falling back to slot 0, which may collide with an in-flight "
-               "claim\n",
-               layer);
-      lru_idx = 0;
-    }
+    // Never take a slot that is in use: its holder would then read another
+    // expert's bytes.
+    if (lru_idx < 0)
+      return {RamClaimStatus::NoSlot, nullptr, 0};
     MoEExpertBlock &victim = layer_slots[(size_t)lru_idx];
     int evicted_expert_id = victim.expert_id;
     if (evicted_expert_id != -1) {
@@ -3218,6 +3265,9 @@ public:
                   // ourselves
       }
 
+      if (result.status == RamClaimStatus::NoSlot)
+        return load_overflow_block(engine, layer, expert_id, pin_for_caller);
+
       // -- Claimed: this caller now exclusively owns the slot; populate
       // it OUTSIDE the lock via the same synchronous loader every
       // other real-miss path already uses --
@@ -3319,6 +3369,7 @@ public:
       int k;
     };
     std::vector<WaitEntry> waiting;
+    std::vector<WaitEntry> overflowing;  // no slot left in the layer for these
 
     // Slots this batch has already claimed as a miss's victim, PLUS any
     // slot this batch's OWN Hit branch MOVE-freed earlier in the SAME
@@ -3382,6 +3433,11 @@ public:
       }
       if (result.status == RamClaimStatus::Loading) {
         waiting.push_back({expert_id, k});
+        continue;
+      }
+      if (result.status == RamClaimStatus::NoSlot) {
+        out[k] = nullptr;
+        overflowing.push_back({expert_id, k});
         continue;
       }
       // Claimed -- this call now exclusively owns the slot; the actual
@@ -3792,17 +3848,38 @@ public:
           // Should be unreachable (n_pending > 0 implies at least
           // one request), but if it ever happens, don't silently
           // miscount it as any of the other buckets.
-        } else if (reqs.size() > io_uring_backend::Ring::CAPACITY) {
-          perf().n_decode_uring_too_large.fetch_add(1,
-                                                    std::memory_order_relaxed);
         }
-        if (all_packed && !reqs.empty() &&
-            reqs.size() <= io_uring_backend::Ring::CAPACITY) {
+        // A batch larger than the ring (prompt processing) is read by the
+        // expert fetch threads instead: each thread has its own read in flight
+        // and does its own O_DIRECT copy-out, and the requests keep their
+        // two-drive split. The ring caps in-flight reads at its io-wq pool and
+        // copies staged direct reads on one thread after the whole group.
+        if (all_packed && !reqs.empty()) {
           std::vector<ssize_t> results(reqs.size());
           auto t0 = std::chrono::high_resolution_clock::now();
-          bool submitted = decode_uring_ring.submit_and_wait(
-              reqs.data(), (int)reqs.size(), results.data(),
-              engine.drop_expert_pages);
+          bool submitted = true;
+          if (reqs.size() <= io_uring_backend::Ring::CAPACITY) {
+            submitted = decode_uring_ring.submit_and_wait(
+                reqs.data(), (int)reqs.size(), results.data(),
+                engine.drop_expert_pages);
+          } else {
+            const int nthreads = std::max(
+                1, std::min(expert_fetch_threads, (int)reqs.size()));
+#pragma omp parallel for num_threads(nthreads) schedule(dynamic, 1)
+            for (size_t r = 0; r < reqs.size(); ++r) {
+              const io_uring_backend::ReadRequest &q = reqs[r];
+              results[r] = direct_io::pread_direct_aware(
+                  q.fd, q.is_direct, q.alignment, q.dst, q.len, q.offset);
+              if (results[r] > 0)
+                (is_mirror_fd(q.fd)
+                     ? perf().bytes_disk_read_mirror
+                     : perf().bytes_disk_read_primary)
+                    .fetch_add(results[r], std::memory_order_relaxed);
+              if (engine.drop_expert_pages && results[r] >= 0)
+                posix_fadvise(q.fd, (off_t)q.offset, (off_t)q.len,
+                              POSIX_FADV_DONTNEED);
+            }
+          }
           double batch_ms = std::chrono::duration<double, std::milli>(
                                 std::chrono::high_resolution_clock::now() - t0)
                                 .count();
@@ -4034,6 +4111,8 @@ public:
         ram_swap_stats[swap_key(layer, w.expert_id)].swap_in++;
         publish_ram_slot(victim);
         out[w.k] = &victim;
+      } else if (result.status == RamClaimStatus::NoSlot) {
+        out[w.k] = load_overflow_block(engine, layer, w.expert_id, true);
       } else {
         // Claimed by yet another in-flight fetch immediately after
         // the retry -- extremely unlikely back-to-back, but wait
@@ -4042,6 +4121,13 @@ public:
                                      /*pin_on_ready=*/true);
       }
     }
+    // The batch needs more of this layer's experts at once than it has slots.
+    for (const WaitEntry &w : overflowing)
+      out[w.k] = load_overflow_block(engine, layer, w.expert_id, true);
+    if (!overflowing.empty())
+      LOG_INFO("[RAM-OVERFLOW] layer=%d batch=%d experts beyond the layer's slots=%zu "
+               "(temporary blocks: %zu)\n",
+               layer, topk, overflowing.size(), overflow_.blocks.size());
     PERF_END(ram_batch_phase_c, t_ram_batch_phase_c);
   }
 

@@ -394,6 +394,12 @@ public:
     int dsv41_miss_upload_device = -1;  // preferred CUDA device for decode-miss uploads (-1: round robin)
     int dsv41_prefill_expert_rounds = 0;  // extra GPU rounds per layer for prefill experts without a VRAM slot
     int dsv41_prefill_helper_slots = 0;  // those rounds also on the second GPU, with this many staging slots there
+    // Threads of the DeepSeek decode CPU lane; 0 = physical cores minus one, which stays free for the main thread
+    // (graph submission, HTTP, monitoring).
+    int dsv41_cpu_lane_threads = 0;
+    bool dsv41_cpu_lane_pin = false;
+    bool dsv41_decode_lane_reads = false;
+    bool dsv41_decode_gpu_merge = false;
     int dsv41_prefill_read_ahead = 0;  // prefill: read next-layer experts with at least this many pilot votes (0: off)
     bool dsv41_strategy_test_isolation = false;
 
@@ -2613,11 +2619,12 @@ public:
                 }
             } else {
                 // Fallback: 3 separate reads (original format or tensors on different fds)
-                auto read_slice = [this](const GGUFTensor& m, size_t rel_off, size_t bytes, uint8_t* dst, int l, int e, const char* which) {
+                auto read_slice = [this](const GGUFTensor& m, size_t rel_off, size_t bytes, uint8_t* dst, int l, int e, const char* which,
+                                         int replica = 0) {
                     auto t0 = std::chrono::high_resolution_clock::now();
-                    int fd = model_file.fd_for_tensor(m);
+                    int fd = model_file.fd_for_tensor(m, replica);
                     ssize_t r = direct_io::pread_direct_aware(
-                        fd, model_file.direct_io_active_for(m), model_file.direct_io_alignment,
+                        fd, model_file.direct_io_active_for(m, replica), model_file.direct_io_alignment,
                         dst, bytes, m.offset + rel_off);
                     double ms = std::chrono::duration<double, std::milli>(
                         std::chrono::high_resolution_clock::now() - t0).count();
@@ -2630,9 +2637,21 @@ public:
                                  ms > 0 ? (bytes / 1e6) / (ms / 1000.0) : 0.0);
                     }
                 };
+                // The three slices are independent reads (often on two drives with a split mirror): keep them in
+                // flight together instead of one after another.
+                auto up_read = std::async(std::launch::async, [&] {
+                    read_slice(*uM, (size_t)expert_id * ub, ub, dst_up, layer_idx, expert_id, "up");
+                });
+                // A down-only mirror (mirror_coverage_file) serves this expert's down slice from the other drive, as in
+                // build_expert_read_requests' REPLICA_SPLIT; single-expert loads (decode) used to read only the primary.
+                const int down_replica = model_file.has_mirror() && mirror_coverage_configured &&
+                                                 mirror_split_allowed(layer_idx, expert_id) ? 1 : 0;
+                auto down_read = std::async(std::launch::async, [&] {
+                    read_slice(*dM, (size_t)expert_id * db, db, dst_down, layer_idx, expert_id, "down", down_replica);
+                });
                 read_slice(*gM, (size_t)expert_id * gb, gb, dst_gate, layer_idx, expert_id, "gate");
-                read_slice(*uM, (size_t)expert_id * ub, ub, dst_up,   layer_idx, expert_id, "up");
-                read_slice(*dM, (size_t)expert_id * db, db, dst_down, layer_idx, expert_id, "down");
+                up_read.get();
+                down_read.get();
             }
             PERF_END(disk, t_disk_read);
             perf().bytes_disk_read.fetch_add(total, std::memory_order_relaxed);
