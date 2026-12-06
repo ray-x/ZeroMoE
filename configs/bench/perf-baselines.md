@@ -1446,3 +1446,22 @@ Qwen 3.8 Flash UD-IQ3_XXS, RTX 3090, governor `performance`, `bench/prompts/long
 
 Qwen4-35B-A3B UD-IQ4_NL (branch `feat/qwen4-35b`), same card, dense attention, 128 generated tokens: at 5,873 / 14,527 /
 29,693 prompt tokens, decode 104.98 / 88.66 / 71.60 tok/s before and 119.83 / 115.93 / 111.02 after.
+
+## Inkling 2 Mini UD-IQ3_XXS, RTX 3090, plain and DSpark (2026-12-06)
+
+Model `Inkling-2-Mini-UD-IQ3_XXS.gguf`; draft `dspark-Inkling-2-Mini-Q8_0.gguf` (504 MB). RTX 3090 only, greedy,
+context 4096, 512 generated tokens, 3 repetitions, quiet box, CPU governor `performance`. Code: branch
+`feat/inkling2-dspark` (base 7c402c5d plus the DSpark draft), binary sha256 29525680... Reference: llama.cpp
+a105b192 `llama-speculative-simple`, same files and prompts, `--spec-draft-n-max 7`.
+
+| prompt | ZeroMoE plain | ZeroMoE DSpark (accepted) | llama.cpp DSpark (accepted) |
+|---|---|---|---|
+| code, 92 tokens | 87.18 tok/s | 122.15 tok/s (46.0%) | 138.1 tok/s (61.0%) |
+| prose, 32 tokens | 85.73 tok/s | 55.75 tok/s (13.8%) | 83.1 tok/s (29.7%) |
+| code, 2342 tokens | 80.85 tok/s | 106.40 tok/s (42.7%) | 121.4 tok/s (54.0%), one run, `-b 4096 -ub 512` |
+
+The two engines generate different continuations after the first rounds (llama.cpp's fall into repetition loops, which
+draft easily), so the DSpark columns are not a like-for-like speed comparison; see docs/models/inkling2-loop.md. Cost
+per round matches: about 35 ms here (draft 4.0, verify 30.5, state 0.6) and 36-38 ms for llama.cpp. DSpark is below
+plain on the prose prompt. The 200 tok/s goal is not reached.
+

@@ -92,6 +92,7 @@ struct EngineConfig {
   std::string engram_model_path;
   // DSpark (DFlash) speculative-decoding draft GGUF for DeepSeek-V4.1 Flash. Parsed and
   // validated at load (docs/design/dspark-support.md); the target taps its hidden states.
+  // For inkling2_loop (Inkling 2 Mini) it is a dflash GGUF and greedy requests decode speculatively.
   std::string dspark_model_path;
   // DSpark speculative decoding on the two-host DeepSeek-V4.1 cluster (docs/models/deepseek41-flash.md). Worker config:
   // dspark_draft = a draft GGUF run on the worker (it decides acceptance and returns the next drafts), or

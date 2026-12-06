@@ -1,0 +1,51 @@
+// inkling2_dspark.hpp -- the DSpark (DFlash) draft of Inkling 2 Mini as ggml graphs on the target's CUDA device.
+//
+// Port of llama.cpp src/models/dspark.cpp graph_dspark and dflash.cpp (commit a105b192) for a draft GGUF with
+// per-layer context K/V (blk.N.ctx_mix) and the recurrent Markov head (dflash.has_markov_context).
+//
+//   inject(taps, pos, n): committed positions' target features (taps on dflash.target_layers, counted in layer
+//                         visits) -> each draft layer's K/V rows, and the head's context row per position.
+//   draft(embedding, pos): one block (anchor + mask rows) -> block_size - 1 greedy tokens after the anchor.
+//
+// The target's output head is shared with the draft; the anchor's embedding is passed in by the caller.
+#pragma once
+
+#include <cstddef>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "ggml-backend.h"
+#include "ggml.h"
+
+struct GGUFFile;
+
+namespace inkling2 {
+
+class DSparkDraft {
+ public:
+  // Loads every draft tensor onto `backend`. `head` is the target's uploaded output.weight. `capacity` is the number
+  // of target positions. Throws std::runtime_error on an unsupported or malformed draft.
+  DSparkDraft(GGUFFile &file, ggml_backend_t backend, ggml_tensor *head, int hidden, int capacity);
+  ~DSparkDraft();
+  DSparkDraft(const DSparkDraft &) = delete;
+  DSparkDraft &operator=(const DSparkDraft &) = delete;
+
+  // Device bytes of the draft's weights and K/V rows (memory planning).
+  static size_t device_bytes(const GGUFFile &file, int capacity);
+
+  int block_size() const;                      // anchor + drafted positions
+  const std::vector<int> &tap_layers() const;  // target layer visits, in tap order
+
+  // taps: [n][n_taps * hidden], row t for position pos + t.
+  void inject(const float *taps, int pos, int n);
+  // `embedding` is the anchor token's target embedding row; positions < anchor_pos must have been injected.
+  std::vector<int> draft(const float *embedding, int anchor_token, int anchor_pos);
+
+  struct Impl;
+
+ private:
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace inkling2

@@ -933,6 +933,7 @@ if(GGML_CUDA)
         models/base/family_ops.cpp
         models/mimo/ggml_mimo2_graph.cpp
         models/base/inkling2_graph.cpp
+        models/base/inkling2_dspark.cpp
         models/graph/full_graph_models.cpp
         ${ZEROMOE_CUDA_SRCS}
     )
@@ -1066,6 +1067,7 @@ if(GGML_CUDA)
         models/base/family_ops.cpp
         models/mimo/ggml_mimo2_graph.cpp
         models/base/inkling2_graph.cpp
+        models/base/inkling2_dspark.cpp
         models/base/safetensors_adapter.cpp
         models/graph/full_graph_models.cpp
         ${ZEROMOE_CUDA_SRCS}

@@ -38,10 +38,14 @@ std::expected<void, std::string> EngineRunner::load_model() {
                       << engine.engram_model_file.tensors.size()
                       << " table tensor(s); base architecture metadata preserved)\n";
   }
-  if (!config.dspark_model_path.empty()) {
+  if (!config.dspark_model_path.empty() && detect_model_family(engine.model_file) == ModelFamily::Inkling2Loop) {
+    // Inkling 2 Mini: the graph loads the draft itself and speculates (greedy requests).
+    if (!engine.dspark_model_file.load_header(config.dspark_model_path))
+      return std::unexpected("Failed to parse the DSpark draft GGUF (dspark_model_path)");
+  } else if (!config.dspark_model_path.empty()) {
     if (detect_model_family(engine.model_file) != ModelFamily::DeepSeek_V41) {
       return std::unexpected(
-          "dspark_model_path is only supported with general.architecture=deepseek41");
+          "dspark_model_path is only supported with general.architecture=deepseek41 or inkling2_loop");
     }
     if (!engine.dspark_model_file.load_header(config.dspark_model_path)) {
       return std::unexpected("Failed to parse the DSpark draft GGUF (dspark_model_path)");

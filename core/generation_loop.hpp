@@ -1232,7 +1232,13 @@ const bool token_loop_diag_enabled =
     const bool mtp_context_ready =
         engine.mtp_enabled && pc_reuse == 0 && pc_n_new == prompt_ids.size() &&
         !prompt_ids.empty();
-    if (mtp_context_ready) {
+    // Inkling 2 Mini's DSpark draft: greedy requests only, from an empty cache.
+    const bool inkling_dspark_ready = graph_model && inkling2_dspark_loaded(engine) && pc_reuse == 0 &&
+        pc_n_new == prompt_ids.size() && !prompt_ids.empty() && temperature <= 0.0f && repeat_penalty == 1.0f &&
+        std::getenv("ZEROMOE_TEACHER_FORCE_TOKEN_FILE") == nullptr;
+    if (!inkling_dspark_ready && inkling2_dspark_loaded(engine))
+        LOG_WARN("[INKLING2-DSPARK] this request needs sampling or reuse; decoding without the draft\n");
+    if (mtp_context_ready || inkling_dspark_ready) {
         // Per-token timing for the request stats (bench validity, decode rates): the time since the previous emitted token, so
         // a speculation cycle that commits several tokens shows as one long step followed by near-zero ones; sums and rates
         // stay right. The first step includes draft catch-up and graph setup and falls inside kSkipSteps.
@@ -1278,7 +1284,23 @@ const bool token_loop_diag_enabled =
         };
         // MTP is graph-native only (engine_runner_model.cpp refuses any other MTP at startup); GLM's NextN runs in the
         // cluster driver, not here.
-        if (engine.mtp_graph_native) {
+        if (inkling_dspark_ready) {
+            const int first_token = zeromoe::graph::detail::greedy_argmax_with_repetition_penalty(
+                logits, sequence, prompt_ids.size(), 1.0f);
+            std::string dspark_error;
+            mtp_started = inkling2_dspark_generate(
+                engine, first_token, static_cast<int>(prompt_ids.size()), max_new_tokens,
+                [&](int token) {
+                    sequence.push_back(token);
+                    return emit_mtp(token);
+                },
+                dspark_error);
+            if (!mtp_started) {
+                engine.qwen4exp_full_graph_failure = "Inkling DSpark failed: " + dspark_error;
+                LOG_ERROR("[INKLING2-DSPARK] %s\n", engine.qwen4exp_full_graph_failure.c_str());
+                return;
+            }
+        } else if (engine.mtp_graph_native) {
             // Graph-native: the target stays on the full graph and every token
             // is verified by it. A failure fails the request; there is no
             // fallback to the layered speculator or to plain decoding once
@@ -1332,7 +1354,7 @@ const bool token_loop_diag_enabled =
                 return;
             }
         }
-        if (mtp_started) {
+        if (mtp_started && !inkling_dspark_ready) {
             LOG_STREAM_INFO() << "[MTP] speculative decoding active (draft tokens="
                               << engine.mtp_draft_tokens << ")\n";
         }

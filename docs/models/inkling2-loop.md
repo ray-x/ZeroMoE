@@ -405,82 +405,39 @@ The user set RTX 5090 goals of more than 2,000 tok/s batched prefill,
 more than 90 tok/s plain decode, and more than 120 tok/s with MTP. These
 are device-specific targets; the local machine has no RTX 5090, so its
 RTX 3090 measurements cannot establish whether those goals are met.
-The supplied Mini model and reference reject `n_layer_nextn != 0`; no
-Inkling MTP draft path has been validated.
+The supplied Mini model and reference reject `n_layer_nextn != 0`, so there is
+no in-model NextN draft. The separate DSpark draft checkpoint is supported; see
+below.
 
-### 2026-11-29: batched prefill and decode, one binary
+### 2026-12-06: DSpark draft on the full graph
 
-ZeroMoE binary `1290818a53293c2e53f51ccb6d31475b030d507d66c433d2119a58d23421b573`
-from this worktree; reference `build-reference-perf/bin/llama-bench`. RTX 3090,
-8 threads, all layers on CUDA0, flash attention, F16 KV, random-token prompts,
-context 1024 for prefill and 256 for decode. ZeroMoE prefill used 5
-repetitions after one warm-up request; the reference used `-r 5`. Best warm
-sample of each, for two ZeroMoE runs of the same binary:
+Config: `dspark_model_path = "dspark-Inkling-2-Mini-Q8_0.gguf"` (arch `dflash`:
+3 blocks, 8-token block, target features from layer visits 5, 23, 41 and the
+final norm, recurrent Markov head). Port of llama.cpp a105b192
+`src/models/dspark.cpp` / `dflash.cpp` in `models/base/inkling2_dspark.cpp`.
+The target verifies all 8 positions in one pass; accepted rows are committed to
+the short-conv state and rejected KV rows are overwritten by position.
 
-| Prompt | ZeroMoE tok/s | ZeroMoE repeat | llama.cpp tok/s | ratio |
-|---|---|---|---|---|
-| 64 | 714.2 | 723.7 | 725.9 | 0.98-1.00 |
-| 128 | 864.2 | 874.1 | 844.2 | 1.02-1.04 |
-| 256 | 1129.8 | 1122.9 | 1135.7 | 0.99 |
-| 512 | 1302.3 | 1295.4 | 1291.0 | 1.00-1.01 |
+Drafting is used only for greedy requests with no repeat penalty, no prompt-cache
+reuse and no teacher forcing; other requests decode plainly (they still pay the
+feature injection while a draft is loaded).
 
-Decode, one prompt token and 255 generated tokens, context 256:
+Checks, RTX 3090, Mini IQ3_XXS, code (92 and 2342 tokens) and prose (32 tokens)
+prompts:
 
-```
-ZeroMoE full-graph steady decode: 59.77 tok/s; llama.cpp: 58.69 tok/s; ratio=1.018
-PASS: full-fit steady decode meets the llama.cpp performance bar
-ZeroMoE full-graph steady decode: 59.51 tok/s; llama.cpp: 58.69 tok/s; ratio=1.014
-PASS: full-fit steady decode meets the llama.cpp performance bar
-```
+- Rounds match llama.cpp exactly (accepted count and next target token) for the
+  first nine rounds on the short prompts and the first eight on the 2342-token
+  prompt, which is longer than the draft's 1025-token sliding window. The first
+  difference seen on identical text is a single drafted token.
+- Code output of the 92-token prompt (512-token limit) is identical to plain
+  greedy decode. The other two depart from plain later in the output (after 126
+  and 696 characters); llama.cpp also departs from our plain text. The 8-row
+  verify pass is not bit-identical to one-token decode.
+- Speed and acceptance: `configs/bench/perf-baselines.md`. DSpark is +40% and
+  +32% on the code prompts and -35% on the prose prompt.
 
-Averages over the same samples, including each run's cold first sample, were
-706.7/657.3, 842.6/797.1, 1121.3/1089.2 and 1291.6/1258.9 tok/s. Raising the
-default prefill batch from 256 to 1024 tokens is worth ~12% at pp512 and is
-neutral at or below 256 tokens; 1024 tokens measured 1199 tok/s against 1175
-for two 512-token chunks.
-
-Decode is launch-bound rather than bandwidth-bound: a CUPTI trace of 16 decoded
-tokens shows 109.8k kernels and 256.9 ms of kernel time (16.1 ms per token,
-~97% GPU busy) spread over expert matvecs (~32%), elementwise broadcasts
-(~15%), F32 depth-mix/control/router matvecs (~8%), RMS norms (~6%) and the
-remaining copies, gathers and short convolutions. At roughly 6.5k kernels per
-token, decoding faster than the reference requires kernel fusion, which changes
-accumulation order and therefore needs a same-input boundary A/B before it can
-ship. Prefill is dominated by the same expert MMQ kernels (~40% at pp256);
-beyond ~256 tokens every expert is already selected, so expert weight traffic
-stops growing while the batch does.
-
-Artifacts, configs, commands, provenance and the CUPTI traces are in
-`build_mtp_results/2026-11-29-inkling-final/` (summary and gate log) and the
-sibling `2026-11-29-inkling-*` directories. The CUPTI ranking above comes from
-`tools/cupti_kernel_breakdown.py` over
-`build_mtp_results/2026-11-29-inkling-cupti/trace-{tg,pp256}.log`.
-
-### 2026-11-26: original single-token-prompt run
-
-Two independent three-repetition runs used the Mini GGUF, RTX 3090, 256-token
-context, one prompt token, 255 generated tokens, and eight CPU threads. The
-full-fit checker measured 59.72 and 59.67 tok/s against 59.32 and 58.93 tok/s
-for the same-base llama.cpp reference (ratios 1.007 and 1.012). Measured
-ZeroMoE steady decode samples were 59.80–60.15 tok/s; the reference samples
-were 58.67–59.52 tok/s. Warm one-token prefill was 59.67–59.87 tok/s and
-warm end-to-end generation was 59.80–60.14 tok/s. On the repeated run, log
-timestamps show approximately 1.50 s to map/upload weights and 18 ms to
-build the graph; cold one-token prefill including setup took 1.63 s. A separate
-unprobed 12-token prefill took 213 ms (56.30 tok/s); this is not a matched
-prefill benchmark.
-
-ZeroMoE source is `12d5323ab580eb6657c79f0a5f45b9ce2ceccfcf` plus the
-worktree changes; llama.cpp is `7b2356da0b80e133c46e5b42ade0cb4c13c2467f`.
-Both use GGML base `8baabd53b77d1c48c6ef8d3b620436292f3f6231` (0.27.0),
-GCC 16.2.1, CUDA 13.4.92, driver 620.70.06, and native `sm_86`. The reference
-uses the recorded compatibility wrappers and project patches with additional
-reference-specific overrides; it is not kernel-identical to ZeroMoE.
-The exact configs, commands, manifests, raw logs, samples, patch hashes,
-reference overrides, and both gates are saved in
-`build_mtp_results/2026-11-26-inkling-mini-3090-pg1-tg255/` and its `-repeat`
-directory. The reference build matches the original teacher's recorded
-boundaries and logits for the 12-token forced replay.
+Not validated: sampling, other quantizations, other devices, a context that
+fills during drafting.
 
 ## Required gates
 
