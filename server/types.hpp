@@ -23,6 +23,7 @@ struct Block {
     std::string id;
     std::string name;
     Json arguments = Json::object();
+    std::vector<std::string> arg_order;  // keys in the order written; Json objects sort theirs
     bool is_error = false;
 };
 struct Message {
@@ -65,6 +66,7 @@ struct ModelInfo {
     float temperature = 0.7f;
     float top_p = 0.9f;
     bool tools = false;
+    bool xml_tools = false;  // tool calls are Qwen4 XML, not JSON
     bool starts_thinking = false;
 };
 struct Prepared {
@@ -84,4 +86,7 @@ public:
 Request parse_request(const Json &, Protocol, const ModelInfo &, bool count_only = false);
 Json error_body(Protocol, int status, const std::string &message);
 std::string new_id(const std::string &prefix);
+// The tool arguments as JSON text, keys in the order they were written (falls back to sorted).
+std::string arguments_json(const Block &);
+std::vector<std::string> argument_keys(const Block &);
 }

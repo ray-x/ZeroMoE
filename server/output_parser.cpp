@@ -21,6 +21,46 @@ size_t utf8_prefix(const std::string &s, size_t end) {
     }
     return i;
 }
+// A parameter value is text; a schema type other than string asks for JSON (numbers, booleans, objects, arrays).
+Json parameter_value(const Tool &tool, const std::string &key, const std::string &value) {
+    std::string type;
+    if (tool.schema.contains("properties") && tool.schema["properties"].is_object() &&
+        tool.schema["properties"].contains(key) && tool.schema["properties"][key].is_object() &&
+        tool.schema["properties"][key].contains("type") && tool.schema["properties"][key]["type"].is_string())
+        type = tool.schema["properties"][key]["type"].get<std::string>();
+    if (type == "string") return value;
+    try { return Json::parse(value); }
+    catch (const Json::exception &) { return value; }
+}
+}
+Block OutputParser::xml_call(const std::string &body) const {
+    constexpr std::string_view fn = "<function=", param = "<parameter=", param_end = "</parameter>";
+    const auto f = body.find(fn);
+    const auto name_end = f == std::string::npos ? f : body.find('>', f);
+    if (name_end == std::string::npos) throw ApiError(500, "model emitted invalid tool XML");
+    Block b{BlockType::ToolUse};
+    b.name = body.substr(f + fn.size(), name_end - f - fn.size());
+    const auto tool = std::find_if(tools_.begin(), tools_.end(), [&](const Tool &t) { return t.name == b.name; });
+    if (tool == tools_.end()) throw ApiError(500, "model called an undeclared tool");
+    size_t pos = name_end + 1;
+    for (;;) {
+        const auto p = body.find(param, pos);
+        const auto close = body.find("</function>", pos);
+        if (close == std::string::npos) throw ApiError(500, "model emitted invalid tool XML");
+        if (p == std::string::npos || p > close) break;
+        const auto key_end = body.find('>', p);
+        const auto value_end = key_end == std::string::npos ? key_end : body.find(param_end, key_end);
+        if (value_end == std::string::npos) throw ApiError(500, "model emitted invalid tool XML");
+        const std::string key = body.substr(p + param.size(), key_end - p - param.size());
+        std::string value = body.substr(key_end + 1, value_end - key_end - 1);
+        if (!value.empty() && value.front() == '\n') value.erase(0, 1);  // the template puts the value on its own line
+        if (!value.empty() && value.back() == '\n') value.pop_back();
+        b.arguments[key] = parameter_value(*tool, key, value);
+        if (std::find(b.arg_order.begin(), b.arg_order.end(), key) == b.arg_order.end()) b.arg_order.push_back(key);
+        pos = value_end + param_end.size();
+    }
+    b.id = new_id("call_");
+    return b;
 }
 void OutputParser::content(std::string s) {
     if (!s.empty()) emit_({thinking_ ? BlockType::Thinking : BlockType::Text, std::move(s)});
@@ -39,6 +79,13 @@ void OutputParser::drain(bool final) {
             if (end == std::string::npos) {
                 if (final) throw ApiError(500, "model emitted an incomplete tool call");
                 return;
+            }
+            if (xml_tools_) {
+                emit_(xml_call(buffer_.substr(0, end)));
+                has_tools_ = true;
+                in_tool_ = false;
+                buffer_.erase(0, end + 12);
+                continue;
             }
             Json j;
             try { j = Json::parse(buffer_.substr(0, end)); }

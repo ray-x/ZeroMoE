@@ -179,6 +179,250 @@ struct Fixture {
                         j.dump(), "application/json");
     }
 };
+
+// The Qwen4 template rendered by Jinja (the GGUF's tokenizer.chat_template, HF tojson) for the same conversation.
+std::string flatten(const std::vector<Segment> &segments) {
+    std::string out;
+    for (const auto &s : segments) {
+        switch (s.marker) {
+        case Marker::ImStart: out += "<|im_start|>"; break;
+        case Marker::ImEnd: out += "<|im_end|>"; break;
+        case Marker::ThinkStart: out += "<think>"; break;
+        case Marker::ThinkEnd: out += "</think>"; break;
+        default: out += s.text;
+        }
+    }
+    return out;
+}
+Request qwen4_conversation(bool with_tools) {
+    Request r;
+    if (with_tools) {
+        r.tools = {{"read_file", "Read a file.",
+                    Json::parse(R"({"type":"object","properties":{"path":{"type":"string"},"end_line":{"type":"integer"}},"required":["path"]})")},
+                   {"run_tests", "Run the tests.", Json::parse(R"({"type":"object","properties":{}})")}};
+    }
+    auto text = [](const std::string &s) { return Block{BlockType::Text, s}; };
+    Block read{BlockType::ToolUse}, run{BlockType::ToolUse}, think{BlockType::Thinking, "  thought it through  "};
+    read.id = "call_0"; read.name = "read_file"; read.arguments = {{"path", "a/b.py"}, {"end_line", 40}};
+    read.arg_order = {"path", "end_line"};
+    run.id = "call_1"; run.name = "run_tests";
+    Block res0{BlockType::ToolResult, "line1\nline2"}, res1{BlockType::ToolResult, "OK\nexit code 0"};
+    res0.id = "call_0"; res1.id = "call_1";
+    r.messages = {{"system", {text("You are a coding agent.")}}, {"user", {text("Fix the tests.")}},
+                  {"assistant", {text("Looking.  "), read, run}}, {"tool", {res0}}, {"tool", {res1}},
+                  {"assistant", {think, text("Done \xe4\xb8\x96\xe7\x95\x8c.")}}, {"user", {text("Thanks")}}};
+    return r;
+}
+void qwen4_template_tests() {
+    const Request with = qwen4_conversation(true), without = qwen4_conversation(false);
+    check(flatten(render_chat(with, TemplateKind::Qwen4, false, "", "max")) == R"GOLD(<|im_start|>system
+Reasoning effort is set to off.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "read_file", "description": "Read a file.", "parameters": {"properties": {"end_line": {"type": "integer"}, "path": {"type": "string"}}, "required": ["path"], "type": "object"}}}
+{"type": "function", "function": {"name": "run_tests", "description": "Run the tests.", "parameters": {"properties": {}, "type": "object"}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>system
+You are a coding agent.<|im_end|>
+<|im_start|>user
+Fix the tests.<|im_end|>
+<|im_start|>assistant
+<think></think>Looking.<tool_call>
+<function=read_file>
+<parameter=path>
+a/b.py
+</parameter>
+<parameter=end_line>
+40
+</parameter>
+</function>
+</tool_call><tool_call>
+<function=run_tests>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+line1
+line2
+<|im_end|>
+<|im_start|>tool
+OK
+exit code 0
+<|im_end|>
+<|im_start|>assistant
+<think>thought it through</think>Done 世界.<|im_end|>
+<|im_start|>user
+Thanks<|im_end|>
+<|im_start|>assistant
+<think></think>)GOLD", "qwen4 off");
+    check(flatten(render_chat(with, TemplateKind::Qwen4, true, "", "max")) == R"GOLD(<|im_start|>system
+Reasoning effort is set to xhigh.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "read_file", "description": "Read a file.", "parameters": {"properties": {"end_line": {"type": "integer"}, "path": {"type": "string"}}, "required": ["path"], "type": "object"}}}
+{"type": "function", "function": {"name": "run_tests", "description": "Run the tests.", "parameters": {"properties": {}, "type": "object"}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>system
+You are a coding agent.<|im_end|>
+<|im_start|>user
+Fix the tests.<|im_end|>
+<|im_start|>assistant
+<think></think>Looking.<tool_call>
+<function=read_file>
+<parameter=path>
+a/b.py
+</parameter>
+<parameter=end_line>
+40
+</parameter>
+</function>
+</tool_call><tool_call>
+<function=run_tests>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+line1
+line2
+<|im_end|>
+<|im_start|>tool
+OK
+exit code 0
+<|im_end|>
+<|im_start|>assistant
+<think>thought it through</think>Done 世界.<|im_end|>
+<|im_start|>user
+Thanks<|im_end|>
+<|im_start|>assistant
+<think>)GOLD", "qwen4 xhigh");
+    check(flatten(render_chat(with, TemplateKind::Qwen4, true, "", "high")) == R"GOLD(<|im_start|>system
+Reasoning effort is set to high.
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "read_file", "description": "Read a file.", "parameters": {"properties": {"end_line": {"type": "integer"}, "path": {"type": "string"}}, "required": ["path"], "type": "object"}}}
+{"type": "function", "function": {"name": "run_tests", "description": "Run the tests.", "parameters": {"properties": {}, "type": "object"}}}
+</tools>
+
+If you choose to call a function, use exactly this format:
+<tool_call>
+<function={function-name}>
+<parameter={parameter-name}>
+{parameter-value}
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>system
+You are a coding agent.<|im_end|>
+<|im_start|>user
+Fix the tests.<|im_end|>
+<|im_start|>assistant
+<think></think>Looking.<tool_call>
+<function=read_file>
+<parameter=path>
+a/b.py
+</parameter>
+<parameter=end_line>
+40
+</parameter>
+</function>
+</tool_call><tool_call>
+<function=run_tests>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+line1
+line2
+<|im_end|>
+<|im_start|>tool
+OK
+exit code 0
+<|im_end|>
+<|im_start|>assistant
+<think>thought it through</think>Done 世界.<|im_end|>
+<|im_start|>user
+Thanks<|im_end|>
+<|im_start|>assistant
+<think>)GOLD", "qwen4 high");
+    check(flatten(render_chat(without, TemplateKind::Qwen4, true, "", "max")) == R"GOLD(<|im_start|>system
+Reasoning effort is set to xhigh.<|im_end|>
+<|im_start|>system
+You are a coding agent.<|im_end|>
+<|im_start|>user
+Fix the tests.<|im_end|>
+<|im_start|>assistant
+<think></think>Looking.<tool_call>
+<function=read_file>
+<parameter=path>
+a/b.py
+</parameter>
+<parameter=end_line>
+40
+</parameter>
+</function>
+</tool_call><tool_call>
+<function=run_tests>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+line1
+line2
+<|im_end|>
+<|im_start|>tool
+OK
+exit code 0
+<|im_end|>
+<|im_start|>assistant
+<think>thought it through</think>Done 世界.<|im_end|>
+<|im_start|>user
+Thanks<|im_end|>
+<|im_start|>assistant
+<think>)GOLD", "qwen4 no tools");
+    // the model's own XML call parses back to typed arguments in the order written
+    std::vector<Block> blocks;
+    OutputParser parser(false, with.tools, [&](const Block &b) { blocks.push_back(b); }, true);
+    parser.feed("I will read it.<tool_call>\n<function=read_file>\n<parameter=path>\na/b.py\n</parameter>\n"
+                "<parameter=end_line>\n40\n</parameter>\n</function>\n</tool_call>");
+    parser.finish();
+    check(blocks.size() == 2 && blocks[0].text == "I will read it." && blocks[1].type == BlockType::ToolUse &&
+          blocks[1].name == "read_file", "xml call blocks");
+    check(blocks[1].arguments["path"] == "a/b.py" && blocks[1].arguments["end_line"] == 40, "xml argument types");
+    check(arguments_json(blocks[1]) == R"({"path":"a/b.py","end_line":40})", "xml argument order");
+    bad([&] { OutputParser p(false, with.tools, [](auto &) {}, true);
+              p.feed("<tool_call>\n<function=nope>\n</function>\n</tool_call>"); });
+    bad([&] { OutputParser p(false, with.tools, [](auto &) {}, true); p.feed("<tool_call>\n{\"name\": \"x\"}\n</tool_call>"); });
+}
+
 void http_tests() {
     Fixture f;
     auto res = f.post("/v1/chat/completions", request(), false);
@@ -367,6 +611,7 @@ void lifecycle_tests() {
 int main() {
     try {
         parser_tests();
+        qwen4_template_tests();
         http_tests();
         scheduling_tests();
         disconnect_test();

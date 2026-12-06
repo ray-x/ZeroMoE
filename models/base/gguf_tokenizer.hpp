@@ -34,6 +34,7 @@ public:
   std::unordered_map<std::string, int>
       merge_rank;         // "sym1 sym2" -> priority (lower = merge first)
   std::string model_type; // tokenizer.ggml.model, e.g. "gpt2", "llama"
+  std::string chat_template;  // tokenizer.chat_template, empty when the GGUF has none
   std::string pre_type;   // tokenizer.ggml.pre, e.g. "glm4" (selects the pretokenizer regex)
   int bos_token_id = 1;
   int eos_token_id = 2;
@@ -107,6 +108,12 @@ public:
   bool has_chatml_template() const { return im_start_id >= 0 && im_end_id >= 0;
   }
   bool has_bailing_template() const { return bailing_role_end_id >= 0; }
+  // The GGUF's own chat template asks for Qwen4's XML tool calls (<function=NAME>) and its effort line; the older
+  // Qwen ChatML templates ask for JSON tool calls.
+  bool has_qwen4_template() const {
+    return chat_template.find("<function=") != std::string::npos &&
+           chat_template.find("Reasoning effort is set to") != std::string::npos;
+  }
   bool is_loaded() const { return !id_to_token.empty(); }
 
   bool is_stop_token(int id) const {
@@ -212,6 +219,8 @@ public:
           model_type = read_string(f);
         else if (key == "tokenizer.ggml.pre" && value_type == 8)
           pre_type = read_string(f);
+        else if (key == "tokenizer.chat_template" && value_type == 8)
+          chat_template = read_string(f);
         else
           skip_kv_value(f, value_type);
       }

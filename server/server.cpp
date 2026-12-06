@@ -85,7 +85,7 @@ class Response {
 public:
     Response(const Request &r, const ModelInfo &model)
         : request(r), id(new_id(r.protocol == Protocol::Anthropic ? "msg_" : "chatcmpl_")),
-          parser(model.starts_thinking, r.tools, [this](const Block &b) { block(b); }) {}
+          parser(model.starts_thinking, r.tools, [this](const Block &b) { block(b); }, model.xml_tools) {}
     void start(int prompt_tokens, std::function<void(const std::string &)> write) {
         write_ = std::move(write);
         if (request.protocol == Protocol::Anthropic) {
@@ -173,7 +173,7 @@ private:
     void block(const Block &b) {
         if (b.type == BlockType::ToolUse) {
             Json call = {{"id", b.id}, {"type", "function"},
-                         {"function", {{"name", b.name}, {"arguments", b.arguments.dump()}}}};
+                         {"function", {{"name", b.name}, {"arguments", arguments_json(b)}}}};
             if (!anthropic()) {
                 Json delta = call;
                 delta["index"] = calls.size();
@@ -184,7 +184,7 @@ private:
                 send("content_block_start", {{"type", "content_block_start"}, {"index", index},
                      {"content_block", {{"type", "tool_use"}, {"id", b.id}, {"name", b.name}, {"input", Json::object()}}}});
                 send("content_block_delta", {{"type", "content_block_delta"}, {"index", index},
-                     {"delta", {{"type", "input_json_delta"}, {"partial_json", b.arguments.dump()}}}});
+                     {"delta", {{"type", "input_json_delta"}, {"partial_json", arguments_json(b)}}}});
                 send("content_block_stop", {{"type", "content_block_stop"}, {"index", index}});
                 blocks.push_back({{"type", "tool_use"}, {"id", b.id}, {"name", b.name}, {"input", b.arguments}});
             }

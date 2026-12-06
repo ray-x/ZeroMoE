@@ -1,5 +1,6 @@
 #include "server/types.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <set>
@@ -203,6 +204,8 @@ Request parse_request(const Json &j, Protocol protocol, const ModelInfo &model, 
                 b.id = str(call, "id");
                 b.name = str(f, "name");
                 b.arguments = Json::parse(str(f, "arguments"));
+                if (const auto written = nlohmann::ordered_json::parse(str(f, "arguments")); written.is_object())
+                    for (const auto &item : written.items()) b.arg_order.push_back(item.key());
                 require(b.arguments.is_object(), "tool arguments must be a JSON object");
                 msg.blocks.push_back(std::move(b));
             }
@@ -249,5 +252,20 @@ std::string new_id(const std::string &prefix) {
     static std::atomic<uint64_t> counter{0};
     const auto now = std::chrono::system_clock::now().time_since_epoch().count();
     return prefix + std::to_string(now) + "_" + std::to_string(counter.fetch_add(1));
+}
+
+std::vector<std::string> argument_keys(const Block &b) {
+    std::vector<std::string> keys;
+    for (const auto &k : b.arg_order)
+        if (b.arguments.contains(k)) keys.push_back(k);
+    for (const auto &item : b.arguments.items())
+        if (std::find(keys.begin(), keys.end(), item.key()) == keys.end()) keys.push_back(item.key());
+    return keys;
+}
+
+std::string arguments_json(const Block &b) {
+    nlohmann::ordered_json out = nlohmann::ordered_json::object();
+    for (const auto &k : argument_keys(b)) out[k] = b.arguments[k];
+    return out.dump();
 }
 }

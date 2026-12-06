@@ -136,7 +136,7 @@ std::expected<void, std::string> EngineRunner::run_api() {
     else if ((engine.family_ops.family == ModelFamily::Qwen4Exp ||
               engine.family_ops.family == ModelFamily::Qwen) &&
              tokenizer.has_chatml_template())
-        kind = TemplateKind::Qwen;
+        kind = tokenizer.has_qwen4_template() ? TemplateKind::Qwen4 : TemplateKind::Qwen;
     else if (tokenizer.has_chat_template())
         kind = TemplateKind::Glm;
     else if (tokenizer.has_deepseek_chat_template())
@@ -158,7 +158,8 @@ std::expected<void, std::string> EngineRunner::run_api() {
     model.max_output_tokens = config.max_new_tokens;
     model.temperature = config.temperature;
     model.top_p = config.top_p;
-    model.tools = kind == TemplateKind::Qwen;
+    model.tools = kind == TemplateKind::Qwen || kind == TemplateKind::Qwen4;
+    model.xml_tools = kind == TemplateKind::Qwen4;
     model.starts_thinking = config.enable_thinking && kind != TemplateKind::DeepSeek &&
                             kind != TemplateKind::Glm && kind != TemplateKind::MiMo;
     Options options;

@@ -1,8 +1,121 @@
 #include "server/chat_template.hpp"
 
 namespace zeromoe::server {
+namespace {
+// Python json.dumps(ensure_ascii=False): ", " and ": " separators, which is how the HF template's tojson prints.
+std::string py_json(const Json &j) {
+    if (j.is_object()) {
+        std::string s = "{";
+        bool first = true;
+        for (const auto &[k, v] : j.items()) {
+            if (!first) s += ", ";
+            first = false;
+            s += Json(k).dump() + ": " + py_json(v);
+        }
+        return s + "}";
+    }
+    if (j.is_array()) {
+        std::string s = "[";
+        for (size_t i = 0; i < j.size(); ++i) s += (i ? ", " : "") + py_json(j[i]);
+        return s + "]";
+    }
+    return j.dump(-1, ' ', false);
+}
+std::string trim(const std::string &s) {
+    const char *ws = " \t\n\r\f\v";
+    const size_t a = s.find_first_not_of(ws);
+    return a == std::string::npos ? std::string() : s.substr(a, s.find_last_not_of(ws) - a + 1);
+}
+
+// The Qwen4 chat template (the GGUF's tokenizer.chat_template), rendered by hand. Checked against the Jinja
+// template on the same input in server/tests.cpp. Tool schemas keep nlohmann's sorted key order below the top
+// level, where Jinja keeps the client's order.
+std::vector<Segment> render_qwen4(const Request &request, bool thinking, const std::string &default_system,
+                                  const std::string &effort_setting) {
+    std::vector<Segment> out;
+    auto text = [&](std::string s) { out.push_back({Marker::Text, std::move(s)}); };
+    auto mark = [&](Marker m) { out.push_back({m, {}}); };
+    // The template accepts xhigh, high, low and off.
+    std::string effort = "off";
+    if (thinking)
+        effort = effort_setting == "max" || effort_setting == "xhigh" ? "xhigh"
+               : effort_setting == "low" || effort_setting == "minimal" ? "low" : "high";
+    std::string system = "system\nReasoning effort is set to " + effort + ".";
+    if (!request.tools.empty()) {
+        system += "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+                  "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+        for (const auto &tool : request.tools) {
+            std::string fn = "{\"name\": " + Json(tool.name).dump(-1, ' ', false);
+            if (!tool.description.empty()) fn += ", \"description\": " + Json(tool.description).dump(-1, ' ', false);
+            fn += ", \"parameters\": " + py_json(tool.schema) + "}";
+            system += "{\"type\": \"function\", \"function\": " + fn + "}\n";
+        }
+        system += "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+                  "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n"
+                  "</parameter>\n</function>\n</tool_call>";
+    }
+    mark(Marker::ImStart);
+    text(system);
+    mark(Marker::ImEnd);
+    text("\n");
+    std::vector<Message> messages = request.messages;
+    if (!default_system.empty()) messages.insert(messages.begin(), {"system", {{BlockType::Text, default_system}}});
+    auto turn = [&](const std::string &role, const std::string &content, bool tool) {
+        mark(Marker::ImStart);
+        text(role + "\n" + content + (tool ? "\n" : ""));
+        mark(Marker::ImEnd);
+        text("\n");
+    };
+    for (const auto &m : messages) {
+        if (m.role == "assistant") {
+            std::string reasoning, content, calls;
+            for (const auto &b : m.blocks) {
+                if (b.type == BlockType::Thinking) reasoning += b.text;
+                else if (b.type == BlockType::Text) content += b.text;
+                else if (b.type == BlockType::ToolUse) {
+                    calls += "<tool_call>\n<function=" + b.name + ">\n";
+                    for (const auto &k : argument_keys(b)) {
+                        const Json &v = b.arguments[k];
+                        calls += "<parameter=" + k + ">\n" + (v.is_string() ? v.get<std::string>() : py_json(v)) +
+                                 "\n</parameter>\n";
+                    }
+                    calls += "</function>\n</tool_call>";
+                }
+            }
+            mark(Marker::ImStart);
+            text("assistant\n");
+            mark(Marker::ThinkStart);
+            text(trim(reasoning));
+            mark(Marker::ThinkEnd);
+            text(trim(content) + calls);
+            mark(Marker::ImEnd);
+            text("\n");
+            continue;
+        }
+        // Every tool result is a turn of its own; the text around them stays in the message's role.
+        std::string pending;
+        bool any_result = false;
+        for (const auto &b : m.blocks) {
+            if (b.type == BlockType::ToolResult) {
+                if (!pending.empty()) turn(m.role, pending, false);
+                pending.clear();
+                turn("tool", b.text, true);
+                any_result = true;
+            } else if (b.type == BlockType::Text) pending += b.text;
+        }
+        if (!pending.empty() || !any_result) turn(m.role, pending, false);
+    }
+    mark(Marker::ImStart);
+    text("assistant\n");
+    mark(Marker::ThinkStart);
+    if (effort == "off") mark(Marker::ThinkEnd);
+    return out;
+}
+}
+
 std::vector<Segment> render_chat(const Request &request, TemplateKind kind, bool thinking,
                                  const std::string &default_system, const std::string &effort) {
+    if (kind == TemplateKind::Qwen4) return render_qwen4(request, thinking, default_system, effort);
     std::vector<Segment> out;
     auto text = [&](std::string s) { out.push_back({Marker::Text, std::move(s)}); };
     auto mark = [&](Marker m) { out.push_back({m, {}}); };
