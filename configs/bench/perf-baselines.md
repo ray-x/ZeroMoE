@@ -1694,3 +1694,30 @@ Gate at 2,048: 1,280-token/32-token tokens equal, layer-0 `attn_raw`/`pre_moe`/`
 2,513.8 ms/768 calls to 1,328.6 ms/384 calls. Only `prefill_batch_tokens=2048` is both fast and exact; 1,792, 2,112,
 2,176, 2,240, 2,304, 2,560, and 3,072 flip a generated token (1,792 and 2,304 are ~1,974). Artifacts:
 `build_mtp_results/2026-12-07-inkling-faithful-attn/`.
+
+## Qwen4-35B-A3B UD-IQ4_NL graph-native MTP, RTX 3090 (2026-12-06)
+
+Model `Qwen4-35B-A3B-UD-IQ4_NL` (2 shards); draft `mtp-Qwen4-35B-A3B-Q8_0.gguf`. RTX 3090 only, greedy, raw prompt,
+200 generated tokens, governor `performance`, quiet box. ZeroMoE: branch `feat/qwen4-35b` (base 11bd3d55 plus the MTP
+loader and draft changes), bench mode, 3 repetitions after a warm-up. Reference: llama.cpp a105b192
+(`llama-speculative-simple --spec-type draft-mtp`, `llama-completion` for plain), same files and prompt text.
+Config: `configs/qwen4-35b.toml` with `spec_type = "draft-mtp"`, `spec_draft_model`, `spec_draft_n_max`.
+
+Decode tok/s:
+
+| prompt | engine | plain | MTP n=1 | MTP n=2 | MTP n=3 |
+|---|---|---|---|---|---|
+| 19 tokens, context 4096 | ZeroMoE | 120.9 | 150.7 (90% accepted) | 146.0 (62%) | 138.9 (49%) |
+| | llama.cpp | 124.6 | 153.3 (84%) | 157.5 (63%) | 141.0 |
+| 5116 tokens, context 8192 | ZeroMoE | 119.4 | 138.8 (82%) | 132.8 (48%) | 110.2 (36%) |
+| | llama.cpp | 120.3 | 138.4 (86%) | 141.6 (63%) | - |
+
+Time to first token with MTP is worse: 43 -> 305 ms on the short prompt (the draft graph and its 1.3 GB of weights are
+set up per request) and 1.36 -> 3.74 s on the long one (draft prompt catch-up). `graph_mtp_prompt_window = 512` gives
+2.25 s at 136.7 tok/s, 64 gives 1.82 s at 131.6 tok/s.
+
+Limits: the 4-token verify pass is not bit-identical to one-token decode (5 of 200 greedy picks differed from plain on
+one prompt, by at most 0.39 logits; same routes, no growth after rollbacks). The draft block is a sparse-attention layer
+and runs dense, so past 2,048 positions its drafts can differ from llama.cpp's. Not combined with
+`qwen4exp_sparse_attention`.
+

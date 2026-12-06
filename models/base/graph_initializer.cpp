@@ -440,8 +440,15 @@ bool GGUFGraphInitializer::build_model_graph(StreamingEngine &engine,
   // real trunk layers (blk.<n_layer_all>.*, in the SEPARATE mtp file) --
   // unlike GLM's inline convention, it is never carved OUT of n_layer_all,
   // so the ordinary "subtract" below must not apply to it.
+  // Qwen4-35B packs it the other way: the base file declares nextn_predict_layers itself and its block_count includes
+  // that block (a blk.<block_count - 1>.nextn.* set), so it is carved out like GLM's, with or without a draft file.
+  const bool nextn_in_base =
+      n_layer_nextn > 0 && n_layer_nextn < n_layer_all &&
+      file.tensors.count("blk." + std::to_string(n_layer_all - n_layer_nextn) + ".nextn.eh_proj.weight") > 0;
   const bool qwen4exp_shared_mtp =
-      engine.has_mtp_model && detect_model_family(file) == ModelFamily::Qwen4Exp;
+      engine.has_mtp_model && !nextn_in_base && detect_model_family(file) == ModelFamily::Qwen4Exp;
+  if (engine.has_mtp_model && nextn_in_base && detect_model_family(file) == ModelFamily::Qwen4Exp)
+    n_layer_nextn = engine.mtp_model_file.get_config_int("nextn_predict_layers", 0);
   if (qwen4exp_shared_mtp) {
     n_layer_nextn = engine.mtp_model_file.get_config_int("nextn_predict_layers", 0);
   }
@@ -1867,15 +1874,21 @@ if (fam == ModelFamily::Qwen4Exp) {
           "nextn.hc_head_up.weight",
       };
       std::string missing;
-      for (const char *suffix : required) {
-        if (mf.tensors.find(p + suffix) == mf.tensors.end()) {
-          if (!missing.empty()) missing += ", ";
-          missing += suffix;
-        }
-      }
       auto has_mtp = [&](const std::string &name) {
         return mf.tensors.find(name) != mf.tensors.end();
       };
+      for (const char *suffix : required) {
+        if (has_mtp(p + suffix)) continue;
+        // hc_*_down and hc_*_inject may ship as one merged hc_*_down_inject tensor, which the graph reads directly
+        const std::string name = suffix;
+        const bool merged_part = (name.starts_with("hc_attn_") || name.starts_with("hc_ffn_")) &&
+                                 (name.ends_with("_down.weight") || name.ends_with("_inject.weight"));
+        if (merged_part &&
+            has_mtp(p + name.substr(0, name.rfind('_') ) + "_down_inject.weight"))
+          continue;
+        if (!missing.empty()) missing += ", ";
+        missing += name;
+      }
       if (!missing.empty() || !has_mtp(p + "ffn_gate_exps.weight") ||
           !has_mtp(p + "ffn_up_exps.weight") ||
           !has_mtp(p + "ffn_down_exps.weight")) {
@@ -2373,6 +2386,14 @@ if (fam == ModelFamily::Qwen4Exp) {
       qwen4exp_nextn_manifest.push_back(p + "nextn.embed_tokens.weight");
     if (mf.tensors.find(p + "nextn.shared_head_head.weight") != mf.tensors.end())
       qwen4exp_nextn_manifest.push_back(p + "nextn.shared_head_head.weight");
+    // a merged hc_*_down_inject weight replaces the two names listed above
+    for (const char *tag : {"hc_attn", "hc_ffn"}) {
+      const std::string merged = p + tag + "_down_inject.weight";
+      if (mf.tensors.find(merged) == mf.tensors.end()) continue;
+      std::erase(qwen4exp_nextn_manifest, p + tag + "_down.weight");
+      std::erase(qwen4exp_nextn_manifest, p + tag + "_inject.weight");
+      qwen4exp_nextn_manifest.push_back(merged);
+    }
     engine.initialize_resident_memory(qwen4exp_nextn_manifest, &engine.mtp_model_file);
     // Not resized/used for streaming (no disk fetch ever targets layer
     // c.n_layers for this family -- see qwen4exp_mtp_forward), but kept at

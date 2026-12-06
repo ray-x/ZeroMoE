@@ -14,6 +14,10 @@ graph_device_expert_trailing = false
 # Keep the recurrent state on the GPU between prefill chunks and into decode.
 qwen4exp_prefill_state_handoff = true
 qwen4exp_sparse_attention = false
+# Speculative decoding with the separate MTP draft (not with sparse attention); see configs/bench/perf-baselines.md.
+# spec_type = "draft-mtp"
+# spec_draft_model = "/data/models/Qwen4-35B-A3B/mtp-Qwen4-35B-A3B-Q8_0.gguf"
+# spec_draft_n_max = 1
 
 [[gpus]]
 device_id = 0

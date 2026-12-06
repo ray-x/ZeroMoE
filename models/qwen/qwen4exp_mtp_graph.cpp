@@ -40,12 +40,13 @@ bool read_config(const StreamingEngine &e, int capacity, Config &c,
     error = "draft graph requires Qwen4Exp trunk and separate MTP metadata";
     return false;
   }
-  c.layer = base.get_config_int("block_count", 0);
-  if (c.layer <= 0 || c.layer == INT_MAX ||
-      base.get_config_int("nextn_predict_layers", 0) != 0 ||
+  // The base file either holds only the trunk, or (Qwen4-35B) also counts the NextN block in block_count.
+  const int base_nextn = base.get_config_int("nextn_predict_layers", 0);
+  c.layer = base.get_config_int("block_count", 0) - base_nextn;
+  if (c.layer <= 0 || c.layer == INT_MAX || base_nextn < 0 || base_nextn > 1 ||
       mtp.get_config_int("nextn_predict_layers", 0) != 1 ||
       mtp.get_config_int("block_count", 0) != c.layer + 1) {
-    error = "draft graph requires exactly one shared-file NextN block";
+    error = "draft graph requires exactly one NextN block after the trunk";
     return false;
   }
   const auto integer = [&](const char *key, int fallback = 0) {
@@ -95,7 +96,6 @@ bool read_config(const StreamingEngine &e, int capacity, Config &c,
   for (const auto &entry : mtp.tensors) {
     if (entry.first.starts_with(prefix) &&
         (entry.first.ends_with(".bias") ||
-         entry.first.find("down_inject") != std::string::npos ||
          entry.first.find("nextn.embed_tokens") != std::string::npos ||
          entry.first.find("nextn.shared_head") != std::string::npos)) {
       error = "unsupported MTP checkpoint variant: " + entry.first;
@@ -114,12 +114,11 @@ bool read_config(const StreamingEngine &e, int capacity, Config &c,
       : ratios[c.layer];
   const int selection_budget = mtp.get_config_int(
       "attention.indexer.top_k", base.get_config_int("attention.indexer.top_k", 0));
-  // With every complete pool selected, QSA retains all causal cells (plus
-  // its unfinished tail). Beyond this conservative bound dense is not QSA.
-  if (ratio < 0 || (ratio > 0 &&
-      (ratio <= 1 || selection_budget <= 0 || selection_budget % ratio != 0 ||
-       capacity > selection_budget))) {
-    error = "draft context exceeds dense-equivalent QSA prefix or invalid pooling";
+  // A QSA draft block selects at most selection_budget cells; up to that many, dense attention is the same thing. Past
+  // it this graph stays dense, like the trunk with qwen4exp_sparse_attention off: drafts can then differ from a sparse
+  // reference (acceptance only -- the trunk verifies every token).
+  if (ratio < 0 || (ratio > 0 && (ratio <= 1 || selection_budget <= 0 || selection_budget % ratio != 0))) {
+    error = "invalid draft QSA pooling metadata";
     return false;
   }
   const auto scaling = base.get_config_string("rope.scaling.type", "none");
@@ -276,13 +275,17 @@ std::shared_ptr<MtpGraphState> build(
   if (!add("nextn.eh_proj.weight", {2 * c.D, c.D}) ||
       !add("nextn.enorm.weight", {c.D}, true) ||
       !add("nextn.hnorm.weight", {c.D, c.HC}, true)) return nullptr;
+  // hc_*_down and hc_*_inject come as two weights or as one merged [down rows | HC inject rows] weight
+  const auto merged_inject = [&](const std::string &p) {
+    return g->engine->mtp_model_file.tensors.contains(prefix + p + "_down_inject.weight");
+  };
   for (const char *tag : {"hc_attn", "hc_ffn", "nextn.hc_head"}) {
     const std::string p = tag;
+    const bool injects = p != "nextn.hc_head", merged = injects && merged_inject(p);
     if (!add(p + "_norm.weight", {W}, true) ||
-        !add(p + "_down.weight", {W, c.rank}) ||
+        !(merged ? add(p + "_down_inject.weight", {W, c.rank + c.HC}) : add(p + "_down.weight", {W, c.rank})) ||
         !add(p + "_up.weight", {c.rank, W}) ||
-        (p != "nextn.hc_head" &&
-         !add(p + "_inject.weight", {W, c.HC}))) return nullptr;
+        (injects && !merged && !add(p + "_inject.weight", {W, c.HC}))) return nullptr;
   }
   if (!add("attn_q.weight", {c.D, 2 * c.hd * c.H}) ||
       !add("attn_k.weight", {c.D, c.hd * c.Hkv}) ||
@@ -377,9 +380,10 @@ std::shared_ptr<MtpGraphState> build(
   const auto w = [&](const std::string &name) { return weights.at(name); };
   const qwen4exp_ops::HcShape hc{c.D, c.HC, 1, c.eps};
   const auto mix = [&](ggml_tensor *x, const std::string &p, ggml_tensor **inj) {
+    const bool merged = weights.contains(p + "_down_inject.weight");
     return qwen4exp_ops::hc_mix(hc, ctx, x, w(p + "_norm.weight"),
-        w(p + "_down.weight"), w(p + "_up.weight"),
-        inj ? w(p + "_inject.weight") : nullptr, inj);
+        w(p + (merged ? "_down_inject.weight" : "_down.weight")), w(p + "_up.weight"),
+        inj && !merged ? w(p + "_inject.weight") : nullptr, inj);
   };
   const auto diagnostic = [&](const std::string &name, ggml_tensor *tensor) {
     if (!opts.diagnostics) return;
