@@ -1465,3 +1465,232 @@ draft easily), so the DSpark columns are not a like-for-like speed comparison; s
 per round matches: about 35 ms here (draft 4.0, verify 30.5, state 0.6) and 36-38 ms for llama.cpp. DSpark is below
 plain on the prose prompt. The 200 tok/s goal is not reached.
 
+## Inkling 2 Mini with its chat template, RTX 3090 (2026-12-06)
+
+The rows above sent prompts without the model's chat template. With it (prompt ids identical to the reference
+tokenizer's on two checked prompts), same model, draft and card, one request per cell, 400 generated tokens, greedy,
+decode rate from `[REQUEST-DECODE-WALL]` (includes the one-time graph setup). Binary: `feat/inkling2-dspark` f2c5c84f
+plus the template change.
+
+| prompt | thinking | plain tok/s | DSpark tok/s (accepted) | llama.cpp a105b192 DSpark accepted |
+|---|---|---|---|---|
+| B-tree question | off | 85.97 | 78.24 (24.1%) | 19.4% |
+| B-tree question | on | 85.46 | 68.41 (19.7%) | - |
+| essay request | off | 85.35 | 55.95 (12.9%) | 13.0% |
+| essay request | on | 85.04 | 57.55 (13.8%) | - |
+| write an LRU cache | off | 84.64 | 96.85 (34.1%) | 34.1% |
+| write an LRU cache | on | 84.59 | 98.48 (35.5%) | - |
+| rewrite code from a 2K-token source | off | 80.25 | 123.18 (52.0%) | - |
+| rewrite code from a 2K-token source | on | 80.10 | 149.31 (68.4%) | - |
+
+Verify cost, from `nsys --cuda-graph-trace=node` kernel durations (code prompt, thinking off):
+
+| per graph | routed experts | other matmuls | everything else | total |
+|---|---|---|---|---|
+| plain decode step (1 position) | 2.15 ms | 3.59 | 4.91 | 10.65 |
+| DSpark verify (8 positions) | 13.36 ms | 5.62 | 9.06 | 28.04 |
+| DSpark draft | - | 3.35 | 0.51 | 3.86 |
+
+
+### Inkling 2 Mini DSpark, adaptive verify window (2026-12-06, RTX 5060 Ti 16 GB, GPU-8a6130f2)
+
+Model `UD-IQ3_XXS` GGUF + DSpark Q8_0 draft, context 4096, thinking off, temperature 0, one run each, CPU governor
+`performance`, quiet box. Binary: `feat/inkling2-dspark` f2c5c84f plus uncommitted `models/base/inkling2_window.hpp` and
+the generate-loop change. The policy picks the verify rows (1, 2, 3, 4, 6 or 8) per round from the draft head's own
+token confidence (learned acceptance by confidence bucket) and measured cost per row count, skips the draft while it
+does not pay, and probes with exponential backoff (6 up to 96 rounds). A one-row round uses the plain decode graph.
+
+| prompt | plain tok/s | fixed 8-row DSpark | adaptive | rows used | accepted |
+|---|---:|---:|---:|---|---:|
+| conversation | 71.3 | 59.3 | 72.7 | 3 rows in 545 of 562 rounds | 54.4% |
+| prose | 71.6 | 40.2 | 70.0 | plain in 717 of 726 rounds, draft skipped 699 | 59.4% |
+| structured JSON (Basalt's `struct` fixture text, 1200 tokens) | 70.9 | not run | 107.1 | plain 148, 8 rows 195 of 345 rounds | 62.7% |
+
+The first two rows ran with a probe backoff cap of 96 rounds; the final code caps it at 24, which moved structured
+output from 103.0 to 107.1 and conversation/prose to 70.8/69.1 (run-to-run noise). Basalt on its struct fixture: 65.8
+plain, 139.8 drafting (93.6% accepted, 7.42 tokens per draft); our drafter is accepted 63% of the time.
+
+Same prompts as the Basalt comparison (`build_mtp_results/2026-12-06-basalt-compare/5060ti-matched/`, runs
+`zm-adaptive2-*`). Basalt on this card: conversation 80.7 (+17% over its plain 68.7), prose 70.5. Per round on
+conversation: draft 6.4 ms, 3-row verify 22.3 ms, state 0.7 ms against a plain step of about 14 ms, so the verify
+pass still costs 1.6 plain steps for 3 rows (expert offload on a 16 GB card). Greedy text diverges from the plain run
+at the same position as the fixed-window run (conversation char 249): batched rows round differently from a one-row
+step. The structured-output prompt and the RTX 3090 were not rerun.
+
+### Inkling 2 Mini prefill depth on the RTX 5060 Ti (2026-12-06, GPU-8a6130f2)
+
+`UD-IQ3_XXS` GGUF, no draft, the first 33,000 characters of Basalt's `prefill` fixture text (an `/etc/services` file) as
+one user message, 32 new tokens, `context_size = 12800`: **11,769 prompt tokens in 7.30 s = 1,612 tok/s** (second run
+1,609). Basalt on this card (NVFP4-MX8 pack, 15,806 tokens): 2,757 tok/s with `--spec 1`, 2,247 with drafting. Not matched
+in depth: the full 14,230-token prompt needs `context_size` 14336 or more, and every size from 14336 up fails the memory plan
+("device weights, state and workspace exceed available device memory") on 16 GB; 12,288 loads. Basalt runs
+`--max-context 20000` on the same card. Raw: `build_mtp_results/2026-12-06-basalt-compare/5060ti-matched/zm-prefill12k-*`.
+
+Prefill kernel profile (nsys, RTX 5060 Ti, `UD-IQ3_XXS`, 3,279-token prompt, 2.13 s wall at 1,540 tok/s under the tracer,
+1,753 ms of GPU kernel time; binary has native `sm_120a`): quantised matmuls (`mul_mat_q`, expert and dense) about 46%
+(IQ-type 15% + 12% + 5%, NVFP4 8%, others), flash attention 9%, `inkling_rel_mask_kernel` 6%, elementwise broadcast
+multiply/add 5%, `depth_mix` 3%, `situ` 2.5%, copies and concats about 6%. The small non-matmul ops add up to about 20%
+and are fusion candidates. Correction (same day): the weight format does not explain the 1.7x gap. The file is 10.8 GiB;
+routed `gate_up` is IQ3_XXS 3.15 + IQ2_S 1.82 + IQ2_XS/IQ2_XXS 0.34 GiB, `down` is NVFP4 3.56 + IQ4_NL 0.71 GiB. From the
+profile, NVFP4 `mul_mat_q` costs about 2.2% of kernel time per GiB (9.9 per bit-per-weight-normalised element), IQ3_XXS
+4.8% per GiB (14.7) and IQ2_S 6.8% per GiB (17), so NVFP4 is only about 1.5-1.7x faster per element and moving all of
+`gate_up` to NVFP4 would save about 9% of prefill kernel time. Even a free matmul leaves 1/(1-0.46) = 1.85x, so closing the
+gap needs faster matmuls and fewer non-matmul and attention kernels together; weight format alone cannot do it.
+
+### Inkling 2 Mini prefill mask-input reduction and 16K fixture run (2026-12-06)
+
+RTX 5060 Ti, `UD-IQ3_XXS`, CUDA graph, branch `feat/inkling2-dspark` at `f2c5c84f` plus uncommitted changes. On the same
+11,137-token `/etc/services` bench input at context 12,800, the prior build measured 1,718.44 tok/s median; compacting
+the prefill inputs (derive relative positions and causal/window mask in the graph) measured 1,807.31 tok/s (+5.2%).
+Decode and DSpark verify keep the materialized mask path because the derived mask produced raw-logit hash differences there.
+The compact prefill path matches the baseline's 1,200 greedy tokens and logit hashes. Raw files are in
+`build_mtp_results/2026-12-06-inkling-relmask/` (`baseline-*`, `candidate-final-*`, `greedy*-*`).
+
+To reduce the prefill workspace further, patch 0040 supplies a per-head mask descriptor that Flash Attention evaluates
+while loading K/V. At the same 11,137-token depth this fused path measured 1,745.16 tok/s, 3.4% below compact-input-only
+but 1.6% above the old path. It enables the exact Basalt token fixture at context 16,384: 15,810 ZeroMoE tokens, three
+repetitions, median 1,620.95 tok/s. The planner reports required 15,991,975,168 bytes and available 16,387,538,944;
+largest recorded graph workspace is 317,896,704 bytes. The full-graph gate passes with 64 prefill and 124 decode graph
+runs, zero one-token layered forwards, and zero legacy expert dispatches. Boundary probes on a 32-token trace matched
+1,317 tensors byte-for-byte across all layers.
+
+Basalt's recorded result is 2,757 tok/s at 15,806 tokens. The ZeroMoE fixture contains four seed nonce IDs in its
+15,810-token count, and Basalt was not rerun for this work, so that ratio is provisional (58.8%), not an exact matched
+benchmark. The mask work recovers prompt depth and about 5% at 11K; it does not close the throughput gap.
+
+The saved Nsight Systems profile of a 3,279-token request attributes 17.2% of GPU kernel time to Flash Attention;
+`mul_mat_q` kernels for IQ3_XXS, IQ2_S, and NVFP4 account for 14.9%, 12.0%, and 7.7%, respectively. The type IDs were
+resolved from the GGML enum in the pinned build. An Nsight Compute counter run was deferred because NVIDIA driver
+management calls repeatedly failed during the follow-up; the exact profile script and failed-attempt logs are saved
+beside the Nsight report. Candidate binary SHA-256 is
+`41ede327e4c0d3ef75e0c56ffdba8a68cf881df5a2d8a418071dd1b77e0de21a`; GGML base `8baabd53b77d1c48c6ef8d3b620436292f3f6231`.
+
+### Inkling 2 Mini adaptive DSpark window, final policy, both cards (2026-12-06)
+
+Supersedes the two adaptive tables above (earlier policy versions). Same files, prompts, config and method as above
+(`UD-IQ3_XXS` + DSpark Q8_0, context 4096, 1200 new tokens, thinking off, temperature 0, one run each, `[REQUEST-DECODE-WALL]`
+rate; CPU governor `performance`, quiet box). Binary: `feat/inkling2-dspark` f2c5c84f plus the uncommitted
+`models/base/inkling2_window.hpp`, `inkling2_dspark.{cpp,hpp}` and `inkling2_graph.cpp` changes.
+
+| card | prompt | plain | fixed 8-row DSpark | adaptive (final) | rows used |
+|---|---|---:|---:|---:|---|
+| RTX 3090 | conversation | 85.6 | not rerun | 91.9 (+7%) | plain 419, 3 rows 300 of 730 rounds |
+| RTX 3090 | structured JSON | 84.3 | not rerun | 134.6 (+60%) | 8 rows 239 of 256 rounds |
+| RTX 3090 | prose | 84.7 | not rerun | 81.9 (-3%) | plain 695, 3 rows 106 |
+| RTX 5060 Ti | conversation | 71.3 | 59.3 | 71.8 (+1%) | plain 853, 6 rows 63, 3 rows 38 |
+| RTX 5060 Ti | structured JSON | 70.9 | not run | 105.9 (+49%) | 8 rows 240 of 254 rounds |
+| RTX 5060 Ti | prose | 71.6 | 40.2 | 68.5 (-4%) | plain 831, 3 rows 57 |
+
+What the policy does: drafts only as many tokens as the recent rounds used (3 tokens once 16 rounds in a row verified at
+most 4 rows, with a full-width draft every 24 rounds); picks 1/2/3/4/6/8 verify rows per round from the head's token
+confidence (acceptance learned per confidence bucket, prior 0.7 x bucket centre) and measured cost per row count (the
+first round of each size, which builds its graph, is dropped); forces one plain step every 24 rounds so the plain cost
+stays fresh; skips drafting while the predicted gain is below 0.95 and probes with exponential backoff (6 to 24 rounds),
+verifying 3 rows on a probe so the acceptance estimate can recover.
+
+Not reproducible run to run: the intermediate policy versions gave conversation 80.5 (5060 Ti) and 103.1 (3090) with
+a more optimistic acceptance estimate, but that version lost 14% on 3090 prose. Gains of a few percent are inside the
+single-run noise; the structured-output gain is not. Basalt on the 5060 Ti, matched prompts: conversation 80.7, prose 70.5,
+structured JSON 139.8.
+
+### Inkling 2 Mini: the two "no-op kernel" removals, bisected (2026-12-06, RTX 3090, plain decode, UD-IQ3_XXS)
+
+Removing the one-token `ggml_repeat_4d` copy of the per-expert scale table (`scale_expert_projection`, `n_tokens == 1`) is
+kept: the 1,200-token greedy output is bit-identical to the unpatched build on the conversation, prose and structured
+prompts, and plain decode goes 85.6 / 84.7 / 84.3 to 86.6 / 86.3 / 85.1 tok/s (about +1%). Sharing one zero-filled sink
+tensor (`ggml_fill`) across all attention layers is not safe and was dropped: with it the first 45 steps (all 2,634 boundary
+dumps including logits) were bit-identical, but the 1,200-token output diverged at char 744 (conversation) and 444 (prose)
+while the unpatched build repeats exactly (three identical runs). This was the unexplained step-27 logit change; the
+cause is the shared fill node, not the repeat removal. Do not share one `ggml_fill` across layers.
+
+Why Basalt's structured-output acceptance is higher (2026-12-06): our DSpark acceptance equals llama.cpp a105b192's on every
+prompt checked (34.1% vs 34.1%, 13.0% vs 12.9%), so the draft code is faithful. Basalt's Inkling drafter is a different
+model: its 0.6.1 notes name a "DFlash 2 drafter" with a 32,768-token draft vocabulary, its 0.6.0 notes a converter that
+attaches the checkpoint's `mtp.safetensors` DSpark to a pack, against our official DSpark Q8_0 GGUF. The structured-output
+gap (ours about 60% accepted, 3.7 of 7 drafts per round; Basalt 93.6%, 7.42-token windows) is therefore the drafter, not
+the verify path or the window policy.
+
+Inkling 2 Mini prefill batch sweep (RTX 5060 Ti, 11,769-token prompt, `UD-IQ3_XXS`, context 12800, `-ub`): default 1,610 tok/s;
+1024: 1,603; 2048: 1,557; 512: 1,387; 256: 1,056; 4096: graph scheduler allocation fails. The default (one graph per
+prompt) is the best setting; the batch size is not a lever for the prefill gap.
+
+Plain decode kernel trace, Inkling 2 Mini `UD-IQ3_XXS`, RTX 3090 (2026-12-06, 60 generated tokens, conversation prompt):
+about 2,700 kernels per step, 10.7 ms of kernel time against 11.5 ms wall (GPU about 93% busy, so launch gaps are not a lever).
+Largest: Q8_0 `mul_mat_vec_q` 16.4% (219 calls per step, 8 us), IQ3_XXS experts 9.5%, NVFP4 experts 8.5%, `depth_mix` 7.9%,
+`quantize_q8_1` 4.4% (1.3 us x 379 per step), rms_norm 3.2%, loop controller 5.6%. The tiny kernels (1-3 us each) add up to
+about 2.7 ms per step; fusing half of them would give about 1.3 ms (+11%) after several patches, each needing a 1,200-token
+greedy equality check. Plain decode is already level with Basalt on the 5060 Ti, so this is not the goal's bottleneck.
+
+### Inkling prefill attention cross-engine breakdown and GQA experiment (2026-12-06, RTX 5060 Ti)
+
+Input: the exact 15,810-token Basalt fixture, context 16,384, 32 generated tokens, `-ub 4096`; CUDA visible device 1 is the
+RTX 5060 Ti. The ZeroMoE builds use source `f2c5c84f` with the same dirty model snapshot, GGML base
+`8baabd53b77d1c48c6ef8d3b620436292f3f6231`, CUDA 13.4.92, and native targets `86;120a`. The baseline GGML patch manifest
+is `b98fb54a026daaab0d477bccf602f27e2703bf8671d2367c7e43652995d98b85`; the GQA4 experiment is `000f97a1890650eaaa5b7d854df28ace9715540a772b2cba1a06fe33f20aeb54`.
+
+Nsight Systems, one profiled request, same 192 attention calls:
+
+| engine / variant | attention kernel shape | grid / block | total | mean per call |
+|---|---|---|---:|---:|
+| ZeroMoE baseline | `flash_attn_ext_f16<128,128,64,1>` | `(72,1,1)` / `(32,4,1)` | 4.463 s | 23.246 ms |
+| ZeroMoE GQA4 experiment | `flash_attn_ext_f16<128,128,16,4>` | `(72,1,1)` / `(32,4,1)` | 3.244 s | 16.894 ms |
+| Basalt | custom `attn_prompt_kernel`, 64 positions x 3 query heads | `(64,8,1)` / 384 threads | 0.610 s | 3.178 ms |
+
+The GQA4 build cuts ZeroMoE attention time by 27.3%; total GPU kernel time falls from 11.022 to 9.831 s. In an unprofiled
+three-repetition run, prefill improves from 1,409.78 to 1,577.44 tok/s (+11.9%). Both builds pass the full-fit graph gate.
+The GQA4 kernel still takes 5.3x Basalt's time per call. Basalt's trace was run with the same prompt and device; its CSV
+device label says RTX 3090 because of CUDA device remapping, while the trace SQLite maps the process to the 5060 Ti UUID.
+
+The code explains the first part of the gap. GGML enables its GQA grouping only when `mask->ne[2] == 1`; the Inkling
+descriptor is `[7,1,q_heads]`, so the baseline selects `ncols2=1` and reloads/recomputes each shared K/V tile for each of
+the three query heads. Basalt's CTA handles those three heads together. Basalt also preloads a relative-bias band and
+computes `R x band` with Tensor Cores; ZeroMoE's descriptor loader calculates each bias with per-element table/sink
+lookups. The grouped A/B quantifies the GQA contribution; the relative-bias and pipeline contributions have not been
+isolated yet.
+
+The GQA4 result is **not accepted**. The boundary A/B uses the diagnostic opt-in
+`ZEROMOE_FULL_GRAPH_PROBE_KEEP_DERIVED_MASK=1`, which keeps the descriptor path active and omits the descriptor's raw
+pointer record while capturing downstream boundaries. The 128 prefill rows of L0 attention raw output differ by RMS
+`1.12e-4` (max `9.70e-3`); final generated-token
+logits differ by RMS `0.60`. Router top-8 expert sets differ in 26 of 2,040 captured route vectors. A second `ncols2=2`
+experiment worsens this to 46 vectors. Both variants pass the graph gate, which does not establish numerical correctness.
+Their exact patches, binaries, build manifests, boundary dumps, and raw timing are archived in
+`build_mtp_results/2026-12-06-inkling-relmask/gqa-descriptor-ab/`; neither experimental GQA patch remains in the active
+GGML patch series.
+
+### Inkling long-prompt query-tile experiment (2026-12-06, RTX 5060 Ti)
+
+To separate GQA grouping from query-tile size, a second patch kept `ncols2=1` and forced `ncols1=16` for descriptor
+prefill with at least 1,024 query rows. At 1,024 fixture tokens, context 4,096, and `-ub 1024`, one run measured
+1,162.74 tok/s at the baseline `ncols1=64` and 1,114.00 tok/s at `ncols1=16` (-4.2%). Nsight showed the candidate kernel
+`flash_attn_ext_f16<128,128,16,1>` still launched 72 CTAs of 128 threads; the tile change did not increase grid
+parallelism. The graph gate passed, but the layer-0 boundary diverged substantially: prefill attention raw RMS
+`3.23e-4` / max `2.35e-2`, with 1,074 changed expert sets among 16,376 captured route vectors. The patch is removed from
+the active series. Artifacts: `build_mtp_results/2026-12-06-inkling-relmask/querytile16-ab/`.
+
+### Inkling descriptor non-Stream-K experiment (2026-12-06, RTX 5060 Ti)
+
+This test kept the baseline `ncols1=64,ncols2=1` FATTN tile and disabled Stream-K only for the Inkling descriptor path,
+to expose independent query/head CTAs. With 1,024 fixture tokens, context 4,096, and `-ub 1024`, prefill fell from
+1,162.74 to 331.80 tok/s. The graph gate passed, but boundary tensors contained Inf/NaN and routed IDs diverged. The
+parallel-block split/combine path is not valid for this descriptor integration as implemented. Its patch is removed;
+logs, boundary dumps, binary, and patch are archived in `build_mtp_results/2026-12-06-inkling-relmask/nostreamk-ab/`.
+
+### Inkling prefill: masked-K skip + 2,048 batch (2026-12-07, RTX 5060 Ti)
+
+Accepted GGML patches: `0041` (Inkling-only `ncols2=1` multi-stage cp.async) and `0043` (skip fully-masked K blocks
+from the descriptor's per-tile visible range). Removed after measurement: `0042` (128-query CTA, 1.7-2.5% slower) and
+`0044` (4x stream-k blocks, slower and router-ID drift).
+
+| Build / config | Prefill tok/s | Decode tok/s | TTFT ms |
+|---|---:|---:|---:|
+| Clean reference, batch 1,024 | 1,619.86 | 47.06 | 9,821 |
+| 0041, batch 1,024 | 1,781.84 | 47.08 | 8,934 |
+| 0041+0043, batch 1,024 | 1,851.98 | 46.95 | 8,596 |
+| **0041+0043, batch 2,048** | **1,973.32** | **46.93** | **8,072** |
+
+Gate at 2,048: 1,280-token/32-token tokens equal, layer-0 `attn_raw`/`pre_moe`/`router_logits` bit-identical, router IDs
+0 diff, and the 15,810-token generated tokens equal to the 1,024-batch reference. Attention kernel time fell from
+2,513.8 ms/768 calls to 1,328.6 ms/384 calls. Only `prefill_batch_tokens=2048` is both fast and exact; 1,792, 2,112,
+2,176, 2,240, 2,304, 2,560, and 3,072 flip a generated token (1,792 and 2,304 are ~1,974). Artifacts:
+`build_mtp_results/2026-12-07-inkling-faithful-attn/`.

@@ -12,16 +12,12 @@ diff --git a/include/ggml.h b/include/ggml.h
          GGML_OP_COUNT,
      };
  
-@@ -2503,6 +2507,38 @@
+@@ -2503,6 +2507,32 @@
      //   n_head % ne32      == 0
      //   ne3    % ne33      == 0
      //
-+    // out[cell, token, head] = f16((table[positions[cell, token], head, token] - sinks[head, token]) + mask[cell, token])
-+    //   table     [rows, heads, tokens] F32, row 0 is distance 0
-+    //   sinks     [heads, tokens]       F32
-+    //   positions [cells, tokens]       I32, row index into table
-+    //   mask      [cells, tokens]       F32 (0 or -inf)
-+    //   result    [cells, tokens, heads] F16
++    // Materialized Inkling relative mask: F16 [cells, tokens, heads].
++    // table [rows, heads, tokens] F32, positions/mask [cells, tokens].
 +    GGML_API struct ggml_tensor * ggml_inkling_rel_mask(
 +            struct ggml_context * ctx,
 +            struct ggml_tensor  * table,
@@ -32,21 +28,19 @@ diff --git a/include/ggml.h b/include/ggml.h
 +            int64_t               tokens,
 +            int64_t               cells);
 +
-+    // out[cell, token, head] = f16((table[positions[cell, token], head, token] - sinks[head, token]) + mask[cell, token])
-+    //   table     [rows, heads, tokens] F32, row 0 is distance 0
-+    //   sinks     [heads, tokens]       F32
-+    //   positions [cells, tokens]       I32, row index into table
-+    //   mask      [cells, tokens]       F32 (0 or -inf)
-+    //   result    [cells, tokens, heads] F16
-+    GGML_API struct ggml_tensor * ggml_inkling_rel_mask(
++    // Prefill form returns a compact descriptor for relative rows and window
++    // visibility, derived from [tokens] query positions and scalar settings.
++    GGML_API struct ggml_tensor * ggml_inkling_rel_mask_derived(
 +            struct ggml_context * ctx,
 +            struct ggml_tensor  * table,
 +            struct ggml_tensor  * sinks,
-+            struct ggml_tensor  * positions,
-+            struct ggml_tensor  * mask,
++            struct ggml_tensor  * query_positions,
 +            int64_t               heads,
 +            int64_t               tokens,
-+            int64_t               cells);
++            int64_t               cells,
++            int64_t               key_offset,
++            int64_t               relative_extent,
++            int64_t               sliding_window);
 +
      GGML_API struct ggml_tensor * ggml_flash_attn_ext(
              struct ggml_context * ctx,
@@ -111,72 +105,86 @@ diff --git a/src/ggml-cuda/inkling-mask.cu b/src/ggml-cuda/inkling-mask.cu
 new file mode 100644
 --- /dev/null
 +++ b/src/ggml-cuda/inkling-mask.cu
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,94 @@
 +#include "inkling-mask.cuh"
 +
-+// ZeroMoE Inkling-2 fused relative-bias mask builder.
-+//
-+// One pass replaces the four-op sequence project-then-subtract-sinks,
-+// permute/cont to a batch-contiguous layout, get_rows over the projected table,
-+// add the causal/sliding-window mask and cast to F16. Every output element is
-+// computed by the same fp32 operations in the same order as that sequence, so
-+// the result is bit-identical; the traffic drops because only the projected
-+// table and the F16 mask cross memory.
-+//
-+// Layouts (GGML, fastest dimension first):
-+//   table     [rows, heads, tokens] F32
-+//   sinks     [heads, tokens]       F32
-+//   positions [cells, tokens]       I32
-+//   mask      [cells, tokens]       F32
-+//   dst       [cells, tokens, heads] F16
-+//
-+// One thread handles (cell, head, token). Threads in a block walk consecutive
-+// cells, so the table read (positions are consecutive for a causal window) and
-+// the F16 write are both coalesced.
++// ZeroMoE Inkling-2 relative-bias mask builder. Decode and verify preserve the
++// original materialized inputs; prefill derives the row and visibility from
++// the compact query-position vector.
 +
 +static __global__ void inkling_rel_mask_kernel(
 +        const float * __restrict__ table,
 +        const float * __restrict__ sinks,
 +        const int32_t * __restrict__ positions,
 +        const float * __restrict__ mask,
++        const int32_t * __restrict__ query_positions,
 +        half * __restrict__ dst,
 +        const int64_t rows,
 +        const int64_t heads,
 +        const int64_t tokens,
-+        const int64_t cells) {
++        const int64_t cells,
++        const int64_t key_offset,
++        const int64_t relative_extent,
++        const int64_t sliding_window,
++        const bool derived) {
 +    const int64_t cell = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-+    if (cell >= cells) {
-+        return;
-+    }
-+    const int64_t head  = blockIdx.y;
++    if (cell >= cells) return;
++    const int64_t head = blockIdx.y;
 +    const int64_t token = blockIdx.z;
-+
 +    const int64_t idx = cell + cells*token;
-+    const int64_t distance = positions[idx];
-+    const float bias = table[distance + rows*(head + heads*token)] - sinks[head + heads*token];
-+    const float value = bias + mask[idx];
++    int64_t row = 0;
++    float mask_value = 0.0f;
++    if (derived) {
++        const int64_t query = query_positions[token];
++        const int64_t key = key_offset + cell;
++        const bool ordered = query >= 0 && key >= 0 && key <= query;
++        const int64_t distance = ordered ? query - key : relative_extent;
++        row = ordered && distance < relative_extent ? distance : relative_extent;
++        const bool visible = ordered && (sliding_window == 0 || query - key < sliding_window);
++        mask_value = visible ? 0.0f : -INFINITY;
++    } else {
++        row = positions[idx];
++        mask_value = mask[idx];
++    }
++
++    const float bias = table[row + rows*(head + heads*token)] - sinks[head + heads*token];
++    const float value = bias + mask_value;
 +    dst[cell + cells*(token + tokens*head)] = __float2half(value);
 +}
 +
 +void ggml_cuda_inkling_rel_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-+    const ggml_tensor * table     = dst->src[0];
-+    const ggml_tensor * sinks     = dst->src[1];
++    const ggml_tensor * table = dst->src[0];
++    const ggml_tensor * sinks = dst->src[1];
 +    const ggml_tensor * positions = dst->src[2];
-+    const ggml_tensor * mask      = dst->src[3];
++    const ggml_tensor * mask = dst->src[3];
++    const bool derived = ggml_get_op_params_i32(dst, 6) != 0;
 +
 +    GGML_ASSERT(table->type == GGML_TYPE_F32 && sinks->type == GGML_TYPE_F32);
-+    GGML_ASSERT(positions->type == GGML_TYPE_I32 && mask->type == GGML_TYPE_F32);
 +    GGML_ASSERT(dst->type == GGML_TYPE_F16);
++    if (derived) {
++        GGML_ASSERT(positions->type == GGML_TYPE_I32 && positions->ne[0] == ggml_get_op_params_i32(dst, 1));
++        GGML_ASSERT(mask == nullptr);
++    } else {
++        GGML_ASSERT(positions->type == GGML_TYPE_I32 && mask && mask->type == GGML_TYPE_F32);
++    }
 +
-+    const int64_t heads  = ggml_get_op_params_i32(dst, 0);
++    const int64_t heads = ggml_get_op_params_i32(dst, 0);
 +    const int64_t tokens = ggml_get_op_params_i32(dst, 1);
-+    const int64_t cells  = ggml_get_op_params_i32(dst, 2);
-+    const int64_t rows   = table->ne[0];
++    const int64_t cells = ggml_get_op_params_i32(dst, 2);
++    const int64_t key_offset = ggml_get_op_params_i32(dst, 3);
++    const int64_t relative_extent = ggml_get_op_params_i32(dst, 4);
++    const int64_t sliding_window = ggml_get_op_params_i32(dst, 5);
++    const int64_t rows = table->ne[0];
 +
++    GGML_ASSERT(heads > 0 && tokens > 0 && cells > 0);
 +    GGML_ASSERT(table->ne[1] == heads && table->ne[2] == tokens);
 +    GGML_ASSERT(sinks->ne[0] == heads && sinks->ne[1] == tokens);
-+    GGML_ASSERT(positions->ne[0] == cells && positions->ne[1] == tokens);
-+    GGML_ASSERT(mask->ne[0] == cells && mask->ne[1] == tokens);
++    if (derived) {
++        GGML_ASSERT(relative_extent > 0 && relative_extent < rows && sliding_window >= 0);
++    } else {
++        GGML_ASSERT(positions->ne[0] == cells && positions->ne[1] == tokens);
++        GGML_ASSERT(mask->ne[0] == cells && mask->ne[1] == tokens);
++    }
 +    GGML_ASSERT(dst->ne[0] == cells && dst->ne[1] == tokens && dst->ne[2] == heads);
 +
 +    const int threads = 256;
@@ -186,10 +194,11 @@ new file mode 100644
 +    inkling_rel_mask_kernel<<<grid, block, 0, ctx.stream()>>>(
 +        (const float *) table->data,
 +        (const float *) sinks->data,
-+        (const int32_t *) positions->data,
-+        (const float *) mask->data,
++        derived ? nullptr : (const int32_t *) positions->data,
++        mask ? (const float *) mask->data : nullptr,
++        derived ? (const int32_t *) positions->data : nullptr,
 +        (half *) dst->data,
-+        rows, heads, tokens, cells);
++        rows, heads, tokens, cells, key_offset, relative_extent, sliding_window, derived);
 +}
 diff --git a/src/ggml-cuda/inkling-mask.cuh b/src/ggml-cuda/inkling-mask.cuh
 new file mode 100644
@@ -200,7 +209,7 @@ new file mode 100644
 +
 +#include "common.cuh"
 +
-+// out[cell, token, head] = f16((table[positions[cell, token], head, token] - sinks[head, token]) + mask[cell, token])
++// Derives the relative mask from per-token positions and window parameters.
 +void ggml_cuda_inkling_rel_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 diff --git a/src/ggml.c b/src/ggml.c
 --- a/src/ggml.c
@@ -231,7 +240,7 @@ diff --git a/src/ggml.c b/src/ggml.c
  
  static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
  
-@@ -5560,6 +5564,40 @@
+@@ -5560,6 +5564,77 @@
  }
  
  // ggml_flash_attn_ext
@@ -249,24 +258,61 @@ diff --git a/src/ggml.c b/src/ggml.c
 +    GGML_ASSERT(sinks->type == GGML_TYPE_F32 && sinks->ne[2] == 1 && sinks->ne[3] == 1);
 +    GGML_ASSERT(positions->type == GGML_TYPE_I32 && positions->ne[2] == 1 && positions->ne[3] == 1);
 +    GGML_ASSERT(mask->type == GGML_TYPE_F32 && mask->ne[2] == 1 && mask->ne[3] == 1);
-+    GGML_ASSERT(heads > 0 && tokens > 0 && cells > 0);
++    GGML_ASSERT(heads > 0 && heads <= INT32_MAX && tokens > 0 && tokens <= INT32_MAX);
++    GGML_ASSERT(cells > 0 && cells <= INT32_MAX);
 +    GGML_ASSERT(table->ne[1] == heads && table->ne[2] == tokens);
 +    GGML_ASSERT(sinks->ne[0] == heads && sinks->ne[1] == tokens);
 +    GGML_ASSERT(positions->ne[0] == cells && positions->ne[1] == tokens);
 +    GGML_ASSERT(mask->ne[0] == cells && mask->ne[1] == tokens);
 +
 +    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, cells, tokens, heads);
-+
 +    result->op     = GGML_OP_INKLING_REL_MASK;
 +    result->src[0] = table;
 +    result->src[1] = sinks;
 +    result->src[2] = positions;
 +    result->src[3] = mask;
-+
 +    ggml_set_op_params_i32(result, 0, (int32_t) heads);
 +    ggml_set_op_params_i32(result, 1, (int32_t) tokens);
 +    ggml_set_op_params_i32(result, 2, (int32_t) cells);
++    ggml_set_op_params_i32(result, 6, 0);
++    return result;
++}
 +
++struct ggml_tensor * ggml_inkling_rel_mask_derived(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * table,
++        struct ggml_tensor  * sinks,
++        struct ggml_tensor  * query_positions,
++        int64_t               heads,
++        int64_t               tokens,
++        int64_t               cells,
++        int64_t               key_offset,
++        int64_t               relative_extent,
++        int64_t               sliding_window) {
++    GGML_ASSERT(table->type == GGML_TYPE_F32 && table->ne[3] == 1);
++    GGML_ASSERT(sinks->type == GGML_TYPE_F32 && sinks->ne[2] == 1 && sinks->ne[3] == 1);
++    GGML_ASSERT(query_positions->type == GGML_TYPE_I32 && query_positions->ne[1] == 1 &&
++                query_positions->ne[2] == 1 && query_positions->ne[3] == 1);
++    GGML_ASSERT(heads > 0 && heads <= INT32_MAX && tokens > 0 && tokens <= INT32_MAX);
++    GGML_ASSERT(cells > 0 && cells <= INT32_MAX && key_offset >= 0 && key_offset <= INT32_MAX);
++    GGML_ASSERT(relative_extent > 0 && relative_extent < table->ne[0] && relative_extent <= INT32_MAX);
++    GGML_ASSERT(sliding_window >= 0 && sliding_window <= relative_extent);
++    GGML_ASSERT(table->ne[1] == heads && table->ne[2] == tokens);
++    GGML_ASSERT(sinks->ne[0] == heads && sinks->ne[1] == tokens);
++    GGML_ASSERT(query_positions->ne[0] == tokens);
++
++    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_I64, 7, 1, heads);
++    result->op     = GGML_OP_INKLING_REL_MASK;
++    result->src[0] = table;
++    result->src[1] = sinks;
++    result->src[2] = query_positions;
++    ggml_set_op_params_i32(result, 0, (int32_t) heads);
++    ggml_set_op_params_i32(result, 1, (int32_t) tokens);
++    ggml_set_op_params_i32(result, 2, (int32_t) cells);
++    ggml_set_op_params_i32(result, 3, (int32_t) key_offset);
++    ggml_set_op_params_i32(result, 4, (int32_t) relative_extent);
++    ggml_set_op_params_i32(result, 5, (int32_t) sliding_window);
++    ggml_set_op_params_i32(result, 6, 1);
 +    return result;
 +}
  

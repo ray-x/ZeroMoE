@@ -171,7 +171,10 @@ std::expected<void, std::string> EngineRunner::run_repl() {
     // very likely the real explanation for "the same output regardless
     // of prompt": the input to the model WAS identical every time.
     std::vector<int> prompt_tokens;
-  if (!config.raw_prompt &&
+  if (!config.raw_prompt && tokenizer.has_inkling_template()) {
+    prompt_tokens = tokenizer.inkling_chat_prompt(config.system_prompt, user_input, config.enable_thinking,
+                                                  config.reasoning_effort);
+  } else if (!config.raw_prompt &&
       engine.family_ops.family == ModelFamily::BailingMoE3 &&
       tokenizer.has_bailing_template()) {
     auto append_text = [&](const std::string &text) {

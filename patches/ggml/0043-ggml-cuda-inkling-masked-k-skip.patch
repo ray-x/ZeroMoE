@@ -1,0 +1,86 @@
+Subject: CUDA: skip fully-masked K blocks in Inkling prefill attention
+
+The Inkling descriptor carries each query's absolute position, the sliding window,
+and the KV view offset. For a 64-query tile, the visible keys are bounded by
+[min_query - window + 1, max_query] (causal: [0, max_query]). The generic
+stream-k split still assigns every K block to every tile, so full attention
+spends about half its K work on future keys and sliding-window attention about
+half on keys outside the window. A fully masked block contributes exp(-inf)=0
+to the rowsum and VKQ and never changes KQ_max, so skipping it is bit-exact.
+The block still writes its zero partial (max=-FLT_MAX/2, rowsum=0, VKQ=0) so
+the stream-k combine is unchanged.
+---
+diff -ruN a/src/ggml-cuda/fattn-mma-f16.cuh b/src/ggml-cuda/fattn-mma-f16.cuh
+--- a/src/ggml-cuda/fattn-mma-f16.cuh	2026-12-07 14:47:47.416974162 +1100
++++ b/src/ggml-cuda/fattn-mma-f16.cuh	2026-12-07 14:48:11.821644090 +1100
+@@ -1369,8 +1369,43 @@
+ 
+     __syncthreads();
+ 
+-    int kb0 = kb0_start;
++    // Inkling descriptor: skip K blocks that are entirely masked for this query tile.
++    // A fully masked block contributes exp(-inf) = 0 to the rowsum and VKQ, so skipping
++    // it is bit-exact; the state starts at max=-FLT_MAX/2, rowsum=0, VKQ=0.
++    int kb0_first = kb0_start;
++    int kb0_last  = kb0_stop;
++    if (stride_mask < 0 && mask_h != nullptr) {
++        const auto * desc = reinterpret_cast<const ggml_cuda_inkling_rel_mask_desc *>(mask_h);
++        const int j0 = jt*ncols1;
++        const int jn = int(ne01.z) - j0 < ncols1 ? int(ne01.z) - j0 : ncols1;
++        int qmin = 0;
++        int qmax = 0;
++        if (jn > 0) {
++            qmin = desc->query_positions[fastmodulo(j0, ne01)];
++            qmax = qmin;
++            for (int j = 1; j < jn; ++j) {
++                const int q = desc->query_positions[fastmodulo(j0 + j, ne01)];
++                qmin = q < qmin ? q : qmin;
++                qmax = q > qmax ? q : qmax;
++            }
++        }
++        const int64_t key_min = desc->sliding_window > 0 ? int64_t(qmin) - desc->sliding_window + 1 : 0;
++        const int64_t key_max = qmax;
++        const int64_t k0_64 = key_min > desc->key_offset ? key_min - desc->key_offset : 0;
++        const int64_t k1_64 = key_max + 1 - desc->key_offset < desc->cells ? key_max + 1 - desc->key_offset : desc->cells;
++        if (jn > 0 && k1_64 > k0_64) {
++            const int b0 = int(k0_64 / nbatch_fa);
++            const int b1 = int((k1_64 + nbatch_fa - 1) / nbatch_fa);
++            kb0_first = kb0_first > b0 ? kb0_first : b0;
++            kb0_last  = kb0_last  < b1 ? kb0_last  : b1;
++        } else {
++            kb0_first = kb0_last = 0;
++        }
++    }
++
++    int kb0 = kb0_first;
+ 
++    if (kb0_first < kb0_last) {
+     // Preload mask and K data for first iteration when using cp_async with multiple stages:
+     if constexpr (nstages > 1) {
+         static_assert(!use_sparse, "sparse gather not implemented for multi-stage loading");
+@@ -1391,7 +1426,7 @@
+         // Inkling's dense descriptor path has an aligned, padded KV cache and a synchronous mask,
+         // so the K/V tiles can use the multi-stage cp.async pipeline without OOB guards.
+         constexpr bool oob_check = use_sparse || !inkling_dense_async;
+-        for (; kb0 < kb0_stop-1; ++kb0) {
++        for (; kb0 < kb0_last-1; ++kb0) {
+             constexpr bool last_iter = false;
+             constexpr int  k_VKQ_sup = nbatch_fa;
+             flash_attn_ext_f16_iter
+@@ -1411,7 +1446,7 @@
+              KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup);
+     } else {
+         constexpr bool oob_check = false;
+-        for (; kb0 < kb0_stop-1; ++kb0) {
++        for (; kb0 < kb0_last-1; ++kb0) {
+             constexpr bool last_iter = false;
+             constexpr int  k_VKQ_sup = nbatch_fa;
+             flash_attn_ext_f16_iter
+@@ -1430,6 +1465,7 @@
+              ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+              KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup);
+     }
++    } // kb0_first < kb0_last
+ 
+     // With multi-stage loading there is no __syncthreads at the end of the iter,
+     //     there can be a race condition on shared memory access for combining/writing back results.

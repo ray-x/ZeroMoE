@@ -93,6 +93,8 @@ public:
   // the model's tokenizer_config.json chat_template).
   int im_start_id = -1, im_end_id = -1;
   int bailing_role_end_id = -1;
+  // Inkling: each message is <|message_{role}|><|content_text|>...<|end_message|>
+  int ink_system_id = -1, ink_user_id = -1, ink_text_id = -1, ink_end_id = -1;
 
   GGUFTokenizer() { init_byte_unicode(); }
 
@@ -235,6 +237,9 @@ public:
                         << ds_user_id << " <｜Assistant｜>=" << ds_assistant_id
                         << " </think>=" << ds_think_end_id
                         << " -- will wrap prompts DeepSeek-chat-style.\n";
+    } else if (has_inkling_template()) {
+      LOG_STREAM_INFO() << "[Tokenizer] Chat template detected: <|message_user|>="
+                        << ink_user_id << " -- will wrap prompts Inkling-style.\n";
     } else if (has_chatml_template()) {
       LOG_STREAM_INFO() << "[Tokenizer] Chat template detected: <|im_start|>="
                         << im_start_id << " <|im_end|>=" << im_end_id
@@ -268,6 +273,10 @@ public:
     im_start_id = find("<|im_start|>");
     im_end_id = find("<|im_end|>");
     bailing_role_end_id = find("<|role_end|>");
+    ink_system_id = find("<|message_system|>");
+    ink_user_id = find("<|message_user|>");
+    ink_text_id = find("<|content_text|>");
+    ink_end_id = find("<|end_message|>");
 
     // GLM-5.2's real HF config.json has THREE eos_token_id entries:
     // <|endoftext|>, <|user|>, <|observation|>
@@ -307,6 +316,36 @@ public:
         ls << " " << id;
       ls << "\n";
     }
+  }
+
+  bool has_inkling_template() const {
+    return ink_system_id >= 0 && ink_user_id >= 0 && ink_text_id >= 0 && ink_end_id >= 0;
+  }
+
+  // The model's Jinja template for one user turn: an optional system message, the thinking effort (0 with thinking
+  // off) as its own system message, then the user message. There is no generation prompt: the model opens its own
+  // <|message_model|> blocks. User text is encoded as plain text, so it cannot forge a marker.
+  std::vector<int> inkling_chat_prompt(const std::string &system, const std::string &user, bool thinking,
+                                       const std::string &effort) {
+    std::vector<int> ids;
+    auto message = [&](int role, const std::string &body) {
+      ids.push_back(role);
+      ids.push_back(ink_text_id);
+      const std::vector<int> encoded = encode(body);
+      ids.insert(ids.end(), encoded.begin(), encoded.end());
+      ids.push_back(ink_end_id);
+    };
+    const char *level = !thinking || effort == "none" ? "0"
+                        : effort == "minimal"         ? "0.1"
+                        : effort == "low"             ? "0.2"
+                        : effort == "medium"          ? "0.7"
+                        : effort == "high"            ? "0.9"
+                                                      : "0.99";  // xhigh, max
+    if (!system.empty())
+      message(ink_system_id, system);
+    message(ink_system_id, std::string("Thinking effort level: ") + level);
+    message(ink_user_id, user);
+    return ids;
   }
 
   // Encodes raw text into token ids via byte-level BPE (see class comment

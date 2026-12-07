@@ -1,0 +1,268 @@
+diff --git a/src/ggml-cpu/ggml-cpu.cpp b/src/ggml-cpu/ggml-cpu.cpp
+index c36d84f..bdc75d1 100644
+--- a/src/ggml-cpu/ggml-cpu.cpp
++++ b/src/ggml-cpu/ggml-cpu.cpp
+@@ -444,6 +444,11 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+             return false;
+         case GGML_OP_INKLING_REL_MASK:
+             return false; // fused Inkling mask builder: CUDA only
++        case GGML_OP_FLASH_ATTN_EXT:
++            if (op->src[3] && op->src[3]->op == GGML_OP_INKLING_REL_MASK &&
++                ggml_get_op_params_i32(op->src[3], 6) != 0)
++                return false; // Inkling prefill descriptor is consumed inside CUDA Flash Attention
++            return true;
+         case GGML_OP_CPY:
+         case GGML_OP_SET_ROWS:
+             return
+diff --git a/src/ggml-cuda/fattn-common.cuh b/src/ggml-cuda/fattn-common.cuh
+index c46836a..9aff2ec 100644
+--- a/src/ggml-cuda/fattn-common.cuh
++++ b/src/ggml-cuda/fattn-common.cuh
+@@ -992,6 +992,8 @@ void launch_fattn(
+     const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
+ 
+     const ggml_tensor * mask  = dst->src[3];
++    const bool inkling_mask_desc = mask && mask->op == GGML_OP_INKLING_REL_MASK &&
++                                   ggml_get_op_params_i32(mask, 6) != 0;
+     const ggml_tensor * sinks = dst->src[4];
+ 
+     ggml_tensor * KQV = dst;
+@@ -1003,7 +1005,7 @@ void launch_fattn(
+     GGML_ASSERT(K->nb[0] == ggml_element_size(K));
+     GGML_ASSERT(V->nb[0] == ggml_element_size(V));
+ 
+-    GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16);
++    GGML_ASSERT(!mask || mask->type == GGML_TYPE_F16 || inkling_mask_desc);
+ 
+     ggml_cuda_pool & pool = ctx.pool();
+     cudaStream_t main_stream = ctx.stream();
+@@ -1114,7 +1116,8 @@ void launch_fattn(
+     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
+     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
+     //     multiple sequences of possibly different lengths.
+-    const bool scan_mask = !use_sparse && mask && mask->ne[2] == 1 && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1);
++    const bool scan_mask = !inkling_mask_desc && !use_sparse && mask && mask->ne[2] == 1 &&
++                           K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1);
+     if (scan_mask) {
+         const int64_t s31 = mask->nb[1] / sizeof(half2);
+         const int64_t s33 = mask->nb[3] / sizeof(half2);
+@@ -1261,7 +1264,8 @@ void launch_fattn(
+         K->ne[0], n_kv, K->ne[2], K->ne[3], nb11, nb12, nb13,
+         nb21, nb22, nb23,
+         mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
+-        mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0
++        mask ? (inkling_mask_desc ? -2 : (int32_t) mask->nb[1]) : 0,
++        mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0
+     );
+     CUDA_CHECK(cudaGetLastError());
+ 
+diff --git a/src/ggml-cuda/fattn-mma-f16.cuh b/src/ggml-cuda/fattn-mma-f16.cuh
+index f8313fa..0849930 100644
+--- a/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -2,6 +2,7 @@
+ #include "cp-async.cuh"
+ #include "mma.cuh"
+ #include "fattn-common.cuh"
++#include "inkling-mask.cuh"
+ 
+ using namespace ggml_cuda_mma;
+ 
+@@ -490,6 +491,41 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
+         const int stride_mask, const int k_VKQ_0, const int i_sup, const int j0, const uint3 ne01,
+         const int32_t * const __restrict__ indices) {
+     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
++    if (stride_mask < 0) {
++        const auto * desc = reinterpret_cast<const ggml_cuda_inkling_rel_mask_desc *>(mask_h);
++#pragma unroll
++        for (int j1 = 0; j1 < ncols1; j1 += nwarps) {
++            const int j_sram = j1 + threadIdx.y;
++            if (j_sram >= ncols1) break;
++            const int j_vram = fastmodulo(j0 + j_sram, ne01);
++            const int32_t query = desc->query_positions[j_vram];
++            for (int i0 = 0; i0 < nbatch_fa; i0 += 2 * warp_size) {
++                const int i = i0 + 2 * threadIdx.x;
++#pragma unroll
++                for (int lane = 0; lane < 2; ++lane) {
++                    const int col = i + lane;
++                    if (col >= nbatch_fa) continue;
++                    half value = __float2half(0.0f);
++                    if (col < i_sup) {
++                        const int64_t key = int64_t(desc->key_offset) + k_VKQ_0 + col;
++                        const bool ordered = query >= 0 && key >= 0 && key <= query;
++                        const int64_t distance = ordered ? int64_t(query) - key : desc->relative_extent;
++                        const int64_t row = ordered && distance < desc->relative_extent
++                            ? distance : desc->relative_extent;
++                        const bool visible = ordered && (desc->sliding_window == 0 ||
++                                                          int64_t(query) - key < desc->sliding_window);
++                        const int64_t table_idx = row + int64_t(desc->rows) *
++                            (desc->head + int64_t(desc->heads) * j_vram);
++                        const int64_t sink_idx = desc->head + int64_t(desc->heads) * j_vram;
++                        const float bias = desc->table[table_idx] - desc->sinks[sink_idx];
++                        value = __float2half(bias + (visible ? 0.0f : -INFINITY));
++                    }
++                    tile_mask[j_sram * (nbatch_fa + 8) + col] = value;
++                }
++            }
++        }
++        return;
++    }
+     if constexpr (use_cp_async) {
+         static_assert(nbatch_fa <= 8*warp_size && nbatch_fa % 8 == 0, "bad nbatch_fa");
+         static_assert(!oob_check, "OOB check incompatible with cp_async");
+diff --git a/src/ggml-cuda/inkling-mask.cu b/src/ggml-cuda/inkling-mask.cu
+index 6accc84..f85aa8a 100644
+--- a/src/ggml-cuda/inkling-mask.cu
++++ b/src/ggml-cuda/inkling-mask.cu
+@@ -44,6 +44,24 @@ static __global__ void inkling_rel_mask_kernel(
+     dst[cell + cells*(token + tokens*head)] = __float2half(value);
+ }
+ 
++static __global__ void inkling_rel_mask_desc_kernel(
++        ggml_cuda_inkling_rel_mask_desc * __restrict__ desc,
++        const float * __restrict__ table,
++        const float * __restrict__ sinks,
++        const int32_t * __restrict__ query_positions,
++        const int32_t rows,
++        const int32_t heads,
++        const int32_t tokens,
++        const int32_t cells,
++        const int32_t key_offset,
++        const int32_t relative_extent,
++        const int32_t sliding_window) {
++    const int32_t head = blockIdx.x * blockDim.x + threadIdx.x;
++    if (head >= heads) return;
++    desc[head] = {table, sinks, query_positions, rows, heads, tokens, cells,
++                  key_offset, relative_extent, sliding_window, head};
++}
++
+ void ggml_cuda_inkling_rel_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * table = dst->src[0];
+     const ggml_tensor * sinks = dst->src[1];
+@@ -52,28 +70,36 @@ void ggml_cuda_inkling_rel_mask(ggml_backend_cuda_context & ctx, ggml_tensor * d
+     const bool derived = ggml_get_op_params_i32(dst, 6) != 0;
+ 
+     GGML_ASSERT(table->type == GGML_TYPE_F32 && sinks->type == GGML_TYPE_F32);
+-    GGML_ASSERT(dst->type == GGML_TYPE_F16);
+-    if (derived) {
+-        GGML_ASSERT(positions->type == GGML_TYPE_I32 && positions->ne[0] == ggml_get_op_params_i32(dst, 1));
+-        GGML_ASSERT(mask == nullptr);
+-    } else {
+-        GGML_ASSERT(positions->type == GGML_TYPE_I32 && mask && mask->type == GGML_TYPE_F32);
+-    }
+-
+-    const int64_t heads = ggml_get_op_params_i32(dst, 0);
+-    const int64_t tokens = ggml_get_op_params_i32(dst, 1);
+-    const int64_t cells = ggml_get_op_params_i32(dst, 2);
+-    const int64_t key_offset = ggml_get_op_params_i32(dst, 3);
+-    const int64_t relative_extent = ggml_get_op_params_i32(dst, 4);
+-    const int64_t sliding_window = ggml_get_op_params_i32(dst, 5);
+-    const int64_t rows = table->ne[0];
++    const int32_t heads = ggml_get_op_params_i32(dst, 0);
++    const int32_t tokens = ggml_get_op_params_i32(dst, 1);
++    const int32_t cells = ggml_get_op_params_i32(dst, 2);
++    const int32_t key_offset = ggml_get_op_params_i32(dst, 3);
++    const int32_t relative_extent = ggml_get_op_params_i32(dst, 4);
++    const int32_t sliding_window = ggml_get_op_params_i32(dst, 5);
++    const int32_t rows = table->ne[0];
+ 
+     GGML_ASSERT(heads > 0 && tokens > 0 && cells > 0);
+     GGML_ASSERT(table->ne[1] == heads && table->ne[2] == tokens);
+     GGML_ASSERT(sinks->ne[0] == heads && sinks->ne[1] == tokens);
+     if (derived) {
++        GGML_ASSERT(dst->type == GGML_TYPE_I64);
++        GGML_ASSERT(dst->ne[0] == sizeof(ggml_cuda_inkling_rel_mask_desc)/sizeof(int64_t));
++        GGML_ASSERT(dst->ne[1] == 1 && dst->ne[2] == heads);
++        GGML_ASSERT(positions->type == GGML_TYPE_I32 && positions->ne[0] == ggml_get_op_params_i32(dst, 1));
++        GGML_ASSERT(mask == nullptr);
+         GGML_ASSERT(relative_extent > 0 && relative_extent < rows && sliding_window >= 0);
++        const int threads = 32;
++        const dim3 grid((unsigned) ((heads + threads - 1) / threads), 1, 1);
++        inkling_rel_mask_desc_kernel<<<grid, threads, 0, ctx.stream()>>>(
++            (ggml_cuda_inkling_rel_mask_desc *) dst->data,
++            (const float *) table->data,
++            (const float *) sinks->data,
++            (const int32_t *) positions->data,
++            rows, heads, tokens, cells, key_offset, relative_extent, sliding_window);
++        return;
+     } else {
++        GGML_ASSERT(dst->type == GGML_TYPE_F16);
++        GGML_ASSERT(positions->type == GGML_TYPE_I32 && mask && mask->type == GGML_TYPE_F32);
+         GGML_ASSERT(positions->ne[0] == cells && positions->ne[1] == tokens);
+         GGML_ASSERT(mask->ne[0] == cells && mask->ne[1] == tokens);
+     }
+@@ -86,9 +112,9 @@ void ggml_cuda_inkling_rel_mask(ggml_backend_cuda_context & ctx, ggml_tensor * d
+     inkling_rel_mask_kernel<<<grid, block, 0, ctx.stream()>>>(
+         (const float *) table->data,
+         (const float *) sinks->data,
+-        derived ? nullptr : (const int32_t *) positions->data,
++        (const int32_t *) positions->data,
+         mask ? (const float *) mask->data : nullptr,
+-        derived ? (const int32_t *) positions->data : nullptr,
++        nullptr,
+         (half *) dst->data,
+-        rows, heads, tokens, cells, key_offset, relative_extent, sliding_window, derived);
++        rows, heads, tokens, cells, key_offset, relative_extent, sliding_window, false);
+ }
+diff --git a/src/ggml-cuda/inkling-mask.cuh b/src/ggml-cuda/inkling-mask.cuh
+index ef87053..71c8515 100644
+--- a/src/ggml-cuda/inkling-mask.cuh
++++ b/src/ggml-cuda/inkling-mask.cuh
+@@ -2,5 +2,21 @@
+ 
+ #include "common.cuh"
+ 
+-// Derives the relative mask from per-token positions and window parameters.
++struct ggml_cuda_inkling_rel_mask_desc {
++    const float * table;
++    const float * sinks;
++    const int32_t * query_positions;
++    int32_t rows;
++    int32_t heads;
++    int32_t tokens;
++    int32_t cells;
++    int32_t key_offset;
++    int32_t relative_extent;
++    int32_t sliding_window;
++    int32_t head;
++};
++
++static_assert(sizeof(ggml_cuda_inkling_rel_mask_desc) == 56);
++
++// Materializes legacy masks or builds prefill relative-mask descriptors.
+ void ggml_cuda_inkling_rel_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+diff --git a/src/ggml.c b/src/ggml.c
+index 7ca1347..9fdf4f0 100644
+--- a/src/ggml.c
++++ b/src/ggml.c
+@@ -5651,8 +5651,15 @@ struct ggml_tensor * ggml_flash_attn_ext(
+     GGML_ASSERT(q->ne[3] == k->ne[3]);
+     GGML_ASSERT(q->ne[3] == v->ne[3]);
+ 
++    const bool inkling_rel_mask_desc = mask && mask->op == GGML_OP_INKLING_REL_MASK &&
++                                        ggml_get_op_params_i32(mask, 6) != 0;
+     if (mask) {
+-        GGML_ASSERT(mask->type == GGML_TYPE_F16);
++        if (inkling_rel_mask_desc) {
++            GGML_ASSERT(mask->type == GGML_TYPE_I64);
++            GGML_ASSERT(mask->ne[0] == 7 && mask->ne[1] == 1 && mask->ne[2] == q->ne[2]);
++        } else {
++            GGML_ASSERT(mask->type == GGML_TYPE_F16);
++        }
+         GGML_ASSERT(ggml_is_contiguous(mask));
+         //GGML_ASSERT(ggml_can_repeat_rows(mask, qk));
+ 
+@@ -5676,6 +5683,13 @@ struct ggml_tensor * ggml_flash_attn_ext(
+     result->src[1] = k;
+     result->src[2] = v;
+     result->src[3] = mask;
++    if (inkling_rel_mask_desc) {
++        // The descriptor stores device pointers; keep its tensors live until
++        // Flash Attention has finished consuming those pointers.
++        result->src[5] = mask->src[0];
++        result->src[6] = mask->src[1];
++        result->src[7] = mask->src[2];
++    }
+ 
+     return result;
+ }

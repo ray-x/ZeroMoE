@@ -389,6 +389,29 @@ The op is part of the recorded patch manifest, so builds without it report a
 different `patch_manifest_sha256`; the `zeromoe` executable's own hash does not
 change because ggml is linked as a shared library.
 
+### Derived prefill mask descriptor (patch 0040)
+
+For multi-token prefill, `ggml_inkling_rel_mask_derived` now returns an I64
+descriptor tensor with shape `[7, 1, heads]`; it points to the F32 projected
+relative table, F32 sink values and I32 query positions, and records the active
+KV span, key offset, relative extent and sliding window. CUDA Flash Attention
+consumes that descriptor while loading each K/V tile and derives the relative
+row and causal/window visibility there. It preserves the original arithmetic
+order `f16((table[row] - sink) + mask)` and the original table, query and key
+ordering. It avoids allocating the full F16 `[active_kv, tokens, heads]` mask.
+Decode and DSpark verify continue to use the materialized F16 mask. CPU declines
+the descriptor path. When boundary probes are enabled, the graph also builds
+the materialized mask for comparison.
+
+On the RTX 5060 Ti, old and descriptor paths produced 1,317 byte-identical
+boundary tensors over a 32-token trace, including every layer output and
+logits. The descriptor path enabled a 15,810-token fixture prefill at context
+16,384 with a 1 GiB planner workspace reserve; the graph scheduler reported
+317,896,704 bytes of workspace. At 11,137 tokens it was 3.4% slower than the
+compact-input path (1,745 vs 1,807 tok/s), so this is currently a VRAM and
+prompt-depth improvement, not a throughput win. Full run and trace artifacts:
+`build_mtp_results/2026-12-06-inkling-relmask/`.
+
 ### Prefill runs entirely as graph batches
 
 Every prompt chunk is one `FullGraphModel` prefill run: the adapter reports
@@ -438,6 +461,25 @@ prompts:
 
 Not validated: sampling, other quantizations, other devices, a context that
 fills during drafting.
+
+### 2026-12-06: chat template, and what a DSpark verify pass costs
+
+CLI and bench requests now render the model's template for one user turn (`GGUFTokenizer::inkling_chat_prompt`):
+optional system message, `Thinking effort level: N` (0 with `enable_thinking = false`, else from `reasoning_effort`),
+user message, and no generation prompt -- the model opens its own `<|message_model|>` blocks, which the CLI prints as
+they are. `raw_prompt = true` restores bare text. The API server still has no Inkling template.
+
+- Acceptance is a property of the draft on the text: with the same rendered prompts llama.cpp accepts about the same
+  share (essay 13%, code 34%). The template did not raise it for essays.
+- DSpark and plain greedy text differ. Replaying DSpark's tokens through plain decode (400 tokens, four prompts),
+  plain picks another token at 21 of 1,600 positions, never by more than 0.29 logits: near-ties, no sign of a state
+  error.
+- A verify pass takes 2.6 times a plain step's kernel time. Routed experts are 11.2 of the extra 17.4 ms (6.2 times
+  plain): every position routes to its own 8 of 128 experts. The largest kernels are the gate/up multiplies of the
+  IQ3_XXS and IQ2_S layers (7.3 ms) and the NVFP4 down multiply (5.6 ms). The rest is dense multiplies, attention and
+  small copy/concat/broadcast kernels that the one-token graph does not have or has fused.
+- DSpark therefore pays off only above about 3 emitted tokens per round (roughly 30% acceptance). It always drafts 7
+  and verifies 8; no confidence cut-off or automatic switch-off exists.
 
 ## Required gates
 

@@ -39,8 +39,14 @@ class DSparkDraft {
 
   // taps: [n][n_taps * hidden], row t for position pos + t.
   void inject(const float *taps, int pos, int n);
+  struct Draft {
+    std::vector<int> tokens;       // `count` greedy tokens after the anchor
+    std::vector<float> confidence; // the draft head's softmax probability of each token
+  };
   // `embedding` is the anchor token's target embedding row; positions < anchor_pos must have been injected.
-  std::vector<int> draft(const float *embedding, int anchor_token, int anchor_pos);
+  // `count` limits the sequential token chain (1 .. block_size - 1); the tokens it returns are the same ones a full
+  // draft would return, only cheaper.
+  Draft draft(const float *embedding, int anchor_token, int anchor_pos, int count);
 
   struct Impl;
 

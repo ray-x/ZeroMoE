@@ -55,7 +55,7 @@ struct InjectGraph : Graph {
 struct DraftGraph : Graph {
   ggml_tensor *anchor = nullptr, *anchor_id = nullptr, *context = nullptr, *positions = nullptr;
   ggml_tensor *indices = nullptr, *full_mask = nullptr, *sliding_mask = nullptr;
-  std::vector<ggml_tensor *> tokens;
+  std::vector<ggml_tensor *> tokens, confidence;
   int n_kv = 0;
 };
 
@@ -84,13 +84,13 @@ struct DSparkDraft::Impl {
   std::vector<Layer> layers;
   std::vector<ggml_tensor *> keys, values;  // [head_dim, capacity * kv_heads], F16
   std::map<int, std::unique_ptr<InjectGraph>> inject_graphs;
-  std::unique_ptr<DraftGraph> draft_graph;
+  std::map<int, std::unique_ptr<DraftGraph>> draft_graphs;  // by drafted tokens: the Markov chain is sequential
   std::vector<float> context;    // [kContextRows][hidden]
   std::vector<int> context_pos;  // position held by each row
 
   ~Impl() {
     inject_graphs.clear();
-    draft_graph.reset();
+    draft_graphs.clear();
     if (cache_buffer) ggml_backend_buffer_free(cache_buffer);
     if (weight_buffer) ggml_backend_buffer_free(weight_buffer);
     if (cache_ctx) ggml_free(cache_ctx);
@@ -148,7 +148,7 @@ struct DSparkDraft::Impl {
     return g;
   }
 
-  std::unique_ptr<DraftGraph> build_draft(int n_kv) const {
+  std::unique_ptr<DraftGraph> build_draft(int n_kv, int count) const {
     auto g = std::make_unique<DraftGraph>();
     g->init(2048);
     g->n_kv = n_kv;
@@ -203,7 +203,7 @@ struct DSparkDraft::Impl {
     x = norm(ctx, x, at("output_norm.weight"));
 
     // slot 0 is the anchor itself; rows 1.. predict the drafted positions
-    ggml_tensor *rows = ggml_view_2d(ctx, x, hidden, block - 1, x->nb[1], x->nb[1]);
+    ggml_tensor *rows = ggml_view_2d(ctx, x, hidden, count, x->nb[1], x->nb[1]);
     ggml_tensor *base = ggml_mul_mat(ctx, head, ggml_cont(ctx, rows));
     ggml_tensor *w1 = at("markov_w1.weight"), *w2 = at("markov_w2.weight");
     ggml_tensor *bias = ggml_reshape_2d(ctx, at("markov_w2.bias"), vocab, 1);
@@ -213,7 +213,8 @@ struct DSparkDraft::Impl {
     ggml_tensor *state = ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rank, 1), 0.0f);
     ggml_tensor *prev = g->anchor_id;
     g->tokens.clear();
-    for (int i = 0; i + 1 < block; ++i) {
+    g->confidence.clear();
+    for (int i = 0; i < count; ++i) {
       ggml_tensor *w1_prev = ggml_get_rows(ctx, w1, prev);  // F32 rows of the BF16 table
       ggml_tensor *hidden_i = ggml_view_2d(ctx, x, hidden, 1, x->nb[1], size_t(i + 1) * x->nb[1]);
       ggml_tensor *joint = ggml_concat(ctx, ggml_concat(ctx, state, w1_prev, 0), ggml_cont(ctx, hidden_i), 0);
@@ -235,6 +236,11 @@ struct DSparkDraft::Impl {
       ggml_set_output(prev);
       ggml_build_forward_expand(g->graph, prev);
       g->tokens.push_back(prev);
+      // how sure the head is of that token: its softmax probability
+      ggml_tensor *conf = ggml_get_rows(ctx, ggml_reshape_2d(ctx, ggml_soft_max(ctx, col), 1, vocab), prev);
+      ggml_set_output(conf);
+      ggml_build_forward_expand(g->graph, conf);
+      g->confidence.push_back(conf);
     }
     g->allocate(backend);
     return g;
@@ -381,17 +387,17 @@ void DSparkDraft::inject(const float *features, int pos, int n) {
   }
 }
 
-std::vector<int> DSparkDraft::draft(const float *embedding, int anchor_token, int anchor_pos) {
+DSparkDraft::Draft DSparkDraft::draft(const float *embedding, int anchor_token, int anchor_pos, int count) {
   Impl &m = *impl_;
   if (anchor_pos < 1 || anchor_pos + m.block > m.capacity) throw std::runtime_error("draft outside its capacity");
   const int last = anchor_pos - 1;
   if (m.context_pos[last % kContextRows] != last) throw std::runtime_error("draft features lag the anchor");
   const int n_kv = std::min(m.capacity, padded(anchor_pos + m.block));
-  if (!m.draft_graph || m.draft_graph->n_kv != n_kv) {
-    m.draft_graph.reset();
-    m.draft_graph = m.build_draft(n_kv);
-  }
-  DraftGraph &g = *m.draft_graph;
+  count = std::clamp(count, 1, m.block - 1);
+  if (!m.draft_graphs.empty() && m.draft_graphs.begin()->second->n_kv != n_kv) m.draft_graphs.clear();
+  auto &slot = m.draft_graphs[count];
+  if (!slot) slot = m.build_draft(n_kv, count);
+  DraftGraph &g = *slot;
   std::vector<int32_t> positions(m.block), indices(size_t(m.block) * m.n_kv_head);
   for (int t = 0; t < m.block; ++t) {
     positions[t] = anchor_pos + t;
@@ -415,13 +421,16 @@ std::vector<int> DSparkDraft::draft(const float *embedding, int anchor_token, in
   ggml_backend_tensor_set(g.sliding_mask, sliding.data(), 0, sliding.size() * sizeof(float));
   if (ggml_backend_graph_compute(m.backend, g.graph) != GGML_STATUS_SUCCESS)
     throw std::runtime_error("draft graph failed");
-  std::vector<int> tokens;
-  for (ggml_tensor *t : g.tokens) {
+  Draft out;
+  for (size_t i = 0; i < g.tokens.size(); ++i) {
     int32_t id = 0;
-    ggml_backend_tensor_get(t, &id, 0, sizeof(id));
-    tokens.push_back(id);
+    float p = 0;
+    ggml_backend_tensor_get(g.tokens[i], &id, 0, sizeof(id));
+    ggml_backend_tensor_get(g.confidence[i], &p, 0, sizeof(p));
+    out.tokens.push_back(id);
+    out.confidence.push_back(p);
   }
-  return tokens;
+  return out;
 }
 
 }  // namespace inkling2

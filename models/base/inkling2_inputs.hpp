@@ -7,6 +7,19 @@
 
 namespace inkling2 {
 
+inline bool attention_indices(int position, int tokens, int capacity, int kv_heads,
+                              std::span<int32_t> indices) {
+  if (position < 0 || tokens <= 0 || capacity <= 0 || tokens > capacity ||
+      position > capacity - tokens || kv_heads <= 0 ||
+      int64_t(capacity) * kv_heads > std::numeric_limits<int32_t>::max() ||
+      indices.size() != size_t(tokens) * kv_heads)
+    return false;
+  for (int t = 0; t < tokens; ++t)
+    for (int h = 0; h < kv_heads; ++h)
+      indices[size_t(t) * kv_heads + h] = h * capacity + position + t;
+  return true;
+}
+
 inline bool attention_inputs(int position, int tokens, int capacity, int window,
                              int extent, int kv_heads, std::span<int32_t> indices,
                              std::span<int32_t> relative, std::span<float> mask,
