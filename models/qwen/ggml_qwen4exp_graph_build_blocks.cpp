@@ -225,10 +225,10 @@ ggml_tensor *build_gdn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
   // GGML can fuse GDN -> VIEW -> CPY. Prefill must own only the small final
   // state snapshot: keeping this view as a graph output retains the full
   // sequence-sized GDN result until the late output roots are expanded.
-  *state_out = g.engine->family_ops.family == ModelFamily::Qwen &&
-                       g.decode_mode
-                   ? state_raw
-                   : ggml_cont(ctx, state_raw);
+  // Qwen4Exp decode does the same: its only decode consumer is that cache CPY
+  // (host readers see prefill graphs only); the CONT cost 30 x 2 MiB of extra
+  // D2D per token.
+  *state_out = g.decode_mode ? state_raw : ggml_cont(ctx, state_raw);
   diag("gdn_state_out", *state_out);
   zeromoe::graph::capture_full_graph_boundary(g, layer, "gdn_state_out",
                                               *state_out);
@@ -257,10 +257,7 @@ ggml_tensor *build_gdn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
   // persistent CUDA state tensor, matching llama.cpp's build_conv_state path.
   // CONT followed by CPY materializes the same 96 KiB history twice per GDN
   // layer and decode token.
-  *hist_out = g.engine->family_ops.family == ModelFamily::Qwen &&
-                      g.decode_mode
-                  ? history_view
-                  : ggml_cont(ctx, history_view);
+  *hist_out = g.decode_mode ? history_view : ggml_cont(ctx, history_view);
   // Prefill exports one short recurrent snapshot per layer. Expand its copies
   // now, while this layer is being built, instead of appending all snapshots
   // after the final logits root. In particular, hist_out is a small CONT of a
