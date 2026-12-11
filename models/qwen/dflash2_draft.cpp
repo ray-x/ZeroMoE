@@ -437,10 +437,13 @@ bool Draft::inject(const float *features, int pos, double *ms) {
   const int slot = pos % m.swa;
   const int32_t p = pos;
   const int64_t s = slot;
-  ggml_backend_tensor_set(m.i_feat, features, 0, (size_t)m.taps.size() * m.D * sizeof(float));
-  ggml_backend_tensor_set(m.i_pos, &p, 0, sizeof(p));
-  ggml_backend_tensor_set(m.i_slot, &s, 0, sizeof(s));
-  if (ggml_backend_graph_compute(m.be, m.igraph) != GGML_STATUS_SUCCESS) return false;
+  // Queued on the backend stream, no host wait: the round injects one row per
+  // accepted token, and draft() synchronizes once before reading its outputs.
+  // Each upload is stream-ordered after the previous row's inject graph.
+  ggml_backend_tensor_set_async(m.be, m.i_feat, features, 0, (size_t)m.taps.size() * m.D * sizeof(float));
+  ggml_backend_tensor_set_async(m.be, m.i_pos, &p, 0, sizeof(p));
+  ggml_backend_tensor_set_async(m.be, m.i_slot, &s, 0, sizeof(s));
+  if (ggml_backend_graph_compute_async(m.be, m.igraph) != GGML_STATUS_SUCCESS) return false;
   m.ring_pos[size_t(slot)] = pos;
   if (const char *rt = std::getenv("ZEROMOE_DFLASH2_RING_TEST")) {
     // A/B: overwrite the ring from the host after the inject graph ran. If the
@@ -491,7 +494,7 @@ bool Draft::draft(int anchor_token, int anchor_pos, DraftResult &out) {
   if (!embed(anchor_token, x.data())) return false;
   for (int i = 1; i < m.T; ++i)
     std::memcpy(x.data() + (size_t)i * m.D, m.mask_embd.data(), (size_t)m.D * sizeof(float));
-  ggml_backend_tensor_set(m.d_x, x.data(), 0, x.size() * sizeof(float));
+  ggml_backend_tensor_set_async(m.be, m.d_x, x.data(), 0, x.size() * sizeof(float));
   const auto t_embd = std::chrono::steady_clock::now();
   if (std::getenv("ZEROMOE_DFLASH2_DEBUG") && anchor_pos < 2) {
     double mean = 0.0, var = 0.0;
@@ -507,7 +510,7 @@ bool Draft::draft(int anchor_token, int anchor_pos, DraftResult &out) {
   const int64_t N = m.swa + m.T;
   std::vector<int32_t> pos((size_t)m.T);
   for (int i = 0; i < m.T; ++i) pos[size_t(i)] = anchor_pos + i;
-  ggml_backend_tensor_set(m.d_pos, pos.data(), 0, pos.size() * sizeof(int32_t));
+  ggml_backend_tensor_set_async(m.be, m.d_pos, pos.data(), 0, pos.size() * sizeof(int32_t));
   std::vector<float> mask((size_t)N * m.T);
   const float kq_scale = 1.0f / std::sqrt((float)m.hd);
   for (int i = 0; i < m.T; ++i) {
@@ -525,7 +528,7 @@ bool Draft::draft(int anchor_token, int anchor_pos, DraftResult &out) {
       mask[size_t(i) * N + size_t(j)] = visible ? 0.0f : -INFINITY;
     }
   }
-  ggml_backend_tensor_set(m.d_mask, mask.data(), 0, mask.size() * sizeof(float));
+  ggml_backend_tensor_set_async(m.be, m.d_mask, mask.data(), 0, mask.size() * sizeof(float));
   if (std::getenv("ZEROMOE_DFLASH2_DEBUG") && (anchor_pos < 3 || anchor_pos == 25)) {
     int filled = 0;
     for (int r : m.ring_pos) filled += (r != INT_MIN);
@@ -540,7 +543,7 @@ bool Draft::draft(int anchor_token, int anchor_pos, DraftResult &out) {
   }
 
   const auto t_mask = std::chrono::steady_clock::now();
-  if (ggml_backend_graph_compute(m.be, m.dgraph) != GGML_STATUS_SUCCESS) return false;
+  if (ggml_backend_graph_compute_async(m.be, m.dgraph) != GGML_STATUS_SUCCESS) return false;
   ggml_backend_synchronize(m.be);
   const auto t_comp = std::chrono::steady_clock::now();
 
