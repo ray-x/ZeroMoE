@@ -1721,3 +1721,179 @@ one prompt, by at most 0.39 logits; same routes, no growth after rollbacks). The
 and runs dense, so past 2,048 positions its drafts can differ from llama.cpp's. Not combined with
 `qwen4exp_sparse_attention`.
 
+
+## Qwen4-35B-A3B UD-IQ4_NL prefill at 14.6K tokens, RTX 3090 (2026-12-06)
+
+`configs/qwen4-35b.toml` (dense attention), `-c 16896`, `bench/prompts/long_context/p16k_s1.txt` = 14,577 tokens, 8 generated
+tokens, one warm-up then two repetitions, governor `performance`, quiet box (GPU-fbddd113). Binary `build_qsa/zeromoe`,
+branch `feat/qwen4-35b` (HEAD c6a5e1f6). Prefill from `[PREFILL-DONE]`:
+
+| prefill batch (`-ub`) | tok/s (warm-up, rep 1, rep 2) |
+|---|---|
+| default (whole prompt in one graph) | 3,979 / **4,195 / 4,210** |
+| 4096 | 3,912 / 4,114 / 4,138 |
+| 2048 | 3,406 / 3,543 / 3,538 |
+| 1024 | 2,619 / 2,678 / 2,652 |
+| 512 | 1,807 / 1,835 / 1,838 |
+
+The default is best, so no config change. This replaces the 3,575 tok/s quoted in the goal note (an older build): llama.cpp's
+4,080 on this card is now beaten by about 3%, and the Strata community figure (4,415) is within 5%. The prompt is 14,577
+tokens here, not the 16K of the Basalt 5090 row, so depth is not matched to Basalt's number.
+
+## Qwen4-35B-A3B decode against Basalt 0.7.0 (2026-12-07)
+
+Basalt v0.7.0 Linux x64 and the official Qwen4 NVFP4 pack ran on the RTX 5060 Ti at 180 W. ZeroMoE used the same 5060 Ti,
+the UD-IQ4_NL target and the Q8_0 MTP block. The exact Basalt `conv.ids` fixture is 38 tokens; ZeroMoE's Qwen4 chat
+renderer with thinking off produced the same prompt. Both used context 8192, temperature 0.6, top-p 0.95, top-k 20,
+and up to 1200 output tokens. The target weights differ (NVFP4 versus UD-IQ4_NL), and ZeroMoE uses a DDR-backed graph
+hotset, so call this a same-card/workload comparison, not identical model files.
+
+| Engine / mode | Decode tok/s | Acceptance / output per pass | Pass timing |
+|---|---:|---:|---:|
+| Basalt plain (`--spec 0`), 3 reps | **101.407 ± 0.931** | - | 9.61–9.96 ms/token |
+| Basalt DFlash 2, 3 reps | **165.731 ± 8.260** | 65.329% mean; 2.383 tokens/window | 15.16–15.82 ms/window |
+| ZeroMoE plain, 3 independent one-request processes | **56.94 ± 0.54** | - | 17.77 ms median step |
+| ZeroMoE graph-native MTP n=1, 3 reps | **64.16** (63.85–64.16) | 83.8%; 1.84 tokens/cycle | p50 23.95 ms; p95 32.45 ms |
+
+The ZeroMoE 5060 Ti runs used a 7 GiB per-expert graph hotset across 40 layers, with all experts preloaded in RAM. The
+4,223-expert set covered 98.16% of a 200-token route survey; actual late decode miss fractions were about 7–8%.
+Basalt held 11.7 GiB of experts in VRAM and 5.2 GiB in pinned RAM in plain mode; with DFlash 2 it held 9.3 GiB in VRAM
+and 7.6 GiB in RAM. Basalt's expert-cache hits were 98.5–99.2% plain and 95.9–96.9% with DFlash 2.
+
+### Target-step breakdown
+
+The plain target path is already slower in ZeroMoE. On the 5060 Ti its per-layer host timing, summed over 40 layers,
+was 8.61 ms waiting before the fork, 0.72 ms cold-lane CPU work, and 6.79 ms host gap for merge/submission/token
+boundary (16.12 ms total; the request's decode-step median was 17.76 ms). The graph had 5,481 CUDA nodes, 41 CPU nodes
+and 81 scheduler transitions. Basalt's one-token plain verify window was about 9.8 ms.
+
+The speculative gap adds to this. ZeroMoE MTP n=1 produces 1.84 output tokens per cycle at about 64 tok/s steady. Basalt
+DFlash 2 averages 2.38–2.69 output tokens per window at 15.2–15.8 ms/window and reaches 165.7 tok/s. Its block draft
+does more useful work per target verification pass, while its one-token target pass is also faster.
+
+ZeroMoE's 38-token prefill on the 5060 Ti took 2.97 s (12.8 tok/s): the planner capped the static expert hotset to
+zero during prefill to keep a 1.70 GiB workspace, then rebuilt the 7 GiB budget for decode. This is a short-prompt
+TTFT result, not a long-prefill baseline. On the 3090, the prior 14,577-token Qwen4 prefill result remains 4,195–4,210
+tok/s against llama.cpp's 4,080 and the report-only Strata 4,415.
+
+The multi-request plain 5060 run aborted on request 2 during retained-prefill graph reuse (`ggml_backend.cpp:355`,
+`GGML_ASSERT(buffer)`). Three separate single-request processes were consistent at 56.33, 57.12 and 57.37 tok/s;
+the three-request MTP run completed at 63.85–64.16 tok/s. The graph-reuse assertion remains an open reliability issue.
+
+An alternate placement used 8 complete leading expert layers plus a 3.6 GiB per-expert hotset for the remaining 32
+layers (6.85 GiB actual arena, 65 graph transitions instead of 81). On one sampled MTP request it measured 60.52 tok/s
+steady, 53.81 wall and 15.47 tok/s prefill, versus 64.16 steady / 57.39 wall / 13.78 prefill for the all-per-expert
+7 GiB placement. Reducing split boundaries did not improve decode; do not keep this candidate as the default.
+
+### Sampling path improvement
+
+At temperature 0.6, MTP initially spent 26.29 tok/s on the 3090 because its probability-vector callback computed all
+248,320 vocabulary probabilities and fully sorted them for top-p at every target step. Progressive top-p prefix sorting
+raised the same configuration to 97.98 tok/s. Adding optional `top_k = 20` raised it to 123.44; sampled plain with
+top-k 20 measured 115.96. Default top-k is 0 (off), so existing recipes retain their previous distribution unless
+configured. Greedy MTP on the same 3090 fixture measured 147.81 tok/s; compare sampling settings explicitly, since a
+direct Basalt greedy one-shot accepted only 2.2% of DFlash proposals while Basalt's standard temperature-0.6 fixture
+accepted 62–67%.
+
+### DFlash 2 checkpoint feasibility
+
+Fetched RadixArk's single BF16 Qwen4 DFlash 2 checkpoint (HF revision `cb9d9b2`, 790,326,352 bytes) and config into this
+artifact folder. Converted it with the existing `tools/convert_dflash_gguf.py` to a 0.74 GiB BF16 GGUF; 81 tensors
+verify, and the converter maps source target-layer IDs `[19,23,27,31,35]` to llama.cpp input taps `[20,24,28,32,36]`.
+The Basalt pack metadata stores `[19,23,27,31,35]` and captures the next block's mixed input, which is the corresponding
+layer output. The Basalt pack also supplied its 424,224-byte Qwen4 draft-vocabulary section (40,282 base IDs followed
+by additional IDs for context rows).
+
+The converted checkpoint loads as `draft-dflash2` in llama.cpp `a105b192` on the ZeroMoE UD-IQ4_NL target, but one
+3090 sampled run accepted only 17.95% of proposals and measured 63.93 tok/s. The DFlash 2 card identifies
+`RadixArk/Qwen4-35B-A3B-NVFP4` as its target; this is not an apples-to-apples DFlash quality result on the UD-IQ4_NL
+target. [Checkpoint card](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2).
+
+ZeroMoE's existing `models/deepseek/dspark_draft` loader is DSv4-specific (it requires DSV4 expert and
+hyper-connection fields) and cannot load this dense five-layer Qwen4 DFlash 2 model. A new Qwen4 drafter needs target
+tap capture, draft KV rings, the 8-row causal block graph, and the selector/head shortlist. The detailed Basalt source
+reference used for this feasibility pass is checkout `/home/ray/Projects/basalt` at `6f472f6f50f9b9069889c0cfc3801b6f99ff9031`;
+the v0.7.0 Linux binary and official pack are in the artifact directory.
+
+### Source/build state and next work
+
+Uncommitted branch `feat/qwen4-35b`, HEAD `c6a5e1f6`; the current `build_qsa/zeromoe` passes `tools/build_provenance.py
+check`. GGML base `8baabd53b77d1c48c6ef8d3b620436292f3f6231`; applied patch-manifest SHA
+`7725c8180ff6c6adf15eb45adca6ee5afe182dc4df4233e02b113ec723f85feb`; CUDA targets `86;120a`.
+
+All run configs, commands, prompts/token IDs, raw logs, model/binary hashes, converted draft and source snapshots are in
+`build_mtp_results/2026-12-07-qwen4-basalt-vs-zeromoe/`. Next: diagnose/fix retained-prefill graph reuse, reduce the
+target's per-token wait and host gap, and implement a Qwen4-specific DFlash 2 block drafter. Current local 5060 Ti results
+do not validate the user-reported 5070 Ti peak of 300 tok/s.
+
+
+### Qwen4 MTP depth and GPU expert-residency follow-up (2026-12-07)
+
+On the 3090, the sampled Q8_0 MTP checkpoint was fastest at draft depth 1: 123.44 tok/s median. Depth 2 fell to 116.64 and depth 3 to 97.27, as acceptance declined from 82–87% at depth 1 to 59–64% and 43–46%. Longer draft lengths emit more per cycle, but the current recursive one-layer MTP drafter loses too much acceptance and pays for wider target windows.
+
+On the 5060 Ti, keeping MTP on CUDA while increasing the usage-ranked MoE hotset from 7.0 to 8.3 to 9.6 GiB raised median steady MTP decode from 64.16 to 69.89 to 73.58 tok/s; median wall rate rose from 57.39 to 60.85 to 63.07. This shows that additional expert residency helps and does not require CPU MTP. The runtime currently schedules the Qwen4 MTP expert ops and output head on CUDA; no CPU placement mode exists. A clean INFO profile attributed 11.049/19.106 s to the target window graph, 3.342 s to prefix commits, and 2.022 s to draft steps. Prior source instrumentation notes the CPU vocabulary head alone took about 13.6 ms per draft step. A full CPU drafter therefore looks unlikely to repay its cost with the roughly 5.3% gain measured from an extra 1.3 GiB of hotset.
+
+The local Basalt NVFP4 pack does not run on the 3090 (`main card must be sm_120`); its valid local comparison is on the 5060 Ti. Run artifacts: `build_mtp_results/2026-12-07-qwen4-basalt-vs-zeromoe/`.
+
+
+### Qwen4 same-card Basalt MTP / DFlash2 vs ZeroMoE MTP (2026-12-07)
+
+Same RTX 5060 Ti, conversation fixture (38 tokens), context 8192, temp 0.6 / top-p 0.95 / top-k 20, int8 KV, up to 1200 output tokens. Basalt target is NVFP4; ZeroMoE target is UD-IQ4_NL, so weight formats and kernel paths differ.
+
+| Engine / drafter | Decode tok/s | Rows/window | Output tokens/window | Target timing |
+|---|---:|---:|---:|---:|
+| Basalt MTP, 3 reps | 153.20 ± 4.53 | 2.63 | 2.09 | 11.94 ms mix verify; 13.64 ms full window |
+| Basalt DFlash2, 3 reps | 165.73 ± 8.26 | 3.38 | 2.56 | 13.20 ms mix verify; 15.42 ms full window |
+| ZeroMoE MTP depth 1, promotion off, 3 reps | 78.37 (77.78–79.44) | 2 | 1.85–1.87 | 16.37 ms target graph run; 23.43 ms full speculation/cycle |
+| ZeroMoE MTP depth 2, promotion off, 3 reps | 70.99 (64.28–73.87) | 3 | 2.14–2.24 | wider verify was slower overall |
+
+Within Basalt, DFlash2 improves over native MTP by 8.2% on this fixture: it emits more per window, while spending about 11% more time verifying each wider window. The earlier single Nsight DFlash rate of 155.9 tok/s is instrumented; do not compare it with unprofiled MTP. ZeroMoE's clean MTP profile attributes 10.724/15.347 s to target-window graph execution, 2.050 s to drafting, 2.197 s to sampling/driver/other, and 60 ms to prefix commit. Nsight on ZeroMoE MTP windows: 11.38 ms GPU kernels + 1.25 ms copies + 0.80 ms host sync + 0.65 ms other CUDA calls + 1.38 ms host-only work per window. Basalt's MTP verify averages 12.21 ms while processing 2.63 rows; ZeroMoE takes 16.37 ms for two rows. This points to the target graph and surrounding submission path as the larger gap. ZeroMoE's Qwen4 DFlash2 runtime is not implemented, so a DFlash-vs-DFlash ZeroMoE rate is not claimed. Full artifacts: `build_mtp_results/2026-12-07-qwen4-basalt-vs-zeromoe/`.
+
+
+### Qwen4 extended route histogram / VRAM sweep (2026-12-07)
+
+A plain 1,200-token route survey, accumulated on the previous 200-token histogram, grew observed routes from 5,307 to 8,338 entries (447,360 hits). With MTP depth 1 on CUDA and adaptive promotion off, the same sampled 5060 Ti workload measured 78.37 tok/s at a 9.6 GiB budget, 82.53 at 10.9 GiB (+5.3%), then fell to 66.08 at 12.0 GiB. The 12 GiB run had similar/higher MTP acceptance; the single-run clean profile shows the target graph `run` phase rose from 9.941 s/651 windows (15.27 ms/window) at 10.9 GiB to 13.960 s/665 windows (20.99 ms/window) at 12 GiB, while draft time stayed ~2.05 s/1200. Use 10.9 GiB as the best tested setting, not the highest budget.
+
+Opt-in window markers at 10.9 GiB (S=2, 27 steady samples) split device time into attention 6.58 ms, HC 1.06 ms, MoE 5.91 ms and gap 0.02 ms; attention and MoE are the target kernels to optimize. A speculative router-usage survey crashed during graph build at `ggml_cpy` (`nelements(a) != nelements(b)`); the equivalent plain route survey succeeded. The MTP + route-tracking shape assertion is an open diagnostic bug. Detailed artifacts are in `build_mtp_results/2026-12-07-qwen4-basalt-vs-zeromoe/`.
+
+
+### Qwen4 MTP decode thread control (2026-12-07)
+
+At the same 10.9 GiB hotset, promotion-off route file, sampled fixture and MTP depth 1, `qwen4exp_decode_cpu_threads = 6` measured 85.50 tok/s median (84.44–86.65), versus 82.53 (80.35–82.84) with the default 10 decode threads (+3.6%). A clean one-run profile reduced target graph run from 9.941 s/651 windows (15.27 ms/window) to 9.307 s/642 windows (14.50 ms/window). Draft time was unchanged at about 2.05 s; other sampling/driver time fell 2.141→1.962 s. The earlier `omp_max_threads=6` trial changed only prefill CPU threads; decode still logged ten threads and did not improve rate. Use `qwen4exp_decode_cpu_threads` to tune graph decode.
+
+`qwen4exp_sparse_attention=true` is currently rejected when Qwen4 graph MTP/windowing is enabled. The 38-token + 1200-output fixture stays below the QSA top-2048 indexer range anyway. Artifacts: `build_mtp_results/2026-12-07-qwen4-basalt-vs-zeromoe/zeromoe-5060-mtp-depth1-hotset10p9-promo-off-decode-threads6*` and `*decode-markers*`.
+
+
+### Qwen4 native MTP draft-head shortlist (2026-12-07)
+
+At the 10.9 GiB hotset, promotion off and six decode CPU threads, pointing `graph_mtp_draft_vocab` at the Basalt pack's 106,056-ID list improved ZeroMoE MTP from 85.50 tok/s median (full-vocabulary head) to 89.69 (89.29–91.32), +4.9% across three 1200-token repetitions with similar acceptance. The draft graph device allocation fell by 239,003,520 bytes (about 228 MiB). A one-run INFO profile showed draft-step time falling 2.046→1.401 s over 1,237 calls; those profiles generated different continuations, so use them for phase timing only. Combined best measured config is depth1 + promotion off + `qwen4exp_decode_cpu_threads=6` + 10.9 GiB hotset + `graph_mtp_draft_vocab`. It remains well below Basalt native MTP 153.20 tok/s, pointing back to the target graph and kernel path. The matching config/result artifacts are `zeromoe-5060-mtp-depth1-hotset10p9-threads6-draft-vocab*`.
+
+
+### Qwen4 MTP shortlist sizing (2026-12-07, English conversation fixture)
+
+At fixed 10.9 GiB expert budget, promotion off and six decode threads, scoring only 40,282 base-tier MTP vocabulary rows measured 94.44 tok/s median (92.38–95.17), versus 89.69 (89.29–91.32) with the 106,056-row Basalt list and 85.50 (84.44–86.65) with the full 248,320-row head. Acceptance was 80.7–83.7% for 40K, 83.1–84.5% for 106K and about 83–87% for full. A 20K base prefix fell back to 90.63 tok/s with 73.8–78.2% acceptance. Target verification remains exact, so only speculative efficiency changes. Keep 40K as a fixture-specific candidate; retain 106K for multilingual/general prompts until measured. MTP graph weights with 40K were 980,220,800 bytes. Run artifacts: `zeromoe-5060-mtp-depth1-hotset10p9-threads6-draft-vocab{,40k,20k}*`.
+
+## Qwen4-35B-A3B MTP and DFlash2 against Basalt 0.7.0, matched seeds (2026-12-11)
+
+RTX 5060 Ti (180 W), conv prompt (38 tokens), context 8192, temperature 0.6, top-p 0.95, top-k 20, up to 1,200
+tokens, stopping at end-of-turn on both engines (ZeroMoE `--bench-stop-eos`). Seeds 777-780, 3 repetitions each (+1
+warm-up for ZeroMoE). Basalt v0.7.0 `basalt-bench -t conv -r 3 --seed N -- --max-context 8192 --kv int8 --ple-io ram
+--spec 8 [--drafter mtp]`, NVFP4 pack. ZeroMoE: UD-IQ4_NL, `feat/qwen4-35b` 5251d8e0, binary `build_mtp_mmvq`,
+`qwen4exp_decode_cpu_threads = 6`. A seed gives different text in the two engines; averaging over seeds removes text
+luck (single seeds move ZeroMoE by up to +/-10%). Basalt samples a new text per repetition; ZeroMoE repeats one per seed.
+
+| Mode | 777 | 778 | 779 | 780 | Mean | vs Basalt |
+|---|---:|---:|---:|---:|---:|---:|
+| Basalt MTP | 151.0 | 155.9 | 153.9 | 154.0 | **153.7** | |
+| ZeroMoE MTP depth 1, head subset (`sampled-mtp1-subset`) | 143.6 | 144.2 | 141.3 | 141.5 | **142.6** | 93% |
+| ZeroMoE MTP depth 2, head subset | 136.9 | 140.5 | 142.9 | 138.1 | 139.6 | 91% |
+| Basalt DFlash2 | 175.0 | 171.2 | 168.0 | 165.0 | **169.8** | |
+| ZeroMoE DFlash2 K=7, `spec_dflash2_gate = 0.38`, expert budget 10.4 GiB | 152.3 | 156.2 | 156.5 | 141.1 | **151.5** | 89% |
+
+Per round: Basalt MTP emits 2.0-2.3 tokens in 13.2-14.2 ms (mean 2.58 rows verified); ZeroMoE MTP depth 1 emits 1.85
+tokens in ~13.0 ms. Basalt DFlash2 emits 2.5-3.0 tokens in 15.0-16.8 ms; ZeroMoE DFlash2 2.5-3.0 tokens in ~19 ms.
+Full-length runs (`--ignore-eos`) cost ZeroMoE up to 6 tok/s on seeds whose answer ends early.
+
+DFlash2 progression today (sampled, 4-seed mean, full length): 113 (start) -> 127 (taps from the HC-mixed layer input)
+-> 137.5 (PLE gather cliff fix + adaptive verify width, gate 0.33) -> 147.7 (sparse sampled judge) -> 149.8 (gate
+0.38). Raw logs: `build_mtp_results/2026-12-11-matched/` and `build_mtp_results/2026-12-11-rowcost/`.
