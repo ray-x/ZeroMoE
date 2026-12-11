@@ -1,0 +1,82 @@
+Q8_0 MMVQ: apply the small-K rows-per-block rule to the two-column path
+
+The MTP verify window is `ncols_dst == 2`. That case launches
+`mul_mat_vec_q_switch_fusion<type, 2>` directly, with the default
+`small_k = false`, so `should_use_small_k` was never evaluated for two columns
+and `calc_rows_per_block` kept two rows per block for every K. The `ncols_dst ==
+1` path already promotes `rows_per_block` to `nwarps` when the K loop is short.
+
+Consequence in the Qwen4 decode window: the 8192x256 hyper-connection up
+projections launch 4096 blocks of tiny work and the 2048x512 shared-expert down
+projection launches 1024, both paying a cross-warp reduction per row pair. They
+measured ~216-248 GB/s of read bandwidth, against 356-409 GB/s for the large
+shapes.
+
+This patch evaluates `should_use_small_k` in the two-column case, launches the
+matching instantiation, and lets `calc_rows_per_block` use `nwarps` when it is
+set (kernels with K >= 2048 have blocks_per_row_x >= nwarps * blocks_per_iter and
+keep the existing geometry). `rows_per_block` never exceeds `nwarps`; every
+thread still computes every row of its block, so this changes the block count and
+the reduction width only. Numerical parity and performance must be measured
+before keeping this tuning.
+
+--- a/src/ggml-cuda/mmvq.cu
++++ b/src/ggml-cuda/mmvq.cu
+@@ -601,17 +601,17 @@
+                 return table_id == MMVQ_PARAMETERS_GENERIC && mmvq_two_rows_ncols1(type) ? 2 : 1;
+             case 2:
+             case 3:
+             case 4:
+             case 5:
+             case 6:
+             case 7:
+             case 8:
+-                return 2;
++                return small_k ? nwarps : 2;
+             default:
+                 return 1;
+         }
+     }
+     return 1;
+ }
+ 
+ template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false>
+@@ -1250,21 +1250,33 @@
+             } else if (should_halve_iters()) {
+                 launch(std::false_type{}, std::true_type{});
+             } else {
+                 launch(std::false_type{}, std::false_type{});
+             }
+         } break;
+         case 2: {
+             constexpr int c_ncols_dst = 2;
+-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
+-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+-                 dims.first, dims.second, 0, ids_stride, stream);
++            // MTP verify windows land here. Small-K rows (the 8192x256 hc up
++            // projections, the 2048x512 shared-expert down projection) leave
++            // most of the block idle at two rows per block, so take the same
++            // small-K promotion the ncols_dst == 1 path already uses.
++            const auto launch = [&](auto small_k_tag) {
++                constexpr bool c_small_k = decltype(small_k_tag)::value;
++                const std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, c_small_k);
++                mul_mat_vec_q_switch_fusion<type, c_ncols_dst, c_small_k>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
++                     channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
++                     sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
++                     dims.first, dims.second, 0, ids_stride, stream);
++            };
++            if (should_use_small_k(c_ncols_dst)) {
++                launch(std::true_type{});
++            } else {
++                launch(std::false_type{});
++            }
+         } break;
+         case 3: {
+             constexpr int c_ncols_dst = 3;
+             std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
+             mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                  sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                  dims.first, dims.second, 0, ids_stride, stream);
