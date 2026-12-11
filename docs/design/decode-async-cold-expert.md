@@ -98,3 +98,30 @@ spin kernel with a poison value (2) on timeout.
    expansion order, so the wait node is now expanded in the block builder
    immediately after `cpu_marker`, which puts it in the consumer split (the
    split whose FFN consumes the lane output).
+
+## Engine A/B (2026-12-11/12, MTP depth 1, S=2, RTX 5060 Ti, seed 777)
+
+Each change below was implemented on top of the opt-in `ZEROMOE_ASYNC_LANE=1` path, gave the same text as the
+synchronous lane, and was reverted because it was slower. Synchronous lane: 12.9 ms per verify window.
+
+| Change | Window |
+|---|---:|
+| async lane as committed | 15.7 ms |
+| + device all-hot short-circuit (the wait kernel reads `sum(mask_cpu[ids])`; zero -> write zeros, skip the wait; fires on 74% of layer visits) | 15.7 ms |
+| + release through mapped host memory (payload and epoch written by the host, read by the wait kernel) | 19.7 ms |
+| + one-thread kernel doorbell instead of a stream write-value | 16.5 ms |
+| + one executor thread for every lane (per-lane threads each own an OpenMP team) | 22.0 ms, hangs at shutdown |
+| + `OMP_WAIT_POLICY=active` | 14.2 ms |
+| + run-ahead depth 8 instead of 2 | 14.3 ms |
+
+Findings:
+
+- Cold-expert CPU compute run from a lane worker takes 380-700 us against 127 us on the main thread. Not the mutex, not
+  spin contention, not thread pinning; `OMP_WAIT_POLICY=active` brings it to 173 us, so most of it is OpenMP team wake-up.
+- The 50-200 us GPU idle gaps shrink (nsys: 109 -> 26 ms per 150 tokens), but the 10-50 us gaps stay: the host still
+  launches every split (`cudaGraphLaunch` ~45 us x 40 layers per window) and that chain is the critical path.
+- `graph_early_ready_prelaunch = true` on the synchronous lane engages after the two capture windows but leaves the
+  window at 12.9 ms, also with a host-side gate release instead of `cuStreamWriteValue32`.
+
+Conclusion: tuning the per-layer lane cannot get the window much below the host chain. The next step is a window that
+the host launches once (one graph per verify window) with the cold-expert handoff on the device.

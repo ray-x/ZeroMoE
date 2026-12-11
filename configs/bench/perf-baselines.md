@@ -1897,3 +1897,21 @@ Full-length runs (`--ignore-eos`) cost ZeroMoE up to 6 tok/s on seeds whose answ
 DFlash2 progression today (sampled, 4-seed mean, full length): 113 (start) -> 127 (taps from the HC-mixed layer input)
 -> 137.5 (PLE gather cliff fix + adaptive verify width, gate 0.33) -> 147.7 (sparse sampled judge) -> 149.8 (gate
 0.38). Raw logs: `build_mtp_results/2026-12-11-matched/` and `build_mtp_results/2026-12-11-rowcost/`.
+
+Later the same night (same setup, binary rebuilt per row):
+
+| Mode | 777 | 778 | 779 | 780 | Mean | vs Basalt |
+|---|---:|---:|---:|---:|---:|---:|
+| ZeroMoE DFlash2 K=7 gate 0.38, fecf2b1f (drafter inputs queued on its stream) | 154.5 | 158.1 | 158.9 | 143.0 | **153.6** | 90.5% |
+| same, `spec_dflash2_weights = "q4_k"` | 154.9 | 148.0 | 149.9 | 146.5 | 149.8 | |
+| same, K=6 (7-row window) | 156.6 | 149.9 | 141.3 | 141.4 | 147.3 | |
+| same, K=5 (6-row window) | 143.9 | 147.3 | 147.6 | 147.4 | 146.6 | |
+
+fecf2b1f produced the same text as 5251d8e0 on every seed, so its +2.1 is not text luck. q4_k drafts 0.25 ms faster per
+round but emits 2.72 tokens/round against 2.86 for q8_0.
+
+MTP depth 1 stays at 142.6. Its verify round (S=2) is 12.9 ms, of which ~10.2 ms is GPU kernels (Basalt's whole t2
+window is 11.8 ms); the rest is the host chain of 40 layer splits (cudaGraphLaunch ~45 us plus an event wait per layer).
+Measured and rejected on seed 777 (identical text in every case): `graph_early_ready_prelaunch = true` 12.92 ms (no
+change), the same with a host-side gate release 13.03 ms, the opt-in async lane with a device all-hot short-circuit
+14.16-22 ms (details in `docs/design/decode-async-cold-expert.md`).
