@@ -26,6 +26,7 @@ namespace {
 constexpr int kMaxSlots = 64;       // topk * S upper bound handled on the stack
 constexpr int kMaxExperts = 64;     // distinct cold experts per call
 constexpr int kMaxRows1 = 256; // largest supported activation quant block (Q8_K)
+constexpr int kSubRows = 16;        // phase-1 rows per unit (independent of the activation quant block)
 constexpr int kRows2 = 64;          // down rows per phase-2 unit; larger blocks cut task overhead for 1-3 cold experts
 constexpr int kMaxThreads = 64;
 
@@ -57,6 +58,7 @@ struct Context {
   ggml_from_float_t quant_gu = nullptr, quant_down = nullptr;
   std::vector<uint8_t> xq;   // [thread][S][xq_row] private copies of the quantized layer input
   std::vector<uint8_t> aq;   // [slot][aq_row] quantized activation per routed slot (shared between phases)
+  std::vector<float> act;    // [slot][FF] SwiGLU output before quantization (phase 1 -> quantize step)
   alignas(64) std::atomic<int> arrived{0};
   alignas(64) std::atomic<int> generation{0};
 
@@ -151,7 +153,7 @@ bool supported(const ggml_tensor *gate, const ggml_tensor *up,
   const int down_rows = dot_rows(down->type);
   return rows1 <= kMaxRows1 && FF % rows1 == 0 &&
          rows1 % down_activation_block == 0 &&
-         rows1 % gate_rows == 0 && rows1 % up_rows == 0 &&
+         FF % kSubRows == 0 && kSubRows % gate_rows == 0 && kSubRows % up_rows == 0 &&
          kRows2 % down_rows == 0;
 }
 
@@ -216,32 +218,34 @@ void run(ggml_tensor *dst, int ith, int nth, void *userdata) {
         c.quant_gu(reinterpret_cast<const float *>(static_cast<const char *>(x->data) + t * x->nb[2]),
                    xq + static_cast<size_t>(t) * c.xq_row, D);
 
-    // ---- phase 1: gate/up -> SwiGLU -> quantized activation blocks ----
-    const int chunks1 = FF / c.rows1;
+    // ---- phase 1: gate/up -> SwiGLU, in kSubRows-row units ----
+    // The down activation quantizer (Q8_K) works on 256-value blocks, so quantizing inside phase 1
+    // would give FF/256 = 2 units per expert and idle most threads; quantize after a barrier instead.
+    const int chunks1 = FF / kSubRows;
     for (int u = ith; u < n_exp * chunks1; u += nth) {
-      const int ei = u / chunks1, r0 = (u % chunks1) * c.rows1;
+      const int ei = u / chunks1, r0 = (u % chunks1) * kSubRows;
       const char *gbase = static_cast<const char *>(gate->data) + experts[ei] * gate->nb[2] + r0 * gate->nb[1];
       const char *ubase = static_cast<const char *>(up->data) + experts[ei] * up->nb[2] + r0 * up->nb[1];
       for (int n = 0; n < exp_count[ei]; ++n) {
         const int j = exp_slots[ei][n], t = j / topk;
         const uint8_t *xt = xq + static_cast<size_t>(t) * c.xq_row;
-        float g[kMaxRows1], uu[kMaxRows1], act[kMaxRows1];
-        for (int i = 0; i < c.rows1; i += c.gate_rows) {
-          c.gate_dot(D, &g[i], sizeof(float),
-                     gbase + i * gate->nb[1], gate->nb[1], xt, 0,
-                     c.gate_rows);
-        }
-        for (int i = 0; i < c.rows1; i += c.up_rows) {
-          c.up_dot(D, &uu[i], sizeof(float),
-                   ubase + i * up->nb[1], up->nb[1], xt, 0,
-                   c.up_rows);
-        }
-        ggml_vec_swiglu_f32(c.rows1, act, g, uu);
-        c.quant_down(act,
-                     c.aq.data() + static_cast<size_t>(j) * c.aq_row +
-                         (r0 / c.rows1) * ggml_type_size(c.down_atype),
-                     c.rows1);
+        float g[kSubRows], uu[kSubRows];
+        for (int i = 0; i < kSubRows; i += c.gate_rows)
+          c.gate_dot(D, &g[i], sizeof(float), gbase + i * gate->nb[1], gate->nb[1], xt, 0, c.gate_rows);
+        for (int i = 0; i < kSubRows; i += c.up_rows)
+          c.up_dot(D, &uu[i], sizeof(float), ubase + i * up->nb[1], up->nb[1], xt, 0, c.up_rows);
+        ggml_vec_swiglu_f32(kSubRows, c.act.data() + static_cast<size_t>(j) * FF + r0, g, uu);
       }
+    }
+    c.barrier(nth);
+    // Quantize each cold slot's activation in rows1-value blocks (same blocks as before).
+    const int qblocks = FF / c.rows1;
+    for (int u = ith; u < nslots * qblocks; u += nth) {
+      const int j = u / qblocks, b = u % qblocks;
+      if (slot_expert[j] < 0) continue;
+      c.quant_down(c.act.data() + static_cast<size_t>(j) * FF + b * c.rows1,
+                   c.aq.data() + static_cast<size_t>(j) * c.aq_row + b * ggml_type_size(c.down_atype),
+                   c.rows1);
     }
   }
 
@@ -311,6 +315,7 @@ ggml_tensor *build(ggml_context *ctx, std::shared_ptr<Context> &owner, ggml_tens
   c->threads = threads;
   c->xq.assign(static_cast<size_t>(threads) * S * c->xq_row, 0);
   c->aq.assign(static_cast<size_t>(topk) * S * c->aq_row, 0);
+  c->act.assign(static_cast<size_t>(topk) * S * FF, 0.0f);
   owner = c;
   ggml_tensor *args[8] = {x, ids, w, remap, mask, gate, up, down};
   ggml_tensor *out = ggml_custom_4d(ctx, GGML_TYPE_F32, D, topk, S, 1, args, 8, run, GGML_N_TASKS_MAX, c.get());
