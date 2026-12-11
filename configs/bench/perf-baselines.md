@@ -1936,7 +1936,8 @@ about 149, i.e. 8e77b610 is about +2.5% over it.
 |---|---|---|---:|---|---:|
 | 8e77b610 | cold op split | 145.4 / 148.6 / 144.2 / 144.6 | 145.7 | 154.5 / 152.3 / 161.3 / 140.0 | 152.1 |
 | 6a66a29d | upload only changed cold-output rows, cheap all-hot layers | 146.6 / 149.5 / 145.5 / 145.7 | 146.8 | 155.9 / 153.7 / 163.0 / 141.8 | 153.6 |
-| ad893a25 | one export kernel replaces the fork's snapshot + 4 D2H readbacks | 149.1 / 152.5 / 147.8 / 147.9 | **149.3** | 157.5 / 156.4 / 165.7 / 143.9 | **155.9** |
+| ad893a25 | one export kernel replaces the fork's snapshot + 4 D2H readbacks | 149.1 / 152.5 / 147.8 / 147.9 | 149.3 | 157.5 / 156.4 / 165.7 / 143.9 | 155.9 |
+| af9214df | no doorbell kernel on the sync lane (clean HEAD build) | 149.6 / 152.9 / 148.5 / 148.5 | **149.9** | 157.5 / 155.6 / 165.0 / 143.4 | **155.4** |
 
 The 5060 Ti sits on PCIe 3.0 x8 (~6.3 GB/s measured), so the full 128 KB cold-output upload cost 21 us per layer.
 Rejected: uploading the cold rows on the producer stream instead of the lane's output stream (148.75 vs 149.21),
