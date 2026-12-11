@@ -422,6 +422,7 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
   engine.dflash2_enabled = config.dflash2_enabled;
   engine.dflash2_model_path = config.dflash2_model_path;
   engine.dflash2_vocab = config.dflash2_vocab;
+  engine.dflash2_weights = config.dflash2_weights;
   engine.dflash2_gate = config.dflash2_gate;
   engine.mtp_gate = config.mtp_gate;
   engine.prompt_cache = config.prompt_cache;

@@ -739,7 +739,8 @@ bool qwen4exp_graph_dflash2_run(StreamingEngine &engine, RAMSafetyManager &ram_m
     for (const auto &shard : engine.model_file.shard_paths) {
       draft = zeromoe::dflash2::Draft::load(engine.dflash2_model_path, shard,
                                             engine.gpu_device_id >= 0 ? engine.gpu_device_id : 0,
-                                            load_err, engine.dflash2_vocab);
+                                            load_err, engine.dflash2_vocab,
+                                            engine.dflash2_weights);
       if (draft) break;
     }
     if (!draft) {

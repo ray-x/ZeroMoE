@@ -509,6 +509,11 @@ struct EngineConfig {
   bool dflash2_enabled = false;
   std::string dflash2_model_path;
   std::string dflash2_vocab;
+  // spec_dflash2_weights: type the drafter's BF16 matrices are requantized to
+  // on upload: q8_0 (default), q6_k, q5_k, q4_k or q4_0. q4_k drafts 0.25 ms
+  // faster per round but, sampled, emitted 5% fewer tokens per round (2.72 vs
+  // 2.86, gate 0.38, seeds 777-780), a net loss.
+  std::string dflash2_weights = "q8_0";
   // spec_dflash2_gate > 0: adaptive verify width. Each round proposes slots while
   // the product of the drafter's slot confidences stays >= the gate and verifies
   // them in the smallest resident window graph (widths 2, 4 and n_max+1) that
@@ -2867,6 +2872,7 @@ inline bool EngineConfig::load(const std::string &path) {
       dflash2_model_path = mtp_model_path;
       mtp_model_path.clear();
       dflash2_vocab = doc.root.get_str("spec_draft_vocab");
+      dflash2_weights = doc.root.get_str("spec_dflash2_weights", dflash2_weights);
       dflash2_gate = doc.root.get_double("spec_dflash2_gate", dflash2_gate);
     } else {
       std::cerr << "[CONFIG] spec_type must be \"none\", \"draft-mtp\" or \"dflash2\" for this runtime\n";

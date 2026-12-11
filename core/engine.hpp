@@ -914,7 +914,7 @@ public:
     // DFlash2 block drafter (spec_type = "dflash2"); tap layers come from the
     // draft's metadata and make the Qwen4Exp graph publish those layer inputs.
     bool dflash2_enabled = false;
-    std::string dflash2_model_path, dflash2_vocab;
+    std::string dflash2_model_path, dflash2_vocab, dflash2_weights = "q8_0";
     std::vector<int> dflash2_tap_layers;
     double dflash2_gate = 0.0;
     double mtp_gate = 0.0;

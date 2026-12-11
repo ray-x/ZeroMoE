@@ -674,7 +674,19 @@ bool Draft::draft(int anchor_token, int anchor_pos, DraftResult &out) {
 
 std::unique_ptr<Draft> Draft::load(const std::string &draft_path,
                                    const std::string &target_path, int device,
-                                   std::string &err, const std::string &vocab_path) {
+                                   std::string &err, const std::string &vocab_path,
+                                   const std::string &weight_type) {
+  // The file's BF16 matrices are requantized on upload. q8_0 halves the
+  // per-pass weight traffic of BF16; 4/5-bit types cut it further.
+  ggml_type wtype = GGML_TYPE_Q8_0;
+  if (weight_type == "q6_k") wtype = GGML_TYPE_Q6_K;
+  else if (weight_type == "q5_k") wtype = GGML_TYPE_Q5_K;
+  else if (weight_type == "q4_k") wtype = GGML_TYPE_Q4_K;
+  else if (weight_type == "q4_0") wtype = GGML_TYPE_Q4_0;
+  else if (weight_type != "q8_0") {
+    err = "spec_dflash2_weights must be q8_0, q6_k, q5_k, q4_k or q4_0 (got \"" + weight_type + "\")";
+    return nullptr;
+  }
   auto m = std::make_unique<Impl>();
   m->device = device;
   if (cudaSetDevice(device) != cudaSuccess) { err = "cudaSetDevice failed"; return nullptr; }
@@ -717,12 +729,16 @@ std::unique_ptr<Draft> Draft::load(const std::string &draft_path,
   {
     ggml_init_params ip = {256 * ggml_tensor_overhead(), nullptr, true};
     m->wctx = ggml_init(ip);
-    // The file's BF16 matrices are stored as Q8_0: half the per-pass weight
-    // traffic (block 2.54 -> 1.99 ms on the RTX 5060 Ti) at unchanged acceptance
-    // (2.034 vs 2.042 tokens/round, raw prompt, K=2, 1,024 tokens).
+    // BF16 matrices take the requested weight type (k-quants need rows of a
+    // multiple of 256; others stay Q8_0). Greedy, K=7, 600 tokens, RTX 5060 Ti:
+    // draft 2.40 ms (q8_0) -> 2.13 (q4_k) / 2.08 (q4_0), tokens/round
+    // 3.238 / 3.273 / 3.203, identical text. Sampled (gate 0.38, seeds
+    // 777-780) q4_k emitted 2.72 tokens/round vs 2.86 for q8_0: keep q8_0.
     auto create = [&](const std::string &name, ggml_type type,
                       std::initializer_list<int64_t> ne) {
-      if (type == GGML_TYPE_BF16) type = GGML_TYPE_Q8_0;
+      if (type == GGML_TYPE_BF16)
+        type = (ggml_blck_size(wtype) <= 32 || *ne.begin() % ggml_blck_size(wtype) == 0)
+                   ? wtype : GGML_TYPE_Q8_0;
       auto *t = ggml_new_tensor(m->wctx, type, (int)ne.size(), ne.begin());
       ggml_set_name(t, name.c_str());
       m->w[name] = t;
@@ -759,15 +775,15 @@ std::unique_ptr<Draft> Draft::load(const std::string &draft_path,
     for (auto &[name, t] : m->w) {
       const size_t off = df.offset(name);
       if (off == SIZE_MAX) { err = "missing tensor " + name; return nullptr; }
-      if (t->type == GGML_TYPE_Q8_0) {
-        // file holds BF16: widen to F32, then quantize row by row to Q8_0
+      if (ggml_is_quantized(t->type)) {
+        // file holds BF16: widen to F32, then quantize row by row
         const int64_t ne = ggml_nelements(t), row = t->ne[0];
         stage.resize((size_t)ne * sizeof(uint16_t));
         if (!read_at(draft_path, off, stage.data(), stage.size())) { err = "cannot read " + name; return nullptr; }
         std::vector<float> f32((size_t)ne);
         ggml_bf16_to_fp32_row(reinterpret_cast<const ggml_bf16_t *>(stage.data()), f32.data(), ne);
         std::vector<uint8_t> q(ggml_nbytes(t));
-        ggml_quantize_chunk(GGML_TYPE_Q8_0, f32.data(), q.data(), 0, ne / row, row, nullptr);
+        ggml_quantize_chunk(t->type, f32.data(), q.data(), 0, ne / row, row, nullptr);
         ggml_backend_tensor_set(t, q.data(), 0, q.size());
         continue;
       }

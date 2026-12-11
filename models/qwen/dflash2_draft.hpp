@@ -36,7 +36,8 @@ class Draft final : public zeromoe::spec::Drafter {
   static std::unique_ptr<Draft> load(const std::string &draft_path,
                                      const std::string &target_path, int device,
                                      std::string &err,
-                                     const std::string &vocab_path = {});
+                                     const std::string &vocab_path = {},
+                                     const std::string &weight_type = "q8_0");
   ~Draft() override;
 
   int block_size() const override;  // proposals per draft() call = trained block - 1
