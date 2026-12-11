@@ -1069,6 +1069,7 @@ if(GGML_CUDA)
         models/glm/ggml_glm5next_proj_backend.cpp
         core/spec_tokens.cpp
         core/qwen4exp_graph_mtp.cpp
+        models/qwen/dflash2_draft.cpp
         backends/cpu/kernels_cpu.cpp
         models/qwen/qwen_moe.cpp
         models/base/model_factory.cpp
