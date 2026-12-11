@@ -395,6 +395,24 @@ int g_qwen4exp_cont_total = 0;
 
 int qwen4exp_full_graph_suggested_batch() { return qwen4exp_graph::g_qwen4exp_suggested_batch; }
 
+// A retained prefill graph is reused across requests, but the decode phase in
+// between may release storage its nodes still point at (the tensor keeps its
+// data pointer, its buffer becomes null, and ggml-cuda aborts on the first
+// buffer query). Returns the first such input, or nullptr if the graph is
+// still fully backed.
+static const ggml_tensor *retained_graph_unbacked_input(const FullGraph &g) {
+  if (!g.graph)
+    return nullptr;
+  for (int i = 0; i < ggml_graph_n_nodes(g.graph); ++i) {
+    const ggml_tensor *node = ggml_graph_node(g.graph, i);
+    // ggml-cuda's matmul paths query the weight's buffer usage directly.
+    if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) &&
+        node->src[0] && !node->src[0]->buffer)
+      return node->src[0];
+  }
+  return nullptr;
+}
+
 bool qwen4exp_full_graph_prepare(StreamingEngine &engine, int S, int pos_base,
                                  const int *token_ids) {
   qwen4exp_restrict_config_to_range(engine);
@@ -476,6 +494,22 @@ bool qwen4exp_full_graph_prepare(StreamingEngine &engine, int S, int pos_base,
   // instead of rebuilding its thousands of nodes and re-uploading weights.
   // The decode borrower must be destroyed first because it aliases the
   // retained graph's CUDA arenas.
+  if (g_graph_prefill_state_owner) {
+    if (const ggml_tensor *t = retained_graph_unbacked_input(*g_graph_prefill_state_owner)) {
+      LOG_WARN("[GGML-QWEN-FULL] retained prefill state graph lost the storage of '%s'; "
+               "rebuilding instead of reusing it\n", t->name);
+      g_graph.reset();
+      g_graph_prefill_state_owner.reset();
+    }
+  }
+  if (g_graph_prefill_arena_owner) {
+    if (const ggml_tensor *t = retained_graph_unbacked_input(*g_graph_prefill_arena_owner)) {
+      LOG_WARN("[GGML-QWEN-FULL] retained prefill graph lost the storage of '%s'; "
+               "rebuilding instead of reusing it\n", t->name);
+      g_graph.reset();
+      g_graph_prefill_arena_owner.reset();
+    }
+  }
   if (reuse_prefill_weight_arenas && g_graph_prefill_state_owner &&
       g_graph_prefill_state_owner->ready &&
       g_graph_prefill_state_owner->sched &&
