@@ -53,6 +53,10 @@ struct Plan {
   int warmup = 1;
   int long_ngen = 0;
   int long_reps = 2;
+  // --bench-stop-eos: end a request at the model's end-of-turn token, as a chat
+  // request does (and basalt-bench's conv test); a request may then generate
+  // fewer than ngen tokens. Default: full-length generation (--ignore-eos).
+  bool stop_eos = false;
   std::vector<int> random_pp, random_tg;
   unsigned seed = 1;
   std::string out;
@@ -167,7 +171,9 @@ class Session {
     if (zeromoe::stats::Sink::instance().last(r)) {
       d.stats = r;
       const bool prompt_ok = current_.prompt_ids.empty() || r.prompt_tokens == static_cast<int>(current_.prompt_ids.size());
-      d.valid = r.status == "ok" && r.generated_tokens == current_.ngen && r.prompt_cached_tokens == 0 && prompt_ok &&
+      const bool length_ok = r.generated_tokens == current_.ngen ||
+                             (plan_.stop_eos && r.generated_tokens > 8 && r.generated_tokens < current_.ngen);
+      d.valid = r.status == "ok" && length_ok && r.prompt_cached_tokens == 0 && prompt_ok &&
                 (current_.ngen <= 8 || r.step_ms.size() > zeromoe::stats::kSkipSteps);
     }
     done_.push_back(std::move(d));
@@ -373,6 +379,13 @@ class Session {
                     pre_s.c_str(), dec_s.c_str(), f(c.median, "%.1f").c_str(), f(t.median, "%.0f").c_str(),
                     f(u.median, "%.0f").c_str(), n, invalid);
       std::cout << line;
+      if (plan_.stop_eos) {
+        std::cout << "[BENCH] " << label << " generated tokens:";
+        for (const auto &d : done_)
+          if (d.item.kind == Kind::Test && d.item.label == label && d.valid)
+            std::cout << ' ' << d.stats.generated_tokens;
+        std::cout << '\n';
+      }
     }
     std::cout << std::flush;
   }

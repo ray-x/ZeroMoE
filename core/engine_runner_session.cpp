@@ -101,7 +101,7 @@ std::expected<void, std::string> EngineRunner::run_repl() {
   // normal request path (see core/bench_mode.hpp).
   zeromoe::bench::Session bench(zeromoe::bench::plan());
   if (bench.enabled()) {
-    engine.ignore_eos = true;
+    engine.ignore_eos = !zeromoe::bench::plan().stop_eos;
     const std::string err = bench.prepare(engine.prompt_cache, engine.model_file.architecture_config.vocab);
     if (!err.empty())
       return std::unexpected(err);
@@ -459,7 +459,7 @@ std::expected<void, std::string> EngineRunner::run_repl() {
     std::cout << "\n  ZeroMoE * ";
     generate_text(engine, ram_mgr, tokenizer, prefetcher, prompt_tokens,
                   max_new_tokens, tokenizer.eos_token_id, config.temperature,
-                  config.top_p, config.repeat_penalty);
+                  config.top_p, config.top_k, config.repeat_penalty);
     if (bench.enabled())
       bench.record();
     if (!engine.qwen4exp_full_graph_failure.empty()) {

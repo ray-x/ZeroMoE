@@ -81,6 +81,7 @@ void print_bench_usage() {
       << "  --config <file>             Model recipe\n"
       << "  --bench-prompt <file>       Repeatable real-text prompt input\n"
       << "  --bench-ngen <N>            Generated tokens per prompt\n"
+      << "  --bench-stop-eos            End requests at end-of-turn (default: full length)\n"
       << "  --bench-reps <N>            Repetitions per prompt\n"
       << "  --bench-warmup <N>          Warmup repetitions\n"
       << "  --bench-long <N>            Long decode token count\n"
@@ -567,6 +568,8 @@ int cluster_live_steps_cli = 0;
     }
     else if (benchmark_subcommand && arg == "--bench-prompt" && i + 1 < argc)
       zeromoe::bench::plan().prompt_files.push_back(argv[++i]);
+    else if (benchmark_subcommand && arg == "--bench-stop-eos")
+      zeromoe::bench::plan().stop_eos = true;
     else if (benchmark_subcommand && arg == "--bench-ngen" && i + 1 < argc)
       zeromoe::bench::plan().ngen = std::stoi(argv[++i]);
     else if (benchmark_subcommand && arg == "--bench-reps" && i + 1 < argc)
