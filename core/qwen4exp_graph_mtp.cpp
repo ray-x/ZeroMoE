@@ -171,6 +171,8 @@ class TimedDraft final : public SpecDraft {
     return ok;
   }
   int max_rows() const override { return inner_.max_rows(); }
+  // Forward the device top-k support: without it every draft sampling call scans the whole vocabulary.
+  const std::vector<int> *last_support(int row) const override { return inner_.last_support(row); }
   bool rewind(int position, std::string &error) override { return inner_.rewind(position, error); }
   int next_position() const override { return inner_.next_position(); }
   bool skip_to(int position, std::string &error) override { return inner_.skip_to(position, error); }
