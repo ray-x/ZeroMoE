@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdio>
 #include "ggml_qwen4exp_graph_internal.hpp"
+#include <cstring>
 #include "graph_settings_global.hpp"
 
 #if defined(ZEROMOE_USE_GGML_CUDA)
@@ -577,6 +578,23 @@ extern "C" int zeromoe_ggml_sched_early_cpu(
     return 0;
   }
   const int64_t w = context->wait_us, c = context->compute_us;
+  // ggml captures each split's CUDA graph on the second execution, and a
+  // worker's concurrent call during capture poisons the context ("operation
+  // failed due to a previous error during capture"). The first two calls of
+  // every lane therefore stay synchronous (same graph, same numerics) and
+  // dispatch starts on the third window.
+  if (context->async_enabled && !context->strategy && context->calls > 1 &&
+      std::strcmp(std::getenv("ZEROMOE_ASYNC_LANE"), "1") == 0) {
+    // Async lane: hand (layer, generation) to the worker and return. The next
+    // split is submitted while the worker waits for this layer's input event
+    // and runs the cold experts; its wait node blocks the GPU, not the host
+    // (kernels/math/zm_lane_flag.cu).
+    context->dispatch();
+    *wait_us = 0; *compute_us = 0;
+    LOG_DEBUG("[EARLY-BRIDGE] dispatch layer=%d calls=%llu\n", context->trace_layer,
+              (unsigned long long) context->calls);
+    return 1;
+  }
   if (context->strategy) {
     // One complete invocation through the lifecycle (§3.8): begin() records the (layer,
     // generation) identity, run() consults state() before compute, finish() checks the
@@ -640,6 +658,12 @@ extern "C" int zeromoe_ggml_sched_early_cpu_pregate(
   const std::string want = "CUDA" + std::to_string(context->device);
   if (want != ggml_backend_dev_name(ggml_backend_get_device(next_backend)))
     return decline("next backend is not the lane's CUDA device");
+  // ggml captures a split's CUDA graph on its second execution, and the capture
+  // path synchronizes the stream: launching the consumer split ahead of the lane
+  // there blocks the host on the gate wait that only the lane can release, i.e.
+  // a deadlock. Keep the two capture windows serial (same rule as the async
+  // dispatch), then hide the launch.
+  if (context->calls < 2) return decline("capture windows stay serial");
   if (!context->gate_next()) return decline("gate_next refused");
   if (traced_ok < 4) {
     ++traced_ok;

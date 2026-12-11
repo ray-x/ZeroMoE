@@ -15,6 +15,7 @@ extern "C" void ggml_backend_sched_ring_release(void) __attribute__((weak));
 #include "full_graph_boundary_probe.hpp"
 #include "tensor_trace.hpp"
 #include "nvtx_range.hpp"
+#include <cmath>
 
 #if defined(ZEROMOE_USE_GGML_CUDA)
 
@@ -154,10 +155,11 @@ bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
              "staging proof could not be queued\n");
     return false;
   }
+  const unsigned int lane_epoch = EarlyReadyLane::advance_epoch();
   for (auto &entry : g.early_ready) {
     entry.second->expected_pos = pos_base;
     entry.second->residency_ready = false;
-    entry.second->completed = false;
+    entry.second->reset_for_call(lane_epoch);
   }
   const auto t_pre = std::chrono::steady_clock::now();
   const auto start = std::chrono::steady_clock::now();
@@ -984,6 +986,58 @@ bool qwen4exp_full_graph_run(StreamingEngine &engine, float *hidden_states,
     ggml_backend_tensor_get(g.final_streams,
                             engine.qwen4exp_wide_prompt.data() + before, 0,
                             wide_n * sizeof(float));
+    if (const char *diag =
+            zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_WIDE_EXPORT_DIAG");
+        diag && diag[0]) {
+      const auto layout = [&](const char *name, const ggml_tensor *tensor) {
+        if (!tensor)
+          return;
+        ggml_backend_t backend =
+            g.sched ? ggml_backend_sched_get_tensor_backend(
+                          g.sched, const_cast<ggml_tensor *>(tensor))
+                    : nullptr;
+        ggml_backend_buffer_t buffer = tensor->buffer;
+        if (!buffer && tensor->view_src)
+          buffer = tensor->view_src->buffer;
+        void *base = buffer ? ggml_backend_buffer_get_base(buffer) : nullptr;
+        LOG_INFO("[QWEN4EXP-WIDE-EXPORT-LAYOUT] name=%s op=%s type=%s "
+                 "backend=%s ne=[%lld,%lld,%lld,%lld] "
+                 "nb=[%zu,%zu,%zu,%zu] nbytes=%zu data=%p buffer=%p "
+                 "base=%p buffer_bytes=%zu\n",
+                 name, ggml_op_name(tensor->op), ggml_type_name(tensor->type),
+                 backend ? ggml_backend_name(backend) : "none",
+                 (long long)tensor->ne[0], (long long)tensor->ne[1],
+                 (long long)tensor->ne[2], (long long)tensor->ne[3],
+                 tensor->nb[0], tensor->nb[1], tensor->nb[2], tensor->nb[3],
+                 ggml_nbytes(tensor), tensor->data, buffer, base,
+                 buffer ? ggml_backend_buffer_get_size(buffer) : 0);
+      };
+      layout("final_streams", g.final_streams);
+      layout("output", g.output);
+      const size_t width = static_cast<size_t>(g.D) * g.HC;
+      size_t bad_count = 0;
+      int first_bad_row = -1;
+      size_t first_bad_col = 0;
+      float first_bad_value = 0.0f;
+      for (int row = 0; row < S; ++row) {
+        const float *values = engine.qwen4exp_wide_prompt.data() + before +
+                              static_cast<size_t>(row) * width;
+        for (size_t col = 0; col < width; ++col) {
+          if (std::isfinite(values[col]))
+            continue;
+          ++bad_count;
+          if (first_bad_row < 0) {
+            first_bad_row = row;
+            first_bad_col = col;
+            first_bad_value = values[col];
+          }
+        }
+      }
+      LOG_INFO("[QWEN4EXP-WIDE-EXPORT-DIAG] pos=%d rows=%d width=%zu "
+               "nonfinite=%zu first_row=%d first_col=%zu value=%g\n",
+               pos_base, S, width, bad_count, first_bad_row,
+               first_bad_col, first_bad_value);
+    }
   }
   if (g.logits && engine.qwen4exp_full_graph_logits_target) {
     // Standard Qwen builds logits for every prompt row; Qwen4Exp builds them

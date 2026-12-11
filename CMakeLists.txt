@@ -791,6 +791,7 @@ if(GGML_CUDA)
     # already is, since both need the identical GPU dispatch surface.
     set(ZEROMOE_CUDA_SRCS
         kernels/math/attn_score_softmax.cu
+        kernels/math/zm_lane_flag.cu
         kernels/models/dsv4_score_softmax.cu
         kernels/models/dsv41_head_attention.cu
         kernels/models/dspark_keep_warm.cu
@@ -963,6 +964,13 @@ if(GGML_CUDA)
     zeromoe_enable_inkling_tokenizer(zeromoe PRIVATE)
     if(ZEROMOE_USE_GGML_CUDA)
         target_link_libraries(zeromoe PRIVATE ggml-cuda)
+        # Driver API for the async lane's cuStreamWaitValue32 semaphore
+        # (kernels/math/zm_lane_flag.cu).
+        find_library(ZEROMOE_CUDA_DRIVER_LIBRARY NAMES cuda
+                     PATHS ${CUDAToolkit_LIBRARY_DIR} /usr/lib /usr/lib/x86_64-linux-gnu)
+        if(ZEROMOE_CUDA_DRIVER_LIBRARY)
+            target_link_libraries(zeromoe PRIVATE ${ZEROMOE_CUDA_DRIVER_LIBRARY})
+        endif()
         # Gates backends/ggml/ggml_moe_backend.hpp's real implementation. Without
         # it that file still compiles, but every entry point returns false
         # and execution_layer.cpp falls back to its own dispatch.
@@ -976,6 +984,7 @@ if(GGML_CUDA)
     # Engine DSpark draft replayed over a target feature dump (acceptance + per-pass timing).
     add_executable(dspark_replay tools/dspark_replay.cpp models/deepseek/dspark_draft.cpp
         kernels/models/dspark_keep_warm.cu)
+
     target_include_directories(dspark_replay PRIVATE core memory models/deepseek models/graph models/spec ${ZEROMOE_GGML_SRC_DIR})
     target_link_libraries(dspark_replay PRIVATE ggml ggml-cuda CUDA::cudart)
 

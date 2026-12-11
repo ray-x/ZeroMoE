@@ -138,7 +138,8 @@ inline ggml_tensor *attention_decode(
     ggml_tensor *v_storage, ggml_tensor *positions, ggml_tensor *indices,
     ggml_tensor *mask, std::vector<ggml_tensor *> *norm_nodes = nullptr,
     const std::function<void(const char *, ggml_tensor *)> &probe = {},
-    int n_tokens = 1, int n_kv_max = 0) {
+    int n_tokens = 1, int n_kv_max = 0, ggml_tensor *w_qkv = nullptr,
+    ggml_tensor *w_qkv_hi = nullptr, int64_t qkv_cut = 0) {
   // n_tokens > 1 is a decode window: positions has n entries, indices has
   // Hkv * n rows (token-major), mask is [capacity, n] with causal rows.
   const int n = n_tokens;
@@ -146,9 +147,35 @@ inline ggml_tensor *attention_decode(
     if (probe && tensor)
       probe(name, tensor);
   };
-  ggml_tensor *qfull = ggml_mul_mat(ctx, w_q, cur);
-  ggml_tensor *k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, w_k, cur), g.hd, g.Hkv, n);
-  ggml_tensor *v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, w_v, cur), g.hd, g.Hkv, n);
+  ggml_tensor *qfull = nullptr;
+  ggml_tensor *k = nullptr;
+  ggml_tensor *v = nullptr;
+  if (w_qkv) {
+    // Merged [q | k | v] weight: one projection launch, rows split out exactly
+    // like build_gdn does for its fused attn_qkv_gate. Every output row keeps
+    // its own weight row and dot product, so the result is bit-identical.
+    ggml_tensor *qkv = nullptr;
+    if (w_qkv_hi && qkv_cut > 0 && qkv_cut < w_qkv->ne[1]) {
+      // Row split: each output row keeps its own weight row and dot product, so
+      // the concatenation is bit-identical to the single-card projection.
+      ggml_tensor *lo = ggml_view_2d(ctx, w_qkv, w_qkv->ne[0], qkv_cut, w_qkv->nb[1], 0);
+      ggml_tensor *y_lo = ggml_mul_mat(ctx, lo, cur);
+      ggml_tensor *y_hi = ggml_mul_mat(ctx, w_qkv_hi, cur);
+      qkv = ggml_concat(ctx, y_lo, y_hi, 0);
+    } else {
+      qkv = ggml_mul_mat(ctx, w_qkv, cur);
+    }
+    const int64_t kv_rows = int64_t(g.Hkv) * g.hd;
+    const int64_t q_rows = w_qkv->ne[1] - 2 * kv_rows;  // q plus its output gate
+    qfull = output_rows(ctx, qkv, 0, q_rows);
+    k = ggml_reshape_3d(ctx, output_rows(ctx, qkv, q_rows, kv_rows), g.hd, g.Hkv, n);
+    v = ggml_reshape_3d(ctx, output_rows(ctx, qkv, q_rows + kv_rows, kv_rows),
+                        g.hd, g.Hkv, n);
+  } else {
+    qfull = ggml_mul_mat(ctx, w_q, cur);
+    k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, w_k, cur), g.hd, g.Hkv, n);
+    v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, w_v, cur), g.hd, g.Hkv, n);
+  }
   diag("full_qg_proj", qfull);
   ggml_tensor *q = ggml_view_3d(ctx, qfull, g.hd, g.H, n,
                                sizeof(float) * g.hd * 2,
