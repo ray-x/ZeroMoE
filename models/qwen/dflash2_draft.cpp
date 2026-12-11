@@ -108,7 +108,7 @@ struct Draft::Impl {
   // DFlash2 selector lattice. The rank-256 transition tables live in host RAM
   // (2 x n_vocab x rank BF16 = 254 MB, gathered per round); only the small gate
   // projection is device-resident.
-  bool selector = false;                       // env ZEROMOE_DFLASH2_NO_SELECTOR clears it
+  bool selector = false;
   ggml_tensor *sel_hidden = nullptr;           // [D, rank] BF16
   std::vector<uint16_t> sel_prev_bits, sel_next_bits;  // [n_vocab, rank] BF16
   ggml_tensor *d_cands = nullptr;              // [topk, T] I32
@@ -445,16 +445,6 @@ bool Draft::inject(const float *features, int pos, double *ms) {
   ggml_backend_tensor_set_async(m.be, m.i_slot, &s, 0, sizeof(s));
   if (ggml_backend_graph_compute_async(m.be, m.igraph) != GGML_STATUS_SUCCESS) return false;
   m.ring_pos[size_t(slot)] = pos;
-  if (const char *rt = std::getenv("ZEROMOE_DFLASH2_RING_TEST")) {
-    // A/B: overwrite the ring from the host after the inject graph ran. If the
-    // block's proposals do not move, the block is not reading this buffer.
-    const float val = std::atof(rt);
-    std::vector<float> fill((size_t)m.hd * m.swa * m.Hkv, val);
-    for (size_t il = 0; il < m.k_ring.size(); ++il) {
-      ggml_backend_tensor_set(m.k_ring[il], fill.data(), 0, ggml_nbytes(m.k_ring[il]));
-      ggml_backend_tensor_set(m.v_ring[il], fill.data(), 0, ggml_nbytes(m.v_ring[il]));
-    }
-  }
   if (std::getenv("ZEROMOE_DFLASH2_DEBUG") && pos < 2) {
     float k4[4] = {0, 0, 0, 0}, k4b[4] = {0, 0, 0, 0};
     float v4[4] = {0, 0, 0, 0}, v4b[4] = {0, 0, 0, 0};
@@ -474,7 +464,6 @@ bool Draft::inject(const float *features, int pos, double *ms) {
 
 bool Draft::draft(int anchor_token, int anchor_pos, DraftResult &out) {
   auto &m = *impl_;
-  if (std::getenv("ZEROMOE_DFLASH2_NO_RING")) reset();  // A/B: does the ring matter at all?
   const auto t0 = std::chrono::steady_clock::now();
   if (anchor_token < 0 || anchor_token >= m.n_vocab || anchor_pos < 0) return false;
 
@@ -715,11 +704,8 @@ std::unique_ptr<Draft> Draft::load(const std::string &draft_path,
     m->taps = cfg.target_layers;
     m->proj = (m->D / m->group) * m->kernel * 2;
   }
-  m->selector = std::getenv("ZEROMOE_DFLASH2_NO_SELECTOR") == nullptr;
-  if (const char *mid = std::getenv("ZEROMOE_DFLASH2_MASK"); mid && mid[0])
-    m->mask_id = std::atoi(mid);
-  else
-    m->mask_id = 248077;
+  m->selector = true;
+  m->mask_id = 248077;
 
   // 2. Draft weights device-resident.
   GgufFile df;

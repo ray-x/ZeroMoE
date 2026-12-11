@@ -126,7 +126,7 @@ S values actually used; S=2..4 covers the truncation policy).
 
 ## Risks
 
-- The selector lattice is where Basalt's tokens/pass advantage lives; a v1 without
+- The selector lattice may carry much of the drafter's tokens/pass; a v1 without
   it will understate the drafter (our llama.cpp measurement of this file on the
   IQ4_NL target gave only 2.0-2.2 tokens/pass, which may be exactly this).
 - The conv's exact pad/tap semantics are easy to get subtly wrong; validate against

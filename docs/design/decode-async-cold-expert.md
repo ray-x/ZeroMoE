@@ -1,5 +1,11 @@
 # Async cold-expert lane for the decode window (design)
 
+> **Removed (2026-12-12, merge prep).** The async lane lost every A/B against the synchronous lane and its
+> code was taken out; this page stays as the record of why. Summary and the other rejected ideas:
+> `docs/experiments/qwen4-mtp-dflash2-speedups.md`. The fork export kernel that grew out of this work
+> survives in `kernels/math/zm_lane_export.cu`.
+
+
 Status: proposed. Mechanism validated; engine integration not implemented.
 
 ## Problem (measured)
@@ -10,10 +16,9 @@ layers: 40 lane splits, `[QWEN4EXP-WINDOW-LANES] gap=5.56 ms` (139 us/layer),
 plus 55 us per `cudaGraphLaunch` (nsys: 53.9 ms / 975 launches inside the gaps).
 
 The host gap exists because every layer is: GPU split -> host lane (cold experts)
--> next GPU split, with the scheduler blocking on the lane. Basalt's engine has
-the same GPU work but ~no host gap: its cold-expert pool workers and the
-device->host `doorbell` decouple the CPU work from the layer chain, so the host
-enqueues ahead and the device waits only on memory.
+-> next GPU split, with the scheduler blocking on the lane. The idea tested here:
+decouple the CPU work from the layer chain with pool workers and a device->host
+doorbell, so the host enqueues ahead and the device waits only on memory.
 
 Bound: removing the host serialization puts the window at GPU + tails
 ~= 13 ms -> 7.2 ms/token -> **~139 tok/s** at the current 1.81 tokens/window.

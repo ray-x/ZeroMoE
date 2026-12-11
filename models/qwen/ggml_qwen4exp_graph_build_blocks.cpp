@@ -470,11 +470,10 @@ ggml_tensor *build_full_attention(FullGraph &g, ggml_context *ctx,
 // one [q|k|v] weight turns three projection matvecs into one (build_gdn's own
 // pattern). The merged block is copied once from the three resident weights and
 // reused by every graph rebuild; each output row keeps its own dot product, so
-// the logits stay bit-identical. ZEROMOE_QKV_FUSED gates it for same-binary A/B.
+// the logits stay bit-identical.
 static ggml_tensor *merged_qkv_weight(FullGraph &g, ggml_context *ctx, int layer,
                                       ggml_tensor *w_q, ggml_tensor *w_k,
                                       ggml_tensor *w_v) {
-  if (std::getenv("ZEROMOE_NO_QKV_FUSED")) return nullptr;
   if (!w_q || !w_k || !w_v || !w_q->data || !w_k->data || !w_v->data) return nullptr;
   if (w_q->type != w_k->type || w_q->type != w_v->type) return nullptr;
   if (w_q->ne[0] != w_k->ne[0] || w_q->ne[0] != w_v->ne[0]) return nullptr;
@@ -525,44 +524,6 @@ static ggml_tensor *merged_qkv_weight(FullGraph &g, ggml_context *ctx, int layer
   return merged;
 }
 
-// Second-device copy of the row range [cut, N) of a weight, for the dual-card
-// row split. The backend buffer is cached for the session; the tensor is bound
-// fresh in each graph context (caching the tensor dangles on rebuild).
-static ggml_tensor *zm_split_weight_hi(FullGraph &g, ggml_tensor *w, int64_t cut) {
-  if (!g.gpu1 || !w || !w->data) return nullptr;
-  const int64_t N = w->ne[1];
-  if (cut <= 0 || cut >= N) return nullptr;
-  struct Cached { ggml_backend_buffer_t buf = nullptr; void * base = nullptr; };
-  static std::mutex mu;
-  static std::map<std::pair<const void *, int64_t>, Cached> cached;
-  ggml_backend_buffer_t buf = nullptr;
-  void * base = nullptr;
-  {
-    std::lock_guard<std::mutex> lk(mu);
-    auto it = cached.find({w->data, cut});
-    if (it != cached.end()) { buf = it->second.buf; base = it->second.base; }
-  }
-  if (!buf) {
-    const size_t bytes = w->nb[1] * (size_t) (N - cut);
-    buf = ggml_backend_alloc_buffer(g.gpu1, bytes);
-    if (!buf) return nullptr;
-    base = ggml_backend_buffer_get_base(buf);
-    const char *src = static_cast<const char *>(w->data) + w->nb[1] * (size_t) cut;
-    if (cudaMemcpyPeer(base, g.gpu1_device, src, g.device, bytes) != cudaSuccess) {
-      cudaGetLastError();
-      ggml_backend_buffer_free(buf);
-      return nullptr;
-    }
-    { std::lock_guard<std::mutex> lk(mu); cached[{w->data, cut}] = Cached{buf, base}; }
-    LOG_INFO("[ROWSPLIT] weight rows [%lld,%lld) on device %d (%.1f MB)\n",
-             (long long) cut, (long long) N, g.gpu1_device, bytes / 1e6);
-  }
-  ggml_tensor *hi = ggml_new_tensor_2d(g.ctx, w->type, w->ne[0], N - cut);
-  if (!hi || ggml_backend_tensor_alloc(buf, hi, base) != GGML_STATUS_SUCCESS) return nullptr;
-  ggml_backend_sched_set_tensor_backend(g.sched, hi, g.gpu1);
-  return hi;
-}
-
 ggml_tensor *build_full_attention_decode(
     FullGraph &g, ggml_context *ctx, ggml_tensor *cur, int layer,
     ggml_tensor *w_q, ggml_tensor *w_k, ggml_tensor *w_v, ggml_tensor *w_qn,
@@ -603,18 +564,10 @@ ggml_tensor *build_full_attention_decode(
   if (qsa_layer(*g.engine, layer) && !qsa_build(g, ctx, cur, layer, g.kv_capacity, &mask, &n_kv_max))
     return nullptr;
   ggml_tensor *w_qkv = merged_qkv_weight(g, ctx, layer, w_q, w_k, w_v);
-  ggml_tensor *w_qkv_hi = nullptr;
-  int64_t qkv_cut = 0;
-  if (w_qkv && std::getenv("ZEROMOE_ROWSPLIT_QKV")) {
-    qkv_cut = w_qkv->ne[1] * 9 / 20;
-    w_qkv_hi = zm_split_weight_hi(g, w_qkv, qkv_cut);
-    if (w_qkv_hi)
-      ggml_backend_sched_set_tensor_backend(g.sched, w_qkv, g.cuda);
-  }
   return qwen4exp_ops::attention_decode(
       attention, ctx, cur, w_q, w_k, w_v, w_qn, w_kn, w_o, k_storage,
       v_storage, g.positions, g.decode_indices, mask, nullptr, diag,
-      g.S, n_kv_max, w_qkv, w_qkv_hi, qkv_cut);
+      g.S, n_kv_max, w_qkv);
 }
 
 bool prepare_ple_embedding(FullGraph &g, std::vector<float> &embedding, int S,

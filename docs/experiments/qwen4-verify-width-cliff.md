@@ -8,13 +8,12 @@ sampled T=0.6 seed 777, DFlash2 `spec_type = "dflash2"`.
 ## Symptom
 
 Verify cost per window grew smoothly up to 4 rows, then jumped by 5.4 ms at
-5 rows. Basalt on the same card shows no such step.
+5 rows, where the cost per extra row should stay roughly constant.
 
 | Rows (S) | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
 |---|---|---|---|---|---|---|---|
 | Zero before (ms) | 12.0 | 13.7-14.3 | 15.5-15.8 | **21.2** | 23.1 | 24.9 | 26.0-27.4 |
 | Zero after (ms) | 12.0 | 13.7-14.3 | 15.6 | **17.3** | 19.4 | 20.6 | 22.1 |
-| Basalt (ms) | 11.7 | 12.9 | 14.5 | 15.4 | 16.1 | 16.7 | 18.7 |
 
 (`verify=` from the `[DFLASH2-RUN] rounds=` line, `spec_draft_n_max = S-1`,
 600-1,200 generated tokens.)
@@ -117,7 +116,6 @@ The DFlash2 drafter (target layers 19/23/27/31/35) must read the HC-mixed
 layer input (`attn_in`), not llama.cpp's `hc_stream_mean` of the residual
 streams. Greedy K=2 on identical target text: 2.02 -> 2.28 tokens/round,
 117.3 -> 133.8 tok/s; sampled 3x1,200: K=2 113.3 -> 121.0, K=3 106.4 -> 127.2.
-It was found by comparing per-slot acceptance and drafter confidence against
-Basalt's `draft.log`: our confidences were calibrated but systematically lower
-(slot-1 mean 0.68 vs 0.79), pointing at the drafter's input rather than at the
-verify side.
+It was found from per-slot acceptance and drafter confidence: the confidences
+were calibrated but systematically low (slot-1 mean 0.68), pointing at the
+drafter's input rather than at the verify side.

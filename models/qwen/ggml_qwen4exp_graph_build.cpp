@@ -403,70 +403,6 @@ bool prefill_batch_fits(const FullGraph &g) {
   return true;
 }
 
-// Dual-card row split of the LM head. Each output row keeps its own weight row
-// and its own dot product (the two matvecs are independent row ranges, merged by
-// a concat), so the logits are bit-identical to the single-card projection.
-// ZEROMOE_ROWSPLIT_HEAD gates it; needs the second backend bound.
-static ggml_tensor *zm_split_head_projection(FullGraph &g, ggml_tensor *w, ggml_tensor *x) {
-  if (!std::getenv("ZEROMOE_ROWSPLIT_HEAD") || !g.gpu1 || !w || !x || !w->data) return nullptr;
-  const int64_t N = w->ne[1];
-  if (N < 16384) return nullptr;
-  const int64_t cut = N * 9 / 20;             // ~45% on device 0 (5060 Ti)
-  if (cut <= 0 || cut >= N) return nullptr;
-
-  // One-time peer copy of rows [cut, N) into a buffer on the second device.
-  // The BUFFER is cached (session lifetime); the ggml tensor is rebuilt in this
-  // graph's context every time - caching the tensor itself left a dangling
-  // descriptor on the next rebuild (w1=[0,0] -> ggml_can_mul_mat assert).
-  struct Cached { ggml_backend_buffer_t buf; void * base; };
-  static std::mutex mu;
-  static std::map<const void *, Cached> cached;
-  ggml_backend_buffer_t buf = nullptr;
-  void * base = nullptr;
-  {
-    std::lock_guard<std::mutex> lk(mu);
-    auto it = cached.find(w->data);
-    if (it != cached.end()) { buf = it->second.buf; base = it->second.base; }
-  }
-  if (!buf) {
-    const size_t row_bytes = w->nb[1];
-    const size_t bytes = row_bytes * (size_t) (N - cut);
-    buf = ggml_backend_alloc_buffer(g.gpu1, bytes);
-    if (!buf) {
-      LOG_WARN("[ROWSPLIT] second-device buffer allocation failed (%.1f MB)\n", bytes / 1e6);
-      return nullptr;
-    }
-    base = ggml_backend_buffer_get_base(buf);
-    const char *src = static_cast<const char *>(w->data) + row_bytes * (size_t) cut;
-    if (cudaMemcpyPeer(base, g.gpu1_device, src, g.device, bytes) != cudaSuccess) {
-      cudaGetLastError();
-      LOG_WARN("[ROWSPLIT] peer copy failed, staying single-card\n");
-      ggml_backend_buffer_free(buf);
-      return nullptr;
-    }
-    { std::lock_guard<std::mutex> lk(mu); cached[w->data] = Cached{buf, base}; }
-    LOG_INFO("[ROWSPLIT] head rows [%lld,%lld) on device %d (%.1f MB)\n",
-             (long long) cut, (long long) N, g.gpu1_device, bytes / 1e6);
-  }
-  ggml_tensor *w1 = ggml_new_tensor_2d(g.ctx, w->type, w->ne[0], N - cut);
-  if (!w1 || ggml_backend_tensor_alloc(buf, w1, base) != GGML_STATUS_SUCCESS) {
-    LOG_WARN("[ROWSPLIT] second-device tensor bind failed\n");
-    return nullptr;
-  }
-  ggml_set_name(w1, "qwen_lm_head_rows_gpu1");
-
-  ggml_tensor *w0 = ggml_view_2d(g.ctx, w, w->ne[0], cut, w->nb[1], 0);
-  ggml_tensor *y0 = ggml_mul_mat(g.ctx, w0, x);
-  ggml_tensor *y1 = ggml_mul_mat(g.ctx, w1, x);
-  ggml_tensor *cat = ggml_concat(g.ctx, y0, y1, 0);
-  if (!w0 || !y0 || !y1 || !cat) return nullptr;
-  ggml_backend_sched_set_tensor_backend(g.sched, w1, g.gpu1);
-  ggml_backend_sched_set_tensor_backend(g.sched, y1, g.gpu1);
-  ggml_backend_sched_set_tensor_backend(g.sched, cat, g.cuda);
-  ggml_set_name(cat, "qwen_logits_rowsplit");
-  return cat;
-}
-
 // Optional MTP target-head subset (mtp_target_head_subset). The decode window
 // reads only the device top-k support of its logits and rebuilds the floored
 // full-vocabulary row from it (see qwen4exp_full_graph_window_run), so scoring
@@ -1020,7 +956,7 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
   // layer input (attn_in). llama.cpp's qwen4exp graph publishes
   // hc_stream_mean(res_hc) instead; on the conv fixture (RTX 5060 Ti, greedy
   // K=2, identical target text) attn_in lifts tokens/round 2.02 -> 2.28 and
-  // tok/s 117.3 -> 133.8, matching Basalt's tokens/round (2026-12-11).
+  // tok/s 117.3 -> 133.8 (2026-12-11).
   // spec_type = "dflash2" sets engine->dflash2_tap_layers from the draft; the
   // env list stays for the acceptance probe.
   static const std::vector<int> env_tap_layers = [] {
@@ -1303,10 +1239,7 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
           build_shared(g, g.ctx,
                        early != g.early_ready.end() ? early->second->gpu_input : ffn_in,
                        l, sge, sup, sdo, sg);
-      // ZEROMOE_SHARED_AFTER_MOE: leave the shared expert to the final add, so
-      // it lands after the routed MUL_MAT_ID in the graph and ggml-cuda's
-      // shared-expert fusion (gate+up folded into the routed launch) can match.
-      if (early != g.early_ready.end() && !std::getenv("ZEROMOE_SHARED_AFTER_MOE"))
+      if (early != g.early_ready.end())
         ggml_build_forward_expand(g.graph, shared);
       moe = ggml_add(g.ctx, moe, shared);
     }
@@ -1315,10 +1248,6 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
       // The private GPU leaf is filled by the CPU hook. Preserve the explicit
       // fork -> hot/shared -> CPU -> merge order; its upload joins this stream.
       ggml_build_forward_expand(g.graph, early_output->second->cpu_marker);
-      // The consumer-side handshake joins the split after the lane marker, so
-      // the spin cannot run ahead of the lane it waits for.
-      if (early_output->second->lane_wait_node)
-        ggml_build_forward_expand(g.graph, early_output->second->lane_wait_node);
     }
     res = hc_combine(g, g.ctx, res, moe, inject);
     if (!build_decode_timing_marker(g, res, "qwen_layer_out", 103 + 4 * l))
@@ -1431,8 +1360,7 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
                    : nullptr;
     if (!g.logits) {
       g.head_subset_ids.clear();
-      g.logits = zm_split_head_projection(g, out_weight, lm_in);
-      if (!g.logits) g.logits = ggml_mul_mat(g.ctx, out_weight, lm_in);
+      g.logits = ggml_mul_mat(g.ctx, out_weight, lm_in);
     }
     ggml_set_output(g.logits);
     ggml_build_forward_expand(g.graph, g.logits);
@@ -1499,8 +1427,7 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
                      : nullptr;
       if (!g.logits) {
         g.head_subset_ids.clear();
-        g.logits = zm_split_head_projection(g, out_weight, lm_in);
-        if (!g.logits) g.logits = ggml_mul_mat(g.ctx, out_weight, lm_in);
+        g.logits = ggml_mul_mat(g.ctx, out_weight, lm_in);
       }
       ggml_set_output(g.logits);
       ggml_build_forward_expand(g.graph, g.logits);

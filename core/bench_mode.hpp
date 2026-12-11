@@ -54,7 +54,7 @@ struct Plan {
   int long_ngen = 0;
   int long_reps = 2;
   // --bench-stop-eos: end a request at the model's end-of-turn token, as a chat
-  // request does (and basalt-bench's conv test); a request may then generate
+  // request does; a request may then generate
   // fewer than ngen tokens. Default: full-length generation (--ignore-eos).
   bool stop_eos = false;
   std::vector<int> random_pp, random_tg;

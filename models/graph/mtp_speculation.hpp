@@ -372,9 +372,7 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
     // charged three times per window. When the sampler reports its candidate
     // support, checking exactly those ids is equivalent for every use below
     // (the draw, the residual and the support-only math touch nothing else).
-    // ZEROMOE_FULL_PROB_SCAN=1 restores the exhaustive check on the same binary.
-    const bool support_only = support_out && !support_out->empty() &&
-                              std::getenv("ZEROMOE_FULL_PROB_SCAN") == nullptr;
+    const bool support_only = support_out && !support_out->empty();
     if (support_only) {
       for (int id : *support_out) {
         const float p = probs[size_t(id)];
@@ -570,49 +568,10 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
         }
         probe_runner2 = b2;
       }
-      // Distribution calibration: sampling at temperature T with logits*f is
-      // sampling at T/f, so f < 1 flattens the draft proposal distribution.
-      // Acceptance is sum_d min(p_d, q_d), maximised at q == p, so a draft that
-      // is over-confident relative to the target gains from f < 1.
-      // ZEROMOE_MTP_DRAFT_LOGIT_SCALE=<f>.
-      static const float draft_logit_scale = [] {
-        const char *v = std::getenv("ZEROMOE_MTP_DRAFT_LOGIT_SCALE");
-        return (v && v[0]) ? std::strtof(v, nullptr) : 1.0f;
-      }();
-      if (!greedy_mode && draft_logit_scale != 1.0f)
-        for (float &lv : scratch_l) lv *= draft_logit_scale;
       std::vector<float> *q_probs = greedy_mode ? nullptr : &q[size_t(j - 1)];
       if (q_probs) detail::g_input_support = draft.last_support(0);
       bool selected = false;
-      // Diagnostic/lever: draft greedily while the target still samples. The
-      // proposal distribution becomes q = delta(argmax), which keeps the
-      // speculative sampler exact (accept with p/q, residual on reject) and
-      // changes only which token is proposed. ZEROMOE_MTP_DRAFT_GREEDY=1.
-      static const bool draft_greedy =
-          std::getenv("ZEROMOE_MTP_DRAFT_GREEDY") != nullptr;
-      if (!greedy_mode && draft_greedy && q_probs) {
-        const auto *sup = draft.last_support(0);
-        int best = -1;
-        float bv = -std::numeric_limits<float>::infinity();
-        const auto consider = [&](int v) {
-          if (v < 0 || size_t(v) >= V) return;
-          if (scratch_l[size_t(v)] > bv) { bv = scratch_l[size_t(v)]; best = v; }
-        };
-        if (sup && !sup->empty()) {
-          for (int v : *sup) consider(v);
-        } else {
-          for (size_t v = 0; v < V; ++v) consider(int(v));
-        }
-        if (best >= 0) {
-          d = best;
-          q_probs->assign(V, 0.0f);
-          (*q_probs)[size_t(best)] = 1.0f;
-          q_support[size_t(j - 1)].assign(1, best);
-          selected = true;
-        }
-      }
-      if (!selected)
-        selected = select_token(scratch_l, context, d, q_probs,
+      selected = select_token(scratch_l, context, d, q_probs,
                                 q_probs ? &q_support[size_t(j - 1)] : nullptr);
       detail::g_input_support = nullptr;
       if (!selected) return false;
@@ -900,13 +859,10 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
     // is `hidden_prev`, not wides[0]; only the 1.. rows map onto wides rows
     // first_row-1 .. accepted. Batching the 0 form read wides[-1].
     // Sampled mode batches too (the q draw moves to the same RNG position, so
-    // the sampled stream is identical). ZEROMOE_NO_BATCH_PREFETCH keeps the old
-    // one-row path on the same binary for A/B.
-    const bool batch_prefetch =
-        greedy_mode || std::getenv("ZEROMOE_NO_BATCH_PREFETCH") == nullptr;
+    // the sampled stream is identical).
     // Any rebuild whose rows fit the draft graph batches in one submission:
     // 2 rows at depth 1, up to 3 at depth 2 (two catch-ups + the proposal).
-    if (batch_prefetch && first_row >= 1 && rows >= 2 &&
+    if (first_row >= 1 && rows >= 2 &&
         rows <= draft.max_rows()) {
       // Row 0 advances the draft's K/V past the last accepted token; row 1 is
       // the next cycle's first proposal (the correction token is already

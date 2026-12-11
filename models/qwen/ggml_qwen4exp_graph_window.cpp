@@ -118,11 +118,10 @@ bool qwen4exp_full_graph_window_run(StreamingEngine &engine, int S, int pos_base
   if (!qwen4exp_stage_layer13_before_graph(g, pos_base))
     return false;
   if (zeromoe_sched_timing_window) zeromoe_sched_timing_window();
-  const unsigned int lane_epoch = EarlyReadyLane::advance_epoch();
   for (auto &entry : g.early_ready) {
     entry.second->expected_pos = pos_base;
     entry.second->residency_ready = false;
-    entry.second->reset_for_call(lane_epoch);
+    entry.second->completed = false;
   }
   const auto start = std::chrono::steady_clock::now();
   {
@@ -134,9 +133,6 @@ bool qwen4exp_full_graph_window_run(StreamingEngine &engine, int S, int pos_base
     ZE_NVTX("win.sync");
     ggml_backend_sched_synchronize(g.sched);
   }
-  // Async lanes: the device handshake can complete before the worker's tail, so
-  // join the workers before anything reads their counters.
-  for (auto &entry : g.early_ready) entry.second->wait_idle();
   const int vocab = engine.model_file.architecture_config.vocab;
   {
     ZE_NVTX("win.readback");
@@ -565,11 +561,7 @@ bool qwen4exp_full_graph_window_commit(StreamingEngine &engine, int m) {
     // The copies above are enqueued on the graph's own CUDA stream, so the next
     // window submission is already ordered after them; only a host reader would
     // need the barrier, and none exists between commit and the next submit.
-    // Measured +0.9% with an identical token stream. ZEROMOE_COMMIT_SYNC=1
-    // restores the old blocking behaviour.
-    static const bool commit_sync = std::getenv("ZEROMOE_COMMIT_SYNC") != nullptr;
-    if (commit_sync && cudaStreamSynchronize(stream) != cudaSuccess)
-      return false;
+    // Measured +0.9% with an identical token stream.
   }
   g.decode_last_pos = g.window_pos + m - 1;
   g.decode_host_state_dirty = prefill_state_handoff_enabled();

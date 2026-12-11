@@ -11,12 +11,6 @@
 
 #include <cstdlib>
 
-// Async cold-expert lane handshake (kernels/math/zm_lane_flag.cu): spins on the
-// lane's device flag, then copies the lane output. Used as a
-// zeromoe::graph::CudaDeviceOpContext::enqueue inside a CUDA graph split.
-extern "C" bool zeromoe_zm_lane_wait_enqueue(const struct ggml_tensor * node,
-                                             void * stream, void * user);
-
 #if defined(ZEROMOE_USE_GGML_CUDA)
 
 using namespace qwen4exp_graph;
@@ -750,12 +744,9 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
     return nullptr;
   if (route_weights_out)
     *route_weights_out = weights;
-  const bool probe_dump =
-      zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_DUMP") &&
-      qwen_probe_dump_enabled_for_layer(layer);
-  const bool routes_dump =
-      zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_ROUTES_DIR");
-  if (!g.decode_mode && g.S > 1 && (probe_dump || routes_dump)) {
+  if (!g.decode_mode && g.S > 1 &&
+      (zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_DUMP") ||
+       zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_ROUTES_DIR"))) {
     ggml_tensor *probe_ids = ggml_cont(ctx, ids);
     ggml_tensor *probe_weights = ggml_cont(ctx, weights);
     if (probe_ids && probe_weights) {
@@ -963,20 +954,6 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
         GGML_ASSERT(!g.layer_timing_enabled && g.early_ready.count(layer) == 0);
         early = std::make_unique<EarlyReadyLane>();
         early->trace_layer = layer;
-        // Only with the async lane opt-in: without it the graph must stay
-        // bit-identical to the pre-handshake path (no extra node).
-        if (std::getenv("ZEROMOE_ASYNC_LANE")) {
-          if (cudaMalloc(&early->lane_flag_dev, sizeof(int)) == cudaSuccess) {
-            cudaMemset(early->lane_flag_dev, 0, sizeof(int));
-          } else {
-            cudaGetLastError();
-            early->lane_flag_dev = nullptr;
-          }
-          if (cudaMalloc(&early->lane_dbg_dev, 3 * sizeof(unsigned int)) != cudaSuccess) {
-            cudaGetLastError();
-            early->lane_dbg_dev = nullptr;
-          }
-        }
         EarlyReadyLane::CpuColdGraphBuilder cold_builder =
             [layer, cpu_threads = g.cpu_threads, topk = c.topk,
              tokens = g.S, allow_fused = g.stage_route_ids == nullptr](
@@ -1179,32 +1156,6 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
                         ("qwen_early_ready_output_l" + std::to_string(layer)).c_str());
           ggml_backend_sched_set_tensor_backend(g.sched, early->gpu_output, g.cuda);
           cold_weighted = early->gpu_output;
-          if (early->lane_flag_dev && std::getenv("ZEROMOE_ASYNC_LANE")) {
-            // Consumer-side handshake: spin until the lane's output copy has
-            // landed (LaneFlag, zm_lane_flag.cu), then copy it into the tensor
-            // the FFN reads. No host round trip on the layer chain.
-            // Alias: the wait node's output view lands on the lane's output
-            // buffer, so the handshake costs a semaphore, not a D2D copy.
-            // (Same pattern as the lane's input leaf above.)
-            auto *laned = ggml_dup_tensor(ctx, early->gpu_output);
-            laned->buffer = early->gpu_output->buffer;
-            laned->data = early->gpu_output->data;
-            ggml_tensor *wait = ggml_cpy(ctx, early->gpu_output, laned);
-            early->lane_wait_op.enqueue = zeromoe_zm_lane_wait_enqueue;
-            early->lane_flag.flag = early->lane_flag_dev;
-            early->lane_flag.epoch = zeromoe_zm_lane_epoch_dev
-                ? static_cast<unsigned int *>(zeromoe_zm_lane_epoch_dev()) : nullptr;
-            early->lane_flag.dbg = early->lane_dbg_dev;
-            early->lane_wait_op.user = &early->lane_flag;
-            wait->extra = &early->lane_wait_op;
-            ggml_set_name(wait, ("qwen_lane_wait_l" + std::to_string(layer)).c_str());
-            ggml_backend_sched_set_tensor_backend(g.sched, laned, g.cuda);
-            ggml_backend_sched_set_tensor_backend(g.sched, wait, g.cuda);
-            // Expanded by the block builder right after the lane's CPU marker
-            // (expanding it here would place the spin before the lane).
-            early->lane_wait_node = wait;
-            cold_weighted = wait;
-          }
         }
         g.early_ready.emplace(layer, std::move(early));
         LOG_INFO("[OPTION-B-EARLY-READY] layer=%d private CPU graph enabled\n", layer);

@@ -1564,13 +1564,6 @@ const bool token_loop_diag_enabled =
             // the rest of the 248K vocabulary.
             const zeromoe::graph::SpecSupport mtp_support =
                 [](std::vector<int> &out) {
-                    // ZEROMOE_DENSE_SAMPLING forces the dense 248K passes, so
-                    // one binary can A/B the sparse path bit-for-bit.
-                    if (const char *dense = std::getenv("ZEROMOE_DENSE_SAMPLING");
-                        dense && dense[0]) {
-                        out.clear();
-                        return false;
-                    }
                     out = Sampler::last_support;
                     return !out.empty();
                 };

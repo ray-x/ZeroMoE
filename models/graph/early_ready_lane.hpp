@@ -21,29 +21,10 @@
 #include "graph_settings_global.hpp"
 #include "logger.hpp"
 #include "ggml.h"
-#include "cuda_device_op.hpp"
-
-#include <atomic>
-#include <condition_variable>
-#include <deque>
-#include <mutex>
-#include <thread>
-
-extern "C" bool zeromoe_zm_lane_set(void * flag, void * stream, unsigned int epoch) __attribute__((weak));
-extern "C" bool zeromoe_zm_lane_notify(void * dev_flag, void * stream) __attribute__((weak));
 extern "C" bool zeromoe_zm_lane_export(const float * x, float * x_dev, float * x_host, int n_x,
                                        const int * ids, int * ids_host, const float * w, float * w_host,
                                        int n_rows, const int * pos, int * pos_host,
                                        void * ready_dev, const void * epoch_dev, void * stream) __attribute__((weak));
-extern "C" void * zeromoe_zm_lane_epoch_dev() __attribute__((weak));
-
-// Device handshake context shared with kernels/math/zm_lane_flag.cu (identical
-// layout: two device pointers).
-struct LaneFlagCtx {
-  unsigned int * flag = nullptr;
-  unsigned int * epoch = nullptr;
-  unsigned int * dbg = nullptr;   // [spins, value seen, epoch waited for]
-};
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cuda.h"
@@ -97,15 +78,6 @@ inline void log_moe_route_trace_record(int layer, const int32_t *ids, int count)
 }
 
 struct EarlyReadyLane {
-  // The lane's CPU backend is the shared scheduler backend (g.cpu). Forty async
-  // workers computing on it at once contend with the host's split submission,
-  // so the cold compute is serialized explicitly (the sync path is sequential
-  // already; there the lock is uncontended).
-  static std::mutex &cpu_compute_mutex() {
-    static std::mutex m;
-    return m;
-  }
-
   using CpuColdGraphBuilder = std::function<ggml_tensor *(
       ggml_context *, ggml_tensor *, ggml_tensor *, ggml_tensor *,
       ggml_tensor *, ggml_tensor *, const moe_routed::ExpertWeights &,
@@ -171,32 +143,12 @@ struct EarlyReadyLane {
   int32_t *ids_dev_view = nullptr, *position_dev_view = nullptr;
   // Per output row (slot): whether the device copy / the host output may hold nonzero bits.
   std::vector<uint8_t> gpu_row_nonzero, host_row_nonzero;
-  // Async cold-expert lane: a device flag the lane sets once its output copy
-  // has landed; the consumer split spins on it (kernels/math/zm_lane_flag.cu)
-  // instead of the host synchronizing between layers.
-  unsigned int *lane_flag_dev = nullptr;
-  unsigned int *lane_dbg_dev = nullptr;
-  LaneFlagCtx lane_flag;
-  zeromoe::graph::CudaDeviceOpContext lane_wait_op;
-  unsigned int expected_epoch = 0;
-  // Expanded after the lane's CPU marker, so the spin joins the consumer split
-  // (the lane must have run before the GPU can pass it).
-  ggml_tensor *lane_wait_node = nullptr;
-  bool async_enabled = false, worker_started = false;
-  std::thread worker;
-  std::mutex async_m;
-  std::condition_variable async_cv, async_cv_done;
-  bool pending = false, in_flight = false, async_stop = false;
   // Optional adapter-owned fused CPU operator and its scratch lifetime.
   std::shared_ptr<void> cpu_cold_graph_owner;
   // Launch-ahead gate (docs/design/qwen-launch-hiding.md): a 32-bit counter in mapped pinned memory. gate_next() makes the producer
   // stream wait for counter >= token before the following GPU split's graph runs; run() releases it with a stream-ordered write
   // after the cold result copy, so that split can be launched before the lane runs.
   uint32_t *gate_host = nullptr;
-  // GPU -> host input-ready flag in pinned mapped memory: the producer's copy
-  // chain ends with a write-value here; the lane worker spins on it.
-  unsigned int *ready_host = nullptr;
-  unsigned int *ready_dev = nullptr;
   unsigned long long gate_dev = 0;
   uint32_t gate_token = 0, gate_pending = 0;
   bool gate_failed = false;
@@ -244,138 +196,7 @@ struct EarlyReadyLane {
   uint64_t staged_routes_used = 0, staged_offered = 0;
   int64_t staged_wait_us = 0;
 
-  // Window barrier: the GPU only forces the handshake flag, not the worker's
-  // return, so wait for the worker to go idle before anyone reads lane stats.
-  void wait_idle() {
-    if (!async_enabled) return;
-    {
-      std::unique_lock<std::mutex> lk(async_m);
-      async_cv_done.wait(lk, [this] { return !in_flight || async_stop; });
-    }
-    if (std::getenv("ZEROMOE_LANE_PROBE") && lane_flag_dev) {
-      unsigned int v = 0;
-      if (cudaMemcpy(&v, lane_flag_dev, sizeof(v), cudaMemcpyDeviceToHost) == cudaSuccess &&
-          v != expected_epoch)
-        std::fprintf(stderr, "[LANE-POISON] layer=%d flag=%u expected=%u\n",
-                     trace_layer, v, expected_epoch);
-    }
-    if (std::getenv("ZEROMOE_LANE_PROBE") && lane_dbg_dev) {
-      unsigned int d[3] = {0, 0, 0};
-      if (cudaMemcpy(d, lane_dbg_dev, sizeof(d), cudaMemcpyDeviceToHost) == cudaSuccess)
-        std::fprintf(stderr, "[LANE-SPIN] layer=%d spins=%u seen=%u want=%u\n",
-                     trace_layer, d[0], d[1], d[2]);
-    }
-  }
-
-  // Window preamble: the next call may start before the previous window's
-  // worker finished its bookkeeping (the GPU only forces the flag, not the
-  // worker's return), so wait for the worker to go idle before clearing the
-  // per-call state. No-op cost: the worker is idle by the next window.
-  void reset_for_call(unsigned int epoch) {
-    if (async_enabled) {
-      std::unique_lock<std::mutex> lk(async_m);
-      async_cv_done.wait(lk, [this] { return !in_flight || async_stop; });
-    }
-    expected_epoch = epoch;
-    // Clear the input doorbell the producer will set for this window (plain
-    // host store into pinned mapped memory; the previous window is synced).
-    if (async_enabled && ready_host) *ready_host = 0;
-    completed = false;
-  }
-
-  // One epoch per window, published to the device once; every lane and every
-  // wait node of that window refers to it. Called after the previous window's
-  // synchronize, so the blocking copy is ordered and cheap.
-  static unsigned int advance_epoch() {
-    static unsigned int seq = 0;
-    const unsigned int next = ++seq;
-    // The device epoch is only read by the async lane's wait node. Without it
-    // (the default path) publishing it is a blocking 4-byte H2D copy per
-    // window, so skip it. ZEROMOE_EPOCH_EVERY_WINDOW=1 keeps the old behaviour
-    // on the same binary for A/B.
-    const bool needed = std::getenv("ZEROMOE_ASYNC_LANE") != nullptr ||
-                        std::getenv("ZEROMOE_EPOCH_EVERY_WINDOW") != nullptr;
-    if (needed) {
-      if (auto *dev = zeromoe_zm_lane_epoch_dev ? zeromoe_zm_lane_epoch_dev() : nullptr)
-        cudaMemcpy(dev, &next, sizeof(next), cudaMemcpyHostToDevice);
-    }
-    return next;
-  }
-
-  // Async lane executor. Lanes are strictly sequential (layer L+1's input is
-  // produced after layer L's merge), so ONE spinning executor thread runs them
-  // in dispatch order: the host never blocks, the GPU's wait node is released
-  // with spin latency (~50 us), and 40 spin-waiting workers cannot starve the
-  // host (measured: per-lane workers with spin waits cost 150 ms/window; with
-  // blocking waits 26 ms; the original synchronous lane is 12.5 ms).
-  // Pipeline depth: the host may run at most two lanes ahead of the executor.
-  // Unbounded run-ahead makes every lane wait milliseconds for its input, which
-  // then costs a CUDA-event wake (~0.36 ms/layer); depth 2 keeps the wait inside
-  // the mapped-doorbell spin while still overlapping the host's submission with
-  // the GPU's layer.
-  static std::mutex &depth_mutex() { static std::mutex m; return m; }
-  static std::condition_variable &depth_cv() { static std::condition_variable c; return c; }
-  static int &depth_count() { static int n = 0; return n; }
-
-  void dispatch() {
-    if (!async_enabled) return;
-    {
-      std::unique_lock<std::mutex> lk(depth_mutex());
-      depth_cv().wait(lk, [] { return depth_count() < 2; });
-      ++depth_count();
-    }
-    if (!worker_started) {
-      worker_started = true;
-      worker = std::thread([this] { worker_loop(); });
-    }
-    std::unique_lock<std::mutex> lk(async_m);
-    async_cv_done.wait(lk, [this] { return !in_flight || async_stop; });
-    if (async_stop) return;
-    pending = true;
-    in_flight = true;
-    completed = false;
-    ++early_calls;
-    lk.unlock();
-    async_cv.notify_one();
-  }
-
-  void worker_loop() {
-    if (device >= 0) cudaSetDevice(device);
-    for (;;) {
-      {
-        std::unique_lock<std::mutex> lk(async_m);
-        async_cv.wait(lk, [this] { return pending || async_stop; });
-        if (async_stop) return;
-        pending = false;
-      }
-      run();
-      {
-        std::lock_guard<std::mutex> lk(async_m);
-        in_flight = false;
-      }
-      async_cv_done.notify_all();
-      {
-        std::lock_guard<std::mutex> lk(depth_mutex());
-        --depth_count();
-      }
-      depth_cv().notify_one();
-    }
-  }
-
-  void stop_worker() {
-    if (!worker_started) return;
-    {
-      std::lock_guard<std::mutex> lk(async_m);
-      async_stop = true;
-    }
-    async_cv.notify_all();
-    async_cv_done.notify_all();
-    if (worker.joinable()) worker.join();
-    worker_started = false;
-  }
-
   ~EarlyReadyLane() {
-    stop_worker();
     if (device >= 0) cudaSetDevice(device);
     if (output_device_buffer) ggml_backend_buffer_free(output_device_buffer);
     if (tables_device_buffer) ggml_backend_buffer_free(tables_device_buffer);
@@ -501,20 +322,6 @@ struct EarlyReadyLane {
     // Accepted production profile (early-ready + immutable resident route tables +
     // asynchronous cold-output upload): on unless explicitly disabled with =0.
     async_output_copy = zeromoe::graphsettings::active_settings().tun.early_ready_async_output.value != 0;
-    // Async cold-expert lane (ZEROMOE_ASYNC_LANE): the scheduler returns from
-    // the CPU split immediately; its consumer split waits on lane_flag_dev.
-    // ZEROMOE_ASYNC_LANE=1 dispatches to the worker; any other value keeps the
-    // lane synchronous but still installs the wait node, so the two can be
-    // A/B'd on the same binary.
-    const char *lane_mode = std::getenv("ZEROMOE_ASYNC_LANE");
-    lane_flag.flag = lane_flag_dev;
-    lane_flag.epoch = zeromoe_zm_lane_epoch_dev ? static_cast<unsigned int *>(zeromoe_zm_lane_epoch_dev()) : nullptr;
-    lane_flag.dbg = lane_dbg_dev;
-    async_enabled = async_output_copy && lane_flag_dev != nullptr && lane_flag.epoch && lane_mode &&
-                    std::strcmp(lane_mode, "1") == 0;
-    if (lane_mode)
-      LOG_INFO("[EARLY-BRIDGE] lane mode=%s async_enabled=%d flag=%p async_copy=%d layer=%d\n",
-               lane_mode, int(async_enabled), lane_flag_dev, int(async_output_copy), trace_layer);
     resident_tables = zeromoe::graphsettings::active_settings().tun.early_ready_resident_tables.value != 0;
     cold_mask.resize(n_experts);
     for (int e = 0; e < n_experts; ++e)
@@ -549,23 +356,8 @@ struct EarlyReadyLane {
     // layer (48 times per decode token), and the blocking flag makes the host
     // sleep-then-wake instead of spinning, which showed up as per-layer device
     // idle (0.23 ms/layer measured with the 100+4*l markers).
-    // Async lanes: many workers wait on their input events at once; a spinning
-    // wait occupies every core and starves the host (150 ms/window measured),
-    // so async parks them instead (26 ms/window). Blocking costs wake latency,
-    // which is the remaining cost; the sync path keeps its spin wait.
-    const unsigned ready_flags = async_enabled
-        ? (cudaEventBlockingSync | cudaEventDisableTiming)
-        : cudaEventDisableTiming;
-    if (cudaHostAlloc(&ready_host, sizeof(unsigned int), cudaHostAllocMapped) == cudaSuccess) {
-      if (cudaHostGetDevicePointer(&ready_dev, ready_host, 0) != cudaSuccess)
-        ready_dev = nullptr;
-      *ready_host = 1;
-    } else {
-      cudaGetLastError();
-      ready_host = nullptr;
-    }
     if (pinned.allocate(pin_bytes, device) != cudaSuccess ||
-        ready.create(ready_flags, device) != cudaSuccess)
+        ready.create(cudaEventDisableTiming, device) != cudaSuccess)
       {
         LOG_ERROR("[EARLY-READY-PREPARE] layer=%d failed pinned buffers; "
                   "fused_builder=%d\n", trace_layer,
@@ -890,9 +682,6 @@ struct EarlyReadyLane {
         checked(cudaMemcpyAsync(position, node->src[4]->data, sizeof(int32_t),
                                 cudaMemcpyDeviceToHost, stream), "position readback");
     }
-    // Only the async lane polls this doorbell; the sync lane waits on `ready` below.
-    if (async_enabled && ready_dev && zeromoe_zm_lane_notify)
-      zeromoe_zm_lane_notify(ready_dev, stream);
     cudaStreamCaptureStatus capture;
     checked(cudaStreamIsCapturing(stream, &capture), "capture query");
     // External records survive capture as host-visible graph event nodes.
@@ -1005,30 +794,13 @@ struct EarlyReadyLane {
           gap_samples.push_back(gap);
       }
     }
-    cudaError_t status = cudaSuccess;
+    cudaError_t status;
     {
       ZE_NVTX("lane.wait_ready");
-      // Spin briefly on the mapped input doorbell (plain host load, ~us wake),
-      // then park on the event if the producer is still behind.
-      if (async_enabled && ready_host) {
-        int spins = 0;
-        while (*reinterpret_cast<volatile unsigned int *>(ready_host) == 0 &&
-               spins++ < 2000000) {
-          std::atomic_signal_fence(std::memory_order_seq_cst);
-        }
-        if (*reinterpret_cast<volatile unsigned int *>(ready_host) == 0) {
-          status = cudaEventSynchronize(ready);
-          if (status == cudaSuccess) *ready_host = 1;
-        }
-      } else {
-        status = cudaEventSynchronize(ready);
-      }
+      status = cudaEventSynchronize(ready);
     }
     if (status != cudaSuccess)
       GGML_ABORT("early-ready input event: %s", cudaGetErrorString(status));
-    if (std::getenv("ZEROMOE_LANE_STAGE") && trace_layer < 2)
-      LOG_INFO("[LANE-STAGE] layer=%d ready_at=+%lldus\n", trace_layer,
-               (long long) (ggml_time_us() - start));
     GGML_ASSERT(expected_pos < 0 || *position == expected_pos);
     log_moe_route_trace_record(trace_layer, ids, k);
     if (stage_source)
@@ -1211,9 +983,6 @@ struct EarlyReadyLane {
       }
     }
     const int64_t copied = ggml_time_us();
-    if (std::getenv("ZEROMOE_LANE_STAGE") && trace_layer < 2)
-      LOG_INFO("[LANE-STAGE] layer=%d staged_at=+%lldus\n", trace_layer,
-               (long long) (copied - start));
     all_hot_visits += cold_count == 0;
     bool all_hot_skipped = false;
     if (skip_all_hot && cold_count == 0) {
@@ -1241,8 +1010,7 @@ struct EarlyReadyLane {
       for (int j = 0; j < n_owned; ++j)
         if (is_pending(owned[j])) { cpu_remap[owned[j]] = -1; cpu_mask[owned[j]] = 0.0f; }
       const int64_t g1 = ggml_time_us();
-      { std::lock_guard<std::mutex> lk(cpu_compute_mutex());
-        GGML_ASSERT(ggml_backend_graph_compute(cpu, graph) == GGML_STATUS_SUCCESS); }
+      GGML_ASSERT(ggml_backend_graph_compute(cpu, graph) == GGML_STATUS_SUCCESS);
       p1_us += ggml_time_us() - g1;
       cpu_graph_us += ggml_time_us() - g1;
       phase1_output.assign(static_cast<float *>(output->data),
@@ -1262,8 +1030,7 @@ struct EarlyReadyLane {
         }
       }
       const int64_t g2 = ggml_time_us();
-      { std::lock_guard<std::mutex> lk(cpu_compute_mutex());
-        GGML_ASSERT(ggml_backend_graph_compute(cpu, graph) == GGML_STATUS_SUCCESS); }
+      GGML_ASSERT(ggml_backend_graph_compute(cpu, graph) == GGML_STATUS_SUCCESS);
       p2_us += ggml_time_us() - g2;
       cpu_graph_us += ggml_time_us() - g2;
       float *out = static_cast<float *>(output->data);
@@ -1275,8 +1042,7 @@ struct EarlyReadyLane {
       ++split_runs;
     } else {
       const int64_t g0 = ggml_time_us();
-      { std::lock_guard<std::mutex> lk(cpu_compute_mutex());
-        GGML_ASSERT(ggml_backend_graph_compute(cpu, graph) == GGML_STATUS_SUCCESS); }
+      GGML_ASSERT(ggml_backend_graph_compute(cpu, graph) == GGML_STATUS_SUCCESS);
       plain_us += ggml_time_us() - g0;
       cpu_graph_us += ggml_time_us() - g0;
     }
@@ -1332,9 +1098,6 @@ struct EarlyReadyLane {
         }
     }
     const int64_t done = ggml_time_us();
-    if (std::getenv("ZEROMOE_LANE_STAGE") && trace_layer < 2)
-      LOG_INFO("[LANE-STAGE] layer=%d computed_at=+%lldus\n", trace_layer,
-               (long long) (done - start));
     // One pass over the output: every value must be finite, and a row whose bits are all zero (a slot with no
     // CPU expert) is remembered so the upload below can skip it.
     int first_dirty = -1, last_dirty = -1;
@@ -1380,21 +1143,6 @@ struct EarlyReadyLane {
       GGML_ASSERT(cudaStreamWaitEvent(producer_stream, output_done, 0) == cudaSuccess);
       gate_release();  // after the copy in stream order: the pre-launched split may now run
       ++output_uploads;
-    }
-    if (lane_flag_dev && zeromoe_zm_lane_set)
-      zeromoe_zm_lane_set(lane_flag_dev, output_stream, expected_epoch);
-    if (std::getenv("ZEROMOE_LANE_STAGE") && trace_layer < 2)
-      LOG_INFO("[LANE-STAGE] layer=%d doorbell_at=+%lldus epoch=%u\n", trace_layer,
-               (long long) (ggml_time_us() - start), expected_epoch);
-    if (lane_flag_dev && std::getenv("ZEROMOE_LANE_PROBE")) {
-      // Diagnostic: is the handshake flag set once the lane returns?
-      cudaError_t ps = cudaStreamSynchronize(output_stream);
-      int fv = -1;
-      cudaError_t pr = cudaMemcpy(&fv, lane_flag_dev, sizeof(int), cudaMemcpyDeviceToHost);
-      if (calls < 3)
-        std::fprintf(stderr, "[LANE-PROBE] layer=%d call=%llu sync=%s read=%s flag=%d epoch=%u\n",
-                     trace_layer, (unsigned long long) calls, cudaGetErrorString(ps),
-                     cudaGetErrorString(pr), fv, expected_epoch);
     }
     wait_us += copied - start; compute_us += done - copied;
     if (wait_samples.size() < 4096)
@@ -1474,4 +1222,3 @@ struct EarlyReadyLane {
 // TU uses it, which silently disables early-ready.
 extern "C" int zeromoe_ggml_sched_early_cpu(ggml_backend_t backend, ggml_cgraph *graph,
                                               int64_t *wait_us, int64_t *compute_us);
-

@@ -4,7 +4,8 @@ Date: 2026-12-12. Branch `feat/qwen4-single-graph-window`.
 
 Setup: Qwen4-35B-A3B UD-IQ4_NL on one RTX 5060 Ti (PCIe 3.0 x8). Experts are split between VRAM (10.9 GiB hot set)
 and DDR (cold experts, run on 6 CPU threads). Benchmark: the sampled conversation prompt
-`build_mtp_results/2026-12-07-qwen4-basalt-vs-zeromoe/conv-user.txt`, 600 tokens, `--bench-stop-eos`, seeds
+`bench/qwen4/conv-user.txt` (configs `sampled-mtp1-subset.toml` and `adapt-k7-g0.38.toml`, kept outside git
+in `build_mtp_results/2026-12-11-rowcost/`), 600 tokens, `--bench-stop-eos`, seeds
 777-780, 2 reps + 1 warmup. Every change below kept the generated text identical on every seed (bit-for-bit
 output).
 
@@ -17,7 +18,7 @@ output).
 | af9214df no sync-lane doorbell | 149.9 | 155.4 |
 | c1f72e0f draft support forwarded | **152.6** | **155.2** |
 
-Basalt 0.7.0 on the same card: 150-160 tok/s. Per-seed numbers are in `configs/bench/perf-baselines.md`.
+Per-seed numbers are in `configs/bench/perf-baselines.md`.
 
 ## Where the time was
 
@@ -157,6 +158,32 @@ A cost of a few µs per layer is ~1% of the window. Count per-layer operations, 
 It would pay only if the cold compute could start well before the GPU reaches the wait. Examples: routes known
 a layer ahead (a predictor), or far fewer cold layers per window. The design and code are kept outside git in
 `~/Projects/ZeroMoE-handoff/qwen4exp-single-graph-handoff-wip.patch`.
+
+## Toggles removed before the merge (2026-12-12)
+
+These were deleted once their A/B was settled. The kept behaviour is the default the numbers above were measured with.
+
+- **Restore-old-path toggles for changes that won:**
+  - `ZEROMOE_NO_QKV_FUSED`: fused QKV projection.
+  - `ZEROMOE_DENSE_SAMPLING`, `ZEROMOE_FULL_PROB_SCAN`, `ZEROMOE_FULL_LOGIT_SCAN`: support-only sampling scans.
+  - `ZEROMOE_NO_DRAFT_TOPK`: draft device top-k.
+  - `ZEROMOE_COMMIT_SYNC`: no stream sync at commit.
+  - `ZEROMOE_NO_BATCH_PREFETCH`: batched draft catch-up.
+  - `ZEROMOE_DFLASH2_NO_SELECTOR`, `ZEROMOE_DFLASH2_NO_RING`, `ZEROMOE_DFLASH2_RING_TEST`, `ZEROMOE_DFLASH2_MASK`: the DFlash2
+    selector lattice and K/V ring are always on, with mask id 248077.
+- **Experiments that were never adopted** (off by default, no win recorded):
+  - `ZEROMOE_ROWSPLIT_HEAD` and `ZEROMOE_ROWSPLIT_QKV`: dual-card row split of the LM head and QKV.
+    `tools/microbench_dual_card_split.cu` stays as the measurement tool.
+  - `ZEROMOE_SHARED_AFTER_MOE`.
+  - `ZEROMOE_MTP_DRAFT_LOGIT_SCALE` and `ZEROMOE_MTP_DRAFT_GREEDY`.
+- **The async cold-expert lane:**
+  - Removed: `ZEROMOE_ASYNC_LANE`, `ZEROMOE_LANE_STAGE`, `ZEROMOE_LANE_PROBE`, `ZEROMOE_LANE_WAIT`, the
+    device wait node, the epoch and doorbell kernels, and the CUDA driver-library link.
+  - Kept: its fork export kernel, now in `kernels/math/zm_lane_export.cu`.
+
+The diagnostics stay: probe and tensor dumps, `ZEROMOE_QWEN4EXP_DECODE_MARKERS`, `ZEROMOE_TARGET_HEAD_SUBSET_VERIFY`,
+`ZEROMOE_TREE_PROBE`, the DFlash2 onboarding harness (`ZEROMOE_DFLASH2_CHECK`, `_DRAFT`, `_TARGET`, `_VOCAB`, `_TAPS`,
+`_STREAM_PROBE`), and the profiling switches.
 
 ## Remaining headroom (not done)
 

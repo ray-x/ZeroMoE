@@ -296,12 +296,10 @@ class GraphWindowTarget final : public SpecTarget {
     // The window logits are a 2 MB full-vocabulary row per token, but every
     // consumer reads only the device top-k support (the rest is the -1e30
     // floor). Scanning just the support is equivalent and skips ~2 MB of reads
-    // per window. ZEROMOE_FULL_LOGIT_SCAN=1 restores the exhaustive scan on the
-    // same binary for A/B.
+    // per window.
     bool finite_ok = all_finite(wide);
     if (finite_ok) {
       const bool full_scan =
-          std::getenv("ZEROMOE_FULL_LOGIT_SCAN") != nullptr ||
           supports_.size() < size_t(n) || supports_.front().empty();
       if (full_scan) {
         finite_ok = all_finite(logits);

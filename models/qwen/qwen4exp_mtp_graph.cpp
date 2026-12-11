@@ -459,8 +459,7 @@ std::shared_ptr<MtpGraphState> build(
   g->logits_topk_k = 0;
   if (const long k = zeromoe::graphsettings::active_settings().tun.decode_topk.value;
       k > 0 && k <= g->logits->ne[0] && g->logits->ne[1] == S &&
-      g->logits->ne[2] == 1 && g->logits->ne[3] == 1 &&
-      std::getenv("ZEROMOE_NO_DRAFT_TOPK") == nullptr) {
+      g->logits->ne[2] == 1 && g->logits->ne[3] == 1) {
     const int64_t R = g->logits->ne[0];
     const int K = static_cast<int>(k);
     ggml_tensor *idx = ggml_top_k(ctx, g->logits, K);
