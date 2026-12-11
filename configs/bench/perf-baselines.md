@@ -1915,3 +1915,21 @@ window is 11.8 ms); the rest is the host chain of 40 layer splits (cudaGraphLaun
 Measured and rejected on seed 777 (identical text in every case): `graph_early_ready_prelaunch = true` 12.92 ms (no
 change), the same with a host-side gate release 13.03 ms, the opt-in async lane with a device all-hot short-circuit
 14.16-22 ms (details in `docs/design/decode-async-cold-expert.md`).
+
+**Cold op split, 8e77b610 (2026-12-12).** The fused CPU cold-expert op chunked gate/up by the 256-value Q8_K block, so
+a 512-row expert had 2 work units for 6 threads. With 16-row units it drops from 128 to 81 us per call (bit-identical).
+
+| Mode | 777 | 778 | 779 | 780 | Mean |
+|---|---:|---:|---:|---:|---:|
+| MTP depth 1, head subset, 8e77b610 | 145.4 | 148.6 | 144.2 | 144.6 | **145.7** (was 142.6) |
+| DFlash2 K=7 gate 0.38, 8e77b610 | 154.5 | 152.3 | 161.3 | 140.0 | 152.1 |
+| DFlash2, same day, 43966806 (old cold op) | | 148.0 | | 136.7 | |
+
+DFlash2 rounds and acceptance are identical between the two kernels; the same-day A/B is +2.9% (778) and +2.6% (780).
+On 2026-12-12 a clean 43966806 build gave 147.1 on seed 778 against 158.1 on 2026-12-10 with the same rounds,
+so the box ran slower that day; compare DFlash2 only within one day. Under the same day's conditions the 153.6 row is
+about 149, i.e. 8e77b610 is about +2.5% over it.
+
+Single-graph window with a device cold-expert handoff (`graph_early_ready_device_handoff`, uncommitted, patch in the
+handoff directory): 2 splits per window instead of 82, identical text, but 141.4 tok/s over the 4 seeds against 145.7
+for the split lane. The GPU waits ~1.8 ms per window in the lane-wait kernels, and the one-graph launch costs ~0.3 ms.
