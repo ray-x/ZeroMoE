@@ -8,6 +8,9 @@ namespace qwen4exp_mtp {
 struct Options {
   int device = 0;
   int capacity = 32;
+  // Rows per draft replay: 1 = classic step, 2 lets a catch-up and the next
+  // proposal share one submission.
+  int tokens = 1;
   size_t device_budget = 0;
   bool diagnostics = false;
   // Parity-only. The pinned llama.cpp reference schedules its weightless

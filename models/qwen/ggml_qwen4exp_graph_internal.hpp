@@ -215,6 +215,10 @@ ggml_tensor *hc_combine(FullGraph &g, ggml_context *ctx, ggml_tensor *residual, 
 ggml_tensor *build_shared(FullGraph &g, ggml_context *ctx, ggml_tensor *cur, int layer, ggml_tensor *gate, ggml_tensor *up, ggml_tensor *down, ggml_tensor *scalar_gate);
 void gdn_state_transpose_host(float *dst, const float *src, int hd, int Hv);
 ggml_tensor *build_gdn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur, int layer, ggml_tensor *w_qkv, ggml_tensor *w_gate, ggml_tensor *w_alpha, ggml_tensor *w_beta, ggml_tensor *w_dt, ggml_tensor *w_a, ggml_tensor *w_conv, ggml_tensor *w_norm, ggml_tensor *w_out, ggml_tensor *hist_in, ggml_tensor *state_in, ggml_tensor **state_out, ggml_tensor **hist_out);
+// Diagnostic decode marker (owner: ZEROMOE_QWEN4EXP_DECODE_MARKERS=1); no-op
+// when disabled. Also used inside build_gdn for the GDN sub-phase split.
+bool build_decode_timing_marker(FullGraph &g, ggml_tensor *src,
+                                const char *name, int slot);
 ggml_tensor *build_full_attention(FullGraph &g, ggml_context *ctx, ggml_tensor *cur, int layer, ggml_tensor *w_q, ggml_tensor *w_k, ggml_tensor *w_v, ggml_tensor *w_qn, ggml_tensor *w_kn, ggml_tensor *w_o, ggml_tensor **k_cache, ggml_tensor **v_cache);
 ggml_tensor *build_full_attention_decode( FullGraph &g, ggml_context *ctx, ggml_tensor *cur, int layer, ggml_tensor *w_q, ggml_tensor *w_k, ggml_tensor *w_v, ggml_tensor *w_qn, ggml_tensor *w_kn, ggml_tensor *w_o, ggml_tensor *k_storage, ggml_tensor *v_storage);
 bool prepare_ple_embedding(FullGraph &g, std::vector<float> &embedding, int S, int pos_base, const int *token_ids);

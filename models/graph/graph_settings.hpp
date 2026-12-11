@@ -167,6 +167,17 @@ struct GraphSettings {
   // Qwen4Exp graph-native MTP: overlap the draft setup with prompt prefill.
   Resolved<long> mtp_prefill_overlap;
   Resolved<std::string> mtp_draft_vocab;  // Qwen4Exp graph-native MTP: file of u32 token ids the draft head scores (empty = the whole vocabulary)
+  // Qwen4Exp graph-native MTP: score the TARGET head on the same token subset
+  // too, scattering its logits into a persistent -1e30-floored full-vocabulary
+  // row. Replaces one ~400 MB head matvec with ~67 MB per decode window, so no
+  // token outside the subset can ever be sampled.
+  Resolved<long> mtp_target_head_subset;
+  // Qwen4Exp decode dense arena requantization: "off" keeps the file's Q8_0
+  // dense weights; "q6_k"/"q5_k" requantize them on upload. The dense arena is
+  // read once per decode window (2.25 GiB), so this trades output precision for
+  // bandwidth and VRAM. Diagnostic/experimental; validate logits before use.
+  Resolved<long> decode_topk;  // Qwen4Exp: device top-k width for decode logits (0 = off)
+  Resolved<std::string> dense_requant;
   Resolved<long> mtp_prompt_window;  // draft catches up on only the last N prompt tokens (0 = all)
   // Graph allocator admission floor in MiB. 0 leaves the built-in default
   // (family-specific). Replaces the family-specific alloc-floor env knobs.
@@ -345,6 +356,8 @@ inline const std::vector<Field<long>> &long_fields() {
        claims_for(Family::Qwen), {}, false},
       {"early_ready_all_split", ZEROMOE_SETTINGS_REF(tun.early_ready_all_split), 1, Parse::FlagUnlessOff,
        claims_for(Family::Qwen), {}, false},
+      {"decode_topk", ZEROMOE_SETTINGS_REF(tun.decode_topk), 0, Parse::IntStrict,
+       claims_for(Family::Qwen), {}, false},
       {"early_ready_prelaunch", ZEROMOE_SETTINGS_REF(tun.early_ready_prelaunch), 0, Parse::FlagOn,
        claims_for(Family::Qwen), {}, false},
       {"early_ready_predict", ZEROMOE_SETTINGS_REF(tun.early_ready_predict), 0, Parse::FlagOn,
@@ -397,6 +410,8 @@ inline const std::vector<Field<long>> &long_fields() {
       {"promo_decay_every", ZEROMOE_SETTINGS_REF(tun.promo_decay_every), 16000000, Parse::IntStrict,
        claims_for(Family::Qwen), {}, false},
       {"mtp_prefill_overlap", ZEROMOE_SETTINGS_REF(tun.mtp_prefill_overlap), 0, Parse::FlagOn,
+       claims_for(Family::Qwen), {}, false},
+      {"mtp_target_head_subset", ZEROMOE_SETTINGS_REF(tun.mtp_target_head_subset), 1, Parse::FlagOn,
        claims_for(Family::Qwen), {}, false},
       {"mtp_prompt_window", ZEROMOE_SETTINGS_REF(tun.mtp_prompt_window), 2048, Parse::IntStrict,
        claims_for(Family::Qwen), {}, false},
@@ -554,6 +569,8 @@ inline const std::vector<Field<std::string>> &text_fields() {
        claims_for(Family::Qwen), {}, false},
       {"mtp_draft_vocab", ZEROMOE_SETTINGS_REF(tun.mtp_draft_vocab), std::string(), Parse::Text,
        claims_for(Family::Qwen), {}, false},
+      {"dense_requant", ZEROMOE_SETTINGS_REF(tun.dense_requant), std::string(), Parse::Text,
+       claims_for(Family::Qwen), {}, false},
       {"remote_experts", ZEROMOE_SETTINGS_REF(tun.remote_experts), std::string(), Parse::Text,
        claims_for(Family::Qwen), {}, false},
       {"remote_expert_set", ZEROMOE_SETTINGS_REF(tun.remote_expert_set), std::string(), Parse::Text,
@@ -607,6 +624,7 @@ inline bool valid_integer(const std::string &name, long n) {
   if (name == "graph_host_offset") return n >= 0 && n <= 4096;
   if (name == "sparse_decode_reserve") return n >= 0 && n <= 1000000;
   if (name == "decode_reserve_trim_mib") return n >= 0 && n <= 4096;
+  if (name == "decode_topk") return n >= 0 && n <= 1024;
   if (name == "assist_device") return n >= -1 && n <= 1000;
 if (name == "mem_guard_floor_mb")
   return n == -1 || n >= kMinimumConfigurableMemGuardFloorMiB;
@@ -779,6 +797,8 @@ inline const char *meaning(const std::string &name) {
       {"mtp_prompt_window", "Qwen4Exp graph-native MTP: the draft head catches up on only the last N prompt tokens after prefill (earlier positions are masked out of its attention; the target still verifies every token, so output is unchanged). 0 = every prompt token, one S=1 step each (about 1.6 ms)."},
       {"mtp_prefill_overlap", "Qwen4Exp graph-native MTP: overlap draft setup with prompt prefill when free VRAM allows. Off by default."},
       {"mtp_draft_vocab", "Qwen4Exp graph-native MTP: path of a little-endian u32 token-id list (unique ids below the vocabulary). The draft head then scores only those tokens (about a third of a draft step at the full 248k vocabulary); the target still verifies every token, so output is unchanged and only draft acceptance can change. Empty (default): the whole vocabulary."},
+      {"mtp_target_head_subset", "Qwen4Exp graph-native MTP: also score the TARGET LM head on the mtp_draft_vocab subset instead of the full 248k vocabulary, scattering the subset logits into a persistent floored row so the sampler, device top-k and greedy scan are unchanged. Saves about 0.83 ms per decode window (one 400 MB head matvec becomes 67 MB) at the cost of never sampling a token outside the subset (2.5% of rows in-distribution, 12% out of distribution, measured 2026-12-10). On by default since 2026-12-11 (+9% sampled MTP); takes effect only with mtp_draft_vocab and graph_decode_topk > 0. Set false for the exact full-vocabulary distribution."},
+      {"dense_requant", "Qwen4Exp decode dense arena requantization: 'off' (default) keeps the file's Q8_0 dense weights; 'q6_k' or 'q5_k' requantize them during upload. The dense arena (about 2.25 GiB) is read once per decode window, so this cuts both window bandwidth and the VRAM it occupies, at the cost of output precision. Diagnostic/experimental: compare decode logits against the Q8_0 build before enabling it."},
       {"usage_record_file", "Diagnostic route-survey output path; empty disables recording. Excluded from default hashes."},
       {"diag_dump_dir", "Diagnostic CPU graph boundary snapshot directory; empty disables snapshots."},
       {"prefill_boundary_dump", "Prefill boundary dump directory; empty disables."},

@@ -152,3 +152,4 @@ These are model-specific. The model's own document (`docs/models/<model>.md`) is
 | `ZEROMOE_WUV_INT8` | Attention value-projection int8 path (`1` enables). Diagnostic; read in `core/attention_layer.cpp`. |
 | `ZEROMOE_TEST_GLM53_DIR` | Removed 2026-10-30 | Use `zeromoe_tests --glm53-dir <path>` (or `--glm53-dir=<path>`). |
 | `ZEROMOE_QWEN4EXP_PROBE_LAYER` | Tool-local | With `ZEROMOE_QWEN4EXP_PROBE_DUMP` set, selects the layer whose detailed gate/up/activation/down taps are retained; documented in the full-graph onboarding guide. |
+| `ZEROMOE_QWEN4EXP_PROBE_DUMP_LAYER` | Tool-local | With `ZEROMOE_QWEN4EXP_PROBE_DUMP` set, retain the ordinary FFN/router taps for one layer (`N`) or an inclusive range (`N-M`); unset or negative selects all layers. |

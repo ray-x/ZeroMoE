@@ -51,7 +51,7 @@ ZeroMoE/model-specific.
 | End-of-generation | `--ignore-eos` | same llama.cpp option; continue through EOS/stop tokens to the requested generation count |
 | CPU threads | `-t/--threads` | same; caps ZeroMoE's process-wide OpenMP team |
 | Physical prefill batch | `-ub/--ubatch-size` | same; overrides TOML `prefill_batch_tokens` when supplied; `1` selects the S=1 prefill parity path |
-| Sampling | `--temp`, `--top-p`, `--repeat-penalty`; TOML `temperature`, `top_p`, `repeat_penalty` | same llama.cpp option names |
+| Sampling | `--temp`, `--top-p`, `--top-k`, `--repeat-penalty`; TOML `temperature`, `top_p`, `top_k`, `repeat_penalty` | temperature, nucleus, and top-k sampling |
 | System prompt | `--system-prompt` | same |
 | Single main GPU | `--main-gpu` | same for single-device recipes |
 | Log file and verbosity | `--log-file`, `--verbosity` | same |

@@ -29,19 +29,45 @@ class GraphMtpDraft final : public SpecDraft {
   GraphMtpDraft(std::unique_ptr<MtpGraphRuntime> runtime, EmbedFn embed,
                 size_t embed_width)
       : runtime_(std::move(runtime)), embed_(std::move(embed)),
-        embedding_(embed_width) {}
+        embed_width_(embed_width), embedding_(embed_width) {}
 
   bool step(int token, int position, std::span<const float> hidden,
             std::span<float> next_hidden, std::span<float> logits,
             std::string &error) override {
+    return step_rows(std::span<const int>(&token, 1), position, hidden,
+                     next_hidden, logits, error);
+  }
+
+  // Append `tokens.size()` consecutive rows in one submission. The rows are
+  // causal: row t+1 attends to row t's K/V written by the same replay.
+  bool step_rows(std::span<const int> tokens, int position,
+                 std::span<const float> hidden, std::span<float> next_hidden,
+                 std::span<float> logits, std::string &error) {
     ZE_NVTX("dr.step");
-    bool embed_ok;
-    { ZE_NVTX("dr.embed"); embed_ok = embed_(token, embedding_.data()); }
-    if (!embed_ok) {
-      error = "draft token embedding failed";
+    const size_t n = tokens.size();
+    if (n == 0) {
+      error = "draft batch is empty";
       return false;
     }
-    return runtime_->replay({position, embedding_, hidden, next_hidden, logits}, error);
+    embedding_.resize(n * embed_width_);
+    for (size_t i = 0; i < n; ++i) {
+      if (!embed_(tokens[i], embedding_.data() + i * embed_width_)) {
+        error = "draft token embedding failed";
+        return false;
+      }
+    }
+    MtpGraphRequest r;
+    r.position = position;
+    r.n_tokens = static_cast<int>(n);
+    r.embedding = embedding_;
+    r.hidden = hidden;
+    r.next_hidden = next_hidden;
+    r.logits = logits;
+    return runtime_->replay(r, error);
+  }
+  int max_rows() const { return runtime_->max_rows(); }
+  const std::vector<int> *last_support(int row) const override {
+    return runtime_->last_support(row);
   }
   bool rewind(int position, std::string &error) override {
     return runtime_->rewind(position, error);
@@ -53,6 +79,7 @@ class GraphMtpDraft final : public SpecDraft {
  private:
   std::unique_ptr<MtpGraphRuntime> runtime_;
   EmbedFn embed_;
+  size_t embed_width_ = 0;
   std::vector<float> embedding_;
 };
 

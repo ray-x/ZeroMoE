@@ -16,6 +16,7 @@ a built binary.
 | `-t, --threads <N>` | CPU thread limit (default: automatic). |
 | `--temp <F>` | Sampling temperature; `0.0` for greedy decode (default: 0.7). |
 | `--top-p <F>` | Nucleus sampling top-p threshold (default: 0.90). |
+| `--top-k <N>` | Keep at most the N highest-scoring tokens before top-p (default: 0, off). |
 | `--repeat-penalty <F>` | Repetition penalty (default: 1.0, disabled). |
 | `--main-gpu <ID>` | CUDA device ID for single-GPU mode (default: 0). |
 | `--serve` | Serve the OpenAI Chat Completions and Anthropic Messages APIs from the loaded model. |

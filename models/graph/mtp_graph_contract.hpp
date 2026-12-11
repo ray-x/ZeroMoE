@@ -14,10 +14,14 @@ struct MtpGraphShape {
   size_t hidden = 0;
   size_t vocab = 0;
   int capacity = 0;
+  // Rows one replay may append. 1 is the classic single-token draft step; >1
+  // lets a catch-up row and the next proposal share one submission.
+  int tokens = 1;
 };
 
 struct MtpGraphRequest {
   int position = 0;
+  int n_tokens = 1;
   std::span<const float> embedding;
   std::span<const float> hidden;
   std::span<float> next_hidden;
@@ -35,27 +39,38 @@ class MtpGraphCursor {
         shape_.capacity <= 0)
       return "invalid draft graph shape";
     if (poisoned_) return "draft graph requires reset after execution failure";
+    const int n = r.n_tokens;
+    if (n < 1 || n > shape_.tokens)
+      return "draft graph batch size outside the built shape";
     if (r.position != next_position_)
       return "draft graph accepts only the next sequential position";
-    if (r.position < 0 || r.position >= shape_.capacity)
+    if (r.position < 0 || r.position + n > shape_.capacity)
       return "draft graph context capacity exceeded";
-    if (r.embedding.size() != shape_.embedding ||
-        r.hidden.size() != shape_.hidden ||
-        r.next_hidden.size() != shape_.hidden ||
-        r.logits.size() != shape_.vocab)
+    const size_t rows = static_cast<size_t>(n);
+    if (r.embedding.size() != shape_.embedding * rows ||
+        r.hidden.size() != shape_.hidden * rows ||
+        r.next_hidden.size() != shape_.hidden * rows ||
+        r.logits.size() != shape_.vocab * rows)
       return "draft graph input/output shape mismatch";
     const std::less<const float *> before;
     if (before(r.next_hidden.data(), r.logits.data() + r.logits.size()) &&
         before(r.logits.data(), r.next_hidden.data() + r.next_hidden.size()))
       return "draft graph output buffers overlap";
     const auto finite = [](float v) { return std::isfinite(v); };
-    if (!std::all_of(r.embedding.begin(), r.embedding.end(), finite) ||
-        !std::all_of(r.hidden.begin(), r.hidden.end(), finite))
-      return "non-finite draft graph input";
+    for (size_t i = 0; i < r.embedding.size(); ++i)
+      if (!finite(r.embedding[i]))
+        return "non-finite draft graph input at position " +
+               std::to_string(r.position) + ": embedding[" +
+               std::to_string(i) + "]";
+    for (size_t i = 0; i < r.hidden.size(); ++i)
+      if (!finite(r.hidden[i]))
+        return "non-finite draft graph input at position " +
+               std::to_string(r.position) + ": hidden[" +
+               std::to_string(i) + "]";
     return {};
   }
 
-  void commit() { ++next_position_; }
+  void commit(int n = 1) { next_position_ += n; }
   // Logical rollback of the draft's attention K/V. Valid because the draft
   // owns only K/V at fixed addresses: rows at or beyond the cursor are masked
   // and overwritten by the next append, so no other state can diverge.

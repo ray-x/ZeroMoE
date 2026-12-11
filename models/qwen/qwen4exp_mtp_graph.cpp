@@ -1,3 +1,4 @@
+#include <string>
 #include "qwen4exp_mtp_graph.hpp"
 #include <cstdint>
 #include <cstdlib>
@@ -367,18 +368,19 @@ std::shared_ptr<MtpGraphState> build(
       weight_upload_ms += upload_ms;
   }
   auto *ctx = g->ctx;
-  g->embedding = g->host_input(ctx, GGML_TYPE_F32, {c.D, 1}, 0, "mtp_embedding");
-  g->hidden = g->host_input(ctx, GGML_TYPE_F32, {W, 1}, 0, "mtp_hidden");
-  g->positions = g->host_input(ctx, GGML_TYPE_I32, {1}, 0, "mtp_position");
-  g->decode_indices = g->host_input(ctx, GGML_TYPE_I32, {c.Hkv}, 0, "mtp_kv_rows");
-  g->attn_mask = g->host_input(ctx, GGML_TYPE_F16, {g->kv_capacity, 1}, 0, "mtp_mask");
+  const int64_t S = opts.tokens > 0 ? opts.tokens : 1;
+  g->embedding = g->host_input(ctx, GGML_TYPE_F32, {c.D, S}, 0, "mtp_embedding");
+  g->hidden = g->host_input(ctx, GGML_TYPE_F32, {W, S}, 0, "mtp_hidden");
+  g->positions = g->host_input(ctx, GGML_TYPE_I32, {S}, 0, "mtp_position");
+  g->decode_indices = g->host_input(ctx, GGML_TYPE_I32, {c.Hkv * S}, 0, "mtp_kv_rows");
+  g->attn_mask = g->host_input(ctx, GGML_TYPE_F16, {g->kv_capacity, S}, 0, "mtp_mask");
   if (!g->embedding || !g->hidden || !g->positions || !g->decode_indices ||
       !g->attn_mask) {
     error = "host budget refused draft graph inputs";
     return nullptr;
   }
   const auto w = [&](const std::string &name) { return weights.at(name); };
-  const qwen4exp_ops::HcShape hc{c.D, c.HC, 1, c.eps};
+  const qwen4exp_ops::HcShape hc{c.D, c.HC, static_cast<int>(S), c.eps};
   const auto mix = [&](ggml_tensor *x, const std::string &p, ggml_tensor **inj) {
     const bool merged = weights.contains(p + "_down_inject.weight");
     return qwen4exp_ops::hc_mix(hc, ctx, x, w(p + "_norm.weight"),
@@ -391,12 +393,12 @@ std::shared_ptr<MtpGraphState> build(
     g->diagnostics[name] = tensor;
   };
   std::vector<ggml_tensor *> cpu_norms;
-  auto *hn_rms = ggml_rms_norm(ctx, ggml_reshape_3d(ctx, g->hidden, c.D, c.HC, 1), c.eps);
+  auto *hn_rms = ggml_rms_norm(ctx, ggml_reshape_3d(ctx, g->hidden, c.D, c.HC, S), c.eps);
   auto *hn = ggml_mul(ctx, hn_rms, w("nextn.hnorm.weight"));
   auto *en_rms = ggml_rms_norm(ctx, g->embedding, c.eps);
   auto *en = ggml_mul(ctx, en_rms, w("nextn.enorm.weight"));
   cpu_norms.insert(cpu_norms.end(), {hn_rms, en_rms});
-  en = ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, en, c.D, 1, 1), c.D, c.HC, 1, 1);
+  en = ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, en, c.D, 1, S), c.D, c.HC, S, 1);
   auto *res = ggml_mul_mat(ctx, w("nextn.eh_proj.weight"),
                            ggml_concat(ctx, en, hn, 0));
   diagnostic("bridge", res);
@@ -407,22 +409,25 @@ std::shared_ptr<MtpGraphState> build(
   cur = qwen4exp_ops::attention_decode(attention, ctx, cur,
       w("attn_q.weight"), w("attn_k.weight"), w("attn_v.weight"),
       w("attn_q_norm.weight"), w("attn_k_norm.weight"), w("attn_output.weight"),
-      keys, values, g->positions, g->decode_indices, g->attn_mask, &cpu_norms);
+      keys, values, g->positions, g->decode_indices, g->attn_mask, &cpu_norms,
+      {}, static_cast<int>(S), g->kv_capacity);
   res = qwen4exp_ops::hc_combine(hc, ctx, res, cur, inject);
   diagnostic("post_attention", res);
   cur = mix(res, "hc_ffn", &inject);
-  auto *probs = moe_routed::gate_probs(ctx, c.router, w("ffn_gate_inp.weight"), cur);
-  auto *ids = moe_routed::select_ids(ctx, c.router, probs, nullptr);
-  auto *route = moe_routed::route_weights(ctx, c.router, probs, ids);
+  moe_routed::RouterSpec router = c.router;
+  router.n_tokens = static_cast<int>(S);
+  auto *probs = moe_routed::gate_probs(ctx, router, w("ffn_gate_inp.weight"), cur);
+  auto *ids = moe_routed::select_ids(ctx, router, probs, nullptr);
+  auto *route = moe_routed::route_weights(ctx, router, probs, ids);
   diagnostic("router_probabilities", probs);
   diagnostic("router_weights", route);
   diagnostic("router_ids", ids);
   const moe_routed::ExpertWeights experts{nullptr, w("ffn_gate_exps.weight"),
       w("ffn_up_exps.weight"), w("ffn_down_exps.weight")};
   const auto ffn = moe_routed::expert_ffn(
-      ctx, experts, ggml_reshape_3d(ctx, cur, c.D, 1, 1), ids);
+      ctx, experts, ggml_reshape_3d(ctx, cur, c.D, 1, S), ids);
   auto *moe = moe_routed::sum_topk(
-      ctx, ggml_mul(ctx, ffn.down, route), c.D, 1, c.topk);
+      ctx, ggml_mul(ctx, ffn.down, route), c.D, S, c.topk);
   if (shared != g->engine->mtp_model_file.tensors.end()) {
     auto *shexp = qwen4exp_ops::shared_expert(ctx, cur, w("ffn_gate_shexp.weight"),
         w("ffn_up_shexp.weight"), w("ffn_down_shexp.weight"),
@@ -431,14 +436,54 @@ std::shared_ptr<MtpGraphState> build(
   }
   res = qwen4exp_ops::hc_combine(hc, ctx, res, moe, inject);
   diagnostic("post_ffn", res);
-  g->final_streams = ggml_reshape_2d(ctx, res, W, 1);
+  g->final_streams = ggml_reshape_2d(ctx, res, W, S);
+  {
+    const auto shp = [](const ggml_tensor *t) {
+      return t ? std::to_string(t->ne[0]) + "x" + std::to_string(t->ne[1]) +
+                     "x" + std::to_string(t->ne[2]) + "x" + std::to_string(t->ne[3])
+               : std::string("null");
+    };
+    LOG_INFO("[MTP-DIAG] S=%lld emb=%s hid=%s hn=%s en=%s res=%s cur=%s "
+             "probs=%s ids=%s route=%s down=%s moe=%s fin=%s logits=%s\n",
+             (long long)S, shp(g->embedding).c_str(), shp(g->hidden).c_str(),
+             shp(hn).c_str(), shp(en).c_str(), shp(res).c_str(),
+             shp(cur).c_str(), shp(probs).c_str(), shp(ids).c_str(),
+             shp(route).c_str(), shp(ffn.down).c_str(), shp(moe).c_str(),
+             shp(g->final_streams).c_str(), shp(g->logits).c_str());
+  }
   g->output = mix(res, "nextn.hc_head", nullptr);
   g->logits = ggml_mul_mat(ctx, w("output.weight"), g->output);
+  // Device top-k of the draft logits (graph_decode_topk): same route as the
+  // target window, so the host reads k*rows ids/values instead of the subset.
+  g->logits_topk_idx = g->logits_topk_val = nullptr;
+  g->logits_topk_k = 0;
+  if (const long k = zeromoe::graphsettings::active_settings().tun.decode_topk.value;
+      k > 0 && k <= g->logits->ne[0] && g->logits->ne[1] == S &&
+      g->logits->ne[2] == 1 && g->logits->ne[3] == 1 &&
+      std::getenv("ZEROMOE_NO_DRAFT_TOPK") == nullptr) {
+    const int64_t R = g->logits->ne[0];
+    const int K = static_cast<int>(k);
+    ggml_tensor *idx = ggml_top_k(ctx, g->logits, K);
+    ggml_tensor *f3 = ggml_reshape_3d(ctx, g->logits, 1, R, S);
+    ggml_tensor *vals = ggml_get_rows(ctx, f3, idx);
+    if (f3 && vals) {
+      ggml_set_output(idx);
+      ggml_set_output(vals);
+      g->logits_topk_idx = idx;
+      g->logits_topk_val = vals;
+      g->logits_topk_k = K;
+      LOG_INFO("[MTP-TOPK] draft device top-k: k=%d rows=%lld\n", K, (long long) S);
+    }
+  }
   ggml_set_output(g->final_streams);
   ggml_set_output(g->logits);
   g->graph = ggml_new_graph_custom(ctx, graph_size, false);
   ggml_build_forward_expand(g->graph, g->final_streams);
   ggml_build_forward_expand(g->graph, g->logits);
+  if (g->logits_topk_idx)
+    ggml_build_forward_expand(g->graph, g->logits_topk_idx);
+  if (g->logits_topk_val)
+    ggml_build_forward_expand(g->graph, g->logits_topk_val);
   for (const auto &[name, tensor] : g->diagnostics)
     ggml_build_forward_expand(g->graph, tensor);
   ggml_backend_t backends[] = {g->cuda, g->cpu};
@@ -472,14 +517,26 @@ std::shared_ptr<MtpGraphState> build(
            head->meta.type == head_meta.type && head->meta.shape == head_meta.shape &&
            head->meta.size_bytes == head_meta.size_bytes;
   };
-  g->prepare_position = [raw, heads = c.Hkv](int position) -> std::string {
+  g->prepare_position = [raw, heads = c.Hkv, built = static_cast<int>(S)](
+                            int position, int n_tokens) -> std::string {
+    if (n_tokens < 1) return "draft batch must append at least one row";
+    // The graph is built for `built` rows and always computes all of them, so
+    // every row's position/index/mask must be valid even when this replay
+    // appends fewer: rows past the batch duplicate the last real row (the next
+    // replay overwrites that K/V slot before anything reads it).
     auto *p = static_cast<int32_t *>(raw->positions->data);
     auto *rows = static_cast<int32_t *>(raw->decode_indices->data);
     auto *mask = static_cast<ggml_fp16_t *>(raw->attn_mask->data);
-    *p = position;
-    for (int h = 0; h < heads; ++h) rows[h] = h * raw->kv_capacity + position;
-    for (int i = 0; i < raw->kv_capacity; ++i)
-      mask[i] = ggml_fp32_to_fp16(i >= raw->window_start && i <= position ? 0.0f : -INFINITY);
+    for (int t = 0; t < built; ++t) {
+      const int step = t < n_tokens ? t : n_tokens - 1;
+      const int pos = position + step;
+      p[t] = pos;
+      for (int h = 0; h < heads; ++h)
+        rows[t * heads + h] = h * raw->kv_capacity + pos;
+      for (int i = 0; i < raw->kv_capacity; ++i)
+        mask[static_cast<size_t>(t) * raw->kv_capacity + i] = ggml_fp32_to_fp16(
+            i >= raw->window_start && i <= pos ? 0.0f : -INFINITY);
+    }
     return {};
   };
   const double build_ms = std::chrono::duration<double, std::milli>(
@@ -504,7 +561,8 @@ std::unique_ptr<zeromoe::graph::MtpGraphRuntime> create(
   if (!read_config(*owner, options.capacity, config, error)) return nullptr;
   const MtpGraphShape shape{static_cast<size_t>(config.D),
       static_cast<size_t>(config.D) * config.HC,
-      static_cast<size_t>(config.vocab), options.capacity};
+      static_cast<size_t>(config.vocab), options.capacity,
+      options.tokens > 0 ? options.tokens : 1};
   return MtpGraphRuntime::create(shape, options.device_budget,
       [owner, options, config](std::string &reason) {
         return build(owner, options, config, reason);

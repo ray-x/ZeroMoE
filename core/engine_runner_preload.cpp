@@ -910,6 +910,15 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
           (double)ram_mgr.vram_cache->expert_vram_cache_cap /
           (double)vram_moe_layers;
 
+      // The Qwen full-graph path never fills the vault cache, so
+      // expert_vram_cache_cap is 0 there and the implicit average above
+      // degenerates to 1 pinned expert per layer. pinned_vram_capacity is the
+      // explicit three-tier control the comment below promises, so take it as a
+      // second source for the auto size (both are expert counts).
+      const int pinned_from_capacity =
+          config.pinned_vram_capacity > 0
+              ? config.pinned_vram_capacity / std::max(1, vram_moe_layers)
+              : 0;
       int topk = config.pin_topk_per_layer;
       if (topk <= 0) {
         // Auto-size from the REAL slot count (expert_vram_cache_cap)
@@ -919,6 +928,7 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
         // config value here could over- or under-preload relative to
         // what actually fits.
         topk = std::max(1, (int)avg_vram_slots_per_layer);
+        topk = std::max(topk, pinned_from_capacity);
       }
 
       // Three-tier caching: Use explicit pinned_vram_capacity instead of

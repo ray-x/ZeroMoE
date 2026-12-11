@@ -401,8 +401,18 @@ bool qwen_probe_dump_enabled_for_layer(int layer) {
     return true;
   }
   char *end = nullptr;
-  const long selected_layer = std::strtol(selected, &end, 10);
-  return end != selected && *end == '\0' && selected_layer == layer;
+  const long first_layer = std::strtol(selected, &end, 10);
+  if (end == selected)
+    return false;
+  if (*end == '\0')
+    return first_layer < 0 || first_layer == layer;
+  if (*end != '-')
+    return false;
+  char *last_end = nullptr;
+  const long last_layer = std::strtol(end + 1, &last_end, 10);
+  return last_end != end + 1 && *last_end == '\0' &&
+         first_layer >= 0 && last_layer >= first_layer &&
+         layer >= first_layer && layer <= last_layer;
 }
 
 void qwen_probe_dump(FullGraph &g) {
@@ -539,33 +549,93 @@ void log_qwen_layout_tensor(const FullGraph &g, int layer, bool cpu_only,
 }
 
 void dump_qwen_moe_layout(const FullGraph &g) {
-  if (!graph_layout_debug() || !g.graph || !g.sched)
+  const bool dump_moe = graph_layout_debug();
+  const char *dense_dump = zeromoe::graphcfg::env(
+      "ZEROMOE_QWEN4EXP_DENSE_LAYOUT_DEBUG");
+  if ((!dump_moe && (!dense_dump || !dense_dump[0])) || !g.graph || !g.sched)
     return;
-  std::unordered_set<const ggml_tensor *> logged;
-  for (int i = 0; i < ggml_graph_n_nodes(g.graph); ++i) {
-    ggml_tensor *node = ggml_graph_node(g.graph, i);
-    if (!node || node->op != GGML_OP_MUL_MAT_ID || !node->src[0])
-      continue;
-    ggml_backend_t backend =
-        ggml_backend_sched_get_tensor_backend(g.sched, node);
-    if (backend != g.cpu)
-      continue;
-    const int layer = layer_timing_parse_layer(ggml_get_name(node->src[0]));
-    if (layer < 0)
-      continue;
-    const bool cpu_only = qwen_moe_layer_cpu_only(g, layer);
-    // The existing dump covered only MUL_MAT_ID sources.  Host-node mode
-    // changes CUDA ownership at the Layer-13 boundary, so also record the
-    // ordinary CPU op's destination: an output buffer changing from the
-    // shared CUDA-host arena to a backend-private buffer would explain a
-    // split-time fence even when weights and inputs are identical.
-    log_qwen_layout_tensor(g, layer, cpu_only, "output", node);
-    const char *roles[] = {"weight", "input", "ids"};
-    for (int src = 0; src < 3; ++src) {
-      ggml_tensor *tensor = node->src[src];
-      if (!tensor || !logged.insert(tensor).second)
+  if (dump_moe) {
+    std::unordered_set<const ggml_tensor *> logged;
+    for (int i = 0; i < ggml_graph_n_nodes(g.graph); ++i) {
+      ggml_tensor *node = ggml_graph_node(g.graph, i);
+      if (!node || node->op != GGML_OP_MUL_MAT_ID || !node->src[0])
         continue;
-      log_qwen_layout_tensor(g, layer, cpu_only, roles[src], tensor);
+      ggml_backend_t backend =
+          ggml_backend_sched_get_tensor_backend(g.sched, node);
+      if (backend != g.cpu)
+        continue;
+      const int layer = layer_timing_parse_layer(ggml_get_name(node->src[0]));
+      if (layer < 0)
+        continue;
+      const bool cpu_only = qwen_moe_layer_cpu_only(g, layer);
+      // The existing dump covered only MUL_MAT_ID sources.  Host-node mode
+      // changes CUDA ownership at the Layer-13 boundary, so also record the
+      // ordinary CPU op's destination: an output buffer changing from the
+      // shared CUDA-host arena to a backend-private buffer would explain a
+      // split-time fence even when weights and inputs are identical.
+      log_qwen_layout_tensor(g, layer, cpu_only, "output", node);
+      const char *roles[] = {"weight", "input", "ids"};
+      for (int src = 0; src < 3; ++src) {
+        ggml_tensor *tensor = node->src[src];
+        if (!tensor || !logged.insert(tensor).second)
+          continue;
+        log_qwen_layout_tensor(g, layer, cpu_only, roles[src], tensor);
+      }
+    }
+  }
+
+  // The decode-window profile groups several dense GGML mat-vec kernels under
+  // one Q8_0 kernel family. Record their named source tensors and shapes once
+  // at graph-build time so a later fusion can target the right projections.
+  // This adds logging only; it does not add graph nodes or alter arithmetic.
+  if (dense_dump && dense_dump[0] && g.decode_mode) {
+    // Large CPY nodes are the only place a decode window can move a whole
+    // per-layer buffer between backends every replay. Log them so the
+    // per-layer host<->device traffic seen in nsys can be named.
+    for (int i = 0; i < ggml_graph_n_nodes(g.graph); ++i) {
+      ggml_tensor *node = ggml_graph_node(g.graph, i);
+      if (!node || node->op != GGML_OP_CPY || ggml_nbytes(node) < 65536)
+        continue;
+      ggml_backend_t dst = ggml_backend_sched_get_tensor_backend(g.sched, node);
+      ggml_backend_t src = node->src[0]
+                               ? ggml_backend_sched_get_tensor_backend(g.sched, node->src[0])
+                               : nullptr;
+      LOG_INFO("[QWEN4EXP-MTP-CPY-LAYOUT] node=%s op=%s src=%s "
+               "nbytes=%zu ne=[%lld,%lld,%lld,%lld] src_backend=%s "
+               "dst_backend=%s\n",
+               ggml_get_name(node), ggml_op_name(node->op),
+               node->src[0] ? ggml_get_name(node->src[0]) : "-",
+               ggml_nbytes(node), (long long)node->ne[0],
+               (long long)node->ne[1], (long long)node->ne[2],
+               (long long)node->ne[3],
+               src == g.cuda ? "CUDA" : src == g.cpu ? "CPU" : "?",
+               dst == g.cuda ? "CUDA" : dst == g.cpu ? "CPU" : "?");
+    }
+  }
+  if (dense_dump && dense_dump[0] && g.decode_mode && g.S == 2) {
+    for (int i = 0; i < ggml_graph_n_nodes(g.graph); ++i) {
+      ggml_tensor *node = ggml_graph_node(g.graph, i);
+      if (!node || node->op != GGML_OP_MUL_MAT || !node->src[0] ||
+          !node->src[1] || node->src[0]->type != GGML_TYPE_Q8_0)
+        continue;
+      ggml_backend_t backend =
+          ggml_backend_sched_get_tensor_backend(g.sched, node);
+      const ggml_tensor *weight = node->src[0];
+      const ggml_tensor *input = node->src[1];
+      LOG_INFO("[QWEN4EXP-MTP-DENSE-LAYOUT] layer=%d backend=%s node=%s "
+               "weight=%s type=%s ne=[%lld,%lld,%lld,%lld] "
+               "input=%s ne=[%lld,%lld,%lld,%lld] "
+               "output_ne=[%lld,%lld,%lld,%lld]\n",
+               layer_timing_parse_layer(ggml_get_name(weight)),
+               backend == g.cuda ? "CUDA" : backend == g.cpu ? "CPU" : "?",
+               ggml_get_name(node), ggml_get_name(weight),
+               ggml_type_name(weight->type), (long long)weight->ne[0],
+               (long long)weight->ne[1], (long long)weight->ne[2],
+               (long long)weight->ne[3], ggml_get_name(input),
+               (long long)input->ne[0], (long long)input->ne[1],
+               (long long)input->ne[2], (long long)input->ne[3],
+               (long long)node->ne[0], (long long)node->ne[1],
+               (long long)node->ne[2], (long long)node->ne[3]);
     }
   }
 }

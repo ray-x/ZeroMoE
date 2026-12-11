@@ -43,6 +43,64 @@ void bind_host_expert_scheduler_backend(FullGraph &g, ggml_tensor *t) {
 
 bool gpu1_layer_block_covers(const FullGraph &g, int layer);
 
+// Qwen4Exp decode dense-arena requantization (experimental, opt-in).
+//
+// The dense arena holds the attention/GDN/shared-expert projections and is read
+// in full on every decode window (about 2.25 GiB at Q8_0). Requantizing it on
+// upload to Q6_K or Q5_K cuts both that fixed per-window bandwidth and the VRAM
+// the arena occupies. Only Q8_0 2-D weights whose row length is a multiple of
+// the K-quant super-block are converted; norms (F32) and everything else keep
+// the file's type.
+static ggml_type dense_requant_target(ggml_type src, int64_t ne0,
+                                      const std::string &name) {
+  constexpr int64_t kKQuantBlock = 256;  // QK_K in ggml-common.h
+  if (src != GGML_TYPE_Q8_0 || ne0 <= 0 || ne0 % kKQuantBlock != 0)
+    return src;
+  const std::string mode =
+      zeromoe::graphsettings::active_settings().tun.dense_requant.value;
+  if (mode.empty() || mode == "off") return src;
+  const ggml_type q6 = GGML_TYPE_Q6_K, q5 = GGML_TYPE_Q5_K;
+  if (mode == "q6_k") return q6;
+  if (mode == "q5_k") return q5;
+  // Scoped policies: keep the logits-sensitive attention projections at Q8_0
+  // and requantize only the recurrent/shared-expert dense weights.
+  const bool is_attn = name.find("attn") != std::string::npos;
+  const bool is_ssm = name.find("ssm_") != std::string::npos ||
+                      name.find("shexp") != std::string::npos;
+  if (mode == "q6_k_noattn" && !is_attn) return q6;
+  if (mode == "q5_k_noattn" && !is_attn) return q5;
+  if (mode == "q6_k_ssm" && is_ssm) return q6;
+  if (mode == "q5_k_ssm" && is_ssm) return q5;
+  return src;
+}
+
+// Dequantize a Q8_0 host tensor, requantize it to `dst`, and copy it into the
+// device arena at `addr`. Returns false on any mismatch.
+static bool upload_requantized(void *addr, const QuantizedTensor *q,
+                               ggml_type dst) {
+  const int64_t ne0 = static_cast<int64_t>(q->meta.shape[0]);
+  int64_t rows = 1;
+  for (size_t i = 1; i < q->meta.shape.size(); ++i)
+    rows *= static_cast<int64_t>(q->meta.shape[i]);
+  const auto src = static_cast<ggml_type>(q->meta.type);
+  const ggml_type_traits *traits = ggml_get_type_traits(src);
+  if (!q->host_ptr || !traits || !traits->to_float)
+    return false;
+  const size_t src_row = ggml_row_size(src, ne0);
+  const size_t dst_row = ggml_row_size(dst, ne0);
+  std::vector<float> f32(static_cast<size_t>(ne0 * rows));
+  for (int64_t r = 0; r < rows; ++r)
+    traits->to_float(reinterpret_cast<const char *>(q->host_ptr) + r * src_row,
+                     f32.data() + r * ne0, ne0);
+  std::vector<uint8_t> out(dst_row * static_cast<size_t>(rows));
+  const size_t written = ggml_quantize_chunk(dst, f32.data(), out.data(), 0,
+                                             rows, ne0, nullptr);
+  if (written != out.size())
+    return false;
+  return cudaMemcpy(addr, out.data(), out.size(), cudaMemcpyHostToDevice) ==
+         cudaSuccess;
+}
+
 ggml_tensor *resident_tensor(
     FullGraph &g, ggml_context *ctx, const std::string &name,
     ggml_backend_buffer_usage usage)  {
@@ -53,14 +111,23 @@ ggml_tensor *resident_tensor(
   shape.reserve(q->meta.shape.size());
   for (uint64_t d : q->meta.shape)
     shape.push_back(static_cast<int64_t>(d));
-  ggml_tensor *t = new_tensor(ctx, static_cast<ggml_type>(q->meta.type), shape);
-  if (!t || q->meta.size_bytes < ggml_nbytes(t))
-    return nullptr;
   const int name_layer = name.rfind("blk.", 0) == 0
                              ? std::atoi(name.c_str() + 4)
                              : -1;
   const bool dense_on_gpu1 =
       name_layer >= 0 && g.gpu1 && gpu1_layer_block_covers(g, name_layer);
+  const bool dense_arena =
+      usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+      graph_dense_weight_name(name) &&
+      ((!dense_on_gpu1 && g.dense.buffer) || (dense_on_gpu1 && g.dense1.buffer));
+  // Optional decode dense-arena requantization (see dense_requant_target).
+  const auto src_type = static_cast<ggml_type>(q->meta.type);
+  const ggml_type want =
+      dense_arena ? dense_requant_target(src_type, shape[0], name) : src_type;
+  ggml_tensor *t = new_tensor(ctx, want, shape);
+  if (!t || ggml_nbytes(t) > q->meta.size_bytes)
+    return nullptr;
+  const bool requant = want != src_type;
   if (!dense_on_gpu1 && g.dense.buffer &&
       usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
       graph_dense_weight_name(name)) {
@@ -113,15 +180,17 @@ ggml_tensor *resident_tensor(
         return nullptr;
       }
       const auto t_memcpy_start = std::chrono::steady_clock::now();
-      const cudaError_t err = cudaMemcpy(
-          addr, q->host_ptr, q->meta.size_bytes, cudaMemcpyHostToDevice);
+      const bool uploaded =
+          requant ? upload_requantized(addr, q, want)
+                  : cudaMemcpy(addr, q->host_ptr, q->meta.size_bytes,
+                               cudaMemcpyHostToDevice) == cudaSuccess;
       owner.dense_upload_ms_total += std::chrono::duration<double, std::milli>(
                                         std::chrono::steady_clock::now() -
                                         t_memcpy_start)
                                         .count();
-      if (err != cudaSuccess) {
-        LOG_ERROR("[GGML-QWEN-FULL] dense device upload failed for %s: %s\n",
-                  name.c_str(), cudaGetErrorString(err));
+      if (!uploaded) {
+        LOG_ERROR("[GGML-QWEN-FULL] dense device upload failed for %s%s\n",
+                  name.c_str(), requant ? " (requantized)" : "");
         return nullptr;
       }
       owner.dense.used = aligned + alloc_size;
@@ -170,11 +239,13 @@ ggml_tensor *resident_tensor(
                   ggml_nbytes(t));
         return nullptr;
       }
-      const cudaError_t err = cudaMemcpy(
-          addr, q->host_ptr, q->meta.size_bytes, cudaMemcpyHostToDevice);
-      if (err != cudaSuccess) {
-        LOG_ERROR("[GGML-QWEN-FULL] dense1 device upload failed for %s: %s\n",
-                  name.c_str(), cudaGetErrorString(err));
+      const bool uploaded =
+          requant ? upload_requantized(addr, q, want)
+                  : cudaMemcpy(addr, q->host_ptr, q->meta.size_bytes,
+                               cudaMemcpyHostToDevice) == cudaSuccess;
+      if (!uploaded) {
+        LOG_ERROR("[GGML-QWEN-FULL] dense1 device upload failed for %s%s\n",
+                  name.c_str(), requant ? " (requantized)" : "");
         return nullptr;
       }
       owner.dense1.used = aligned + alloc_size;
@@ -271,9 +342,24 @@ bool init_device_dense_arena(FullGraph &g) {
     const int layer = name.rfind("blk.", 0) == 0 ? std::atoi(name.c_str() + 4) : -1;
     const bool on1 = g.gpu1 && layer >= 0 && gpu1_layer_block_covers(g, layer);
     size_t &acc = on1 ? bytes1 : bytes;
-    if (acc > SIZE_MAX - q.meta.size_bytes - kTensorSlack)
+    // Requantized dense tensors occupy less VRAM; size the arena for the form
+    // that will actually be uploaded.
+    size_t need = q.meta.size_bytes;
+    if (q.meta.shape.size() >= 2) {
+      const auto src = static_cast<ggml_type>(q.meta.type);
+      const ggml_type want =
+          dense_requant_target(src, static_cast<int64_t>(q.meta.shape[0]), name);
+      if (want != src) {
+        int64_t rows = 1;
+        for (size_t i = 1; i < q.meta.shape.size(); ++i)
+          rows *= static_cast<int64_t>(q.meta.shape[i]);
+        need = ggml_row_size(want, static_cast<int64_t>(q.meta.shape[0])) *
+               static_cast<size_t>(rows);
+      }
+    }
+    if (acc > SIZE_MAX - need - kTensorSlack)
       return false;
-    acc += q.meta.size_bytes + kTensorSlack;
+    acc += need + kTensorSlack;
     if (on1) ++tensors1; else ++tensors;
   }
   if (bytes == 0)
