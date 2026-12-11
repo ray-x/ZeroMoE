@@ -31,6 +31,10 @@
 
 extern "C" bool zeromoe_zm_lane_set(void * flag, void * stream, unsigned int epoch) __attribute__((weak));
 extern "C" bool zeromoe_zm_lane_notify(void * dev_flag, void * stream) __attribute__((weak));
+extern "C" bool zeromoe_zm_lane_export(const float * x, float * x_dev, float * x_host, int n_x,
+                                       const int * ids, int * ids_host, const float * w, float * w_host,
+                                       int n_rows, const int * pos, int * pos_host,
+                                       void * ready_dev, const void * epoch_dev, void * stream) __attribute__((weak));
 extern "C" void * zeromoe_zm_lane_epoch_dev() __attribute__((weak));
 
 // Device handshake context shared with kernels/math/zm_lane_flag.cu (identical
@@ -162,6 +166,9 @@ struct EarlyReadyLane {
                                  // distinct from `completed`, which marks run() finished (§3.8)
   bool skip_all_hot = false;
   bool async_output_copy = false;
+  // Device views of the pinned input/route buffers (zm_lane_export writes them).
+  float *input_dev_view = nullptr, *weights_dev_view = nullptr;
+  int32_t *ids_dev_view = nullptr, *position_dev_view = nullptr;
   // Per output row (slot): whether the device copy / the host output may hold nonzero bits.
   std::vector<uint8_t> gpu_row_nonzero, host_row_nonzero;
   // Async cold-expert lane: a device flag the lane sets once its output copy
@@ -812,6 +819,25 @@ struct EarlyReadyLane {
         cudaEventRecordWithFlags(event, stream, cudaEventRecordExternal);
   }
 
+  // Device addresses of the pinned input/route buffers, so one export kernel can write them directly.
+  bool map_pinned_views() {
+    if (input_dev_view) return true;
+    void *pin_dev = nullptr;
+    if (!pinned.get() || cudaHostGetDevicePointer(&pin_dev, pinned.get(), 0) != cudaSuccess) {
+      cudaGetLastError();
+      return false;
+    }
+    const auto view = [&](const void *p) {
+      return static_cast<char *>(pin_dev) +
+             (static_cast<const char *>(p) - reinterpret_cast<const char *>(pinned.get()));
+    };
+    input_dev_view = reinterpret_cast<float *>(view(input));
+    weights_dev_view = reinterpret_cast<float *>(view(weights));
+    ids_dev_view = reinterpret_cast<int32_t *>(view(ids));
+    position_dev_view = reinterpret_cast<int32_t *>(view(position));
+    return true;
+  }
+
   bool enqueue(const ggml_tensor *node, cudaStream_t stream) {
     if (node->type == GGML_TYPE_I32 && stage_source) {
       GGML_ASSERT(cudaMemcpyAsync(prediction_ids, node->src[0]->data, k * sizeof(int32_t),
@@ -841,17 +867,29 @@ struct EarlyReadyLane {
                                cudaMemcpyDeviceToHost, stream), "stage route readback");
     }
     const size_t rows = static_cast<size_t>(k) * n_tok;
-    checked(cudaMemcpyAsync(node->data, node->src[0]->data, d * n_tok * sizeof(float),
-                            cudaMemcpyDeviceToDevice, stream), "input snapshot");
-    checked(cudaMemcpyAsync(input, node->data, d * n_tok * sizeof(float),
-                            cudaMemcpyDeviceToHost, stream), "input readback");
-    checked(cudaMemcpyAsync(ids, node->src[2]->data, rows * sizeof(int32_t),
-                            cudaMemcpyDeviceToHost, stream), "route readback");
-    checked(cudaMemcpyAsync(weights, node->src[3]->data, rows * sizeof(float),
-                            cudaMemcpyDeviceToHost, stream), "weight readback");
-    if (node->src[4])
-      checked(cudaMemcpyAsync(position, node->src[4]->data, sizeof(int32_t),
-                              cudaMemcpyDeviceToHost, stream), "position readback");
+    if (zeromoe_zm_lane_export && map_pinned_views()) {
+      // One kernel instead of the D2D snapshot and four D2H readbacks: fewer graph nodes, and the
+      // event below completes as soon as the kernel's mapped writes land.
+      checked(zeromoe_zm_lane_export(static_cast<const float *>(node->src[0]->data),
+                  static_cast<float *>(node->data), input_dev_view, int(d * n_tok),
+                  static_cast<const int *>(node->src[2]->data), ids_dev_view,
+                  static_cast<const float *>(node->src[3]->data), weights_dev_view, int(rows),
+                  node->src[4] ? static_cast<const int *>(node->src[4]->data) : nullptr,
+                  node->src[4] ? position_dev_view : nullptr, nullptr, nullptr, stream)
+                  ? cudaSuccess : cudaErrorUnknown, "fork export");
+    } else {
+      checked(cudaMemcpyAsync(node->data, node->src[0]->data, d * n_tok * sizeof(float),
+                              cudaMemcpyDeviceToDevice, stream), "input snapshot");
+      checked(cudaMemcpyAsync(input, node->data, d * n_tok * sizeof(float),
+                              cudaMemcpyDeviceToHost, stream), "input readback");
+      checked(cudaMemcpyAsync(ids, node->src[2]->data, rows * sizeof(int32_t),
+                              cudaMemcpyDeviceToHost, stream), "route readback");
+      checked(cudaMemcpyAsync(weights, node->src[3]->data, rows * sizeof(float),
+                              cudaMemcpyDeviceToHost, stream), "weight readback");
+      if (node->src[4])
+        checked(cudaMemcpyAsync(position, node->src[4]->data, sizeof(int32_t),
+                                cudaMemcpyDeviceToHost, stream), "position readback");
+    }
     if (ready_dev && zeromoe_zm_lane_notify)
       zeromoe_zm_lane_notify(ready_dev, stream);
     cudaStreamCaptureStatus capture;

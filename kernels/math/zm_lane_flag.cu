@@ -71,6 +71,48 @@ bool zeromoe_zm_lane_set(void * flag, void * stream, unsigned int epoch) {
 // memory, so the lane worker can spin on a plain host load instead of paying a
 // CUDA event wake (~0.36 ms/layer measured). The value is constant, so it is
 // capture-safe; the host clears the word once per window.
+// Lane fork: one kernel replaces the input snapshot (D2D), the four
+// readbacks (D2H memcpy nodes) and the doorbell. It writes the layer input to
+// the device snapshot and to pinned host memory, the routes/weights/position to
+// pinned host memory, fences, and (device handoff only) stores the window
+// epoch in the doorbell.
+__global__ void zm_lane_export_kernel(const float * x, float * x_dev, float * x_host, int n_x,
+                                      const int * ids, int * ids_host,
+                                      const float * w, float * w_host, int n_rows,
+                                      const int * pos, int * pos_host,
+                                      volatile unsigned int * ready, const unsigned int * epoch) {
+    for (int j = threadIdx.x; j < n_x; j += blockDim.x) {
+        const float v = x[j];
+        x_dev[j] = v;
+        x_host[j] = v;
+    }
+    for (int j = threadIdx.x; j < n_rows; j += blockDim.x) {
+        ids_host[j] = ids[j];
+        w_host[j] = w[j];
+    }
+    if (threadIdx.x == 0 && pos && pos_host) pos_host[0] = pos[0];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0 && ready && epoch) {
+        *ready = *epoch;
+        __threadfence_system();
+    }
+}
+
+bool zeromoe_zm_lane_export(const float * x, float * x_dev, float * x_host, int n_x,
+                            const int * ids, int * ids_host, const float * w, float * w_host,
+                            int n_rows, const int * pos, int * pos_host,
+                            void * ready_dev, const void * epoch_dev, void * stream) {
+    // ready_dev/epoch_dev are optional: the sync lane signals through its event instead.
+    if (!x || !x_dev || !x_host || !ids || !ids_host || !w || !w_host || !stream ||
+        (ready_dev == nullptr) != (epoch_dev == nullptr))
+        return false;
+    zm_lane_export_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
+        x, x_dev, x_host, n_x, ids, ids_host, w, w_host, n_rows, pos, pos_host,
+        (volatile unsigned int *) ready_dev, (const unsigned int *) epoch_dev);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 bool zeromoe_zm_lane_notify(void * dev_flag, void * stream) {
     if (!dev_flag || !stream)
         return false;
