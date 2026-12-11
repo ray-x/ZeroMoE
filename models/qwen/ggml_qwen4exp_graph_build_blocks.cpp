@@ -5,6 +5,9 @@
 // declarations live in ggml_qwen4exp_graph_internal.hpp.
 
 #include "ggml_qwen4exp_graph_internal.hpp"
+
+#include <map>
+#include <mutex>
 #include <atomic>
 #include <fcntl.h>
 #include "full_graph_boundary_probe.hpp"
@@ -113,6 +116,15 @@ ggml_tensor *build_gdn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
   diag("gdn_decay", glog);
   ggml_tensor *beta = ggml_sigmoid(ctx, beta_raw);
   diag("gdn_beta", beta);
+  // GDN sub-phase split (ZEROMOE_QWEN4EXP_DECODE_MARKERS=1): 4 extra marker
+  // nodes per GDN layer at slots 1000+5*layer+k so the attention phase can be
+  // attributed to projections / conv+norm / recurrent core / output projection.
+  const int gdn_slot = 1000 + 6 * layer;
+  const bool gdn_split = g.decode_mode && g.decode_markers_enabled;
+  if (gdn_split &&
+      !build_decode_timing_marker(g, beta, "gdn_sub_proj", gdn_slot + 0))
+    return nullptr;
+
 
   // Materialize the transpose first so the concat sees two contiguous inputs.
   // Concatenating the *view* (ggml_concat(hist, transpose(qkv), 0)) made the
@@ -125,8 +137,14 @@ ggml_tensor *build_gdn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
   if (!conv_in)
     return nullptr;
   diag("gdn_conv_in", conv_in);
+  if (gdn_split &&
+      !build_decode_timing_marker(g, conv_in, "gdn_sub_prep", gdn_slot + 1))
+    return nullptr;
   ggml_tensor *conv = ggml_silu(ctx, ggml_ssm_conv(ctx, conv_in, w_conv));
   diag("gdn_conv", conv);
+  if (gdn_split &&
+      !build_decode_timing_marker(g, conv, "gdn_sub_conv", gdn_slot + 2))
+    return nullptr;
   const size_t row = ggml_row_size(GGML_TYPE_F32, g.conv_dim);
   ggml_tensor *q =
       ggml_view_4d(ctx, conv, g.gdn_hd, g.Hk_gdn, g.S, 1,
@@ -145,13 +163,34 @@ ggml_tensor *build_gdn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
   const float eps = g.engine->model_file.architecture_config.eps;
   const float q_norm_n = static_cast<float>(q->ne[0]);
   const float k_norm_n = static_cast<float>(k->ne[0]);
-  q = ggml_scale(ctx, ggml_rms_norm(ctx, q, eps / q_norm_n),
-                 1.0f / std::sqrt(q_norm_n));
-  k = ggml_scale(ctx, ggml_rms_norm(ctx, k, eps / k_norm_n),
-                 1.0f / std::sqrt(k_norm_n));
+  // Q and K are adjacent head ranges of the same conv row (q at 0, k at
+  // key_dim) and normalize with the same width and eps, so one RMS norm over
+  // the [q|k] view replaces two norms plus two scales. Per-row math and
+  // rounding are unchanged (same kernel, same reduction over gdn_hd), it only
+  // drops two dependency-chained launches per GDN layer.
+  if (q_norm_n == k_norm_n) {
+    ggml_tensor *qk_all =
+        ggml_view_4d(ctx, conv, g.gdn_hd, 2 * g.Hk_gdn, g.S, 1,
+                     ggml_row_size(GGML_TYPE_F32, g.gdn_hd), row, row * g.S, 0);
+    ggml_tensor *qk = ggml_scale(ctx, ggml_rms_norm(ctx, qk_all, eps / q_norm_n),
+                                 1.0f / std::sqrt(q_norm_n));
+    const size_t qk_head = ggml_row_size(GGML_TYPE_F32, g.gdn_hd);
+    q = ggml_view_4d(ctx, qk, g.gdn_hd, g.Hk_gdn, g.S, 1, qk_head, qk->nb[2],
+                     qk->nb[3], 0);
+    k = ggml_view_4d(ctx, qk, g.gdn_hd, g.Hk_gdn, g.S, 1, qk_head, qk->nb[2],
+                     qk->nb[3], qk_head * static_cast<size_t>(g.Hk_gdn));
+  } else {
+    q = ggml_scale(ctx, ggml_rms_norm(ctx, q, eps / q_norm_n),
+                   1.0f / std::sqrt(q_norm_n));
+    k = ggml_scale(ctx, ggml_rms_norm(ctx, k, eps / k_norm_n),
+                   1.0f / std::sqrt(k_norm_n));
+  }
   diag("gdn_q_norm", q);
   diag("gdn_k_norm", k);
   diag("gdn_v", v);
+  if (gdn_split &&
+      !build_decode_timing_marker(g, k, "gdn_sub_norm", gdn_slot + 3))
+    return nullptr;
   glog = ggml_reshape_4d(ctx, glog, 1, g.Hv_gdn, g.S, 1);
   beta = ggml_reshape_4d(ctx, beta, 1, g.Hv_gdn, g.S, 1);
   diag("gdn_state_in", state_in);
@@ -205,6 +244,9 @@ ggml_tensor *build_gdn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
   }
   diag("gdn_output", gdn);
   diag("gdn_core", core);
+  if (gdn_split &&
+      !build_decode_timing_marker(g, core, "gdn_sub_core", gdn_slot + 4))
+    return nullptr;
   // *state_out is kept in the op's own NATIVE layout (ne[0]=k, ne[1]=v; see
   // the gdn_state_transpose_host comment above) because the full-graph
   // decode self-loop feeds this same tensor straight back into
@@ -249,6 +291,9 @@ ggml_tensor *build_gdn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
   ggml_tensor *out_input = ggml_reshape_2d(ctx, gated, g.value_dim, g.S);
   ggml_tensor *out = ggml_mul_mat(ctx, w_out, out_input);
   diag("gdn_output_projection", out);
+  if (gdn_split &&
+      !build_decode_timing_marker(g, out, "gdn_sub_out", gdn_slot + 5))
+    return nullptr;
   ggml_tensor *history_view =
       ggml_view_3d(ctx, conv_in, g.d_conv - 1, g.conv_dim, 1,
                    conv_in->nb[1], conv_in->nb[2],
@@ -421,6 +466,103 @@ ggml_tensor *build_full_attention(FullGraph &g, ggml_context *ctx,
 // device-resident cache with one set_rows node.  The graph therefore carries
 // the cache update, attention, and output projection in the same scheduler
 // submission; no host K/V readback is needed between tokens.
+// QKV fusion for the full-attention layers: q, k and v read the same input, so
+// one [q|k|v] weight turns three projection matvecs into one (build_gdn's own
+// pattern). The merged block is copied once from the three resident weights and
+// reused by every graph rebuild; each output row keeps its own dot product, so
+// the logits stay bit-identical. ZEROMOE_QKV_FUSED gates it for same-binary A/B.
+static ggml_tensor *merged_qkv_weight(FullGraph &g, ggml_context *ctx, int layer,
+                                      ggml_tensor *w_q, ggml_tensor *w_k,
+                                      ggml_tensor *w_v) {
+  if (std::getenv("ZEROMOE_NO_QKV_FUSED")) return nullptr;
+  if (!w_q || !w_k || !w_v || !w_q->data || !w_k->data || !w_v->data) return nullptr;
+  if (w_q->type != w_k->type || w_q->type != w_v->type) return nullptr;
+  if (w_q->ne[0] != w_k->ne[0] || w_q->ne[0] != w_v->ne[0]) return nullptr;
+  // q carries its output gate too ([q | gate], 2*H*hd rows); the attention view
+  // takes the first H*hd as q. k and v are Hkv*hd rows each.
+  if (w_q->ne[1] < int64_t(g.H) * g.hd ||
+      w_k->ne[1] != int64_t(g.Hkv) * g.hd ||
+      w_v->ne[1] != int64_t(g.Hkv) * g.hd)
+    return nullptr;  // not the separate q/k/v layout (e.g. a fused-tensor model)
+  const int64_t rows = w_q->ne[1] + w_k->ne[1] + w_v->ne[1];
+  static std::mutex bufs_mu;
+  static std::map<int, ggml_backend_buffer_t> bufs;
+  ggml_backend_buffer_t buf = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(bufs_mu);
+    auto &slot = bufs[layer];
+    if (!slot) {
+      ggml_tensor *probe = ggml_new_tensor_2d(ctx, w_q->type, w_q->ne[0], rows);
+      if (!probe) return nullptr;
+      slot = ggml_backend_alloc_buffer(g.cuda, ggml_nbytes(probe));
+      if (!slot) return nullptr;
+      auto *base = static_cast<uint8_t *>(ggml_backend_buffer_get_base(slot));
+      const size_t bq = ggml_nbytes(w_q), bk = ggml_nbytes(w_k);
+      const bool ok =
+          cudaMemcpy(base, w_q->data, bq, cudaMemcpyDeviceToDevice) == cudaSuccess &&
+          cudaMemcpy(base + bq, w_k->data, bk, cudaMemcpyDeviceToDevice) == cudaSuccess &&
+          cudaMemcpy(base + bq + bk, w_v->data, ggml_nbytes(w_v),
+                     cudaMemcpyDeviceToDevice) == cudaSuccess;
+      if (!ok) {
+        cudaGetLastError();
+        ggml_backend_buffer_free(slot);
+        slot = nullptr;
+        return nullptr;
+      }
+      LOG_INFO("[QKV-FUSED] layer=%d merged %lldx%lld (%lld+%lld+%lld rows)\n", layer,
+               (long long) w_q->ne[0], (long long) rows, (long long) w_q->ne[1],
+               (long long) w_k->ne[1], (long long) w_v->ne[1]);
+    }
+    buf = slot;
+  }
+  ggml_tensor *merged = ggml_new_tensor_2d(ctx, w_q->type, w_q->ne[0], rows);
+  if (!merged) return nullptr;
+  if (ggml_backend_tensor_alloc(buf, merged, ggml_backend_buffer_get_base(buf)) !=
+      GGML_STATUS_SUCCESS)
+    return nullptr;
+  ggml_backend_sched_set_tensor_backend(g.sched, merged, g.cuda);
+  ggml_set_name(merged, ("qwen35_qkv_merged_l" + std::to_string(layer)).c_str());
+  return merged;
+}
+
+// Second-device copy of the row range [cut, N) of a weight, for the dual-card
+// row split. The backend buffer is cached for the session; the tensor is bound
+// fresh in each graph context (caching the tensor dangles on rebuild).
+static ggml_tensor *zm_split_weight_hi(FullGraph &g, ggml_tensor *w, int64_t cut) {
+  if (!g.gpu1 || !w || !w->data) return nullptr;
+  const int64_t N = w->ne[1];
+  if (cut <= 0 || cut >= N) return nullptr;
+  struct Cached { ggml_backend_buffer_t buf = nullptr; void * base = nullptr; };
+  static std::mutex mu;
+  static std::map<std::pair<const void *, int64_t>, Cached> cached;
+  ggml_backend_buffer_t buf = nullptr;
+  void * base = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    auto it = cached.find({w->data, cut});
+    if (it != cached.end()) { buf = it->second.buf; base = it->second.base; }
+  }
+  if (!buf) {
+    const size_t bytes = w->nb[1] * (size_t) (N - cut);
+    buf = ggml_backend_alloc_buffer(g.gpu1, bytes);
+    if (!buf) return nullptr;
+    base = ggml_backend_buffer_get_base(buf);
+    const char *src = static_cast<const char *>(w->data) + w->nb[1] * (size_t) cut;
+    if (cudaMemcpyPeer(base, g.gpu1_device, src, g.device, bytes) != cudaSuccess) {
+      cudaGetLastError();
+      ggml_backend_buffer_free(buf);
+      return nullptr;
+    }
+    { std::lock_guard<std::mutex> lk(mu); cached[{w->data, cut}] = Cached{buf, base}; }
+    LOG_INFO("[ROWSPLIT] weight rows [%lld,%lld) on device %d (%.1f MB)\n",
+             (long long) cut, (long long) N, g.gpu1_device, bytes / 1e6);
+  }
+  ggml_tensor *hi = ggml_new_tensor_2d(g.ctx, w->type, w->ne[0], N - cut);
+  if (!hi || ggml_backend_tensor_alloc(buf, hi, base) != GGML_STATUS_SUCCESS) return nullptr;
+  ggml_backend_sched_set_tensor_backend(g.sched, hi, g.gpu1);
+  return hi;
+}
+
 ggml_tensor *build_full_attention_decode(
     FullGraph &g, ggml_context *ctx, ggml_tensor *cur, int layer,
     ggml_tensor *w_q, ggml_tensor *w_k, ggml_tensor *w_v, ggml_tensor *w_qn,
@@ -460,10 +602,19 @@ ggml_tensor *build_full_attention_decode(
   int n_kv_max = 0;
   if (qsa_layer(*g.engine, layer) && !qsa_build(g, ctx, cur, layer, g.kv_capacity, &mask, &n_kv_max))
     return nullptr;
+  ggml_tensor *w_qkv = merged_qkv_weight(g, ctx, layer, w_q, w_k, w_v);
+  ggml_tensor *w_qkv_hi = nullptr;
+  int64_t qkv_cut = 0;
+  if (w_qkv && std::getenv("ZEROMOE_ROWSPLIT_QKV")) {
+    qkv_cut = w_qkv->ne[1] * 9 / 20;
+    w_qkv_hi = zm_split_weight_hi(g, w_qkv, qkv_cut);
+    if (w_qkv_hi)
+      ggml_backend_sched_set_tensor_backend(g.sched, w_qkv, g.cuda);
+  }
   return qwen4exp_ops::attention_decode(
       attention, ctx, cur, w_q, w_k, w_v, w_qn, w_kn, w_o, k_storage,
       v_storage, g.positions, g.decode_indices, mask, nullptr, diag,
-      g.S, n_kv_max);
+      g.S, n_kv_max, w_qkv, w_qkv_hi, qkv_cut);
 }
 
 bool prepare_ple_embedding(FullGraph &g, std::vector<float> &embedding, int S,
@@ -548,7 +699,12 @@ bool prepare_ple_embedding(FullGraph &g, std::vector<float> &embedding, int S,
 
   std::vector<float> values(unique.size() * static_cast<size_t>(row_dim));
   std::atomic<bool> ok{true};
-#pragma omp parallel if (unique.size() > 32)
+  // A verify window needs 16 PLE rows per token (up to 128 at S=8). Forking an
+  // OpenMP team for that small gather leaves its workers competing with the
+  // graph's CPU-split expert nodes: at S=5 (80 rows) prepare went 0.11 -> 3.07
+  // ms per window. Keep every decode gather serial (~0.1 ms per 64 rows);
+  // prefill batches still get the parallel path.
+#pragma omp parallel if (!g.decode_mode && unique.size() > 64)
   {
     void *raw_mem = nullptr;
     if (posix_memalign(&raw_mem, 4096, static_cast<size_t>(rb)) != 0)

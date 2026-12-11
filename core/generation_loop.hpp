@@ -19,7 +19,10 @@
 #include "inkling2_graph.hpp"
 #include "inkling2_draft_checkpoint.hpp"
 #include "qwen4exp_graph_mtp.hpp"
+#include "dflash2_draft.hpp"
+#include "qwen/ggml_qwen4exp_graph.hpp"
 #include "shutdown.hpp"
+#include <unordered_map>
 #include <vector>
 #include <deque>
 #include <atomic>
@@ -35,6 +38,8 @@
 #include <cstdlib>
 #include <fstream>
 #include <limits>
+#include <ranges>
+#include <span>
 #include "request_stats.hpp"
 #include "logger.hpp"
 #include "generation_control.hpp"
@@ -398,26 +403,120 @@ struct ReasoningParser {
 class Sampler {
 public:
     std::mt19937 rng;
-    Sampler() { rng.seed(std::random_device{}()); }
+    // Support of the most recent probabilities() call: the ids with non-zero
+    // probability. Speculative decoding uses it to touch only the candidates.
+    inline static thread_local std::vector<int> last_support;
+    // Previous non-zero support per probability buffer: lets a support-driven
+    // call clear only what it wrote last time instead of zeroing all V entries.
+    inline static thread_local std::unordered_map<const float *, std::vector<int>>
+        prev_support;
+    Sampler() {
+        if (const char *seed = std::getenv("ZEROMOE_SAMPLING_SEED");
+            seed && seed[0]) {
+            rng.seed(static_cast<unsigned long>(std::strtoul(seed, nullptr, 10)));
+        } else {
+            rng.seed(std::random_device{}());
+        }
+    }
 
     // The distribution sample() draws from: one-hot on the first maximum at
     // temperature <= 0, otherwise softmax(logits / T) truncated to top_p.
     // Shared with speculative decoding so that verified drafts are accepted
     // against exactly the distribution ordinary decoding would sample.
-    static void probabilities(const std::vector<float>& logits, float temperature,
-                              float top_p, std::vector<float>& probs) {
+    static void probabilities(std::span<const float> logits, float temperature,
+                              float top_p, int top_k,
+                              std::vector<float>& probs,
+                              const std::vector<int>* support_in = nullptr) {
         int V = logits.size();
         if (temperature <= 0.0f) {
             probs.assign(V, 0.0f);
-            probs[std::distance(logits.begin(),
-                                std::max_element(logits.begin(), logits.end()))] = 1.0f;
+            const int arg = static_cast<int>(std::distance(
+                logits.begin(), std::max_element(logits.begin(), logits.end())));
+            probs[arg] = 1.0f;
+            last_support.assign(1, arg);
             return;
         }
 
+        const float inv_temp = 1.0f / std::max(temperature, 1e-4f);
+        // Reuse per-thread scratch across MTP rows. The 248K-token Qwen head
+        // used to allocate and initialize this full ID array on every sample.
+        thread_local std::vector<int> indices;
+        if (top_k > 0 && top_k < V) {
+            // A finite top-k sampler only needs probabilities for its K
+            // candidates. Select them from logits before the softmax so we
+            // avoid exponentiating and normalizing the rest of a 248K vocab.
+            const auto by_logit = [&](int a, int b) {
+                if (logits[a] != logits[b]) return logits[a] > logits[b];
+                return a < b;
+            };
+            const int candidate_count = std::min(top_k, V);
+            if (support_in &&
+                int(support_in->size()) >= std::min(top_k, V)) {
+                // Device top-k support: the same candidate set the scan would
+                // select, already known. Sorting here keeps the order and tie
+                // breaks identical to partial_sort_copy.
+                const int n = std::min<int>(candidate_count, int(support_in->size()));
+                indices.assign(support_in->begin(), support_in->begin() + n);
+                std::sort(indices.begin(), indices.end(), by_logit);
+                indices.resize(n);
+            } else {
+                indices.resize(candidate_count);
+                const auto all_ids = std::views::iota(0, V);
+                std::partial_sort_copy(all_ids.begin(), all_ids.end(),
+                                       indices.begin(), indices.end(), by_logit);
+            }
+
+            const float max_logit = logits[indices.front()];
+            std::vector<int> *prev = nullptr;
+            if (support_in && int(support_in->size()) >= std::min(top_k, V)) {
+                // Support-driven call: the buffer is zero outside its previous
+                // support, so clear just those entries.
+                prev = &prev_support[probs.data()];
+                if (probs.size() != size_t(V)) probs.resize(size_t(V), 0.0f);
+                for (int id : *prev)
+                    if (id >= 0 && id < V) probs[size_t(id)] = 0.0f;
+            } else {
+                probs.assign(V, 0.0f);
+            }
+            float sum_probs = 0.0f;
+            const int kept_total = int(indices.size());
+            for (int i = 0; i < kept_total; ++i) {
+                const int id = indices[i];
+                probs[id] = std::exp((logits[id] - max_logit) * inv_temp);
+                sum_probs += probs[id];
+            }
+            for (int i = 0; i < kept_total; ++i)
+                probs[indices[i]] /= sum_probs;
+
+            int kept = kept_total;
+            if (top_p > 0.0f && top_p < 1.0f) {
+                float cumulative_prob = 0.0f;
+                int keep_count = kept_total;
+                for (int i = 0; i < kept_total; ++i) {
+                    cumulative_prob += probs[indices[i]];
+                    if (cumulative_prob >= top_p) {
+                        keep_count = i + 1;
+                        break;
+                    }
+                }
+                float new_sum = 0.0f;
+                for (int i = 0; i < keep_count; ++i)
+                    new_sum += probs[indices[i]];
+                for (int i = keep_count; i < kept_total; ++i)
+                    probs[indices[i]] = 0.0f;
+                for (int i = 0; i < keep_count; ++i)
+                    probs[indices[i]] /= new_sum;
+                kept = keep_count;
+            }
+            last_support.assign(indices.begin(), indices.begin() + kept);
+            if (prev) prev->assign(indices.begin(), indices.begin() + kept);
+            return;
+        }
+
+        last_support.clear();
         float max_logit = *std::max_element(logits.begin(), logits.end());
         probs.resize(V);
         float sum_probs = 0.0f;
-        float inv_temp = 1.0f / std::max(temperature, 1e-4f);
 
         for (int i = 0; i < V; ++i) {
             probs[i] = std::exp((logits[i] - max_logit) * inv_temp);
@@ -426,18 +525,35 @@ public:
         for (int i = 0; i < V; ++i) probs[i] /= sum_probs;
 
         if (top_p > 0.0f && top_p < 1.0f) {
-            std::vector<int> indices(V);
+            indices.resize(V);
             std::iota(indices.begin(), indices.end(), 0);
-            std::sort(indices.begin(), indices.end(), [&](int a, int b) { return probs[a] > probs[b]; });
 
-            float cumulative_prob = 0.0f;
+            // The Qwen vocabulary has 248K entries, but top-p usually reaches
+            // its mass in a small prefix. Sorting every token for every
+            // sampled MTP step dominates decode time. Grow the sorted prefix
+            // until it contains the full top-p mass; partial_sort guarantees
+            // that prefix is the same descending probability order each time.
+            const auto by_probability = [&](int a, int b) {
+                if (probs[a] != probs[b]) return probs[a] > probs[b];
+                return a < b;
+            };
+            int prefix = std::min(V, 64);
             int keep_count = V;
-            for (int i = 0; i < V; ++i) {
-                cumulative_prob += probs[indices[i]];
-                if (cumulative_prob >= top_p) {
-                    keep_count = i + 1;
-                    break;
+            while (true) {
+                std::partial_sort(indices.begin(), indices.begin() + prefix,
+                                  indices.end(), by_probability);
+                float cumulative_prob = 0.0f;
+                bool reached_top_p = false;
+                for (int i = 0; i < prefix; ++i) {
+                    cumulative_prob += probs[indices[i]];
+                    if (cumulative_prob >= top_p) {
+                        keep_count = i + 1;
+                        reached_top_p = true;
+                        break;
+                    }
                 }
+                if (reached_top_p || prefix == V) break;
+                prefix = std::min(V, prefix * 2);
             }
 
             float new_sum = 0.0f;
@@ -447,13 +563,15 @@ public:
         }
     }
 
-    int sample(std::vector<float>& logits, float temperature, float top_p) {
+    int sample(std::vector<float>& logits, float temperature, float top_p,
+               int top_k) {
         int V = logits.size();
         if (temperature <= 0.0f) {
             return std::distance(logits.begin(), std::max_element(logits.begin(), logits.end()));
         }
         std::vector<float> probs;
-        probabilities(logits, temperature, top_p, probs);
+        probabilities(std::span<const float>(logits), temperature, top_p,
+                      top_k, probs);
 
         std::uniform_real_distribution<float> dist(0.0f, 1.0f);
         float target = dist(rng);
@@ -514,7 +632,7 @@ struct RequestStatsScope {
 inline void generate_text(StreamingEngine& engine, RAMSafetyManager& ram_mgr, GGUFTokenizer& tokenizer,
                    LockFreePrefetcher& prefetcher,
                    const std::vector<int>& prompt_ids, int max_new_tokens, int eos_id,
-                   float temperature = 0.7f, float top_p = 0.90f,
+                   float temperature = 0.7f, float top_p = 0.90f, int top_k = 0,
                    float repeat_penalty = 1.0f,
                    GenerationControl *control = nullptr) {
     auto cancelled = [&] {
@@ -1133,6 +1251,87 @@ const bool token_loop_diag_enabled =
                                : 0.0)
                        << "ms\n";
     check_hidden_finite("after prefill", hidden_states.data(), hidden_states.size());
+    // DFlash2 drafter acceptance probe: teacher-forced over the prompt using the
+    // taps the graph published (ZEROMOE_DFLASH2_TAPS). Reports per-position
+    // acceptance so the p2 >= 0.55 onboarding gate can be decided.
+    // DFlash2 generated-stream acceptance harness: the tap rows of the prompt
+    // (from the prefill graph) plus one row per generated token, so the
+    // teacher-forced probe runs over the target's own greedy stream instead of
+    // prompt text.
+    const char *df2_stream = std::getenv("ZEROMOE_DFLASH2_STREAM_PROBE");
+    std::vector<float> df2_taps;
+    std::vector<int> df2_toks;
+    if (std::getenv("ZEROMOE_DFLASH2_TAPS") && !prompt_ids.empty()) {
+      std::vector<float> tap_rows;
+      const int D = (int)engine.model_file.architecture_config.hidden;
+      if (qwen4exp_read_dflash2_taps(5, D, tap_rows)) {
+        zeromoe::dflash2::ProbeStats st;
+        std::string perr;
+        if (zeromoe::dflash2::probe_acceptance(tap_rows.data(), 5, D, prompt_ids, st, perr)) {
+          const double n = st.positions ? double(st.positions) : 1.0;
+          double tpp = 1.0;
+          LOG_INFO("[DFLASH2-PROBE] positions=%ld draft_ms=%.2f p1..p7 = %.3f %.3f %.3f %.3f %.3f %.3f %.3f",
+                   st.positions, st.positions ? st.ms_sum / double(st.positions) : 0.0,
+                   st.accepted[0] / n, st.accepted[1] / n, st.accepted[2] / n,
+                   st.accepted[3] / n, st.accepted[4] / n, st.accepted[5] / n,
+                   st.accepted[6] / n);
+          for (int k = 0; k < 7; ++k) tpp += st.accepted[k] / n;
+          LOG_INFO(" tokens/pass~%.2f\n", tpp);
+          LOG_INFO("[DFLASH2-ORACLE] slot k: top1/top4/top16 (truth rank) =");
+          for (int k = 0; k < 7; ++k)
+            LOG_INFO(" %d:%.3f/%.3f/%.3f (mean rank %.1f)", k + 1,
+                     st.topk[k][0] / n, st.topk[k][1] / n, st.topk[k][2] / n,
+                     st.rank_sum[k] / n);
+        } else {
+          LOG_WARN("[DFLASH2-PROBE] %s\n", perr.c_str());
+        }
+      } else {
+        LOG_WARN("[DFLASH2-PROBE] no taps captured\n");
+      }
+      // Gold-context check: the drafter's restricted head on the target's own
+      // pre-head hidden must reproduce the target's greedy next token.
+      std::vector<float> head_rows;
+      const bool have_head = qwen4exp_read_dflash2_head_in(D, head_rows);
+      if (have_head) {
+        if (const char *hp = std::getenv("ZEROMOE_DFLASH2_HEAD_IN_DUMP")) {
+          if (FILE *hf = std::fopen(hp, "wb")) {
+            std::fwrite(head_rows.data(), sizeof(float), head_rows.size(), hf);
+            std::fclose(hf);
+          }
+        }
+      }
+      if (have_head) {
+      // Gold reference: same position, target's own logits argmax vs our head.
+      std::vector<int32_t> tgt_am;
+      if (qwen4exp_read_dflash2_argmax(tgt_am) && !head_rows.empty() &&
+          head_rows.size() >= tgt_am.size() * (size_t)D) {
+        long am = 0, an = 0;
+        std::string aerr;
+        if (zeromoe::dflash2::probe_gold_vs_argmax(head_rows.data(), head_rows.size() / (size_t)D, D, tgt_am, am, an, aerr))
+          LOG_INFO("[DFLASH2-GOLD-ARGMAX] rows=%ld head_match=%.3f\n", an,
+                   an ? double(am) / double(an) : 0.0);
+        else
+          LOG_WARN("[DFLASH2-GOLD-ARGMAX] %s\n", aerr.c_str());
+      }
+      }
+      if (have_head &&
+          head_rows.size() >= prompt_ids.size() * (size_t)D) {
+        long gm = 0, gn = 0;
+        std::string gerr;
+        if (zeromoe::dflash2::probe_gold_head(head_rows.data(), D, prompt_ids, gm, gn, gerr))
+          LOG_INFO("[DFLASH2-GOLD] positions=%ld head_match=%.3f\n", gn,
+                   gn ? double(gm) / double(gn) : 0.0);
+        else
+          LOG_WARN("[DFLASH2-GOLD] %s\n", gerr.c_str());
+      } else {
+        LOG_WARN("[DFLASH2-GOLD] no head_in captured\n");
+      }
+      if (df2_stream && !tap_rows.empty() && tap_rows.size() >= prompt_ids.size() * 5 * (size_t)D) {
+        df2_taps.assign(tap_rows.begin(),
+                        tap_rows.begin() + prompt_ids.size() * 5 * (size_t)D);
+        df2_toks = prompt_ids;
+      }
+    }
     // Snapshot the end-of-prompt state for the next request. Saved AFTER
     // prefill and before any decode token, so the cache always corresponds to
     // exactly this prompt -- decode writes dense KV at positions >= N and
@@ -1239,7 +1438,8 @@ const bool token_loop_diag_enabled =
     bool mtp_started = false;
     const int mtp_eos_id = ignore_eos ? -1 : eos_id;
     const bool mtp_context_ready =
-        engine.mtp_enabled && pc_reuse == 0 && pc_n_new == prompt_ids.size() &&
+        (engine.mtp_enabled || engine.dflash2_enabled) && pc_reuse == 0 &&
+        pc_n_new == prompt_ids.size() &&
         !prompt_ids.empty();
     // Inkling 2 Mini's DSpark draft: greedy requests only, from an empty cache.
     const bool inkling_dspark_ready = graph_model && inkling2_dspark_loaded(engine) && pc_reuse == 0 &&
@@ -1309,7 +1509,7 @@ const bool token_loop_diag_enabled =
                 LOG_ERROR("[INKLING2-DSPARK] %s\n", engine.qwen4exp_full_graph_failure.c_str());
                 return;
             }
-        } else if (engine.mtp_graph_native) {
+        } else if (engine.mtp_graph_native || engine.dflash2_enabled) {
             // Graph-native: the target stays on the full graph and every token
             // is verified by it. A failure fails the request; there is no
             // fallback to the layered speculator or to plain decoding once
@@ -1318,26 +1518,61 @@ const bool token_loop_diag_enabled =
             // Exactly the distribution the ordinary decode loop samples from:
             // the optional repetition penalty (generated tokens only), then
             // temperature / top-p.
+            std::vector<float> mtp_sampling_work;
             const zeromoe::graph::SpecDistribution mtp_distribution =
                 [&](std::span<const float> step_logits,
                     const std::vector<int> &context, std::vector<float> &probs) {
                     ZE_NVTX("mtp.sampling");
-                    std::vector<float> work(step_logits.begin(), step_logits.end());
+                    const auto t_probs = std::chrono::steady_clock::now();
                     if (const float penalty = repeat_penalty;
                         penalty != 1.0f) {
+                        mtp_sampling_work.assign(step_logits.begin(),
+                                                 step_logits.end());
                         constexpr int REPETITION_WINDOW = 64;
                         const int start =
                             std::max((int)prompt_ids.size(),
                                      (int)context.size() - REPETITION_WINDOW);
                         for (int i = start; i < (int)context.size(); ++i) {
                             const int tok = context[i];
-                            if (tok < 0 || tok >= (int)work.size()) continue;
-                            float &l = work[tok];
+                            if (tok < 0 || tok >= (int)mtp_sampling_work.size()) continue;
+                            float &l = mtp_sampling_work[tok];
                             l = (l > 0.0f) ? (l / penalty) : (l * penalty);
                         }
+                        Sampler::probabilities(mtp_sampling_work, temperature,
+                                               top_p, top_k, probs);
+                    } else {
+                        Sampler::probabilities(step_logits, temperature,
+                                               top_p, top_k, probs,
+                                               zeromoe::graph::detail::g_input_support);
                     }
-                    Sampler::probabilities(work, temperature, top_p, probs);
+                    if (const char *prof = std::getenv("ZEROMOE_SAMPLING_PROFILE");
+                        prof && prof[0]) {
+                        static double total_ms = 0.0;
+                        static uint64_t calls = 0;
+                        const double dt = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_probs).count();
+                        total_ms += dt;
+                        if (++calls % 200 == 0)
+                            LOG_INFO("[SAMPLING-PROFILE] calls=%llu total=%.1f ms avg=%.3f ms\n",
+                                     (unsigned long long) calls, total_ms,
+                                     total_ms / double(calls));
+                    }
                     return true;
+                };
+            // Support of the sampler's most recent distribution: the ids with
+            // non-zero probability, so the speculative residual and draws skip
+            // the rest of the 248K vocabulary.
+            const zeromoe::graph::SpecSupport mtp_support =
+                [](std::vector<int> &out) {
+                    // ZEROMOE_DENSE_SAMPLING forces the dense 248K passes, so
+                    // one binary can A/B the sparse path bit-for-bit.
+                    if (const char *dense = std::getenv("ZEROMOE_DENSE_SAMPLING");
+                        dense && dense[0]) {
+                        out.clear();
+                        return false;
+                    }
+                    out = Sampler::last_support;
+                    return !out.empty();
                 };
             zeromoe::graph::SpecGreedy mtp_greedy;
             if (temperature <= 0.0f) {
@@ -1351,10 +1586,15 @@ const bool token_loop_diag_enabled =
             }
             LOG_INFO("[MTP-GREEDY] selector=%s temperature=%.3f\n",
                      mtp_greedy ? "direct-argmax" : "probability-vector", temperature);
-            mtp_started = qwen4exp_graph_mtp_run(
-                engine, ram_mgr, prefetcher, prompt_ids, logits, max_new_tokens,
-                mtp_eos_id, mtp_distribution, sequence, sampler.rng, emit_mtp,
-                mtp_error, mtp_greedy);
+            mtp_started = engine.dflash2_enabled
+                ? qwen4exp_graph_dflash2_run(
+                      engine, ram_mgr, prefetcher, prompt_ids, logits, max_new_tokens,
+                      mtp_eos_id, mtp_distribution, sequence, sampler.rng, emit_mtp,
+                      mtp_error, mtp_greedy)
+                : qwen4exp_graph_mtp_run(
+                      engine, ram_mgr, prefetcher, prompt_ids, logits, max_new_tokens,
+                      mtp_eos_id, mtp_distribution, sequence, sampler.rng, emit_mtp,
+                      mtp_error, mtp_greedy, mtp_support);
             if (!mtp_started) {
                 engine.qwen4exp_full_graph_failure =
                     "graph-native MTP failed: " + mtp_error;
@@ -1549,7 +1789,7 @@ const bool token_loop_diag_enabled =
                 LOG_STREAM_DEBUG() << "[TF-NLL] step=" << step << " nll=" << nll << "\n";
             }
         }
-        const int sampled_token = has_teacher_token ? teacher_tokens[step] : sampler.sample(logits, temperature, top_p);
+        const int sampled_token = has_teacher_token ? teacher_tokens[step] : sampler.sample(logits, temperature, top_p, top_k);
         // Exact sequential draft-follow: compare the target's own one-token
         // argmax with the draft. The output is never changed; a mismatch only
         // ends the block and, after repeated first-slot misses, stops drafting.
@@ -1747,6 +1987,17 @@ const bool token_loop_diag_enabled =
         engine.qwen4exp_full_graph_logits_target_size = 0;
         if (!engine.qwen4exp_full_graph_failure.empty())
             return;
+        // DFlash2 stream probe: row j must be the taps of the forward whose
+        // input was token j at position j. Read them right after that forward;
+        // reading before it returned the previous position's taps (one-row lag).
+        if (df2_stream) {
+          std::vector<float> row;
+          if (qwen4exp_read_dflash2_taps(5, D, row) && row.size() >= 5 * (size_t)D &&
+              df2_toks.size() == (size_t)pos) {
+            df2_taps.insert(df2_taps.end(), row.begin(), row.begin() + 5 * (size_t)D);
+            df2_toks.push_back(next_token);
+          }
+        }
         if (hc_active && !engine.full_graph_output_ready && !engine.qwen4exp_full_graph_output_ready &&
             !engine.glm5next_full_graph_output_ready &&
             !engine.deepseek_v4_full_graph_output_ready)
@@ -1804,7 +2055,49 @@ const bool token_loop_diag_enabled =
                      diag_loop_iter_ms - diag_preproc_ms - diag_embed_ms - token_wall_ms - diag_vramlog_delta_ms);
         }
     }
-    
+
+    if (df2_stream && df2_toks.size() > 48 && df2_taps.size() >= df2_toks.size() * 5 * (size_t)D) {
+      zeromoe::dflash2::ProbeStats st;
+      std::string perr;
+      if (zeromoe::dflash2::probe_acceptance(df2_taps.data(), 5, D, df2_toks, st, perr)) {
+        const double n = st.positions ? double(st.positions) : 1.0;
+        double tpp = 1.0;
+        for (int k = 0; k < 7; ++k) tpp += st.accepted[k] / n;
+        LOG_INFO("[DFLASH2-STREAM] positions=%ld draft_ms=%.2f p1..p7 = %.3f %.3f %.3f %.3f %.3f %.3f %.3f tokens/pass~%.2f",
+                 st.positions, st.ms_sum / n, st.accepted[0] / n, st.accepted[1] / n,
+                 st.accepted[2] / n, st.accepted[3] / n, st.accepted[4] / n,
+                 st.accepted[5] / n, st.accepted[6] / n, tpp);
+        {
+          std::string ids;
+          const size_t n_prompt = prompt_ids.size();
+          for (size_t k = n_prompt; k < df2_toks.size() && k < n_prompt + 16; ++k) {
+            ids += std::to_string(df2_toks[k]);
+            ids += " ";
+          }
+          LOG_INFO("[DFLASH2-STREAM-TOKENS] first generated: %s", ids.c_str());
+        }
+        {
+          // Rounds a real speculative loop would take over the generated part
+          // only (first anchor = first generated token), per draft-depth cap.
+          std::string line;
+          for (int cap : {1, 2, 3, 4, 5, 7}) {
+            long rounds = 0;
+            const double tpr = zeromoe::dflash2::simulate_rounds(st, prompt_ids.size(), cap, &rounds);
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), " cap%d=%.3f(%ld)", cap, tpr, rounds);
+            line += buf;
+          }
+          LOG_INFO("[DFLASH2-STREAM-ROUNDS] generated-only tokens/round (rounds):%s", line.c_str());
+        }
+        LOG_INFO("[DFLASH2-STREAM-ORACLE] slot top1/top4/top16/outside-vocab:");
+        for (int k = 0; k < 7; ++k)
+          LOG_INFO(" %d:%.3f/%.3f/%.3f/%.3f", k + 1, st.topk[k][0] / n,
+                   st.topk[k][1] / n, st.topk[k][2] / n, st.outside[k] / n);
+      } else {
+        LOG_WARN("[DFLASH2-STREAM] %s", perr.c_str());
+      }
+    }
+
     if (inkling_follow_blocks)
         LOG_INFO("[INKLING-DRAFT] sequential blocks=%d offered=%d matched=%d "
                  "acceptance=%.4f first_hits=%d first_misses=%d draft_ms=%.3f "

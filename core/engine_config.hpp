@@ -130,6 +130,7 @@ struct EngineConfig {
   bool ignore_eos = false; // llama.cpp --ignore-eos
   float temperature = 0.7f;
   float top_p = 0.90f;
+  int top_k = 0; // 0 = no top-k limit
   float repeat_penalty = 1.0f;
   bool drop_pages = false; // fadvise DONTNEED after expert read
   bool cpu_only = false;   // force ALL compute to CPU (no GPU dispatch)
@@ -502,6 +503,21 @@ struct EngineConfig {
   // validated draft block.
   bool mtp_enabled = false;
   int mtp_draft_tokens = 3;
+  // spec_type = "dflash2": Qwen4Exp with the DFlash2 block drafter (greedy, or exact speculative sampling at temperature > 0).
+  // spec_draft_model names the DFlash2 GGUF, spec_draft_vocab the u32 id list of
+  // its restricted head, spec_draft_n_max the proposals verified per round.
+  bool dflash2_enabled = false;
+  std::string dflash2_model_path;
+  std::string dflash2_vocab;
+  // spec_dflash2_gate > 0: adaptive verify width. Each round proposes slots while
+  // the product of the drafter's slot confidences stays >= the gate and verifies
+  // them in the smallest resident window graph (widths 2, 4 and n_max+1) that
+  // holds them. 0 keeps the fixed n_max+1 window.
+  double dflash2_gate = 0.0;
+  // spec_mtp_gate > 0 (sampled MTP): stop drafting once the product of the
+  // draft's proposal probabilities falls below the gate, and verify the shorter
+  // window in a narrower resident graph. 0 always drafts spec_draft_n_max.
+  double mtp_gate = 0.0;
   // Qwen4Exp MTP runs on the full-graph target with a graph-native draft (spec_type="draft-mtp"); the layered
   // speculators were removed, so false is refused at startup. Kept as a key for old configs.
   bool mtp_graph = true;
@@ -2506,6 +2522,8 @@ inline bool EngineConfig::load(const std::string &path) {
   max_new_tokens = doc.root.get_int("max_new_tokens", max_new_tokens);
   temperature = doc.root.get_float("temperature", temperature);
   top_p = doc.root.get_float("top_p", top_p);
+  top_k = (int)doc.root.get_int("top_k", top_k);
+  if (top_k < 0) top_k = 0;
   repeat_penalty = doc.root.get_float("repeat_penalty", repeat_penalty);
   drop_pages = doc.root.get_bool("drop_pages", drop_pages);
   cpu_only = doc.root.get_bool("cpu_only", cpu_only);
@@ -2838,10 +2856,20 @@ inline bool EngineConfig::load(const std::string &path) {
     const std::string spec_type = doc.root.get_str("spec_type", "none");
     if (spec_type == "none")
       mtp_enabled = false;
-    else if (spec_type == "draft-mtp")
+    else if (spec_type == "draft-mtp") {
       mtp_enabled = true;
-    else {
-      std::cerr << "[CONFIG] spec_type must be \"none\" or \"draft-mtp\" for this runtime\n";
+      mtp_gate = doc.root.get_double("spec_mtp_gate", mtp_gate);
+    }
+    else if (spec_type == "dflash2") {
+      // The draft GGUF is not an MTP checkpoint: keep it out of mtp_model_path.
+      mtp_enabled = false;
+      dflash2_enabled = true;
+      dflash2_model_path = mtp_model_path;
+      mtp_model_path.clear();
+      dflash2_vocab = doc.root.get_str("spec_draft_vocab");
+      dflash2_gate = doc.root.get_double("spec_dflash2_gate", dflash2_gate);
+    } else {
+      std::cerr << "[CONFIG] spec_type must be \"none\", \"draft-mtp\" or \"dflash2\" for this runtime\n";
       return false;
     }
   }
@@ -3353,7 +3381,8 @@ inline void EngineConfig::print() const {
   LOG_STREAM_INFO() << "[CONFIG] Context: " << context_size
                     << " tokens | Max gen: " << max_new_tokens << "\n";
   LOG_STREAM_INFO() << "[CONFIG] Temperature: " << temperature
-                    << " | Top-p: " << top_p << " | Repeat penalty: " << repeat_penalty << "\n";
+                    << " | Top-p: " << top_p << " | Top-k: " << top_k
+                    << " | Repeat penalty: " << repeat_penalty << "\n";
   LOG_STREAM_INFO() << "[CONFIG] Drop pages: " << (drop_pages ? "yes" : "no")
                     << "\n";
   LOG_STREAM_INFO() << "[CONFIG] Direct I/O (O_DIRECT expert reads): "
@@ -3851,6 +3880,7 @@ context_size   = 131072   # max context window (tokens)
 max_new_tokens = 4096
 temperature    = 0.7
 top_p          = 0.95
+top_k          = 0       # 0 = no top-k limit
 repeat_penalty = 1.0
 drop_pages     = false    # true = evict expert pages from OS cache after use
 

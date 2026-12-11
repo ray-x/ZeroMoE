@@ -109,6 +109,7 @@ void print_usage(bool all = false) {
         << "  --main-gpu <id>       GPU for single-device mode\n"
         << "  --temp <number>       Temperature; 0 selects greedy sampling\n"
         << "  --top-p <number>      Nucleus sampling threshold\n"
+        << "  --top-k <N>           Keep at most N highest-scoring tokens (0 = off)\n"
         << "  --system-prompt <s>   Conversation instructions\n"
         << "  bench                  Run developer benchmarks; see zeromoe bench --help\n"
         << "  -v, --verbose, --log-verbose Enable all log messages\n"
@@ -153,6 +154,7 @@ void print_usage(bool all = false) {
       << "  --temp <F>       Sampling temperature. 0.0 for greedy decode "
          "(default: 0.7)\n"
       << "  --top-p <F>      Nucleus sampling top-p threshold (default: 0.90)\n"
+      << "  --top-k <N>      Keep at most N highest-scoring tokens (default: 0, off)\n"
       << "  --repeat-penalty <F> Repetition penalty (default: 1.0)\n"
       << "  --main-gpu <ID>  CUDA device ID for single-GPU mode (default: 0)\n"
       << "  --spec-type <none|draft-mtp>  Speculative decoding mode\n"
@@ -343,6 +345,7 @@ int cluster_live_steps_cli = 0;
   std::string log_level_cli;
   float temp_cli = -1.0f, top_p_cli = -1.0f; // -1 sentinel = "not given" (0.0
                                              // is a valid greedy-decode value)
+  int top_k_cli = -1;
   float repeat_penalty_cli = 1.0f;
   bool repeat_penalty_cli_given = false;
   bool force_start_cli = false;
@@ -556,6 +559,8 @@ int cluster_live_steps_cli = 0;
       temp_cli = std::stof(argv[++i]);
     else if (arg == "--top-p" && i + 1 < argc)
       top_p_cli = std::stof(argv[++i]);
+    else if (arg == "--top-k" && i + 1 < argc)
+      top_k_cli = std::stoi(argv[++i]);
     else if (arg == "--repeat-penalty" && i + 1 < argc) {
       repeat_penalty_cli = std::stof(argv[++i]);
       repeat_penalty_cli_given = true;
@@ -647,17 +652,26 @@ int cluster_live_steps_cli = 0;
 
   auto apply_spec_cli = [&]() -> bool {
     if (!spec_type_cli.empty()) {
-      if (spec_type_cli == "none")
+      if (spec_type_cli == "none") {
         config.mtp_enabled = false;
-      else if (spec_type_cli == "draft-mtp")
+        config.dflash2_enabled = false;
+      } else if (spec_type_cli == "draft-mtp") {
         config.mtp_enabled = true;
-      else {
-        std::cerr << "Error: --spec-type supports only none or draft-mtp in ZeroMoE\n";
+        config.dflash2_enabled = false;
+      }
+      else if (spec_type_cli == "dflash2") {
+        config.mtp_enabled = false;
+        config.dflash2_enabled = true;
+        if (config.dflash2_model_path.empty()) config.dflash2_model_path = config.mtp_model_path;
+        config.mtp_model_path.clear();
+      } else {
+        std::cerr << "Error: --spec-type supports only none, draft-mtp or dflash2 in ZeroMoE\n";
         return false;
       }
     }
     if (!spec_draft_model_cli.empty())
-      config.mtp_model_path = spec_draft_model_cli;
+      (config.dflash2_enabled ? config.dflash2_model_path : config.mtp_model_path) =
+          spec_draft_model_cli;
     if (spec_draft_n_max_cli != -1) {
       if (spec_draft_n_max_cli < 1) {
         std::cerr << "Error: --spec-draft-n-max must be positive\n";
@@ -801,6 +815,8 @@ int cluster_live_steps_cli = 0;
     config.temperature = temp_cli;
   if (top_p_cli >= 0.0f)
     config.top_p = top_p_cli;
+  if (top_k_cli >= 0)
+    config.top_k = top_k_cli;
   if (repeat_penalty_cli_given)
     config.repeat_penalty = repeat_penalty_cli;
 

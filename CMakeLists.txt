@@ -845,6 +845,7 @@ if(GGML_CUDA)
         core/dsv41_verify_driver.cpp
         core/cluster_range_net.cpp
         models/deepseek/dspark_draft.cpp
+        models/qwen/dflash2_draft.cpp
         core/engine_runner_api.cpp
         core/perf_report_summary.cpp
         core/perf_report_dump_a.cpp
@@ -985,6 +986,9 @@ if(GGML_CUDA)
     add_executable(dspark_replay tools/dspark_replay.cpp models/deepseek/dspark_draft.cpp
         kernels/models/dspark_keep_warm.cu)
 
+    add_executable(dflash2_replay tools/dflash2_replay.cpp models/qwen/dflash2_draft.cpp)
+    target_include_directories(dflash2_replay PRIVATE core memory models/qwen models/deepseek models/graph models/spec ${ZEROMOE_GGML_SRC_DIR})
+    target_link_libraries(dflash2_replay PRIVATE ggml ggml-cuda CUDA::cudart)
     target_include_directories(dspark_replay PRIVATE core memory models/deepseek models/graph models/spec ${ZEROMOE_GGML_SRC_DIR})
     target_link_libraries(dspark_replay PRIVATE ggml ggml-cuda CUDA::cudart)
 

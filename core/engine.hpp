@@ -911,6 +911,16 @@ public:
     // accidentally enable MTP for Qwen/DeepSeek.
     bool mtp_enabled = false;
     int mtp_draft_tokens = 3;
+    // DFlash2 block drafter (spec_type = "dflash2"); tap layers come from the
+    // draft's metadata and make the Qwen4Exp graph publish those layer inputs.
+    bool dflash2_enabled = false;
+    std::string dflash2_model_path, dflash2_vocab;
+    std::vector<int> dflash2_tap_layers;
+    double dflash2_gate = 0.0;
+    double mtp_gate = 0.0;
+    // Extra decode window widths built beside the primary window graph; they
+    // share its device state (see qwen4exp_full_graph_select_window).
+    std::vector<int> qwen4exp_window_widths;
     // Graph-native Qwen4Exp MTP (EngineConfig::mtp_graph). Implies
     // qwen4exp_wide_export so the full graph publishes the draft's inputs.
  bool mtp_graph_native = false;

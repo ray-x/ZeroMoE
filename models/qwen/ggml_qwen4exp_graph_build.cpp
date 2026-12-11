@@ -5,6 +5,9 @@
 
 #include <algorithm>
 #include "ggml_qwen4exp_graph_internal.hpp"
+
+#include <map>
+#include <mutex>
 #include "graph_settings_global.hpp"
 #include "zm_hc.hpp"
 
@@ -165,8 +168,12 @@ static ggml_tensor *build_qwen35moe_graph_layer(FullGraph &g,
   }
   probe("attn_output", attn_out);
 
-  if (zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_DUMP") ||
-        zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_ROUTES_DIR")) {
+  const bool probe_dump =
+      zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_DUMP") &&
+      qwen_probe_dump_enabled_for_layer(layer);
+  const bool routes_dump =
+      zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_ROUTES_DIR");
+  if (probe_dump || routes_dump) {
     ggml_tensor *tap_attn = ggml_cont(g.ctx, attn_out);
     if (!tap_attn)
       return nullptr;
@@ -311,8 +318,8 @@ static ggml_tensor *build_qwen35moe_graph_layer(FullGraph &g,
 // the point of interest (before the LM head, after the logits matmul) keeps it
 // in graph order at that boundary. No value is copied, so numerics are
 // unchanged; unset env makes this a no-op.
-static bool build_decode_timing_marker(FullGraph &g, ggml_tensor *src,
-                                       const char *name, int slot) {
+bool build_decode_timing_marker(FullGraph &g, ggml_tensor *src,
+                                const char *name, int slot) {
   if (!g.decode_markers_enabled)
     return true;
   if (!g.ctx || !src)
@@ -396,8 +403,221 @@ bool prefill_batch_fits(const FullGraph &g) {
   return true;
 }
 
+// Dual-card row split of the LM head. Each output row keeps its own weight row
+// and its own dot product (the two matvecs are independent row ranges, merged by
+// a concat), so the logits are bit-identical to the single-card projection.
+// ZEROMOE_ROWSPLIT_HEAD gates it; needs the second backend bound.
+static ggml_tensor *zm_split_head_projection(FullGraph &g, ggml_tensor *w, ggml_tensor *x) {
+  if (!std::getenv("ZEROMOE_ROWSPLIT_HEAD") || !g.gpu1 || !w || !x || !w->data) return nullptr;
+  const int64_t N = w->ne[1];
+  if (N < 16384) return nullptr;
+  const int64_t cut = N * 9 / 20;             // ~45% on device 0 (5060 Ti)
+  if (cut <= 0 || cut >= N) return nullptr;
+
+  // One-time peer copy of rows [cut, N) into a buffer on the second device.
+  // The BUFFER is cached (session lifetime); the ggml tensor is rebuilt in this
+  // graph's context every time - caching the tensor itself left a dangling
+  // descriptor on the next rebuild (w1=[0,0] -> ggml_can_mul_mat assert).
+  struct Cached { ggml_backend_buffer_t buf; void * base; };
+  static std::mutex mu;
+  static std::map<const void *, Cached> cached;
+  ggml_backend_buffer_t buf = nullptr;
+  void * base = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    auto it = cached.find(w->data);
+    if (it != cached.end()) { buf = it->second.buf; base = it->second.base; }
+  }
+  if (!buf) {
+    const size_t row_bytes = w->nb[1];
+    const size_t bytes = row_bytes * (size_t) (N - cut);
+    buf = ggml_backend_alloc_buffer(g.gpu1, bytes);
+    if (!buf) {
+      LOG_WARN("[ROWSPLIT] second-device buffer allocation failed (%.1f MB)\n", bytes / 1e6);
+      return nullptr;
+    }
+    base = ggml_backend_buffer_get_base(buf);
+    const char *src = static_cast<const char *>(w->data) + row_bytes * (size_t) cut;
+    if (cudaMemcpyPeer(base, g.gpu1_device, src, g.device, bytes) != cudaSuccess) {
+      cudaGetLastError();
+      LOG_WARN("[ROWSPLIT] peer copy failed, staying single-card\n");
+      ggml_backend_buffer_free(buf);
+      return nullptr;
+    }
+    { std::lock_guard<std::mutex> lk(mu); cached[w->data] = Cached{buf, base}; }
+    LOG_INFO("[ROWSPLIT] head rows [%lld,%lld) on device %d (%.1f MB)\n",
+             (long long) cut, (long long) N, g.gpu1_device, bytes / 1e6);
+  }
+  ggml_tensor *w1 = ggml_new_tensor_2d(g.ctx, w->type, w->ne[0], N - cut);
+  if (!w1 || ggml_backend_tensor_alloc(buf, w1, base) != GGML_STATUS_SUCCESS) {
+    LOG_WARN("[ROWSPLIT] second-device tensor bind failed\n");
+    return nullptr;
+  }
+  ggml_set_name(w1, "qwen_lm_head_rows_gpu1");
+
+  ggml_tensor *w0 = ggml_view_2d(g.ctx, w, w->ne[0], cut, w->nb[1], 0);
+  ggml_tensor *y0 = ggml_mul_mat(g.ctx, w0, x);
+  ggml_tensor *y1 = ggml_mul_mat(g.ctx, w1, x);
+  ggml_tensor *cat = ggml_concat(g.ctx, y0, y1, 0);
+  if (!w0 || !y0 || !y1 || !cat) return nullptr;
+  ggml_backend_sched_set_tensor_backend(g.sched, w1, g.gpu1);
+  ggml_backend_sched_set_tensor_backend(g.sched, y1, g.gpu1);
+  ggml_backend_sched_set_tensor_backend(g.sched, cat, g.cuda);
+  ggml_set_name(cat, "qwen_logits_rowsplit");
+  return cat;
+}
+
+// Optional MTP target-head subset (mtp_target_head_subset). The decode window
+// reads only the device top-k support of its logits and rebuilds the floored
+// full-vocabulary row from it (see qwen4exp_full_graph_window_run), so scoring
+// just the draft vocabulary removed by the support file is enough: one ~400 MB
+// head matvec becomes ~67 MB per window. Requires the device top-k path, a
+// verify window (S >= 2), and the same vocab file the draft head uses.
+static bool zm_target_head_subset_wanted(FullGraph &g) {
+  if (!g.decode_mode || g.S < 2 || !g.engine || !(g.engine->mtp_enabled || g.engine->dflash2_enabled))
+    return false;
+  const auto &tun = zeromoe::graphsettings::active_settings().tun;
+  return tun.mtp_target_head_subset.value != 0 &&
+         tun.decode_topk.value > 0 &&
+         !tun.mtp_draft_vocab.value.empty();
+}
+
+// Reads (and caches) the u32 token-id file shared with the draft head.
+static const std::vector<int32_t> *zm_target_head_subset_ids(FullGraph &g) {
+  const std::string path =
+      zeromoe::graphsettings::active_settings().tun.mtp_draft_vocab.value;
+  static std::mutex mu;
+  static std::map<std::string, std::vector<int32_t>> cache;
+  std::lock_guard<std::mutex> lk(mu);
+  auto it = cache.find(path);
+  if (it != cache.end()) return &it->second;
+  std::ifstream in(path, std::ios::binary | std::ios::ate);
+  const std::streamsize bytes =
+      in.good() ? static_cast<std::streamsize>(in.tellg()) : -1;
+  if (bytes <= 0 || bytes % 4 != 0) {
+    LOG_WARN("[QWEN4EXP-TARGET-HEAD] unreadable support file %s; full head\n",
+             path.c_str());
+    return nullptr;
+  }
+  std::vector<uint32_t> raw(static_cast<size_t>(bytes) / 4);
+  in.seekg(0);
+  in.read(reinterpret_cast<char *>(raw.data()), bytes);
+  const uint64_t vocab = g.engine->model_file.architecture_config.vocab;
+  std::vector<bool> seen(static_cast<size_t>(vocab), false);
+  std::vector<int32_t> ids;
+  ids.reserve(raw.size());
+  for (uint32_t v : raw) {
+    if (v >= vocab || seen[v]) {
+      LOG_WARN("[QWEN4EXP-TARGET-HEAD] support file %s has an out-of-range or "
+               "duplicate id; full head\n", path.c_str());
+      return nullptr;
+    }
+    seen[v] = true;
+    ids.push_back(static_cast<int32_t>(v));
+  }
+  auto [ins, _] = cache.emplace(path, std::move(ids));
+  return &ins->second;
+}
+
+// Gathers the support rows of `output.weight` into a device buffer once
+// (cached for the session, like the head row split) and returns the compact
+// head projection ready to be sampled through the token ids in
+// g.head_subset_ids. Any failure returns null so the caller keeps the full head.
+static ggml_tensor *zm_subset_head_projection(FullGraph &g, ggml_tensor *out_weight,
+                                              ggml_tensor *x) {
+  const std::vector<int32_t> *ids_v = zm_target_head_subset_ids(g);
+  if (!ids_v || ids_v->empty() || !g.cuda || !x || !out_weight)
+    return nullptr;
+  const QuantizedTensor *q = resident(*g.engine, "output.weight");
+  if (!q || !q->host_ptr || q->meta.shape.size() != 2)
+    return nullptr;
+  const size_t rows = static_cast<size_t>(q->meta.shape[1]);
+  const int64_t n_sub = static_cast<int64_t>(ids_v->size());
+  if (rows == 0 || n_sub <= 0 || static_cast<uint64_t>(n_sub) >= rows ||
+      q->meta.size_bytes % rows != 0)
+    return nullptr;
+  const size_t row_bytes = q->meta.size_bytes / rows;
+
+  struct Cached {
+    ggml_backend_buffer_t buf = nullptr;
+    void *base = nullptr;
+    int64_t rows = 0;
+  };
+  static std::mutex mu;
+  static std::map<const uint8_t *, Cached> cache;  // keyed by the host weight
+  Cached c;
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    auto it = cache.find(q->host_ptr);
+    if (it != cache.end() && it->second.rows == n_sub) c = it->second;
+  }
+  if (!c.buf) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const size_t bytes = row_bytes * static_cast<size_t>(n_sub);
+    c.buf = ggml_backend_alloc_buffer(g.cuda, bytes);
+    if (!c.buf) {
+      LOG_WARN("[QWEN4EXP-TARGET-HEAD] support-row buffer allocation failed "
+               "(%.1f MB); full head\n", bytes / 1e6);
+      return nullptr;
+    }
+    c.base = ggml_backend_buffer_get_base(c.buf);
+    std::vector<uint8_t> staged(bytes);
+    for (int64_t i = 0; i < n_sub; ++i)
+      std::memcpy(staged.data() + static_cast<size_t>(i) * row_bytes,
+                  q->host_ptr + static_cast<size_t>((*ids_v)[size_t(i)]) * row_bytes,
+                  row_bytes);
+    if (cudaMemcpy(c.base, staged.data(), bytes, cudaMemcpyHostToDevice) !=
+        cudaSuccess) {
+      cudaGetLastError();
+      ggml_backend_buffer_free(c.buf);
+      LOG_WARN("[QWEN4EXP-TARGET-HEAD] support-row upload failed; full head\n");
+      return nullptr;
+    }
+    c.rows = n_sub;
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t0).count();
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      cache[q->host_ptr] = c;
+    }
+    LOG_INFO("[QWEN4EXP-TARGET-HEAD] decode head scores %lld of %zu tokens "
+             "(%.1f MB, upload %.1f ms)\n", (long long)n_sub, rows,
+             static_cast<double>(bytes) / 1e6, ms);
+  }
+  ggml_tensor *w_sub = ggml_new_tensor_2d(g.ctx,
+                                          static_cast<ggml_type>(q->meta.type),
+                                          q->meta.shape[0], n_sub);
+  if (!w_sub || ggml_backend_tensor_alloc(c.buf, w_sub, c.base) !=
+                    GGML_STATUS_SUCCESS) {
+    LOG_WARN("[QWEN4EXP-TARGET-HEAD] support-row tensor bind failed; full head\n");
+    return nullptr;
+  }
+  ggml_set_name(w_sub, "qwen_lm_head_support_rows");
+  ggml_tensor *compact = ggml_mul_mat(g.ctx, w_sub, x);
+  if (!compact) return nullptr;
+  LOG_INFO("[QWEN4EXP-TARGET-HEAD] build: decode=%d S=%d rows=%lld logits=[%lld,%lld]\n",
+           g.decode_mode ? 1 : 0, g.S, (long long)n_sub,
+           (long long)compact->ne[0], (long long)compact->ne[1]);
+  if (g.sched) ggml_backend_sched_set_tensor_backend(g.sched, w_sub, g.cuda);
+  g.head_subset_ids = *ids_v;
+  // Diagnostic A/B: score the same rows through the full head in this same
+  // graph, so the window readback can compare them value for value (same
+  // inputs, same window - no draft-dependent context drift).
+  if (zeromoe::graphcfg::env("ZEROMOE_TARGET_HEAD_SUBSET_VERIFY") != nullptr) {
+    ggml_tensor *full = ggml_mul_mat(g.ctx, out_weight, x);
+    if (full) {
+      ggml_set_name(full, "qwen_lm_head_full_verify");
+      ggml_set_output(full);
+      ggml_build_forward_expand(g.graph, full);
+      g.head_verify_logits = full;
+    }
+  }
+  return compact;
+}
+
 bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
   g_qwen4exp_build_graph_retry_smaller_expert_layers = false;
+  g.head_subset_ids.clear();
   // Decode token-boundary markers are diagnostic-only and opt-in.
   g.decode_markers_enabled =
       g.decode_mode &&
@@ -796,6 +1016,45 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
     return false;
   ggml_tensor *attn_in =
       hc_mix(g, g.ctx, res, hn, hdn, hup, hinj, &inject);
+  // DFlash2 drafter taps (ZEROMOE_DFLASH2_TAPS=20,24,28,32,36): the HC-mixed
+  // layer input (attn_in). llama.cpp's qwen4exp graph publishes
+  // hc_stream_mean(res_hc) instead; on the conv fixture (RTX 5060 Ti, greedy
+  // K=2, identical target text) attn_in lifts tokens/round 2.02 -> 2.28 and
+  // tok/s 117.3 -> 133.8, matching Basalt's tokens/round (2026-12-11).
+  // spec_type = "dflash2" sets engine->dflash2_tap_layers from the draft; the
+  // env list stays for the acceptance probe.
+  static const std::vector<int> env_tap_layers = [] {
+      std::vector<int> v;
+      const char *s = std::getenv("ZEROMOE_DFLASH2_TAPS");
+      if (!s) return v;
+      std::string cur;
+      for (const char *q = s; ; ++q) {
+        if (*q == ',' || *q == '\0') {
+          if (!cur.empty()) v.push_back(std::atoi(cur.c_str()));
+          cur.clear();
+          if (*q == '\0') break;
+        } else {
+          cur.push_back(*q);
+        }
+      }
+      return v;
+  }();
+  const std::vector<int> &tap_layers =
+      g.engine->dflash2_tap_layers.empty() ? env_tap_layers : g.engine->dflash2_tap_layers;
+  if (!tap_layers.empty() && res) {
+    if (std::find(tap_layers.begin(), tap_layers.end(), l) != tap_layers.end()) {
+      ggml_tensor *tap =
+          ggml_cont(g.ctx, ggml_reshape_2d(g.ctx, ggml_cont(g.ctx, attn_in), g.D, g.S));
+      ggml_set_name(tap, ("qwen_dflash2_tap_" + std::to_string(l)).c_str());
+      ggml_set_output(tap);
+      ggml_build_forward_expand(g.graph, tap);
+      g.dflash2_taps.emplace_back(l, tap);
+      if (g.dflash2_taps.size() == 1)
+        LOG_INFO("[DFLASH2-TAP] layer=%d attn_in ne=[%lld,%lld,%lld]\n", l,
+                 (long long)tap->ne[0], (long long)tap->ne[1],
+                 (long long)tap->ne[2]);
+    }
+  }
   ggml_tensor *attn_out = nullptr;
   if (qwen4exp_is_gdn_layer(c, l)) {
     const bool qkvz_merged = has("attn_qkv_gate.weight");
@@ -936,14 +1195,28 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
         hc_mix(g, g.ctx, res, hn, hdn, hup, hinj, &inject);
     if (!ffn_in)
       return false;
+    // MTP later consumes the exported per-token wide residuals from prefill.
+    // On sm_86, a minimal output tap at the first layer's FFN input makes the
+    // wide export finite; without it, all 38x8192 exported values were NaN.
+    // Keep the existing tensor alive through graph completion without adding
+    // any arithmetic or a copy.
+    if (!g.decode_mode && g.S > 1 && l == 0 &&
+        g.engine->qwen4exp_wide_export) {
+      ggml_set_output(ffn_in);
+      ggml_build_forward_expand(g.graph, ffn_in);
+    }
     if (!build_decode_timing_marker(g, ffn_in, "qwen_layer_moe_fork", 102 + 4 * l))
       return false;
     ggml_tensor *router = resident_tensor(g, g.ctx, p + "ffn_gate_inp.weight");
     ggml_tensor *bias = resident_tensor(g, g.ctx, p + "exp_probs_b.bias");
     if (!router)
       return false;
-    if (zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_DUMP") ||
-        zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_ROUTES_DIR")) {
+    const bool probe_dump =
+        zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_DUMP") &&
+        qwen_probe_dump_enabled_for_layer(l);
+    const bool routes_dump =
+        zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_ROUTES_DIR");
+    if (probe_dump || routes_dump) {
       ggml_tensor *tap_x = ggml_cont(g.ctx, ffn_in);
       ggml_tensor *tap_p = ggml_soft_max(g.ctx, ggml_mul_mat(g.ctx, router, ffn_in));
       ggml_set_output(tap_x);
@@ -1030,7 +1303,10 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
           build_shared(g, g.ctx,
                        early != g.early_ready.end() ? early->second->gpu_input : ffn_in,
                        l, sge, sup, sdo, sg);
-      if (early != g.early_ready.end())
+      // ZEROMOE_SHARED_AFTER_MOE: leave the shared expert to the final add, so
+      // it lands after the routed MUL_MAT_ID in the graph and ggml-cuda's
+      // shared-expert fusion (gate+up folded into the routed launch) can match.
+      if (early != g.early_ready.end() && !std::getenv("ZEROMOE_SHARED_AFTER_MOE"))
         ggml_build_forward_expand(g.graph, shared);
       moe = ggml_add(g.ctx, moe, shared);
     }
@@ -1039,6 +1315,10 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
       // The private GPU leaf is filled by the CPU hook. Preserve the explicit
       // fork -> hot/shared -> CPU -> merge order; its upload joins this stream.
       ggml_build_forward_expand(g.graph, early_output->second->cpu_marker);
+      // The consumer-side handshake joins the split after the lane marker, so
+      // the spin cannot run ahead of the lane it waits for.
+      if (early_output->second->lane_wait_node)
+        ggml_build_forward_expand(g.graph, early_output->second->lane_wait_node);
     }
     res = hc_combine(g, g.ctx, res, moe, inject);
     if (!build_decode_timing_marker(g, res, "qwen_layer_out", 103 + 4 * l))
@@ -1146,7 +1426,14 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
         ggml_rms_norm(g.ctx, lm_src,
                       g.engine->model_file.architecture_config.eps),
         out_norm);
-    g.logits = ggml_mul_mat(g.ctx, out_weight, lm_in);
+    g.logits = zm_target_head_subset_wanted(g)
+                   ? zm_subset_head_projection(g, out_weight, lm_in)
+                   : nullptr;
+    if (!g.logits) {
+      g.head_subset_ids.clear();
+      g.logits = zm_split_head_projection(g, out_weight, lm_in);
+      if (!g.logits) g.logits = ggml_mul_mat(g.ctx, out_weight, lm_in);
+    }
     ggml_set_output(g.logits);
     ggml_build_forward_expand(g.graph, g.logits);
     if (!build_decode_timing_marker(g, g.logits, "qwen_logits_ready", 1))
@@ -1188,16 +1475,72 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
                           g.engine->model_file.architecture_config.eps),
             out_norm);
       }
+      // DFlash2 gold-context check: the exact input of the target's LM head.
+      // qwen4exp's final mixer already normed g.output (no output_norm.weight),
+      // so head_in is g.output as-is in that case, for every position.
+      if (std::getenv("ZEROMOE_DFLASH2_TAPS")) {
+        ggml_tensor *hn = g.output;
+        if (out_norm)
+          hn = ggml_mul(g.ctx,
+                        ggml_rms_norm(g.ctx, hn,
+                                      g.engine->model_file.architecture_config.eps),
+                        out_norm);
+        ggml_set_name(hn, "qwen_dflash2_head_in");
+        ggml_set_output(hn);
+        ggml_build_forward_expand(g.graph, hn);
+        g.dflash2_head_in = hn;
+      }
       ggml_tensor *out_weight =
           resident_tensor(g, g.ctx, "output.weight");
       if (!out_weight)
         return false;
-      g.logits = ggml_mul_mat(g.ctx, out_weight, lm_in);
+      g.logits = zm_target_head_subset_wanted(g)
+                     ? zm_subset_head_projection(g, out_weight, lm_in)
+                     : nullptr;
+      if (!g.logits) {
+        g.head_subset_ids.clear();
+        g.logits = zm_split_head_projection(g, out_weight, lm_in);
+        if (!g.logits) g.logits = ggml_mul_mat(g.ctx, out_weight, lm_in);
+      }
       ggml_set_output(g.logits);
       ggml_build_forward_expand(g.graph, g.logits);
+      // DFlash2 gold reference: the target's own argmax per projected position.
+      if (std::getenv("ZEROMOE_DFLASH2_TAPS")) {
+        g.dflash2_argmax = ggml_argmax(g.ctx, g.logits);
+        ggml_set_output(g.dflash2_argmax);
+        ggml_build_forward_expand(g.graph, g.dflash2_argmax);
+      }
       if (g.decode_mode &&
           !build_decode_timing_marker(g, g.logits, "qwen_logits_ready", 1))
         return false;
+      // Optional device top-k of the decode logits (graph_decode_topk).
+      // 2-D top_k gives ids for every row; values come from a 3-D
+      // [1, V*rows] reshape so get_rows' batch dims line up (2-D ids).
+      g.logits_topk_idx = g.logits_topk_val = g.logits_topk_offsets = nullptr;
+      g.logits_topk_k = 0;
+      if (const long k = zeromoe::graphsettings::active_settings().tun.decode_topk.value;
+          g.decode_mode && k > 0 && k <= g.logits->ne[0] &&
+          g.logits->ne[1] == g.S && g.logits->ne[2] == 1 &&
+          g.logits->ne[3] == 1) {
+        const int64_t V = g.logits->ne[0];
+        const int K = static_cast<int>(k);
+        const int rows = static_cast<int>(g.S);
+        ggml_tensor *idx = ggml_top_k(g.ctx, g.logits, K);
+        ggml_tensor *f3 = ggml_reshape_3d(g.ctx, g.logits, 1, V, rows);
+        ggml_tensor *vals = ggml_get_rows(g.ctx, f3, idx);
+        if (!f3 || !vals) {
+          LOG_WARN("[QWEN4EXP-TOPK] node construction failed\n");
+        } else {
+          ggml_set_output(idx);
+          ggml_set_output(vals);
+          ggml_build_forward_expand(g.graph, idx);
+          ggml_build_forward_expand(g.graph, vals);
+          g.logits_topk_idx = idx;
+          g.logits_topk_val = vals;
+          g.logits_topk_k = K;
+          LOG_INFO("[QWEN4EXP-TOPK] device top-k: k=%d rows=%d\n", K, rows);
+        }
+      }
     }
   }
   if (!g.decode_mode) {

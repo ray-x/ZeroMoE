@@ -38,7 +38,9 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <random>
 #include <span>
@@ -69,6 +71,15 @@ class SpecTarget {
   // can do this cheaply (per-token state snapshots) spares the driver the
   // checkpoint, restore and replay of the generic batched path.
   virtual bool supports_prefix_commit() const { return false; }
+  // Optional: the next step_batch carries `rows` tokens; a target with several
+  // resident window widths can switch to the narrowest that holds them.
+  virtual bool prepare_rows(int rows, std::string &error) { (void)rows; error.clear(); return true; }
+  // Optional device support of the last verification row (top-k ids). When set,
+  // the sampler can skip its full-vocabulary top-k scan.
+  virtual const std::vector<int> *last_logits_support(int row) const {
+    (void) row;
+    return nullptr;
+  }
   virtual bool commit_prefix(int m, std::string &error) {
     (void)m;
     error = "target does not support prefix commit";
@@ -91,6 +102,30 @@ class SpecDraft {
   virtual bool step(int token, int position, std::span<const float> hidden,
                     std::span<float> next_hidden, std::span<float> logits,
                     std::string &error) = 0;
+  // Append several consecutive rows in one submission. Rows are causal: row i
+  // attends to the K/V row i-1 written by the same replay. The default steps
+  // them one at a time, so a draft that cannot batch stays correct.
+  virtual bool step_rows(std::span<const int> tokens, int position,
+                         std::span<const float> hidden,
+                         std::span<float> next_hidden, std::span<float> logits,
+                         std::string &error) {
+    const size_t n = tokens.size();
+    if (n == 0) { error = "empty draft batch"; return false; }
+    const size_t w = next_hidden.size() / n;
+    const size_t v = logits.size() / n;
+    for (size_t i = 0; i < n; ++i)
+      if (!step(tokens[i], position + static_cast<int>(i),
+                hidden.subspan(i * w, w), next_hidden.subspan(i * w, w),
+                logits.subspan(i * v, v), error))
+        return false;
+    return true;
+  }
+  virtual int max_rows() const { return 1; }
+  // Support of the last draft step (device top-k), or null when unavailable.
+  virtual const std::vector<int> *last_support(int row) const {
+    (void) row;
+    return nullptr;
+  }
   // Drop rows at or after `position`.
   virtual bool rewind(int position, std::string &error) = 0;
   virtual int next_position() const = 0;
@@ -108,6 +143,12 @@ using SpecDistribution = std::function<bool(
 using SpecGreedy = std::function<bool(
     std::span<const float> logits, const std::vector<int> &context,
     int &token)>;
+// Returns the support of the most recent SpecDistribution call: the token ids
+// with non-zero probability. Speculative sampling only ever touches those, so
+// the residual max(0, p - q) and the draws can run over the union instead of
+// the full vocabulary. An empty or oversized support means "use the dense
+// array". Ascending order and the same summation order keep it bit-identical.
+using SpecSupport = std::function<bool(std::vector<int> &support)>;
 
 struct SpecConfig {
   size_t vocab = 0;
@@ -117,7 +158,10 @@ struct SpecConfig {
   int eos_id = -1;
   int max_position = 0;   // exclusive capacity of both target and draft
   bool batch_verify = true;  // use SpecTarget::step_batch when the target has it
-  int draft_prompt_window = 0;  // >0: the draft catches up on only the last N prompt tokens (needs SpecDraft::skip_to)
+  int draft_prompt_window = 0;
+  // >0 (sampled only): stop drafting once the product of the proposals' draft
+  // probabilities q(d) drops below this; the round verifies fewer rows.
+  float draft_gate = 0.0f;  // >0: the draft catches up on only the last N prompt tokens (needs SpecDraft::skip_to)
   // Benchmarks (greedy mode only): the target's token at generated index i is follow[i] instead of its argmax, so every
   // configuration emits the same text and differs only in cost per cycle. The draft still proposes its own argmax and the
   // target still computes everything. Empty = normal generation.
@@ -138,10 +182,15 @@ struct SpecStats {
   // Batched verification: passes, tokens they processed, and tokens replayed
   // after a rejection (the price of rolling back to a mid-batch state).
   uint64_t target_batches = 0, target_batch_tokens = 0, replay_tokens = 0;
+  uint64_t gated_rounds = 0;  // rounds that stopped drafting at the draft gate
   bool truncated = false;  // stopped because the context capacity was reached
 };
 
 namespace detail {
+
+// Support of the distribution call in progress (set by speculate around each
+// target row). Null means "no device support": the sampler scans the row.
+inline thread_local const std::vector<int> *g_input_support = nullptr;
 
 // First index of the maximum of logits[lo, hi) (lowest index wins ties), or -1 when empty. Two vectorizable passes: the
 // maximum, then a scan for its first occurrence. NaN never wins, matching the `best < value` scalar loop.
@@ -222,6 +271,42 @@ inline int sample_probs(const std::vector<float> &probs, std::mt19937 &rng) {
   return last_positive;
 }
 
+struct SpecTiming {
+  double residual = 0.0, sample = 0.0, select = 0.0, context = 0.0;
+  double emit = 0.0, ctx = 0.0, samp2 = 0.0;
+  // Cycle phase attribution: pre = loop top -> draft loop done (resizes,
+  // bookkeeping), accept = verify returned -> loop end (accept/residual/commit).
+  double pre = 0.0, accept = 0.0, probs = 0.0, judge = 0.0;
+};
+inline SpecTiming &spec_timing() {
+  static SpecTiming t;
+  return t;
+}
+
+// Draws from `probs` using only `ids` (the non-zero support), in ascending id
+// order. Identical to sample_probs over the dense array: the zeros contribute
+// nothing to the accumulated sum, so both the total and the scan order match.
+inline int sample_sparse(const std::vector<float> &probs,
+                         std::vector<int> ids, std::mt19937 &rng) {
+  if (ids.empty()) return sample_probs(probs, rng);
+  std::sort(ids.begin(), ids.end());
+  ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+  double total = 0.0;
+  for (int id : ids) total += probs[size_t(id)];
+  if (!(total > 0.0) || !std::isfinite(total)) return -1;
+  std::uniform_real_distribution<double> uniform(0.0, total);
+  const double target = uniform(rng);
+  double running = 0.0;
+  int last_positive = -1;
+  for (int id : ids) {
+    if (probs[size_t(id)] <= 0.0f) continue;
+    last_positive = id;
+    running += probs[size_t(id)];
+    if (target < running) return last_positive;
+  }
+  return last_positive;
+}
+
 struct CheckpointSet {
   SpecTarget &target;
   std::vector<int> handles;
@@ -239,7 +324,8 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
                       const SpecConfig &cfg, const SpecPrompt &prompt,
                       const SpecDistribution &distribution, std::mt19937 &rng,
                       const std::function<bool(int)> &emit, SpecStats &stats,
-                      std::string &error, const SpecGreedy &greedy = {}) {
+                      std::string &error, const SpecGreedy &greedy = {},
+                      const SpecSupport &support = {}) {
   error.clear();
   const size_t V = cfg.vocab, W = cfg.wide;
   const int n = static_cast<int>(prompt.tokens.size());
@@ -264,16 +350,46 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
   };
   const auto make_probs = [&](std::span<const float> logits,
                               const std::vector<int> &context,
-                              std::vector<float> &probs) {
+                              std::vector<float> &probs,
+                              std::vector<int> *support_out = nullptr) {
     if (!distribution(logits, context, probs) || probs.size() != V) {
       error = "distribution callback failed or returned the wrong size";
       return false;
     }
-    for (float p : probs)
-      if (!(p >= 0.0f) || !std::isfinite(p)) {
-        error = "distribution callback returned an invalid probability";
-        return false;
+    if (support_out) {
+      support_out->clear();
+      if (support) {
+        if (!support(*support_out) || support_out->size() > 4096) {
+          support_out->clear();
+        } else {
+          // The sampler reports candidates in logit order; the residual's
+          // set_union and the ascending draws below both need id order.
+          std::sort(support_out->begin(), support_out->end());
+        }
       }
+    }
+    // Validation: a full-vocabulary scan costs ~1 MB of reads per call and is
+    // charged three times per window. When the sampler reports its candidate
+    // support, checking exactly those ids is equivalent for every use below
+    // (the draw, the residual and the support-only math touch nothing else).
+    // ZEROMOE_FULL_PROB_SCAN=1 restores the exhaustive check on the same binary.
+    const bool support_only = support_out && !support_out->empty() &&
+                              std::getenv("ZEROMOE_FULL_PROB_SCAN") == nullptr;
+    if (support_only) {
+      for (int id : *support_out) {
+        const float p = probs[size_t(id)];
+        if (!(p >= 0.0f) || !std::isfinite(p)) {
+          error = "distribution callback returned an invalid probability";
+          return false;
+        }
+      }
+    } else {
+      for (float p : probs)
+        if (!(p >= 0.0f) || !std::isfinite(p)) {
+          error = "distribution callback returned an invalid probability";
+          return false;
+        }
+    }
     return true;
   };
 
@@ -281,7 +397,8 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
   const bool greedy_mode = static_cast<bool>(greedy);
   const auto select_token = [&](std::span<const float> logits,
                                 const std::vector<int> &context, int &token,
-                                std::vector<float> *probs) {
+                                std::vector<float> *probs,
+                                std::vector<int> *probs_support = nullptr) {
     if (greedy_mode) {
       if (!greedy(logits, context, token)) {
         error = "greedy selector failed";
@@ -293,8 +410,11 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
       }
       return true;
     }
-    if (!probs || !make_probs(logits, context, *probs)) return false;
-    token = detail::sample_probs(*probs, rng);
+    if (!probs || !make_probs(logits, context, *probs, probs_support))
+      return false;
+    token = (probs_support && !probs_support->empty())
+                ? detail::sample_sparse(*probs, *probs_support, rng)
+                : detail::sample_probs(*probs, rng);
     if (token < 0) {
       error = "sampling distribution has no mass";
       return false;
@@ -323,63 +443,207 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
     seq.push_back(token);
     ++generated;
     ++stats.emitted;
+    // Diagnostic: the exact emitted token stream, so two builds/configs can be
+    // diffed token for token (ZEROMOE_EMIT_TOKEN_DUMP=<path>).
+    static FILE *token_dump = [] {
+      const char *path = std::getenv("ZEROMOE_EMIT_TOKEN_DUMP");
+      return (path && path[0]) ? std::fopen(path, "w") : nullptr;
+    }();
+    if (token_dump) {
+      std::fprintf(token_dump, "%d\n", token);
+      std::fflush(token_dump);
+    }
+    const auto t0 = std::chrono::steady_clock::now();
     const bool keep_going = emit(token);
+    detail::spec_timing().emit += std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
     return keep_going && token != cfg.eos_id && generated < cfg.max_new_tokens;
   };
 
+  std::vector<float> initial_probs;
   {  // The first token is sampled by the target from the prompt's logits.
-    std::vector<float> probs;
-  int y = -1;
-  if (!select_token(prompt.last_logits, seq, y, &probs)) return false;
-  if (greedy_mode && !cfg.follow.empty()) y = cfg.follow[0];
-  if (!commit(y)) return true;
+    int y = -1;
+    if (!select_token(prompt.last_logits, seq, y, &initial_probs)) return false;
+    if (greedy_mode && !cfg.follow.empty()) y = cfg.follow[0];
+    if (!commit(y)) return true;
   }
 
   std::vector<float> hidden_prev(prompt.wide.end() - W, prompt.wide.end());
+  // Keep the large vocabulary/window buffers alive across MTP cycles. A Qwen4
+  // cycle otherwise allocates several 248K-float rows even though its fixed
+  // draft depth and verify width do not change.
+  std::vector<int> drafts, context, tokens, replay;
+  std::vector<float> cur_h(W), wides, plogits, logits_j(V), replay_logits, residual(V);
+  // A catch-up row and the next cycle's first proposal can share one draft
+  // submission; the proposal's token is selected here and consumed below.
+  int prefetched = -1;
+  // Sampled mode: the proposal distribution of the prefetched draft token, so
+  // the batched catch-up can serve the next cycle's q draw too.
+  std::vector<float> prefetched_q;
+  std::vector<int> prefetched_q_support;
+  // Tree-value probe (greedy only): the runner-up draft token at depth 2, and
+  // counters classifying the target's token at that position.
+  int probe_runner2 = -1;
+  uint64_t probe_chain = 0, probe_tree = 0, probe_miss = 0;
+  struct TreeProbeReporter {
+    const uint64_t *chain, *tree, *miss;
+    ~TreeProbeReporter() {
+      if (!std::getenv("ZEROMOE_TREE_PROBE")) return;
+      const uint64_t n = *chain + *tree + *miss;
+      std::fprintf(stderr,
+                   "[TREE-PROBE] chain=%llu tree=%llu miss=%llu gain=%.1f%% of %llu\n",
+                   (unsigned long long) *chain, (unsigned long long) *tree,
+                   (unsigned long long) *miss, n ? 100.0 * double(*tree) / double(n) : 0.0,
+                   (unsigned long long) n);
+    }
+  } probe_reporter{&probe_chain, &probe_tree, &probe_miss};
+  std::vector<float> prefetched_h;
+  std::vector<int> batch_tokens;
+  std::vector<float> batch_hidden, batch_logits;
+  std::vector<std::vector<float>> q, p;
+  std::vector<std::vector<int>> q_support, p_support;
+  std::vector<std::pair<int, float>> sp_residual;
+  std::vector<int> greedy_p;
   while (true) {
     const int pos = static_cast<int>(seq.size()) - 1;  // pending token's position
     if (pos >= cfg.max_position) { stats.truncated = true; return true; }
     if (draft.next_position() != pos) {
-      error = "draft/target position invariant violated";
-      return false;
+      // A batched catch-up may already have appended the pending token's row;
+      // its proposal is then `prefetched` and consumed below, so the cursor
+      // sitting exactly one position ahead is expected.
+      if (!(prefetched >= 0 && draft.next_position() == pos + 1)) {
+        error = "draft/target position invariant violated";
+        return false;
+      }
     }
     const int remaining = cfg.max_new_tokens - generated;
-    const int k = std::max(0, std::min({cfg.max_draft, remaining - 1,
-                                        cfg.max_position - 1 - pos}));
+    int k = std::max(0, std::min({cfg.max_draft, remaining - 1,
+                                  cfg.max_position - 1 - pos}));
     ++stats.cycles;
+    const auto t_cycle0 = std::chrono::steady_clock::now();
 
     // ---- draft k tokens after the pending token ----
-    std::vector<int> drafts;
-    std::vector<std::vector<float>> q;
-    std::vector<float> cur_h = hidden_prev, next_h(W), logits(V);
+    drafts.clear();
+    q.resize(static_cast<size_t>(k));
+    p.resize(static_cast<size_t>(k + 1));
+    q_support.resize(static_cast<size_t>(k));
+    p_support.resize(static_cast<size_t>(k + 1));
+    greedy_p.resize(static_cast<size_t>(k + 1));
+    std::fill(greedy_p.begin(), greedy_p.end(), -1);
+    cur_h.assign(hidden_prev.begin(), hidden_prev.end());
     int cur_tok = seq.back();
+    double draft_conf = 1.0;  // product of q(d) over this round's proposals
     for (int j = 1; j <= k; ++j) {
-      if (!draft_step(cur_tok, pos + j - 1, cur_h, next_h, logits)) return false;
-      std::vector<int> context = seq;
+      if (j > 1 && cfg.draft_gate > 0.0f && !greedy_mode && draft_conf < cfg.draft_gate) {
+        k = j - 1;
+        ++stats.gated_rounds;
+        break;
+      }
+      if (j == 1 && prefetched >= 0) {
+        // Already appended (and selected) by the previous cycle's batch.
+        drafts.push_back(prefetched);
+        cur_tok = prefetched;
+        cur_h = prefetched_h;
+        if (!greedy_mode) {
+          q[0] = prefetched_q;
+          q_support[0] = prefetched_q_support;
+        }
+        prefetched = -1;
+        if (!greedy_mode && size_t(cur_tok) < q[0].size()) draft_conf *= q[0][size_t(cur_tok)];
+        continue;
+      }
+      if (!draft_step(cur_tok, pos + j - 1, cur_h, scratch_h, scratch_l)) return false;
+      const auto t_ctx = std::chrono::steady_clock::now();
+      context.assign(seq.begin(), seq.end());
       context.insert(context.end(), drafts.begin(), drafts.end());
-      std::vector<float> probs;
+      detail::spec_timing().ctx += std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - t_ctx).count();
       int d = -1;
-      if (!select_token(logits, context, d, &probs)) return false;
+      if (j == 2 && greedy_mode && std::getenv("ZEROMOE_TREE_PROBE")) {
+        int b1 = -1, b2 = -1;
+        float v1 = -std::numeric_limits<float>::infinity();
+        float v2 = v1;
+        for (size_t v = 0; v < V; ++v) {
+          const float x = scratch_l[v];
+          if (x > v1) { v2 = v1; b2 = b1; v1 = x; b1 = int(v); }
+          else if (x > v2) { v2 = x; b2 = int(v); }
+        }
+        probe_runner2 = b2;
+      }
+      // Distribution calibration: sampling at temperature T with logits*f is
+      // sampling at T/f, so f < 1 flattens the draft proposal distribution.
+      // Acceptance is sum_d min(p_d, q_d), maximised at q == p, so a draft that
+      // is over-confident relative to the target gains from f < 1.
+      // ZEROMOE_MTP_DRAFT_LOGIT_SCALE=<f>.
+      static const float draft_logit_scale = [] {
+        const char *v = std::getenv("ZEROMOE_MTP_DRAFT_LOGIT_SCALE");
+        return (v && v[0]) ? std::strtof(v, nullptr) : 1.0f;
+      }();
+      if (!greedy_mode && draft_logit_scale != 1.0f)
+        for (float &lv : scratch_l) lv *= draft_logit_scale;
+      std::vector<float> *q_probs = greedy_mode ? nullptr : &q[size_t(j - 1)];
+      if (q_probs) detail::g_input_support = draft.last_support(0);
+      bool selected = false;
+      // Diagnostic/lever: draft greedily while the target still samples. The
+      // proposal distribution becomes q = delta(argmax), which keeps the
+      // speculative sampler exact (accept with p/q, residual on reject) and
+      // changes only which token is proposed. ZEROMOE_MTP_DRAFT_GREEDY=1.
+      static const bool draft_greedy =
+          std::getenv("ZEROMOE_MTP_DRAFT_GREEDY") != nullptr;
+      if (!greedy_mode && draft_greedy && q_probs) {
+        const auto *sup = draft.last_support(0);
+        int best = -1;
+        float bv = -std::numeric_limits<float>::infinity();
+        const auto consider = [&](int v) {
+          if (v < 0 || size_t(v) >= V) return;
+          if (scratch_l[size_t(v)] > bv) { bv = scratch_l[size_t(v)]; best = v; }
+        };
+        if (sup && !sup->empty()) {
+          for (int v : *sup) consider(v);
+        } else {
+          for (size_t v = 0; v < V; ++v) consider(int(v));
+        }
+        if (best >= 0) {
+          d = best;
+          q_probs->assign(V, 0.0f);
+          (*q_probs)[size_t(best)] = 1.0f;
+          q_support[size_t(j - 1)].assign(1, best);
+          selected = true;
+        }
+      }
+      if (!selected)
+        selected = select_token(scratch_l, context, d, q_probs,
+                                q_probs ? &q_support[size_t(j - 1)] : nullptr);
+      detail::g_input_support = nullptr;
+      if (!selected) return false;
       drafts.push_back(d);
-      if (!greedy_mode) q.push_back(std::move(probs));
       cur_tok = d;
-      cur_h = next_h;
+      cur_h.assign(scratch_h.begin(), scratch_h.end());
+      if (q_probs && size_t(d) < q_probs->size()) draft_conf *= (*q_probs)[size_t(d)];
     }
+    if (int(drafts.size()) < k) k = int(drafts.size());
+    q.resize(static_cast<size_t>(k));
+    p.resize(static_cast<size_t>(k + 1));
+    q_support.resize(static_cast<size_t>(k));
+    p_support.resize(static_cast<size_t>(k + 1));
+    greedy_p.resize(static_cast<size_t>(k + 1));
     stats.drafted += drafts.size();
+    detail::spec_timing().pre += std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t_cycle0).count();
 
     // ---- verify y, d1..dk and accept / correct ----
     // p[j] is the target distribution after y, d1..dj; it judges draft d_{j+1}
     // (j < k) or yields the bonus token (j == k).
     const bool batched = cfg.batch_verify && k >= 1 && target.supports_batch();
     detail::CheckpointSet checkpoints(target);
-    std::vector<float> wides(size_t(k + 1) * W);
-    std::vector<std::vector<float>> p(size_t(k + 1));
-  std::vector<int> greedy_p(size_t(k + 1), -1);
+    wides.resize(size_t(k + 1) * W);
     int accepted = 0, correction = -1;
     std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+    auto t_after_verify = std::chrono::steady_clock::now();  // replaced after a real verify
     const auto distribution_after = [&](int j, std::span<const float> logits) {
-      std::vector<int> context = seq;
+      context.assign(seq.begin(), seq.end());
       context.insert(context.end(), drafts.begin(), drafts.begin() + j);
+      detail::g_input_support = target.last_logits_support(j);
       if (greedy_mode) {
         int &token = greedy_p[size_t(j)];
         if (!greedy(logits, context, token)) {
@@ -394,9 +658,13 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
           const size_t gi = context.size() - size_t(n);  // generated index of this token
           if (gi < cfg.follow.size()) token = cfg.follow[gi];
         }
+        detail::g_input_support = nullptr;
         return true;
       }
-      return make_probs(logits, context, p[size_t(j)]);
+      const bool ok =
+          make_probs(logits, context, p[size_t(j)], &p_support[size_t(j)]);
+      detail::g_input_support = nullptr;
+      return ok;
     };
     // Exact speculative sampling for draft d_{j+1}: true when accepted,
     // otherwise `correction` holds the resampled token.
@@ -412,7 +680,51 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
       const float accept = qp > 0.0f ? std::min(1.0f, pp / qp)
                                      : (pp > 0.0f ? 1.0f : 0.0f);
       if (uniform(rng) <= accept) return true;
-      std::vector<float> residual(V);
+      const auto t_res = std::chrono::steady_clock::now();
+      // Sparse residual: p and q are zero outside their support, so
+      // max(0, p - q) is zero there too. Ascending-id sums and the same
+      // normalize-then-scan order keep the draw bit-identical to the dense pass.
+      const auto &p_sup = p_support[size_t(j)];
+      const auto &q_sup = q_support[size_t(j)];
+      if (V > 4096 && !p_sup.empty() && !q_sup.empty()) {
+        std::vector<int> union_ids;
+        std::set_union(p_sup.begin(), p_sup.end(), q_sup.begin(), q_sup.end(),
+                       std::back_inserter(union_ids));
+        sp_residual.clear();
+        double sum = 0.0;
+        for (int id : union_ids) {
+          const float r = std::max(0.0f, p[size_t(j)][size_t(id)] -
+                                             q[size_t(j)][size_t(id)]);
+          if (r > 0.0f) {
+            sp_residual.emplace_back(id, r);
+            sum += r;
+          }
+        }
+        if (!(sum > 0.0)) {
+          correction = detail::sample_sparse(p[size_t(j)], p_sup, rng);
+        } else {
+          double total = 0.0;
+          for (auto &[id, r] : sp_residual) {
+            r = static_cast<float>(r / sum);
+            total += r;
+          }
+          if (!(total > 0.0) || !std::isfinite(total)) {
+            correction = -1;
+          } else {
+            std::uniform_real_distribution<double> draw(0.0, total);
+            const double target = draw(rng);
+            double running = 0.0;
+            correction = -1;
+            for (const auto &[id, r] : sp_residual) {
+              if (r <= 0.0f) continue;
+              correction = id;
+              running += r;
+              if (target < running) break;
+            }
+          }
+        }
+      } else {
+      residual.resize(V);
       double sum = 0.0;
       for (size_t v = 0; v < V; ++v) {
         residual[v] = std::max(0.0f, p[size_t(j)][v] - q[size_t(j)][v]);
@@ -423,34 +735,80 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
       else
         residual = p[size_t(j)];
       correction = detail::sample_probs(residual, rng);
+      }
+      const auto t_res_done = std::chrono::steady_clock::now();
+      {
+        auto &tm = detail::spec_timing();
+        tm.residual += std::chrono::duration<double, std::milli>(t_res_done - t_res).count();
+        tm.sample += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_res_done).count();
+      }
       return false;
     };
 
+    // Bonus token from p[k]; uses its support when available (same draw).
+    const auto sample_bonus = [&]() -> int {
+      const auto &sup = p_support[size_t(k)];
+      return (V > 4096 && !sup.empty())
+                 ? detail::sample_sparse(p[size_t(k)], sup, rng)
+                 : detail::sample_probs(p[size_t(k)], rng);
+    };
     if (batched) {
       // One pass over everything, then judge all drafts. Without a prefix
       // commit one checkpoint is taken first so a rejection can roll back.
-      std::vector<float> plogits(size_t(k + 1) * V);
+      plogits.resize(size_t(k + 1) * V);
       const bool prefix_commit = target.supports_prefix_commit();
       if (!prefix_commit) {
         int handle = 0;
         if (!target.save(handle, error)) return false;
         checkpoints.handles.push_back(handle);  // state before y
       }
-      std::vector<int> tokens;
+      tokens.clear();
       tokens.push_back(seq.back());
       tokens.insert(tokens.end(), drafts.begin(), drafts.end());
       ++stats.target_batches;
       stats.target_batch_tokens += tokens.size();
+      if (!target.prepare_rows(int(tokens.size()), error)) return false;
       if (!target.step_batch(tokens, pos, wides, plogits, error)) return false;
-      for (int j = 0; j <= k; ++j)
-        if (!distribution_after(j, std::span<const float>(plogits.data() + size_t(j) * V, V)))
-          return false;
-      bool rejected = false;
-      for (int j = 0; j < k && !rejected; ++j) {
-        if (judge(j)) ++accepted; else rejected = true;
+      t_after_verify = std::chrono::steady_clock::now();
+      {
+        const auto t_pb = std::chrono::steady_clock::now();
+        for (int j = 0; j <= k; ++j)
+          if (!distribution_after(j, std::span<const float>(plogits.data() + size_t(j) * V, V)))
+            return false;
+        detail::spec_timing().probs += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_pb).count();
       }
-      if (!rejected) correction = greedy_mode ? greedy_p[size_t(k)]
-                                                    : detail::sample_probs(p[size_t(k)], rng);
+      bool rejected = false;
+      {
+        const auto t_j = std::chrono::steady_clock::now();
+        for (int j = 0; j < k && !rejected; ++j) {
+          const bool accepted_j = judge(j);
+          if (const char *conf = std::getenv("ZEROMOE_SPEC_CONF_DUMP");
+              conf && conf[0] && !greedy_mode && j < 2 &&
+              size_t(j) < q.size() && size_t(drafts[size_t(j)]) < q[size_t(j)].size()) {
+            static FILE *conf_out = std::fopen(conf, "w");
+            if (conf_out) {
+              std::fprintf(conf_out, "%d %.9g %d\n", j,
+                           q[size_t(j)][size_t(drafts[size_t(j)])], accepted_j ? 1 : 0);
+              std::fflush(conf_out);
+            }
+          }
+          if (accepted_j) ++accepted; else rejected = true;
+        }
+        detail::spec_timing().judge += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_j).count();
+      }
+      if (!rejected) {
+        if (greedy_mode) {
+          correction = greedy_p[size_t(k)];
+        } else {
+          const auto t0 = std::chrono::steady_clock::now();
+          correction = sample_bonus();
+          detail::spec_timing().samp2 += std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - t0).count();
+        }
+      }
       if (correction < 0) { error = "correction distribution has no mass"; return false; }
 
       if (prefix_commit) {
@@ -462,10 +820,10 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
         if (!target.restore(checkpoints.handles[0], error)) return false;
         ++stats.restores;
         const size_t m = size_t(accepted) + 1;
-        std::vector<int> replay;
+        replay.clear();
         replay.push_back(seq.back());
         replay.insert(replay.end(), drafts.begin(), drafts.begin() + accepted);
-        std::vector<float> replay_logits(m * V);
+        replay_logits.resize(m * V);
         stats.replay_tokens += m;
         if (m == 1) {
           ++stats.target_steps;
@@ -485,7 +843,6 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
       // distribution has run, and stop at the first rejection. The live state
       // then already stands after y, d1..d_accepted, so there is nothing to
       // restore and no step is spent past the rejected draft.
-      std::vector<float> logits_j(V);
       bool rejected = false;
       for (int j = 0; j <= k && !rejected; ++j) {
         const int token = j == 0 ? seq.back() : drafts[size_t(j - 1)];
@@ -495,11 +852,38 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
           return false;
         if (!distribution_after(j, logits_j)) return false;
         if (j == k) break;
-        if (judge(j)) ++accepted; else rejected = true;
+        const bool accepted_j = judge(j);
+        if (const char *conf = std::getenv("ZEROMOE_SPEC_CONF_DUMP");
+            conf && conf[0] && !greedy_mode && j < 2 &&
+            size_t(j) < q.size() && size_t(drafts[size_t(j)]) < q[size_t(j)].size()) {
+          static FILE *conf_out = std::fopen(conf, "w");
+          if (conf_out) {
+            std::fprintf(conf_out, "%d %.9g %d\n", j,
+                         q[size_t(j)][size_t(drafts[size_t(j)])], accepted_j ? 1 : 0);
+            std::fflush(conf_out);
+          }
+        }
+        if (accepted_j) ++accepted; else rejected = true;
       }
-      if (!rejected) correction = greedy_mode ? greedy_p[size_t(k)]
-                                                    : detail::sample_probs(p[size_t(k)], rng);
+      if (!rejected) {
+        if (greedy_mode) {
+          correction = greedy_p[size_t(k)];
+        } else {
+          const auto t0 = std::chrono::steady_clock::now();
+          correction = sample_bonus();
+          detail::spec_timing().samp2 += std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - t0).count();
+        }
+      }
       if (correction < 0) { error = "correction distribution has no mass"; return false; }
+    }
+    if (greedy_mode && std::getenv("ZEROMOE_TREE_PROBE") && probe_runner2 >= 0 &&
+        drafts.size() >= 2 && accepted >= 1) {
+      const int t = greedy_p[1];
+      if (t == drafts[1]) ++probe_chain;
+      else if (t == probe_runner2) ++probe_tree;
+      else ++probe_miss;
+      probe_runner2 = -1;
     }
     stats.accepted += accepted;
 
@@ -510,12 +894,70 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
     // Rows beyond the accepted prefix are dropped.
     const int keep_rows = pos + accepted + 1;
     if (draft.next_position() > keep_rows && !draft.rewind(keep_rows, error)) return false;
-    for (int j = draft.next_position() - pos; j <= accepted; ++j) {
-      const std::span<const float> hidden =
-          j == 0 ? std::span<const float>(hidden_prev)
-                 : std::span<const float>(wides.data() + size_t(j - 1) * W, W);
-      const int token = j == 0 ? seq.back() : drafts[size_t(j - 1)];
-      if (!draft_step(token, pos + j, hidden, scratch_h, scratch_l)) return false;
+    const int first_row = draft.next_position() - pos;
+    const int rows = accepted + 2 - first_row;   // catch-ups + the next proposal
+    // first_row == 0 means there is no catch-up row to append and row 0's hidden
+    // is `hidden_prev`, not wides[0]; only the 1.. rows map onto wides rows
+    // first_row-1 .. accepted. Batching the 0 form read wides[-1].
+    // Sampled mode batches too (the q draw moves to the same RNG position, so
+    // the sampled stream is identical). ZEROMOE_NO_BATCH_PREFETCH keeps the old
+    // one-row path on the same binary for A/B.
+    const bool batch_prefetch =
+        greedy_mode || std::getenv("ZEROMOE_NO_BATCH_PREFETCH") == nullptr;
+    // Any rebuild whose rows fit the draft graph batches in one submission:
+    // 2 rows at depth 1, up to 3 at depth 2 (two catch-ups + the proposal).
+    if (batch_prefetch && first_row >= 1 && rows >= 2 &&
+        rows <= draft.max_rows()) {
+      // Row 0 advances the draft's K/V past the last accepted token; row 1 is
+      // the next cycle's first proposal (the correction token is already
+      // known). One causal 2-row submission replaces two host round trips.
+      batch_tokens.resize(size_t(rows));
+      for (int r = 0; r < rows; ++r) {
+        const int j = first_row + r;
+        batch_tokens[size_t(r)] = j <= accepted ? drafts[size_t(j - 1)] : correction;
+      }
+      // step_rows writes every row of both buffers, so sizing (not zeroing) is
+      // enough; assigning 0 here memset 8 MB per window for nothing.
+      batch_hidden.resize(size_t(rows) * W);
+      batch_logits.resize(size_t(rows) * V);
+      const std::span<const float> hidden_rows(wides.data() + size_t(first_row - 1) * W,
+                                               size_t(rows) * W);
+      if (!draft.step_rows(batch_tokens, pos + first_row, hidden_rows,
+                           batch_hidden, batch_logits, error))
+        return false;
+      std::vector<int> next_context(seq.begin(), seq.end());
+      next_context.insert(next_context.end(), drafts.begin(),
+                          drafts.begin() + accepted);
+      next_context.push_back(correction);
+      int d = -1;
+      const std::span<const float> row_logits(batch_logits.data() + size_t(rows - 1) * V, V);
+      if (!greedy_mode) {
+        // Same q draw, same RNG position as the single-row path: the token and
+        // its distribution move from the next cycle's start to here.
+        detail::g_input_support = draft.last_support(rows - 1);
+        // The sampler clears its own previous support, so a 1 MB memset per
+        // window is not needed; only the size has to be right once.
+        if (prefetched_q.size() != size_t(V)) prefetched_q.assign(size_t(V), 0.0f);
+        prefetched_q_support.clear();
+        const bool ok = select_token(row_logits, next_context, d, &prefetched_q,
+                                     &prefetched_q_support);
+        detail::g_input_support = nullptr;
+        if (!ok) return false;
+      } else if (!select_token(row_logits, next_context, d, nullptr)) {
+        return false;
+      }
+      prefetched = d;
+      prefetched_h.assign(batch_hidden.begin() + size_t(rows - 1) * W,
+                          batch_hidden.end());
+    } else {
+      prefetched = -1;
+      for (int j = first_row; j <= accepted; ++j) {
+        const std::span<const float> hidden =
+            j == 0 ? std::span<const float>(hidden_prev)
+                   : std::span<const float>(wides.data() + size_t(j - 1) * W, W);
+        const int token = j == 0 ? seq.back() : drafts[size_t(j - 1)];
+        if (!draft_step(token, pos + j, hidden, scratch_h, scratch_l)) return false;
+      }
     }
 
     // ---- commit ----
@@ -524,6 +966,8 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
     for (int j = 0; j < accepted; ++j)
       if (!commit(drafts[size_t(j)])) return true;
     if (!commit(correction)) return true;
+    detail::spec_timing().accept += std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t_after_verify).count();
   }
 }
 

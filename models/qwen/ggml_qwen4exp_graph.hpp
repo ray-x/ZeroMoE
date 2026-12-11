@@ -53,7 +53,10 @@ size_t qwen35moe_full_graph_dense_weight_bytes(const StreamingEngine &engine);
 // decode hot set -- at 16K that was ~530 hot experts the trunk could not hold.
 // 2.5 GiB keeps a 0.25 GiB cushion for backend allocation granularity.
 inline constexpr size_t qwen4exp_mtp_draft_budget_bytes =
-    static_cast<size_t>(5) << 29;
+    static_cast<size_t>(5) << 28;  // 1.25 GiB: the 2.5 GiB figure covered a 2.25 GiB
+                                   // Q4_K_M draft; this build's draft is Q8_0 at 980 MB
+                                   // weights + ~1 MiB state, so 1.25 GiB keeps the same
+                                   // proportional cushion and hands ~1.25 GiB to the hot set.
 
 // graph_decode_reserve_trim_mib: bytes taken off the decode reserves (planner, admission, arena margin). The draft's hard cap
 // (qwen4exp_mtp_draft_budget_bytes) is unchanged. 0 by default.
@@ -110,6 +113,26 @@ bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
 // written the S HC-expanded embeddings to engine.hc_stream_buf (S * D * HC floats)
 // and called qwen4exp_full_graph_decode_prepare(engine, pos_base, token_ids).
 // logits receives S * vocab floats, wide S * D * HC (pre-head residual per token).
+// Device top-k ids of the last window replay (k per row, row-major), or null.
+const std::vector<int32_t> *qwen4exp_window_topk_ids(int &k, int &rows);
+
+// Adaptive verify width: make the resident decode graph of window S current
+// (built beside the primary when engine.qwen4exp_window_widths lists S).
+// False when no such graph exists. The pool reset restores the primary.
+bool qwen4exp_full_graph_select_window(StreamingEngine &engine, int S);
+void qwen4exp_full_graph_window_pool_reset();
+
+// DFlash2 drafter taps of the most recent graph run: rows = S, one block of
+// n_taps * D floats per row (tap 0 first, ascending layer order).
+bool qwen4exp_read_dflash2_taps(int n_taps, int D, std::vector<float> &out);
+
+// Target pre-head hidden (post output_norm) of the most recent graph run, one
+// D-float row per position. Used by the DFlash2 gold-context check.
+bool qwen4exp_read_dflash2_head_in(int D, std::vector<float> &out);
+
+// Target's own logits argmax for the most recent run's projected rows.
+bool qwen4exp_read_dflash2_argmax(std::vector<int32_t> &out);
+
 bool qwen4exp_full_graph_window_run(StreamingEngine &engine, int S, int pos_base,
                                     const int *token_ids, float *logits,
                                     float *wide);

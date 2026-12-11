@@ -37,4 +37,20 @@ bool qwen4exp_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
                             const zeromoe::graph::SpecDistribution &distribution,
                             std::vector<int> &sequence, std::mt19937 &rng,
                             const MtpEmitFn &emit, std::string &error,
-                            const zeromoe::graph::SpecGreedy &greedy = {});
+                            const zeromoe::graph::SpecGreedy &greedy = {},
+                            const zeromoe::graph::SpecSupport &support = {});
+
+// DFlash2 block drafter on the full-graph target (spec_type = "dflash2"). Same
+// entry contract as qwen4exp_graph_mtp_run; engine.mtp_draft_tokens
+// (spec_draft_n_max) proposals are verified per round. With `greedy` set the
+// target's argmax must match; otherwise the deterministic proposals are
+// verified by exact speculative sampling against `distribution`.
+bool qwen4exp_graph_dflash2_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
+                                LockFreePrefetcher &prefetcher,
+                                const std::vector<int> &prompt_ids,
+                                const std::vector<float> &last_logits,
+                                int max_new_tokens, int eos_id,
+                                const zeromoe::graph::SpecDistribution &distribution,
+                                std::vector<int> &sequence, std::mt19937 &rng,
+                                const MtpEmitFn &emit, std::string &error,
+                                const zeromoe::graph::SpecGreedy &greedy);

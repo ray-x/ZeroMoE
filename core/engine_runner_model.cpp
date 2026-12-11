@@ -2,6 +2,7 @@
 // Split from the former run_engine() in src/main.cpp; bodies are unchanged except where
 // a former local became an EngineRunner member of the same name.
 #include "engine_runner.hpp"
+#include "qwen/dflash2_config.hpp"
 #include "graph_settings_global.hpp"
 #include "ggml_bailingmoe3_graph.hpp"
 
@@ -37,6 +38,34 @@ std::expected<void, std::string> EngineRunner::load_model() {
                       << config.engram_model_path << " ("
                       << engine.engram_model_file.tensors.size()
                       << " table tensor(s); base architecture metadata preserved)\n";
+  }
+  // DFlash2 drafter self-check (ZEROMOE_DFLASH2_CHECK=<draft.gguf>): parse and
+  // validate the block-diffusion drafter's metadata and tensor topology. This is
+  // the first step of the DFlash2 onboarding; it allocates nothing.
+  if (const char *dflash2_check = std::getenv("ZEROMOE_DFLASH2_CHECK");
+      dflash2_check && dflash2_check[0]) {
+    GGUFFile dflash2_file;
+    if (!dflash2_file.load_header(dflash2_check)) {
+      return std::unexpected(std::string("DFLASH2-CHECK: cannot parse ") + dflash2_check);
+    }
+    zeromoe::dflash2::Config dc;
+    std::string dflash2_err;
+    if (!zeromoe::dflash2::parse_config(dflash2_file, dc, dflash2_err) ||
+        !zeromoe::dflash2::validate_tensors(dflash2_file, dc, dflash2_err)) {
+      return std::unexpected("DFLASH2-CHECK: " + dflash2_err);
+    }
+    std::string taps;
+    for (size_t i = 0; i < dc.target_layers.size(); ++i)
+      taps += (i ? "," : "") + std::to_string(dc.target_layers[i]);
+    LOG_STREAM_INFO() << "[DFLASH2-CHECK] ok: layers=" << dc.n_layer
+                      << " embd=" << dc.n_embd << " ffn=" << dc.ffn_len
+                      << " heads=" << dc.n_head << "/" << dc.n_head_kv
+                      << " hd=" << dc.key_len << " block=" << dc.block_size
+                      << " conv=k" << dc.conv_kernel << "/g" << dc.conv_group
+                      << " selector=r" << dc.selector_rank << "/k" << dc.selector_top_k
+                      << " window=" << dc.swa << " vocab=" << dc.n_vocab
+                      << " taps=[" << taps << "] tensors=" << dflash2_file.tensors.size()
+                      << "\n";
   }
   if (!config.dspark_model_path.empty() && detect_model_family(engine.model_file) == ModelFamily::Inkling2Loop) {
     // Inkling 2 Mini: the graph loads the draft itself and speculates (greedy requests).
@@ -182,6 +211,27 @@ std::expected<void, std::string> EngineRunner::load_model() {
     if (config.direct_io)
       engine.mtp_model_file.enable_direct_io(
           4096, allow_unaligned_direct_io(engine.mtp_model_file));
+  }
+  // DFlash2 block drafter: validate the draft now (allocates nothing) and take
+  // its tap layers, so the graph built below publishes those layer inputs.
+  if (config.dflash2_enabled) {
+    if (config.dflash2_model_path.empty() || config.dflash2_vocab.empty())
+      return std::unexpected("spec_type = \"dflash2\" needs spec_draft_model and spec_draft_vocab");
+    GGUFFile dflash2_file;
+    if (!dflash2_file.load_header(config.dflash2_model_path))
+      return std::unexpected("cannot parse DFlash2 draft " + config.dflash2_model_path);
+    zeromoe::dflash2::Config dc;
+    std::string dflash2_err;
+    if (!zeromoe::dflash2::parse_config(dflash2_file, dc, dflash2_err) ||
+        !zeromoe::dflash2::validate_tensors(dflash2_file, dc, dflash2_err))
+      return std::unexpected("DFlash2 draft: " + dflash2_err);
+    engine.dflash2_tap_layers = dc.target_layers;
+    std::string taps;
+    for (size_t i = 0; i < dc.target_layers.size(); ++i)
+      taps += (i ? "," : "") + std::to_string(dc.target_layers[i]);
+    LOG_INFO("[DFLASH2] draft %s: block=%d taps=%s verify=%d proposals/round\n",
+             config.dflash2_model_path.c_str(), dc.block_size, taps.c_str(),
+             config.mtp_draft_tokens);
   }
 
   if (!tokenizer.load(engine.model_file)) {

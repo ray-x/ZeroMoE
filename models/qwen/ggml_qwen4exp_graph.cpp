@@ -244,6 +244,8 @@ void manage_decode_arena_for_prefill(StreamingEngine &engine, int S) {
   // free VRAM look small: re-deciding would release more of the arena (or all of it) for nothing.
   if (g_graph && g_graph->ready && !g_graph->decode_mode && g_graph->engine == &engine && g_graph->S == S)
     return;
+  // A prefill replaces the decode state: put the primary window graph back and drop its siblings first.
+  qwen4exp_full_graph_window_pool_reset();
   const bool live_owned =
       g_graph && g_graph->decode_mode && g_graph->expert.buffer &&
       !g_graph->expert_source_graph && g_graph->expert.capacity > 0;
@@ -767,6 +769,8 @@ bool qwen4exp_full_graph_prepare(StreamingEngine &engine, int S, int pos_base,
   LOG_INFO("[GGML-QWEN-FULL] scheduler pipeline_parallel=%s copies=%d\n",
            prefill_op_offload ? "false" : "true",
            ggml_backend_sched_get_n_copies(g->sched));
+  for (ggml_tensor *t : {g->logits_topk_idx, g->logits_topk_val})
+    if (t) ggml_backend_sched_set_tensor_backend(g->sched, t, g->cuda);
   // Replay timing must not install ggml's eval callback.  The callback path
   // decomposes CUDA graph work into per-node submissions and therefore
   // changes the execution being measured.  Keep the invasive per-node

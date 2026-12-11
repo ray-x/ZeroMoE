@@ -5,6 +5,7 @@
 
 #include "ggml_qwen4exp_graph_internal.hpp"
 #include <thread>
+#include <map>
 #include "graph_settings_global.hpp"
 
 #if defined(ZEROMOE_USE_GGML_CUDA)
@@ -39,6 +40,84 @@ bool feed_decode_common_inputs(FullGraph &g, int pos_base) {
 }
 
 } // namespace qwen4exp_graph
+
+namespace {
+// Window pool for adaptive verify widths: sibling decode graphs built at other
+// window sizes S. Their recurrent/KV/PLE state tensors replay the primary's
+// state slots (new_device_state_tensor's state_source path) and they borrow the
+// primary's dense and expert arenas, so swapping one into g_graph is a pointer
+// swap. The primary owns all shared memory and must outlive every sibling.
+struct WindowPool {
+  FullGraph *primary = nullptr;                          // owner of the shared state
+  std::map<int, std::unique_ptr<FullGraph>> parked;      // graphs not in g_graph, by S
+  std::vector<const FullGraph *> family;                 // primary + every sibling
+  bool member(const FullGraph *g) const {
+    return g && primary && std::find(family.begin(), family.end(), g) != family.end();
+  }
+};
+WindowPool g_window_pool;
+}  // namespace
+
+// Puts the primary back into g_graph (when a sibling is there) and destroys the
+// siblings. Safe to call at any time; a stale pool (g_graph rebuilt elsewhere)
+// is dropped without touching g_graph.
+void qwen4exp_full_graph_window_pool_reset() {
+  if (g_window_pool.primary || !g_window_pool.parked.empty())
+    LOG_INFO("[QWEN4EXP-WINDOW-POOL] reset (parked=%zu)\n", g_window_pool.parked.size());
+  if (!g_window_pool.primary) {
+    g_window_pool.parked.clear();
+    return;
+  }
+  if (g_graph && g_graph.get() != g_window_pool.primary &&
+      g_window_pool.member(g_graph.get())) {
+    for (auto it = g_window_pool.parked.begin(); it != g_window_pool.parked.end(); ++it)
+      if (it->second.get() == g_window_pool.primary) {
+        const int last = g_graph->decode_last_pos;
+        std::unique_ptr<FullGraph> sibling = std::move(g_graph);
+        g_graph = std::move(it->second);
+        g_graph->decode_last_pos = last;
+        it->second = std::move(sibling);
+        break;
+      }
+  }
+  // Siblings first: they alias the primary's state and arenas.
+  for (auto &[s, p] : g_window_pool.parked)
+    if (p.get() != g_window_pool.primary) p.reset();
+  g_window_pool.parked.clear();
+  g_window_pool.family.clear();
+  g_window_pool.primary = nullptr;
+}
+
+bool qwen4exp_full_graph_select_window(StreamingEngine &engine, int S) {
+  if (!g_graph || !g_graph->ready || !g_graph->decode_mode || g_graph->engine != &engine)
+    return false;
+  if (g_graph->S == S) {
+    engine.qwen4exp_decode_window = S;
+    return true;
+  }
+  if (!g_window_pool.member(g_graph.get())) {
+    LOG_WARN("[QWEN4EXP-WINDOW-POOL] current graph S=%d is not in the pool (primary=%p parked=%zu); "
+             "dropping it\n", g_graph->S, static_cast<void *>(g_window_pool.primary),
+             g_window_pool.parked.size());
+    qwen4exp_full_graph_window_pool_reset();
+    return false;
+  }
+  auto it = g_window_pool.parked.find(S);
+  if (it == g_window_pool.parked.end() || !it->second) {
+    LOG_DEBUG("[QWEN4EXP-WINDOW-POOL] no parked graph for S=%d (parked=%zu)\n", S,
+             g_window_pool.parked.size());
+    return false;
+  }
+  const int last = g_graph->decode_last_pos;
+  const int cur_S = g_graph->S;
+  std::unique_ptr<FullGraph> current = std::move(g_graph);
+  g_graph = std::move(it->second);
+  g_window_pool.parked.erase(it);
+  g_window_pool.parked[cur_S] = std::move(current);
+  g_graph->decode_last_pos = last;
+  engine.qwen4exp_decode_window = S;
+  return true;
+}
 
 bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
                                         const int *token_ids) {
@@ -193,6 +272,8 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
     return true;
   }
 
+  // Any rebuild below replaces the state the window siblings alias.
+  qwen4exp_full_graph_window_pool_reset();
   if (g_graph && g_graph->ready && g_graph->decode_mode &&
       g_graph->engine == &engine) {
     if (!sync_decode_state_to_host(*g_graph)) {
@@ -328,6 +409,11 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
     double graph_build_ms = 0.0;
     double state_seed_ms = 0.0;
     auto g = std::make_unique<FullGraph>();
+    // Bind the second GPU before any arena sizing: the whole-layer GPU-1 block
+    // needs its own dense1/expert1 arenas sized here, and bind_second_gpu is
+    // what sets g.gpu1/g.gpu1_expert_layers (it used to run after the dense
+    // arena, leaving bytes1 == 0 and failing the block's first layer).
+    qwen4exp_bind_second_gpu(*g);
     g->graph_generation =
         g_full_graph_generation.fetch_add(1, std::memory_order_relaxed);
     if (g->graph_generation == 0)
@@ -916,7 +1002,43 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
              "arenas=%d\n",
              g->kv_capacity, c.n_layers);
   }
+  // Adaptive verify widths: siblings at the extra widths share this graph's
+  // state (replayed in the same creation order) and its dense/expert arenas.
+  std::map<int, std::unique_ptr<FullGraph>> siblings;
+  if (!engine.qwen4exp_window_widths.empty() && g->S > 1) {
+    const int primary_S = engine.qwen4exp_decode_window;
+    FullGraph *dense_src = g->dense_source_graph ? g->dense_source_graph : g.get();
+    for (int w : engine.qwen4exp_window_widths) {
+      if (w == g->S || w < 2 || w > 8 || siblings.count(w)) continue;
+      const auto t0 = std::chrono::steady_clock::now();
+      engine.qwen4exp_decode_window = w;
+      auto sib = build_one(g.get(), dense_src, g.get());
+      engine.qwen4exp_decode_window = primary_S;
+      if (!sib || sib->kv_capacity != g->kv_capacity || sib->S != w ||
+          sib->state_slots.size() != g->state_slots.size()) {
+        // Not fatal: the request runs with the widths that did build (the
+        // primary always exists). A sibling that built but cannot share the
+        // state is dropped before anything runs on it.
+        LOG_WARN("[QWEN4EXP-WINDOW-POOL] sibling S=%d unavailable (built=%d kv=%d/%d slots=%zu/%zu); "
+                 "rounds that want it use a wider graph\n", w, sib ? 1 : 0,
+                 sib ? sib->kv_capacity : -1, g->kv_capacity,
+                 sib ? sib->state_slots.size() : 0, g->state_slots.size());
+        continue;
+      }
+      sib->decode_last_pos = g->decode_last_pos;
+      LOG_INFO("[QWEN4EXP-WINDOW-POOL] sibling S=%d ready in %.1f ms (shares %zu state slots)\n",
+               w, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+               sib->state_slots.size());
+      siblings[w] = std::move(sib);
+    }
+  }
   g_graph = std::move(g);
+  if (!siblings.empty()) {
+    g_window_pool.primary = g_graph.get();
+    g_window_pool.family = {g_graph.get()};
+    for (const auto &[w, sib] : siblings) g_window_pool.family.push_back(sib.get());
+    g_window_pool.parked = std::move(siblings);
+  }
   LOG_INFO("[GGML-QWEN-FULL-DECODE-SETUP] prepare_total=%.1fms "
            "(function entry through ready graph)\n",
            std::chrono::duration<double, std::milli>(
