@@ -1930,6 +1930,19 @@ On 2026-12-12 a clean 43966806 build gave 147.1 on seed 778 against 158.1 on 202
 so the box ran slower that day; compare DFlash2 only within one day. Under the same day's conditions the 153.6 row is
 about 149, i.e. 8e77b610 is about +2.5% over it.
 
+**Lane host-chain trims (2026-12-12), same day, same text on every seed.**
+
+| Commit | Change | MTP 777 / 778 / 779 / 780 | MTP mean | DFlash2 777 / 778 / 779 / 780 | DFlash2 mean |
+|---|---|---|---:|---|---:|
+| 8e77b610 | cold op split | 145.4 / 148.6 / 144.2 / 144.6 | 145.7 | 154.5 / 152.3 / 161.3 / 140.0 | 152.1 |
+| 6a66a29d | upload only changed cold-output rows, cheap all-hot layers | 146.6 / 149.5 / 145.5 / 145.7 | 146.8 | 155.9 / 153.7 / 163.0 / 141.8 | 153.6 |
+| ad893a25 | one export kernel replaces the fork's snapshot + 4 D2H readbacks | 149.1 / 152.5 / 147.8 / 147.9 | **149.3** | 157.5 / 156.4 / 165.7 / 143.9 | **155.9** |
+
+The 5060 Ti sits on PCIe 3.0 x8 (~6.3 GB/s measured), so the full 128 KB cold-output upload cost 21 us per layer.
+Rejected: uploading the cold rows on the producer stream instead of the lane's output stream (148.75 vs 149.21),
+MTP depth 2 (135.9 / 145.9 on 777 / 778), expert VRAM budget 12.0 / 12.5 GiB (124.0 / 120.0: the decode arena
+shrinks), 8-11 cold-op threads (6 stays best), MADV_COLLAPSE on the CPU expert planes (no change).
+
 Single-graph window with a device cold-expert handoff (`graph_early_ready_device_handoff`, uncommitted, patch in the
 handoff directory): 2 splits per window instead of 82, identical text, but 141.4 tok/s over the 4 seeds against 145.7
 for the split lane. The GPU waits ~1.8 ms per window in the lane-wait kernels, and the one-graph launch costs ~0.3 ms.
