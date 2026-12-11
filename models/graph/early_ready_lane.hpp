@@ -162,6 +162,8 @@ struct EarlyReadyLane {
                                  // distinct from `completed`, which marks run() finished (§3.8)
   bool skip_all_hot = false;
   bool async_output_copy = false;
+  // Per output row (slot): whether the device copy / the host output may hold nonzero bits.
+  std::vector<uint8_t> gpu_row_nonzero, host_row_nonzero;
   // Async cold-expert lane: a device flag the lane sets once its output copy
   // has landed; the consumer split spins on it (kernels/math/zm_lane_flag.cu)
   // instead of the host synchronizing between layers.
@@ -695,6 +697,7 @@ struct EarlyReadyLane {
 
   bool prepare_gpu_output(ggml_backend_t backend, ggml_context *outer_ctx) {
     gpu_output = ggml_dup_tensor(outer_ctx, output);
+    gpu_row_nonzero.clear();  // fresh device buffer: the first upload copies every row
     output_device_buffer = ggml_backend_alloc_buffer(backend, ggml_nbytes(gpu_output));
     return output_device_buffer &&
         ggml_backend_tensor_alloc(output_device_buffer, gpu_output,
@@ -1173,10 +1176,22 @@ struct EarlyReadyLane {
       LOG_INFO("[LANE-STAGE] layer=%d staged_at=+%lldus\n", trace_layer,
                (long long) (copied - start));
     all_hot_visits += cold_count == 0;
+    bool all_hot_skipped = false;
     if (skip_all_hot && cold_count == 0) {
       // Negative IDs produce positive zero in the original cold branch.
-      // Keep the existing H2D copy and merge consuming the same output shape.
-      std::memset(output->data, 0, ggml_nbytes(output));
+      // Keep the merge consuming the same output shape; clear only the rows an earlier call left nonzero.
+      const size_t row_bytes = static_cast<size_t>(d) * sizeof(float);
+      if (host_row_nonzero.size() != static_cast<size_t>(n_rows)) {
+        std::memset(output->data, 0, ggml_nbytes(output));
+        host_row_nonzero.assign(n_rows, 0);
+      } else {
+        for (int r = 0; r < n_rows; ++r)
+          if (host_row_nonzero[r]) {
+            std::memset(static_cast<char *>(output->data) + r * row_bytes, 0, row_bytes);
+            host_row_nonzero[r] = 0;
+          }
+      }
+      all_hot_skipped = true;
       ++all_hot_skips;
     } else if (two_phase) {
       // Phase 1: owned experts that are already resident, while the rest is read.
@@ -1281,11 +1296,47 @@ struct EarlyReadyLane {
     if (std::getenv("ZEROMOE_LANE_STAGE") && trace_layer < 2)
       LOG_INFO("[LANE-STAGE] layer=%d computed_at=+%lldus\n", trace_layer,
                (long long) (done - start));
-    for (size_t i = 0; i < static_cast<size_t>(d) * n_rows; ++i)
-      GGML_ASSERT(std::isfinite(static_cast<float *>(output->data)[i]));
+    // One pass over the output: every value must be finite, and a row whose bits are all zero (a slot with no
+    // CPU expert) is remembered so the upload below can skip it.
+    int first_dirty = -1, last_dirty = -1;
+    if (gpu_row_nonzero.size() != static_cast<size_t>(n_rows)) gpu_row_nonzero.assign(n_rows, 1);
+    if (all_hot_skipped) {
+      // The host rows were just cleared: only rows the device still holds as nonzero need an upload.
+      for (int r = 0; r < n_rows; ++r)
+        if (gpu_row_nonzero[r]) {
+          if (first_dirty < 0) first_dirty = r;
+          last_dirty = r;
+        }
+    } else {
+      const uint32_t *bits = static_cast<const uint32_t *>(output->data);
+      if (host_row_nonzero.size() != static_cast<size_t>(n_rows)) host_row_nonzero.assign(n_rows, 1);
+      for (int r = 0; r < n_rows; ++r) {
+        uint32_t any = 0, nonfinite = 0;
+        const uint32_t *row = bits + static_cast<size_t>(r) * d;
+        for (int i = 0; i < d; ++i) {
+          any |= row[i];
+          nonfinite |= uint32_t((row[i] & 0x7f800000u) == 0x7f800000u);
+        }
+        GGML_ASSERT(!nonfinite);
+        // The device copy must change wherever the host row is nonzero now or the device row still holds an
+        // earlier nonzero row.
+        if (any || gpu_row_nonzero[r]) {
+          if (first_dirty < 0) first_dirty = r;
+          last_dirty = r;
+        }
+        host_row_nonzero[r] = any != 0;
+      }
+    }
     if (async_output_copy) {
-      GGML_ASSERT(cudaMemcpyAsync(gpu_output->data, output->data, ggml_nbytes(output),
-          cudaMemcpyHostToDevice, output_stream) == cudaSuccess);
+      // Upload only the span of rows that differ from the device copy; the rest of gpu_output is already the
+      // all-zero rows the host holds, so hot + cold sums the same values bit for bit.
+      if (first_dirty >= 0) {
+        const size_t row_bytes = static_cast<size_t>(d) * sizeof(float);
+        GGML_ASSERT(cudaMemcpyAsync(static_cast<char *>(gpu_output->data) + first_dirty * row_bytes,
+            static_cast<const char *>(output->data) + first_dirty * row_bytes,
+            (last_dirty - first_dirty + 1) * row_bytes, cudaMemcpyHostToDevice, output_stream) == cudaSuccess);
+        for (int r = first_dirty; r <= last_dirty; ++r) gpu_row_nonzero[r] = host_row_nonzero[r];
+      }
       GGML_ASSERT(cudaEventRecord(output_done, output_stream) == cudaSuccess);
       GGML_ASSERT(cudaStreamWaitEvent(producer_stream, output_done, 0) == cudaSuccess);
       gate_release();  // after the copy in stream order: the pre-launched split may now run
