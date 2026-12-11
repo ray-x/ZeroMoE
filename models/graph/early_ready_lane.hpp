@@ -890,7 +890,8 @@ struct EarlyReadyLane {
         checked(cudaMemcpyAsync(position, node->src[4]->data, sizeof(int32_t),
                                 cudaMemcpyDeviceToHost, stream), "position readback");
     }
-    if (ready_dev && zeromoe_zm_lane_notify)
+    // Only the async lane polls this doorbell; the sync lane waits on `ready` below.
+    if (async_enabled && ready_dev && zeromoe_zm_lane_notify)
       zeromoe_zm_lane_notify(ready_dev, stream);
     cudaStreamCaptureStatus capture;
     checked(cudaStreamIsCapturing(stream, &capture), "capture query");
