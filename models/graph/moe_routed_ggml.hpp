@@ -173,6 +173,15 @@ inline ggml_tensor *situ(ggml_context *ctx, ggml_tensor *gate, ggml_tensor *up,
   return ggml_mul(ctx, act, up);
 }
 
+// ggml 1.2.0 rejects ggml_mul_mat_id on types that carry a tensor-level scale (NVFP4, F8_E4M3) unless the scale is
+// passed to ggml_mul_mat_id_ext. These graphs apply the GGUF's per-expert `.scale` themselves after the product
+// (scale_expert_projection, indexed by the original expert ids, which can differ from the placement-local ids), so
+// they pass a unit scale: the product is unchanged (x * 1.0f is exact) and so is the operation order.
+inline ggml_tensor *mul_mat_id_any(ggml_context *ctx, ggml_tensor *as, ggml_tensor *b, ggml_tensor *ids) {
+  if (!ggml_needs_scale(as->type)) return ggml_mul_mat_id(ctx, as, b, ids);
+  return ggml_mul_mat_id_ext(ctx, as, b, ids, ggml_arange(ctx, 1.0f, 2.0f, 1.0f), nullptr);
+}
+
 // Scale IDs refer to the original expert numbering, which may differ from
 // the placement-local IDs used by the matrix multiplications.
 inline ggml_tensor *scale_expert_projection(ggml_context *ctx, ggml_tensor *value,
@@ -190,7 +199,7 @@ inline FfnNodes expert_ffn_situ(ggml_context *ctx, const ExpertWeights &w,
                                  ggml_tensor *down_scale, float beta,
                                  float linear_beta) {
   FfnNodes n;
-  n.gate_up = ggml_mul_mat_id(ctx, w.gate_up, input3, projection_ids);
+  n.gate_up = mul_mat_id_any(ctx, w.gate_up, input3, projection_ids);
   if (w.gate_up->type == GGML_TYPE_NVFP4)
     ggml_prec_set_acc(n.gate_up, GGML_PREC_BF16);
   n.gate_up = scale_expert_projection(ctx, n.gate_up, gate_up_scale, scale_ids,
@@ -206,7 +215,7 @@ inline FfnNodes expert_ffn_situ(ggml_context *ctx, const ExpertWeights &w,
   ggml_tensor *gate = ggml_is_contiguous(n.gate) ? n.gate : ggml_cont(ctx, n.gate);
   ggml_tensor *up = ggml_is_contiguous(n.up) ? n.up : ggml_cont(ctx, n.up);
   n.act = situ(ctx, gate, up, beta, linear_beta);
-  n.down = ggml_mul_mat_id(ctx, w.down, n.act, projection_ids);
+  n.down = mul_mat_id_any(ctx, w.down, n.act, projection_ids);
   if (w.down->type == GGML_TYPE_NVFP4)
     ggml_prec_set_acc(n.down, GGML_PREC_BF16);
   n.down = scale_expert_projection(ctx, n.down, down_scale, scale_ids, input3->ne[2]);
@@ -233,7 +242,7 @@ inline FfnNodes expert_ffn_with_projection_ids(
                         static_cast<size_t>(tokens) * n.gate_up->nb[2]);
   } else if (w.gate_up) {
     // One routed matmul for the adjacent gate+up planes, then zero-copy views.
-    n.gate_up = ggml_mul_mat_id(ctx, w.gate_up, input3, gate_ids);
+    n.gate_up = mul_mat_id_any(ctx, w.gate_up, input3, gate_ids);
     const int64_t half = n.gate_up->ne[0] / 2;
     n.gate = ggml_view_3d(ctx, n.gate_up, half, n.gate_up->ne[1],
                           n.gate_up->ne[2], n.gate_up->nb[1], n.gate_up->nb[2],
@@ -242,9 +251,9 @@ inline FfnNodes expert_ffn_with_projection_ids(
                         n.gate_up->ne[2], n.gate_up->nb[1], n.gate_up->nb[2],
                         static_cast<size_t>(half) * n.gate_up->nb[0]);
   } else {
-    n.up = ggml_mul_mat_id(ctx, w.up, input3,
+    n.up = mul_mat_id_any(ctx, w.up, input3,
                            up_ids ? up_ids : gate_ids);
-    n.gate = ggml_mul_mat_id(ctx, w.gate, input3, gate_ids);
+    n.gate = mul_mat_id_any(ctx, w.gate, input3, gate_ids);
   }
   if (clamp > 1e-6f && clamp_fused) {
     ggml_tensor *up_c = ggml_clamp(ctx, n.up, -clamp, clamp);
@@ -255,7 +264,7 @@ inline FfnNodes expert_ffn_with_projection_ids(
     if (clamp > 1e-6f)
       n.act = ggml_clamp(ctx, n.act, -clamp, clamp);
   }
-  n.down = ggml_mul_mat_id(ctx, w.down, n.act,
+  n.down = mul_mat_id_any(ctx, w.down, n.act,
                            down_ids ? down_ids : gate_ids);
   return n;
 }
