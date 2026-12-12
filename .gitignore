@@ -115,3 +115,7 @@ bench/results/*.rejected.jsonl
 
 # Session handoff notes live outside git, in ~/Projects/ZeroMoE-handoff
 docs/handoff/
+
+# Large local-only data files (removed from history 2026-12-12; copies in ~/Projects/ZeroMoE-local-data)
+/docs/design/configuration-knob-audit.json
+/docs/ssd-offload/data/glm53flash_survey5_router_trace.txt
