@@ -105,8 +105,7 @@ inline void check_hidden_finite(const char* label, const float* data, size_t n) 
 // or llama.cpp can be compared by logits instead of sampled text
 // (tools/compare_logits.py). On when graph_decode_logits_dump names a file, or
 // at VERBOSE level with a log file, which writes <log file>.logits.bin.
-inline void dump_decode_logits_if_enabled(int step, const float *logits,
-                                          size_t n) {
+inline const std::string &decode_logits_dump_path() {
     static const std::string path_setting = [] {
         std::string file =
             zeromoe::graphsettings::active_settings().diag.decode_logits_dump.value;
@@ -117,6 +116,12 @@ inline void dump_decode_logits_if_enabled(int step, const float *logits,
             LOG_INFO("[DECODE-LOGITS] writing raw decode logits to %s\n", file.c_str());
         return file;
     }();
+    return path_setting;
+}
+
+inline void dump_decode_logits_if_enabled(int step, const float *logits,
+                                          size_t n) {
+    const std::string &path_setting = decode_logits_dump_path();
     const char *path = path_setting.empty() ? nullptr : path_setting.c_str();
     if (!path || !logits || n == 0)
         return;
@@ -920,6 +925,12 @@ const bool token_loop_diag_enabled =
     // llama.cpp-compatible -ub 1 selects the exact S=1 prefill parity path.
     const bool unbatched_prefill = engine.prefill_batch_tokens == 1;
     const FullGraphModel *graph_model = engine.family_ops.graph_model;
+    // Greedy plain decode reads back one token id instead of the full logits
+    // when the graph supports it and nothing needs the logits on the host.
+    int32_t device_argmax_slot = -1;
+    const bool device_argmax_ok = graph_model && temperature <= 0.0f && repeat_penalty == 1.0f &&
+        graph_model->supports_device_argmax(engine) && !decode_logits_hash_enabled() &&
+        decode_logits_dump_path().empty();
     // Tokens run as one batch through the prefill forward below. A family whose prefill graph has
     // bounded buffers (max_prefill_tokens) runs only the first N tokens through the graph and the
     // rest as S=1 steps; it applies only once the graph actually built, so a failed build keeps
@@ -1648,8 +1659,21 @@ const bool token_loop_diag_enabled =
         // Full decode graphs can publish next-token logits while executing
         // the trunk. Qwen and DeepSeek V4.1 use this shared destination;
         // consume it once before the normal layered lm-head dispatch.
+        // A greedy plain step may have read back only the device argmax.
+        int device_token = -1;
+        if (engine.full_graph_argmax_ready) {
+            engine.full_graph_argmax_ready = false;
+            device_token = device_argmax_slot;
+            if (device_token < 0 || device_token >= V) {
+                engine.qwen4exp_full_graph_failure = "device argmax returned an invalid token";
+                LOG_ERROR("[SAMPLER] %s (%d)\n", engine.qwen4exp_full_graph_failure.c_str(), device_token);
+                return;
+            }
+        }
         const bool have_full_graph_logits = engine.qwen4exp_full_graph_logits_ready;
-        if (have_full_graph_logits) {
+        if (device_token >= 0) {
+            // logits were not copied; the scans below are skipped
+        } else if (have_full_graph_logits) {
             engine.qwen4exp_full_graph_logits_ready = false;
         } else {
             // output_norm is optional. Qwen4Exp has no output_norm tensor;
@@ -1685,7 +1709,7 @@ const bool token_loop_diag_enabled =
         // than "something upstream (attention, an expert FFN, or a dense/
         // LM-head GPU kernel) produced garbage." Logged once per occurrence,
         // not every token, so a real problem stays visible without flooding.
-        {
+        if (device_token < 0) {
             int nan_count = 0, inf_count = 0;
             for (float v : logits) {
                 if (std::isnan(v)) ++nan_count;
@@ -1712,7 +1736,7 @@ const bool token_loop_diag_enabled =
         // noise -> attention/FFN/dim bug). Printed only for the first couple of
         // tokens. This is the fastest way to tell "model is confidently wrong"
         // from "model has no signal at all" without a full llama.cpp parity run.
-        if (step < 2 && !bench_silent) {
+        if (step < 2 && !bench_silent && device_token < 0) {
             std::vector<int> idx(V);
             std::iota(idx.begin(), idx.end(), 0);
             std::partial_sort(idx.begin(), idx.begin() + std::min(5, V), idx.end(),
@@ -1731,8 +1755,8 @@ const bool token_loop_diag_enabled =
             LOG_STREAM_INFO() << "\n";
         }
 
-        dump_decode_logits_if_enabled(step, logits.data(), logits.size());
-        const uint64_t raw_logits_hash = decode_logits_hash_enabled()
+        if (device_token < 0) dump_decode_logits_if_enabled(step, logits.data(), logits.size());
+        const uint64_t raw_logits_hash = device_token < 0 && decode_logits_hash_enabled()
                                              ? decode_logits_fnv64(logits.data(), logits.size())
                                              : 0;
 
@@ -1755,7 +1779,7 @@ const bool token_loop_diag_enabled =
         // repeat_penalty defaults to 1.0, matching llama.cpp. Only tokens the
         // model itself generated should ever be penalized.
         if (const float repetition_penalty = repeat_penalty;
-            repetition_penalty != 1.0f) {
+            repetition_penalty != 1.0f && device_token < 0) {
             constexpr int REPETITION_WINDOW = 64;
             int start = std::max((int)prompt_ids.size(),
                                   (int)sequence.size() - REPETITION_WINDOW);
@@ -1773,7 +1797,7 @@ const bool token_loop_diag_enabled =
         // Teacher-forced NLL is a full-vocabulary diagnostic. Compute it only
         // when DEBUG logging is enabled; ordinary teacher-forced runs avoid the
         // extra softmax pass.
-        const bool log_nll = has_teacher_token &&
+        const bool log_nll = has_teacher_token && device_token < 0 &&
             Logger::instance().would_log(LogLevel::DEBUG);
         if (log_nll) {
             const int ft = teacher_tokens[step];
@@ -1787,7 +1811,9 @@ const bool token_loop_diag_enabled =
                 LOG_STREAM_DEBUG() << "[TF-NLL] step=" << step << " nll=" << nll << "\n";
             }
         }
-        const int sampled_token = has_teacher_token ? teacher_tokens[step] : sampler.sample(logits, temperature, top_p, top_k);
+        const int sampled_token = has_teacher_token ? teacher_tokens[step]
+                                  : device_token >= 0 ? device_token
+                                  : sampler.sample(logits, temperature, top_p, top_k);
         // Exact sequential draft-follow: compare the target's own one-token
         // argmax with the draft. The output is never changed; a mismatch only
         // ends the block and, after repeated first-slot misses, stops drafting.
@@ -1980,9 +2006,16 @@ const bool token_loop_diag_enabled =
         // decode bridges; other model families ignore it.
         engine.qwen4exp_full_graph_logits_target = logits.data();
         engine.qwen4exp_full_graph_logits_target_size = V;
+        // The logits of this forward are sampled at step + 1; the first two
+        // steps keep the full logits for the [LOGITS] diagnostic.
+        engine.full_graph_argmax_target = device_argmax_ok && step + 1 >= 2 &&
+            teacher_force_tokens_if_enabled(step + 1).size() <= size_t(step + 1)
+                ? &device_argmax_slot : nullptr;
+        engine.full_graph_argmax_ready = false;
         layers_forward_gguf(engine, ram_mgr, prefetcher, decode_hidden.data(), 1, pos, &next_token);
         engine.qwen4exp_full_graph_logits_target = nullptr;
         engine.qwen4exp_full_graph_logits_target_size = 0;
+        engine.full_graph_argmax_target = nullptr;
         if (!engine.qwen4exp_full_graph_failure.empty())
             return;
         // DFlash2 stream probe: row j must be the taps of the forward whose
@@ -2011,7 +2044,8 @@ const bool token_loop_diag_enabled =
         }
         const bool qwen_graph_kept_hidden_device_side =
             engine.family_ops.family == ModelFamily::Qwen &&
-            engine.qwen4exp_full_graph_logits_ready && !engine.mtp_enabled &&
+            (engine.qwen4exp_full_graph_logits_ready || engine.full_graph_argmax_ready) &&
+            !engine.mtp_enabled &&
             !trace_gate("HIDDEN") &&
             !zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_DUMP");
         if (!qwen_graph_kept_hidden_device_side)

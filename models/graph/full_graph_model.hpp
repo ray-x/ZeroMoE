@@ -134,6 +134,9 @@ class FullGraphModel {
   // EngineConfig::embedding_device = "gpu" forces the device copy for any model.
   virtual bool embedding_on_gpu() const { return false; }
   virtual GraphEngineCaps engine_caps(const StreamingEngine &) const { return {}; }
+  // Whether a one-token decode honours engine.full_graph_argmax_target: the
+  // graph reads back only the device argmax of the logits (greedy sampling).
+  virtual bool supports_device_argmax(const StreamingEngine &) const { return false; }
   // These are deliberate adapter declarations, not safe-to-inherit defaults:
   // a graph may be correct yet unusably slow when placement or CPU fallback
   // is silently left at zero/off.

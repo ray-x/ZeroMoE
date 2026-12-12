@@ -1057,7 +1057,10 @@ static bool inkling2_run(StreamingEngine &engine, float *hidden, int tokens,
     if (!dump_full_graph_boundary_taps(g))
       throw std::runtime_error("graph trace dump failed");
     ggml_backend_tensor_get(g.output, hidden, 0, bytes);
-    if (logits) {
+    if (logits && tokens == 1 && engine.full_graph_argmax_target && g.predictions) {
+      ggml_backend_tensor_get(g.predictions, engine.full_graph_argmax_target, 0, sizeof(int32_t));
+      engine.full_graph_argmax_ready = true;
+    } else if (logits) {
       if (vocab != engine.model_file.architecture_config.vocab)
         throw std::runtime_error("logit buffer has wrong vocabulary size");
       ggml_backend_tensor_get(g.logits, logits, 0, size_t(vocab) * sizeof(float));

@@ -122,6 +122,7 @@ struct GraphCore {
   // Target pre-head hidden (post output_norm) for the DFlash2 gold-context check.
   ggml_tensor *dflash2_head_in = nullptr;
   ggml_tensor *dflash2_argmax = nullptr;   // target's own logits argmax (gold ref)
+  ggml_tensor *greedy_argmax = nullptr;    // S=1 decode: logits argmax for greedy plain decode
   // Diagnostic (ZEROMOE_TARGET_HEAD_SUBSET_VERIFY=1): the full-vocabulary head
   // built beside the subset head, so the window can prove the subset rows are
   // bit-identical on the same inputs.

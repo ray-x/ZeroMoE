@@ -38,6 +38,7 @@ namespace {
 
 class Qwen4ExpGraphModel final : public FullGraphModelBase<Qwen4ExpGraphModel> {
  public:
+  bool supports_device_argmax(const StreamingEngine &) const override { return true; }
   GraphRuntimeTuning runtime_tuning(const StreamingEngine &) const override { return {}; }
   ModelFamily family() const override { return ModelFamily::Qwen4Exp; }
   const char *name() const override { return "qwen4exp"; }
@@ -1128,6 +1129,7 @@ public:
 
 class Glm5NextGraphModel final : public FullGraphModelBase<Glm5NextGraphModel> {
  public:
+  bool supports_device_argmax(const StreamingEngine &) const override { return true; }
   GraphRuntimeTuning runtime_tuning(const StreamingEngine &) const override { return {}; }
   bool device_expert_trailing() const override { return false; }
   ModelFamily family() const override { return ModelFamily::GLM5NEXT; }
@@ -1200,6 +1202,7 @@ class Glm5NextGraphModel final : public FullGraphModelBase<Glm5NextGraphModel> {
 // MTP is the only supported opt-out because its speculative loop is not integrated with this graph.
 class GlmDsaGraphModel final : public FullGraphModelBase<GlmDsaGraphModel> {
  public:
+  bool supports_device_argmax(const StreamingEngine &) const override { return true; }
   GraphRuntimeTuning runtime_tuning(const StreamingEngine &) const override { return {}; }
   bool device_expert_trailing() const override { return false; }
   ModelFamily family() const override { return ModelFamily::GLM_DSA; }
@@ -1385,6 +1388,7 @@ class Ling31FlashGraphModel final : public FullGraphModelBase<Ling31FlashGraphMo
 class DeepseekV41GraphModel final
     : public FullGraphModelBase<DeepseekV41GraphModel> {
  public:
+  bool supports_device_argmax(const StreamingEngine &) const override { return true; }
   GraphRuntimeTuning runtime_tuning(const StreamingEngine &) const override { return {}; }
   bool device_expert_trailing() const override { return false; }
   bool supports_cpu_lane() const override { return false; }
@@ -1628,6 +1632,7 @@ class Inkling2GraphModel final : public FullGraphModelBase<Inkling2GraphModel> {
     return inkling2_uses_mapped_experts(e.model_file) ? 0 : e.model_file.architecture_config.n_layers;
   }
   bool device_expert_trailing() const override { return false; }
+  bool supports_device_argmax(const StreamingEngine &) const override { return true; }
   void shutdown() const override { inkling2_graph_shutdown(); }
   bool prefill_prepare(StreamingEngine &e, const ModelGraphRequest &r) const {
     return inkling2_graph_prepare(e, r.n_tokens, r.pos_base);

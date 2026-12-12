@@ -1431,6 +1431,13 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
       }
       ggml_set_output(g.logits);
       ggml_build_forward_expand(g.graph, g.logits);
+      // Greedy plain decode reads back this id instead of the full logits.
+      g.greedy_argmax = nullptr;
+      if (g.decode_mode && g.S == 1 && g.head_subset_ids.empty()) {
+        g.greedy_argmax = ggml_argmax(g.ctx, g.logits);
+        ggml_set_output(g.greedy_argmax);
+        ggml_build_forward_expand(g.graph, g.greedy_argmax);
+      }
       // DFlash2 gold reference: the target's own argmax per projected position.
       if (std::getenv("ZEROMOE_DFLASH2_TAPS")) {
         g.dflash2_argmax = ggml_argmax(g.ctx, g.logits);

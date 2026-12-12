@@ -1619,6 +1619,13 @@ bool build(DecodeGraph &g) {
     ggml_set_output(t);
     ggml_build_forward_expand(g.graph, t);
   }
+  // Greedy plain decode reads back only this id (device head only).
+  g.greedy_argmax = nullptr;
+  if (g.S == 1 && g.logits->op == GGML_OP_MUL_MAT) {
+    g.greedy_argmax = ggml_argmax(g.ctx, g.logits);
+    ggml_set_output(g.greedy_argmax);
+    ggml_build_forward_expand(g.graph, g.greedy_argmax);
+  }
   if (!graph_alloc_vram_headroom_ok(g, "[GGML-DSV41-DECODE]") ||
       !ggml_backend_sched_alloc_graph(g.sched, g.graph)) return false;
   g.graph_workspace_bytes = ggml_backend_sched_get_buffer_size(g.sched, g.cuda);
@@ -2187,7 +2194,10 @@ bool deepseek_v41_full_graph_decode_run(StreamingEngine &e, float *hidden,
     dsv41_trace::save(trace.label, trace.layer, pos, values.data(),
                       values.size());
   }
-  if (logits && vocab == g.logits->ne[0]) {
+  if (logits && g.greedy_argmax && e.full_graph_argmax_target) {
+    ggml_backend_tensor_get(g.greedy_argmax, e.full_graph_argmax_target, 0, sizeof(int32_t));
+    e.full_graph_argmax_ready = true;
+  } else if (logits && vocab == g.logits->ne[0]) {
     ggml_backend_tensor_get(g.logits, logits, 0,
                              ggml_nbytes(g.logits));
     e.qwen4exp_full_graph_logits_ready = true;

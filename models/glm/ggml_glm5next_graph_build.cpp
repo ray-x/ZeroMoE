@@ -1165,6 +1165,7 @@ bool build_graph(FullGraph &g) {
   ggml_build_forward_expand(g.graph, g.output);
   // A cluster range node that does not own the last layer returns the boundary hidden state and has no LM head.
   const bool owns_head = g.engine->cluster_layer_hi <= 0 || g.engine->cluster_layer_hi >= g.n_layers;
+  g.greedy_argmax = nullptr;
   if (owns_head && g.decode_mode && zeromoe::graphsettings::active_settings().tun.cpu_lm_head.value == 0) {
     ggml_tensor *out_norm = resident_tensor(g, g.ctx, "output_norm.weight");
     ggml_tensor *out_w = resident_tensor(g, g.ctx, "output.weight");
@@ -1177,6 +1178,11 @@ bool build_graph(FullGraph &g) {
       g.logits = ggml_mul_mat(g.ctx, out_w, lm_in);
       ggml_set_output(g.logits);
       ggml_build_forward_expand(g.graph, g.logits);
+      if (g.logits->ne[1] == 1) {  // greedy plain decode reads back only this id
+        g.greedy_argmax = ggml_argmax(g.ctx, g.logits);
+        ggml_set_output(g.greedy_argmax);
+        ggml_build_forward_expand(g.graph, g.greedy_argmax);
+      }
     }
   }
   if (owns_head && !g.decode_mode && !g.native_moe_cache && g.dense_owner &&

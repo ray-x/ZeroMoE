@@ -784,6 +784,11 @@ public:
     // without retaining a pointer into a caller-local vector.
     float *qwen4exp_full_graph_logits_target = nullptr;
     int qwen4exp_full_graph_logits_target_size = 0;
+    // Greedy plain decode: when set, a graph that supports_device_argmax()
+    // writes the next token's argmax here instead of copying the logits, and
+    // sets full_graph_argmax_ready for the next sampling iteration.
+    int32_t *full_graph_argmax_target = nullptr;
+    bool full_graph_argmax_ready = false;
 
     // Set by the opt-in GLM5NEXT full GGML prefill graph.  This is separate
     // from the Qwen flag so the shared generation loop cannot apply the

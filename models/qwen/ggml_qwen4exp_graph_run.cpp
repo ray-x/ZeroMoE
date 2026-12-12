@@ -586,7 +586,11 @@ bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
       return false;
   }
   const auto t_logits_start = std::chrono::steady_clock::now();
-  if (logits) {
+  bool argmax_read = false;
+  if (logits && engine.full_graph_argmax_target && g.greedy_argmax) {
+    ggml_backend_tensor_get(g.greedy_argmax, engine.full_graph_argmax_target, 0, sizeof(int32_t));
+    engine.full_graph_argmax_ready = argmax_read = true;
+  } else if (logits) {
     ggml_backend_tensor_get(g.logits, logits, 0,
                             static_cast<size_t>(vocab) * sizeof(float));
   }
@@ -623,7 +627,7 @@ bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
   qwen4exp_promotion_step(g, 1);
   const auto t_after_promo = std::chrono::steady_clock::now();
   engine.qwen4exp_full_graph_output_ready = true;
-  engine.qwen4exp_full_graph_logits_ready = logits != nullptr;
+  engine.qwen4exp_full_graph_logits_ready = logits != nullptr && !argmax_read;
   const double ms = std::chrono::duration<double, std::milli>(
                          std::chrono::steady_clock::now() - start)
                          .count();

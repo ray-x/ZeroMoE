@@ -747,7 +747,10 @@ static bool decode_run_impl(StreamingEngine &engine, float *hidden_states, int p
   }
   g.decode_last_pos = pos_base;
   engine.glm5next_full_graph_output_ready = true;
-  if (g.logits && engine.qwen4exp_full_graph_logits_target &&
+  if (g.greedy_argmax && engine.qwen4exp_full_graph_logits_target && engine.full_graph_argmax_target) {
+    ggml_backend_tensor_get(g.greedy_argmax, engine.full_graph_argmax_target, 0, sizeof(int32_t));
+    engine.full_graph_argmax_ready = true;
+  } else if (g.logits && engine.qwen4exp_full_graph_logits_target &&
       engine.qwen4exp_full_graph_logits_target_size == (int)g.logits->ne[0]) {
     ggml_backend_tensor_get(g.logits, engine.qwen4exp_full_graph_logits_target,
                             0, ggml_nbytes(g.logits));
