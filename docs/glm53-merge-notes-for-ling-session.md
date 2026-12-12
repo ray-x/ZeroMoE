@@ -1,6 +1,6 @@
 # GLM-5.3 branch merged into master: notes for the Ling session
 
-Date: 2026-10-20. Master was fast-forwarded from `7bda5da` to `9d9a8d8` (not pushed).
+Date: 2026-10-20. Master was fast-forwarded from `c2527f0` to `9d9a8d8` (not pushed).
 The GLM-5.3 decode work (`glm53-layered-speed`) now sits on top of the Ling 3.1 Flash work.
 Two merges of master into the branch were needed (`5671ae7`, then `9d9a8d8`); the second had no conflicts.
 
@@ -33,11 +33,11 @@ These files are used by both families. Review them if Ling behaves differently a
 - Build: Release, `zeromoe` and `zeromoe_tests`, clean on the final tree.
 - GLM, final tree (80 tokens, no swap, retarget on, 64 GiB pool): 2.04 tok/s first-to-last, Rates decode 1.92; text coherent
   ("How a Transformer Language Model Generates Text ..."). Log: `logs/split_ab_final.*` in the worktree.
-- Ling smoke (first merge, before `7bda5da`), `configs/ling31-flash.toml`, `--ngen 12 --temp 0`, prompt "Hi there":
+- Ling smoke (first merge, before `c2527f0`), `configs/ling31-flash.toml`, `--ngen 12 --temp 0`, prompt "Hi there":
 
   | Build | Decode | First-to-last |
   |---|---|---|
-  | master (`10cc7ec`) | 1.05 tok/s | 0.99 tok/s |
+  | master (`5468926`) | 1.05 tok/s | 0.99 tok/s |
   | merged | 1.06 tok/s | 1.00 tok/s |
 
   Neither build declined the graph.
@@ -47,7 +47,7 @@ These files are used by both families. Review them if Ling behaves differently a
 1. **First-token difference, unverified.** The master build printed `io...` and the merged build `>...` as the first
    output token. The captured logs interleave stdout with log lines, so I could not compare the full 12-token text.
    Please rerun both builds and diff the full output (or use `bench/ling/reference-audit/run.sh`).
-2. The Ling smoke ran against the first merge only. The second merge (`7bda5da`, expert-transfer fix and perf audit) had no
+2. The Ling smoke ran against the first merge only. The second merge (`c2527f0`, expert-transfer fix and perf audit) had no
    conflicts and the tree builds, but Ling was not rerun on it.
 3. If you rebase a Ling branch onto this master, expect conflicts only in the files in the table above.
 4. `ZEROMOE_OFFLOAD_RETARGET` is now on by default wherever the offload store is used. It was only tested on GLM. If Ling uses the store and misbehaves, set `ZEROMOE_OFFLOAD_RETARGET=0` to compare.

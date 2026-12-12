@@ -5,7 +5,7 @@
 > Peak rates: `configs/bench/perf-baselines.md`, "pack files + IQ2_S AVX-512".
 
 Host A: RTX 3090 (PCIe x16) + RTX 5060 Ti (x8), Xeon W-2235 (**PCIe 3.0**: `nvidia-smi` max link gen 3 on both), 125 GiB RAM, model on a Samsung 980 PRO NVMe.
-Binary `d664fbc6-dirty` (branch `feature/dspark-general-optimization` + the uncommitted allocator/prefetch diff), ggml 8baabd53b + this branch's patch series.
+Binary `7747c9bb-dirty` (branch `feature/dspark-general-optimization` + the uncommitted allocator/prefetch diff), ggml 8baabd53b + this branch's patch series.
 Workload: 958-token prompt, 64 tokens, temperature 0, plain decode (no speculation). Artifacts (untracked): `build_mtp_results/2026-12-02-dsv41-ud-host-a/`
 (`r1`..`r6`, config template, `run.sh`, reference copies of the Cachy surveys and request).
 
@@ -203,7 +203,7 @@ Prefill of the 958-token prompt: GSQ-RCO 98 tok/s (9.7 s), UD 15.8 tok/s (60.7 s
 
 Host A: RTX 3090 + RTX 5060 Ti, layers 0-19, 63.7 GiB of experts, 3,469 VRAM slots (1,000 pinned) + 7,680 DDR slots: 100% resident, 0 real expert fetches in 877 decode calls.
 Host B (`cachy-2080`): RTX 3090 + RTX 2080 Ti, layers 20-39, 82.4 GiB of experts (layers 20-39 hold the IQ2_S / IQ3_XXS experts), 2,205 VRAM slots (1,000 pinned) + 7,260 DDR slots: 100% covered, 18 of 1,163 calls fetched one expert.
-Both hosts ran `d664fbc6-dirty` with the same working diff (a separate worktree on B), UD model from each host's own disk, `split` miss strategy, CPU lane on, `move_on_promotion = false`, `host_ram_gb` 94; the benchmark prompt (959 tokens), 128 free-running tokens, full-graph gate PASS on both hosts.
+Both hosts ran `7747c9bb-dirty` with the same working diff (a separate worktree on B), UD model from each host's own disk, `split` miss strategy, CPU lane on, `move_on_promotion = false`, `host_ram_gb` 94; the benchmark prompt (959 tokens), 128 free-running tokens, full-graph gate PASS on both hosts.
 
 | | value |
 |---|---|
@@ -278,9 +278,9 @@ and 15.19 GB uploaded to the 5060 Ti in both. The UD change that D makes (keep d
 Two blemishes: its `log_path` is under `logs/`, which the logger does not create, so in a checkout without that folder the log goes to stderr; and the memory guard logged one
 "blocking host allocations" line near the end of the load (MemAvailable 27 GB, PSI some avg10 4.17%) that the two layout D runs did not log.
 
-## Two-host UD at 1d26f646: pins on the slow cards, and the first DSpark run (2026-12-02, one run each)
+## Two-host UD at b57d9b47: pins on the slow cards, and the first DSpark run (2026-12-02, one run each)
 
-`bench/deepseek41/cluster/run-pair.sh`, split 20/20, 10 GbE, 959-token prompt, 512 free-running decode tokens, both binaries clean at 1d26f646. "Layout D" on both hosts: `deepseek_pin_device = 1`,
+`bench/deepseek41/cluster/run-pair.sh`, split 20/20, 10 GbE, 959-token prompt, 512 free-running decode tokens, both binaries clean at b57d9b47. "Layout D" on both hosts: `deepseek_pin_device = 1`,
 `deepseek_miss_upload_device = 0`; host A 1,600 pins, floor 80/layer (5060 Ti); host B 800 pins, floor 40/layer (2080 Ti). DSpark: Lucebox Q2K/Q4K draft on the 5060 Ti (`MDRAFT=1 PIPE=1 DSPARK=0.55`),
 target shard UD 00002, 5060 Ti cache 14.5 -> 9.5 GB, host A 1,040 pins, floor 52.
 
@@ -317,7 +317,7 @@ Experts that get no VRAM slot in a layer's route step are no longer computed on 
 of those experts from DDR into this layer's slots and runs the expert FFN with the other routes masked (negative expert ids, batched MMQ skip, patches/ggml/0006). What exceeds N x slots stays on the CPU lane.
 Prefill graphs with the CPU lane only; decode graphs are unchanged. Rounds are built only if all three expert types of the layer take the MMQ path.
 
-Host A (RTX 3090 + RTX 5060 Ti), UD-IQ2_XXS, generic dual-GPU config with and without `deepseek_prefill_expert_rounds = 12` (root key), build 1d26f646 plus this change. Four-request session, two runs per arm,
+Host A (RTX 3090 + RTX 5060 Ti), UD-IQ2_XXS, generic dual-GPU config with and without `deepseek_prefill_expert_rounds = 12` (root key), build b57d9b47 plus this change. Four-request session, two runs per arm,
 decode tokens forced to the first run's tokens (`ZEROMOE_GENERATED_TOKEN_DIR` / `ZEROMOE_TEACHER_FORCE_REQUEST_DIR`).
 
 | request (prompt tokens) | prefill s, CPU lane | prefill s, rounds | decode tok/s, CPU lane | decode tok/s, rounds |
@@ -337,7 +337,7 @@ decode tokens forced to the first run's tokens (`ZEROMOE_GENERATED_TOKEN_DIR` / 
 
 ## Follow-up (2026-12-03): read-ahead, prefill survey, long prompts, two hosts
 
-Common setup: build 1d26f646 plus uncommitted changes, UD-IQ2_XXS, governors `performance` on both hosts. Single host =
+Common setup: build b57d9b47 plus uncommitted changes, UD-IQ2_XXS, governors `performance` on both hosts. Single host =
 RTX 3090 + RTX 5060 Ti; two hosts add RTX 3090 + RTX 2080 Ti (layers 20-39) over 10 GbE. One run per arm unless noted.
 
 ### Single-host prefill, tok/s (rounds = 12 in every arm)
@@ -729,7 +729,7 @@ Item 4, survey built from half of the requests and scored on the other half:
 ### VRAM pins from recorded decode routes (engine A/B, unseen prompts, fixed decode tokens, two runs each)
 
 `mk-route-pins.py` takes each layer's 40 pins from the decode routes of `t3-routes` (1,119 of 1,600 differ from the
-current file); the rest of the file keeps its order. RTX 3090 + RTX 5060 Ti, UD-IQ2_XXS, `1d26f646` plus the
+current file); the rest of the file keeps its order. RTX 3090 + RTX 5060 Ti, UD-IQ2_XXS, `b57d9b47` plus the
 uncommitted changes.
 
 | | current file | route pins |
@@ -821,7 +821,7 @@ two-drive split, own O_DIRECT copy-out); batches up to 64 requests stay on the r
 
 Held-out prompts 1,040 / 867 / 1,060, RTX 3090 + 5060 Ti helper (7 rounds, 18 slots), UD-IQ2_XXS,
 `host_ram_gb = 118`, split copy `/data/zeromoe-mirror-ud-split` (14 GiB, 3,720 down planes), model evicted before
-each run, one run each, uncommitted code on 8a5e15bb. Same 384/384 forced-decode tokens in every run.
+each run, one run each, uncommitted code on 492e9a1b. Same 384/384 forced-decode tokens in every run.
 
 | prefill tok/s | one drive | split |
 |---|---:|---:|
@@ -902,7 +902,7 @@ waits for reads still in flight, and the read threads slow the CPU lane.
 ### Main thread, lane reads, GPU merge (2026-12-04, later)
 
 RTX 3090 (CUDA 0) + RTX 5060 Ti (CUDA 1), `DeepSeek-V4.1-Flash-UD-IQ2_XXS` (`/home/ray/vllm-workspace/ud-model-shards`),
-branch `feature/dspark-general-optimization` at `8a5e15bb` plus the uncommitted changes. Three unseen prompts
+branch `feature/dspark-general-optimization` at `492e9a1b` plus the uncommitted changes. Three unseen prompts
 (1,040 / 867 / 1,060 tokens), 128 forced decode tokens each; every run below sampled the same token at all 384 steps.
 
 - Blocking CUDA sync (`graph_cuda_schedule = "blocking"`): decode 9.76 / 9.83 against 9.90, prefill 3-8% lower, but the
@@ -999,7 +999,7 @@ request stopped at the server's 600 s limit in both runs (12,317 tokens at 20.5 
 
 ### `host_ram_gb` 120 and 121 with `vm.swappiness = 150` (2026-12-05, one run each)
 
-RTX 3090 + RTX 5060 Ti, UD-IQ2_XXS, commit `f116dee1`, direct reads + full down copy, three unseen prompts, 128 forced
+RTX 3090 + RTX 5060 Ti, UD-IQ2_XXS, commit `d3f0b4fd`, direct reads + full down copy, three unseen prompts, 128 forced
 tokens each.
 
 | `host_ram_gb` | result | prefill tok/s | decode tok/s per prompt |
@@ -1021,7 +1021,7 @@ model with 0 mismatches. `patches/ggml/0037` adds an AVX-512BW+VL path to ggml's
 
 Host A: RTX 3090 (CUDA 0) + RTX 5060 Ti (CUDA 1), Xeon W-2235 (governor `performance`), 125 GiB, `vm.swappiness = 150`,
 driver 620.70.06, kernel 6.18.60. Model `DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS` (5 shards, 165.30 GB, 2.396 bits/weight)
-plus Engram IQ4_NL. Commit `f116dee1` plus the uncommitted pack code. `host_ram_gb = 119`, direct reads, split strategy,
+plus Engram IQ4_NL. Commit `d3f0b4fd` plus the uncommitted pack code. `host_ram_gb = 119`, direct reads, split strategy,
 5 lane threads, three unseen prompts (1,040 / 867 / 1,060 tokens), 128 forced decode tokens each; every run sampled the
 same token at all 384 steps and ran with no compiler on the host. Decode is per request (`REQUEST-DECODE-WALL`), "all
 three" is 384 tokens over the three walls. The A side reads gate+up from the GGUF and down from the full down mirror;
@@ -1048,7 +1048,7 @@ The `nsys` trace of this build recorded no kernel table on this host, so there i
 
 ### Verification of the cleaned-up build (2026-12-05)
 
-Commit `891ab125`, the repo config, same host, prompts and forced tokens as the table above.
+Commit `b9ad15bf`, the repo config, same host, prompts and forced tokens as the table above.
 
 | run | tokens | decode per prompt | all three | prefill | memory guard |
 |---|---|---|---:|---|---|
@@ -1061,7 +1061,7 @@ Runs 1 and 2 came after an Inkling-2-Mini check had read a 15.7 GB model file; f
 dropped from the file cache first (`posix_fadvise`) after five quiet minutes. The lowest MemAvailable in runs 3 and 4
 was 7.8 and 8.1 GB.
 
-Merged `master` build `5bdaa395` (ggml series without 0022), 2026-12-06, same prompts and forced tokens:
+Merged `master` build `f8965d34` (ggml series without 0022), 2026-12-06, same prompts and forced tokens:
 
 | run | `host_ram_gb` | tokens | result |
 |---|---:|---|---|
@@ -1099,7 +1099,7 @@ computing some of those misses on the CPU has not been tried.
 - The route trace (`deepseek_route_trace_file`, format `ZRT1`) and the six scripts that read it
   (`tools/expert_cache_policy_sim.py`, `expert_prefetch_study.py`, `expert_prefetch_replay.py`,
   `expert_block_verify_study.py`, `expert_vram_study.py`, `expert_pilot_recall.py`) are removed; they are in git history
-  at `f116dee1`. Earlier sections that cite them describe that code.
+  at `d3f0b4fd`. Earlier sections that cite them describe that code.
 - The untracked run directories under `build_mtp_results/2026-12-02-dsv41-ud-host-a` that this document cites (run logs,
   traces, helper scripts) are deleted. Only the inputs of the held-out benchmark are kept there: `bench3.sh`,
   `generic-run.sh`, `bench3-report.py`, `req-heldout/`, `forced-heldout/`, `fixed1.tok`.

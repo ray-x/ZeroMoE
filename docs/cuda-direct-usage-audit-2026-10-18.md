@@ -1,6 +1,6 @@
 # Where ZeroMoE still uses CUDA directly (not through ggml)
 
-Audit of 2026-10-18 on `master` (`703dde9`). Method: static references only
+Audit of 2026-10-18 on `master` (`6c44670`). Method: static references only
 (`git grep` of the exported entry points of every `cuda/*.cu`, and of raw
 `cuda*`/`cublas*`/`<<<` calls in `src/`, `include/`, `models/`). Nothing here was
 verified by running a model, so "reachable" below means "referenced", not "executed

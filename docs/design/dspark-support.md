@@ -9,7 +9,7 @@
 > are retained without a new runtime flag.
 
 
-> Feasibility re-check (2026-11-21, plain decode now 31.1 tok/s at `4b88537`): verify-pass expert misses from the
+> Feasibility re-check (2026-11-21, plain decode now 31.1 tok/s at `903db66`): verify-pass expert misses from the
 > logged decode routes (`build_mtp_results/2026-11-19-dsv41-single-host-decode/routelog/`) against the decode pin set:
 > block 1/3/5 -> 240/530/767 distinct experts, 11.7/33.6/54.8 misses per pass (22.4/64.6/105.7 if the draft's 7.2 GB
 > of experts take VRAM from the pins). At 0.67 ms per miss over PCIe Gen3 x16 the block-5 verify spends ~37 ms on
@@ -141,7 +141,7 @@ The quantised Lucebox draft costs about 0.08 accepted tokens per step. One promp
 
 ## Verify-cost probe (v112, 2026-11-08): the existing S>1 path cannot be the verifier
 
-Run `build_mtp_results/2026-11-08-verify-cost-v112` (binary source 47ca981, config = v104, nine short chat requests, 4 generated tokens each; the first two attempts were stopped by the memory guard during model load, the third ran). Engine `prefill_ms` for a short prompt (warm repeats): 9 tokens 823 ms, 12 tokens 990 ms, 23 tokens 1,360 ms, 44 tokens 1,815 ms, 89 tokens 2,390 ms, 170 tokens 2,970 ms, 332 tokens 4,036 ms (the first request of each size is 1.5-6 s slower: graph build). The cost is mostly fixed per pass (about 0.65 s at a handful of tokens, from per-layer expert staging and the CPU lane) and grows about 10 ms per extra token. Plain decode steps are about 77 ms (13 tok/s).
+Run `build_mtp_results/2026-11-08-verify-cost-v112` (binary source 94d05f5, config = v104, nine short chat requests, 4 generated tokens each; the first two attempts were stopped by the memory guard during model load, the third ran). Engine `prefill_ms` for a short prompt (warm repeats): 9 tokens 823 ms, 12 tokens 990 ms, 23 tokens 1,360 ms, 44 tokens 1,815 ms, 89 tokens 2,390 ms, 170 tokens 2,970 ms, 332 tokens 4,036 ms (the first request of each size is 1.5-6 s slower: graph build). The cost is mostly fixed per pass (about 0.65 s at a handful of tokens, from per-layer expert staging and the CPU lane) and grows about 10 ms per extra token. Plain decode steps are about 77 ms (13 tok/s).
 
 Consequence: a 5-token verify through the prefill graph costs about 0.8-1.0 s, roughly 10-13 plain decode steps, against 2.7 tokens committed per step. Speculation through that path would be several times slower than plain decode. The verifier has to be a decode-graph pass with S = 5 (resident pins and the CPU lane for misses), not the prefill path.
 

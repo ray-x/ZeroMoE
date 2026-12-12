@@ -11,7 +11,7 @@
 Host A alone (RTX 3090 + RTX 5060 Ti), `3825913`, profiles `configs/bench/deepseek_v41_iq2xxs_fullres_dual_gpu.toml`
 (decode) and `..._batch_prefill_dual_gpu.toml` (prefill), local shard paths and `direct_io = true`:
 
-| single host | f2e13be (before the cluster branch) | 3825913 |
+| single host | 95b2d71 (before the cluster branch) | 3825913 |
 |---|---:|---:|
 | decode, 959-token prompt, 64 forced tokens, median of 3 | 31.10 tok/s | **32.05** (30.17-32.12) |
 | batch prefill, 3,316 tokens, 3 reps | 207.3 / 214.7 / 215.1 tok/s | **267.6** |
@@ -22,16 +22,16 @@ Full-fit and provenance PASS on every run. Long decode is slow on one host becau
 experts and long text keeps reading the rest from NVMe (the cluster holds each half entirely in DDR: 29.0 tok/s).
 Cross-GPU re-pin (config `expert_repin`) needs every expert in DDR and stops at startup on one host (132 GB + 5 GB headroom).
 
-Regression found and fixed (`3825913`): the mapped route payload (`192a5d3`) built its marker from two leaf tensors
+Regression found and fixed (`3825913`): the mapped route payload (`60397fd`) built its marker from two leaf tensors
 of the whole payload row. With the prefill CPU lane (the single-host decode profile) the row also holds the
 [D, S] FFN input, so ~1.2 GB stayed allocated on the 3090 and the 944-token prefill graph no longer fit (2.04 GiB
-compute buffer, was 0.57). Bisected at `9cd4a9f` with the A/B toggles: the mapped payload alone fails, the
+compute buffer, was 0.57). Bisected at `2bcdebf` with the A/B toggles: the mapped payload alone fails, the
 send/recv markers fit. The marker now carries only the route columns (workspace 0.58 GiB). Evidence:
 `build_mtp_results/2026-11-24-dsv41-single-host/`.
 
 ## Update 2026-11-24 (2): decode cache review, cross-GPU re-pin, long-document plain decode 26.7 -> 28.9 tok/s
 
-Two-host cluster, 10 GbE, commit 22b870a, `EFB=4096 REPIN=1 RPS=4 RPH=2`. All decode numbers below replay the same
+Two-host cluster, 10 GbE, commit 4583996, `EFB=4096 REPIN=1 RPS=4 RPH=2`. All decode numbers below replay the same
 1,536 forced tokens (`FORCED=1`, a non-repeating long-document continuation), so misses compare exactly.
 
 Replay of the logged decode routes against cache policies (misses/token, host A / host B):
@@ -65,7 +65,7 @@ Open: exact-size packing of the shared dynamic pool (the replay's next gain).
 
 ## Update 2026-11-24: cluster prefill 104 -> 218.8 tok/s (2,406 tokens), 10 GbE link
 
-Two-host cluster as below, now over a 10 GbE link (10.0.1.x). Commit 192a5d3 (branch feature/dsv41-rdma-overlap),
+Two-host cluster as below, now over a 10 GbE link (10.0.1.x). Commit 60397fd (branch feature/dsv41-rdma-overlap),
 ggml patch 0021 built into a worktree-local ggml (`scripts/build_ggml.sh`, CUDA 86;120a on host A, 75;86 on host B).
 
 | 2,406-token prompt (longprompt configs) | prefill tok/s |
@@ -73,13 +73,13 @@ ggml patch 0021 built into a worktree-local ggml (`scripts/build_ggml.sh`, CUDA 
 | CPU-lane configs (graph_cache_moe_cpu_cold=true) | 104 |
 | no prefill CPU lane (GPU router, async uploads, pilot prefetch) + pilot min votes 8 | 151 (1 GbE) |
 | + ggml patch 0021: IQ1_M MMQ (was dequantize + cuBLAS with a host sync per MUL_MAT_ID) | 167 (1 GbE), 179 (10 GbE) |
-| + async any-GPU retry for prefill misses (a91329b; half the misses were synchronous uploads) | 184.5 |
-| + attention masks/padding/block positions shared across layers (c5e4604) | 196.2 |
-| + pilot top-12 votes >= 6, mapped-memory route payload, send/recv markers for the other GPU (192a5d3) | **218.8** |
+| + async any-GPU retry for prefill misses (81dae27; half the misses were synchronous uploads) | 184.5 |
+| + attention masks/padding/block positions shared across layers (ab59476) | 196.2 |
+| + pilot top-12 votes >= 6, mapped-memory route payload, send/recv markers for the other GPU (60397fd) | **218.8** |
 
 1,338-token prefill (best_* configs): 93.5 -> 164.6 tok/s. Teacher-forced 256 tokens against the old build: 255/256
 argmax agree (one flip at margin 0.20). The first 16 tokens of the 2,406-token prompt are identical across every
-prefill change from a91329b on.
+prefill change from 81dae27 on.
 
 Why: on host A the 3090's uploads (~130 ms/layer) and compute (~100 ms/layer) did not overlap. Every layer re-copied its
 attention mask (35 MB) and other host inputs into the 3090 synchronously, queued behind the next layer's expert
@@ -134,23 +134,23 @@ slots) was slower (141 tok/s: 30% more upload volume). Chunked prefill (`-ub 102
 ## Update 2026-11-20 (4): stock ggml ops for projections, attention and router, 18.8 -> 31.1 tok/s
 
 Same profile and workload as update (2). Single-host decode, median of 3 reps, decode tokens forced to the
-68cc09b baseline output (`ZEROMOE_TEACHER_FORCE_TOKEN_FILE`):
+38d56f7 baseline output (`ZEROMOE_TEACHER_FORCE_TOKEN_FILE`):
 
 | Commit | Change | Decode tok/s median (min-max) | p50 ms/token |
 |---|---|---|---|
-| `4c6026c` | ggml `MUL_MAT` (MMVQ) for every compressed-layer projection and the output head; replaces the update (3) device ops and the engine Q5_K/Q8_0 kernels | 19.68 (18.73-19.79) | 50.4 |
-| `fdcffe3` | raw-SWA attention as graph ops (rope, `set_rows` F16 ring, `flash_attn_ext` + sinks, `rope_ext_back`) | 19.48 (19.03-19.59) | 50.1 |
-| `44a9a99` | compressed-layer attention as graph ops: compressor commit, indexer top-512, window + selected keys, flash attention | 24.68 (23.78-24.86) | 39.9 |
-| `5cfeeb0` | MoE router on the GPU (rms_norm, gate, sqrt(softplus), bias, `argsort_top_k`, norm, x1.5); the cache node only does holds/uploads | 26.20 (25.32-26.34) | 37.2 |
-| `cc236c3` | attention write-back rows copied into two staging buffers in the graph; 2 host reads per token instead of ~50 (bit-identical, 3210 rows checked) | 26.40 (26.34-26.65); repeat 26.51 | 36.7-36.8 |
-| `276d1fd` | Engram on the GPU: hashed rows filled before compute, projection (ggml `MUL_MAT`, was the engine Q5_K kernel) and fused gate as the prefill graph's ops; 2 CPU nodes and 4 splits fewer | 26.92 (26.86-26.93); repeat 26.80 | 35.9-36.1 |
-| `1e641fd` | misses retry the async upload on any GPU before the synchronous fallback (host stops blocking on the DMA) | 27.01 (26.87-27.09) | 35.7 |
-| `4b88537` | the 5060 Ti's expert branch reaches the 3090 through two device-op markers (D2H + event on the 5060 Ti, event wait + H2D on the 3090) instead of a scheduler input, and each pool's route ops are pinned to its GPU; the 3090's own experts and shared expert now run while the 5060 Ti computes (nsys: the GPUs overlapped 0.10 of 5.65 ms/token before) | **31.10** (31.09-31.16); repeat 31.15 (31.06-31.41) | 30.8-31.2 |
+| `0eef5f1` | ggml `MUL_MAT` (MMVQ) for every compressed-layer projection and the output head; replaces the update (3) device ops and the engine Q5_K/Q8_0 kernels | 19.68 (18.73-19.79) | 50.4 |
+| `d045c89` | raw-SWA attention as graph ops (rope, `set_rows` F16 ring, `flash_attn_ext` + sinks, `rope_ext_back`) | 19.48 (19.03-19.59) | 50.1 |
+| `4d07dd3` | compressed-layer attention as graph ops: compressor commit, indexer top-512, window + selected keys, flash attention | 24.68 (23.78-24.86) | 39.9 |
+| `d572a6a` | MoE router on the GPU (rms_norm, gate, sqrt(softplus), bias, `argsort_top_k`, norm, x1.5); the cache node only does holds/uploads | 26.20 (25.32-26.34) | 37.2 |
+| `b3ec117` | attention write-back rows copied into two staging buffers in the graph; 2 host reads per token instead of ~50 (bit-identical, 3210 rows checked) | 26.40 (26.34-26.65); repeat 26.51 | 36.7-36.8 |
+| `b288cec` | Engram on the GPU: hashed rows filled before compute, projection (ggml `MUL_MAT`, was the engine Q5_K kernel) and fused gate as the prefill graph's ops; 2 CPU nodes and 4 splits fewer | 26.92 (26.86-26.93); repeat 26.80 | 35.9-36.1 |
+| `a5b7bc0` | misses retry the async upload on any GPU before the synchronous fallback (host stops blocking on the DMA) | 27.01 (26.87-27.09) | 35.7 |
+| `903db66` | the 5060 Ti's expert branch reaches the 3090 through two device-op markers (D2H + event on the 5060 Ti, event wait + H2D on the 3090) instead of a scheduler input, and each pool's route ops are pinned to its GPU; the 3090's own experts and shared expert now run while the 5060 Ti computes (nsys: the GPUs overlapped 0.10 of 5.65 ms/token before) | **31.10** (31.09-31.16); repeat 31.15 (31.06-31.41) | 30.8-31.2 |
 
 Every run: 0/64 next-token disagreements with the forced tokens, full-fit PASS, provenance PASS, prefill
 90.8-91.4 tok/s. GPU-only projection timing (`tests/dsv41_proj_kernel_bench.cu`): ggml 1.6-2x faster than
 the engine kernels on every shape. nsys (last 59 tokens, under the profiler): union GPU idle 25.2 (step 1)
--> 17.1 (`44a9a99`) -> 14.2 ms/token (`5cfeeb0`); flash attention 0.79 ms/token.
+-> 17.1 (`4d07dd3`) -> 14.2 ms/token (`d572a6a`); flash attention 0.79 ms/token.
 
 Pitfall: ggml-cuda flash attention with head size 512 needs a KV length that is a multiple of 256, or the
 scheduler silently runs it on the CPU (6.6 tok/s). The KV buffers are padded to 256 rows with -inf masks.
@@ -163,15 +163,15 @@ Evidence: `build_mtp_results/2026-11-19-dsv41-single-host-decode/` (`step*`, `ns
 ## Update 2026-11-20 (3): attention device ops and kernels, 16.8 -> 18.8 tok/s
 
 Same profile and workload as update (2). Single-host decode, median of 3 reps:
-- `964c298` raw-SWA window attention on the GPU: 16.95 tok/s.
-- `01f259f`/`19c6229` the compressed layers' QKV chain and grouped out-projection run as device ops inside
+- `5ddd160` raw-SWA window attention on the GPU: 16.95 tok/s.
+- `138a84a`/`418fd16` the compressed layers' QKV chain and grouped out-projection run as device ops inside
   the ggml graph (`models/graph/cuda_device_op.hpp`, dispatched through the existing host-node hook, no
   GGML rebuild): 17.30 tok/s, p50 56.6 ms.
-- `68d6650` query RoPE from one cos/sin table per position (explicit `std::fma` form matching the
+- `b0f70b7` query RoPE from one cos/sin table per position (explicit `std::fma` form matching the
   compiler's contraction of `rope_yarn_inplace`; 0 differences over 196.6M values in a production
-  self-check) and `2f0985c` head attention that loads each key once per 4 heads (111 -> 51 us/layer):
+  self-check) and `5f4ac00` head attention that loads each key once per 4 heads (111 -> 51 us/layer):
   18.14 tok/s, p50 54.1 ms.
-- `68cc09b` indexer block scores tiled over heads x blocks, same per-(block, head) chains and serial
+- `38d56f7` indexer block scores tiled over heads x blocks, same per-(block, head) chains and serial
   head sum (581 -> 21 us per call on the 3090): **18.82 tok/s** (18.57-18.92), p50 52.8 ms.
 
 Tokens byte-identical to master in every run, full-fit PASS, prefill 90-91 tok/s. Bitwise kernel checks:
@@ -183,7 +183,7 @@ Evidence: `build_mtp_results/2026-11-19-dsv41-single-host-decode/` (`phase*`).
 With `graph_cache_moe_cpu_cold_decode = false` and `deepseek_v41_decode_moe_strategy = "h2d"` (now in
 `configs/bench/deepseek_v41_iq2xxs_fullres_dual_gpu.toml`; prefill keeps `graph_cache_moe_cpu_cold = true`),
 the ~5% of routed experts that miss VRAM are uploaded from pinned DDR into the 160 dynamic slots instead of
-running on the CPU lane, and the CPU merge node leaves the decode graph. Same binary (`baf4119`) and workload:
+running on the CPU lane, and the CPU merge node leaves the decode graph. Same binary (`fb6a6a7`) and workload:
 CPU lane 13.80 / 14.16 / 14.10 tok/s; h2d without the CPU node **16.48 / 16.82 / 16.78**, repeat
 16.47 / 16.87 / 16.65 (warm 59.4-61.2 ms/token); h2d with the CPU node still in the graph 16.10 / 16.56 / 16.39;
 `split` 14.01 / 14.19 / 14.42. Prefill unchanged (90-92 tok/s). Tokens byte-identical to master in every run;
@@ -192,8 +192,8 @@ full-fit gate PASS. Evidence: `build_mtp_results/2026-11-19-dsv41-single-host-de
 ## Update 2026-11-20: raw-SWA layers on the device (+8.9% decode)
 
 Same hardware, model, workload and config as v104 (NVMe paths, `direct_io = true`), measured with
-`zeromoe bench` (3 reps in one process). Master `a8577b7`: decode 12.38 / 13.01 / 12.94 tok/s
-(warm 77.1-77.5 ms/token). Branch `perf/deepseek-decode-fast-path` (`baf4119`): **13.80 / 14.16 / 14.10**
+`zeromoe bench` (3 reps in one process). Master `e1bf72b`: decode 12.38 / 13.01 / 12.94 tok/s
+(warm 77.1-77.5 ms/token). Branch `perf/deepseek-decode-fast-path` (`fb6a6a7`): **13.80 / 14.16 / 14.10**
 and repeat 13.87 / 14.27 / 14.09 tok/s (warm 70.3-71.3 ms/token); prefill unchanged at 90-92 tok/s.
 The two `ratio == 0` layers now run their S=1 Q/KV projections through `dsv41_qkv_chain_host` and their
 grouped out-projection A+B through `grouped_output_proj_ab_host` on the resident Q5_K weights (no extra
@@ -209,7 +209,7 @@ Hardware: RTX 3090 24 GB (PCIe Gen3 x16) + RTX 5060 Ti 16 GB (Gen3 x8), Xeon W-2
 Model: `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-0000{1..5}-of-00006.gguf` (IQ2_XXS mix with IQ1_M/IQ2_XS
 experts) + `DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf` sidecar, on the local NVMe (`direct_io = true`).
 Workload: `bench/deepseek41/workload_959tok_prompt.txt` (959 prompt tokens, 64 generated, temp 0, ctx 4096).
-Source: `fcaca95`, clean tree; no route log or tensor tracing enabled; `ram_pinned_budget_gb = 110` (whole DDR slab page-registered); GGML `8baabd53`; CUDA 13.3.73; Release.
+Source: `782d998`, clean tree; no route log or tensor tracing enabled; `ram_pinned_budget_gb = 110` (whole DDR slab page-registered); GGML `8baabd53`; CUDA 13.3.73; Release.
 
 | Request | Prefill tok/s | Decode tok/s (steady, first-to-last output) |
 |---|---:|---:|

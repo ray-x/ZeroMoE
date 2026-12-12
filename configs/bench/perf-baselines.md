@@ -29,8 +29,8 @@ Both files hold the same model: 313.327 B parameters, 1383 tensors, 45 layers (3
 | CPU expert kernel | AVX-512 IQ2_XXS dot (patch 0009) | ggml stock AVX2 Q2_K dot |
 | decode, 3090 + 5060 Ti | **70.1 ms = 14.3 tok/s** | **70.8 ms = 14.1 tok/s** |
 | decode, 3090 only | 6.5-8.5 tok/s (whole-layer) | 10.7 tok/s (2026-10-29, with the since-removed release; **not re-measured cleanly**: pool 84 runs of 2026-10-30 were contaminated by compile load, 9.42 and 8.11 tok/s, invalid) |
-| code the decode number was measured on | 2026-10-15/16: record commit `04994e5` (the 70.1 ms row is dated 10-15, just before it; the exact binary commit was not recorded), `build_native`, ggml fork `~/work/ggml-iq2xxs` + patches 0006-0008, 15.0 GiB hot on the 5060 Ti, `GPU1_MIN_LAYER=31`, AJ-fitted ranking | 2026-10-30: master `b7d6bd1e027c` (binary stamped clean, source snapshot `f3ef9739`), ggml llama.cpp `8baabd53b` + patches 0001-0017 + host-node 0001-0003 (manifest `bc15a892`), 14.2 GiB hot, shipped ranking |
-| **same-binary decode, 3090 + 5060 Ti** (master `b7d6bd1e027c`, same flags, same 6 prompts, 550 decode tokens, 14.2 GiB hot on the 5060 Ti, offload pool 88 GiB, shipped ranking, 2026-10-30) | **75.4 ms = 13.26 tok/s** (mean load 4.8, min 56.2 GiB available) | **70.8 ms = 14.13 tok/s** (mean load 13.1, min 30.8 GiB available) |
+| code the decode number was measured on | 2026-10-15/16: record commit `e247325` (the 70.1 ms row is dated 10-15, just before it; the exact binary commit was not recorded), `build_native`, ggml fork `~/work/ggml-iq2xxs` + patches 0006-0008, 15.0 GiB hot on the 5060 Ti, `GPU1_MIN_LAYER=31`, AJ-fitted ranking | 2026-10-30: master `483d087c5f9a` (binary stamped clean, source snapshot `f3ef9739`), ggml llama.cpp `8baabd53b` + patches 0001-0017 + host-node 0001-0003 (manifest `bc15a892`), 14.2 GiB hot, shipped ranking |
+| **same-binary decode, 3090 + 5060 Ti** (master `483d087c5f9a`, same flags, same 6 prompts, 550 decode tokens, 14.2 GiB hot on the 5060 Ti, offload pool 88 GiB, shipped ranking, 2026-10-30) | **75.4 ms = 13.26 tok/s** (mean load 4.8, min 56.2 GiB available) | **70.8 ms = 14.13 tok/s** (mean load 13.1, min 30.8 GiB available) |
 | prefill | 243-272 tok/s (800-5100 token prompts, batched graph prefill) | 20-31 tok/s (20-104 token prompts; not comparable) |
 
 **The "decode, 3090 + 5060 Ti" row was measured on different code for the two files**, so 70.1 vs 70.8 ms is not a controlled comparison (code, ggml,
@@ -41,7 +41,7 @@ prompt). The AJ run used the offload pool too (pool 88 holds all of AJ's experts
 agreement 77%, mean KL 0.35). The GSQ-RCO file reads 34.5% more expert bytes per token; its CPU kernel is a different, less optimised one.
 
 ## GLM-5.3-Flash (AJ IQ2_XXS), 3090 + 5060 Ti
-**Model file:** `GLM-5.3-Flash-AJ-IQ2_XXS-0000{1,2}-of-00002.gguf`, IQ2_XXS/IQ2_S experts, 87.35 GB (81.35 GiB), 2.230 bpw. **Code:** record commit `04994e5` (2026-10-16), older ggml fork; see the table above.
+**Model file:** `GLM-5.3-Flash-AJ-IQ2_XXS-0000{1,2}-of-00002.gguf`, IQ2_XXS/IQ2_S experts, 87.35 GB (81.35 GiB), 2.230 bpw. **Code:** record commit `e247325` (2026-10-16), older ggml fork; see the table above.
 
 
 Config: `configs/testing/glm53flash_AJ_IQ2XXS_spread_offload.toml` (`moe_cache_gb = 15.0`, `context_size = 8192`), recipe env
@@ -62,11 +62,11 @@ Prefetch ring on (2 sets, drain, chunk 2), DDR pool 60-76 GiB, batch default 204
 | prefill, before this work | 159 tok/s (5.05 s) | 2026-10-14 | for the record |
 
 ## GLM-5.3-Flash (GSQ-RCO 3.0-bit, Q2_K/Q3_K/Q4_K), offload pool 88 GiB, 0 SSD misses
-**Model file:** `GLM-5.3-Flash-GSQ-RCO-3.0bit.gguf`, Q2_K/Q3_K/Q4_K experts, 117.48 GB (109.41 GiB), 3.000 bpw. **Code (version hash):** master `b7d6bd1e027c` (clean stamp) for the 2026-10-30 rows; the 2026-10-29 rows ran on branch builds `ce4c313` / `58c1ab9` (`glm-lane-diag`, same GLM code plus the since-removed dense host-copy release), ggml `8baabd53b` + patches 0001-0017 + host-node 0001-0003 throughout.
+**Model file:** `GLM-5.3-Flash-GSQ-RCO-3.0bit.gguf`, Q2_K/Q3_K/Q4_K experts, 117.48 GB (109.41 GiB), 3.000 bpw. **Code (version hash):** master `483d087c5f9a` (clean stamp) for the 2026-10-30 rows; the 2026-10-29 rows ran on branch builds `ce4c313` / `4b94bb8` (`glm-lane-diag`, same GLM code plus the since-removed dense host-copy release), ggml `8baabd53b` + patches 0001-0017 + host-node 0001-0003 throughout.
 
 
 Config and recipe: `docs/models/glm53-flash.md` (GSQ-RCO section). 100 tokens, `--temp 0`, palindrome prompt; steady decode =
-tokens 21-99 `FULL-DECODE-TIME`. Box load 12-14 from other jobs during the runs (slight underestimate). Branch commit `58c1ab9`.
+tokens 21-99 `FULL-DECODE-TIME`. Box load 12-14 from other jobs during the runs (slight underestimate). Branch commit `4b94bb8`.
 
 | metric | baseline | date | notes |
 |---|---|---|---|
@@ -75,16 +75,16 @@ tokens 21-99 `FULL-DECODE-TIME`. Box load 12-14 from other jobs during the runs 
 | decode, same, 6 threads | 76.9 ms = 13.0 tok/s | 2026-10-29 | |
 | decode, same + K-quant GPU assist | 90.7 ms = 11.0 tok/s | 2026-10-29 | worse, assist off |
 | decode, 3090 only, 6 threads | 93.8 ms = 10.7 tok/s | 2026-10-29 | 15.7 GiB MemAvailable minimum |
-| decode, **3090 + 2080 Ti (9.0 GiB hot)**, pool 88, 10 threads | **68.1 ms = 14.69 tok/s** (STATS 14.77; p50 68.6, p95 73.9; best token 48.9 ms = 20.4 tok/s) | 2026-11-09 | `e821a91` dirty, CUDA `86;75`; early-ready lane disabled for this run (`graph_early_ready=false`) after the GPU1-hot marker split hit the scheduler-bridge assert; that assert was the `EarlyReadyLane` `magic` bug, fixed in `399aee7`, and the lane then measured slower (see the lane row); 1,126 hot experts (9.00 GiB) on the 2080 Ti, 1,397 slots (12.4 GB) on the 3090, cold routes 54.9%; prefill 22.77 tok/s (23 tokens). Config keys: `graph_gpu1_hot_gib=9.0`, `graph_alloc_floor_mib=512` |
+| decode, **3090 + 2080 Ti (9.0 GiB hot)**, pool 88, 10 threads | **68.1 ms = 14.69 tok/s** (STATS 14.77; p50 68.6, p95 73.9; best token 48.9 ms = 20.4 tok/s) | 2026-11-09 | `ee7001d` dirty, CUDA `86;75`; early-ready lane disabled for this run (`graph_early_ready=false`) after the GPU1-hot marker split hit the scheduler-bridge assert; that assert was the `EarlyReadyLane` `magic` bug, fixed in `d3a1942`, and the lane then measured slower (see the lane row); 1,126 hot experts (9.00 GiB) on the 2080 Ti, 1,397 slots (12.4 GB) on the 3090, cold routes 54.9%; prefill 22.77 tok/s (23 tokens). Config keys: `graph_gpu1_hot_gib=9.0`, `graph_alloc_floor_mib=512` |
 | decode, same box, **6 pilot prompts x 100 tokens**, shipped ranking, synchronous CPU lane | **69.1 ms = 14.47 tok/s** (per request 14.51/13.72/14.22/14.76/14.33/14.86) | 2026-11-09 | matched control for the ranking A/B; `graph_lane_with_gpu1=false`; 1,126 hot experts |
 | decode, same prompts and box, **pilot6 GSQ ranking** | **62.7 ms = 15.96 tok/s** (+10.3%; per request 16.42/15.73/15.93/16.43/15.82/15.05; p50 62.2, min 48.3 ms = 20.7 tok/s) | 2026-11-09 | **IN-SAMPLE**: the ranking was built from these same six prompts; not a held-out gain. 1,144 hot experts, 594 graph decode runs, 0 legacy dispatches |
 | decode, same prompts/ranking, **overlap lane enabled** | 67.0 ms = **14.92 tok/s** (per request 15.31/14.76/14.84/15.33/14.77/13.97) | 2026-11-09 | The lane now works after fixing the `make_unique<EarlyReadyLane>(layer)` C++20 aggregate-init `magic` corruption (42 bridge runs/token, 0 fallbacks), but it is slower than the synchronous 15.96: wait 3.8 + compute 6.4 ms/token, and the extra fork/handoff/merge outweighs the overlap. Keep `graph_lane_with_gpu1 = false` for this profile |
-| decode, 3090 + 5060 Ti, 6 pilot prompts, current ranking (A) | 70.8 ms = 14.13 tok/s (550 tokens) | 2026-10-30 | fixed binary (master `b7d6bd1`), full-graph prefill on, box otherwise quiet (`python` only) |
+| decode, 3090 + 5060 Ti, 6 pilot prompts, current ranking (A) | 70.8 ms = 14.13 tok/s (550 tokens) | 2026-10-30 | fixed binary (master `483d087`), full-graph prefill on, box otherwise quiet (`python` only) |
 | decode, same prompts, ranking = base + the GSQ-RCO pilot counts (B) | **63.1 ms = 15.84 tok/s** (+11%) | 2026-10-30 | **IN-SAMPLE**: the ranking was built from these same 6 prompts, so this is an upper bound for unseen prompts, not a general result. Cold routes 54% -> ~41% (offline model predicted ~61 ms). `GLM_RANKING=<mix file>` in the launcher; file built by `bench/make_mix_ranking.py` from `docs/ssd-offload/data/glm53flash_gsqrco_pilot6_usage_decode.txt` |
-| decode, 3090 + 5060 Ti, 6 pilot prompts, resident-expert headroom (550 tokens, shipped ranking, 3 clean runs, 0 contaminated samples each; master `b7d6bd1e027c`) | baseline 14.2 GiB hot on the 5060 Ti + 12.4 GB 3090 cache: **69.7 ms = 14.35 tok/s**; 15.0 GiB hot: 70.1 ms = 14.26 tok/s; 15.0 GiB hot + 13.4 GB 3090 cache: 68.9 ms = 14.51 tok/s | 2026-10-30 | **no measurable gain** (best case -0.8 ms, inside run-to-run noise): about +3% resident experts do not move decode. An earlier attempt at the same three configurations was discarded: a neighbour's CUDA compile overlapped every run and moved the baseline itself from 70.8 to 75.1 ms |
-| decode, 3090 + 5060 Ti, 6 pilot prompts, Q2_K dot **stock AVX2 vs AVX512-VNNI two-blocks-in-flight** (550 tokens, same binary master `b7d6bd1e027c`, private libggml-cpu built twice from one source tree with identical flags, 4 clean runs, 0 contaminated samples) | stock 69.0 / 69.4 ms (14.48 / 14.41 tok/s); patched 70.9 / 71.2 ms (14.10 / 14.04 tok/s) | 2026-10-30 | **no gain, 1.9 ms slower** (alternating stock, patched, stock, patched; stopped after two rounds). The kernel is bit-exact and 1.11x faster in the standalone microbenchmark (`bench/q2k_dot_bench.cpp`), but not in the engine, consistent with the lane being bound by memory access and thread sync rather than the dot's instruction count; other agents saw no gain from AVX/VNNI Q2_K either. Not adopted |
-| prefill, 2,313-token prompt, GLM full-graph default (planner margin 1 GiB; `618d454`, 3090 + 5060 Ti, pool 88, default 12.4 GB cache) | completes in 408 s = **5.7 tok/s** (408-token chunks, cold experts on the CPU) | 2026-10-30 | previously crashed with GPU out of memory (0.15 GiB margin); `graph_prefill_op_offload = true` runs out of memory again (3090 peak 24,112 of 24,576 MiB); short prompts (13-104 tokens) prefill at 20-31 tok/s |
-| decode, 3090 + 5060 Ti, 6 pilot prompts, **5060 Ti hot branch before the CPU lane marker** (550 tokens; A = master `48ddafa`, B = A + `4eb6825`; same binary setup, A/B/B/A order) | clean runs: **A 70.5 ms (14.19 tok/s), B 69.8 ms (14.32 tok/s)**; A 72.4 (clangd load, marginal); a second B run 619.7 ms invalid (compile storm, 2,337 `cc1plus` samples) | 2026-10-30 | logits **bitwise identical** to A on all 8 teacher-forced steps (full-graph prefill), but **no measurable gain** (-0.7 ms, inside noise; predicted ~7 ms); not merged (branch `glm-gpu1-concurrent`); cause of the missing gain not yet diagnosed, see `~/Projects/ZeroMoE-handoff/glm-handoff-2026-10-30.md` |
+| decode, 3090 + 5060 Ti, 6 pilot prompts, resident-expert headroom (550 tokens, shipped ranking, 3 clean runs, 0 contaminated samples each; master `483d087c5f9a`) | baseline 14.2 GiB hot on the 5060 Ti + 12.4 GB 3090 cache: **69.7 ms = 14.35 tok/s**; 15.0 GiB hot: 70.1 ms = 14.26 tok/s; 15.0 GiB hot + 13.4 GB 3090 cache: 68.9 ms = 14.51 tok/s | 2026-10-30 | **no measurable gain** (best case -0.8 ms, inside run-to-run noise): about +3% resident experts do not move decode. An earlier attempt at the same three configurations was discarded: a neighbour's CUDA compile overlapped every run and moved the baseline itself from 70.8 to 75.1 ms |
+| decode, 3090 + 5060 Ti, 6 pilot prompts, Q2_K dot **stock AVX2 vs AVX512-VNNI two-blocks-in-flight** (550 tokens, same binary master `483d087c5f9a`, private libggml-cpu built twice from one source tree with identical flags, 4 clean runs, 0 contaminated samples) | stock 69.0 / 69.4 ms (14.48 / 14.41 tok/s); patched 70.9 / 71.2 ms (14.10 / 14.04 tok/s) | 2026-10-30 | **no gain, 1.9 ms slower** (alternating stock, patched, stock, patched; stopped after two rounds). The kernel is bit-exact and 1.11x faster in the standalone microbenchmark (`bench/q2k_dot_bench.cpp`), but not in the engine, consistent with the lane being bound by memory access and thread sync rather than the dot's instruction count; other agents saw no gain from AVX/VNNI Q2_K either. Not adopted |
+| prefill, 2,313-token prompt, GLM full-graph default (planner margin 1 GiB; `a4c3572`, 3090 + 5060 Ti, pool 88, default 12.4 GB cache) | completes in 408 s = **5.7 tok/s** (408-token chunks, cold experts on the CPU) | 2026-10-30 | previously crashed with GPU out of memory (0.15 GiB margin); `graph_prefill_op_offload = true` runs out of memory again (3090 peak 24,112 of 24,576 MiB); short prompts (13-104 tokens) prefill at 20-31 tok/s |
+| decode, 3090 + 5060 Ti, 6 pilot prompts, **5060 Ti hot branch before the CPU lane marker** (550 tokens; A = master `7373073`, B = A + `12c6499`; same binary setup, A/B/B/A order) | clean runs: **A 70.5 ms (14.19 tok/s), B 69.8 ms (14.32 tok/s)**; A 72.4 (clangd load, marginal); a second B run 619.7 ms invalid (compile storm, 2,337 `cc1plus` samples) | 2026-10-30 | logits **bitwise identical** to A on all 8 teacher-forced steps (full-graph prefill), but **no measurable gain** (-0.7 ms, inside noise; predicted ~7 ms); not merged (branch `glm-gpu1-concurrent`); cause of the missing gain not yet diagnosed, see `~/Projects/ZeroMoE-handoff/glm-handoff-2026-10-30.md` |
 | Q2_K x Q8_K CPU dot, stock AVX2 vs 512-bit (`bench/q2k_dot_bench.cpp`) | 8.3 vs 8.2 GB/s (1 thread), 30.0 vs 29.9 (6), 37.5 vs 38.1 (10); bit-exact | 2026-10-29 | no gain from a wider kernel; DRAM read limit on this box is ~60 GB/s (6-12 threads), the dot reaches ~63% of it |
 | decode, 3090 only, pool 80 | 190 ms = 5.3 tok/s (5.8 with assist) | 2026-10-29 | ~2 SSD misses/token |
 
@@ -92,7 +92,7 @@ tokens 21-99 `FULL-DECODE-TIME`. Box load 12-14 from other jobs during the runs 
 **Version label: `gpu_unlock 2.0.0`** (DKMS kernel module, "Ampere pre-driver hardware unlock", kernel command line `gpu_unlock.targets=all`), NVIDIA open driver
 `620.70.06` (unchanged string), kernel `6.18.60-2-cachyos-lts`. The unlock is documented as up to 2x FP16/BF16/TF32 tensor throughput, +25-55% LLM prefill. Rows
 labelled "pre-gpu_unlock" are the 2026-11-26 baselines below (stock GPUs); this section is the gpu_unlock version. Measured in two states: after the first reboot
-(~10:10 AEDT; the module was not yet effective, `tools/gpu_bench.cu` read stock) and after the second reboot (module effective on the 3090s, see below). Same binaries (master `095b1c4`, provenance clean), configs, prompts and
+(~10:10 AEDT; the module was not yet effective, `tools/gpu_bench.cu` read stock) and after the second reboot (module effective on the 3090s, see below). Same binaries (master `a30ba27`, provenance clean), configs, prompts and
 commands as the 2026-11-26 sections; host A `performance` governor, host B `powersave` as before. Raw logs: `build_mtp_results/2026-11-27-after-unlock/`
 (host A), `~/qwen-after-unlock-2026-11-27/` (host B), not tracked.
 
@@ -130,7 +130,7 @@ After the bootloader change `tools/gpu_bench.cu` shows the unlock on both 3090s:
 BF16 78 -> 122.4 / 124.3, TF32 40 -> 71.4 / 71.1; F16 accumulate (126-128), INT8 (63-65) and copy bandwidth (843) unchanged; FP32 FMA 33.4 -> 29.4 TFLOPS (-12%, both
 cards, cause not investigated); the RTX 5060 Ti is unchanged (not an Ampere card, 51.0 F32-accumulate). Host B's RTX 2080 Ti did not come up on this boot: with
 `targets=all` the Ampere-only module also claimed the Turing card's registers (`NVRM: request_mem_region failed for 16M @ 0xfa000000`, probe error -1); `targets=0000:17:00.0`
-(the 3090) is the fix. So host B and the two-host runs are not re-measured in this state. Host A, master `095b1c4`, same commands:
+(the 3090) is the fix. So host B and the two-host runs are not re-measured in this state. Host A, master `a30ba27`, same commands:
 
 | workload (host A, 3090) | pre-gpu_unlock (2026-11-26) | first reboot, module not effective | **gpu_unlock 2.0.0 effective** |
 |---|---|---|---|
@@ -234,13 +234,13 @@ arms (own 2.1 GB graph, ~267 ms build); only the target verify graph
 
 ## Qwen 3.8 Flash Next, Q2_0-expert artefact, single RTX 3090, 16K prompt, plain and MTP (2026-11-26) -- CURRENT BASELINE (pre-gpu_unlock; gpu_unlock version: section above, within noise)
 Same model, draft, prompt, configs and command as the 2026-11-14 section below; re-baselined after the OS update of
-2026-11-15 and the decode CPU-headroom fix (`7a283ab`, `77dd050`). Investigation: `docs/experiments/qwen38-perf-drift-2026-11-26.md`.
+2026-11-15 and the decode CPU-headroom fix (`c588186`, `d121d66`). Investigation: `docs/experiments/qwen38-perf-drift-2026-11-26.md`.
 
 **Environment (host A):** CachyOS (rolling), kernel `6.18.60-2-cachyos-lts` (PREEMPT_DYNAMIC, HZ=1000), NVIDIA open
 driver `620.70.06`, CUDA `13.4.3`, GCC 16.2.1, glibc 2.44. Xeon W-2235 (6 cores / 12 threads, governor `performance`),
 125 GiB DDR, swappiness 10, THP `always`. GPU 0 RTX 3090 24 GiB (PCIe gen3 x16) used alone (`CUDA_VISIBLE_DEVICES=0`);
 GPU 1 RTX 5060 Ti idle. Native code `75;86;120a`.
-**Source:** master `d6f11c7` (provenance PASS `dirty=False`); ggml `8baabd53b` + `patches/ggml` 0001-0021 +
+**Source:** master `bf12dca` (provenance PASS `dirty=False`); ggml `8baabd53b` + `patches/ggml` 0001-0021 +
 `patches/ggml-host-node` 0001-0004, built in-tree by CMake. Decode CPU pool 10 workers (logical CPUs - 2, the new default).
 **Configs:** unmodified `configs/bench/qwen38-flash-q2_0exps-{plain,mtp}.toml` (MTP: K requested 14,000, admitted 12,059,
 14.04 GiB resident). **Prompt:** `bench/prompts/long_context/p16k_s1.txt` (15,639 tokens).
@@ -284,7 +284,7 @@ Thread tuning below; handoff `spec-refactor-2026-11-26.md` section 9.
 glibc 2.44. Xeon W-2255 (10 cores / 20 threads, **governor `powersave`** -- host A's baseline used `performance`; not yet
 re-measured with `performance`), 125 GiB DDR, swappiness 100, THP `always`. GPU 0 RTX 3090 24 GiB (PCIe x16) used alone
 (`CUDA_VISIBLE_DEVICES=0`); GPU 1 RTX 2080 Ti idle. Native code `75;86;120a`.
-**Source:** master `af9b84d` (provenance PASS `dirty=False`, binary sha256 `b21b1491...`); ggml `8baabd53b` + patches as host A.
+**Source:** master `d6f4b9e` (provenance PASS `dirty=False`, binary sha256 `b21b1491...`); ggml `8baabd53b` + patches as host A.
 Decode CPU pool 18 workers (logical CPUs - 2, the default), `omp_max_threads = 10`, `expert_fetch_threads = 10`,
 `prefetch_worker_threads = 4` (the config's values). **Configs:** the repo's `qwen38-flash-q2_0exps-{plain,mtp}.toml` with only the
 three paths changed (`/llm/models/qwen38-q2_0exps`, the draft and `draft_vocab.bin` under `/llm/models/`). MTP hot set: K = 12,053
@@ -328,7 +328,7 @@ Keep the defaults: decode pool = logical CPUs - 2 (a fixed 10, right for host A'
 **Model file:** `/data/sdb/qwen38-q2_0exps/qwen38-q2_0exps-0000{1,2,3}-of-00003.gguf` (62.56 GiB): UD-Q2_0 with every routed
 expert requantised to Q2_0 (recipe `docs/models/qwen38-flash-q2_0-expert-requant.md`). MTP draft
 `mtp-Qwen3.8-Flash-Next-shared-Q4_K_M.gguf` (1.9 GB), k = 2, scoring Speedy's 106,299-id `draft_vocab.bin`.
-**GPU:** one RTX 3090 (`CUDA_VISIBLE_DEVICES=0`); Xeon W-2235, 10 OpenMP threads. **Source:** `qwen-launch-hiding` `f1d7d64`
+**GPU:** one RTX 3090 (`CUDA_VISIBLE_DEVICES=0`); Xeon W-2235, 10 OpenMP threads. **Source:** `qwen-launch-hiding` `0111db7`
 (provenance PASS `dirty=False`), ggml `8baabd53b` + `patches/ggml` 0001-0020 + `patches/ggml-host-node` 0001-0004 built by
 `scripts/build_ggml.sh`, CUDA 13.4, driver 615.78.08. **Configs:** `configs/bench/qwen38-flash-q2_0exps-{plain,mtp}.toml`.
 **Prompt:** `bench/prompts/long_context/p16k_s1.txt` (15,639 tokens). `zeromoe bench`, 1 warmup rep. `--full-fit` gate PASS.
@@ -340,7 +340,7 @@ Raw logs: `build_mtp_results/2026-11-14-merge-check/` (not tracked).
 | MTP, free-running | 64 | 5 | **72.99** (71.71-74.26), 25 cycles, 38 accepted | 2,013 |
 | MTP, free-running | 400 | 3 | **81.76** (73.36-81.91), 157 cycles, 242 accepted | 2,013 |
 | MTP, same text as the pre-cleanup binary | 64 | 2 x 3 | 70.22, 67.97 (old binary 69.64, 70.09) | 2,017, 2,019 |
-| 2026-11-26, f1d7d64 / master before the fix (host A, linux 6.18.60 LTS, driver 620.70.06): plain | 64 | 5-6 | 25-42 | 2,032-2,036 |
+| 2026-11-26, 0111db7 / master before the fix (host A, linux 6.18.60 LTS, driver 620.70.06): plain | 64 | 5-6 | 25-42 | 2,032-2,036 |
 | 2026-11-26, master before the fix: MTP | 64 | 6 | 47.66 (17.81-52.86), 27 cycles | 1,996 |
 
 Superseded by the 2026-11-26 section above (the fix rows moved there).
@@ -357,9 +357,9 @@ verified. Speedy on the same box and prompt: 95.8 tok/s MTP with its default out
 
 
 Config: `configs/bench/qwen38-flash-q2_0-mtp.toml` (global Option-B hot set of 13,000 experts, `expert_promotion = "on"`, context 1536; the plain rows set `spec_type = "none"`
-and drop the MTP keys), `CUDA_VISIBLE_DEVICES=0`, 6-thread graph CPU team (the default), 10 OpenMP threads, MTP draft Q4_K_M checkpoint with 3 draft tokens. Source `ea2b200` (tag `v0.0.1` = `40b83bf`)
-(master `197cdfa` + `swap-b`, plus two compile fixes to master), ggml `8baabd53b` + `patches/ggml` 0001-0017 + `patches/ggml-host-node`, CUDA 13.3, driver 610.57.04, sm_86, GCC 16.2. Measured 2026-10-28, tok/s.
-Artifacts (exact TOML, prompts, command, stdout, engine logs, manifest): `build_mtp_results/2026-10-28-ea2b200-mtp-suite/ (MTP), 2026-10-28-ea2b200-plain-suite/ (plain); the same suites on the previous build are in 2026-10-28-1950bee-*-suite/, and 2026-10-28-1950bee-mtp-suite-promotion-off/ is an invalid first attempt kept for the record`.
+and drop the MTP keys), `CUDA_VISIBLE_DEVICES=0`, 6-thread graph CPU team (the default), 10 OpenMP threads, MTP draft Q4_K_M checkpoint with 3 draft tokens. Source `1f264ff` (tag `v0.0.1` = `06b243e`)
+(master `f6afead` + `swap-b`, plus two compile fixes to master), ggml `8baabd53b` + `patches/ggml` 0001-0017 + `patches/ggml-host-node`, CUDA 13.3, driver 610.57.04, sm_86, GCC 16.2. Measured 2026-10-28, tok/s.
+Artifacts (exact TOML, prompts, command, stdout, engine logs, manifest): `build_mtp_results/2026-10-28-1f264ff-mtp-suite/ (MTP), 2026-10-28-1f264ff-plain-suite/ (plain); the same suites on the previous build are in 2026-10-28-f48f977-*-suite/, and 2026-10-28-f48f977-mtp-suite-promotion-off/ is an invalid first attempt kept for the record`.
 
 | prompt | prompt tok | generated tok | plain decode | MTP decode | speed-up | draft acceptance | MTP end-to-end* | prefill (MTP run) |
 |---|---|---|---|---|---|---|---|---|
@@ -471,7 +471,7 @@ Random ids route to random experts, which the hot-expert placement (tuned on rea
 does not favour, so decode is about 41% below the real-text figure above. Report both when comparing with llama.cpp.
 
 Setup: Xeon W-2235 (6 cores / 12 threads, AVX-512 with VNNI, no VBMI), 125 GiB DDR4, RTX 3090 24 GiB on PCIe Gen3 x16 (350 W),
-CachyOS, CUDA 13.3, ggml `8baabd53b` with the patch series, binary from commit `ca0c144`. The RTX 5060 Ti was hidden
+CachyOS, CUDA 13.3, ggml `8baabd53b` with the patch series, binary from commit `a28d0da`. The RTX 5060 Ti was hidden
 (`CUDA_VISIBLE_DEVICES=0`).
 
 *Method change:* the first version of this record (taken before `zeromoe bench` existed) started a new process per request
@@ -1103,7 +1103,7 @@ Cleanup note: after Trial 47 the measurement-only code was removed (evict/lock t
 
 Update (2026-10-20): `ZEROMOE_OFFLOAD_RETARGET` is now on by default whenever SSD offload is active; `=0` disables. See `docs/offload-retarget.md`.
 
-## GLM-5.3 UD-IQ2_M two hosts, split 39, NextN pipelined decode (2026-11-27, master af9b84d builds) -- CURRENT BEST GLM-5.3 DECODE (performance only; not parity-validated)
+## GLM-5.3 UD-IQ2_M two hosts, split 39, NextN pipelined decode (2026-11-27, master d6f4b9e builds) -- CURRENT BEST GLM-5.3 DECODE (performance only; not parity-validated)
 Same hosts, model, driver and 96 forced tokens as the split-40 section below; split 39 (host A layers 0-38, host B 39-77 + LM head + NextN) with host B's
 DDR pool raised to 87 GiB (`configs/cluster/glm53_split39_{a,b}.toml`, `CFG_BASE=glm53_split39`). 3 runs: **110.99, 110.48, 110.51 ms/token = 9.01 / 9.05 /
 9.05 tok/s**, 87.4% drafts accepted, zero expert disk loads on both hosts (split 40 in the same session: 112.74, 112.58 ms = 8.87 / 8.88; split 41: 113.77 =
@@ -1134,7 +1134,7 @@ the second drive; October baseline 1.88-1.96 / 2.00-2.09). Configs `configs/clus
 
 ## DeepSeek V4.1 Flash single host (2026-11-24, 3825913) -- CURRENT BEST SINGLE-HOST PREFILL AND SHORT DECODE (performance only; not parity-validated)
 Host A RTX 3090 + RTX 5060 Ti alone; DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS (5 shards) + Engram IQ4_NL; ggml 8baabd53b +
-patches incl. 0021. Batch prefill profile: 3,316 tokens 267.6 tok/s (was 207-215 on f2e13be), 2,406 tokens 245.3.
+patches incl. 0021. Batch prefill profile: 3,316 tokens 267.6 tok/s (was 207-215 on 95b2d71), 2,406 tokens 245.3.
 Decode profile: 959-token prompt, 64 forced tokens, 32.05 tok/s median (was 31.10); long document plain decode (1,536
 forced tokens) 11.8 tok/s (NVMe-bound: DDR holds 101 of 132 GB). Raw logs: `build_mtp_results/2026-11-24-dsv41-single-host/`.
 
@@ -1144,15 +1144,15 @@ Keep the measured GSQ-RCO results above as a separate, established baseline. The
 
 The five target shards total 165,303,443,003 bytes. The Engram sidecar is 110,595,290,592 bytes, for 275,898,733,595 bytes combined. Host A currently has neither file set. It has 217 GB free on `/home` and 130 GB on `/mnt/usb-ssd`, so the complete UD set does not fit there. No model files were copied.
 
-Loader support for the architecture-less sidecar and its single `per_layer_token_embd.weight` tensor is implemented in commit `d664fbc6` on `feature/dspark-general-optimization`. The 2026-12-02 Cachy run accepted the actual UD headers and completed a 64-token end-to-end request. The sidecar tensor is `[256, 768022850]` IQ4_NL; target PLE metadata partitions it into 384,006,168 rows for layer 1 and 384,016,682 for layer 14. The full-fit gate passed (`memory_plan=fits`, 63 decode graph runs, zero layered single-token forwards and zero legacy per-expert dispatches).
+Loader support for the architecture-less sidecar and its single `per_layer_token_embd.weight` tensor is implemented in commit `7747c9bb` on `feature/dspark-general-optimization`. The 2026-12-02 Cachy run accepted the actual UD headers and completed a 64-token end-to-end request. The sidecar tensor is `[256, 768022850]` IQ4_NL; target PLE metadata partitions it into 384,006,168 rows for layer 1 and 384,016,682 for layer 14. The full-fit gate passed (`memory_plan=fits`, 63 decode graph runs, zero layered single-token forwards and zero legacy per-expert dispatches).
 
 The first 64-token functional run used a memory-bounded CPU-cold profile (`host_ram_gb=50`, `ram_pinned_budget_gb=35`) and measured 0.32 prefill, 0.33 decode, and 0.29 overall tok/s. It completed the request and passed the full-fit graph gate.
 
-The allocator validation used H2D decode, the same 9-token prompt and 64-token output, and the actual UD target plus Engram sidecar. Its uncommitted source diff is saved in `build_mtp_results/2026-12-02-dsv41-ud-allocator-run-d664fbc6/source-final.patch` (SHA-256 `434b648e5247eab250ae0aaeb2896c620b7525a074b6505dd1fbab1602cd76ba`). Per-layer row-aligned slots use a maximum stride of 13,018,320 bytes. Four pinned bounce buffers are 13.0183 MB each, and at least six evictable slots are kept per routed layer. The model-wide row LCM still computes to 22,076,901,000 bytes, but it no longer sizes UD cache slots or bounce buffers. The run uploaded 61.11 GB to the GPUs, logged zero no-victim errors, generated 64 tokens, and passed the full-fit graph gate. It measured 0.33 prefill, 0.69 decode, and 0.54 overall tok/s with a 14 GB 3090 cache and 9.5 GB 2080 Ti cache.
+The allocator validation used H2D decode, the same 9-token prompt and 64-token output, and the actual UD target plus Engram sidecar. Its uncommitted source diff is saved in `build_mtp_results/2026-12-02-dsv41-ud-allocator-run-7747c9bb/source-final.patch` (SHA-256 `434b648e5247eab250ae0aaeb2896c620b7525a074b6505dd1fbab1602cd76ba`). Per-layer row-aligned slots use a maximum stride of 13,018,320 bytes. Four pinned bounce buffers are 13.0183 MB each, and at least six evictable slots are kept per routed layer. The model-wide row LCM still computes to 22,076,901,000 bytes, but it no longer sizes UD cache slots or bounce buffers. The run uploaded 61.11 GB to the GPUs, logged zero no-victim errors, generated 64 tokens, and passed the full-fit graph gate. It measured 0.33 prefill, 0.69 decode, and 0.54 overall tok/s with a 14 GB 3090 cache and 9.5 GB 2080 Ti cache.
 
 These are functional allocator runs, not accepted performance baselines. The allocator run also changed H2D strategy and effective GPU cache relative to the CPU-cold run, so the rate difference is directional rather than a matched allocator-only comparison. No matched llama.cpp UD comparison or teacher-forced parity run was done. Do not compare these rates to the established GSQ-RCO results. The replay experiment pairing a UD head with GSQ-RCO feature rows remains discarded and contributes no UD result.
 
-### UD on host A (RTX 3090 + RTX 5060 Ti), plain decode (2026-12-02; `d664fbc6-dirty`, ggml 8baabd53b + the branch's patch series; performance only, not parity-validated)
+### UD on host A (RTX 3090 + RTX 5060 Ti), plain decode (2026-12-02; `7747c9bb-dirty`, ggml 8baabd53b + the branch's patch series; performance only, not parity-validated)
 
 Same model files, 958-token prompt, 64 tokens, temperature 0, `drop_pages=false`, host 118.6 GB / DDR pin 110 GB, run under `scripts/run_capped.sh`. The comparison to the 6.30 tok/s Cachy run is the same settings on different hardware. Full-graph gate (`check_full_graph_moe_run.py --full-fit --require-full-graph-prefill`) PASS on runs 3 and 4.
 
@@ -1217,16 +1217,16 @@ On Cachy (RTX 3090 + RTX 2080 Ti), the historical 958-token prompt / 64-token ou
 
 This is warm-file-cache evidence (`drop_pages=false`), not a direct GSQ-RCO comparison. The full-GPU HC prefetch experiment did not execute the new pilot: `graph_decode_gpu_hc` remained on, with zero pilot candidates/VRAM prefetch requests. The route/cache work improved decode substantially, but 6.30 tok/s remains below the ~30 tok/s target. Full run details and next steps: `build_mtp_results/2026-12-02-dsv41-ud-expert-residency/HANDOFF.md`. Keep this out of the accepted baseline until matched llama.cpp performance and parity checks exist.
 
-## DeepSeek V4.1 Flash two-host cluster (2026-11-24, 192a5d3 / 22b870a) -- CURRENT BEST PREFILL AND PLAIN LONG DECODE (performance only; not parity-validated)
+## DeepSeek V4.1 Flash two-host cluster (2026-11-24, 60397fd / 4583996) -- CURRENT BEST PREFILL AND PLAIN LONG DECODE (performance only; not parity-validated)
 Host A RTX 3090 + RTX 5060 Ti (layers 0-19), host B RTX 3090 + RTX 2080 Ti (layers 20-39), 10 GbE; DeepSeek-V4.1-Flash-1017-
 GSQ-RCO-IQ2_XXS + Engram IQ4_NL; ggml 8baabd53b + patches incl. 0021 (IQ1_M MMQ). Driver `bench/deepseek41/cluster/run-pair.sh`.
 | Workload | tok/s |
 |---|---|
 | prefill 2,406 tokens (longprompt configs) | **218.8** (was 104) |
 | prefill 1,338 tokens (best_* configs) | 164.6 (was 93.5) |
-| plain decode, 1,338-token document, 1,536 forced non-repeating tokens | **28.9-29.0** (22b870a, cross-GPU re-pin; was 26.7) |
+| plain decode, 1,338-token document, 1,536 forced non-repeating tokens | **28.9-29.0** (4583996, cross-GPU re-pin; was 26.7) |
 
-## DeepSeek V4.1 Flash two-host cluster (2026-11-22, 865bc7b) -- CURRENT BEST DECODE (performance only; not parity-validated)
+## DeepSeek V4.1 Flash two-host cluster (2026-11-22, c74b884) -- CURRENT BEST DECODE (performance only; not parity-validated)
 Host A RTX 3090 + RTX 5060 Ti (layers 0-19, master, DSpark draft Lucebox Q2K/Q4K on the 5060 Ti), host B RTX 3090 + RTX
 2080 Ti (layers 20-39), 1 GbE; DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS + Engram IQ4_NL. Configs
 `configs/cluster/deepseek41_split20_best_*`, driver and prompts `bench/deepseek41/cluster/` (EFB=4096 REPIN=1 RPS=4 RPH=2).
@@ -1239,7 +1239,7 @@ Host A RTX 3090 + RTX 5060 Ti (layers 0-19, master, DSpark draft Lucebox Q2K/Q4K
 | prefill 1,338 / 2,406 tokens (2,406 needs the longprompt configs) | 88 / 104 |
 Details: `docs/models/deepseek41-flash.md`, `bench/deepseek41/cluster/README.md`.
 
-## DeepSeek V4.1 Flash batch prefill (2026-11-21, f2e13be) -- CURRENT BEST PREFILL (performance only; not parity-validated)
+## DeepSeek V4.1 Flash batch prefill (2026-11-21, 95b2d71) -- CURRENT BEST PREFILL (performance only; not parity-validated)
 Profile `configs/bench/deepseek_v41_iq2xxs_batch_prefill_dual_gpu.toml` (400 dynamic slots, no prefill CPU lane, 3090/5060 Ti
 caches 15.5/14.3 GB, host_ram_gb 121.5); same hardware/model as below. One full-graph prefill pass, 3 reps per process.
 | Prompt | Prefill tok/s (rep 1/2/3) |
@@ -1250,37 +1250,37 @@ caches 15.5/14.3 GB, host_ram_gb 121.5); same hardware/model as below. One full-
 Changes: GPU router for prefill (no CPU lane), next-layer GPU-pilot prefetch into free dynamic slots, indexer scores built per
 256-token query chunk (workspace at 2,053 tokens 2.44 -> 1.33 GiB; 3,316 tokens fit at 2.24 GiB). Full-fit PASS; 2k output
 token-identical to the unchunked and host-router runs. Decode in this profile has fewer pinned experts (2,874 vs 3,566).
-Shipped decode profile re-checked on f2e13be: decode 31.10 tok/s, 0/64 disagreements, prefill 92.5.
+Shipped decode profile re-checked on 95b2d71: decode 31.10 tok/s, 0/64 disagreements, prefill 92.5.
 Decode in the batch profile (944-token prompt, 64 forced tokens, step11-batchprofile-decode-tf): 26.70 (26.14-27.47) tok/s,
 p50 36.8 ms, 0/64 disagreements, full-fit PASS; its 944-token prefill is 110.9 tok/s.
 
-## DeepSeek V4.1 Flash (2026-11-20, 4b88537) -- CURRENT BEST (performance only; not parity-validated)
-Same hardware/model/workload/config as the 68cc09b entry (h2d-nocpu profile, RTX 3090 + RTX 5060 Ti,
+## DeepSeek V4.1 Flash (2026-11-20, 903db66) -- CURRENT BEST (performance only; not parity-validated)
+Same hardware/model/workload/config as the 38d56f7 entry (h2d-nocpu profile, RTX 3090 + RTX 5060 Ti,
 DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS + Engram IQ4_NL, 959-token prompt, 64 tokens); 3 reps per process,
-decode tokens forced to the 68cc09b output. GGML 8baabd53.
+decode tokens forced to the 38d56f7 output. GGML 8baabd53.
 | Commit | Change | Decode tok/s median (min-max) | p50 ms/token |
 |---|---|---|---|
-| 4c6026c | ggml MUL_MAT for compressed-layer projections + output head | 19.68 (18.73-19.79) | 50.4 |
-| fdcffe3 | raw-SWA attention as graph ops | 19.48 (19.03-19.59) | 50.1 |
-| 44a9a99 | compressed-layer attention as graph ops | 24.68 (23.78-24.86) | 39.9 |
-| 5cfeeb0 | MoE router on the GPU | 26.20 (25.32-26.34) | 37.2 |
-| cc236c3 | attention write-back staged in the graph, 2 reads/token | 26.40 (26.34-26.65); repeat 26.51 | 36.7-36.8 |
-| 276d1fd | Engram projection + gate as graph ops (splits 125 -> 121) | 26.92 (26.86-26.93); repeat 26.80 | 35.9-36.1 |
-| 1e641fd | decode misses retry the async upload on any GPU before the synchronous fallback | 27.01 (26.87-27.09) | 35.7 |
-| 4b88537 | 5060 Ti expert branch handed to the 3090 by device-op markers; route ops pinned per pool: the 3090's experts + shared expert now overlap the 5060 Ti (overlap 0.10 ms/token before) | 31.10 (31.09-31.16); repeat 31.15 (31.06-31.41) | 30.8-31.2 |
+| 0eef5f1 | ggml MUL_MAT for compressed-layer projections + output head | 19.68 (18.73-19.79) | 50.4 |
+| d045c89 | raw-SWA attention as graph ops | 19.48 (19.03-19.59) | 50.1 |
+| 4d07dd3 | compressed-layer attention as graph ops | 24.68 (23.78-24.86) | 39.9 |
+| d572a6a | MoE router on the GPU | 26.20 (25.32-26.34) | 37.2 |
+| b3ec117 | attention write-back staged in the graph, 2 reads/token | 26.40 (26.34-26.65); repeat 26.51 | 36.7-36.8 |
+| b288cec | Engram projection + gate as graph ops (splits 125 -> 121) | 26.92 (26.86-26.93); repeat 26.80 | 35.9-36.1 |
+| a5b7bc0 | decode misses retry the async upload on any GPU before the synchronous fallback | 27.01 (26.87-27.09) | 35.7 |
+| 903db66 | 5060 Ti expert branch handed to the 3090 by device-op markers; route ops pinned per pool: the 3090's experts + shared expert now overlap the 5060 Ti (overlap 0.10 ms/token before) | 31.10 (31.09-31.16); repeat 31.15 (31.06-31.41) | 30.8-31.2 |
 Prefill 90.8-91.4 tok/s. 0/64 next-token disagreements with the forced tokens; full-fit PASS; provenance PASS.
 
-## DeepSeek V4.1 Flash (2026-11-20, 68cc09b) (performance only; not parity-validated)
+## DeepSeek V4.1 Flash (2026-11-20, 38d56f7) (performance only; not parity-validated)
 Same hardware/model/workload/config as the h2d entry below (h2d-nocpu profile); 3 reps per process.
 | Commit | Change | Decode tok/s median (min-max) | p50 ms/token |
 |---|---|---|---|
-| 964c298 | raw-SWA window attention on GPU | 16.95 (16.62-16.97) | - |
-| 19c6229 | in-graph QKV chain + out-projection, 38 layers | 17.30 (17.02-17.32) | 56.6 |
-| 2f0985c | Q RoPE table + head attention grouped by 4 heads | 18.14 (17.14-18.16) | 54.1 |
-| 68cc09b | tiled indexer block scores | 18.82 (18.57-18.92) | 52.8 |
-Prefill 90-91 tok/s. Tokens byte-identical to master a8577b7 in every run; full-fit PASS.
+| 5ddd160 | raw-SWA window attention on GPU | 16.95 (16.62-16.97) | - |
+| 418fd16 | in-graph QKV chain + out-projection, 38 layers | 17.30 (17.02-17.32) | 56.6 |
+| 5f4ac00 | Q RoPE table + head attention grouped by 4 heads | 18.14 (17.14-18.16) | 54.1 |
+| 38d56f7 | tiled indexer block scores | 18.82 (18.57-18.92) | 52.8 |
+Prefill 90-91 tok/s. Tokens byte-identical to master e1bf72b in every run; full-fit PASS.
 
-## DeepSeek V4.1 Flash (2026-11-20, baf4119 + h2d decode misses) (performance only; not parity-validated)
+## DeepSeek V4.1 Flash (2026-11-20, fb6a6a7 + h2d decode misses) (performance only; not parity-validated)
 Same hardware/model/workload as below; config adds `graph_cache_moe_cpu_cold_decode = false`, `deepseek_v41_decode_moe_strategy = "h2d"`.
 | Metric | CPU miss lane | h2d, no CPU node |
 |---|---|---|
@@ -1289,9 +1289,9 @@ Same hardware/model/workload as below; config adds `graph_cache_moe_cpu_cold_dec
 | Prefill tok/s | 90-92 | 90-92 |
 Rejected: `split` (14.0-14.4), h2d keeping the CPU merge node (16.1-16.6).
 
-## DeepSeek V4.1 Flash (2026-11-20, baf4119) -- raw-SWA layers on the device (performance only; not parity-validated)
+## DeepSeek V4.1 Flash (2026-11-20, fb6a6a7) -- raw-SWA layers on the device (performance only; not parity-validated)
 Same hardware/model/workload/config as v104 below; `zeromoe bench`, 3 reps per process, two processes.
-| Metric | master a8577b7 | baf4119 |
+| Metric | master e1bf72b | fb6a6a7 |
 |---|---|---|
 | Decode tok/s (req 1/2/3) | 12.38 / 13.01 / 12.94 | 13.80 / 14.16 / 14.10; repeat 13.87 / 14.27 / 14.09 |
 | Warm decode ms/token | 77.1 / 77.5 | 70.3-71.3 |
@@ -1299,7 +1299,7 @@ Same hardware/model/workload/config as v104 below; `zeromoe bench`, 3 reps per p
 Details: `docs/models/deepseek41-flash.md`, `build_mtp_results/2026-11-19-dsv41-single-host-decode/`.
 
 ## DeepSeek V4.1 Flash (2026-11-08, v104) -- CURRENT BASELINE (performance only; not parity-validated)
-RTX 3090 (PCIe Gen3 x16) + RTX 5060 Ti (Gen3 x8), Xeon W-2235, 131.6 GB DDR, Release, CUDA 13.3.73, GGML 8baabd53, source `fcaca95` (clean tree).
+RTX 3090 (PCIe Gen3 x16) + RTX 5060 Ti (Gen3 x8), Xeon W-2235, 131.6 GB DDR, Release, CUDA 13.3.73, GGML 8baabd53, source `782d998` (clean tree).
 Model: DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS (5 shards, IQ2_XXS mix) + Engram IQ4_NL sidecar, on the local NVMe (`direct_io = true`; server start to /health about 62 s; the USB SSD gives the same throughput within 2-3% but about 324 s). Config `configs/bench/deepseek_v41_iq2xxs_fullres_dual_gpu.toml` (host_ram_startup_margin_gib 3.0 for this run); workload `bench/deepseek41/workload_959tok_prompt.txt` (959 prompt, 64 generated, temp 0), three requests.
 
 | Metric | Value (3 requests) | Previous baseline (v74) |
@@ -1329,21 +1329,21 @@ MiMo's first prefill 45 s). Build and patch recipe: `docs/build-ggml.md`.
 Ling long-prompt prefill (1,771 tokens, 64 GiB DDR pool, 2026-10-23): 22.2 tok/s as one graph, 21.4 tok/s in 512-token
 chunks, 21.6 tok/s with chunks and `PREFILL_OP_OFFLOAD=1` (no effect: the Ling graph does not engage op-offload).
 
-## DeepSeek-V4.1 Flash UD-IQ2_XXS, two hosts, DSpark (2026-12-02, 1d26f646, one run)
+## DeepSeek-V4.1 Flash UD-IQ2_XXS, two hosts, DSpark (2026-12-02, b57d9b47, one run)
 
 Host A RTX 3090 + RTX 5060 Ti (layers 0-19, draft on the 5060 Ti), host B RTX 3090 + RTX 2080 Ti (layers 20-39), 10 GbE, 959-token prompt, 512 free-running tokens, pins on each host's second card.
 Plain 17.0 tok/s (16.5 with the previous pin settings), pipelined DSpark (Lucebox Q2K/Q4K, threshold 0.55) 24.1 tok/s, 77% of guesses accepted. Free-running text differs between runs, so this is not a matched A/B.
 Details: `docs/experiments/dsv41-ud-single-host-decode-2026-12-02.md`.
 
-DeepSeek-V4.1 Flash UD-IQ2_XXS prefill, RTX 3090 + RTX 5060 Ti (2026-12-03, 1d26f646 plus uncommitted change, two runs per arm, forced decode tokens): `deepseek_prefill_expert_rounds = 12` takes the 958-token prompt
+DeepSeek-V4.1 Flash UD-IQ2_XXS prefill, RTX 3090 + RTX 5060 Ti (2026-12-03, b57d9b47 plus uncommitted change, two runs per arm, forced decode tokens): `deepseek_prefill_expert_rounds = 12` takes the 958-token prompt
 from 60.1 s (15.9 tok/s) to 22.1 s (43.3 tok/s); four-request prefill 14.4 -> 33.7 tok/s; decode 13.30 -> 13.13 tok/s (-1.3%). Off by default. Same experiment doc.
 
-DeepSeek-V4.1 Flash UD-IQ2_XXS, two hosts (A: RTX 3090 + RTX 5060 Ti, B: RTX 3090 + RTX 2080 Ti, both governors `performance`), 2026-12-03, 1d26f646 plus uncommitted change, rounds = 12, host B `host_ram_gb = 110`
+DeepSeek-V4.1 Flash UD-IQ2_XXS, two hosts (A: RTX 3090 + RTX 5060 Ti, B: RTX 3090 + RTX 2080 Ti, both governors `performance`), 2026-12-03, b57d9b47 plus uncommitted change, rounds = 12, host B `host_ram_gb = 110`
 and `ram_pinned_budget_gb = 100`, 959-token prompt, 512 free-running tokens, one run: prefill 67.6 tok/s, plain decode 21.0 tok/s, pipelined DSpark 29.1 tok/s (74% accepted). Same experiment doc, 2026-12-03 follow-up.
 
 Same setup, 2026-12-03, `deepseek_v41_decode_moe_strategy` = `h2d` on host A and `split` on host B: plain decode with fixed tokens 22.2 / 22.0 tok/s (split on both: 20.7 / 20.7), pipelined DSpark 30.12 tok/s free-running (split on both: 28.98), one DSpark run each.
 
-DeepSeek-V4.1 Flash UD-IQ2_XXS prefill, RTX 3090 + RTX 5060 Ti, 2026-12-04, 1d26f646 plus uncommitted changes, `generic-buf118` config, two runs per arm, three unseen prompts (1,040 / 867 / 1,060 tokens),
+DeepSeek-V4.1 Flash UD-IQ2_XXS prefill, RTX 3090 + RTX 5060 Ti, 2026-12-04, b57d9b47 plus uncommitted changes, `generic-buf118` config, two runs per arm, three unseen prompts (1,040 / 867 / 1,060 tokens),
 forced decode tokens: `deepseek_prefill_expert_rounds = 7` + `deepseek_prefill_helper_slots = 18` (rounds also on the 5060 Ti) gives 60.3 / 77.6 / 87.5 tok/s against 54.0 / 66.9 / 75.8 with 12 rounds and
 no helper (+11% / +16% / +15%); decode 10.37 against 10.56 (-2%, within noise). Off by default. Same experiment doc.
 
@@ -1355,7 +1355,7 @@ no helper (+11% / +16% / +15%); decode 10.37 against 10.56 (-2%, within noise). 
 |---|---:|---|
 | plain decode, held-out prompt | **14.48 tok/s** | 867-token prompt, 128 forced tokens, the settings below, one request |
 | plain decode, long request | **20.5 tok/s** | 12,317 tokens, free-running long-form text, 2026-12-04, earlier settings (GGUF + down mirror, direct reads, `host_ram_gb = 118`), one run |
-| prefill | **81.3 tok/s** | 1,060-token prompt, the settings below (2026-12-06, `5bdaa395`) |
+| prefill | **81.3 tok/s** | 1,060-token prompt, the settings below (2026-12-06, `f8965d34`) |
 
 The long-request figure is not a matched rate: free-running text revisits the same experts and its output differs between
 runs. Use the held-out table for comparisons.
@@ -1370,9 +1370,9 @@ completed run. Decode is per request (`REQUEST-DECODE-WALL`); "all three" is 384
 
 | code | decode per prompt | all three | prefill |
 |---|---|---:|---|
-| before: GGUF + down mirror, AVX2 IQ2_S, f116dee1 + pack code (mean of 2) | 12.92 / 13.33 / 11.34 | 12.47 | 63.7 / 71.5 / 79.3 |
-| pack + IQ2_S AVX-512, f116dee1 + pack code (mean of 2) | 13.79 / 14.47 / 12.42 | **13.50** | 65.2 / 72.7 / 81.0 |
-| 891ab125 (after cleanup), repo config (mean of 2) | 13.68 / 14.38 / 12.31 | 13.40 | 63.5 / 72.6 / 80.5 |
+| before: GGUF + down mirror, AVX2 IQ2_S, d3f0b4fd + pack code (mean of 2) | 12.92 / 13.33 / 11.34 | 12.47 | 63.7 / 71.5 / 79.3 |
+| pack + IQ2_S AVX-512, d3f0b4fd + pack code (mean of 2) | 13.79 / 14.47 / 12.42 | **13.50** | 65.2 / 72.7 / 81.0 |
+| b9ad15bf (after cleanup), repo config (mean of 2) | 13.68 / 14.38 / 12.31 | 13.40 | 63.5 / 72.6 / 80.5 |
 
 Details: `docs/experiments/dsv41-ud-single-host-decode-2026-12-02.md`.
 
@@ -1384,7 +1384,7 @@ guard blocks but had been dropped before the OOM run, so a clean cache does not 
 `host_ram_gb = 114` (pinned 113) completed with 11.9 GB spare, at 12.94 tok/s decode (13.40 at 119) and 57.9 / 68.4 /
 74.9 prefill; this is a single run, not a matched comparison. The repo config is unchanged.
 
-### Baseline 2026-12-06: `5bdaa395`, `host_ram_gb = 119`, from emptied caches
+### Baseline 2026-12-06: `f8965d34`, `host_ram_gb = 119`, from emptied caches
 
 **Compare against this row.** 119 stays the benchmark setting. Empty the caches first (`sudo sh -c 'sync; echo 3 >
 /proc/sys/vm/drop_caches'`), and avoid snapper's hourly timer.
@@ -1409,9 +1409,9 @@ series. Prefill and decode are the bench tool's rates; one request per run, run 
 
 | code | pair | prefill tok/s | decode tok/s |
 |---|---|---|---|
-| `5bdaa395` | off | 1,933.7 / 1,929.0 | 34.30 / 34.45 |
-| `5bdaa395` | on (experiment variable) | 2,184.8 / 2,187.7 | 34.52 / 34.65 |
-| `d1194496` | on by default | **2,193.8** | 34.58 |
+| `f8965d34` | off | 1,933.7 / 1,929.0 | 34.30 / 34.45 |
+| `f8965d34` | on (experiment variable) | 2,184.8 / 2,187.7 | 34.52 / 34.65 |
+| `b930974a` | on by default | **2,193.8** | 34.58 |
 
 All five runs: identical 64 tokens (SHA-256 `edc0d4de969e...`), full-graph gate passed. Pair on gives +13% prefill; the
 pair kernel ran 47 times per run (never with it off). IQ2_S, the other eligible type, was not measured on a model.
@@ -1441,7 +1441,7 @@ Qwen 3.8 Flash UD-IQ3_XXS, RTX 3090, governor `performance`, `bench/prompts/long
 
 | code | prefill tok/s | decode tok/s |
 |---|---|---|
-| `c188f557`, unpadded | 2,147.3 / 2,150.2 | 30.68 / 30.72 |
+| `68569781`, unpadded | 2,147.3 / 2,150.2 | 30.68 / 30.72 |
 | padded | 2,151.4 / 2,153.7 / 2,132.5 / 2,129.1 | 36.31 / 34.67 / 36.65 / **36.46** |
 
 Qwen4-35B-A3B UD-IQ4_NL (branch `feat/qwen4-35b`), same card, dense attention, 128 generated tokens: at 5,873 / 14,527 /
@@ -1451,7 +1451,7 @@ Qwen4-35B-A3B UD-IQ4_NL (branch `feat/qwen4-35b`), same card, dense attention, 1
 
 Model `Inkling-2-Mini-UD-IQ3_XXS.gguf`; draft `dspark-Inkling-2-Mini-Q8_0.gguf` (504 MB). RTX 3090 only, greedy,
 context 4096, 512 generated tokens, 3 repetitions, quiet box, CPU governor `performance`. Code: branch
-`feat/inkling2-dspark` (base 7c402c5d plus the DSpark draft), binary sha256 29525680... Reference: llama.cpp
+`feat/inkling2-dspark` (base f2dba8d4 plus the DSpark draft), binary sha256 29525680... Reference: llama.cpp
 a105b192 `llama-speculative-simple`, same files and prompts, `--spec-draft-n-max 7`.
 
 | prompt | ZeroMoE plain | ZeroMoE DSpark (accepted) | llama.cpp DSpark (accepted) |
@@ -1469,7 +1469,7 @@ plain on the prose prompt. The 200 tok/s goal is not reached.
 
 The rows above sent prompts without the model's chat template. With it (prompt ids identical to the reference
 tokenizer's on two checked prompts), same model, draft and card, one request per cell, 400 generated tokens, greedy,
-decode rate from `[REQUEST-DECODE-WALL]` (includes the one-time graph setup). Binary: `feat/inkling2-dspark` f2c5c84f
+decode rate from `[REQUEST-DECODE-WALL]` (includes the one-time graph setup). Binary: `feat/inkling2-dspark` 227fb9c6
 plus the template change.
 
 | prompt | thinking | plain tok/s | DSpark tok/s (accepted) | llama.cpp a105b192 DSpark accepted |
@@ -1495,7 +1495,7 @@ Verify cost, from `nsys --cuda-graph-trace=node` kernel durations (code prompt, 
 ### Inkling 2 Mini DSpark, adaptive verify window (2026-12-06, RTX 5060 Ti 16 GB, GPU-8a6130f2)
 
 Model `UD-IQ3_XXS` GGUF + DSpark Q8_0 draft, context 4096, thinking off, temperature 0, one run each, CPU governor
-`performance`, quiet box. Binary: `feat/inkling2-dspark` f2c5c84f plus uncommitted `models/base/inkling2_window.hpp` and
+`performance`, quiet box. Binary: `feat/inkling2-dspark` 227fb9c6 plus uncommitted `models/base/inkling2_window.hpp` and
 the generate-loop change. The policy picks the verify rows (1, 2, 3, 4, 6 or 8) per round from the draft head's own
 token confidence (learned acceptance by confidence bucket) and measured cost per row count, skips the draft while it
 does not pay, and probes with exponential backoff (6 up to 96 rounds). A one-row round uses the plain decode graph.
@@ -1539,7 +1539,7 @@ gap needs faster matmuls and fewer non-matmul and attention kernels together; we
 
 ### Inkling 2 Mini prefill mask-input reduction and 16K fixture run (2026-12-06)
 
-RTX 5060 Ti, `UD-IQ3_XXS`, CUDA graph, branch `feat/inkling2-dspark` at `f2c5c84f` plus uncommitted changes. On the same
+RTX 5060 Ti, `UD-IQ3_XXS`, CUDA graph, branch `feat/inkling2-dspark` at `227fb9c6` plus uncommitted changes. On the same
 11,137-token `/etc/services` bench input at context 12,800, the prior build measured 1,718.44 tok/s median; compacting
 the prefill inputs (derive relative positions and causal/window mask in the graph) measured 1,807.31 tok/s (+5.2%).
 Decode and DSpark verify keep the materialized mask path because the derived mask produced raw-logit hash differences there.
@@ -1569,7 +1569,7 @@ beside the Nsight report. Candidate binary SHA-256 is
 
 Supersedes the two adaptive tables above (earlier policy versions). Same files, prompts, config and method as above
 (`UD-IQ3_XXS` + DSpark Q8_0, context 4096, 1200 new tokens, thinking off, temperature 0, one run each, `[REQUEST-DECODE-WALL]`
-rate; CPU governor `performance`, quiet box). Binary: `feat/inkling2-dspark` f2c5c84f plus the uncommitted
+rate; CPU governor `performance`, quiet box). Binary: `feat/inkling2-dspark` 227fb9c6 plus the uncommitted
 `models/base/inkling2_window.hpp`, `inkling2_dspark.{cpp,hpp}` and `inkling2_graph.cpp` changes.
 
 | card | prompt | plain | fixed 8-row DSpark | adaptive (final) | rows used |
@@ -1624,7 +1624,7 @@ greedy equality check. Plain decode is already level with Basalt on the 5060 Ti,
 ### Inkling prefill attention cross-engine breakdown and GQA experiment (2026-12-06, RTX 5060 Ti)
 
 Input: the exact 15,810-token Basalt fixture, context 16,384, 32 generated tokens, `-ub 4096`; CUDA visible device 1 is the
-RTX 5060 Ti. The ZeroMoE builds use source `f2c5c84f` with the same dirty model snapshot, GGML base
+RTX 5060 Ti. The ZeroMoE builds use source `227fb9c6` with the same dirty model snapshot, GGML base
 `8baabd53b77d1c48c6ef8d3b620436292f3f6231`, CUDA 13.4.92, and native targets `86;120a`. The baseline GGML patch manifest
 is `b98fb54a026daaab0d477bccf602f27e2703bf8671d2367c7e43652995d98b85`; the GQA4 experiment is `000f97a1890650eaaa5b7d854df28ace9715540a772b2cba1a06fe33f20aeb54`.
 
@@ -1953,7 +1953,7 @@ Single-graph window with a device cold-expert handoff (`graph_early_ready_device
 handoff directory): 2 splits per window instead of 82, identical text, but 141.4 tok/s over the 4 seeds against 145.7
 for the split lane. The GPU waits ~1.8 ms per window in the lane-wait kernels, and the one-graph launch costs ~0.3 ms.
 
-## Qwen4-35B-A3B after rebasing onto master 287a8a7f (2026-12-12)
+## Qwen4-35B-A3B after rebasing onto master 68899447 (2026-12-12)
 
 Branch `merge/qwen4-35b` (rebased, experiment toggles removed). RTX 5060 Ti, UD-IQ4_NL, `bench/qwen4/conv-user.txt`,
 600 tokens, `--bench-stop-eos`, 2 reps + 1 warm-up, seeds 777-780. ggml `build_ggml_merge`: 8baabd53b (ggml 0.27.0)
@@ -1992,7 +1992,7 @@ cause it.
 
 ## Qwen4-35B-A3B after the ggml 1.2.0 port (2026-12-12)
 
-Code: dd24fe83 (patch series ported to llama.cpp a48159cd9, ggml 1.2.0; 7 patches retired to `patches/obsolete`). ggml built
+Code: c6b7c3dc (patch series ported to llama.cpp a48159cd9, ggml 1.2.0; 7 patches retired to `patches/obsolete`). ggml built
 by `scripts/build_ggml.sh` for `86;120a`. Same setup as the section above: RTX 5060 Ti, Qwen4-35B-A3B UD-IQ4_NL + draft
 `mtp-Qwen4-35B-A3B-Q8_0.gguf`, `bench/qwen4/conv-user.txt` (38 prompt tokens), 600 tokens, `--bench-stop-eos`, 2 reps +
 1 warm-up, seeds 777-780, configs in `build_mtp_results/2026-12-11-rowcost/` (MTP depth 1 head subset; DFlash2 K=7 adaptive).

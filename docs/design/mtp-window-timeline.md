@@ -174,7 +174,7 @@ story 63.0 / 62.9 (52.4%). tests/mtp_speculation_test passes.
 
 * **Host CPU profile of a cycle** (perf, palindrome, 75 tok/s under perf): the main thread spends 62% in the CUDA driver
   (graph launches, sync polling), 18% in ggml CPU kernels (its share of the cold op), 6% in ZeroMoE code. The only
-  surprise, the greedy selector, is fixed (a2b7cfa). `gdn_state_transpose_host` is one-time prefill handoff, not per cycle.
+  surprise, the greedy selector, is fixed (2b8e169). `gdn_state_transpose_host` is one-time prefill handoff, not per cycle.
 * **More hot experts:** K=13,500 still dies during the expert preload with the admission floor lowered to 512 MiB
   (`ZEROMOE_QWEN4EXP_GRAPH_ALLOC_FLOOR_MIB`), so the floor is not the limit; the gain from the few hundred experts that
   might fit is below 1 tok/s. Closed.

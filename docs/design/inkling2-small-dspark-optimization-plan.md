@@ -4,7 +4,7 @@
 > batched verifier described below no longer exist; current usage is in `docs/models/inkling2-small.md`.
 
 
-Work in `/home/ray/ZeroMoE/worktrees/inkling_mtp` on `feature/inkling2-small-mtp`, based on `f585de426b5f51fd5943a42de2c95952c7570cde`. This is the handoff for Luna. Preserve the existing uncommitted draft and target verification work. Work through the stages in order and save a checkpoint after each stage that passes. Read `AGENTS.md` and [the full graph contract](full-graph-model-onboarding.md) first.
+Work in `/home/ray/ZeroMoE/worktrees/inkling_mtp` on `feature/inkling2-small-mtp`, based on `b315e4b60c3b3eb7ffd10cd9e3da2e20c25228b7`. This is the handoff for Luna. Preserve the existing uncommitted draft and target verification work. Work through the stages in order and save a checkpoint after each stage that passes. Read `AGENTS.md` and [the full graph contract](full-graph-model-onboarding.md) first.
 
 ## Baseline and setup
 
@@ -74,7 +74,7 @@ Use the exact inputs in `build_mtp_results/2026-12-01-llama-q5-prompt-suite/requ
 
 ## Final matched four-prompt A/B and handoff (2026-12-01)
 
-- Worktree/owner: `/home/ray/ZeroMoE/worktrees/inkling_mtp`, branch `feature/inkling2-small-mtp`, base `f585de426b5f51fd5943a42de2c95952c7570cde`; changes remain uncommitted and owned by this worktree. Main checkout and other worktrees were not modified.
+- Worktree/owner: `/home/ray/ZeroMoE/worktrees/inkling_mtp`, branch `feature/inkling2-small-mtp`, base `b315e4b60c3b3eb7ffd10cd9e3da2e20c25228b7`; changes remain uncommitted and owned by this worktree. Main checkout and other worktrees were not modified.
 - The final one-pass comparison used the same rebuilt ZeroMoE binary and placement for plain and BF16 MTP width 8 with CUDA SiTU enabled. Target: `/llm/models/Inkling-2-Small-GGUF/Inkling-2-Small-UD-IQ2_XXS-00001-of-00005.gguf`; draft: `/llm/models/inklink-small-mtp.safesensors`. Prompts are the four saved in `build_mtp_results/2026-12-01-llama-q5-prompt-suite/requests.json`; prompt lengths 36/43/44/35, 33 greedy output tokens each, context 1280, OMP 16, ubatch 1024, dual-GPU placement `smoke/3090-reserve-7gib.tsv`.
 
 | Prompt | Plain decode / prefill tok/s | MTP decode / prefill tok/s | MTP accepted | Output IDs |
@@ -95,7 +95,7 @@ Use the exact inputs in `build_mtp_results/2026-12-01-llama-q5-prompt-suite/requ
 ## 2026-12-02 diagnosis, divergence root cause, and the workload map
 
 Worktree `/home/ray/ZeroMoE/worktrees/inkling_mtp`, branch
-`feature/inkling2-small-mtp`, source `f585de42` plus uncommitted changes.
+`feature/inkling2-small-mtp`, source `b315e4b6` plus uncommitted changes.
 Final binary `580655feb8ed34c17dce8d42ebad904735699e9dc3b4ef19afd103c4a6360a85`
 (provenance PASS, GGML base `8baabd53b77d`, patch manifest `b766a196`, CUDA
 13.4.92). Every run below passed `check_full_graph_moe_run.py --full-fit`.

@@ -17,19 +17,19 @@ Single-host GLM, host A (RTX 3090 + RTX 5060 Ti CoreEngine, 13.01 GiB of dense w
 |---|---|---|
 | 0.63 (default), 2 runs, master | 25.66, 25.69 tok/s (38.38 s, 38.34 s) | 1.16 tok/s (incl. decode-graph setup) |
 | "auto" (= 0.33 here), 2 runs | 25.73, 25.59 tok/s (38.29 s, 38.50 s) | 1.16-1.17 |
-| 0.63, build `af9b84d` (before the planner) | 25.87 tok/s | 1.31 (8-token wall, one run) |
+| 0.63, build `d6f4b9e` (before the planner) | 25.87 tok/s | 1.31 (8-token wall, one run) |
 
 - No difference: the prefetch ring is OFF for both ("ring + workspace need 5.54 GiB at 0.63 / 3.74 at 0.33, 1.34 GiB free": the 5060 Ti has 13 GiB of
   dense weights), and the graphs are identical (9751 nodes, 601 splits, 0.57 GiB workspace). On this single-host layout the setting has no effect.
   It could matter only where the core GPU has VRAM for the ring; the 0.63 default is right when the core GPU is the x16 card
   (balanced share ~0.66) and about 2x too high when it is the x8 card (balanced 0.34-0.36, `tools/pcie_split_bench.cu`: 0.63 takes 1.75-1.87x the
   optimum copy time). Default left at 0.63.
-- Bug found and fixed (`5b7e7f3`): the graph build (`ggml_glm5next_graph_build.cpp`) read the raw setting for its own compute split and treated
+- Bug found and fixed (`c7f84a7`): the graph build (`ggml_glm5next_graph_build.cpp`) read the raw setting for its own compute split and treated
   anything outside (0, 1) as "no split", so "auto" (a negative sentinel) disabled it there while the ring resolved it to 0.33. The 985-token graph then
   needed 2.1+ GiB on the 5060 Ti and ran out of memory. `resolved_prefill_split()` is now the single resolver for both.
 - Host-memory check (pre-existing, flaky): `prefill batch ... (host: 11.9 GiB available, 13.0 needed); declining before any allocation`
   made two default-split runs fail with the 84 GiB pool; 80 GiB plus dropping the model from the page cache avoids it.
-- Planner calibration (`0e3c5e4`): decode workspace constant 1.5 GiB instead of 2.25 (peak on the 5060 Ti: 14.91 GiB used with 13.01 GiB dense, 0.34 GiB
+- Planner calibration (`de63015`): decode workspace constant 1.5 GiB instead of 2.25 (peak on the 5060 Ti: 14.91 GiB used with 13.01 GiB dense, 0.34 GiB
   decode arena, ~0.29 GiB context). With 2.25 the planner refused this single-host run (15.60 GiB needed, 15.26 free).
 - `--prompt` no longer exists (the native engine ignored it; only the removed EXL3 path honoured it): use `zeromoe bench --bench-prompt <file>` for a prompt run.
 
@@ -45,7 +45,7 @@ no layered GLM-DSA decode). Floor per GPU, before any optional expert hot set (z
   (10.78 GiB needed, 10.40 free) although the engine runs there with a hot budget of 0 and 3.385 GiB free after the graph build.
 - second GPU: 1 GiB assist ring/allocator floor (+ 2.75 GiB when a prefill chunk is >= 64 tokens).
 
-Checked on hardware at `535d63d`: host A split-39 config Fits (core 8.87 / 15.26 GiB, second 1.00 / 23.32); `context_size = 131072`
+Checked on hardware at `df2a2fc`: host A split-39 config Fits (core 8.87 / 15.26 GiB, second 1.00 / 23.32); `context_size = 131072`
 still Fits (14.2 GiB) and the first formula (sum) was Insufficient there at 15.98 > 15.26; the device state arena the engine logs (0.16-0.18
 GiB at capacity 4096) matches the planner's 0.17 GiB KV term. Two-host split 39, 96 forced tokens: host B Fits (8.98 / 10.40 GiB),
 `check_full_graph_moe_run.py --full-fit` PASS on both nodes (`memory_plan=fits`, `layered_s1_forwards=0`), 109.10 ms/token = 9.17 tok/s
@@ -60,7 +60,7 @@ text on both sides.
 
 ## Update 2026-11-27: split 39 is 1.7% faster than split 40 (9.03 tok/s, forced tokens) with a larger host B pool
 
-NextN pipeline, 96 forced tokens (`bench/glm53/cluster/forced-tokens.txt`), master `af9b84d` builds on both hosts (host A RTX 3090 +
+NextN pipeline, 96 forced tokens (`bench/glm53/cluster/forced-tokens.txt`), master `d6f4b9e` builds on both hosts (host A RTX 3090 +
 RTX 5060 Ti, host B RTX 3090 + RTX 2080 Ti, 10 GbE), split k = host A runs layers [0, k). Per-host times from `[NET-NEXTN-PIPE]`
 (steps 2+): host A's pass on the speculative token, host B's compute.
 
@@ -206,9 +206,9 @@ defaults (no hot set, no CPU lane, no pilot) and decoded at 0.83 tok/s. Mapping 
 | `ZEROMOE_GLM5NEXT_ALLOC_FLOOR_MIB=768` | `graph_alloc_floor_mib = 768` | |
 | `ZEROMOE_DENSE_SCRATCH_RESERVE_MB=768` | `graph_dense_scratch_reserve_mb = 768` | |
 | `OFFLOAD_DDR_GIB`, `GLM_OFFLOAD_ASYNC`, `GLM_PILOT_COPY`, `GLM_ASSIST2_SLOTS` | `graph_offload_ddr_gib`, `graph_offload_async`, `graph_pilot_copy`, `graph_gpu_assist2_slots` | |
-| `ZEROMOE_GLM5NEXT_MODEL_DIRECT=1` | none | retired in dc055bd ("no decode gain measured") |
+| `ZEROMOE_GLM5NEXT_MODEL_DIRECT=1` | none | retired in 6c5ef51 ("no decode gain measured") |
 
-**GPU roles were ignored** (fixed in `00cd091`): 197cdfa dropped the loop that maps the TOML's `dense`/`dense+moe`
+**GPU roles were ignored** (fixed in `00cd091`): f6afead dropped the loop that maps the TOML's `dense`/`dense+moe`
 GPU to the CoreEngine, so the 3090 became the core and the 22 GiB hot set went to the 16 GB 5060 Ti; its upload
 failed and the decode graph could not be built (`build_ffn failed at layer=6`).
 

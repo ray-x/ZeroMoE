@@ -1,6 +1,6 @@
 # Requantising the Qwen3.8-Flash-Next routed experts to Q2_0 (measured win)
 
-2026-11-12. Worktree `qwen-launch-hiding`, code `cc6bb49` (no engine changes in
+2026-11-12. Worktree `qwen-launch-hiding`, code `6497739` (no engine changes in
 this recipe — it is a model artifact + config change).
 
 ## Why
@@ -57,7 +57,7 @@ llama-quantize --allow-requantize --keep-split \
 
 ## Measured result
 
-16K, 15,639-token prompt, 64 generated, 3/5 reps + warmup, `cc6bb49`,
+16K, 15,639-token prompt, 64 generated, 3/5 reps + warmup, `6497739`,
 provenance PASS `dirty=False`:
 
 | | UD-Q2_0 (IQ2_S experts) | Q2_0 experts | delta |

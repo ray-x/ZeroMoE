@@ -81,7 +81,7 @@ files is not equivalent (teacher-forced top-1 agreement 77%, mean KL 0.35, see t
   (the same file is the pin ranking in the toml; prefill ranking `glm53flash_survey5_usage_prefill.txt`).
 - Measurement: steady decode = mean of the engine's `FULL-DECODE-TIME` for tokens 21-99 (the first tokens include graph build);
   the lane's `wait`/`compute` come from the `[GLM5NEXT-LANE] tokens=96` line; `misses=0` confirms the pool holds the cold set.
-- Code: master after `e205935` (GLM decode lane 10 threads, prefill threads independent; the dense host copies are kept, see the
+- Code: master after `662353b` (GLM decode lane 10 threads, prefill threads independent; the dense host copies are kept, see the
   warning below). Built from a clean tree with ggml patches 0001-0017 (+ host-node 0001-0003) on llama.cpp `8baabd53b`.
 - Seeding the pool takes ~4 min from the SATA SSD and prefill of 23 tokens ~65 s on the first request (cold experts read
   from the pool through the layered prefill); both are excluded from the decode figures.
@@ -137,7 +137,7 @@ graph path (`graph_prefill_runs=6`). Validation of the new default is listed in 
 ### 3090 + 2080 Ti (11 GB), 2026-11-09
 
 - Decode: **68.1 ms = 14.69 tok/s** steady (STATS 14.77; p50 68.6, p95 73.9; best token 48.9 ms = 20.4 tok/s),
-  prefill 22.77 tok/s on 23 tokens, pool 88, 10 threads, `e821a91` dirty + CUDA `86;75`.
+  prefill 22.77 tok/s on 23 tokens, pool 88, 10 threads, `ee7001d` dirty + CUDA `86;75`.
 - Placement: 1,126 hot experts / 9.00 GiB on the 2080 Ti; 1,397 slots / 12.4 GB on the 3090; cold routes 54.9%.
 - The GPU1-hot overlap lane was broken by a C++20 aggregate-initialization bug:
   `make_unique<EarlyReadyLane>(layer)` wrote the layer number into `magic` (the first member), so the

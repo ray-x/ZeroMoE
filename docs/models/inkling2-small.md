@@ -157,7 +157,7 @@ routing.
 `ZEROMOE_INKLING_*` environment variable and `ZEROMOE_GENERATED_TOKEN_DIR`.
 The two keys above replace `ZEROMOE_INKLING_DRAFT_CHECKPOINT` and
 `ZEROMOE_INKLING_EXPERT_PLACEMENT`; the old variables are ignored. The removed
-code is in git history at `f116dee1`. Checked after the change on
+code is in git history at `d3f0b4fd`. Checked after the change on
 Inkling-2-Mini IQ4_XS, RTX 3090: 128/128 tokens and decode logit hashes equal
 to the previous binary, and both keys reach the engine. **Small itself was not
 re-run** (its model files are incomplete on that host), so the draft-follow
@@ -171,9 +171,9 @@ contexts 256 (parity) and 1,280 (performance). The 2,048-context config smoke
 and the single-GPU CPU-mapped profile are separate evidence. Other quants,
 GPU pairs, context paths, and multimodal use are not covered by these results.
 
-The committed parity milestone is `08c8a51c`; the few-column MMQ source fix is
-`dbe8d775`. The matched run's ZeroMoE provenance passed for source base
-`dbe8d77537b94c8a19e4d919bc8189c43b896a56`, GGML patch manifest
+The committed parity milestone is `e686797f`; the few-column MMQ source fix is
+`fbf172ef`. The matched run's ZeroMoE provenance passed for source base
+`fbf172ef7876359ce81c132209bdbc3004e2d2cc`, GGML patch manifest
 `de43e8d9638bd96fc5704cf2ebf8dbfb144b2f75c7f81f802617796aabb7885f`, CUDA
 13.4.92, driver 620.70.06, GCC 16.2.1, and native `sm_75`/`sm_86`. The full
 commands, TOML, prompt/token hashes, build manifests, raw logs, graph and

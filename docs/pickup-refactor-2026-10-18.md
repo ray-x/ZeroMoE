@@ -1,10 +1,10 @@
 # Picking up the 2026-10-18 source refactor (for the DeepSeek, GLM and other sessions)
 
-**MERGED into `master` on 2026-10-18** (fast-forward, master `a5d865b` at the time; the
+**MERGED into `master` on 2026-10-18** (fast-forward, master `bb7f95d` at the time; the
 branch `refactor/source-split` is now equal to master). The hashes and rehearsal
 branch mentioned below (`integration/refactor-ds-glm-rehearsal`, tip `85309fb`) predate
 the final rebase and are kept only as a worked example of the hunk mapping. The GLM
-session's `5d0aacb` is on master as `84d1782` and its hunk is in
+session's `5d0aacb` is on master as `4e60b0c` and its hunk is in
 `src/engine_runner_cache.cpp`.
 
 ## 0. First: master was rewritten, most branches are on the old history

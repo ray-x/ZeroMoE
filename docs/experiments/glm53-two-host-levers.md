@@ -34,7 +34,7 @@ from one reference run (`bench/glm53/cluster/run-pair.sh`, `--threads 10` on hos
 | phase cache on both CoreEngine GPUs, pilot N+1 prefetch on host A | 105.2 | 103.0 | 4.8 |
 | OpenMP spin-wait on cluster nodes | 104.3 | 96.1 | **5.0** |
 
-Final check after the cleanup (commit 9903b5d on both hosts): 200.64 ms/token (A 104.34 + B 96.05 + link 0.25),
+Final check after the cleanup (commit f701b3e on both hosts): 200.64 ms/token (A 104.34 + B 96.05 + link 0.25),
 5.0 tok/s. Host B per token: 55% of routed experts from VRAM, 17% prefetched to the GPU, 5% GPU assist, 23% CPU lane.
 
 ## Kept levers

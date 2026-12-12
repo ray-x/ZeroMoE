@@ -63,7 +63,7 @@ constants change (`PromotionConfig`). Step size matters little (1 token 64%, 3 t
 Recorded traces, prompts and the simulators live in `~/Projects/ZeroMoE-results/promotion-study/`;
 the six prompts are also in `bench/prompts/mtp_suite/`.
 
-## Engine results (swap-b `e87076e` + env overrides; 3090 only, 13,000 hot experts, Q2_0)
+## Engine results (swap-b `c078abd` + env overrides; 3090 only, 13,000 hot experts, Q2_0)
 
 Source: `docs/design/expert-promotion.md` tools; raw logs, configs and run scripts in
 `~/Projects/ZeroMoE-results/promotion-study/engine-matrix/`. Binary: `ZeroMoE-wt-swap-b/build/zeromoe`
@@ -96,13 +96,13 @@ Wall decode rate (tok/s, includes one-time decode-graph/draft setup), promotion 
   only matter once the resident set carries over between requests or topics, which this implementation does not
   do yet (the decode graph, and so the policy, is rebuilt per request).
 
-## Refresh matrix with repeats (binary `b5eee36`, fused cold op on)
+## Refresh matrix with repeats (binary `7b15a82`, fused cold op on)
 
 `tools/bench_qwen4exp_mtp_suite.py`: six prompts, plain and MTP (3 drafts), fresh process each, exactly 256 generated
 tokens, 3 repeats, medians of decode-wall tok/s (includes ~240 ms of draft setup for MTP). RTX 3090 only, Q2_0,
 K=13,000, context 1536. Two configs: static hot set, and `expert_promotion = "on"` (then `qwen4exp_expert_promotion`). Raw logs, configs and
-manifests: `~/Projects/ZeroMoE-results/promotion-study/matrix-6751f3c/{static,promo}/` (binary SHA
-`af6bf5c7f11a...`, source `b5eee36`, ggml `8baabd53b`).
+manifests: `~/Projects/ZeroMoE-results/promotion-study/matrix-6175c5b/{static,promo}/` (binary SHA
+`af6bf5c7f11a...`, source `7b15a82`, ggml `8baabd53b`).
 
 | prompt | plain | plain + promo | MTP | MTP + promo | MTP+promo vs plain+promo | MTP accept | tok/cycle |
 |---|---|---|---|---|---|---|---|
@@ -154,7 +154,7 @@ arena at prefill would be the case to watch.
 ## Output check under promotion (teacher-forced, `tools/check_adaptive_placement_accuracy.py`)
 
 Static hot set (K=13,000) generates 256 tokens per prompt; the same tokens are forced through the same binary with
-`expert_promotion=on` (then `qwen4exp_expert_promotion`) (cap 12, burst 20) and the per-step logits are compared. Binary `6751f3c`, 3090,
+`expert_promotion=on` (then `qwen4exp_expert_promotion`) (cap 12, burst 20) and the per-step logits are compared. Binary `6175c5b`, 3090,
 six prompts of `bench/prompts/mtp_suite`; raw per-token data in
 `~/Projects/ZeroMoE-results/promotion-study/gate-promotion/`.
 

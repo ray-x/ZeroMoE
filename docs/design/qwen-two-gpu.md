@@ -1,6 +1,6 @@
 # Multi-GPU support for every full-graph model (first: Qwen 3.8 Flash)
 
-Status: scoping (2026-11-07), off master `bc8a0b4`; the in-process two-GPU decode path landed 2026-11-29 (whole-layer trailing block, section at the end), together with the IQ3_XXS MTP config.
+Status: scoping (2026-11-07), off master `a68a648`; the in-process two-GPU decode path landed 2026-11-29 (whole-layer trailing block, section at the end), together with the IQ3_XXS MTP config.
 
 Requirement (owner, 2026-11-07): **all models support multiple GPUs.** Qwen is the only full-graph family without it
 (audit below) and the one the cluster work compares against. The rest of this note is written for Qwen and generalises in the audit below.
@@ -10,7 +10,7 @@ Requirement (owner, 2026-11-07): **all models support multiple GPUs.** Qwen is t
 Run the Qwen 3.8 Flash (qwen4exp) full graph with experts on both GPUs of one host (RTX 3090 24 GB + RTX 5060 Ti 16 GB),
 as GLM, Ling, MiMo and DeepSeek V4.1 already do. Today the Qwen graph uses one CUDA device (`g.device`) plus the CPU.
 
-## Audit: second-GPU support per full-graph family (master `bc8a0b4`, grep for `gpu1` / `secondary_device`)
+## Audit: second-GPU support per full-graph family (master `a68a648`, grep for `gpu1` / `secondary_device`)
 
 | Family | Graph | Second GPU in one process | How |
 |---|---|---|---|

@@ -22,7 +22,7 @@ layer-by-layer CUDA MoE executor.
 | Loop passes | 3 |
 | Controller rank | 64 |
 | Short convolution width | 4 |
-| ZeroMoE source | `12d5323ab580eb6657c79f0a5f45b9ce2ceccfcf` |
+| ZeroMoE source | `5d33dc61b71978c95aa42c8a728d4d814e6ba0ec` |
 | llama.cpp reference | `/home/ray/github/unslothai/llama.cpp`, branch `origin/inkling2-loop-offload`, commit `7b2356da0b80e133c46e5b42ade0cb4c13c2467f` |
 
 The llama.cpp reference implementation is in `src/models/inkling2.cpp` and

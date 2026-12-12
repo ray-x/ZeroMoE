@@ -47,7 +47,7 @@ State rollback for the compressed-KV accumulators and engram history; the draft'
 
 Patch used (reverted, kept for reuse): `docs/experiments/dsv41-small-s-quant-lane.patch`. It adds two temporary toggles to the prefill MoE site: `ZEROMOE_DSV41_PREFILL_NO_STAGE=1` (never stage a missing expert, so every non-resident expert goes to the CPU lane) and `ZEROMOE_DSV41_SMALL_S_QUANT_LANE=1` (for chunks of at most 16 tokens, run each token through the decode lane's `expert_ffn_cpu_grouped_ddr` quantised grouped dot on that token's own missed experts, so cost scales with (token, expert) pairs), plus a local relaxation of the bench's `N >= 8` prompt-length check. Run under `systemd-run --user --scope -p MemorySwapMax=0` (the host's `vm.swappiness` is 150 and the guard otherwise stopped model preload).
 
-`zeromoe bench --bench-random-pp 1/2/3/4/5/6/8 --bench-random-tg 64`, 3 reps (rep 1 = graph build, excluded), v104 config, RTX 3090 + RTX 5060 Ti, source f71530f + patch, prefill graph, random tokens:
+`zeromoe bench --bench-random-pp 1/2/3/4/5/6/8 --bench-random-tg 64`, 3 reps (rep 1 = graph build, excluded), v104 config, RTX 3090 + RTX 5060 Ti, source 7037f03 + patch, prefill graph, random tokens:
 
 | tokens in the pass | 1 | 2 | 3 | 4 | 5 | 6 | 8 |
 |---|---|---|---|---|---|---|---|
@@ -113,7 +113,7 @@ Open items:
 
 ## Step 3 result (v116, 2026-11-08): teacher-forced 4-token lookahead vs sequential decode
 
-Setup: run A = sequential decode with `ZEROMOE_GENERATED_TOKEN_FILE` and logits dump; run B = 4-token lookahead (`ZEROMOE_TEACHER_FORCE_TOKEN_FILE`, `ZEROMOE_DSV41_BATCH_LOOKAHEAD=4`), same prompt, two requests, 126 compared steps. Fixes since v115: per-token SWA and engram calls, and one indexer top-k selection per token (the engine's shared `dsv41_candidate_positions` slot was overwritten between tokens; commit `b3d41fd`).
+Setup: run A = sequential decode with `ZEROMOE_GENERATED_TOKEN_FILE` and logits dump; run B = 4-token lookahead (`ZEROMOE_TEACHER_FORCE_TOKEN_FILE`, `ZEROMOE_DSV41_BATCH_LOOKAHEAD=4`), same prompt, two requests, 126 compared steps. Fixes since v115: per-token SWA and engram calls, and one indexer top-k selection per token (the engine's shared `dsv41_candidate_positions` slot was overwritten between tokens; commit `d36478f`).
 
 | run | argmax match | cosine mean | cosine min |
 |---|---|---|---|
@@ -126,7 +126,7 @@ Cost: the 4-token pass takes 235-314 ms (running mean 256 ms over 32 passes) aga
 
 ## Step 4 result (v117, 2026-11-08): pass cost against token count
 
-Same prompt, config and binary (`dda27b9`), teacher-forced lookahead with L = 2 (64 passes, running mean) and L = 4 (32 passes, v116):
+Same prompt, config and binary (`e5d50a9`), teacher-forced lookahead with L = 2 (64 passes, running mean) and L = 4 (32 passes, v116):
 
 | tokens per pass | pass time (mean) | per extra token vs. 1-token pass |
 |---|---|---|
@@ -140,7 +140,7 @@ Next: break the per-token 54 ms down (CPU-lane share vs. per-token attention loo
 
 ## Decision (2026-11-08): park the engine-side DSpark verifier
 
-Measured CPU-lane share of one decode step is ~11 ms (schedule_sim default), i.e. at most ~4x11 = 44 ms for four tokens, but the measured slope is 54 ms per token. The cold lane therefore cannot be the main per-token cost; the likely owner is the per-token attention-side custom nodes (SWA, compressed context, grouped out-projection, engram), which run once per token per layer with no cross-token sharing. Fixing that means rewriting those nodes as true multi-token kernels, a large change, and even a perfect result needs T(4)/T(1) below ~2 to give a gain, before paying for the draft (encoder, 3 stages, Markov/confidence heads) and rollback state. Expected value is low against the effort, so the verifier work is parked at commit `f022719`; the loader/draft-study tooling stays. Revisit only if a profile shows the per-token nodes are cheap to batch. Remaining lever list for the 100 tok/s prefill target is in `docs/handoff/deepseek-v41-flash-current.md` (smaller cold-expert quantization, faster IQ1_M kernel <=3%, more VRAM).
+Measured CPU-lane share of one decode step is ~11 ms (schedule_sim default), i.e. at most ~4x11 = 44 ms for four tokens, but the measured slope is 54 ms per token. The cold lane therefore cannot be the main per-token cost; the likely owner is the per-token attention-side custom nodes (SWA, compressed context, grouped out-projection, engram), which run once per token per layer with no cross-token sharing. Fixing that means rewriting those nodes as true multi-token kernels, a large change, and even a perfect result needs T(4)/T(1) below ~2 to give a gain, before paying for the draft (encoder, 3 stages, Markov/confidence heads) and rollback state. Expected value is low against the effort, so the verifier work is parked at commit `6d10abd`; the loader/draft-study tooling stays. Revisit only if a profile shows the per-token nodes are cheap to batch. Remaining lever list for the 100 tok/s prefill target is in `docs/handoff/deepseek-v41-flash-current.md` (smaller cold-expert quantization, faster IQ1_M kernel <=3%, more VRAM).
 
 ## Step 5 result (v118, 2026-11-08): where the n-token pass time goes (L = 4)
 
@@ -163,7 +163,7 @@ Best case with those two fixes: pass ~200 ms (T(4)/T(1) ~2.6); with `comp_ctx` p
 
 ## Step 6 result (v119, 2026-11-08): batching qkv through the existing S-row kernels does not help
 
-Tried `dsv41_qkv_chain_host_n` (same rmsnorm / dense-matmul / rmsnorm kernels as the single-token chain, S = 4 rows in one device pass; commit `b099138`, reverted in `d8a1c25`). Teacher-forced L = 4 run, same prompt: qkv node 25.7 -> 23.4 ms per 4-token pass (-9%), pass mean 258 -> 261 ms (32 passes), logits identical to the digit to v116 (cosine mean 0.99719, min 0.8854, argmax 126/126). The per-type `launch_*_matmul` kernels with S > 1 do not share dequantisation work across rows (the earlier v77 finding: these kernels are limited by per-element dequant, not by weight load latency), so a larger S costs almost S times as much. A real gain needs new multi-vector kernels that dequantise a weight block once and apply it to all S activations, for each of Q5_K / IQ / Q4_K types used here. The same applies to the grouped output projection (written but not built or kept).
+Tried `dsv41_qkv_chain_host_n` (same rmsnorm / dense-matmul / rmsnorm kernels as the single-token chain, S = 4 rows in one device pass; commit `9798f14`, reverted in `b5af383`). Teacher-forced L = 4 run, same prompt: qkv node 25.7 -> 23.4 ms per 4-token pass (-9%), pass mean 258 -> 261 ms (32 passes), logits identical to the digit to v116 (cosine mean 0.99719, min 0.8854, argmax 126/126). The per-type `launch_*_matmul` kernels with S > 1 do not share dequantisation work across rows (the earlier v77 finding: these kernels are limited by per-element dequant, not by weight load latency), so a larger S costs almost S times as much. A real gain needs new multi-vector kernels that dequantise a weight block once and apply it to all S activations, for each of Q5_K / IQ / Q4_K types used here. The same applies to the grouped output projection (written but not built or kept).
 
 Upper bound for that kernel work: qkv + out-projection are about 49 ms of the 258 ms pass; saving most of it gives about 215 ms, T(4)/T(1) ~2.8. Together with `comp_ctx` (50 ms, per-token by nature) and SWA (25-44 ms), even optimistic totals stay near 2.2-2.8x, which with realistic acceptance gives at most a marginal gain before the draft cost. Conclusion unchanged: the engine-side DSpark verifier is not worth building on this graph.
 
@@ -190,7 +190,7 @@ Remaining reducible pieces and their ceilings: exposed CPU lane (24 ms, partly b
 
 ## Step 9 (v121, 2026-11-08): nsys profile of the 4-token lookahead pass
 
-`build_mtp_results/2026-11-08-lookahead-v116/lookahead.nsys-rep` (binary at `ce510c0`, L = 4, 4.0 s window of request 1's decode = about 16 passes, one RTX 3090 as device 0 and the RTX 5060 Ti as device 1):
+`build_mtp_results/2026-11-08-lookahead-v116/lookahead.nsys-rep` (binary at `2a85439`, L = 4, 4.0 s window of request 1's decode = about 16 passes, one RTX 3090 as device 0 and the RTX 5060 Ti as device 1):
 
 - **The GPU is mostly idle.** Device 0 kernel busy time is 315 ms of the 4,000 ms window (8%), device 1 is 19 ms. 29 gaps longer than 5 ms and 3,324 ms of gaps longer than 1 ms between consecutive kernels on device 0. The pass is a chain of host callbacks, not GPU work.
 - **Kernel time is small and the new kernel is cheap:** `q5_K_kquant_matmul_kernel_lane8_mt` 98 ms/window (55 us per call, ~6 ms/pass), `dsv41_head_attn_kernel` 66 ms (94 us per call), `dsv41_indexer_score_kernel` 44 ms (294 us), the S = 1 `q5_K ... lane8` kernel 31 ms (the q_b/out-proj calls that still take it), `q8_0_matmul_kernel_reuse` 18 ms, `dequantize_block_iq1_m` 20 ms.
@@ -211,7 +211,7 @@ What would actually cut the pass: batch the per-token attention work on the devi
 
 ## Step 12 (v125, 2026-11-08): the missing T(6) point and the final go/no-go table
 
-Same prompt, config and harness as v116-v120 (teacher-forced lookahead, 64 generated tokens, two requests), binary `d0af196` plus a temporary per-pass log line (the only source delta; the run's manifest is labelled dirty and the diff is saved with the artifacts). `T(1) = 77 ms` is the v124 production decode step (13.18-13.38 tok/s = 74.7-75.9 ms/token; 77 ms is the established pass reference).
+Same prompt, config and harness as v116-v120 (teacher-forced lookahead, 64 generated tokens, two requests), binary `5c85c6e` plus a temporary per-pass log line (the only source delta; the run's manifest is labelled dirty and the diff is saved with the artifacts). `T(1) = 77 ms` is the v124 production decode step (13.18-13.38 tok/s = 74.7-75.9 ms/token; 77 ms is the established pass reference).
 
 | tokens per pass (L) | passes | steady median | steady mean (drop first 2) | min | marginal per extra token |
 |---|---|---|---|---|---|

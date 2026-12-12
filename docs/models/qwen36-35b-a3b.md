@@ -55,7 +55,7 @@ The first full-graph build in the same benchmark took 3.162 s for node construct
 
 ## Build provenance and persistent reference binary
 
-- ZeroMoE source commit: `de4883fdba93d9b7c1752fb964ae6d7b107921ea`, with the current working-tree changes included in the built binary.
+- ZeroMoE source commit: `a952a3097c713cc80bc0a00a0c006e32ccafddf0`, with the current working-tree changes included in the built binary.
 - GGML: 0.27.0 from upstream base `8baabd53b77d1c48c6ef8d3b620436292f3f6231`. The generated ZeroMoE `ggml-version.h` was checked and reports this exact commit.
 - ZeroMoE applies the tracked patch series in [`patches/README.md`](../../patches/README.md), including its project-specific CUDA and CPU patches. llama.cpp uses the upstream GGML source, so this is a product-level comparison, not a kernel-identical A/B.
 - CUDA toolkit 13.3.73, driver 610.57.04, GNU 16.2.1. The reference binary contains native `sm_120a` code (and `sm_86` compatibility code).

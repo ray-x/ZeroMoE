@@ -164,7 +164,7 @@ Patches 0027 and 0028 share the routed expert map and Q8_1 activation
 quantization across gate and up. They use GGML's existing CUDA MMQ kernels
 for both projections. The path is always used in prefill (batch above 8 tokens,
 operator offload) for layers whose gate and up experts are both IQ2_S or both
-IQ3_XXS; there is no switch. On 2026-12-06 (`5bdaa395`, RTX 3090, 15,641-token
+IQ3_XXS; there is no switch. On 2026-12-06 (`f8965d34`, RTX 3090, 15,641-token
 prompt, IQ3_XXS) it moved prefill from 1,931 to 2,186 tok/s (+13%, two
 alternating off/on pairs) with identical 64-token output and 47 pair-kernel
 executions per run. IQ2_S has not been measured on a model.

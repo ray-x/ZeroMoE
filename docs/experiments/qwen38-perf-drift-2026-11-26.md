@@ -6,9 +6,9 @@ Host A (RTX 3090 + RTX 5060 Ti, Xeon W-2235 6C/12T). Model, draft, prompt and co
 
 ## Symptom
 
-| 16K, one RTX 3090 | 2026-11-14 baseline (`f1d7d64`) | 2026-11-26 before the fix |
+| 16K, one RTX 3090 | 2026-11-14 baseline (`0111db7`) | 2026-11-26 before the fix |
 |---|---|---|
-| plain decode, 64 tokens | 60.69 (59.22-61.01) | 25-42 per rep, both `f1d7d64` and master |
+| plain decode, 64 tokens | 60.69 (59.22-61.01) | 25-42 per rep, both `0111db7` and master |
 | MTP decode, 64 tokens | 72.99 (71.71-74.26) | 18-75 per rep, identical cycle counts in every rep |
 
 The Nov 14 commit itself reproduced the slowdown, so no bisect was needed: it was not a code regression.
@@ -22,7 +22,7 @@ back the kernel or driver).
 
 ## How it was tracked
 
-1. **Same commit, same config, same command.** `f1d7d64` rebuilt in a worktree, run back to back with master: equal, so
+1. **Same commit, same config, same command.** `0111db7` rebuilt in a worktree, run back to back with master: equal, so
    code was ruled out. Config, model, draft-vocab content and prompt content checked identical to the baseline commit.
 2. **GPU vs CPU split** (nsys `-t cuda,osrt`, plain decode): GPU graph work ~13 ms/token, unchanged; the token took 33 ms
    against 16.5 at baseline. The extra time was host side.
@@ -35,7 +35,7 @@ back the kernel or driver).
 6. **Isolating causes:** `prefetch_worker_threads = 0` -> plain 41-54 tok/s; decode pool 10 instead of 12 threads
    (new key `qwen4exp_decode_cpu_threads`) -> 45-60 with prefetch, 60.5-62.2 without.
 7. **MTP on identical text** (`ZEROMOE_MTP_FOLLOW_DUMP` to record, `ZEROMOE_MTP_FOLLOW_FILE` to replay, ms per cycle =
-   tokens / tok/s / cycles, interleaved A/B): master and `f1d7d64` + fix cost the same per cycle (31.3-32.6 ms), 10 and 12
+   tokens / tok/s / cycles, interleaved A/B): master and `0111db7` + fix cost the same per cycle (31.3-32.6 ms), 10 and 12
    decode threads equal, and the per-round nsys breakdown (`tools/mtp_gap_report.py` plus NVTX ranges) matched the Nov 13
    kernel budget (18.2 vs 18.0 ms GPU busy, 3,264 kernels per window).
 8. **Engine flags on identical text** (experiment branch, not merged): decode pool poll 0/100, physical-core-first
@@ -47,7 +47,7 @@ back the kernel or driver).
 
 ## Root cause
 
-The Qwen4Exp decode graph's CPU threadpool pinned one worker to every logical CPU (since `4e0f300`, 2026-11-11, when 12
+The Qwen4Exp decode graph's CPU threadpool pinned one worker to every logical CPU (since `2a8d643`, 2026-11-11, when 12
 threads measured faster than 10). With no CPU left over, the decode thread (spinning on the GPU), CUDA's threads, four
 prefetch workers polling every 200 us and any other process had to preempt a pinned worker, and the whole team waited at
 its barrier. The OS update made those preemptions frequent; the design had no margin for them.
@@ -56,9 +56,9 @@ its barrier. The OS update made those preemptions frequent; the design had no ma
 
 | commit | change | effect (16K plain, host A) |
 |---|---|---|
-| `7a283ab` | decode CPU pool = logical CPUs - 2 by default; `qwen4exp_decode_cpu_threads = N` overrides | 25-38 -> 45-60 (prefetch on) |
-| `77dd050` | idle prefetch workers block on an atomic hint sequence instead of `usleep(200)` polling | -> 54.7-60.9 (median 58.6 / 59.9) |
-| `4dd0569` | `zeromoe_tests` links `remote_expert_lane.cpp` and `zeromoe_net` (the native suite had not linked since 2026-11-08) | builds again |
+| `c588186` | decode CPU pool = logical CPUs - 2 by default; `qwen4exp_decode_cpu_threads = N` overrides | 25-38 -> 45-60 (prefetch on) |
+| `d121d66` | idle prefetch workers block on an atomic hint sequence instead of `usleep(200)` polling | -> 54.7-60.9 (median 58.6 / 59.9) |
+| `0412f49` | `zeromoe_tests` links `remote_expert_lane.cpp` and `zeromoe_net` (the native suite had not linked since 2026-11-08) | builds again |
 
 Checks: DeepSeek V4.1 single-host gate identical tokens and 31.84 tok/s (31.76 before); CPU component suite 46/46 PASS;
 `--full-fit` PASS on plain and MTP.

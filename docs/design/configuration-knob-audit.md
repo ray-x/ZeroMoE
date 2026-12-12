@@ -9,7 +9,7 @@ proposal unless called out in the 2026-10-28 refresh below.
 
 The settings resolver and subsequent full-graph cleanup are integrated in the
 active checkout. The current scan uses `/home/ray/Projects/ZeroMoE/.worktrees/ling-env-cleanup`, branch
-`codex/ling-env-cleanup`, HEAD `0938cd4b36a01a2e0420b187043af4c600b8814c`, plus its working-tree changes. The production inventory reports
+`codex/ling-env-cleanup`, HEAD `00d2afd9e9309a9fa20cd76162af8e849a6af6a8`, plus its working-tree changes. The production inventory reports
 111 environment names, 107 CLI settings,
 41 graph settings, 232 TOML settings,
 7 compile-time macro names, 4 build-cache inputs,
@@ -780,10 +780,10 @@ Automatic startup calibration, runtime adaptation and file-scoped logging are pl
 
 | Worktree | Branch | HEAD | Source files |
 |---|---|---|---:|
-| settings | `refactor/settings-simplification` | `cb785462fa24` | 496 |
-| original | `feature/qwen36-cuda-onboarding` | `cb785462fa24` | 495 |
-| api | `feat/cpp-api-server` | `cb785462fa24` | 508 |
-| mtp | `feature/qwen38-mtp` | `1801c47797d5` | 507 |
+| settings | `refactor/settings-simplification` | `7703b7cad327` | 496 |
+| original | `feature/qwen36-cuda-onboarding` | `7703b7cad327` | 495 |
+| api | `feat/cpp-api-server` | `7703b7cad327` | 508 |
+| mtp | `feature/qwen38-mtp` | `f3994d7354ed` | 507 |
 
 All four contain independent local state. Full paths, source digests and dirty-status digests are in the JSON. Rebase the evidence against the integrated checkout before removal.
 Excluded: third-party/generated/build outputs, obsolete/experimental directories, dated run archives. Tooling rows are separated from native readers.
@@ -816,7 +816,7 @@ The table is the pre-merge snapshot; the [removal log](#removal-log) lists the r
 ### Current native-source inventory (2026-10-29)
 
 Refreshed with `python3 tools/config_inventory.py` against the active checkout
-at `e63b96329acc58144262a0fade8eae72c90b810c` on `master`, plus documentation-only worktree changes
+at `356463e26062feb9f693efeb642c24789848a815` on `master`, plus documentation-only worktree changes
 changes. The scanner covers `core/`, `memory/`, `models/`, `backends/`,
 `kernels/`, root `CMakeLists.txt`, `server/CMakeLists.txt`, and `cmake/*.cmake`.
 It expands shared GLM environment aliases into concrete names. It does not scan
@@ -2787,13 +2787,13 @@ Removed `ZEROMOE_TEACHER_FORCE_NLL`. Teacher-forced NLL is now computed and logg
 
 | Controls | Surface | Evidence | Change |
 | --- | --- | --- | --- |
-| `ZEROMOE_DEBUG_LAYERS`, the `ZEROMOE_GGML_DEBUG_*` / HC diagnostic and sync switches, `ZEROMOE_GGML_SHARED_DEBUG`, `ZEROMOE_GGML_TRACE_BACKEND_CALLS`, `ZEROMOE_QWEN_DECODE_SCHED_DEBUG`, `ZEROMOE_QWEN_SHARED_REUSE_DEBUG` | environment | Commit `2f01359` removed the env readers. Remaining trace/type/checksum text uses DEBUG or VERBOSE logger levels; synchronization and tensor readback probes without maintained callers were deleted. | Reconciled detailed dispositions to current source; no live env readers remain. |
+| `ZEROMOE_DEBUG_LAYERS`, the `ZEROMOE_GGML_DEBUG_*` / HC diagnostic and sync switches, `ZEROMOE_GGML_SHARED_DEBUG`, `ZEROMOE_GGML_TRACE_BACKEND_CALLS`, `ZEROMOE_QWEN_DECODE_SCHED_DEBUG`, `ZEROMOE_QWEN_SHARED_REUSE_DEBUG` | environment | Commit `692f02e` removed the env readers. Remaining trace/type/checksum text uses DEBUG or VERBOSE logger levels; synchronization and tensor readback probes without maintained callers were deleted. | Reconciled detailed dispositions to current source; no live env readers remain. |
 
 ### 2026-10-28 — reconcile preload and hidden-dump removals
 
 | Controls | Surface | Evidence | Change |
 | --- | --- | --- | --- |
-| `ZEROMOE_DISABLE_PRELOAD_BATCH`, `ZEROMOE_DUMP_LAST_HIDDEN` | environment | Commit `929bd7e` removed the preload bypass and one-off final-hidden dump. Batched preload still falls back when ring initialization fails. | Reconciled the audit to current source; no live readers remain. |
+| `ZEROMOE_DISABLE_PRELOAD_BATCH`, `ZEROMOE_DUMP_LAST_HIDDEN` | environment | Commit `66b07ea` removed the preload bypass and one-off final-hidden dump. Batched preload still falls back when ring initialization fails. | Reconciled the audit to current source; no live readers remain. |
 
 ### 2026-10-30 — remove Qwen GGML router environment override
 

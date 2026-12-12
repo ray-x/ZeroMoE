@@ -30,7 +30,7 @@ MiMo V2.6 Flash RL is experimental: it has no frozen baseline yet, and
 correctness parity and a regression witness remain pending. The top-level
 profile is a correctness starter, not a performance recommendation.
 
-The decode bands above were measured once on the merged master (`1f17a99`), 2026-10-21, on the
+The decode bands above were measured once on the merged master (`b02ed63`), 2026-10-21, on the
 box in `docs/GLM5.3-baseline.md` §1: Xeon W-2235 (6C/12T, AVX-512 VNNI), 125 GiB RAM, RTX 3090
 (24 GiB, PCIe 4) + RTX 5060 Ti (16 GiB, PCIe 3), two NVMe. The reference binary is
 `build/zeromoe`, built Release with a local ggml checkout (`ZEROMOE_GGML_ROOT=<local

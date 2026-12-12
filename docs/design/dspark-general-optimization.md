@@ -2,7 +2,7 @@
 
 ## Implementation status (2026-12-01)
 
-Implemented and verified on Cachy in `feature/dspark-general-optimization`, based on `96fff16b`:
+Implemented and verified on Cachy in `feature/dspark-general-optimization`, based on `51c714d6`:
 
 - DeepSeek DSpark draft token IDs and confidence values are concatenated in proposal order and read in two contiguous transfers. The sequential Markov dependency still uses each previous argmax.
 - DeepSeek range decode reuses the caller's host tap buffer when engine publication also needs the same row, avoiding duplicate device-to-host reads.
@@ -16,11 +16,11 @@ A temporary packed-tap graph was also A/B tested through DeepSeek prefill, decod
 
 This full-target tap A/B also used the GSQ-RCO target. The UD Engram sidecar at `/home/ray/models/DeepSeek-V4.1-Flash-1017-UD/DeepSeek-V4.1-Flash-1017-engram-IQ4_NL.gguf` lacks the architecture metadata required by the current loader, so no UD tap A/B is recorded.
 
-The final worktree built `zeromoe`, `dspark_replay`, and `zeromoe_tests`. `tools/build_provenance.py check --binary build-dspark/zeromoe --repo .` passed at source `96fff16b76e5a0f6840f5e1e36bfdf1ea566c3e2`, GGML base `8baabd53b77d1c48c6ef8d3b620436292f3f6231`, patch manifest SHA-256 `b766a196874a924f61e9c179c9f6f481843306d86452d1221f90c59726449753`, and CUDA targets `sm_86;sm_75`. The DSpark configuration unit test skipped its hard-coded BF16 fixture because that path is absent. Runtime checks used the available Q8_0 DFlash checkpoint.
+The final worktree built `zeromoe`, `dspark_replay`, and `zeromoe_tests`. `tools/build_provenance.py check --binary build-dspark/zeromoe --repo .` passed at source `51c714d68372ca1b1c0270bffd812dacf340ade0`, GGML base `8baabd53b77d1c48c6ef8d3b620436292f3f6231`, patch manifest SHA-256 `b766a196874a924f61e9c179c9f6f481843306d86452d1221f90c59726449753`, and CUDA targets `sm_86;sm_75`. The DSpark configuration unit test skipped its hard-coded BF16 fixture because that path is absent. Runtime checks used the available Q8_0 DFlash checkpoint.
 
 Raw logs, stats, replay outputs, tap dumps, generated-token files, configs, commands, source diffs, and build manifests are in `build_mtp_results/2026-12-01-dspark-general-ab/`. A two-host end-to-end DSpark A/B remains pending because Host A lacks the target shards and Engram sidecar. Staging all inputs would require about 249 GB, while its `/home` has 217 GB free and `/mnt/usb-ssd` has 130 GB free. No model files were copied. Multi-row injection remains conditional because replay measured 0.123 ms per injected position and the plan requires evidence that this cost is material.
 
-Base commit: `96fff16b`. Work in `feature/dspark-general-optimization` on Cachy. Use DeepSeek V4.1 as the first runtime check and Inkling Small as a second consumer where the same mechanics apply.
+Base commit: `51c714d6`. Work in `feature/dspark-general-optimization` on Cachy. Use DeepSeek V4.1 as the first runtime check and Inkling Small as a second consumer where the same mechanics apply.
 
 ## Findings
 

@@ -1,6 +1,6 @@
 # MiMo V2.6 Flash RL — onboarding in progress
 
-Branch: `feat/mimo-v26-flash`, based on merged R2 (`ac513ac`). This is an
+Branch: `feat/mimo-v26-flash`, based on merged R2 (`85ae638`). This is an
 experimental text-generation implementation. A first provisional throughput
 baseline is recorded below; correctness parity and a regression witness remain
 pending, so there is no frozen or accepted baseline yet.
@@ -101,7 +101,7 @@ ZeroMoE's pinned VRAM/DDR tiers versus llama.cpp's CPU expert tensors.
 The graph gate reported `memory_plan=unknown`, so
 `check_full_graph_moe_run.py --full-fit` did not pass. This measurement does
 not complete Mimo onboarding or correctness acceptance. Raw inputs and logs
-are under `build_mtp_results/2026-10-28-mimo-survey-eval-e63b963/` in the
+are under `build_mtp_results/2026-10-28-mimo-survey-eval-356463e/` in the
 ZeroMoE worktree.
 
 The GLM no-offload profile is a useful cache-policy reference. Its
