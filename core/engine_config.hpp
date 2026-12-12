@@ -539,6 +539,10 @@ struct EngineConfig {
   // on identical text; spec_follow_dump writes the emitted ids of a run in that format.
   std::string spec_follow_tokens;
   std::string spec_follow_dump;
+  // spec_adaptive (GLM5NEXT MTP): a window policy decides per round how many drafts to verify and stops drafting while
+  // plain decoding is faster, probing now and then (models/spec/window_policy.hpp). false always drafts
+  // spec_draft_n_max and verifies the full window.
+  bool spec_adaptive = true;
 
   // moe_gpu_accum: accumulate routed-expert outputs on the DEVICE and download
   // one [S,D] per layer, instead of downloading every expert's [n,D] output so
@@ -2895,6 +2899,7 @@ inline bool EngineConfig::load(const std::string &path) {
   dflash2_config_path = doc.root.get_str("spec_dflash2_config");
   spec_follow_tokens = doc.root.get_str("spec_follow_tokens");
   spec_follow_dump = doc.root.get_str("spec_follow_dump");
+  spec_adaptive = doc.root.get_bool("spec_adaptive", spec_adaptive);
   mtp_graph = doc.root.get_bool("mtp_graph", mtp_graph);
   mtp_draft_device = (int)doc.root.get_int("mtp_draft_device", mtp_draft_device);
   if (mtp_draft_device < -1) mtp_draft_device = -1;

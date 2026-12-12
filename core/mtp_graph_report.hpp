@@ -16,7 +16,7 @@ inline void mtp_graph_report(const zeromoe::graph::SpecStats &stats) {
   perf().n_mtp_tokens_emitted.fetch_add(stats.emitted, std::memory_order_relaxed);
   LOG_INFO("[MTP-GRAPH] cycles=%llu drafted=%llu accepted=%llu (%.1f%%) emitted=%llu "
            "target_steps=%llu batches=%llu batch_tokens=%llu replay_tokens=%llu "
-           "draft_steps=%llu restores=%llu%s\n",
+           "draft_steps=%llu restores=%llu plain_rounds=%llu mode_switches=%llu%s\n",
            (unsigned long long)stats.cycles, (unsigned long long)stats.drafted,
            (unsigned long long)stats.accepted,
            stats.drafted ? 100.0 * double(stats.accepted) / double(stats.drafted) : 0.0,
@@ -25,6 +25,7 @@ inline void mtp_graph_report(const zeromoe::graph::SpecStats &stats) {
            (unsigned long long)stats.target_batch_tokens,
            (unsigned long long)stats.replay_tokens,
            (unsigned long long)stats.draft_steps, (unsigned long long)stats.restores,
+           (unsigned long long)stats.plain_rounds, (unsigned long long)stats.mode_switches,
            stats.truncated ? " (truncated at context capacity)" : "");
   std::string by_position;
   char cell[64];

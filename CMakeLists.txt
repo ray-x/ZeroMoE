@@ -91,13 +91,18 @@ add_test(NAME expert_promotion_mode COMMAND expert_promotion_mode_test)
 add_executable(mtp_speculation_test EXCLUDE_FROM_ALL
     tests/test_mtp_speculation.cpp)
 target_include_directories(mtp_speculation_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/models/graph)
+    ${CMAKE_CURRENT_SOURCE_DIR}/models/graph ${CMAKE_CURRENT_SOURCE_DIR}/models/spec)
 
 add_executable(block_speculation_test EXCLUDE_FROM_ALL
     tests/test_block_speculation.cpp)
 target_include_directories(block_speculation_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/models/graph)
+    ${CMAKE_CURRENT_SOURCE_DIR}/models/graph ${CMAKE_CURRENT_SOURCE_DIR}/models/spec)
 add_test(NAME block_speculation COMMAND block_speculation_test)
+
+add_executable(window_policy_test EXCLUDE_FROM_ALL
+    tests/test_window_policy.cpp)
+target_include_directories(window_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/models/spec)
+add_test(NAME window_policy COMMAND window_policy_test)
 
 add_executable(promotion_policy_test EXCLUDE_FROM_ALL
     tests/test_promotion_policy.cpp)

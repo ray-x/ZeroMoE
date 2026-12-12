@@ -83,12 +83,13 @@ class MtpGraphCursor {
     next_position_ = position;
     return {};
   }
-  // Start the draft's K/V at `position` instead of 0 (only on an empty session): rows below it were never written, so the
-  // graph must mask them (window_start()). Rewinds below it are rejected.
+  // Start the draft's K/V at `position`: on an empty session instead of 0, or in a live session at or after
+  // next_position() (the driver paused the draft and resumes it on recent rows only). Rows below `position` were never
+  // written or are stale, so the graph must mask them (window_start()). Rewinds below it are rejected.
   std::string skip_to(int position) {
     if (poisoned_) return "draft graph requires reset after execution failure";
-    if (next_position_ != 0 || position < 0 || position >= shape_.capacity)
-      return "draft skip target invalid or session not empty";
+    if (position < next_position_ || position < 0 || position >= shape_.capacity)
+      return "draft skip target invalid or behind the session";
     next_position_ = position;
     window_start_ = position;
     return {};

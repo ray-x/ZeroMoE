@@ -47,6 +47,8 @@
 #include <string>
 #include <vector>
 
+#include "window_policy.hpp"
+
 namespace zeromoe::graph {
 
 class SpecTarget {
@@ -85,6 +87,9 @@ class SpecTarget {
     error = "target does not support prefix commit";
     return false;
   }
+  // Optional: how many times the target moved between its one-token graph and a verify graph (a rebuild for a target
+  // that holds one graph at a time). The window policy learns the switch cost from the rounds where this changed.
+  virtual uint64_t mode_switches() const { return 0; }
   virtual bool supports_batch() const { return false; }
   virtual bool step_batch(std::span<const int> tokens, int position,
                           std::span<float> wide, std::span<float> logits,
@@ -129,7 +134,8 @@ class SpecDraft {
   // Drop rows at or after `position`.
   virtual bool rewind(int position, std::string &error) = 0;
   virtual int next_position() const = 0;
-  // Start an empty draft at `position`, with earlier rows absent (masked). Optional: false means "catch up from 0".
+  // Start the draft at `position` (>= next_position()), with earlier rows absent (masked). Optional: false means
+  // "catch up row by row".
   virtual bool skip_to(int position, std::string &error) { (void)position; error.clear(); return false; }
 };
 
@@ -166,6 +172,11 @@ struct SpecConfig {
   // configuration emits the same text and differs only in cost per cycle. The draft still proposes its own argmax and the
   // target still computes everything. Empty = normal generation.
   std::vector<int> follow;
+  // Optional window policy (models/spec/window_policy.hpp): per round it picks how many drafts to verify and whether
+  // to draft at all. While it skips drafting the draft is paused; it resumes on the last `resume_window` positions
+  // (SpecDraft::skip_to) or, without skip_to, catches up every paused position. Null: always draft max_draft.
+  zeromoe::spec::WindowPolicy *policy = nullptr;
+  int resume_window = 16;
 };
 
 struct SpecPrompt {
@@ -186,6 +197,8 @@ struct SpecStats {
   // after a rejection (the price of rolling back to a mid-batch state).
   uint64_t target_batches = 0, target_batch_tokens = 0, replay_tokens = 0;
   uint64_t gated_rounds = 0;  // rounds that stopped drafting at the draft gate
+  uint64_t plain_rounds = 0;  // window policy: rounds without a draft (plain decoding)
+  uint64_t mode_switches = 0; // window policy: rounds in which the target changed between plain and verify graphs
   bool truncated = false;  // stopped because the context capacity was reached
 };
 
@@ -255,6 +268,19 @@ inline int greedy_argmax_with_repetition_penalty(
     if (idx >= 0) consider(idx, logits[size_t(idx)]);
   }
   return best < 0 ? 0 : best;
+}
+
+// Softmax probability of `token` under `logits`: the draft's confidence in a greedy proposal (the window policy's input).
+inline float softmax_prob(std::span<const float> logits, int token) {
+  if (logits.empty() || token < 0 || size_t(token) >= logits.size()) return 0.0f;
+  float m = -std::numeric_limits<float>::infinity();
+#pragma omp simd reduction(max : m)
+  for (size_t i = 0; i < logits.size(); ++i) m = logits[i] > m ? logits[i] : m;
+  if (!std::isfinite(m)) return 0.0f;
+  float sum = 0.0f;
+#pragma omp simd reduction(+ : sum)
+  for (size_t i = 0; i < logits.size(); ++i) sum += std::exp(logits[i] - m);
+  return sum > 0.0f ? std::exp(logits[size_t(token)] - m) / sum : 0.0f;
 }
 
 inline int sample_probs(const std::vector<float> &probs, std::mt19937 &rng) {
@@ -479,10 +505,51 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
   std::vector<std::vector<int>> q_support, p_support;
   std::vector<std::pair<int, float>> sp_residual;
   std::vector<int> greedy_p;
+  // Window policy state: the draft's confidence per proposal this round, the prefetched proposal's confidence, and
+  // while the draft is paused the target's wide rows from position paused_from on (the rows a resume needs).
+  zeromoe::spec::WindowPolicy *const policy = cfg.policy;
+  std::vector<float> conf;
+  float prefetched_conf = 1.0f;
+  bool draft_paused = false;
+  int paused_from = -1;
+  std::vector<float> paused_wides;
   while (true) {
     const int pos = static_cast<int>(seq.size()) - 1;  // pending token's position
     if (pos >= cfg.max_position) { stats.truncated = true; return true; }
-    if (draft.next_position() != pos) {
+    const auto t_cycle0 = std::chrono::steady_clock::now();
+    const uint64_t switches0 = target.mode_switches();
+    const bool drafting = policy ? policy->should_draft() : true;
+    conf.clear();
+    if (!drafting && !draft_paused) {
+      // Pause: drop the pending token's prefetched row; keep the wide row of pos - 1 for the resume.
+      if (draft.next_position() > pos && !draft.rewind(pos, error)) return false;
+      prefetched = -1;
+      draft_paused = true;
+      paused_from = pos - 1;
+      paused_wides.assign(hidden_prev.begin(), hidden_prev.end());
+    } else if (drafting && draft_paused) {
+      // Resume: the draft needs the rows (seq[p], wide[p - 1]) for p in [start, pos). Recent rows are enough for a
+      // draft that can start a fresh window; otherwise every paused position is caught up.
+      int start = draft.next_position();
+      const int window_start = std::max(start, pos - std::max(1, cfg.resume_window));
+      if (window_start > start) {
+        std::string skip_error;
+        if (draft.skip_to(window_start, skip_error)) start = window_start;
+      }
+      for (int p2 = start; p2 < pos; ++p2) {
+        const int row = p2 - 1 - paused_from;
+        if (row < 0 || size_t(row + 1) * W > paused_wides.size()) {
+          error = "paused draft is missing its resume rows";
+          return false;
+        }
+        if (!draft_step(seq[size_t(p2)], p2, std::span<const float>(paused_wides.data() + size_t(row) * W, W),
+                        scratch_h, scratch_l))
+          return false;
+      }
+      draft_paused = false;
+      paused_wides.clear();
+    }
+    if (!draft_paused && draft.next_position() != pos) {
       // A batched catch-up may already have appended the pending token's row;
       // its proposal is then `prefetched` and consumed below, so the cursor
       // sitting exactly one position ahead is expected.
@@ -494,8 +561,9 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
     const int remaining = cfg.max_new_tokens - generated;
     int k = std::max(0, std::min({cfg.max_draft, remaining - 1,
                                   cfg.max_position - 1 - pos}));
+    if (!drafting) k = 0;
+    else if (policy) k = std::min(k, policy->horizon());
     ++stats.cycles;
-    const auto t_cycle0 = std::chrono::steady_clock::now();
 
     // ---- draft k tokens after the pending token ----
     drafts.clear();
@@ -525,6 +593,7 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
         }
         prefetched = -1;
         if (!greedy_mode && size_t(cur_tok) < q[0].size()) draft_conf *= q[0][size_t(cur_tok)];
+        if (policy) conf.push_back(prefetched_conf);
         continue;
       }
       if (!draft_step(cur_tok, pos + j - 1, cur_h, scratch_h, scratch_l)) return false;
@@ -545,8 +614,21 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
       cur_tok = d;
       cur_h.assign(scratch_h.begin(), scratch_h.end());
       if (q_probs && size_t(d) < q_probs->size()) draft_conf *= (*q_probs)[size_t(d)];
+      if (policy)
+        conf.push_back(q_probs ? (size_t(d) < q_probs->size() ? (*q_probs)[size_t(d)] : 0.0f)
+                               : detail::softmax_prob(scratch_l, d));
     }
     if (int(drafts.size()) < k) k = int(drafts.size());
+    if (policy && drafting) {
+      // Verify only as many drafts as pay; the draft rows past them are dropped by the rewind below.
+      const int rows = policy->choose(conf);
+      if (rows - 1 < k) {
+        k = std::max(0, rows - 1);
+        drafts.resize(size_t(k));
+        conf.resize(size_t(k));
+      }
+    }
+    const auto t_drafted = std::chrono::steady_clock::now();
     q.resize(static_cast<size_t>(k));
     p.resize(static_cast<size_t>(k + 1));
     q_support.resize(static_cast<size_t>(k));
@@ -793,7 +875,7 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
     // Rows beyond the accepted prefix are dropped.
     const int keep_rows = pos + accepted + 1;
     if (draft.next_position() > keep_rows && !draft.rewind(keep_rows, error)) return false;
-    const int first_row = draft.next_position() - pos;
+    const int first_row = draft_paused ? accepted + 2 : draft.next_position() - pos;  // paused: no rows to build
     const int rows = accepted + 2 - first_row;   // catch-ups + the next proposal
     // first_row == 0 means there is no catch-up row to append and row 0's hidden
     // is `hidden_prev`, not wides[0]; only the 1.. rows map onto wides rows
@@ -843,6 +925,9 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
         return false;
       }
       prefetched = d;
+      if (policy)
+        prefetched_conf = greedy_mode ? detail::softmax_prob(row_logits, d)
+                                      : (size_t(d) < prefetched_q.size() ? prefetched_q[size_t(d)] : 0.0f);
       prefetched_h.assign(batch_hidden.begin() + size_t(rows - 1) * W,
                           batch_hidden.end());
     } else {
@@ -859,6 +944,17 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
     // ---- commit ----
     hidden_prev.assign(wides.begin() + size_t(accepted) * W,
                        wides.begin() + size_t(accepted + 1) * W);
+    if (draft_paused) paused_wides.insert(paused_wides.end(), hidden_prev.begin(), hidden_prev.end());
+    if (policy) {
+      const auto t_end = std::chrono::steady_clock::now();
+      const bool switched = target.mode_switches() != switches0;
+      if (switched) ++stats.mode_switches;
+      if (!drafting) ++stats.plain_rounds;
+      policy->observe(drafting ? k + 1 : 1, accepted,
+                      std::chrono::duration<double, std::milli>(t_end - t_drafted).count(),
+                      std::chrono::duration<double, std::milli>(t_drafted - t_cycle0).count(), drafting, conf,
+                      switched);
+    }
     for (int j = 0; j < accepted; ++j)
       if (!commit(drafts[size_t(j)])) return true;
     if (!commit(correction)) return true;
