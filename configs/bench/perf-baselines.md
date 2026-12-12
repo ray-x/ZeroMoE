@@ -1536,7 +1536,7 @@ pass still costs 1.6 plain steps for 3 rows (expert offload on a 16 GB card). Gr
 at the same position as the fixed-window run (conversation char 249): batched rows round differently from a one-row
 step. The structured-output prompt and the RTX 3090 were not rerun.
 
-### Inkling 2 Mini DSpark after verify-graph reuse on the RTX 5060 Ti (2026-12-14)
+### Inkling 2 Mini DSpark after verify-graph reuse on the RTX 5060 Ti (2026-12-13)
 
 `Inkling-2-Mini-UD-IQ3_XXS.gguf` + `dspark-Inkling-2-Mini-Q8_0.gguf`, RTX 5060 Ti only (`CUDA_VISIBLE_DEVICES=1`; the
 3090 was held by another process), context 4096, thinking off, greedy, 1200 tokens, `--threads 10`, same conv/prose
@@ -1554,6 +1554,27 @@ prompts and configs as the 2026-12-06 Basalt comparison. Rate from `[REQUEST-DEC
   `ggml_mul_mat_id_ext`); this also affects master.
 - Prose still loses ~3% to plain (probes at 41% acceptance). A probe gate on measured gain cost conversation more
   than it won on prose and was dropped.
+
+### Inkling 2 Mini: greedy device argmax and the DSpark draft vocabulary (2026-12-13, RTX 5060 Ti only)
+
+Inkling-2-Mini-UD-IQ3_XXS.gguf (10.86 GiB) + dspark-Inkling-2-Mini-Q8_0.gguf, `CUDA_VISIBLE_DEVICES=1` (RTX 5060 Ti 16 GB;
+the 3090 was held by another session), context 4096, 1200 new tokens, thinking off, temperature 0, `--threads 10`,
+prompts and configs of the 2026-12-06 Basalt comparison. Rate from `[REQUEST-DECODE-WALL]`. Branch `refactor/spec-shared`.
+
+| change | commit | conversation tok/s | prose tok/s |
+|---|---|---:|---:|
+| plain, logits copied to the host | 4d1cf06b | 72.58 | 72.45 |
+| plain, device argmax read back | bfb0a059 | 74.73 / 74.82 | 74.65 / 74.68 |
+| adaptive DSpark, full-vocabulary draft head | bfb0a059 | 79.15 (59.6% accepted) | 70.70 (35.0%, 976 tokens, 4d1cf06b) |
+| adaptive DSpark, `dspark_draft_vocab` 32,768 ids | 3427a413 | 89.09 / 88.72 (59.3%) | 74.45 / 75.00 (42.2%, 807 / 857 tokens) |
+
+- Device argmax: plain text identical to the logits path on both prompts.
+- Draft vocabulary: Basalt's `data/draft-vocab/inkling2-dflash2.txt` (control tokens, then by frequency). The draft step
+  drops from 2.02 to 0.99 ms per round, so the policy drafts more often (conversation: 4-row verify in 291 of 664 rounds,
+  was 3 rows in 53 of 780). Lossless: DSpark text leaves the plain text at byte 725 (conversation) with and without the
+  list; that divergence is the verify-row numerics recorded on 2026-12-06. Prose reaches EOS early, so its rates cover
+  different lengths.
+- Basalt on this card (2026-12-06): conversation 80.7, prose 70.5.
 
 ### Inkling 2 Mini prefill depth on the RTX 5060 Ti (2026-12-06, GPU-8a6130f2)
 
