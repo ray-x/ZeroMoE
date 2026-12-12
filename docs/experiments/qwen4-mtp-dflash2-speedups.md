@@ -9,6 +9,11 @@ in `build_mtp_results/2026-12-11-rowcost/`), 600 tokens, `--bench-stop-eos`, see
 777-780, 2 reps + 1 warmup. Every change below kept the generated text identical on every seed (bit-for-bit
 output).
 
+All numbers here also depend on ggml patch 0046 (two warps for 2-4 column MMVQ). It was in the local ggml build the
+whole time but was only committed as a patch on 2026-12-12; without it MTP drops to ~148 and DFlash2 to ~146. Build
+ggml from `patches/ggml` (`scripts/build_ggml.sh`) and never from a hand-edited tree, or these numbers will not
+reproduce.
+
 | Commit | MTP depth 1 (4-seed mean) | DFlash2 K=7 (4-seed mean) |
 |---|---:|---:|
 | 43966806 (start) | 142.6 | ~149 (same-day equivalent of the 153.6 measured on 2026-12-10) |

@@ -1,0 +1,34 @@
+MMVQ: two warps for the 2-4 column generic NVIDIA path
+
+`calc_nwarps` gave `ncols_dst` 1-4 four warps on the generic (NVIDIA) table.
+The speculative-decode verify windows are 2-4 columns wide (MTP depth 1 is
+S=2, DFlash2 adapts between 2 and 8). For these quantized dense mat-vecs,
+two warps per block measure faster on the RTX 5060 Ti. The one-column decode
+path keeps four warps.
+
+The change alters the order of the cross-warp reduction for 2-4 column
+mat-vecs, so results are not bit-identical to upstream: every model's S=2..4
+quantized matvecs round differently (same accuracy class, different bits).
+
+Qwen4-35B-A3B UD-IQ4_NL, RTX 5060 Ti, conv prompt, 600 tokens, seeds 777-780:
+MTP depth 1 147.9 -> 152.3 tok/s, DFlash2 K=7 146.0 -> 155.9 tok/s.
+The change had been carried as an unrecorded edit in a local ggml build since
+2026-12-09; all Qwen4 MTP/DFlash2 numbers from then on include it.
+A __launch_bounds__ minBlocksPerMultiprocessor=2 hint carried with it was
+measured separately and makes no difference (151.9 vs 152.2, 155.6 vs 155.4).
+
+--- a/src/ggml-cuda/mmvq.cu	2026-12-12 14:56:33.914563521 +1100
++++ b/src/ggml-cuda/mmvq.cu	2026-12-12 14:56:33.915563524 +1100
+@@ -449,10 +449,11 @@
+     if (table_id == MMVQ_PARAMETERS_GENERIC) {
+         switch (ncols_dst) {
+             case 1:
++                return 4;
+             case 2:
+             case 3:
+             case 4:
+-                return 4;
++                return 2;
+             case 5:
+             case 6:
+             case 7:

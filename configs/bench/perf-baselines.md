@@ -1956,22 +1956,35 @@ for the split lane. The GPU waits ~1.8 ms per window in the lane-wait kernels, a
 ## Qwen4-35B-A3B after rebasing onto master 287a8a7f (2026-12-12)
 
 Branch `merge/qwen4-35b` (rebased, experiment toggles removed). RTX 5060 Ti, UD-IQ4_NL, `bench/qwen4/conv-user.txt`,
-600 tokens, `--bench-stop-eos`, 2 reps + 1 warm-up, seeds 777-780. ggml `build_ggml_merge`: 8baabd53b + the full
-`patches/ggml` series, including master's 0038-0043 (Inkling) and this branch's 0044/0045.
+600 tokens, `--bench-stop-eos`, 2 reps + 1 warm-up, seeds 777-780. ggml `build_ggml_merge`: 8baabd53b (ggml 0.27.0)
+plus the full `patches/ggml` series through 0046.
 
 | Build | MTP 777 / 778 / 779 / 780 | MTP mean | DFlash2 777 / 778 / 779 / 780 | DFlash2 mean |
 |---|---|---:|---|---:|
-| 0a9d57f6 (pre-rebase), old ggml (series through 0037 + 0044/0045) | 152.2 / 155.8 / 151.0 / 151.3 | 152.6 | 158.8 / 156.5 / 165.3 / 144.1 | 156.2 |
-| 0a9d57f6 (pre-rebase), new ggml | 151.8 / 146.0 / 149.1 / 149.8 | 149.2 | 156.2 / 148.4 / 141.8 / 141.1 | 146.9 |
-| rebased branch, new ggml | 151.6 / 143.9 / 147.0 / 149.2 | 147.9 | 155.2 / 147.7 / 140.7 / 140.6 | 146.0 |
+| pre-rebase, `build_ggml_mmvq` (hand-edited, see below) | 152.2 / 155.8 / 151.0 / 151.3 | 152.6 | 158.8 / 156.5 / 165.3 / 144.1 | 156.2 |
+| rebased, series through 0045 (no 2-warp change) | 151.6 / 143.9 / 147.0 / 149.2 | 147.9 | 155.2 / 147.7 / 140.7 / 140.6 | 146.0 |
+| rebased, series through **0046** | 152.2 / 155.4 / 150.8 / 150.8 | **152.3** | 158.4 / 156.1 / 165.2 / 143.8 | **155.9** |
 
-**The new ggml changes Qwen4's generated text.** Seed 777's MTP text is 649a3c50 with it and 6c9fa645 without it,
-and the same holds with the engine source unchanged. The new text accepts differently, so the old and new means are
-not a like-for-like speed comparison. Not yet bisected. The likely suspect is
-0041-ggml-cuda-inkling-dense-ncols2-async, which touches the two-column dense mat-vec the S=2 verify uses.
+The pre-rebase and 0046 rows produce identical text on all 8 runs (seed 777 MTP: 6c9fa645).
 
-The rebased engine is 0.6-0.8% below the pre-rebase engine on the same ggml and the same texts (lower on all
-8 runs). That is small but consistent, and not investigated.
+**Where the drop came from.** The ggml in `build_ggml_mmvq`, used for every Qwen4 number since 2026-12-09, had been
+hand-edited outside `patches/ggml`. The edit that matters gives 2-4 column quantized mat-vecs two warps instead of four
+(`calc_nwarps`, generic NVIDIA table). Those are the verify windows. A clean build from the patch series lost it. That
+cost 3% on MTP and 6% on DFlash2, and changed the text, because the cross-warp reduction order differs.
+
+It is now patch 0046. Master's 0038-0043 (Inkling) do not affect Qwen4: every shared-path change in them is gated on
+the Inkling mask descriptor or matches op patterns Qwen4 does not produce.
+
+The same build carried edits that are not ported, either because they had no effect or because they sit behind
+off-by-default switches:
+- `__launch_bounds__(..., 2)` on the MMVQ kernel: measured, no effect.
+- `ZEROMOE_MMVQ_WIDE` (wide MMVQ kernel).
+- `ZEROMOE_HC_BLOCKIDX` (HC block-index kernels).
+- `ZEROMOE_SCHED_TIMING` (scheduler split timing).
+
+**0046 changes other models too.** Every model's 2-4 column quantized mat-vecs on NVIDIA round differently than
+upstream; examples are the GLM NextN verify and the DSpark verify. Their frozen text baselines may shift, and their
+verify speed was not re-measured.
 
 Test 35 (Qwen4Exp shared-expert GGML runner vs CPU oracle, synthetic F32) fails at rel=0.001 > 1e-3. Master's own
 source fails it identically with this ggml, and it also fails with ggml-cuda fusion disabled, so this branch did not
