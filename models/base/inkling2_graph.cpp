@@ -1004,7 +1004,9 @@ static bool inkling2_prepare(StreamingEngine &engine, int tokens, int position, 
       throw std::runtime_error("prefill batch exceeds the sliding-window ring");
     if (!graph || graph->tap_layers != requested_taps(engine) || graph->S != tokens || graph->active_kv != active_kv ||
         graph->swa_cells != swa_cells || graph->swa_key_offset != swa_key_offset ||
-        (tokens > 1 && graph->pos_base != position)) {
+        // A prefill batch bakes its position into the graph (the derived mask and the attention slabs); a verify
+        // pass takes its positions, masks and indices from set_inputs, so it is reused at every position.
+        (tokens > 1 && !for_verify && graph->pos_base != position)) {
       graph.reset();
       if (other && ((!for_verify && tokens != 1) || !retain_prefill_for_decode(*other))) {
         LOG_INFO("[INKLING2-GRAPH] retiring cached S=%d before building S=%d\n",
