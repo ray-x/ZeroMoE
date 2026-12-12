@@ -537,10 +537,10 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
         // Leave what the scheduler's own allocation needs afterwards: its admission floor (alloc_floor_mib, 1 GiB by default)
         // plus the decode workspace (~0.12 GiB) and some slack.
         const long floor_mib = zeromoe::graphsettings::active_settings().tun.alloc_floor_mib.value;
-        // With graph-native MTP the draft head is built right after this graph: ~2.4 GB of weights plus its KV and workspace
-        // (MTP-GRAPH-BUILD: weights=2414401280 state=65011712), which must still fit.
+        // With graph-native MTP the draft head is built right after this graph (its weights, the head copy, KV and
+        // workspace; sized from the draft file by qwen4exp_mtp_draft_budget_bytes), which must still fit.
         const size_t mtp_reserve_raw =
-            engine.mtp_enabled ? qwen4exp_mtp_draft_budget_bytes : 0;
+            engine.mtp_enabled ? qwen4exp_mtp_draft_budget_bytes(engine, engine.max_t) : 0;
         const size_t mtp_reserve = mtp_reserve_raw > qwen4exp_decode_reserve_trim_bytes() ? mtp_reserve_raw - qwen4exp_decode_reserve_trim_bytes() : 0;
         const size_t keep_free = std::max<size_t>(
             kPhase2ArenaMargin, (floor_mib > 0 ? static_cast<size_t>(floor_mib) : 1024ull) * 1024ull * 1024ull + (512ull << 20)) +

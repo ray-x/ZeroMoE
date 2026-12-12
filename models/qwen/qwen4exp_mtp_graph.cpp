@@ -568,4 +568,25 @@ std::unique_ptr<zeromoe::graph::MtpGraphRuntime> create(
       }, error);
 }
 } // namespace qwen4exp_mtp
+
+size_t qwen4exp_mtp_draft_budget_bytes(const StreamingEngine &engine, int capacity) {
+  qwen4exp_mtp::Config c;
+  std::string error;
+  if (!qwen4exp_mtp::read_config(engine, capacity, c, error)) return 0;
+  // What create()/build() uploads: every tensor of the NextN block plus a copy of the trunk's output.weight.
+  const std::string prefix = "blk." + std::to_string(c.layer) + ".";
+  size_t weights = 0, tensors = 1;
+  for (const auto &entry : engine.mtp_model_file.tensors)
+    if (entry.first.starts_with(prefix)) { weights += entry.second.size_bytes; ++tensors; }
+  const auto *head = zeromoe::graph::resident(engine, "output.weight");
+  if (!head) return 0;
+  weights += head->meta.size_bytes;
+  const size_t padding = tensors * 512;  // ggml tensor alignment in the backend buffer
+  const size_t kv_rows = static_cast<size_t>(((int64_t{capacity} + 255) / 256) * 256) * c.Hkv;
+  const size_t state = 2 * kv_rows * static_cast<size_t>(c.hd) * sizeof(ggml_fp16_t);  // F16 keys + values
+  constexpr size_t kCushion = 64ull << 20;  // graph workspace, masks, allocation granularity
+  return weights + padding + state + kCushion;
+}
+#else
+size_t qwen4exp_mtp_draft_budget_bytes(const StreamingEngine &, int) { return 0; }
 #endif

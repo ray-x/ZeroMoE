@@ -72,7 +72,7 @@ bool decode_hot_budget(const StreamingEngine &engine, int kv_capacity,
   // leave that much free or the draft build fails after prefill.
   if (engine.mtp_enabled)
     out.reserve_bytes = sat_add(out.reserve_bytes,
-                                qwen4exp_mtp_draft_budget_bytes);
+                                qwen4exp_mtp_draft_budget_bytes(engine, engine.max_t));
   out.reserve_bytes = out.reserve_bytes > qwen4exp_decode_reserve_trim_bytes() ? out.reserve_bytes - qwen4exp_decode_reserve_trim_bytes() : 0;
 
   int active_device = -1;

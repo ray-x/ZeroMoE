@@ -42,21 +42,12 @@ bool qwen4exp_full_graph_device_expert_trailing();
 // graph. The Qwen35MoE memory planner uses the same predicate as its arena.
 size_t qwen35moe_full_graph_dense_weight_bytes(const StreamingEngine &engine);
 
-// Device budget for the graph-native MTP draft head (NextN weights + KV +
-// workspace). The decode planner and auto-K reserve it when MTP is enabled so
-// the trunk hot set cannot starve the draft build.
-//
-// Sized from the measured draft footprint, not a round number: the shared
-// Q4_K_M checkpoint loads 2,414,401,280 B of weights (2.25 GiB) plus 2 MiB of
-// state and ~1.2 MiB of workspace, i.e. 2.25 GiB. The old 3 GiB figure held
-// 0.75 GiB that never gets allocated, and the reserve is charged against the
-// decode hot set -- at 16K that was ~530 hot experts the trunk could not hold.
-// 2.5 GiB keeps a 0.25 GiB cushion for backend allocation granularity.
-inline constexpr size_t qwen4exp_mtp_draft_budget_bytes =
-    static_cast<size_t>(5) << 28;  // 1.25 GiB: the 2.5 GiB figure covered a 2.25 GiB
-                                   // Q4_K_M draft; this build's draft is Q8_0 at 980 MB
-                                   // weights + ~1 MiB state, so 1.25 GiB keeps the same
-                                   // proportional cushion and hands ~1.25 GiB to the hot set.
+// Device budget for the graph-native MTP draft head, computed from the draft that will be loaded: its NextN block
+// tensors, the copy of the trunk's output.weight, the F16 draft KV at `capacity` positions and a 64 MiB cushion. The
+// decode planner, auto-K and the draft loader (hard cap) all use it. It was a constant (1.25 GiB, sized for the
+// Qwen4-35B Q8_0 draft), which refused larger drafts such as Qwen3.8 Flash's Q4_K_M (2.25 GiB). 0 when the draft
+// metadata cannot be read (the loader then reports why). Defined in qwen4exp_mtp_graph.cpp.
+size_t qwen4exp_mtp_draft_budget_bytes(const StreamingEngine &engine, int capacity);
 
 // graph_decode_reserve_trim_mib: bytes taken off the decode reserves (planner, admission, arena margin). The draft's hard cap
 // (qwen4exp_mtp_draft_budget_bytes) is unchanged. 0 by default.
