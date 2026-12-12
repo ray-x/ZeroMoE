@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Refuses a commit that adds or modifies a file larger than 1 MiB (the staged copy is measured, not the one on disk).
+# Large data (traces, audits, dumps, model files) stays local: add it to .gitignore instead.
+# Enabled for every worktree with: git config core.hooksPath /home/ray/Projects/ZeroMoE/scripts/git-hooks
+# A deliberate exception: git commit --no-verify.
+set -euo pipefail
+
+limit=1048576
+bad=()
+while IFS= read -r -d '' path; do
+  size=$(git cat-file -s ":$path" 2>/dev/null) || continue
+  if (( size > limit )); then
+    bad+=("$(printf '%8d KiB  %s' $((size / 1024)) "$path")")
+  fi
+done < <(git diff --cached --name-only --diff-filter=AMCR -z)
+
+if (( ${#bad[@]} )); then
+  echo "pre-commit: staged files larger than $((limit / 1024)) KiB:" >&2
+  printf '  %s\n' "${bad[@]}" >&2
+  echo "Keep them local (git rm --cached <file>, add to .gitignore), or override deliberately with --no-verify." >&2
+  exit 1
+fi
