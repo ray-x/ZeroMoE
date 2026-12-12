@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -88,9 +89,18 @@ struct DSparkDraft::Impl {
   std::vector<float> context;    // [kContextRows][hidden]
   std::vector<int> context_pos;  // position held by each row
 
+  // Draft vocabulary: the head scores only these ids (sorted). Their rows of the target head, markov_w2 and its bias
+  // are gathered once; markov_w1 too, for steps after the first (whose previous token is a subset index).
+  std::vector<int32_t> subset;
+  ggml_context *subset_ctx = nullptr;
+  ggml_backend_buffer_t subset_buffer = nullptr;
+  ggml_tensor *head_sub = nullptr, *w1_sub = nullptr, *w2_sub = nullptr, *bias_sub = nullptr;
+
   ~Impl() {
     inject_graphs.clear();
     draft_graphs.clear();
+    if (subset_buffer) ggml_backend_buffer_free(subset_buffer);
+    if (subset_ctx) ggml_free(subset_ctx);
     if (cache_buffer) ggml_backend_buffer_free(cache_buffer);
     if (weight_buffer) ggml_backend_buffer_free(weight_buffer);
     if (cache_ctx) ggml_free(cache_ctx);
@@ -204,9 +214,11 @@ struct DSparkDraft::Impl {
 
     // slot 0 is the anchor itself; rows 1.. predict the drafted positions
     ggml_tensor *rows = ggml_view_2d(ctx, x, hidden, count, x->nb[1], x->nb[1]);
-    ggml_tensor *base = ggml_mul_mat(ctx, head, ggml_cont(ctx, rows));
-    ggml_tensor *w1 = at("markov_w1.weight"), *w2 = at("markov_w2.weight");
-    ggml_tensor *bias = ggml_reshape_2d(ctx, at("markov_w2.bias"), vocab, 1);
+    const bool sub = !subset.empty();
+    const int64_t n_cols = sub ? int64_t(subset.size()) : vocab;
+    ggml_tensor *base = ggml_mul_mat(ctx, sub ? head_sub : head, ggml_cont(ctx, rows));
+    ggml_tensor *w1 = at("markov_w1.weight"), *w2 = sub ? w2_sub : at("markov_w2.weight");
+    ggml_tensor *bias = ggml_reshape_2d(ctx, sub ? bias_sub : at("markov_w2.bias"), n_cols, 1);
     ggml_tensor *joint_w = at("joint_proj.weight");
     ggml_tensor *joint_b = ggml_reshape_2d(ctx, at("joint_proj.bias"), 3 * rank, 1);
     ggml_tensor *head_context = ggml_reshape_2d(ctx, g->context, hidden, 1);
@@ -215,7 +227,8 @@ struct DSparkDraft::Impl {
     g->tokens.clear();
     g->confidence.clear();
     for (int i = 0; i < count; ++i) {
-      ggml_tensor *w1_prev = ggml_get_rows(ctx, w1, prev);  // F32 rows of the BF16 table
+      // F32 rows of the BF16 table; after the first step `prev` indexes the draft vocabulary
+      ggml_tensor *w1_prev = ggml_get_rows(ctx, sub && i > 0 ? w1_sub : w1, prev);
       ggml_tensor *hidden_i = ggml_view_2d(ctx, x, hidden, 1, x->nb[1], size_t(i + 1) * x->nb[1]);
       ggml_tensor *joint = ggml_concat(ctx, ggml_concat(ctx, state, w1_prev, 0), ggml_cont(ctx, hidden_i), 0);
       joint = ggml_concat(ctx, joint, head_context, 0);
@@ -228,7 +241,7 @@ struct DSparkDraft::Impl {
       state = ggml_add(ctx, cand, ggml_mul(ctx, gate, ggml_sub(ctx, state, cand)));
       ggml_tensor *markov = ggml_tanh(ctx, chunk(2));
       ggml_tensor *col = ggml_add(ctx, ggml_mul_mat(ctx, w2, markov), bias);
-      ggml_tensor *base_i = ggml_view_2d(ctx, base, vocab, 1, base->nb[1], size_t(i) * base->nb[1]);
+      ggml_tensor *base_i = ggml_view_2d(ctx, base, n_cols, 1, base->nb[1], size_t(i) * base->nb[1]);
       col = ggml_add(ctx, col, base_i);
       if (softcap > 0.0f)
         col = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, col, 1.0f / softcap)), softcap);
@@ -237,7 +250,7 @@ struct DSparkDraft::Impl {
       ggml_build_forward_expand(g->graph, prev);
       g->tokens.push_back(prev);
       // how sure the head is of that token: its softmax probability
-      ggml_tensor *conf = ggml_get_rows(ctx, ggml_reshape_2d(ctx, ggml_soft_max(ctx, col), 1, vocab), prev);
+      ggml_tensor *conf = ggml_get_rows(ctx, ggml_reshape_2d(ctx, ggml_soft_max(ctx, col), 1, n_cols), prev);
       ggml_set_output(conf);
       ggml_build_forward_expand(g->graph, conf);
       g->confidence.push_back(conf);
@@ -247,16 +260,44 @@ struct DSparkDraft::Impl {
   }
 };
 
-size_t DSparkDraft::device_bytes(const GGUFFile &file, int capacity) {
+size_t DSparkDraft::device_bytes(const GGUFFile &file, int capacity, size_t head_bytes, size_t draft_vocab) {
   size_t bytes = 0;
   for (const auto &[name, meta] : file.tensors) bytes += size_t(meta.size_bytes) + 512;
+  if (draft_vocab > 0) {  // gathered rows: the target head, markov_w1/w2 and the bias
+    const auto w2 = file.tensors.find("markov_w2.weight");
+    const double vocab = w2 != file.tensors.end() && w2->second.shape.size() > 1 ? double(w2->second.shape[1]) : 1.0;
+    double tables = 0;
+    for (const char *name : {"markov_w1.weight", "markov_w2.weight", "markov_w2.bias"})
+      if (const auto it = file.tensors.find(name); it != file.tensors.end()) tables += double(it->second.size_bytes);
+    bytes += size_t((double(head_bytes) + tables) * double(draft_vocab) / std::max(vocab, 1.0)) + 4096;
+  }
   const double blocks = number(file, "dflash.block_count");
   const double kv = number(file, "dflash.attention.head_count_kv") * number(file, "dflash.attention.key_length");
   bytes += size_t(blocks * kv) * size_t(padded(capacity + kPad)) * 2 * sizeof(ggml_fp16_t);
   return bytes + (256ull << 20);  // draft and inject graph workspaces
 }
 
-DSparkDraft::DSparkDraft(GGUFFile &file, ggml_backend_t backend, ggml_tensor *head, int hidden, int capacity)
+namespace {
+// Rows `ids` (along ne[1]; a 1-D tensor counts as one value per row) of a device tensor, as a new tensor of the same
+// type in `ctx`; returns the tensor and its gathered bytes.
+ggml_tensor *subset_tensor(ggml_context *ctx, ggml_tensor *src, const std::vector<int32_t> &ids,
+                           std::vector<uint8_t> &bytes) {
+  const bool flat = ggml_n_dims(src) == 1;
+  const size_t row = flat ? ggml_element_size(src) : src->nb[1];
+  if (!flat && (ggml_n_dims(src) != 2 || !ggml_is_contiguous(src)))
+    throw std::runtime_error("draft vocabulary: unsupported tensor layout");
+  std::vector<uint8_t> all(ggml_nbytes(src));
+  ggml_backend_tensor_get(src, all.data(), 0, all.size());
+  bytes.resize(row * ids.size());
+  for (size_t i = 0; i < ids.size(); ++i)
+    std::memcpy(bytes.data() + i * row, all.data() + size_t(ids[i]) * row, row);
+  return flat ? ggml_new_tensor_1d(ctx, src->type, int64_t(ids.size()))
+              : ggml_new_tensor_2d(ctx, src->type, src->ne[0], int64_t(ids.size()));
+}
+}  // namespace
+
+DSparkDraft::DSparkDraft(GGUFFile &file, ggml_backend_t backend, ggml_tensor *head, int hidden, int capacity,
+                         const std::vector<int32_t> &draft_vocab)
     : impl_(std::make_unique<Impl>()) {
   Impl &m = *impl_;
   const auto arch = file.kv_string.find("general.architecture");
@@ -337,6 +378,29 @@ DSparkDraft::DSparkDraft(GGUFFile &file, ggml_backend_t backend, ggml_tensor *he
       m.at("joint_proj.weight")->ne[0] != 2 * m.rank + 2 * m.hidden ||
       m.at("mask_embd.weight")->ne[1] < m.block - 1)
     throw std::runtime_error("draft tensor shapes do not match the target");
+
+  if (!draft_vocab.empty()) {
+    m.subset = draft_vocab;
+    std::sort(m.subset.begin(), m.subset.end());
+    m.subset.erase(std::unique(m.subset.begin(), m.subset.end()), m.subset.end());
+    if (m.subset.front() < 0 || m.subset.back() >= m.vocab || m.subset.size() < size_t(m.block))
+      throw std::runtime_error("draft vocabulary ids outside the draft's vocabulary");
+    ggml_init_params sub_params{8 * ggml_tensor_overhead(), nullptr, true};
+    m.subset_ctx = ggml_init(sub_params);
+    if (!m.subset_ctx) throw std::runtime_error("draft vocabulary context allocation failed");
+    std::vector<uint8_t> b_head, b_w1, b_w2, b_bias;
+    m.head_sub = subset_tensor(m.subset_ctx, head, m.subset, b_head);
+    m.w1_sub = subset_tensor(m.subset_ctx, m.at("markov_w1.weight"), m.subset, b_w1);
+    m.w2_sub = subset_tensor(m.subset_ctx, m.at("markov_w2.weight"), m.subset, b_w2);
+    m.bias_sub = subset_tensor(m.subset_ctx, m.at("markov_w2.bias"), m.subset, b_bias);
+    m.subset_buffer = ggml_backend_alloc_ctx_tensors(m.subset_ctx, backend);
+    if (!m.subset_buffer) throw std::runtime_error("draft vocabulary allocation failed");
+    ggml_backend_buffer_set_usage(m.subset_buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_tensor_set(m.head_sub, b_head.data(), 0, b_head.size());
+    ggml_backend_tensor_set(m.w1_sub, b_w1.data(), 0, b_w1.size());
+    ggml_backend_tensor_set(m.w2_sub, b_w2.data(), 0, b_w2.size());
+    ggml_backend_tensor_set(m.bias_sub, b_bias.data(), 0, b_bias.size());
+  }
 
   ggml_init_params cache_params{size_t(2 * n_layer + 1) * ggml_tensor_overhead(), nullptr, true};
   m.cache_ctx = ggml_init(cache_params);
@@ -427,6 +491,10 @@ DSparkDraft::Draft DSparkDraft::draft(const float *embedding, int anchor_token, 
     float p = 0;
     ggml_backend_tensor_get(g.tokens[i], &id, 0, sizeof(id));
     ggml_backend_tensor_get(g.confidence[i], &p, 0, sizeof(p));
+    if (!m.subset.empty()) {
+      if (id < 0 || size_t(id) >= m.subset.size()) throw std::runtime_error("draft returned an id outside its vocabulary");
+      id = m.subset[size_t(id)];
+    }
     out.tokens.push_back(id);
     out.confidence.push_back(p);
   }

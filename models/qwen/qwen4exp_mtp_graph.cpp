@@ -1,3 +1,4 @@
+#include "draft_vocab.hpp"
 #include <string>
 #include "qwen4exp_mtp_graph.hpp"
 #include <cstdint>
@@ -191,23 +192,9 @@ std::shared_ptr<MtpGraphState> build(
   // draft head then scores only these rows: the full-vocabulary head is a third of a draft step. The target still verifies
   // every drafted token, so the output cannot change; only the draft's acceptance can.
   if (const char *vocab_path = zeromoe::graphsettings::active_settings().tun.mtp_draft_vocab.value.c_str(); vocab_path[0]) {
-    std::ifstream in(vocab_path, std::ios::binary | std::ios::ate);
-    const std::streamsize bytes = in.good() ? static_cast<std::streamsize>(in.tellg()) : -1;
-    if (bytes <= 0 || bytes % 4 != 0) {
-      error = std::string("unreadable draft vocabulary file: ") + vocab_path;
+    if (std::string err = zeromoe::spec::read_draft_vocab(vocab_path, c.vocab, g->logit_token_ids); !err.empty()) {
+      error = err;
       return nullptr;
-    }
-    std::vector<uint32_t> raw(static_cast<size_t>(bytes) / 4);
-    in.seekg(0);
-    in.read(reinterpret_cast<char *>(raw.data()), bytes);
-    std::vector<bool> seen(static_cast<size_t>(c.vocab), false);
-    for (size_t i = 0; i < raw.size(); ++i) {
-      if (raw[i] >= static_cast<uint32_t>(c.vocab) || seen[raw[i]]) {
-        error = "draft vocabulary ids must be unique and below the vocabulary size";
-        return nullptr;
-      }
-      seen[raw[i]] = true;
-      g->logit_token_ids.push_back(static_cast<int32_t>(raw[i]));
     }
     LOG_INFO("[MTP-GRAPH] draft head scores %zu of %d tokens (%s)\n", g->logit_token_ids.size(), c.vocab, vocab_path);
   }

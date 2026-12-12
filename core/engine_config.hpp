@@ -98,6 +98,9 @@ struct EngineConfig {
   // validated at load (docs/design/dspark-support.md); the target taps its hidden states.
   // For inkling2_loop (Inkling 2 Mini) it is a dflash GGUF and greedy requests decode speculatively.
   std::string dspark_model_path;
+  // Inkling 2 DSpark: token ids the draft head scores (whitespace-separated text, '#' comments; or a little-endian u32
+  // .bin list). Lossless: the target verifies every token, only acceptance can change. Empty: the whole vocabulary.
+  std::string dspark_draft_vocab;
   // DSpark speculative decoding on the two-host DeepSeek-V4.1 cluster (docs/models/deepseek41-flash.md). Worker config:
   // dspark_draft = a draft GGUF run on the worker (it decides acceptance and returns the next drafts), or
   // dspark_send_taps = true when the master drafts (the worker returns the committed rows' taps). Master config:
@@ -2525,6 +2528,7 @@ inline bool EngineConfig::load(const std::string &path) {
   deepseek_miss_upload_device = (int)doc.root.get_int("deepseek_miss_upload_device", -1);
   free_dense_host_copies = doc.root.get_bool("free_dense_host_copies", false);
   dspark_model_path = doc.root.get_str("dspark_model_path");
+  dspark_draft_vocab = doc.root.get_str("dspark_draft_vocab");
   dspark_dump_path = doc.root.get_str("dspark_dump_path");
   dspark_draft = doc.root.get_str("dspark_draft");
   dspark_master_draft = doc.root.get_str("dspark_master_draft");
@@ -3405,6 +3409,8 @@ inline void EngineConfig::print() const {
     LOG_STREAM_INFO() << "[CONFIG] Inkling expert placement: " << inkling_expert_placement << "\n";
   if (!dspark_model_path.empty())
     LOG_STREAM_INFO() << "[CONFIG] DSpark draft: " << dspark_model_path << "\n";
+  if (!dspark_draft_vocab.empty())
+    LOG_STREAM_INFO() << "[CONFIG] DSpark draft vocabulary: " << dspark_draft_vocab << "\n";
   if (!dspark_draft.empty() || !dspark_master_draft.empty() || dspark_send_taps || dspark_threshold >= 0.0 || dspark_pipe)
     LOG_STREAM_INFO() << "[CONFIG] DSpark speculation: worker draft=" << (dspark_draft.empty() ? "-" : dspark_draft)
                       << " master draft=" << (dspark_master_draft.empty() ? "-" : dspark_master_draft)
@@ -3900,6 +3906,7 @@ inline void EngineConfig::write_sample(const std::string &path) {
 model_path = "/path/to/model.gguf"
 # engram_model_path = "/path/to/DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf" # DSV4.1 table sidecar
 # dspark_model_path = "/path/to/dspark-DeepSeek-V4.1-Flash-1017-BF16.gguf" # DSpark draft (config check + feature taps)
+# dspark_draft_vocab = "/path/to/draft-vocab.txt" # Inkling 2 DSpark: ids the draft head scores (lossless)
 # DSpark speculation, two-host DeepSeek-V4.1 (see docs/models/deepseek41-flash.md): worker side
 # dspark_draft = "/path/to/draft.gguf"  # draft run on the worker; or dspark_send_taps = true when the master drafts
 # master side: dspark_master_draft = "/path/to/draft.gguf", dspark_threshold = 0.5 (>= 0 turns it on), dspark_pipe = true

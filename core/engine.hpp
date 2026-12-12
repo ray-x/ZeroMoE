@@ -356,6 +356,8 @@ public:
     GGUFFile engram_model_file;
     // DSpark draft (config_.dspark_model_path): header + validated config only.
     GGUFFile dspark_model_file;
+    // Inkling DSpark draft vocabulary (config dspark_draft_vocab): ids the draft head scores; empty = all.
+    std::vector<int32_t> dspark_draft_vocab;
     zeromoe::dspark::Config dspark_config;
     // The one speculative-drafter tap mechanism (models/spec/taps.hpp). spec_tap_request is set when a drafter's metadata is
     // loaded (DSpark: dspark_config.target_layers and its window); a model graph that supports taps appends the HC-mean of the

@@ -1,6 +1,7 @@
 // EngineRunner phases: load_model.
 // Split from the former run_engine() in src/main.cpp; bodies are unchanged except where
 // a former local became an EngineRunner member of the same name.
+#include "draft_vocab.hpp"
 #include "glm_graph_dflash2.hpp"
 #include "engine_runner.hpp"
 #include "qwen/dflash2_config.hpp"
@@ -72,6 +73,17 @@ std::expected<void, std::string> EngineRunner::load_model() {
     // Inkling 2 Mini: the graph loads the draft itself and speculates (greedy requests).
     if (!engine.dspark_model_file.load_header(config.dspark_model_path))
       return std::unexpected("Failed to parse the DSpark draft GGUF (dspark_model_path)");
+    if (!config.dspark_draft_vocab.empty()) {
+      // The architecture config is not read yet; the head's rows are the vocabulary.
+      const auto head = engine.model_file.tensors.find("output.weight");
+      const int vocab = head != engine.model_file.tensors.end() && head->second.shape.size() > 1
+                            ? int(head->second.shape[1]) : 0;
+      if (std::string err = zeromoe::spec::read_draft_vocab(config.dspark_draft_vocab, vocab,
+              engine.dspark_draft_vocab); !err.empty())
+        return std::unexpected(err);
+      LOG_INFO("[INKLING2-DSPARK] draft head scores %zu of %d tokens (%s)\n", engine.dspark_draft_vocab.size(),
+               vocab, config.dspark_draft_vocab.c_str());
+    }
   } else if (!config.dspark_model_path.empty()) {
     if (detect_model_family(engine.model_file) != ModelFamily::DeepSeek_V41) {
       return std::unexpected(

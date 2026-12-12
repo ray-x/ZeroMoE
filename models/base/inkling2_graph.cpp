@@ -349,7 +349,7 @@ bool create_model(StreamingEngine &engine) {
            state->weights.size(), state->layout.physical_by_slot.size(), state->capacity);
   if (!engine.dspark_model_file.tensors.empty()) {
     state->dspark = std::make_unique<inkling2::DSparkDraft>(engine.dspark_model_file, state->cuda,
-        weight(*state, "output.weight"), int(c.hidden), state->capacity);
+        weight(*state, "output.weight"), int(c.hidden), state->capacity, engine.dspark_draft_vocab);
     const int visits = int(state->layout.physical_by_slot.size());
     for (int layer : state->dspark->tap_layers())
       if (layer < 0 || layer > visits) throw std::runtime_error("draft target layer outside the model's visits");
@@ -898,7 +898,11 @@ GraphMemoryPlan inkling2_plan_decode_memory(const StreamingEngine &engine) {
   if (!engine.dspark_model_file.tensors.empty()) {
     try {
       plan.required_device_bytes = add(plan.required_device_bytes,
-          add(inkling2::DSparkDraft::device_bytes(engine.dspark_model_file, capacity), mul(layout.conv_bytes, 8)));
+          add(inkling2::DSparkDraft::device_bytes(engine.dspark_model_file, capacity,
+                  engine.model_file.tensors.count("output.weight")
+                      ? size_t(engine.model_file.tensors.at("output.weight").size_bytes) : 0,
+                  engine.dspark_draft_vocab.size()),
+              mul(layout.conv_bytes, 8)));
     } catch (const std::exception &error) {
       plan.fit = GraphMemoryFit::Unsupported;
       plan.reason = error.what();

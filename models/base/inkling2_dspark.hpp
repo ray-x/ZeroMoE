@@ -11,6 +11,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -26,13 +27,16 @@ class DSparkDraft {
  public:
   // Loads every draft tensor onto `backend`. `head` is the target's uploaded output.weight. `capacity` is the number
   // of target positions. Throws std::runtime_error on an unsupported or malformed draft.
-  DSparkDraft(GGUFFile &file, ggml_backend_t backend, ggml_tensor *head, int hidden, int capacity);
+  // `draft_vocab` (optional): the token ids the draft head scores; the target still verifies every token, so output is
+  // unchanged and only acceptance can move.
+  DSparkDraft(GGUFFile &file, ggml_backend_t backend, ggml_tensor *head, int hidden, int capacity,
+              const std::vector<int32_t> &draft_vocab = {});
   ~DSparkDraft();
   DSparkDraft(const DSparkDraft &) = delete;
   DSparkDraft &operator=(const DSparkDraft &) = delete;
 
   // Device bytes of the draft's weights and K/V rows (memory planning).
-  static size_t device_bytes(const GGUFFile &file, int capacity);
+  static size_t device_bytes(const GGUFFile &file, int capacity, size_t head_bytes = 0, size_t draft_vocab = 0);
 
   int block_size() const;                      // anchor + drafted positions
   const std::vector<int> &tap_layers() const;  // target layer visits, in tap order
