@@ -455,8 +455,11 @@ bool qwen4exp_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
   engine.qwen4exp_decode_window = window;
   // spec_mtp_gate: narrower window graphs (2 and 3 rows) beside the primary,
   // sharing its device state, for rounds that stop drafting early.
+  // spec_adaptive: the same narrower graphs, chosen per round by the window policy (greedy and sampled); it replaces
+  // the gate.
+  const bool adaptive = use_window && engine.spec_adaptive && window > 2;
   std::vector<int> mtp_widths;
-  if (use_window && engine.mtp_gate > 0.0 && !greedy)
+  if (use_window && ((engine.mtp_gate > 0.0 && !greedy) || adaptive))
     for (int w : {2, 3})
       if (w < window) mtp_widths.push_back(w);
   if (!mtp_widths.empty()) mtp_widths.push_back(window);
@@ -544,7 +547,19 @@ bool qwen4exp_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
   prompt.last_logits = last_logits;
 
   SpecConfig config{V, W, max_draft, max_new_tokens, eos_id, max_position};
-  config.draft_gate = mtp_widths.empty() ? 0.0f : float(engine.mtp_gate);
+  config.draft_gate = mtp_widths.empty() || adaptive ? 0.0f : float(engine.mtp_gate);
+  // Kept across requests: verify cost per width and acceptance by confidence carry over. No plain option: the pool
+  // has no one-row graph, so every round verifies at least the pending token and one draft.
+  static std::unique_ptr<zeromoe::spec::WindowPolicy> kept_policy;
+  static std::vector<int> kept_widths;
+  if (adaptive && !mtp_widths.empty()) {
+    if (!kept_policy || kept_widths != mtp_widths) {
+      kept_policy = std::make_unique<zeromoe::spec::WindowPolicy>(
+          zeromoe::spec::WindowPolicy::Options{window, mtp_widths, /*plain=*/false, 0.0});
+      kept_widths = mtp_widths;
+    }
+    config.policy = kept_policy.get();
+  }
   config.draft_prompt_window = static_cast<int>(std::max(0L, zeromoe::graphsettings::active_settings().tun.mtp_prompt_window.value));
   if (!spec_load_follow(engine.spec_follow_tokens, max_new_tokens, config.follow, error)) return false;
   if (!config.follow.empty())

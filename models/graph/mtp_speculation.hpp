@@ -283,6 +283,24 @@ inline float softmax_prob(std::span<const float> logits, int token) {
   return sum > 0.0f ? std::exp(logits[size_t(token)] - m) / sum : 0.0f;
 }
 
+// Same over the draft's device top-k support only (ids into `logits`): cheap on a 248K vocabulary. It ignores the tail
+// mass, so it reads high; the window policy calibrates confidence buckets against measured acceptance anyway.
+inline float softmax_prob_support(std::span<const float> logits, int token, const std::vector<int> *support) {
+  if (!support || support->empty()) return softmax_prob(logits, token);
+  float m = -std::numeric_limits<float>::infinity();
+  for (int id : *support)
+    if (id >= 0 && size_t(id) < logits.size()) m = std::max(m, logits[size_t(id)]);
+  if (!std::isfinite(m) || token < 0 || size_t(token) >= logits.size()) return 0.0f;
+  float sum = 0.0f;
+  bool in = false;
+  for (int id : *support)
+    if (id >= 0 && size_t(id) < logits.size()) {
+      sum += std::exp(logits[size_t(id)] - m);
+      in = in || id == token;
+    }
+  return in && sum > 0.0f ? std::exp(logits[size_t(token)] - m) / sum : 0.0f;
+}
+
 inline int sample_probs(const std::vector<float> &probs, std::mt19937 &rng) {
   double total = 0.0;
   for (float p : probs) total += p;
@@ -616,7 +634,7 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
       if (q_probs && size_t(d) < q_probs->size()) draft_conf *= (*q_probs)[size_t(d)];
       if (policy)
         conf.push_back(q_probs ? (size_t(d) < q_probs->size() ? (*q_probs)[size_t(d)] : 0.0f)
-                               : detail::softmax_prob(scratch_l, d));
+                               : detail::softmax_prob_support(scratch_l, d, draft.last_support(0)));
     }
     if (int(drafts.size()) < k) k = int(drafts.size());
     if (policy && drafting) {
@@ -926,7 +944,7 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
       }
       prefetched = d;
       if (policy)
-        prefetched_conf = greedy_mode ? detail::softmax_prob(row_logits, d)
+        prefetched_conf = greedy_mode ? detail::softmax_prob_support(row_logits, d, draft.last_support(rows - 1))
                                       : (size_t(d) < prefetched_q.size() ? prefetched_q[size_t(d)] : 0.0f);
       prefetched_h.assign(batch_hidden.begin() + size_t(rows - 1) * W,
                           batch_hidden.end());

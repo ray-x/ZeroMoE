@@ -539,7 +539,7 @@ struct EngineConfig {
   // on identical text; spec_follow_dump writes the emitted ids of a run in that format.
   std::string spec_follow_tokens;
   std::string spec_follow_dump;
-  // spec_adaptive (GLM5NEXT MTP): a window policy decides per round how many drafts to verify and stops drafting while
+  // spec_adaptive (GLM5NEXT and Qwen4Exp MTP): a window policy decides per round how many drafts to verify and stops drafting while
   // plain decoding is faster, probing now and then (models/spec/window_policy.hpp). false always drafts
   // spec_draft_n_max and verifies the full window.
   bool spec_adaptive = true;
