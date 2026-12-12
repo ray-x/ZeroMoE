@@ -81,7 +81,7 @@ STAMP="$(date +%Y%m%d_%H%M%S)_$$"
 # floor is directly comparable to docs/GLM5.3-Flash-baseline.md.
 declare -A MIN MAX METRIC BASELINE TOL
 MIN[ling31]=9.0 ; MAX[ling31]=11.5        # request output; 10.23 measured; doc 10.15
-# dsv41 re-baselined 2026-10-22 after 0c0b422 (async demand H2D), on the
+# dsv41 re-baselined 2026-10-22 after 54e011d (async demand H2D), on the
 # canonical +10 GB mirror config: 64-token DNS gate prompt, 1 async + 1 sync
 # run = 4.04 / 3.96 tok/s; 150-token prompt 061, 3 interleaved pairs =
 # 4.31 / 4.24. Floor is ~13% below the slower 64-token measurement; the old

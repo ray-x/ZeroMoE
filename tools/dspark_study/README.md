@@ -15,4 +15,4 @@ measured runtime throughput.
 
 One-off hypothesis probes and the invalid prefill-proxy marginal-cost simulator
 were excluded during integration. Their original sources remain in commit
-`6f5d94e` for historical inspection.
+`19b6988` for historical inspection.

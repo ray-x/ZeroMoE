@@ -26,7 +26,7 @@ Current repo is `/home/ray/Projects/ZeroMoE`, branch `master`, HEAD `3087214e8bb
 
 A 97-token dual-GPU guarded smoke used an 85 GB host budget, 15 GiB pinned-memory limit, and 26 GiB MemAvailable emergency floor. It completed all 40 full-graph prefill layers and generated eight tokens with no NaN/Inf reports. Minimum MemAvailable was 71.34 GiB; no emergency stop. Artifact directory:
 
-`build_mtp_results/2026-11-03-3087214-3087214-deepseek41-engram-same-layer-clean-smoke/`
+`build_mtp_results/2026-11-03-e216712-e216712-deepseek41-engram-same-layer-clean-smoke/`
 
 Measured smoke rates were 0.74 tok/s prefill and 0.71 tok/s decode (0.63 tok/s decode wall), far below the active targets of 100 tok/s prefill and 10 tok/s decode. The process still exits -6 during CUDA `cudaFree` cleanup. `check_full_graph_moe_run.py --full-fit` fails because the adapter reports `memory_plan=Unknown`. The smoke is not onboarding acceptance.
 
@@ -36,7 +36,7 @@ The cached graph created zero-weight route entries for experts owned by the othe
 
 The fix only chooses dummy slots from the same layer and reuses a same-layer slot when fewer than top-k distinct slots exist. A guarded run with the negative-ID experiment disabled completed prefill and decode without NaNs. The code change is present in the current worktree but has not been committed.
 
-The NaN also reproduced on detached pre-settings-migration commit `40c4b65` using its original `ZEROMOE_DEEPSEEK_V41_*` variables. That earlier test backported only the sidecar loader/PLE/fused Engram support and reduced the 5060 Ti MoE cache from 10 to 8.5 GB to preserve its 2 GiB VRAM floor. This rules out the typed environment-setting migration as the cause. Historical artifact: `build_mtp_results/2026-11-03-40c4b65-deepseek41-engram-legacy-env-layer7-cache85/`.
+The NaN also reproduced on detached pre-settings-migration commit `40c4b65` using its original `ZEROMOE_DEEPSEEK_V41_*` variables. That earlier test backported only the sidecar loader/PLE/fused Engram support and reduced the 5060 Ti MoE cache from 10 to 8.5 GB to preserve its 2 GiB VRAM floor. This rules out the typed environment-setting migration as the cause. Historical artifact: `build_mtp_results/2026-11-03-b8b47a4-deepseek41-engram-legacy-env-layer7-cache85/`.
 
 ## Remaining gates
 
@@ -52,11 +52,11 @@ The pre-fix ~4–5 tok/s decode and 11–28 tok/s prefill measurements had NaNs 
 
 
 ## Cache capacity and throughput drop
-The full MoE weight set is 15,360 expert slots / 157.13 GB according to `gguf_tool plan` (Engram tables excluded). The smoke config used an 85 GB host cap, a 6,000-slot RAM-cache cap, and 21 GB total MoE VRAM cache; full residency cannot fit even before dense/graph overhead. `ram_preload_all_experts` was not enabled. The cache loads routed experts on demand: the corrected 97-token prompt loaded 4,271 unique expert blocks / 36.87 GB from SSD, with zero RAM-cache hits and zero prefetch-worker wins during prefill. `SLOW-PREAD` warnings count only reads above 200 ms: there were 161, and the immediate repeat still had 142. The earlier NaN run routed to only six experts per late layer, reading 8.61 GB total and appearing faster. Correct routing accounts for the increase in reads; SSD projection reads are now the throughput bottleneck. Full plan output: `build_mtp_results/2026-11-03-3087214-3087214-deepseek41-engram-same-layer-clean-smoke/model-capacity-plan.txt`.
+The full MoE weight set is 15,360 expert slots / 157.13 GB according to `gguf_tool plan` (Engram tables excluded). The smoke config used an 85 GB host cap, a 6,000-slot RAM-cache cap, and 21 GB total MoE VRAM cache; full residency cannot fit even before dense/graph overhead. `ram_preload_all_experts` was not enabled. The cache loads routed experts on demand: the corrected 97-token prompt loaded 4,271 unique expert blocks / 36.87 GB from SSD, with zero RAM-cache hits and zero prefetch-worker wins during prefill. `SLOW-PREAD` warnings count only reads above 200 ms: there were 161, and the immediate repeat still had 142. The earlier NaN run routed to only six experts per late layer, reading 8.61 GB total and appearing faster. Correct routing accounts for the increase in reads; SSD projection reads are now the throughput bottleneck. Full plan output: `build_mtp_results/2026-11-03-e216712-e216712-deepseek41-engram-same-layer-clean-smoke/model-capacity-plan.txt`.
 
 
 ## Why there were SSD reads
-Full MoE residency without Engram is 157.13 GB across 15,360 experts. The smoke profile allows 85 GB host memory, caps DDR at 6,000 expert slots, and configures 21 GB MoE cache in VRAM; it does not set `ram_preload_all_experts`. Therefore the model is cache-on-demand: the 97-token prompt caused 4,271 experts / 36.87 GB to be read from SSD, with 0 DDR hits and 0 prefetch-worker wins. `SLOW-PREAD` is a warning for an individual projection read over 200 ms (161 occurrences), not the total read count. The prior faster run had NaN routing and only 1,080 expert blocks / 8.61 GB; its rate is invalid. A same-config warm repeat and async-H2D test both stayed around 0.74 tok/s prefill, with ~0.03 GB/s real SSD read bandwidth. Async upload moved 42.11 GB H2D but did not help because expert data fetches from SSD remain the bottleneck. Full capacity output: `build_mtp_results/2026-11-03-3087214-3087214-deepseek41-engram-same-layer-clean-smoke/model-capacity-plan.txt`.
+Full MoE residency without Engram is 157.13 GB across 15,360 experts. The smoke profile allows 85 GB host memory, caps DDR at 6,000 expert slots, and configures 21 GB MoE cache in VRAM; it does not set `ram_preload_all_experts`. Therefore the model is cache-on-demand: the 97-token prompt caused 4,271 experts / 36.87 GB to be read from SSD, with 0 DDR hits and 0 prefetch-worker wins. `SLOW-PREAD` is a warning for an individual projection read over 200 ms (161 occurrences), not the total read count. The prior faster run had NaN routing and only 1,080 expert blocks / 8.61 GB; its rate is invalid. A same-config warm repeat and async-H2D test both stayed around 0.74 tok/s prefill, with ~0.03 GB/s real SSD read bandwidth. Async upload moved 42.11 GB H2D but did not help because expert data fetches from SSD remain the bottleneck. Full capacity output: `build_mtp_results/2026-11-03-e216712-e216712-deepseek41-engram-same-layer-clean-smoke/model-capacity-plan.txt`.
 
 
 ## Host DDR limit for the requested 110 GiB cache
@@ -71,7 +71,7 @@ The DeepSeek starter and dual-GPU profile now stop new host allocations at 10 Gi
 
 ## DeepSeek V4.1 usage-ranked preload smoke (2026-11-03)
 
-**Locally measured on the dirty `master` checkout** (`3087214e8bb789edbe78e8b4df1fa942ca4f0418`), binary SHA `ebadd4a5a314aa330077e4083359e9ea2f483718f279854f67ef23c5b66a5c54`, GGML base `8baabd53b77d1c48c6ef8d3b620436292f3f6231`, CUDA 13.3, driver 610.57.04, native targets sm86/sm120. Persistent artifacts: `build_mtp_results/2026-11-03-3087214-deepseek41-engram-usage-preload-test-retry4/`. This was a guarded smoke (97 prompt tokens, 8 generated, context 4096, temperature 0), not the final performance workload.
+**Locally measured on the dirty `master` checkout** (`3087214e8bb789edbe78e8b4df1fa942ca4f0418`), binary SHA `ebadd4a5a314aa330077e4083359e9ea2f483718f279854f67ef23c5b66a5c54`, GGML base `8baabd53b77d1c48c6ef8d3b620436292f3f6231`, CUDA 13.3, driver 610.57.04, native targets sm86/sm120. Persistent artifacts: `build_mtp_results/2026-11-03-e216712-deepseek41-engram-usage-preload-test-retry4/`. This was a guarded smoke (97 prompt tokens, 8 generated, context 4096, temperature 0), not the final performance workload.
 
 The full graph built and completed all 40 prefill layers and seven graph decode runs; the run gate reports zero one-token layered forwards and zero legacy per-expert dispatches. However, the memory plan remains `Unknown`, so `tools/check_full_graph_moe_run.py --full-fit` fails. `bench.json` reports prefill 5.73 tok/s, decode 1.06 tok/s, and decode wall 0.89 tok/s; the engine’s steady graph decode counter reports 0.78 tok/s. End-to-end active request rate was 0.30 tok/s. These are far below the user's 100 tok/s prefill / 10 tok/s decode targets. The 8-token run is too short to accept as a performance result.
 
@@ -82,7 +82,7 @@ The run completed its request with no NaN/Inf log report and no emergency stop (
 
 ## DeepSeek DDR-capacity A/B: 6,000 vs 8,000 slots (2026-11-03)
 
-Locally measured, same 97-token prompt (same SHA), 8 generated tokens, context 4096, temperature 0, same binary (`ebadd4a5...`), same DDR usage files, host cap 85 GB, pin cap 15 GiB, emergency floor 10 GiB, and 11/10 GB VRAM caches. The only runtime setting changed was `ram_cache_total_experts` from 6,000 to 8,000. Artifacts: `build_mtp_results/2026-11-03-3087214-deepseek41-engram-usage-preload-test-retry4/` and `...-retry5-8k-ddr/`.
+Locally measured, same 97-token prompt (same SHA), 8 generated tokens, context 4096, temperature 0, same binary (`ebadd4a5...`), same DDR usage files, host cap 85 GB, pin cap 15 GiB, emergency floor 10 GiB, and 11/10 GB VRAM caches. The only runtime setting changed was `ram_cache_total_experts` from 6,000 to 8,000. Artifacts: `build_mtp_results/2026-11-03-e216712-deepseek41-engram-usage-preload-test-retry4/` and `...-retry5-8k-ddr/`.
 
 | DDR slots | Prefill | Bench decode | Graph steady decode | Decode wall | SSD disk read/decode token | min MemAvailable |
 |---:|---:|---:|---:|---:|---:|---:|
@@ -105,7 +105,7 @@ The host cannot provide a true 105 GiB DDR expert pool with the current resident
 
 ## DeepSeek high-capacity preload retry8: swap-pressure abort (2026-11-03)
 
-Artifact: `build_mtp_results/2026-11-03-3087214-deepseek41-engram-105gib-ddr-vram-headroom-retry8/`. Source `3087214e8bb789edbe78e8b4df1fa942ca4f0418` (dirty), binary SHA `9e09ac1e284f287f759cb764224b66ab9d07133190c808886f01e54add703edb`, GGML base `8baabd53b77d1c48c6ef8d3b620436292f3f6231`. Both GPUs were idle at admission; initial MemAvailable was 120.42 GiB. Config requested 13,100 DDR slots (~105 GiB), startup/live reserve 8 GiB, and 17.75/14.4955 GB MoE VRAM pools.
+Artifact: `build_mtp_results/2026-11-03-e216712-deepseek41-engram-105gib-ddr-vram-headroom-retry8/`. Source `3087214e8bb789edbe78e8b4df1fa942ca4f0418` (dirty), binary SHA `9e09ac1e284f287f759cb764224b66ab9d07133190c808886f01e54add703edb`, GGML base `8baabd53b77d1c48c6ef8d3b620436292f3f6231`. Both GPUs were idle at admission; initial MemAvailable was 120.42 GiB. Config requested 13,100 DDR slots (~105 GiB), startup/live reserve 8 GiB, and 17.75/14.4955 GB MoE VRAM pools.
 
 The planner still capped DDR at 12,560 slots / 100.581 GiB (host budget 120 GB, resident 6.15967 GB, workspace/state slack 5.74826 GB). It allocated 17.6249 GB MoE on the 3090 and 14.4955 GB on the 5060 Ti; maximum disjoint coverage was 15,169/15,360. The model has `general.alignment=32`, so the run used buffered io_uring (`direct_io=false`, `drop_pages=false`).
 
@@ -123,7 +123,7 @@ The runtime guard now blocks further host allocations after two consecutive samp
 
 ## DeepSeek retry9: drop-pages A/B and PSI threshold (2026-11-03)
 
-Artifact: `build_mtp_results/2026-11-03-3087214-deepseek41-engram-105gib-ddr-vram-headroom-retry9/`. Retry9 used the rebuilt pressure-aware binary, `drop_pages=true`, explicit `graph_mem_guard_floor_mb=8192`, and the same 120 GB host cap / 13,100-slot DDR request / 17.75+14.4955 GB VRAM requests. Planner cap remained 12,560 slots (100.581 GiB); VRAM pools were 17.6249 and 14.4955 GB.
+Artifact: `build_mtp_results/2026-11-03-e216712-deepseek41-engram-105gib-ddr-vram-headroom-retry9/`. Retry9 used the rebuilt pressure-aware binary, `drop_pages=true`, explicit `graph_mem_guard_floor_mb=8192`, and the same 120 GB host cap / 13,100-slot DDR request / 17.75+14.4955 GB VRAM requests. Planner cap remained 12,560 slots (100.581 GiB); VRAM pools were 17.6249 and 14.4955 GB.
 
 At 214.7 seconds the preload had filled roughly 57 GiB. MemAvailable was 58.94 GiB, `VmSwap=0`, swap-out was ~0.008 MiB/s, but memory PSI avg10 reached 2.34%. The first pressure guard blocked allocations at that point and the runner stopped the process. The host returned to ~120 GiB MemAvailable with both GPUs free. No generation or performance timing was produced. Compared with retry8 (27 GiB swap and ~315 MiB/s swap-out at the same stage), page dropping eliminated that swap behavior through the measured point. The 2% PSI-only cutoff was over-conservative under the SSD read workload.
 
@@ -132,28 +132,28 @@ Next change: retain an unconditional swap-out rate stop (64 MiB/s for two polls)
 
 ## DeepSeek retry10: early transient swap-pressure stop (2026-11-03)
 
-Artifact: `build_mtp_results/2026-11-03-3087214-deepseek41-engram-105gib-ddr-vram-headroom-retry10/`. Retry10 passed idle admission after the `/tmp/opencode/survey2.toml` workload exited. `drop_pages=true`, actual 8 GiB engine floor, host cap120 GB, DDR request13,100 (planner12560 / 100.581 GiB), and VRAM caches17.6249/14.4955 GB were active. At 63.8 GiB process RSS, MemAvailable was53.746 GiB and this process `VmSwap` remained0. Global swap-out peaked at217.7 MiB/s and memory PSI at3.3%; runtime allocation admission blocked briefly and recovered. The external wrapper then stopped after two samples (exit -9), before the 8 GiB floor. No tokens or performance data were produced; host and GPUs recovered.
+Artifact: `build_mtp_results/2026-11-03-e216712-deepseek41-engram-105gib-ddr-vram-headroom-retry10/`. Retry10 passed idle admission after the `/tmp/opencode/survey2.toml` workload exited. `drop_pages=true`, actual 8 GiB engine floor, host cap120 GB, DDR request13,100 (planner12560 / 100.581 GiB), and VRAM caches17.6249/14.4955 GB were active. At 63.8 GiB process RSS, MemAvailable was53.746 GiB and this process `VmSwap` remained0. Global swap-out peaked at217.7 MiB/s and memory PSI at3.3%; runtime allocation admission blocked briefly and recovered. The external wrapper then stopped after two samples (exit -9), before the 8 GiB floor. No tokens or performance data were produced; host and GPUs recovered.
 
 Read-only cgroup inspection showed `memory.max=max` for the user/session scopes; host `vm.swappiness=150`. This points to transient system reclaim rather than a 64 GiB cgroup cap. `drop_pages=true` improved on retry8's 27 GiB swap growth, but retry10's wrapper threshold is too aggressive. Next runner should let the allocator block allocations during short reclaim bursts and terminate only for sustained severe swap-out, process VmSwap growth, or a low MemAvailable/PSI combination.
 
 
 ## DeepSeek retry11: DDR slabs swapped after the 15 GiB pin budget (2026-11-03)
 
-Artifact: `build_mtp_results/2026-11-03-3087214-deepseek41-engram-105gib-ddr-vram-headroom-retry11/`. The stable-idle gated run used the current binary, 8 GiB effective floor, `drop_pages=true`, 120 GB host cap, 13,100-slot DDR request (planner capped to 12,560 / 100.581 GiB), and 17.75/14.4955 GB requested VRAM caches. It reached 70.06 GiB RSS with MemAvailable 47.905 GiB, but process VmSwap reached2.002 GiB, cumulative global swap-out2.103 GiB, and PSI full/some avg10 peaked5.7%. It was stopped by the external cumulative-swap guard before the MemAvailable floor; no tokens or timing were produced. The host recovered.
+Artifact: `build_mtp_results/2026-11-03-e216712-deepseek41-engram-105gib-ddr-vram-headroom-retry11/`. The stable-idle gated run used the current binary, 8 GiB effective floor, `drop_pages=true`, 120 GB host cap, 13,100-slot DDR request (planner capped to 12,560 / 100.581 GiB), and 17.75/14.4955 GB requested VRAM caches. It reached 70.06 GiB RSS with MemAvailable 47.905 GiB, but process VmSwap reached2.002 GiB, cumulative global swap-out2.103 GiB, and PSI full/some avg10 peaked5.7%. It was stopped by the external cumulative-swap guard before the MemAvailable floor; no tokens or timing were produced. The host recovered.
 
 Cgroup files show `memory.max=max`; host `/proc/sys/vm/swappiness` is150. With `ram_pinned_budget_gb=15`, most of the planned DDR pool remains pageable, consistent with ZeroMoE's own slabs moving into zram during preload. Retry12 will pin 105 GiB (enough for the planned 100.581 GiB pool) without increasing the host allocation budget; all 8 GiB and swap/PSI guards remain.
 
 
 ## DeepSeek retry12: 105 GiB RAM pin-budget A/B (2026-11-03)
 
-Artifact: `build_mtp_results/2026-11-03-3087214-deepseek41-engram-105gib-ddr-vram-headroom-retry12/`. Retry12 kept the 8 GiB floor, `drop_pages=true`, 120 GB host cap, and planned 100.581 GiB DDR + 29.91 GiB VRAM pools, but raised `ram_pinned_budget_gb` from15 to105. At 66.84 GiB process RSS, MemAvailable was50.203 GiB, process VmSwap1.771 GiB, global swap-out2.075 GiB, and memory PSI4.15%. The runtime blocked allocations during swap bursts; the wrapper stopped at2 GiB cumulative swap, exit -9. No tokens/timing; host recovered. No pin failure warnings occurred, but shutdown counters did not run, so actual slab pin success is still unverified.
+Artifact: `build_mtp_results/2026-11-03-e216712-deepseek41-engram-105gib-ddr-vram-headroom-retry12/`. Retry12 kept the 8 GiB floor, `drop_pages=true`, 120 GB host cap, and planned 100.581 GiB DDR + 29.91 GiB VRAM pools, but raised `ram_pinned_budget_gb` from15 to105. At 66.84 GiB process RSS, MemAvailable was50.203 GiB, process VmSwap1.771 GiB, global swap-out2.075 GiB, and memory PSI4.15%. The runtime blocked allocations during swap bursts; the wrapper stopped at2 GiB cumulative swap, exit -9. No tokens/timing; host recovered. No pin failure warnings occurred, but shutdown counters did not run, so actual slab pin success is still unverified.
 
 Pin budget alone did not avoid early swap; next attempt will log per-process VmPin/VmLck and allow a bounded larger swap total (8 GiB global / 6 GiB process) while preserving the 8 GiB MemAvailable floor and severe PSI/swap-rate stops.
 
 
 ## DeepSeek retry13: full DDR preload, graph VRAM headroom failure (2026-11-03)
 
-Artifact: `build_mtp_results/2026-11-03-3087214-deepseek41-engram-105gib-ddr-vram-headroom-retry13/`. Retry13 used `drop_pages=true`, `ram_pinned_budget_gb=105`, the effective8GiB floor, host cap120GB, requested DDR slots13,100 (byte planner cap12,560 / 100.581GiB), and VRAM caches17.75/14.4955GB. Log confirms `[PIN] Preloaded 1024 VRAM-pinned + 640 VRAM-unpinned + 12560 RAM`.
+Artifact: `build_mtp_results/2026-11-03-e216712-deepseek41-engram-105gib-ddr-vram-headroom-retry13/`. Retry13 used `drop_pages=true`, `ram_pinned_budget_gb=105`, the effective8GiB floor, host cap120GB, requested DDR slots13,100 (byte planner cap12,560 / 100.581GiB), and VRAM caches17.75/14.4955GB. Log confirms `[PIN] Preloaded 1024 VRAM-pinned + 640 VRAM-unpinned + 12560 RAM`.
 
 MemAvailable minimum was10.636GiB, above the floor. Process RSS peaked100.971GiB; process VmSwap5.879GiB; global swap-out6.266GiB; memory PSI peaked8.05%. The VmSwap amount is near the planner's 6.15967GB resident-tensor accounting, so it may be host resident/dense copies rather than the MoE slab pool; no shutdown pin counters were captured, and the process VmPin metric did not show the CUDA registrations. The 105GiB pin budget was configured and no cudaHostRegister failure warnings appeared.
 
@@ -162,7 +162,7 @@ The request generated no tokens because the prefill graph refused to build at 0.
 
 ## DeepSeek retry14: PSI-only guard blocked before graph-headroom check (2026-11-03)
 
-Artifact: `build_mtp_results/2026-11-03-3087214-deepseek41-engram-105gib-ddr-vram-headroom-retry14/`. The 3090 cache was reduced17.75->17.25 GB; the 5060 Ti remained14.4955 GB; DDR request13100, planner cap12560 /100.581GiB, pin budget105GiB, `drop_pages=true`, and actual8GiB engine floor. The wrapper stopped during DDR preload at81.59GiB RSS /30.79GiB MemAvailable when PSI reached8.17%. Process VmSwap peaked5.696GiB, cumulative swap5.860GiB; it did not hit the8GiB MemAvailable floor, and no graph or tokens ran. Host recovered.
+Artifact: `build_mtp_results/2026-11-03-e216712-deepseek41-engram-105gib-ddr-vram-headroom-retry14/`. The 3090 cache was reduced17.75->17.25 GB; the 5060 Ti remained14.4955 GB; DDR request13100, planner cap12560 /100.581GiB, pin budget105GiB, `drop_pages=true`, and actual8GiB engine floor. The wrapper stopped during DDR preload at81.59GiB RSS /30.79GiB MemAvailable when PSI reached8.17%. Process VmSwap peaked5.696GiB, cumulative swap5.860GiB; it did not hit the8GiB MemAvailable floor, and no graph or tokens ran. Host recovered.
 
 Retry15 keeps the reduced 3090 cache, hard8GiB floor, and bounded swap limits, but does not stop on PSI alone while MemAvailable is high. That will allow us to validate the 1GiB graph floor after full DDR preload without relaxing the physical reserve.
 

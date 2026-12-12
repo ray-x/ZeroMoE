@@ -101,7 +101,7 @@ ZeroMoE's pinned VRAM/DDR tiers versus llama.cpp's CPU expert tensors.
 The graph gate reported `memory_plan=unknown`, so
 `check_full_graph_moe_run.py --full-fit` did not pass. This measurement does
 not complete Mimo onboarding or correctness acceptance. Raw inputs and logs
-are under `build_mtp_results/2026-10-28-mimo-survey-eval-356463e/` in the
+are under `build_mtp_results/2026-10-28-mimo-survey-eval-e63b963/` in the
 ZeroMoE worktree.
 
 The GLM no-offload profile is a useful cache-policy reference. Its

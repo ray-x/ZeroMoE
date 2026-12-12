@@ -8,8 +8,10 @@ was `dd24fe83` (ggml 1.2.0 port), now `c6b7c3dc`.
 Every commit made after 2026-10-08 (the first commit that added one of the files) has a new SHA. Code is unchanged:
 each new commit has the old commit's tree minus those two files, and the same author, dates and message.
 
-- **Commit references in the docs were updated** (255 in 39 files, each checked: the new commit has the old one's
-  subject). The handoff notes outside git were updated the same way.
+- **Commit references in the docs were updated** (223 in 36 files, each checked: the new commit has the old one's
+  subject); the handoff notes outside git likewise (570 in 51 notes). **SHAs that are part of a name on disk were
+  kept:** result directories (`build_mtp_results/2026-11-07-0c585d1-...`), file names and branch names were not
+  renamed, so references to them keep the old SHA.
 - **Old SHA -> new SHA:** `docs/history-rewrite-2026-12-12-sha-map.txt`, full SHAs, for every commit of the old
   `master` plus the old branch tips. Use it for old SHAs in binary manifests, logs, bench JSON or result directories:
   `grep '^<old-prefix>' docs/history-rewrite-2026-12-12-sha-map.txt`.

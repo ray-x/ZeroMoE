@@ -5,7 +5,7 @@
 > Peak rates: `configs/bench/perf-baselines.md`, "pack files + IQ2_S AVX-512".
 
 Host A: RTX 3090 (PCIe x16) + RTX 5060 Ti (x8), Xeon W-2235 (**PCIe 3.0**: `nvidia-smi` max link gen 3 on both), 125 GiB RAM, model on a Samsung 980 PRO NVMe.
-Binary `7747c9bb-dirty` (branch `feature/dspark-general-optimization` + the uncommitted allocator/prefetch diff), ggml 8baabd53b + this branch's patch series.
+Binary `d664fbc6-dirty` (branch `feature/dspark-general-optimization` + the uncommitted allocator/prefetch diff), ggml 8baabd53b + this branch's patch series.
 Workload: 958-token prompt, 64 tokens, temperature 0, plain decode (no speculation). Artifacts (untracked): `build_mtp_results/2026-12-02-dsv41-ud-host-a/`
 (`r1`..`r6`, config template, `run.sh`, reference copies of the Cachy surveys and request).
 
@@ -203,7 +203,7 @@ Prefill of the 958-token prompt: GSQ-RCO 98 tok/s (9.7 s), UD 15.8 tok/s (60.7 s
 
 Host A: RTX 3090 + RTX 5060 Ti, layers 0-19, 63.7 GiB of experts, 3,469 VRAM slots (1,000 pinned) + 7,680 DDR slots: 100% resident, 0 real expert fetches in 877 decode calls.
 Host B (`cachy-2080`): RTX 3090 + RTX 2080 Ti, layers 20-39, 82.4 GiB of experts (layers 20-39 hold the IQ2_S / IQ3_XXS experts), 2,205 VRAM slots (1,000 pinned) + 7,260 DDR slots: 100% covered, 18 of 1,163 calls fetched one expert.
-Both hosts ran `7747c9bb-dirty` with the same working diff (a separate worktree on B), UD model from each host's own disk, `split` miss strategy, CPU lane on, `move_on_promotion = false`, `host_ram_gb` 94; the benchmark prompt (959 tokens), 128 free-running tokens, full-graph gate PASS on both hosts.
+Both hosts ran `d664fbc6-dirty` with the same working diff (a separate worktree on B), UD model from each host's own disk, `split` miss strategy, CPU lane on, `move_on_promotion = false`, `host_ram_gb` 94; the benchmark prompt (959 tokens), 128 free-running tokens, full-graph gate PASS on both hosts.
 
 | | value |
 |---|---|

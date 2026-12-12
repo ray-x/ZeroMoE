@@ -659,7 +659,7 @@ matched 8.86 million same-input values bitwise to the unchanged host operation.
 The full model then matched 11,473 saved trace tensors and all 17 logit
 vectors bitwise. Tracing now observes the production device path. Raw logs,
 configs, token files, manifests, comparisons, and timing boundaries are in
-`build_mtp_results/2026-11-16-72db70b-dsv41-split20-{trace,clean}/`.
+`build_mtp_results/2026-11-16-4cfc152-dsv41-split20-{trace,clean}/`.
 
 Remaining acceptance work: reference-engine hidden/router parity for this
 exact DeepSeek41+Engram format, repeatable matched decode performance over a

@@ -101,7 +101,7 @@ Wall decode rate (tok/s, includes one-time decode-graph/draft setup), promotion 
 `tools/bench_qwen4exp_mtp_suite.py`: six prompts, plain and MTP (3 drafts), fresh process each, exactly 256 generated
 tokens, 3 repeats, medians of decode-wall tok/s (includes ~240 ms of draft setup for MTP). RTX 3090 only, Q2_0,
 K=13,000, context 1536. Two configs: static hot set, and `expert_promotion = "on"` (then `qwen4exp_expert_promotion`). Raw logs, configs and
-manifests: `~/Projects/ZeroMoE-results/promotion-study/matrix-6175c5b/{static,promo}/` (binary SHA
+manifests: `~/Projects/ZeroMoE-results/promotion-study/matrix-6751f3c/{static,promo}/` (binary SHA
 `af6bf5c7f11a...`, source `7b15a82`, ggml `8baabd53b`).
 
 | prompt | plain | plain + promo | MTP | MTP + promo | MTP+promo vs plain+promo | MTP accept | tok/cycle |

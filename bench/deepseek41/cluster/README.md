@@ -24,7 +24,7 @@ two-host splits are 20/20 or ones that give host B more layers.
   docs/design/expert-promotion.md), `long2-prompt-tokens.txt` (2,406 tokens of the same document).
 - Check that the GPUs on both hosts are idle first. Results go to `$OUT_ROOT/<name>` (gitignored build_mtp_results).
 
-## Best recipes (commit 22b870a)
+## Best recipes (commit 4583996)
 
 Common: `B_GPUS=0,1 BOMP=passive`. The best-recipe configs set the eviction frequency bonus 4,096 and gradual
 re-pinning, 4 swaps per pass, min 2 hits (config keys `expert_evict_freq_bonus`, `expert_repin`, `expert_repin_swaps`,
