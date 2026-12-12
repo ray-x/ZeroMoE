@@ -1989,3 +1989,31 @@ verify speed was not re-measured.
 Test 35 (Qwen4Exp shared-expert GGML runner vs CPU oracle, synthetic F32) fails at rel=0.001 > 1e-3. Master's own
 source fails it identically with this ggml, and it also fails with ggml-cuda fusion disabled, so this branch did not
 cause it.
+
+## Qwen4-35B-A3B after the ggml 1.2.0 port (2026-12-12)
+
+Code: dd24fe83 (patch series ported to llama.cpp a48159cd9, ggml 1.2.0; 7 patches retired to `patches/obsolete`). ggml built
+by `scripts/build_ggml.sh` for `86;120a`. Same setup as the section above: RTX 5060 Ti, Qwen4-35B-A3B UD-IQ4_NL + draft
+`mtp-Qwen4-35B-A3B-Q8_0.gguf`, `bench/qwen4/conv-user.txt` (38 prompt tokens), 600 tokens, `--bench-stop-eos`, 2 reps +
+1 warm-up, seeds 777-780, configs in `build_mtp_results/2026-12-11-rowcost/` (MTP depth 1 head subset; DFlash2 K=7 adaptive).
+
+| ggml | MTP 777 / 778 / 779 / 780 | MTP mean | DFlash2 777 / 778 / 779 / 780 | DFlash2 mean |
+|---|---|---:|---|---:|
+| 0.27.0 + series through 0046 (section above) | 152.2 / 155.4 / 150.8 / 150.8 | 152.3 | 158.4 / 156.1 / 165.2 / 143.8 | 155.9 |
+| **1.2.0** + ported series | 151.7 / 153.7 / 145.2 / 147.7 | **149.6** | 155.7 / 150.5 / 149.3 / 157.1 | **153.2** |
+
+**The text changes from the first token (greedy too), so the rows above are not a matched A/B** and the -1.8% / -1.7% gap
+is not attributed. New reference text md5 (first 8 hex of the generated-token file): MTP cfd71e58 1456c1f4 627ebffa
+040f706d; DFlash2 903739e7 4fe83cf4 6840b20e 858a7396. The 0.27.0 hashes (seed 777 MTP 6c9fa645) no longer apply.
+
+**Cause of the text change: an upstream accuracy fix.** llama.cpp `8fc037672` (#31247) computes the CUDA MMQ Q8_1
+correction sum from the quantized values. Q4_K/Q5_K batched MMQ (2+ rows) was 2.4x less accurate before it
+(standalone Q5_K K=256, 38 rows vs float64: 1.32e-2 -> 5.5e-3 rel. RMS). Qwen4's prefill runs on the Q5_K dense arena
+(`graph_dense_requant`), so on 0.27.0 the layer-0 hyper-connection output in prefill was 13-15% off a float64 reference;
+on 1.2.0 it is 0.6-2.9% (decode, identical in both, 3.1%). Reverting only that change in a 1.2.0 tree makes layer 0
+bit-identical to 0.27.0. Teacher-forced NLL scored on the 0.27.0 text favours 0.27.0 (0.424 vs 0.449 over 300 steps) and
+scored on the 1.2.0 text the gap shrinks (0.386 vs 0.397); the remaining spread is the same size as forcing cuBLAS F32
+compute, i.e. rounding noise. Details: `docs/build-ggml.md`, "Qwen4 output change on 1.2.0".
+
+Not re-measured on 1.2.0: Inkling 2, GLM-5.3 / Flash, DeepSeek-V4.1, MiMo, Ling. Any of their frozen text baselines that
+use Q4_K/Q5_K weights in a batched CUDA matmul (prefill, verify windows) may shift for the same reason.
