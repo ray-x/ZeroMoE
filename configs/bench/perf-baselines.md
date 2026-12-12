@@ -1536,6 +1536,25 @@ pass still costs 1.6 plain steps for 3 rows (expert offload on a 16 GB card). Gr
 at the same position as the fixed-window run (conversation char 249): batched rows round differently from a one-row
 step. The structured-output prompt and the RTX 3090 were not rerun.
 
+### Inkling 2 Mini DSpark after verify-graph reuse on the RTX 5060 Ti (2026-12-14)
+
+`Inkling-2-Mini-UD-IQ3_XXS.gguf` + `dspark-Inkling-2-Mini-Q8_0.gguf`, RTX 5060 Ti only (`CUDA_VISIBLE_DEVICES=1`; the
+3090 was held by another process), context 4096, thinking off, greedy, 1200 tokens, `--threads 10`, same conv/prose
+prompts and configs as the 2026-12-06 Basalt comparison. Rate from `[REQUEST-DECODE-WALL]`. Branch
+`refactor/spec-shared` 899735e8 (ggml 1.2.0 series, build_master_ggml12).
+
+| | plain | DSpark adaptive before (b6553a5b + NVFP4 fix) | + verify-graph reuse (f30b5b6a) | + measured-gain stop (899735e8) |
+|---|---:|---:|---:|---:|
+| conversation | 72.6 / 72.4 | 67.1 / 67.0 | 75.4 / 75.2 | 78.6 / 76.7 |
+| prose | 72.5 / 72.4 | 66.9 | 69.6 / 69.6 | 70.7 / 70.1 |
+
+- Every verify pass rebuilt its graph (~21 ms) because the cache keyed multi-row graphs on position; only prefill
+  graphs bake the position in. Fixed 8-row window: verify 60.1 -> 36.6 ms, 38.6 -> 59.5 tok/s, identical text.
+- Before 2fd5b1b3, every Inkling request aborted at graph build under ggml 1.2.0 (NVFP4 `ffn_down_exps` need
+  `ggml_mul_mat_id_ext`); this also affects master.
+- Prose still loses ~3% to plain (probes at 41% acceptance). A probe gate on measured gain cost conversation more
+  than it won on prose and was dropped.
+
 ### Inkling 2 Mini prefill depth on the RTX 5060 Ti (2026-12-06, GPU-8a6130f2)
 
 `UD-IQ3_XXS` GGUF, no draft, the first 33,000 characters of Basalt's `prefill` fixture text (an `/etc/services` file) as
