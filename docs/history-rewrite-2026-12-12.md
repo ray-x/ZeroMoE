@@ -13,7 +13,7 @@ each new commit has the old commit's tree minus those two files, and the same au
   kept:** result directories (`build_mtp_results/2026-11-07-0c585d1-...`), file names and branch names were not
   renamed, so references to them keep the old SHA.
 - **Old SHA -> new SHA:** `docs/history-rewrite-2026-12-12-sha-map.txt`, full SHAs, for every commit of the old
-  `master` plus the old branch tips. Use it for old SHAs in binary manifests, logs, bench JSON or result directories:
+  `master` plus the old branch tips, detached worktree HEADs and the surviving stash entry. Use it for old SHAs in binary manifests, logs, bench JSON or result directories:
   `grep '^<old-prefix>' docs/history-rewrite-2026-12-12-sha-map.txt`.
 - **Not mapped:** commits that existed only on branches never pushed, other than branch tips, have no record left, and
   neither do SHAs from before the earlier source-refactor rewrite. Hex strings that are binary or text hashes

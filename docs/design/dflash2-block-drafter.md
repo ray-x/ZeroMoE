@@ -328,7 +328,7 @@ neither is MTP's (window rows round differently): first divergence at token 15
 (DFlash2) and 8 (MTP) on the raw prompt.
 
 **End to end** (RTX 5060 Ti, Qwen4-35B-A3B UD-IQ4_NL, conv-user prompt, greedy,
-1,024 tokens, 2 reps + 1 warmup, build `c6a5e1f6`+dirty, logs in
+1,024 tokens, 2 reps + 1 warmup, build `76e811ae`+dirty, logs in
 `build_mtp_results/2026-12-10-qwen4-target-head/fix/e2e-*`):
 
 | config | decode tok/s | tokens/round | draft ms | verify ms |

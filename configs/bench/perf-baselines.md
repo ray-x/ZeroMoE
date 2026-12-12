@@ -1726,7 +1726,7 @@ and runs dense, so past 2,048 positions its drafts can differ from llama.cpp's. 
 
 `configs/qwen4-35b.toml` (dense attention), `-c 16896`, `bench/prompts/long_context/p16k_s1.txt` = 14,577 tokens, 8 generated
 tokens, one warm-up then two repetitions, governor `performance`, quiet box (GPU-fbddd113). Binary `build_qsa/zeromoe`,
-branch `feat/qwen4-35b` (HEAD c6a5e1f6). Prefill from `[PREFILL-DONE]`:
+branch `feat/qwen4-35b` (HEAD 76e811ae). Prefill from `[PREFILL-DONE]`:
 
 | prefill batch (`-ub`) | tok/s (warm-up, rep 1, rep 2) |
 |---|---|
@@ -1817,7 +1817,7 @@ the v0.7.0 Linux binary and official pack are in the artifact directory.
 
 ### Source/build state and next work
 
-Uncommitted branch `feat/qwen4-35b`, HEAD `c6a5e1f6`; the current `build_qsa/zeromoe` passes `tools/build_provenance.py
+Uncommitted branch `feat/qwen4-35b`, HEAD `76e811ae`; the current `build_qsa/zeromoe` passes `tools/build_provenance.py
 check`. GGML base `8baabd53b77d1c48c6ef8d3b620436292f3f6231`; applied patch-manifest SHA
 `7725c8180ff6c6adf15eb45adca6ee5afe182dc4df4233e02b113ec723f85feb`; CUDA targets `86;120a`.
 
