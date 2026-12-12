@@ -735,6 +735,11 @@ std::unique_ptr<InklingGraph> create_graph(StreamingEngine &engine, int tokens, 
   } else {
     ggml_set_output(g->logits);
     ggml_build_forward_expand(g->graph, g->logits);
+    if (tokens == 1) {  // the greedy DSpark loop reads only this; samplers read the logits
+      g->predictions = ggml_argmax(g->ctx, g->logits);
+      ggml_set_output(g->predictions);
+      ggml_build_forward_expand(g->graph, g->predictions);
+    }
   }
   // The reference Q8_K path is a scalar CPU-order emulation kept for bit parity.
   for (int i = 0; i < ggml_graph_n_nodes(g->graph); ++i) {
@@ -1209,10 +1214,10 @@ bool inkling2_dspark_generate(StreamingEngine &engine, int first_token, int posi
       if (rows == 1) {
         // a plain step: the decode graph writes the conv history itself and injects the draft features
         if (!inkling2_prepare(engine, 1, pos, false)) throw std::runtime_error(engine.qwen4exp_full_graph_failure);
-        logits.resize(size_t(vocab));
-        if (!inkling2_run(engine, hidden.data(), 1, pos, logits.data(), vocab))
+        // greedy: the graph's own argmax, not a full-vocabulary copy and host scan
+        if (!inkling2_run(engine, hidden.data(), 1, pos, nullptr, vocab) || !decode || !decode->predictions)
           throw std::runtime_error(engine.qwen4exp_full_graph_failure);
-        predicted[0] = int32_t(std::max_element(logits.begin(), logits.end()) - logits.begin());
+        ggml_backend_tensor_get(decode->predictions, predicted.data(), 0, sizeof(int32_t));
         t2 = clock::now();
       } else {
         if (!inkling2_prepare(engine, rows, pos, true)) throw std::runtime_error(engine.qwen4exp_full_graph_failure);
