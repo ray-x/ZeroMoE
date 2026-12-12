@@ -183,7 +183,13 @@ class WindowPolicy {
       }
       return;
     }
-    if (!warm_up) gain_ = 0.6 * gain_ + 0.4 * last_gain_;
+    // Keep drafting on what the rounds delivered, not on what the confidence buckets predicted: the buckets size the
+    // window, but a draft whose predictions run optimistic (prose) would otherwise never stop. A drafted round's
+    // measured gain is its tokens per ms against the plain step's.
+    const double measured = drafted && cost_[1] > 0 && draft_ms + round_ms > 0
+                                ? double(hits + 1) * cost_[1] / (draft_ms + round_ms)
+                                : last_gain_;
+    if (!warm_up) gain_ = 0.7 * gain_ + 0.3 * measured;
     if (gain_ < kStop) {
       skipping_ = true;
       since_probe_ = 0;
