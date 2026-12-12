@@ -151,7 +151,15 @@ bool glm_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
   policy_options.sizes = use_window ? std::vector<int>{window} : std::vector<int>{};
   policy_options.plain = true;
   policy_options.switch_ms = use_window ? 150.0 : 0.0;
-  zeromoe::spec::WindowPolicy policy(policy_options);
+  // The policy outlives the request: what it measured (plain step, verify, switch cost, acceptance by confidence)
+  // carries over, so later requests start in the better mode instead of paying the learning switches again.
+  static std::unique_ptr<zeromoe::spec::WindowPolicy> kept_policy;
+  static std::pair<int, bool> kept_key{-1, false};
+  if (!kept_policy || kept_key != std::pair<int, bool>{policy_options.block, use_window}) {
+    kept_policy = std::make_unique<zeromoe::spec::WindowPolicy>(policy_options);
+    kept_key = {policy_options.block, use_window};
+  }
+  zeromoe::spec::WindowPolicy &policy = *kept_policy;
   GraphMtpDraft draft(
       std::move(runtime),
       [&engine](int token, float *out) { return spec_embed_token(engine, token, out); }, D);
