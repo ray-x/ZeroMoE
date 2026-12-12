@@ -20,7 +20,6 @@
 #include <cmath>
 #include <chrono>
 #include <cstdlib>
-#include <fstream>
 #include <future>
 #include <chrono>
 #include <memory>
@@ -51,7 +50,7 @@ struct MtpGraphPrefetchState {
   std::future<MtpGraphPrefetchResult> future;
 };
 
-// Per-phase accounting for graph-native MTP, reported at DEBUG verbosity or when ZEROMOE_MTP_PROFILE is set.
+// Per-phase accounting for graph-native MTP, reported at DEBUG verbosity.
 struct MtpProfile {
   double embed_ms = 0, prepare_ms = 0, run_ms = 0, copy_ms = 0, commit_ms = 0, draft_ms = 0;
   double draft_step_ms = 0, draft_rows_ms = 0;  // the two draft submission paths
@@ -547,19 +546,10 @@ bool qwen4exp_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
   SpecConfig config{V, W, max_draft, max_new_tokens, eos_id, max_position};
   config.draft_gate = mtp_widths.empty() ? 0.0f : float(engine.mtp_gate);
   config.draft_prompt_window = static_cast<int>(std::max(0L, zeromoe::graphsettings::active_settings().tun.mtp_prompt_window.value));
-  // Benchmark aids. ZEROMOE_MTP_FOLLOW_DUMP=<file> writes the emitted token ids of a normal run; ZEROMOE_MTP_FOLLOW_FILE=<file>
-  // makes the target emit exactly those ids (greedy mode), so configurations are compared on identical text.
-  if (const char *follow_path = std::getenv("ZEROMOE_MTP_FOLLOW_FILE"); follow_path && follow_path[0]) {
-    std::ifstream in(follow_path);
-    int id;
-    while (in >> id) { config.follow.push_back(id); if (in.peek() == ',') in.get(); }
-    if (config.follow.empty()) { error = "ZEROMOE_MTP_FOLLOW_FILE holds no token ids"; return false; }
-    if (static_cast<int>(config.follow.size()) < max_new_tokens) {
-      error = "ZEROMOE_MTP_FOLLOW_FILE holds fewer ids than max_new_tokens";
-      return false;
-    }
-    LOG_INFO("[MTP-GRAPH] following %zu given tokens (%s)\n", config.follow.size(), follow_path);
-  }
+  if (!spec_load_follow(engine.spec_follow_tokens, max_new_tokens, config.follow, error)) return false;
+  if (!config.follow.empty())
+    LOG_INFO("[MTP-GRAPH] following %zu given tokens (%s)\n", config.follow.size(),
+             engine.spec_follow_tokens.c_str());
   std::vector<int> emitted_ids;
   SpecStats stats;
   TimedDraft timed_draft(draft);
@@ -569,41 +559,24 @@ bool qwen4exp_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
       target, timed_draft, config, prompt, distribution, rng,
       [&](int token) { emitted_ids.push_back(token); return spec_emit_token(sequence, token, eos_id, emit); },
       stats, error, greedy, support);
-  if (const char *dump = std::getenv("ZEROMOE_MTP_FOLLOW_DUMP"); dump && dump[0]) {
-    std::ofstream out(dump, std::ios::trunc);
-    for (int id : emitted_ids) out << id << ' ';
-  }
+  spec_dump_tokens(engine.spec_follow_dump, emitted_ids);
 
-  const bool debug_profile = Logger::instance().would_log(LogLevel::DEBUG);
-  const char *profile_env = std::getenv("ZEROMOE_MTP_PROFILE");
-  if (debug_profile || (profile_env && profile_env[0] != '\0')) {
+  if (Logger::instance().would_log(LogLevel::DEBUG)) {
     const double total = since_ms(speculate_begin);
-    if (debug_profile) {
-      LOG_DEBUG("[MTP-PROFILE] speculate=%.0fms windows=%llu: embed+expand=%.0f prepare=%.0f run=%.0f "
-                "copy+finite=%.0f commit=%.0f | draft=%llu %.0f ms (single %llu %.0f / rows %llu %.0f) | other=%.0f ms\n",
-                total, (unsigned long long)g_profile.windows, g_profile.embed_ms,
-                g_profile.prepare_ms, g_profile.run_ms, g_profile.copy_ms, g_profile.commit_ms,
-                (unsigned long long)g_profile.drafts, g_profile.draft_ms,
-                g_profile.draft_steps, g_profile.draft_step_ms,
-                g_profile.draft_rows, g_profile.draft_rows_ms,
-                total - g_profile.embed_ms - g_profile.prepare_ms - g_profile.run_ms -
-                    g_profile.copy_ms - g_profile.commit_ms - g_profile.draft_ms);
-    } else {
-      const auto &st = zeromoe::graph::detail::spec_timing();
-      LOG_INFO("[SPEC-PROFILE] residual=%.1f sample=%.1f emit=%.1f ctx=%.1f samp2=%.1f "
-               "pre=%.1f accept=%.1f probs=%.1f judge=%.1f ms\n",
-               st.residual, st.sample, st.emit, st.ctx, st.samp2, st.pre, st.accept,
-               st.probs, st.judge);
-      LOG_INFO("[MTP-PROFILE] speculate=%.0fms windows=%llu: embed+expand=%.0f prepare=%.0f run=%.0f "
-               "copy+finite=%.0f commit=%.0f | draft=%llu %.0f ms (single %llu %.0f / rows %llu %.0f) | other=%.0f ms\n",
-               total, (unsigned long long)g_profile.windows, g_profile.embed_ms,
-               g_profile.prepare_ms, g_profile.run_ms, g_profile.copy_ms, g_profile.commit_ms,
-               (unsigned long long)g_profile.drafts, g_profile.draft_ms,
-               (unsigned long long)g_profile.draft_steps, g_profile.draft_step_ms,
-               (unsigned long long)g_profile.draft_rows, g_profile.draft_rows_ms,
-               total - g_profile.embed_ms - g_profile.prepare_ms - g_profile.run_ms -
-                   g_profile.copy_ms - g_profile.commit_ms - g_profile.draft_ms);
-    }
+    LOG_DEBUG("[MTP-PROFILE] speculate=%.0fms windows=%llu: embed+expand=%.0f prepare=%.0f run=%.0f "
+              "copy+finite=%.0f commit=%.0f | draft=%llu %.0f ms (single %llu %.0f / rows %llu %.0f) | other=%.0f ms\n",
+              total, (unsigned long long)g_profile.windows, g_profile.embed_ms,
+              g_profile.prepare_ms, g_profile.run_ms, g_profile.copy_ms, g_profile.commit_ms,
+              (unsigned long long)g_profile.drafts, g_profile.draft_ms,
+              (unsigned long long)g_profile.draft_steps, g_profile.draft_step_ms,
+              (unsigned long long)g_profile.draft_rows, g_profile.draft_rows_ms,
+              total - g_profile.embed_ms - g_profile.prepare_ms - g_profile.run_ms -
+                  g_profile.copy_ms - g_profile.commit_ms - g_profile.draft_ms);
+    const auto &st = zeromoe::graph::detail::spec_timing();
+    LOG_DEBUG("[SPEC-PROFILE] residual=%.1f sample=%.1f emit=%.1f ctx=%.1f samp2=%.1f "
+              "pre=%.1f accept=%.1f probs=%.1f judge=%.1f ms\n",
+              st.residual, st.sample, st.emit, st.ctx, st.samp2, st.pre, st.accept,
+              st.probs, st.judge);
   }
   mtp_graph_report(stats);
   if (!mtp_widths.empty()) {
@@ -866,10 +839,7 @@ bool qwen4exp_graph_dflash2_run(StreamingEngine &engine, RAMSafetyManager &ram_m
     pos += m + 1;
     anchor = next;
   }
-  if (const char *dump = std::getenv("ZEROMOE_MTP_FOLLOW_DUMP"); dump && dump[0]) {
-    std::ofstream out(dump, std::ios::trunc);
-    for (size_t i = n; i < sequence.size(); ++i) out << sequence[i] << ' ';
-  }
+  spec_dump_tokens(engine.spec_follow_dump, std::vector<int>(sequence.begin() + long(n), sequence.end()));
   auto median = [](std::vector<float> v) {
     if (v.empty()) return 0.0f;
     std::nth_element(v.begin(), v.begin() + long(v.size() / 2), v.end());

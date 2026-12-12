@@ -930,6 +930,8 @@ public:
     std::vector<float> glm_feature_rows;
     std::vector<float> glm_feature_last;
     std::string dflash2_config_path;  // GLM5NEXT: optional HF config.json of the safetensors drafter
+    std::string spec_follow_tokens;   // see EngineConfig::spec_follow_tokens
+    std::string spec_follow_dump;
  // Request-scoped hook for preparing the Qwen4Exp draft graph after the target
  // decode graph is admitted but before full-graph prefill executes.
  bool qwen4exp_mtp_prefetch_requested = false;

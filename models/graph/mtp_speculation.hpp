@@ -27,9 +27,9 @@
 //    exactly what plain decoding of the accepted tokens produces. Batched mode
 //    pays off when a k+1 token pass costs well under k+1 steps; a model whose
 //    batch path is no cheaper should leave supports_batch() false.
-//  * The draft's K/V for accepted positions is rebuilt from the true target
-//    hiddens (its drafted rows used its own residual), then the next cycle's
-//    pending token is the correction.
+//  * The draft keeps its own K/V rows for the accepted prefix (the target
+//    verifies every token, so only acceptance depends on them) and drops the
+//    rows past it; the next cycle's pending token is the correction.
 //
 // On any failure the target and draft states are unspecified and the caller
 // must reset both; checkpoints are always released.
@@ -444,16 +444,6 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
     seq.push_back(token);
     ++generated;
     ++stats.emitted;
-    // Diagnostic: the exact emitted token stream, so two builds/configs can be
-    // diffed token for token (ZEROMOE_EMIT_TOKEN_DUMP=<path>).
-    static FILE *token_dump = [] {
-      const char *path = std::getenv("ZEROMOE_EMIT_TOKEN_DUMP");
-      return (path && path[0]) ? std::fopen(path, "w") : nullptr;
-    }();
-    if (token_dump) {
-      std::fprintf(token_dump, "%d\n", token);
-      std::fflush(token_dump);
-    }
     const auto t0 = std::chrono::steady_clock::now();
     const bool keep_going = emit(token);
     detail::spec_timing().emit += std::chrono::duration<double, std::milli>(
@@ -482,22 +472,6 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
   // the batched catch-up can serve the next cycle's q draw too.
   std::vector<float> prefetched_q;
   std::vector<int> prefetched_q_support;
-  // Tree-value probe (greedy only): the runner-up draft token at depth 2, and
-  // counters classifying the target's token at that position.
-  int probe_runner2 = -1;
-  uint64_t probe_chain = 0, probe_tree = 0, probe_miss = 0;
-  struct TreeProbeReporter {
-    const uint64_t *chain, *tree, *miss;
-    ~TreeProbeReporter() {
-      if (!std::getenv("ZEROMOE_TREE_PROBE")) return;
-      const uint64_t n = *chain + *tree + *miss;
-      std::fprintf(stderr,
-                   "[TREE-PROBE] chain=%llu tree=%llu miss=%llu gain=%.1f%% of %llu\n",
-                   (unsigned long long) *chain, (unsigned long long) *tree,
-                   (unsigned long long) *miss, n ? 100.0 * double(*tree) / double(n) : 0.0,
-                   (unsigned long long) n);
-    }
-  } probe_reporter{&probe_chain, &probe_tree, &probe_miss};
   std::vector<float> prefetched_h;
   std::vector<int> batch_tokens;
   std::vector<float> batch_hidden, batch_logits;
@@ -560,17 +534,6 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
       detail::spec_timing().ctx += std::chrono::duration<double, std::milli>(
           std::chrono::steady_clock::now() - t_ctx).count();
       int d = -1;
-      if (j == 2 && greedy_mode && std::getenv("ZEROMOE_TREE_PROBE")) {
-        int b1 = -1, b2 = -1;
-        float v1 = -std::numeric_limits<float>::infinity();
-        float v2 = v1;
-        for (size_t v = 0; v < V; ++v) {
-          const float x = scratch_l[v];
-          if (x > v1) { v2 = v1; b2 = b1; v1 = x; b1 = int(v); }
-          else if (x > v2) { v2 = x; b2 = int(v); }
-        }
-        probe_runner2 = b2;
-      }
       std::vector<float> *q_probs = greedy_mode ? nullptr : &q[size_t(j - 1)];
       if (q_probs) detail::g_input_support = draft.last_support(0);
       bool selected = false;
@@ -746,16 +709,6 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
         const auto t_j = std::chrono::steady_clock::now();
         for (int j = 0; j < k && !rejected; ++j) {
           const bool accepted_j = judge(j);
-          if (const char *conf = std::getenv("ZEROMOE_SPEC_CONF_DUMP");
-              conf && conf[0] && !greedy_mode && j < 2 &&
-              size_t(j) < q.size() && size_t(drafts[size_t(j)]) < q[size_t(j)].size()) {
-            static FILE *conf_out = std::fopen(conf, "w");
-            if (conf_out) {
-              std::fprintf(conf_out, "%d %.9g %d\n", j,
-                           q[size_t(j)][size_t(drafts[size_t(j)])], accepted_j ? 1 : 0);
-              std::fflush(conf_out);
-            }
-          }
           ++stats.judged_at[size_t(std::min(j, 15))];
           if (accepted_j) { ++accepted; ++stats.accepted_at[size_t(std::min(j, 15))]; } else rejected = true;
         }
@@ -816,16 +769,6 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
         if (!distribution_after(j, logits_j)) return false;
         if (j == k) break;
         const bool accepted_j = judge(j);
-        if (const char *conf = std::getenv("ZEROMOE_SPEC_CONF_DUMP");
-            conf && conf[0] && !greedy_mode && j < 2 &&
-            size_t(j) < q.size() && size_t(drafts[size_t(j)]) < q[size_t(j)].size()) {
-          static FILE *conf_out = std::fopen(conf, "w");
-          if (conf_out) {
-            std::fprintf(conf_out, "%d %.9g %d\n", j,
-                         q[size_t(j)][size_t(drafts[size_t(j)])], accepted_j ? 1 : 0);
-            std::fflush(conf_out);
-          }
-        }
         ++stats.judged_at[size_t(std::min(j, 15))];
         if (accepted_j) { ++accepted; ++stats.accepted_at[size_t(std::min(j, 15))]; } else rejected = true;
       }
@@ -840,14 +783,6 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
         }
       }
       if (correction < 0) { error = "correction distribution has no mass"; return false; }
-    }
-    if (greedy_mode && std::getenv("ZEROMOE_TREE_PROBE") && probe_runner2 >= 0 &&
-        drafts.size() >= 2 && accepted >= 1) {
-      const int t = greedy_p[1];
-      if (t == drafts[1]) ++probe_chain;
-      else if (t == probe_runner2) ++probe_tree;
-      else ++probe_miss;
-      probe_runner2 = -1;
     }
     stats.accepted += accepted;
 

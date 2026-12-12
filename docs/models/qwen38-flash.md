@@ -84,7 +84,7 @@ at 28 cycles (34.7 ms/cycle; the Nov 14 run was 35.1 ms/cycle at 25 cycles on a 
 Logs: `build_mtp_results/2026-11-26-qwen38-mtp-regression/fix-{plain,mtp}/`. Current baseline with environment, MTP
 reference text and CPU/GPU breakdown: `configs/bench/perf-baselines.md` (2026-11-26 section); investigation and the
 checklist for a future drift: `docs/experiments/qwen38-perf-drift-2026-11-26.md`. Compare MTP changes on the reference
-text: `ZEROMOE_MTP_FOLLOW_FILE=bench/qwen38/reference/p16k_s1-mtp-400.tokens`, 400 tokens, ms per cycle.
+text: `spec_follow_tokens = "bench/qwen38/reference/p16k_s1-mtp-400.tokens"`, 400 tokens, ms per cycle.
 
 ## Q2_0 global-pool recipe: current baseline (v0.0.1, 2026-10-28)
 

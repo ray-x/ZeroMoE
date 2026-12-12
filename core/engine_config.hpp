@@ -534,6 +534,11 @@ struct EngineConfig {
   // -1 = the trunk's device. A second GPU keeps the draft out of the trunk's VRAM
   // budget; only the hidden row and logits cross between devices.
   int mtp_draft_device = -1;
+  // Benchmark aids for every speculative path (greedy only). spec_follow_tokens names a file of token ids
+  // (whitespace or comma separated) that the target emits instead of its own choice, so configurations are compared
+  // on identical text; spec_follow_dump writes the emitted ids of a run in that format.
+  std::string spec_follow_tokens;
+  std::string spec_follow_dump;
 
   // moe_gpu_accum: accumulate routed-expert outputs on the DEVICE and download
   // one [S,D] per layer, instead of downloading every expert's [n,D] output so
@@ -2888,6 +2893,8 @@ inline bool EngineConfig::load(const std::string &path) {
     }
   }
   dflash2_config_path = doc.root.get_str("spec_dflash2_config");
+  spec_follow_tokens = doc.root.get_str("spec_follow_tokens");
+  spec_follow_dump = doc.root.get_str("spec_follow_dump");
   mtp_graph = doc.root.get_bool("mtp_graph", mtp_graph);
   mtp_draft_device = (int)doc.root.get_int("mtp_draft_device", mtp_draft_device);
   if (mtp_draft_device < -1) mtp_draft_device = -1;
