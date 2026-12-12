@@ -854,7 +854,7 @@ inline void canonical(const Field<long> &f, const std::string &v, Resolved<long>
 // Real-valued settings whose negative value means "derive it automatically"; TOML spells it "auto".
 inline bool gib_auto(const char *name) {
   return std::strcmp(name, "offload_ddr_gib") == 0 || std::strcmp(name, "core_hot_gib") == 0 ||
-         std::strcmp(name, "prefill_split") == 0;
+         std::strcmp(name, "gpu1_hot_gib") == 0 || std::strcmp(name, "prefill_split") == 0;
 }
 inline void canonical(const Field<double> &f, const std::string &v, Resolved<double> &out) {
   double n = 0;
