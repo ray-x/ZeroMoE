@@ -281,6 +281,47 @@ int run_all(int mode) {
     }
   }
 
+  // 1b) A window policy (drafting paused and resumed, fewer drafts verified) never changes greedy output.
+  {
+    const size_t V = 24;
+    bool all_equal = true, ordered = true;
+    uint64_t plain_rounds = 0, policy_cycles = 0;
+    for (bool expensive : {false, true})
+      for (float noise : {0.0f, 0.6f, 3.0f})
+        for (int K : {2, 3})
+          for (uint32_t seed = 1; seed <= 8; ++seed) {
+            std::mt19937 rng(seed);
+            std::vector<int> prompt;
+            for (int i = 0; i < 1 + int(seed % 5); ++i) prompt.push_back(int((seed * 13 + i * 7) % V));
+            const int max_new = 80;
+            std::mt19937 plain_rng(1);
+            const auto ref = plain_decode(V, prompt, max_new, -1, 200, greedy(), plain_rng);
+            FakeTarget target(V);
+            FakeDraft draft(V, noise, seed);
+            SpecPrompt sp = make_prompt(target, prompt);
+            zeromoe::spec::WindowPolicy policy(
+                zeromoe::spec::WindowPolicy::Options{K + 1, {}, true, expensive ? 50.0 : 0.0});
+            SpecConfig cfg{V, W, K, max_new, -1, 200};
+            cfg.policy = &policy;
+            std::vector<int> got;
+            SpecStats stats;
+            std::string error;
+            const bool ok = speculate(target, draft, cfg, sp, greedy(), rng,
+                                      [&](int t) { got.push_back(t); return true; }, stats, error);
+            if (!ok || got != ref) {
+              all_equal = false;
+              std::fprintf(stderr, "  policy mismatch expensive=%d noise=%g K=%d seed=%u ok=%d err=%s\n", expensive,
+                           noise, K, seed, ok, error.c_str());
+            }
+            ordered = ordered && !draft.order_violation;
+            plain_rounds += stats.plain_rounds;
+            policy_cycles += stats.cycles;
+          }
+    check(all_equal, "greedy speculation with a window policy equals plain decoding");
+    check(ordered, "paused/resumed draft positions stay sequential");
+    check(plain_rounds > 0 && plain_rounds < policy_cycles, "the policy both drafts and pauses");
+  }
+
   // 2) The draft's rebuilt rows are paired with the TRUE target hidden.
   {
     const size_t V = 24;
