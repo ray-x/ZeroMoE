@@ -9,7 +9,7 @@
 #
 # Environment:
 #   GGML_REPO     git repo holding upstream llama.cpp   (required)
-#   GGML_COMMIT   upstream commit to build              (default 8baabd53b, ggml 0.27.0)
+#   GGML_COMMIT   upstream commit to build              (default a48159cd9, ggml 1.2.0)
 #   CUDA_ARCH     optional explicit CMake architecture list (e.g. '86;120a'). By default,
 #                 detect all GPUs visible to nvidia-smi at build time.
 #   EXTRA_PATCH_DIRS  more patch directories to apply after the series, space separated
@@ -17,7 +17,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT=$PWD
 OUT=$(realpath -m "${1:?usage: build_ggml.sh <out-dir>}")
-# Default: the llama.cpp submodule (third_party/llama.cpp, commit 8baabd53b), whose ggml/ directory is built.
+# Default: the llama.cpp submodule (third_party/llama.cpp, commit a48159cd9), whose ggml/ directory is built.
 # A standalone ggml repository also works (its root is the ggml root).
 GGML_REPO=${GGML_REPO:-$ROOT/third_party/llama.cpp}
 [[ -d "$GGML_REPO/.git" || -f "$GGML_REPO/.git" ]] || { echo "GGML_REPO is not a git checkout: $GGML_REPO" >&2; exit 1; }
@@ -59,7 +59,7 @@ apply_dir patches/ggml-host-node
 for d in ${EXTRA_PATCH_DIRS:-}; do apply_dir "$d"; done
 
 # Guard against a silent no-op: the series must have left its marks.
-grep -q zeromoe_mmid_negative_skip "$SRC/ggml/src/ggml-cuda/mmvq.cu" || { echo "patches were not applied"; exit 1; }
+grep -q ggml_cpu_mul_mat_id_negative_skip "$SRC/ggml/src/ggml-cpu/ggml-cpu.c" || { echo "patches were not applied"; exit 1; }
 grep -q zeromoe_ggml_backend_cuda_get_stream "$SRC/ggml/src/ggml-cuda/ggml-cuda.cu" || { echo "bridge patch missing"; exit 1; }
 grep -q ZM_HC_MAGIC "$SRC/ggml/src/ggml-cuda/zm-hc.cuh" || { echo "hyper-connection fusion patch missing"; exit 1; }
 grep -q q2_0_unpack64 "$SRC/ggml/src/ggml-cpu/arch/x86/quants.c" || { echo "Q2_0 cheap-unpack patch missing"; exit 1; }

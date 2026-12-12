@@ -6,9 +6,11 @@ bit-identical to the old kernel (checked on 16,384 outputs and on decode logits)
 faster per thread.
 
 diff -ruN a/src/ggml-cpu/arch/x86/quants.c b/src/ggml-cpu/arch/x86/quants.c
---- a/src/ggml-cpu/arch/x86/quants.c	2026-10-28 10:57:18.969408448 +1100
-+++ b/src/ggml-cpu/arch/x86/quants.c	2026-10-28 10:57:18.971441059 +1100
-@@ -42,123 +42,61 @@
+diff --git a/src/ggml-cpu/arch/x86/quants.c b/src/ggml-cpu/arch/x86/quants.c
+index b392bb84e..6a02e22a4 100644
+--- a/src/ggml-cpu/arch/x86/quants.c
++++ b/src/ggml-cpu/arch/x86/quants.c
+@@ -42,123 +42,61 @@ zeromoe_ggml_q2_0_unpack_half_vnni(const uint8_t *packed) {
      return _mm256_unpacklo_epi16(q01, q23);
  }
  

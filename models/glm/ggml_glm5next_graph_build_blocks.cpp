@@ -569,7 +569,7 @@ ggml_tensor *build_dsa(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
     ggml_tensor *k_g =
         ggml_reshape_4d(ctx, gathered, g.kv_lora, n_selected, 1, 1);
     ggml_tensor *kq = ggml_mul_mat(ctx, k_g, q);
-    ggml_mul_mat_set_prec(kq, GGML_PREC_F32);
+    ggml_prec_set_acc(kq, GGML_PREC_F32);
     kq = ggml_soft_max_ext(
         ctx, kq, selection_mask,
         1.0f / std::sqrt((float)(g.qk_nope > 0 ? g.qk_nope : 1)), 0.0f);

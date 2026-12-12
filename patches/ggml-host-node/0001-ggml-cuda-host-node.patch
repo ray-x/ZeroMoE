@@ -1,9 +1,9 @@
 diff --git a/src/ggml-cuda/ggml-cuda.cu b/src/ggml-cuda/ggml-cuda.cu
-index 91d551bbb..84f45d704 100644
+index 013b3631e..7c901fa73 100644
 --- a/src/ggml-cuda/ggml-cuda.cu
 +++ b/src/ggml-cuda/ggml-cuda.cu
-@@ -2065,6 +2065,12 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
-         nb1, nb2, nb3, stream);
+@@ -2647,6 +2647,12 @@ static void ggml_cuda_op_mul_mat_scale(ggml_backend_cuda_context & ctx, ggml_ten
+     CUDA_CHECK(cudaGetLastError());
  }
  
 +// Optional strong implementation is supplied by ZeroMoE's Qwen graph
@@ -15,7 +15,7 @@ index 91d551bbb..84f45d704 100644
  static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
      switch (dst->op) {
          case GGML_OP_ARGMAX:
-@@ -2095,6 +2101,15 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+@@ -2677,6 +2683,15 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
              ggml_cuda_dup(ctx, dst);
              break;
          case GGML_OP_CPY:
@@ -31,7 +31,7 @@ index 91d551bbb..84f45d704 100644
              ggml_cuda_cpy(ctx, dst->src[0], dst->src[1]);
              break;
          case GGML_OP_CONT:
-@@ -4576,6 +4591,77 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+@@ -3769,6 +3784,77 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 node->op == GGML_OP_TRANSPOSE || node->op == GGML_OP_VIEW || node->op == GGML_OP_PERMUTE;
      };
  

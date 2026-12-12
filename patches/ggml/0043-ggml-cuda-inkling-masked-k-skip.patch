@@ -11,18 +11,25 @@ The block still writes its zero partial (max=-FLT_MAX/2, rowsum=0, VKQ=0) so
 the stream-k combine is unchanged.
 ---
 diff -ruN a/src/ggml-cuda/fattn-mma-f16.cuh b/src/ggml-cuda/fattn-mma-f16.cuh
---- a/src/ggml-cuda/fattn-mma-f16.cuh	2026-12-07 14:47:47.416974162 +1100
-+++ b/src/ggml-cuda/fattn-mma-f16.cuh	2026-12-07 14:48:11.821644090 +1100
-@@ -1369,8 +1369,43 @@
+
+Ported to ggml 1.2.0: upstream rotates the K/V blocks of a stream-k share (and skips blocks >= kb0_max found by
+its mask scan, which the descriptor disables). The visible window is intersected with both rotated segments; a
+share with no visible block is skipped as a whole.
+
+diff --git a/src/ggml-cuda/fattn-mma-f16.cuh b/src/ggml-cuda/fattn-mma-f16.cuh
+index 761b87f93..9d1013068 100644
+--- a/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -1388,13 +1388,62 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+         __syncthreads();
+     }
  
-     __syncthreads();
- 
--    int kb0 = kb0_start;
-+    // Inkling descriptor: skip K blocks that are entirely masked for this query tile.
-+    // A fully masked block contributes exp(-inf) = 0 to the rowsum and VKQ, so skipping
-+    // it is bit-exact; the state starts at max=-FLT_MAX/2, rowsum=0, VKQ=0.
-+    int kb0_first = kb0_start;
-+    int kb0_last  = kb0_stop;
++    // ZeroMoE: with the Inkling descriptor (stride_mask < 0) only the K blocks [kb_lo, kb_hi) can be visible to this
++    // query tile (causal + sliding window). A fully masked block adds exp(-inf) = 0 to the rowsum and VKQ, so skipping
++    // it is bit-exact. The descriptor disables the mask scan, so upstream's kb0_max does not cover this.
++    int  kb_lo     = 0;
++    int  kb_hi     = INT_MAX;
++    bool kb_none   = false;
 +    if (stride_mask < 0 && mask_h != nullptr) {
 +        const auto * desc = reinterpret_cast<const ggml_cuda_inkling_rel_mask_desc *>(mask_h);
 +        const int j0 = jt*ncols1;
@@ -43,44 +50,77 @@ diff -ruN a/src/ggml-cuda/fattn-mma-f16.cuh b/src/ggml-cuda/fattn-mma-f16.cuh
 +        const int64_t k0_64 = key_min > desc->key_offset ? key_min - desc->key_offset : 0;
 +        const int64_t k1_64 = key_max + 1 - desc->key_offset < desc->cells ? key_max + 1 - desc->key_offset : desc->cells;
 +        if (jn > 0 && k1_64 > k0_64) {
-+            const int b0 = int(k0_64 / nbatch_fa);
-+            const int b1 = int((k1_64 + nbatch_fa - 1) / nbatch_fa);
-+            kb0_first = kb0_first > b0 ? kb0_first : b0;
-+            kb0_last  = kb0_last  < b1 ? kb0_last  : b1;
++            kb_lo = int(k0_64 / nbatch_fa);
++            kb_hi = int((k1_64 + nbatch_fa - 1) / nbatch_fa);
 +        } else {
-+            kb0_first = kb0_last = 0;
++            kb_none = true;
 +        }
 +    }
 +
-+    int kb0 = kb0_first;
+     // With multi-stage loading the K/V block order is rotated, see flash_attn_ext_f16.
+     // Then K/V blocks >= iter_k wrap around to 0 and the fully masked K/V blocks >= kb0_max are skipped.
++    // The blocks run in two segments, [pre_lo, pre_hi) and then [post_lo, post_hi); without a descriptor
++    // kb_lo = 0 and kb_hi = INT_MAX, which gives upstream's schedule.
+     const int iter_k   = (ne11 + nbatch_fa - 1) / nbatch_fa;
+-    const int nkb_pre  = max(0, min(kb0_stop, kb0_max) - kb0_start);
+-    const int nkb_post = max(0, min(kb0_stop - iter_k, kb0_max));
++    const int pre_lo   = max(kb0_start, kb_lo);
++    const int pre_hi   = min(min(kb0_stop, kb0_max), kb_hi);
++    const int post_lo  = kb_lo;
++    const int post_hi  = min(min(kb0_stop - iter_k, kb0_max), kb_hi);
++    const int nkb_pre  = max(0, pre_hi - pre_lo);
++    const int nkb_post = max(0, post_hi - post_lo);
+     const int nkb      = max(1, nkb_pre + nkb_post);
+-    int       kb0      = nstages > 1 && nkb_pre == 0 && nkb_post > 0 ? 0 : kb0_start;
++    int       kb0      = nstages > 1 && nkb_pre == 0 && nkb_post > 0 ? post_lo : (nstages > 1 ? pre_lo : max(kb0_start, kb_lo));
++    // the loops below without multi-stage loading do not rotate
++    const int kb0_end  = min(kb0_stop, kb_hi);
++
++    // with a descriptor, a block whose share holds no visible K block contributes nothing (upstream's nkb >= 1
++    // would process a block outside the share)
++    if (stride_mask < 0 && mask_h != nullptr && nkb_pre + nkb_post == 0) {
++        kb_none = true;
++    }
++
++    if (!kb_none && (nstages > 1 || kb0 < kb0_end)) {
  
-+    if (kb0_first < kb0_last) {
      // Preload mask and K data for first iteration when using cp_async with multiple stages:
      if constexpr (nstages > 1) {
-         static_assert(!use_sparse, "sparse gather not implemented for multi-stage loading");
-@@ -1391,7 +1426,7 @@
-         // Inkling's dense descriptor path has an aligned, padded KV cache and a synchronous mask,
-         // so the K/V tiles can use the multi-stage cp.async pipeline without OOB guards.
-         constexpr bool oob_check = use_sparse || !inkling_dense_async;
--        for (; kb0 < kb0_stop-1; ++kb0) {
-+        for (; kb0 < kb0_last-1; ++kb0) {
+@@ -1414,8 +1463,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+     // kb0_start is always < kb0_stop so the last iter can be executed unconditionally.
+     if constexpr (nstages > 1) {
+         constexpr bool oob_check = false;
++        bool in_pre = nkb_pre > 0;
+         for (int ikb = 1; ikb < nkb; ++ikb) {
+-            const int kb0_next = kb0 + 1 == kb0_max ? 0 : kb0 + 1;
++            const int kb0_next = in_pre && kb0 + 1 == pre_hi ? post_lo : kb0 + 1;
++            in_pre = in_pre && kb0 + 1 != pre_hi;
              constexpr bool last_iter = false;
              constexpr int  k_VKQ_sup = nbatch_fa;
              flash_attn_ext_f16_iter
-@@ -1411,7 +1446,7 @@
-              KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup);
+@@ -1436,7 +1487,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+              KQ_max, KQ_rowsum, jt, kb0, kb0, k_VKQ_sup);
+     } else if constexpr (ncols2 == 1 || use_sparse) {
+         constexpr bool oob_check = true;
+-        for (; kb0 < kb0_stop-1; ++kb0) {
++        for (; kb0 < kb0_end-1; ++kb0) {
+             constexpr bool last_iter = false;
+             constexpr int  k_VKQ_sup = nbatch_fa;
+             flash_attn_ext_f16_iter
+@@ -1456,7 +1507,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
+              KQ_max, KQ_rowsum, jt, kb0, kb0, k_VKQ_sup);
      } else {
          constexpr bool oob_check = false;
 -        for (; kb0 < kb0_stop-1; ++kb0) {
-+        for (; kb0 < kb0_last-1; ++kb0) {
++        for (; kb0 < kb0_end-1; ++kb0) {
              constexpr bool last_iter = false;
              constexpr int  k_VKQ_sup = nbatch_fa;
              flash_attn_ext_f16_iter
-@@ -1430,6 +1465,7 @@
+@@ -1475,6 +1526,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
               ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
-              KQ_max, KQ_rowsum, jt, kb0, k_VKQ_sup);
+              KQ_max, KQ_rowsum, jt, kb0, kb0, k_VKQ_sup);
      }
-+    } // kb0_first < kb0_last
++    } // !kb_none
  
      // With multi-stage loading there is no __syncthreads at the end of the iter,
      //     there can be a race condition on shared memory access for combining/writing back results.

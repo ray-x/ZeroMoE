@@ -1,3 +1,5 @@
+diff --git a/src/ggml-cuda/reference-q8k.cuh b/src/ggml-cuda/reference-q8k.cuh
+index aee2e15d6..19cae688c 100644
 --- a/src/ggml-cuda/reference-q8k.cuh
 +++ b/src/ggml-cuda/reference-q8k.cuh
 @@ -4,9 +4,13 @@
@@ -17,7 +19,7 @@
      __shared__ float inverse;
      if (threadIdx.x == 0) {
          float peak = 0.0f;
-@@ -27,20 +31,24 @@
+@@ -27,20 +31,24 @@ static __device__ uint32_t reference_q8k_read_u32(const uint8_t *p) {
  template <typename WeightBlock>
  __global__ void project_reference_q8k(const WeightBlock *weights, const block_q8_K *input,
                                        const int32_t *ids, char *output, int blocks, int rows,
@@ -46,7 +48,7 @@
      float accumulator = 0.0f;
      for (int i = 0; i < blocks; ++i) {
          int sum = 0;
-@@ -105,11 +113,12 @@
+@@ -105,11 +113,12 @@ template <typename WeightBlock>
  static void launch_reference_q8k(const ggml_tensor *weights, const ggml_tensor *input,
                                   const ggml_tensor *ids, ggml_tensor *dst,
                                   const block_q8_K *q8, cudaStream_t stream) {
@@ -61,7 +63,7 @@
  }
  
  // A marked single-token expert projection reproduces the x86 quantized CPU dot.
-@@ -118,15 +127,17 @@
+@@ -118,15 +127,17 @@ static void ggml_cuda_mul_mat_id_reference_q8k(ggml_backend_cuda_context &ctx, g
      const auto *weights = dst->src[0];
      const auto *input = dst->src[1];
      const auto *ids = dst->src[2];

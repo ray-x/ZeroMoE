@@ -1,7 +1,8 @@
 diff --git a/include/ggml.h b/include/ggml.h
+index f40be6000..f74cb0cd5 100644
 --- a/include/ggml.h
 +++ b/include/ggml.h
-@@ -606,6 +606,10 @@
+@@ -440,6 +440,10 @@ extern "C" {
          // each half is a contiguous view and the node owns the whole buffer.
          GGML_OP_MOE_GATE_UP,
  
@@ -12,7 +13,7 @@ diff --git a/include/ggml.h b/include/ggml.h
          GGML_OP_COUNT,
      };
  
-@@ -2503,6 +2507,32 @@
+@@ -2291,6 +2295,32 @@ extern "C" {
      //   n_head % ne32      == 0
      //   ne3    % ne33      == 0
      //
@@ -46,24 +47,26 @@ diff --git a/include/ggml.h b/include/ggml.h
              struct ggml_context * ctx,
              struct ggml_tensor  * q,
 diff --git a/src/ggml-cpu/ggml-cpu.c b/src/ggml-cpu/ggml-cpu.c
+index dd085f036..6abed9205 100644
 --- a/src/ggml-cpu/ggml-cpu.c
 +++ b/src/ggml-cpu/ggml-cpu.c
-@@ -2065,6 +2065,10 @@
-         case GGML_OP_FLASH_ATTN_EXT:
+@@ -2209,6 +2209,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
              {
                  ggml_compute_forward_flash_attn_ext(params, tensor);
-+            } break;
+             } break;
 +        case GGML_OP_INKLING_REL_MASK:
 +            {
 +                GGML_ABORT("GGML_OP_INKLING_REL_MASK is implemented by the CUDA backend only");
-             } break;
++            } break;
          case GGML_OP_FLASH_ATTN_BACK:
              {
+                 int32_t t = ggml_get_op_params_i32(tensor, 0);
 diff --git a/src/ggml-cpu/ggml-cpu.cpp b/src/ggml-cpu/ggml-cpu.cpp
+index 2c0f645f1..e60f26129 100644
 --- a/src/ggml-cpu/ggml-cpu.cpp
 +++ b/src/ggml-cpu/ggml-cpu.cpp
-@@ -442,6 +442,8 @@
-     switch (op->op) {
+@@ -450,6 +450,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+         }
          case GGML_OP_MOE_GATE_UP:
              return false;
 +        case GGML_OP_INKLING_REL_MASK:
@@ -72,17 +75,18 @@ diff --git a/src/ggml-cpu/ggml-cpu.cpp b/src/ggml-cpu/ggml-cpu.cpp
          case GGML_OP_SET_ROWS:
              return
 diff --git a/src/ggml-cuda/ggml-cuda.cu b/src/ggml-cuda/ggml-cuda.cu
+index 68024699e..29881ee6e 100644
 --- a/src/ggml-cuda/ggml-cuda.cu
 +++ b/src/ggml-cuda/ggml-cuda.cu
-@@ -71,6 +71,7 @@
+@@ -72,6 +72,7 @@
  #include "ggml-cuda/tri.cuh"
  #include "ggml-cuda/cumsum.cuh"
  #include "ggml-cuda/fill.cuh"
 +#include "ggml-cuda/inkling-mask.cuh"
  #include "ggml-cuda/lightning-indexer.cuh"
+ #include "ggml-cuda/top-k-mask.cuh"
  #include "ggml.h"
- 
-@@ -2686,6 +2687,9 @@
+@@ -2973,6 +2974,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
          case GGML_OP_FLASH_ATTN_EXT:
              ggml_cuda_flash_attn_ext(ctx, dst);
              break;
@@ -92,17 +96,18 @@ diff --git a/src/ggml-cuda/ggml-cuda.cu b/src/ggml-cuda/ggml-cuda.cu
          case GGML_OP_CROSS_ENTROPY_LOSS:
              ggml_cuda_cross_entropy_loss(ctx, dst);
              break;
-@@ -6267,6 +6271,8 @@
-                 op->type == GGML_TYPE_F32;
-         case GGML_OP_FLASH_ATTN_EXT:
-             return ggml_cuda_flash_attn_ext_supported(dev_ctx->device, op);
+@@ -4740,6 +4744,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+             return true;
+         case GGML_OP_LEAKY_RELU:
+             return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16) && ggml_is_contiguous(op->src[0]);
 +        case GGML_OP_INKLING_REL_MASK:
 +            return true;
-         case GGML_OP_CROSS_ENTROPY_LOSS:
-         case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
-         case GGML_OP_OPT_STEP_ADAMW:
+         case GGML_OP_RWKV_WKV6:
+         case GGML_OP_GATED_LINEAR_ATTN:
+         case GGML_OP_RWKV_WKV7:
 diff --git a/src/ggml-cuda/inkling-mask.cu b/src/ggml-cuda/inkling-mask.cu
 new file mode 100644
+index 000000000..6accc846f
 --- /dev/null
 +++ b/src/ggml-cuda/inkling-mask.cu
 @@ -0,0 +1,94 @@
@@ -202,6 +207,7 @@ new file mode 100644
 +}
 diff --git a/src/ggml-cuda/inkling-mask.cuh b/src/ggml-cuda/inkling-mask.cuh
 new file mode 100644
+index 000000000..ef8705336
 --- /dev/null
 +++ b/src/ggml-cuda/inkling-mask.cuh
 @@ -0,0 +1,6 @@
@@ -212,11 +218,12 @@ new file mode 100644
 +// Derives the relative mask from per-token positions and window parameters.
 +void ggml_cuda_inkling_rel_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 diff --git a/src/ggml.c b/src/ggml.c
+index 86c53f696..a1926c3a6 100644
 --- a/src/ggml.c
 +++ b/src/ggml.c
-@@ -1111,9 +1111,11 @@
+@@ -1120,9 +1120,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "SIGMOID_BACK",
  
-     "GLU",
      "MOE_GATE_UP",
 +
 +    "INKLING_REL_MASK",
@@ -227,9 +234,9 @@ diff --git a/src/ggml.c b/src/ggml.c
  
  static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
      "none",
-@@ -1227,9 +1229,11 @@
+@@ -1239,9 +1241,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "sigmoid_back(x)",
  
-     "glu(x)",
      "MOE_GATE_UP",
 +
 +    "inkling_rel_mask(table,sinks,positions,mask)",
@@ -240,11 +247,10 @@ diff --git a/src/ggml.c b/src/ggml.c
  
  static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
  
-@@ -5560,6 +5564,77 @@
- }
+@@ -5567,6 +5571,77 @@ struct ggml_tensor * ggml_arange(
  
  // ggml_flash_attn_ext
-+
+ 
 +struct ggml_tensor * ggml_inkling_rel_mask(
 +        struct ggml_context * ctx,
 +        struct ggml_tensor  * table,
@@ -315,6 +321,7 @@ diff --git a/src/ggml.c b/src/ggml.c
 +    ggml_set_op_params_i32(result, 6, 1);
 +    return result;
 +}
- 
- struct ggml_tensor * ggml_flash_attn_ext(
++
+ static struct ggml_tensor * ggml_flash_attn_ext_impl(
          struct ggml_context * ctx,
+         struct ggml_tensor  * q,

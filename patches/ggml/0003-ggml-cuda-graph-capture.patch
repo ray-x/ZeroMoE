@@ -1,27 +1,15 @@
+ggml-cuda: stream bridge for the engine; captured-graph bridge kept as a stub
+
+zeromoe_ggml_backend_cuda_get_stream() returns a CUDA backend's stream. zeromoe_ggml_cuda_get_captured_graph()
+returns nullptr since ggml 1.2.0: upstream captures a ggml graph as a series of CUDA graphs and destroys each
+cudaGraph_t after instantiating it (the only callers, a Qwen diagnostic and a bench spike, treat nullptr as "not
+captured"). The ZEROMOE_GGML_CUDA_GRAPH_CAPTURE_ON_FIRST_CALL opt-in was removed: nothing sets it.
+
 diff --git a/src/ggml-cuda/ggml-cuda.cu b/src/ggml-cuda/ggml-cuda.cu
-index f6ff9f8..83cf708 100644
+index eeb6d076f..f8d2d7f80 100644
 --- a/src/ggml-cuda/ggml-cuda.cu
 +++ b/src/ggml-cuda/ggml-cuda.cu
-@@ -4832,6 +4832,18 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
-                     }
-                     use_cuda_graph = true;
-                     cuda_graph_update_required = true;
-+                } else if (graph->instance == nullptr &&
-+                           std::getenv("ZEROMOE_GGML_CUDA_GRAPH_CAPTURE_ON_FIRST_CALL") != nullptr) {
-+                    // ZeroMoE's full prefill/decode graphs have a single long-lived
-+                    // layout and already own stable tensor buffers before compute.
-+                    // In this opt-in mode, capture and launch the first real call
-+                    // instead of first evaluating every CUDA node individually.
-+                    // This can remove a large cold-path penalty; keep the default
-+                    // warmup path available until workloads verify capture safety.
-+                    graph->warmup_complete = true;
-+                    use_cuda_graph = true;
-+                    cuda_graph_update_required = true;
-+                    GGML_LOG_INFO("%s: capturing CUDA graph on first call (ZeroMoE opt-in)\n", __func__);
-                 }
-                 // else: properties changed or first call - execute directly (use_cuda_graph stays false)
-             } else {
-@@ -6273,3 +6285,38 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
+@@ -5003,3 +5003,37 @@ ggml_backend_t ggml_backend_cuda_init(int device) {
  }
  
  GGML_BACKEND_DL_IMPL(ggml_backend_cuda_reg)
@@ -44,10 +32,9 @@ index f6ff9f8..83cf708 100644
 +// patches/ggml-cuda-conditional-graph-harvest.patch's caller). ggml keys its
 +// internal graph cache the same way ggml_cuda_graph_get_key does (the
 +// cgraph's first node pointer); callers must pass that same pointer here.
-+// The returned handle is only valid as long as ggml does not recapture it
-+// (a properties/shape change) -- callers must re-harvest after every call
-+// and must not hold this across a call where the underlying cgraph's
-+// properties changed.
++// Since ggml 1.2.0 a ggml graph is captured as a series of CUDA graphs and each cudaGraph_t is destroyed once it
++// is instantiated, so there is no captured graph to hand out: this returns nullptr (callers treat that as "not
++// captured"). Kept so binaries that reference it still link.
 +#ifdef USE_CUDA_GRAPH
 +extern "C" cudaGraph_t zeromoe_ggml_cuda_get_captured_graph(
 +    ggml_backend_t backend, const ggml_tensor *first_node) {
@@ -56,7 +43,7 @@ index f6ff9f8..83cf708 100644
 +    auto *ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
 +    if (!ctx)
 +        return nullptr;
-+    ggml_cuda_graph *g = ctx->cuda_graph(first_node);
-+    return g ? g->graph : nullptr;
++    GGML_UNUSED(first_node);
++    return nullptr;
 +}
 +#endif // USE_CUDA_GRAPH

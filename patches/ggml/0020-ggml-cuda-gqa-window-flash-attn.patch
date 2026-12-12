@@ -17,12 +17,14 @@ attention to 3.5e-08. In the engine it moves 16K MTP decode 62.58 -> 67.79 tok/s
 Selected only for n_q in [2,4] with head_dim 256 and GQA ratio 12, so the S=1
 decode path and its teacher-forced hashes never reach it.
 
+Ported to ggml 1.2.0: the window path declines any op with sinks, kv_rows or an indexed bias (src[4..]).
+
 diff --git a/src/ggml-cuda/fattn-window-split.cuh b/src/ggml-cuda/fattn-window-split.cuh
 new file mode 100644
-index 0000000..cae7652
+index 000000000..9bc217e4b
 --- /dev/null
 +++ b/src/ggml-cuda/fattn-window-split.cuh
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,169 @@
 +// ZeroMoE: GQA-aware verify-window attention.
 +//
 +// The draft-verification window puts only 2-4 query columns against a 16K KV
@@ -157,6 +159,10 @@ index 0000000..cae7652
 +bool ggml_cuda_flash_attn_ext_window(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 +    const ggml_tensor *Q = dst->src[0], *K = dst->src[1], *V = dst->src[2], *mask = dst->src[3];
 +    if (!Q || !K || !V || !mask) return false;
++    // sinks, kv_rows and the indexed bias (src[4..7]) are not handled by this kernel
++    for (int i = 4; i < GGML_MAX_SRC; ++i) {
++        if (dst->src[i]) return false;
++    }
 +    const float *op = reinterpret_cast<const float *>(dst->op_params);
 +    if (op[2] != 0.0f || op[1] != 0.0f) return false;              // no softcap/bias
 +    if (dst->type != GGML_TYPE_F32 || Q->type != GGML_TYPE_F32) return false;
@@ -189,7 +195,7 @@ index 0000000..cae7652
 +    return true;
 +}
 diff --git a/src/ggml-cuda/fattn.cu b/src/ggml-cuda/fattn.cu
-index 1515572..ed7e57a 100644
+index 9515082e7..2a05e35af 100644
 --- a/src/ggml-cuda/fattn.cu
 +++ b/src/ggml-cuda/fattn.cu
 @@ -4,6 +4,7 @@
@@ -198,9 +204,9 @@ index 1515572..ed7e57a 100644
  #include "fattn.cuh"
 +#include "fattn-window-split.cuh"
  
- #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
- // one list per group of ncols1 queries: a column is selected if any query of the group can see it
-@@ -756,6 +757,8 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
+ #if !defined(GGML_USE_MUSA)
+ 
+@@ -924,6 +925,8 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
  
  void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      ggml_cuda_set_device(ctx.device);

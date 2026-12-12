@@ -14,11 +14,15 @@ same file and the second needs host-node/0003.
    limited to splits without inputs. Measured slower than the serial order on Qwen 3.8 16K MTP (63.72 vs 67.13
    tok/s) and kept for the overlap work.
 
+Ported to ggml 1.2.0: uses upstream's ggml_backend_sched_is_host_weight (which also covers views) and
+per-split input copies (#33256). Upstream's input prefetch (#32100) covers inputs computed by earlier splits
+only; the ring covers host weights, so they do not overlap.
+
 diff --git a/src/ggml-backend.cpp b/src/ggml-backend.cpp
-index 7a6af5f..64225bf 100644
+index 3dea91714..34ca4d463 100644
 --- a/src/ggml-backend.cpp
 +++ b/src/ggml-backend.cpp
-@@ -26,6 +26,10 @@
+@@ -27,6 +27,10 @@
  #if defined(__GNUC__) && !defined(_WIN32)
  extern "C" int zeromoe_ggml_sched_early_cpu(
      ggml_backend_t, ggml_cgraph *, int64_t *, int64_t *) __attribute__((weak));
@@ -29,8 +33,8 @@ index 7a6af5f..64225bf 100644
  extern "C" {
  GGML_API int ggml_backend_sched_early_cpu_supported();
  int ggml_backend_sched_early_cpu_supported() {
-@@ -1929,11 +1933,283 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
-         ggml_backend_buffer_is_host(t->buffer);
+@@ -2334,6 +2338,275 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
+     return true;
  }
  
 +// ZeroMoE: two-slot per-type device ring for host expert weights. The copy is
@@ -162,7 +166,7 @@ index 7a6af5f..64225bf 100644
 +    ggml_backend_event_record(gate, cur_backend);
 +
 +    for (int i = 0; i < next->n_inputs; ++i) {
-+        struct ggml_tensor * in = next->inputs[i];
++        struct ggml_tensor * in = next->inputs[i].tensor;
 +        if (!ggml_backend_sched_is_host_weight(in)) continue;
 +        if (in->ne[2] <= 1 || in->type == GGML_TYPE_F32 || in->data == NULL) continue;
 +        if (!ggml_is_contiguous(in)) continue;
@@ -171,7 +175,7 @@ index 7a6af5f..64225bf 100644
 +            slot->t[0]->data == NULL || slot->t[1]->data == NULL) {
 +            continue;
 +        }
-+        struct ggml_tensor * cpy = tensor_copy(in, next->backend_id, sched->cur_copy);
++        struct ggml_tensor * cpy = ggml_backend_sched_split_input_copy(sched, next, i);
 +        if (cpy == NULL) continue;
 +        bool already = false;
 +        for (int q = 0; q < GGML_SCHED_RING_PREFETCH_MAX; ++q)
@@ -302,18 +306,22 @@ index 7a6af5f..64225bf 100644
 +    return hits > 0;
 +}
 +
- static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input) {
+ // returns true if the copy is reading asynchronously from host memory, to safely write to the memory a synchronization on the split backend is then needed
+ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, int input_id) {
      const int split_backend_id = split->backend_id;
-     ggml_backend_t split_backend = sched->backends[split_backend_id];
+@@ -2341,6 +2614,11 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+     struct ggml_tensor * input = split->inputs[input_id].tensor;
      ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
-     struct ggml_tensor * input_cpy = tensor_copy(input, split_backend_id, sched->cur_copy);
+     struct ggml_tensor * input_cpy = ggml_backend_sched_split_input_copy(sched, split, input_id);
++    // ZeroMoE: prefill host expert weights go through the device ring (host weights are never rewritten, so
++    // no synchronization is needed before writing their memory)
 +    if (ggml_backend_sched_copy_input_ring(sched, split, input, input_cpy)) {
-+        return;
++        return false;
 +    }
  
-     if (input->flags & GGML_TENSOR_FLAG_INPUT) {
-         // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
-@@ -1971,13 +2247,48 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+     // read before the previous split, wait for the copy only
+     if (split == &sched->splits[sched->prefetch_split]) {
+@@ -2459,13 +2737,55 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
      }
  }
  
@@ -328,14 +336,21 @@ index 7a6af5f..64225bf 100644
 +            ggml_backend_synchronize(sched->backends[prev_backend_id]);
 +        }
 +    }
++    // as in ggml_backend_sched_compute_splits: the other inputs first, then the host weights
++    bool host_read_pending = false;
 +    for (int input_id = 0; input_id < split->n_inputs; input_id++) {
-+        if (!ggml_backend_sched_is_host_weight(split->inputs[input_id])) {
-+            ggml_backend_sched_copy_input(sched, split, split->inputs[input_id]);
++        struct ggml_tensor * input = split->inputs[input_id].tensor;
++        if (!ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
++            host_read_pending |= ggml_backend_sched_copy_input(sched, split, input_id);
 +        }
 +    }
++    if (host_read_pending) {
++        ggml_backend_synchronize(split_backend);
++    }
 +    for (int input_id = 0; input_id < split->n_inputs; input_id++) {
-+        if (ggml_backend_sched_is_host_weight(split->inputs[input_id])) {
-+            ggml_backend_sched_copy_input(sched, split, split->inputs[input_id]);
++        struct ggml_tensor * input = split->inputs[input_id].tensor;
++        if (ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
++            ggml_backend_sched_copy_input(sched, split, input_id);
 +        }
 +    }
 +    enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
@@ -362,7 +377,7 @@ index 7a6af5f..64225bf 100644
          struct ggml_backend_sched_split * split = &splits[split_id];
          int split_backend_id = split->backend_id;
          ggml_backend_t split_backend = sched->backends[split_backend_id];
-@@ -1988,7 +2299,28 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2476,7 +2796,28 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
          int64_t early_wait_us = 0;
          int64_t early_compute_us = 0;
  #if defined(__GNUC__) && !defined(_WIN32)
@@ -375,7 +390,7 @@ index 7a6af5f..64225bf 100644
 +            bool next_ok = ggml_backend_dev_type(ggml_backend_get_device(next_backend)) != GGML_BACKEND_DEVICE_TYPE_CPU;
 +            for (int i = 0; next_ok && i < next->n_inputs; i++) {
 +                // an input produced by this CPU split cannot be copied before the lane has run
-+                if (ggml_backend_sched_get_tensor_backend(sched, next->inputs[i]) == split_backend) {
++                if (ggml_backend_sched_get_tensor_backend(sched, next->inputs[i].tensor) == split_backend) {
 +                    next_ok = false;
 +                }
 +            }
@@ -392,7 +407,7 @@ index 7a6af5f..64225bf 100644
              ggml_backend_dev_type(ggml_backend_get_device(split_backend)) ==
                  GGML_BACKEND_DEVICE_TYPE_CPU &&
              zeromoe_ggml_sched_early_cpu != nullptr) {
-@@ -1996,6 +2328,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2484,6 +2825,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                  split_backend, &split->graph, &early_wait_us,
                  &early_compute_us) == 1;
          }
@@ -402,7 +417,7 @@ index 7a6af5f..64225bf 100644
  #endif
  
          // ensure the previous split's async work has completed before we start
-@@ -2066,7 +2401,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2564,7 +2908,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
              ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
          }
  

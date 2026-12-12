@@ -1,5 +1,5 @@
 diff --git a/src/ggml-cpu/arch/x86/quants.c b/src/ggml-cpu/arch/x86/quants.c
-index 21cd631..6caeb51 100644
+index 72a75191f..045b5366c 100644
 --- a/src/ggml-cpu/arch/x86/quants.c
 +++ b/src/ggml-cpu/arch/x86/quants.c
 @@ -13,6 +13,7 @@
@@ -201,7 +201,7 @@ index 21cd631..6caeb51 100644
  // some compilers don't provide _mm256_set_m128i, e.g. gcc 7
  #define MM256_SET_M128I(a, b) _mm256_insertf128_si256(_mm256_castsi128_si256(b), (a), 1)
  
-@@ -732,6 +917,9 @@ static inline __m256 q2_0_acc_block_avx2(const block_q2_0 * x, const block_q8_0
+@@ -750,6 +935,9 @@ static inline __m256 q2_0_acc_block_avx2(const block_q2_0 * x, const block_q8_0
  #endif
  
  void ggml_vec_dot_q2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
@@ -212,10 +212,10 @@ index 21cd631..6caeb51 100644
      assert(n % QK2_0 == 0);
      assert(nrc == 1);
 diff --git a/src/ggml-cpu/ggml-cpu.c b/src/ggml-cpu/ggml-cpu.c
-index ab82e3d..e8876a7 100644
+index 2dcb345ae..3f0bc84af 100644
 --- a/src/ggml-cpu/ggml-cpu.c
 +++ b/src/ggml-cpu/ggml-cpu.c
-@@ -1533,8 +1533,22 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
+@@ -1625,8 +1625,22 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
  
                  float * dst_col = (float *) ((char *) dst->data + (i1*nb1 + i2*nb2));
  

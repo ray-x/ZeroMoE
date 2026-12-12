@@ -1,7 +1,11 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 199044080..4707a2375 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -12,17 +12,19 @@
+@@ -10,22 +10,24 @@ set(GGML_VERSION_BASE "${GGML_VERSION_MAJOR}.${GGML_VERSION_MINOR}.${GGML_VERSIO
+ 
+ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake/")
+ 
 -find_program(GIT_EXE NAMES git git.exe NO_CMAKE_FIND_ROOT_PATH)
 -if(GIT_EXE)
 -    # Get current git commit hash
@@ -18,7 +22,6 @@ diff --git a/CMakeLists.txt b/CMakeLists.txt
 -        RESULT_VARIABLE GGML_GIT_DIRTY
 -        ERROR_QUIET
 -    )
--endif()
 +if(NOT DEFINED GGML_BUILD_COMMIT OR GGML_BUILD_COMMIT STREQUAL "")
 +    find_program(GIT_EXE NAMES git git.exe NO_CMAKE_FIND_ROOT_PATH)
 +    if(GIT_EXE)
@@ -37,4 +40,6 @@ diff --git a/CMakeLists.txt b/CMakeLists.txt
 +            ERROR_QUIET
 +        )
 +    endif()
-+endif()
+ endif()
+ 
+ set(GGML_VERSION "${GGML_VERSION_BASE}")

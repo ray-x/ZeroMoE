@@ -1,5 +1,5 @@
 diff --git a/src/ggml-cuda/mmq-config-ampere.cuh b/src/ggml-cuda/mmq-config-ampere.cuh
-index 9f9fd19..d444548 100644
+index 9f9fd1973..d444548f6 100644
 --- a/src/ggml-cuda/mmq-config-ampere.cuh
 +++ b/src/ggml-cuda/mmq-config-ampere.cuh
 @@ -258,6 +258,23 @@ static constexpr __host__ __device__ ggml_cuda_mmq_config ggml_cuda_mmq_get_conf
@@ -27,7 +27,7 @@ index 9f9fd19..d444548 100644
      CASE(GGML_TYPE_IQ2_S, 256, 1, 128,  16, GGML_CUDA_MMQ_SRAM_LAYOUT_Q3_K, MMQ_ITER_K, true, true);
      CASE(GGML_TYPE_IQ2_S, 256, 1, 128,  32, GGML_CUDA_MMQ_SRAM_LAYOUT_Q3_K, MMQ_ITER_K, true, true);
 diff --git a/src/ggml-cuda/mmq-config-pascal-dp4a.cuh b/src/ggml-cuda/mmq-config-pascal-dp4a.cuh
-index 83eb7c1..537c5b8 100644
+index 85199444e..4761a75ff 100644
 --- a/src/ggml-cuda/mmq-config-pascal-dp4a.cuh
 +++ b/src/ggml-cuda/mmq-config-pascal-dp4a.cuh
 @@ -183,6 +183,18 @@ static constexpr __host__ __device__ ggml_cuda_mmq_config ggml_cuda_mmq_get_conf
@@ -50,7 +50,7 @@ index 83eb7c1..537c5b8 100644
      CASE(GGML_TYPE_IQ2_S, 256, 2, 64,  16, GGML_CUDA_MMQ_SRAM_LAYOUT_Q3_K, MMQ_ITER_K, false, true);
      CASE(GGML_TYPE_IQ2_S, 256, 2, 64,  32, GGML_CUDA_MMQ_SRAM_LAYOUT_Q3_K, MMQ_ITER_K, false, true);
 diff --git a/src/ggml-cuda/mmq-config-pascal-older.cuh b/src/ggml-cuda/mmq-config-pascal-older.cuh
-index 2a8dc9e..dd72f8e 100644
+index 2a8dc9e1a..dd72f8e45 100644
 --- a/src/ggml-cuda/mmq-config-pascal-older.cuh
 +++ b/src/ggml-cuda/mmq-config-pascal-older.cuh
 @@ -183,6 +183,18 @@ static constexpr __host__ __device__ ggml_cuda_mmq_config ggml_cuda_mmq_get_conf
@@ -73,10 +73,10 @@ index 2a8dc9e..dd72f8e 100644
      CASE(GGML_TYPE_IQ2_S, 256, 2, 64,  16, GGML_CUDA_MMQ_SRAM_LAYOUT_Q3_K, MMQ_ITER_K, false, true);
      CASE(GGML_TYPE_IQ2_S, 256, 2, 64,  32, GGML_CUDA_MMQ_SRAM_LAYOUT_Q3_K, MMQ_ITER_K, false, true);
 diff --git a/src/ggml-cuda/mmq-load-tiles.cuh b/src/ggml-cuda/mmq-load-tiles.cuh
-index b37d88c..4c34916 100644
+index 9a5a6a405..b23da7d42 100644
 --- a/src/ggml-cuda/mmq-load-tiles.cuh
 +++ b/src/ggml-cuda/mmq-load-tiles.cuh
-@@ -1244,6 +1244,79 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
+@@ -1265,6 +1265,81 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
      }
  }
  
@@ -84,7 +84,9 @@ index b37d88c..4c34916 100644
 +// i.e. q in {-9,-7,-1,1,7,9}, and one float scale per 16 values, d*(2*s+1)/8. The weights are represented exactly;
 +// the dot product is the Q8_0_16 one used for IQ2_XS.
 +template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_iq1_m(
-+        const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
++        const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
++    GGML_UNUSED(x_gate);
++
 +    constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
 +    constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
 +    constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
@@ -154,10 +156,10 @@ index b37d88c..4c34916 100644
 +}
 +
  template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_iq2_s(
-         const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
-     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+         const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+     GGML_UNUSED(x_gate);
 diff --git a/src/ggml-cuda/mmq.cu b/src/ggml-cuda/mmq.cu
-index 3a3b21a..611f6fd 100644
+index 35ffa7f2e..868a58920 100644
 --- a/src/ggml-cuda/mmq.cu
 +++ b/src/ggml-cuda/mmq.cu
 @@ -48,6 +48,9 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
@@ -170,7 +172,7 @@ index 3a3b21a..611f6fd 100644
          case GGML_TYPE_IQ2_XXS:
              mul_mat_q_case<GGML_TYPE_IQ2_XXS, GGML_PREC_Q8>(ctx, args, stream);
              break;
-@@ -385,6 +388,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
+@@ -429,6 +432,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
          case GGML_TYPE_Q6_K:
  // -------------------------------------------------
          case GGML_TYPE_IQ1_S:
@@ -178,7 +180,7 @@ index 3a3b21a..611f6fd 100644
          case GGML_TYPE_IQ2_XXS:
          case GGML_TYPE_IQ2_XS:
          case GGML_TYPE_IQ2_S:
-@@ -498,7 +502,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
+@@ -563,7 +567,7 @@ bool ggml_cuda_mmq_fusion_is_efficient(
  
  // ZeroMoE: advertises that the batched (S > 1) MMQ MUL_MAT_ID path treats a negative expert id as an
  // inactive route (no compact row, output zeroed), like the CPU op and the MMVQ decode kernels. Only
@@ -188,10 +190,10 @@ index 3a3b21a..611f6fd 100644
  extern "C" GGML_BACKEND_API int ggml_cuda_mul_mat_id_negative_skip_batched(void) {
      return 1;
 diff --git a/src/ggml-cuda/mmq.cuh b/src/ggml-cuda/mmq.cuh
-index e008a34..63985e7 100644
+index 009ac6790..8095af9f4 100644
 --- a/src/ggml-cuda/mmq.cuh
 +++ b/src/ggml-cuda/mmq.cuh
-@@ -88,6 +88,7 @@ static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
+@@ -92,6 +92,7 @@ static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
          case GGML_TYPE_IQ2_S:
          case GGML_TYPE_IQ3_XXS:
          case GGML_TYPE_IQ3_S:
@@ -199,7 +201,7 @@ index e008a34..63985e7 100644
              return MMQ_Q8_1_DS_LAYOUT_D4;
          case GGML_TYPE_IQ1_S:
              return MMQ_Q8_1_DS_LAYOUT_DS4;
-@@ -409,6 +410,7 @@ static constexpr __host__ __device__ tile_x_sizes mmq_get_dp4a_tile_x_sizes(ggml
+@@ -418,6 +419,7 @@ static constexpr __host__ __device__ tile_x_sizes mmq_get_dp4a_tile_x_sizes(ggml
          case GGML_TYPE_IQ3_XXS: return MMQ_DP4A_TXS_Q8_0;
          case GGML_TYPE_IQ3_S:   return MMQ_DP4A_TXS_Q8_0;
          case GGML_TYPE_IQ1_S:   return MMQ_DP4A_TXS_Q8_0;
@@ -207,7 +209,7 @@ index e008a34..63985e7 100644
          case GGML_TYPE_IQ4_XS:  return MMQ_DP4A_TXS_Q8_0;
          case GGML_TYPE_IQ4_NL:  return MMQ_DP4A_TXS_Q8_0;
          default:                return tile_x_sizes{0, 0, 0};
-@@ -629,6 +631,12 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
+@@ -693,6 +695,12 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
                      ggml_cuda_mmq_load_tiles_iq2_xs<type, J, fallback>,
                      ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_dp4a<type, J, fallback>,
                      ggml_cuda_mmq_write_back_dp4a<type, J, fallback, prec_src1>);
@@ -220,20 +222,20 @@ index e008a34..63985e7 100644
              case GGML_TYPE_IQ2_S:
                  return ggml_cuda_mmq_util_funcs(
                      VDR_IQ2_S_Q8_1_MMQ,
-@@ -799,6 +807,12 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
+@@ -863,6 +871,12 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
                  ggml_cuda_mmq_load_tiles_iq2_xs<type, J, fallback>,
                  ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma<type, J, fallback, prec_src1>,
-                 ggml_cuda_mmq_write_back_mma<type, J, fallback, prec_src1>);
+                 ggml_cuda_mmq_write_back_mma<type, J, fallback, prec_src1, false>);
 +        case GGML_TYPE_IQ1_M:
 +            return ggml_cuda_mmq_util_funcs(
 +                -1,
 +                ggml_cuda_mmq_load_tiles_iq1_m<type, J, fallback>,
 +                ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma<type, J, fallback, prec_src1>,
-+                ggml_cuda_mmq_write_back_mma<type, J, fallback, prec_src1>);
++                ggml_cuda_mmq_write_back_mma<type, J, fallback, prec_src1, false>);
          case GGML_TYPE_IQ2_S:
              return ggml_cuda_mmq_util_funcs(
                  -1,
-@@ -1566,6 +1580,7 @@ extern DECL_MMQ_CASE(GGML_TYPE_Q5_K);
+@@ -1744,6 +1758,7 @@ extern DECL_MMQ_CASE(GGML_TYPE_Q5_K);
  extern DECL_MMQ_CASE(GGML_TYPE_Q6_K);
  // -----------------------------------------
  extern DECL_MMQ_CASE(GGML_TYPE_IQ1_S);
@@ -243,7 +245,7 @@ index e008a34..63985e7 100644
  extern DECL_MMQ_CASE(GGML_TYPE_IQ2_S);
 diff --git a/src/ggml-cuda/template-instances/mmq-instance-iq1_m.cu b/src/ggml-cuda/template-instances/mmq-instance-iq1_m.cu
 new file mode 100644
-index 0000000..a4506fd
+index 000000000..a4506fdaa
 --- /dev/null
 +++ b/src/ggml-cuda/template-instances/mmq-instance-iq1_m.cu
 @@ -0,0 +1,5 @@

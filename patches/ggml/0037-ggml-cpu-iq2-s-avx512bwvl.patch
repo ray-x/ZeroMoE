@@ -7,9 +7,10 @@ with synthetic activations). Falls through to the AVX2 code without AVX512BW+VL.
 weights from RAM: 1.17-1.18x.
 
 diff --git a/src/ggml-cpu/arch/x86/quants.c b/src/ggml-cpu/arch/x86/quants.c
+index b8ad9bda2..428d08262 100644
 --- a/src/ggml-cpu/arch/x86/quants.c
 +++ b/src/ggml-cpu/arch/x86/quants.c
-@@ -3342,6 +3342,7 @@
+@@ -3405,6 +3405,7 @@ void ggml_vec_dot_iq2_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
  
  #if defined(__AVX2__)
  
@@ -17,7 +18,7 @@ diff --git a/src/ggml-cpu/arch/x86/quants.c b/src/ggml-cpu/arch/x86/quants.c
     static const uint8_t k_mask1[32] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
                                         0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03
     };
-@@ -3350,11 +3351,15 @@
+@@ -3413,11 +3414,15 @@ void ggml_vec_dot_iq2_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
                                          0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
      };
  
@@ -33,7 +34,7 @@ diff --git a/src/ggml-cpu/arch/x86/quants.c b/src/ggml-cpu/arch/x86/quants.c
  
      uint64_t aux64;
  
-@@ -3385,6 +3390,11 @@
+@@ -3448,6 +3453,11 @@ void ggml_vec_dot_iq2_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
                                                     iq2s_grid[qs[4] | ((qh[ib32+1] << 8) & 0x300)]);
              qs += 8;
  
@@ -45,7 +46,7 @@ diff --git a/src/ggml-cpu/arch/x86/quants.c b/src/ggml-cpu/arch/x86/quants.c
              __m256i aux256 = _mm256_set1_epi32(signs[0] | ((uint32_t) signs[1] << 16));
              aux256 = _mm256_and_si256(_mm256_shuffle_epi8(aux256,mask1), mask2);
              const __m256i s2_1 = _mm256_cmpeq_epi8(aux256, mask2);
-@@ -3394,6 +3404,7 @@
+@@ -3457,6 +3467,7 @@ void ggml_vec_dot_iq2_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
              aux256 = _mm256_and_si256(_mm256_shuffle_epi8(aux256,mask1), mask2);
              const __m256i s2_2 = _mm256_cmpeq_epi8(aux256, mask2);
              const __m256i q8s_2 = _mm256_sub_epi8(_mm256_xor_si256(s2_2, q8_2), s2_2);

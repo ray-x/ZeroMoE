@@ -1,6 +1,8 @@
+diff --git a/src/ggml-cuda/ggml-cuda.cu b/src/ggml-cuda/ggml-cuda.cu
+index 29881ee6e..013b3631e 100644
 --- a/src/ggml-cuda/ggml-cuda.cu
 +++ b/src/ggml-cuda/ggml-cuda.cu
-@@ -43,6 +43,7 @@
+@@ -46,6 +46,7 @@
  #include "ggml-cuda/pool2d.cuh"
  #include "ggml-cuda/pool1d.cuh"
  #include "ggml-cuda/quantize.cuh"
@@ -8,17 +10,18 @@
  #include "ggml-cuda/rope.cuh"
  #include "ggml-cuda/roll.cuh"
  #include "ggml-cuda/scale.cuh"
-@@ -2183,1 +2184,3 @@
+@@ -2372,6 +2373,8 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
+     return true;
+ }
+ 
 +extern "C" GGML_BACKEND_API int zeromoe_cuda_reference_q8k_available() { return 1; }
 +
- static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-+    if (ggml_get_op_params_i32(dst, 5) == 1) {
-+        ggml_cuda_mul_mat_id_reference_q8k(ctx, dst);
-+        return;
-+    }
+ // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue fold)
+ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      if (native_f32_quant_requested(dst)) {
-         GGML_ASSERT(native_f32_quant_supported(dst));
-         GGML_ASSERT(f32_quant_hook(dst->src[0], dst->src[1], dst->src[2], dst, ctx.stream(), true));
+diff --git a/src/ggml-cuda/reference-q8k.cuh b/src/ggml-cuda/reference-q8k.cuh
+new file mode 100644
+index 000000000..aee2e15d6
 --- /dev/null
 +++ b/src/ggml-cuda/reference-q8k.cuh
 @@ -0,0 +1,147 @@

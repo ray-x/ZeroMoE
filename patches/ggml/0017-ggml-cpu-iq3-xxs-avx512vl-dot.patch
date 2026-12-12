@@ -5,9 +5,11 @@ bit 7 is the parity of the other seven) and applied with a masked subtract, repl
 _mm256_sign_epi8, as in the IQ2_XXS kernel (0009). Same integer arithmetic as the AVX2 path: bit-identical results
 (bench/iq3k/iq3_dot_bench.c: 0 mismatching rows over 4096 x 4096), 1.26-1.33x faster on one core.
 
+diff --git a/src/ggml-cpu/arch/x86/quants.c b/src/ggml-cpu/arch/x86/quants.c
+index 6a02e22a4..b8ad9bda2 100644
 --- a/src/ggml-cpu/arch/x86/quants.c
 +++ b/src/ggml-cpu/arch/x86/quants.c
-@@ -3521,7 +3521,65 @@
+@@ -3588,7 +3588,65 @@ void ggml_vec_dot_iq3_xxs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const
  
      const int nb = n / QK_K;
  

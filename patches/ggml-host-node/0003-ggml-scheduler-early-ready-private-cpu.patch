@@ -1,7 +1,9 @@
+diff --git a/src/ggml-backend.cpp b/src/ggml-backend.cpp
+index 6b95d7a4e..3dea91714 100644
 --- a/src/ggml-backend.cpp
 +++ b/src/ggml-backend.cpp
-@@ -23,6 +23,17 @@
- #include <unordered_map>
+@@ -24,6 +24,17 @@
+ #include <unordered_set>
  #include <vector>
  
 +#if defined(__GNUC__) && !defined(_WIN32)
@@ -18,7 +20,7 @@
  #ifdef __APPLE__
  #include <sys/types.h>
  #include <sys/sysctl.h>
-@@ -1873,9 +1884,25 @@
+@@ -2459,9 +2470,25 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
          int split_backend_id = split->backend_id;
          ggml_backend_t split_backend = sched->backends[split_backend_id];
  
@@ -45,7 +47,7 @@
              if (sched->events[prev_backend_id][sched->cur_copy] != NULL) {
                  ggml_backend_event_synchronize(sched->events[prev_backend_id][sched->cur_copy]);
              } else {
-@@ -1897,7 +1924,8 @@
+@@ -2493,7 +2520,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
          }
  
          if (!sched->callback_eval) {

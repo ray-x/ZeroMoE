@@ -1,9 +1,87 @@
 # Building ZeroMoE against a patched ggml
 
-Status 2026-10-23: the patch series is **ported to upstream llama.cpp `8baabd53b` (ggml 0.27.0)** and applies
-with plain `git apply` (no fuzz). The ggml that the earlier Ling and MiMo gates ran against was a prebuilt
-directory that was deleted by accident, and how it was patched had not been written down; this file and
-`scripts/build_ggml.sh` are now the record.
+Status 2026-12-12: the patch series is **ported to upstream llama.cpp `a48159cd9` (ggml 1.2.0)** and applies
+with GNU `patch -p1 -F0` (no fuzz). The port and a per-patch review against 1.2.0 are recorded under
+"Port to ggml 1.2.0" below. The earlier history (0.27.0, `8baabd53b`) follows it.
+
+## Port to ggml 1.2.0 (2026-12-12)
+
+Rebased with git's 3-way merge (each patch a commit on `8baabd53b`, rebased onto `a48159cd9`), then each patch
+was checked for three things: (1) is it upstream now, or does upstream have the same feature; (2) does a later
+patch or an upstream change override it; (3) does the engine still use it. The patch files were regenerated
+from the rebased commits.
+
+Upstream changes that shaped the port: CUDA fusion moved to `ggml-cuda/fusion.cu`; `ggml_cuda_mul_mat` and
+`ggml_cuda_mul_mat_id` return whether the scale was applied in-kernel; MMQ MUL_MAT_ID uses a compact tile list
+(`ntj`); every MUL_MAT_ID path (CPU and CUDA) skips id -1 and zeroes its row; few-row MMQ; flash attention
+takes `kv_rows` (`src[5]`) and an indexed bias (`src[6..7]`) and rotates the K/V blocks of a stream-k share;
+the scheduler copies host weights per split and prefetches computed inputs.
+
+Moved to `patches/obsolete` (upstream has them):
+
+| patch | upstream |
+|---|---|
+| 0023 expose plain MMQ | its exported entry points had no callers; the stream argument moved into 0027 |
+| 0024 exact MMID grid, conditional zero | compact tile list (exact grid); ids helper zeroes only skipped rows |
+| 0029 per-head attention mask | `s32` head stride in every FA kernel, `mask->ne[2] == 1` guards |
+| 0030 BF16 small mat-vec | identical heuristic in `ggml_cuda_should_use_mmvf` |
+| 0035 few-row MMQ | upstream few-row MMQ (#31533 and later), a superset (MUL_MAT_ID, NVFP4, F8) |
+| 0038 Inkling fusions | #33060, #33507, #33925, #33726 (`fusion.cu`, `inkling2.cu`) |
+| 0039 depth-mix float4 | #33507 |
+
+Reduced or changed in the port:
+
+| patch | change |
+|---|---|
+| 0002 | the -1 skip is upstream (CPU and CUDA); kept the serial small-batch quantization (its `ZEROMOE_MMID_PARALLEL_QUANT` A/B toggle removed) and the capability symbol |
+| 0003 | `zeromoe_ggml_cuda_get_captured_graph` returns nullptr (upstream captures a series of CUDA graphs and destroys each `cudaGraph_t` after instantiation; only a Qwen diagnostic and a bench spike call it); the unused `ZEROMOE_GGML_CUDA_GRAPH_CAPTURE_ON_FIRST_CALL` opt-in removed |
+| 0006 | dropped the full `dst` memset (upstream's helper zeroes skipped rows); kept the `ids_src1` initialization, which upstream lacks: with skipped slots the quantizers read uninitialized pool memory as row indices |
+| 0010 | early dispatch returns `false` (scale not folded); `native_f32_quant_requested` moved to `fusion.cuh`, checked by `fusion.cu`, and returns false when `dst->src[0]` is null (upstream's per-expert MUL_MAT_ID fallback passes slices with op MUL_MAT and no sources; `test-backend-ops` crashed on them) |
+| 0015 | zm-hc fusion guards moved into `fusion.cu` (`ggml_cuda_can_fuse`, `ggml_cuda_try_fuse`) |
+| 0019 | the F32-precision cuBLAS early return returns `false` (`ggml_cuda_mul_mat` now returns bool) |
+| 0020 | the window kernel now declines ops with sinks, `kv_rows` or an indexed bias; upstream's GQA packing for 2-4 query columns should be measured against it (GPU-only time) |
+| 0021 | the IQ1_M tile loader takes upstream's new `x_gate` argument |
+| 0027 | pair entry reuses upstream's ids path (`ggml_cuda_mul_mat_q_impl` with a second weight/output); its unused export removed |
+| 0032 | only `zeromoe_ggml_set_reference_q8` is left; the q8_1 reference sum, few-row MMQ, cp.async groups, L2 prefetch and q3_K scale unpack are upstream |
+| 0040 | descriptor keep-alive moved from `src[5..7]` (now `kv_rows`/bias) to `src[8..9]`; query positions copied into the descriptor; duplicate CPU `FLASH_ATTN_EXT` case merged |
+| 0041 | template flag plumbed through upstream's iter/process_tile/kernel; async variant only for DKQ 128, ncols2 1, F16 K/V |
+| 0043 | visible-block window intersected with upstream's rotated stream-k segments |
+| 0045 | dense ncols 2 fusion guard in `fusion.cu`, deferring to few-row MMQ; MMVF widening dropped (the MMVF kernel aborts on a fused ncols > 1 launch); MUL_MAT_ID limit is upstream |
+| host-node/0004 | uses upstream's `ggml_backend_sched_is_host_weight` and per-split copies; launch-ahead helper mirrors upstream's input loop |
+
+Unchanged in intent (rebased): 0001, 0004, 0005, 0009, 0012, 0013, 0014, 0016, 0017, 0018,
+0028, 0031, 0033, 0034, 0036, 0037, 0044, 0046, host-node 0001-0003.
+
+Verified 2026-12-12: the 36 patches apply to clean `a48159cd9` with `patch -p1 -F0` (no fuzz or offset);
+`scripts/build_ggml.sh` builds them for `86;120a`; upstream `test-backend-ops` (built from the same commit) passes
+23,765/23,765 cases on the RTX 5060 Ti (CUDA against CPU); ZeroMoE and `zeromoe_tests` build against it and every
+native test passes. Every `ggml_*`/`zeromoe_*` symbol the binary imports is exported, except two weak hooks that no
+patch ever provided (`zeromoe_sched_timing_window`, a diagnostic, and `zeromoe_ggml_sched_set_ring_copy_override`,
+used only by the resident-plane prefill experiment). Engine change: `ggml_mul_mat_set_prec` was removed upstream;
+the GLM-5 next-layer attention now calls `ggml_prec_set_acc`.
+
+Overlaps to settle by measurement, not removed:
+
+- Inkling 0033/0040/0041/0043 implement the relative-position bias that upstream's `ggml_flash_attn_ext_set_bias`
+  (indexed bias, built for Inkling 2) now covers; moving Inkling to it would retire four patches.
+- Upstream chooses few-row MMQ by heuristic; before 1.2.0 ZeroMoE used it only for reference-q8 matmuls. The
+  Qwen MTP/DFlash2 verify widths (2-8 rows) may now take it (speed, not correctness: see below).
+- 0020 against upstream's GQA-packed MMA for 2-4 query columns.
+
+### Qwen4 output change on 1.2.0 (explained 2026-12-12)
+
+Qwen4-35B text changes from the first token on 1.2.0 (greedy too). The cause is an upstream accuracy fix, not a port
+error: llama.cpp `8fc037672` ("cuda: potential fix for Q8_1 correction sum", #31247, after the 0.27.0 pin) makes
+the CUDA MMQ activation quantizer compute each Q8_1 block's correction sum from the quantized values. The K-quants
+with block minimums (Q4_K, Q5_K) use that sum; with the old float sum their batched MMQ (two or more rows; MMVQ
+is unaffected) was 2.4x less accurate. Standalone `mul_mat` against float64 (K=256, M=8192, 38 rows, RTX 5060 Ti):
+Q5_K rel. RMS 1.32e-2 (worst row 2.9e-2) on 0.27.0, 5.5e-3 (worst 6.2e-3) on 1.2.0, CPU 7.2e-3; Q6_K and Q8_0
+unchanged. Qwen4's prefill runs its dense projections on the Q5_K-requantized dense arena (`graph_dense_requant`),
+so every prefill hyper-connection and projection had the larger error: layer 0's hyper-connection output was
+13-15% from a float64 reference on 0.27.0 and 0.6-2.9% on 1.2.0 (decode, identical in both, is at 3.1%).
+Reverting only that change in a 1.2.0 tree makes layer 0 bit-identical to 0.27.0. The rest of the difference starts
+as 1e-7 rounding in the GDN block and grows through activation quantization; it is noise of the same size as forcing
+cuBLAS to F32 compute (mean |dNLL| 0.063 vs 0.082). The MTP/DFlash2 reference text hashes must be re-recorded on 1.2.0.
 
 ## Rules
 
@@ -91,9 +169,9 @@ prompt, IQ3_XXS) it moved prefill from 1,931 to 2,186 tok/s (+13%, two
 alternating off/on pairs) with identical 64-token output and 47 pair-kernel
 executions per run. IQ2_S has not been measured on a model.
 
-The GGML prefill baseline includes patch 0024. It sizes the MMQ grid from
-per-expert route bounds and skips destination zero-fill when every valid row
-will be written. On the 15,639-token IQ3 workload, patch 0024 moved prefill
+Before ggml 1.2.0 the GGML prefill baseline included patch 0024 (now in `patches/obsolete`: upstream's
+compact tile list sizes the MMQ grid exactly and its ids helper zeroes only the skipped rows). It sized the MMQ
+grid from per-expert route bounds and skipped destination zero-fill when every valid row would be written. On the 15,639-token IQ3 workload, patch 0024 moved prefill
 from 1,799–1,801 to 1,916–1,933 tok/s (+6.4–7%) with a bit-identical 64-token
 stream, SHA-256 edc0d4de969ebc014b6d575735312a4df99fb502417f1964fb86f9e34192fc55.
 The gate/up A/B below is a later source state and is a separate comparison.

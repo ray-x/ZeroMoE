@@ -1,8 +1,8 @@
 diff --git a/src/ggml-impl.h b/src/ggml-impl.h
-index ae26e0c..23f2e5e 100644
+index eff2d5779..a1ac1833e 100644
 --- a/src/ggml-impl.h
 +++ b/src/ggml-impl.h
-@@ -361,7 +361,7 @@ struct ggml_cgraph {
+@@ -404,7 +404,7 @@ struct ggml_cgraph {
  // returns a slice of cgraph with nodes [i0, i1)
  // the slice does not have leafs or gradients
  // if you need the gradients, get them from the original graph

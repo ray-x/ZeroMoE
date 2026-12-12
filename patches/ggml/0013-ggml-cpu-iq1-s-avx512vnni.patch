@@ -1,7 +1,8 @@
 diff --git a/src/ggml-cpu/arch/x86/quants.c b/src/ggml-cpu/arch/x86/quants.c
+index 75010c0f7..b392bb84e 100644
 --- a/src/ggml-cpu/arch/x86/quants.c
 +++ b/src/ggml-cpu/arch/x86/quants.c
-@@ -3789,7 +3789,58 @@
+@@ -3984,7 +3984,58 @@ void ggml_vec_dot_iq1_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
  
      const int nb = n / QK_K;
  

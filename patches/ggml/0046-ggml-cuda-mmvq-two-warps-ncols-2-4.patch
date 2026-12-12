@@ -17,10 +17,12 @@ The change had been carried as an unrecorded edit in a local ggml build since
 A __launch_bounds__ minBlocksPerMultiprocessor=2 hint carried with it was
 measured separately and makes no difference (151.9 vs 152.2, 155.6 vs 155.4).
 
---- a/src/ggml-cuda/mmvq.cu	2026-12-12 14:56:33.914563521 +1100
-+++ b/src/ggml-cuda/mmvq.cu	2026-12-12 14:56:33.915563524 +1100
-@@ -449,10 +449,11 @@
-     if (table_id == MMVQ_PARAMETERS_GENERIC) {
+diff --git a/src/ggml-cuda/mmvq.cu b/src/ggml-cuda/mmvq.cu
+index 1ac5c7438..61b4e7e73 100644
+--- a/src/ggml-cuda/mmvq.cu
++++ b/src/ggml-cuda/mmvq.cu
+@@ -508,10 +508,11 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
+         }
          switch (ncols_dst) {
              case 1:
 +                return 4;

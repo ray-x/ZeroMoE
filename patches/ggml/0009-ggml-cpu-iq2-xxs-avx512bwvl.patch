@@ -23,10 +23,10 @@ CommitDate: Tue Oct 13 14:23:30 2026 +1100
     Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
 
 diff --git a/src/ggml-cpu/arch/x86/quants.c b/src/ggml-cpu/arch/x86/quants.c
-index 61e032f42..18c377655 100644
+index 045b5366c..75010c0f7 100644
 --- a/src/ggml-cpu/arch/x86/quants.c
 +++ b/src/ggml-cpu/arch/x86/quants.c
-@@ -2858,7 +2858,70 @@ void ggml_vec_dot_iq2_xxs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const
+@@ -2987,7 +2987,70 @@ void ggml_vec_dot_iq2_xxs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const
  
      const int nb = n / QK_K;
  

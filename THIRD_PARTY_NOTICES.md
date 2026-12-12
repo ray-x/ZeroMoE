@@ -7,7 +7,7 @@ licenses; the notices below are reproduced as required.
 
 | Component | Version / revision | How it is used | Copyright |
 |---|---|---|---|
-| [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp) | `8baabd53b77d1c48c6ef8d3b620436292f3f6231` (ggml 0.27.0) | ggml is fetched at configure time and linked into every CUDA build; ZeroMoE applies its own patches. No llama.cpp runtime code is linked. | Copyright (c) 2023-2026 The ggml authors |
+| [llama.cpp / ggml](https://github.com/ggml-org/llama.cpp) | `a48159cd9903ccaaa585f393ec086a0a921d89b5` (ggml 1.2.0) | ggml is fetched at configure time and linked into every CUDA build; ZeroMoE applies its own patches. No llama.cpp runtime code is linked. | Copyright (c) 2023-2026 The ggml authors |
 | [nlohmann/json](https://github.com/nlohmann/json) | v3.11.3 | Fetched by the build and linked into the API server. | Copyright (c) 2013-2022 Niels Lohmann |
 | [cpp-httplib](https://github.com/yhirose/cpp-httplib) | `5bcfea7b90575c80a3e54a6967b11b39afa60d5c` | Fetched by the build and linked into the API server. | Copyright (c) 2017 Yuji Hirose |
 

@@ -1,6 +1,8 @@
+diff --git a/src/ggml-backend.cpp b/src/ggml-backend.cpp
+index e5dd6468e..6b95d7a4e 100644
 --- a/src/ggml-backend.cpp
 +++ b/src/ggml-backend.cpp
-@@ -636,7 +636,48 @@
+@@ -845,7 +845,48 @@ ggml_backend_dev_t ggml_backend_get_device(ggml_backend_t backend) {
  
  // backend copy
  
@@ -49,7 +51,7 @@
      GGML_ASSERT(ggml_are_same_layout(src, dst) && "cannot copy tensors with different layouts");
  
      if (src == dst) {
-@@ -1574,7 +1615,15 @@
+@@ -1914,7 +1955,15 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                          const int n_copies_for_src =
                              (src->flags & GGML_TENSOR_FLAG_INPUT) ? sched->n_copies : 1;
                          for (int c = 0; c < n_copies_for_src; c++) {
@@ -63,6 +65,6 @@
 +                                 !ggml_is_contiguous(src))
 +                                    ? ggml_dup_tensor(sched->ctx, src)
 +                                    : ggml_dup_tensor_layout(sched->ctx, src);
-                             ggml_format_name(tensor_copy, "%s#%s#%d", ggml_backend_name(backend), src->name, c);
-                             if (sched->n_copies > 1) {
-                                 ggml_set_input(tensor_copy);
+                             if (is_split_host_copy) {
+                                 ggml_format_name(tensor_copy, "s%d#%s#%s", i_split, ggml_backend_name(backend), src->name);
+                             } else {

@@ -1,8 +1,27 @@
+diff --git a/include/ggml-rpc.h b/include/ggml-rpc.h
+index 998cdfe32..04fe40b5f 100644
+--- a/include/ggml-rpc.h
++++ b/include/ggml-rpc.h
+@@ -8,10 +8,10 @@ extern "C" {
+ 
+ #define RPC_PROTO_MAJOR_VERSION    11
+ #define RPC_PROTO_MINOR_VERSION    0
+-#define RPC_PROTO_PATCH_VERSION    0
++#define RPC_PROTO_PATCH_VERSION    1
+ 
+ #ifdef  __cplusplus
+-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
++static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
+ #endif
+ 
+ #define GGML_RPC_MAX_SERVERS       16
+diff --git a/include/ggml.h b/include/ggml.h
+index f1a3b11b1..0842a9708 100644
 --- a/include/ggml.h
 +++ b/include/ggml.h
-@@ -601,6 +601,11 @@
+@@ -435,6 +435,11 @@ extern "C" {
  
-         GGML_OP_GLU,
+         GGML_OP_SIGMOID_BACK,
  
 +        // ZeroMoE: one routed matmul for gate and up. The result is
 +        // [n_ff, topk, 2*S]: planes [0,S) are gate rows and [S,2S) up rows, so
@@ -12,9 +31,9 @@
          GGML_OP_COUNT,
      };
  
-@@ -1508,6 +1513,13 @@
-             struct ggml_tensor  * b,
-             struct ggml_tensor  * ids);
+@@ -1359,6 +1364,13 @@ extern "C" {
+             struct ggml_tensor  * scale_as,
+             struct ggml_tensor  * scale_b);
  
 +    GGML_API struct ggml_tensor * ggml_mul_mat_id_pair(
 +            struct ggml_context * ctx,
@@ -26,27 +45,81 @@
      // A: m columns, n rows,
      // B: p columns, n rows,
      // result is m columns, p rows
---- a/include/ggml-rpc.h
-+++ b/include/ggml-rpc.h
-@@ -8,10 +8,10 @@
- 
- #define RPC_PROTO_MAJOR_VERSION    8
- #define RPC_PROTO_MINOR_VERSION    0
--#define RPC_PROTO_PATCH_VERSION    0
-+#define RPC_PROTO_PATCH_VERSION    1
- 
- #ifdef  __cplusplus
--static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
-+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT has changed - update RPC_PROTO_PATCH_VERSION");
- #endif
- 
- #define GGML_RPC_MAX_SERVERS       16
+diff --git a/src/ggml-cpu/ggml-cpu.c b/src/ggml-cpu/ggml-cpu.c
+index 98db60e25..dd085f036 100644
+--- a/src/ggml-cpu/ggml-cpu.c
++++ b/src/ggml-cpu/ggml-cpu.c
+@@ -2236,6 +2236,8 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+             {
+                 ggml_compute_forward_unary(params, tensor);
+             } break;
++        case GGML_OP_MOE_GATE_UP:
++            GGML_ABORT("GGML_OP_MOE_GATE_UP is CUDA-only");
+         case GGML_OP_GLU:
+             {
+                 ggml_compute_forward_glu(params, tensor);
+diff --git a/src/ggml-cpu/ggml-cpu.cpp b/src/ggml-cpu/ggml-cpu.cpp
+index 4c6499dfe..2c0f645f1 100644
+--- a/src/ggml-cpu/ggml-cpu.cpp
++++ b/src/ggml-cpu/ggml-cpu.cpp
+@@ -448,6 +448,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+             const char * id = ggml_internal_op_id(op);
+             return id == NULL || ggml_cpu_internal_op_supported(id);
+         }
++        case GGML_OP_MOE_GATE_UP:
++            return false;
+         case GGML_OP_CPY:
+         case GGML_OP_SET_ROWS:
+             return
+diff --git a/src/ggml-cuda/ggml-cuda.cu b/src/ggml-cuda/ggml-cuda.cu
+index 9d0482138..7db4bb305 100644
+--- a/src/ggml-cuda/ggml-cuda.cu
++++ b/src/ggml-cuda/ggml-cuda.cu
+@@ -2849,6 +2849,24 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+                     ggml_cuda_op_mul_mat_scale(ctx, dst);
+                 }
+             } break;
++        case GGML_OP_MOE_GATE_UP: {
++            // dst is [n_ff, topk, 2*S]; each half has the packed strides of a
++            // contiguous [n_ff, topk, S] tensor, so the two descriptors differ
++            // only in ne[2] and the data offset.
++            struct ggml_tensor d_gate = *dst;
++            struct ggml_tensor d_up   = *dst;
++            d_gate.ne[2] = dst->ne[2] / 2;
++            d_up.ne[2]   = dst->ne[2] / 2;
++            d_up.data    = (char *) dst->data + ggml_nbytes(dst) / 2;
++            // Restore the linear expert axis from the staging view.
++            ggml_tensor up_w = *dst->src[1];
++            up_w.ne[2] *= up_w.ne[3];
++            up_w.ne[3] = 1;
++            up_w.nb[3] = up_w.ne[2] * up_w.nb[2];
++            ggml_cuda_mul_mat_q_pair(ctx, dst->src[0], dst->src[2], dst->src[3],
++                                     &up_w, &d_gate, &d_up, ctx.stream());
++            break;
++        }
+         case GGML_OP_OUT_PROD:
+             ggml_cuda_out_prod(ctx, dst);
+             break;
+@@ -4302,6 +4320,10 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+                 default:
+                     return false;
+             }
++        case GGML_OP_MOE_GATE_UP:
++            return op->src[2]->type == GGML_TYPE_F32 &&
++                ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) &&
++                (op->src[0]->type == GGML_TYPE_IQ3_XXS || op->src[0]->type == GGML_TYPE_IQ2_S);
+         case GGML_OP_MUL_MAT:
+         case GGML_OP_MUL_MAT_ID:
+             {
+diff --git a/src/ggml.c b/src/ggml.c
+index 466f8cc38..6a9f61294 100644
 --- a/src/ggml.c
 +++ b/src/ggml.c
-@@ -1110,9 +1110,10 @@
-     "OPT_STEP_SGD",
+@@ -1118,9 +1118,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "SLEEP",
  
-     "GLU",
+     "SIGMOID_BACK",
++
 +    "MOE_GATE_UP",
  };
  
@@ -55,10 +128,11 @@
  
  static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
      "none",
-@@ -1225,9 +1226,10 @@
-     "sgd(x)",
+@@ -1235,9 +1237,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "sleep(x)",
  
-     "glu(x)",
+     "sigmoid_back(x)",
++
 +    "MOE_GATE_UP",
  };
  
@@ -67,7 +141,7 @@
  
  static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
  
-@@ -3436,6 +3438,41 @@
+@@ -3541,6 +3545,41 @@ struct ggml_tensor * ggml_mul_mat_id_ext(
      return result;
  }
  
@@ -109,7 +183,7 @@
  // ggml_out_prod
  
  static inline bool ggml_can_out_prod(const struct ggml_tensor * t0, const struct ggml_tensor * t1) {
-@@ -6791,6 +6828,9 @@
+@@ -7021,6 +7060,9 @@ static void ggml_compute_backward(
      const bool src2_needs_grads = src2 && isrc2 != GGML_HASHSET_FULL && ggml_bitset_get(hash_set->used, isrc2) && grads_needed[isrc2];
  
      switch (tensor->op) {
@@ -119,63 +193,3 @@
          case GGML_OP_DUP: {
              if (src0_needs_grads) {
                  ggml_add_or_set(ctx, cgraph, isrc0, grad);
---- a/src/ggml-cpu/ggml-cpu.c
-+++ b/src/ggml-cpu/ggml-cpu.c
-@@ -2093,6 +2093,8 @@
-             {
-                 ggml_compute_forward_unary(params, tensor);
-             } break;
-+        case GGML_OP_MOE_GATE_UP:
-+            GGML_ABORT("GGML_OP_MOE_GATE_UP is CUDA-only");
-         case GGML_OP_GLU:
-             {
-                 ggml_compute_forward_glu(params, tensor);
---- a/src/ggml-cpu/ggml-cpu.cpp
-+++ b/src/ggml-cpu/ggml-cpu.cpp
-@@ -440,6 +440,8 @@
-     }
- 
-     switch (op->op) {
-+        case GGML_OP_MOE_GATE_UP:
-+            return false;
-         case GGML_OP_CPY:
-         case GGML_OP_SET_ROWS:
-             return
---- a/src/ggml-cuda/ggml-cuda.cu
-+++ b/src/ggml-cuda/ggml-cuda.cu
-@@ -2551,6 +2551,24 @@
-         case GGML_OP_MUL_MAT_ID:
-             ggml_cuda_mul_mat_id(ctx, dst);
-             break;
-+        case GGML_OP_MOE_GATE_UP: {
-+            // dst is [n_ff, topk, 2*S]; each half has the packed strides of a
-+            // contiguous [n_ff, topk, S] tensor, so the two descriptors differ
-+            // only in ne[2] and the data offset.
-+            struct ggml_tensor d_gate = *dst;
-+            struct ggml_tensor d_up   = *dst;
-+            d_gate.ne[2] = dst->ne[2] / 2;
-+            d_up.ne[2]   = dst->ne[2] / 2;
-+            d_up.data    = (char *) dst->data + ggml_nbytes(dst) / 2;
-+            // Restore the linear expert axis from the staging view.
-+            ggml_tensor up_w = *dst->src[1];
-+            up_w.ne[2] *= up_w.ne[3];
-+            up_w.ne[3] = 1;
-+            up_w.nb[3] = up_w.ne[2] * up_w.nb[2];
-+            ggml_cuda_mul_mat_q_pair(ctx, dst->src[0], dst->src[2], dst->src[3],
-+                                     &up_w, &d_gate, &d_up, ctx.stream());
-+            break;
-+        }
-         case GGML_OP_OUT_PROD:
-             ggml_cuda_out_prod(ctx, dst);
-             break;
-@@ -5847,6 +5865,10 @@
-                 default:
-                     return false;
-             }
-+        case GGML_OP_MOE_GATE_UP:
-+            return op->src[2]->type == GGML_TYPE_F32 &&
-+                ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1]) &&
-+                (op->src[0]->type == GGML_TYPE_IQ3_XXS || op->src[0]->type == GGML_TYPE_IQ2_S);
-         case GGML_OP_MUL_MAT:
-         case GGML_OP_MUL_MAT_ID:
-             {

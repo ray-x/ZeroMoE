@@ -6,28 +6,17 @@ separate multiply and add roundings), verified bit-identical on decode logits. N
 never consume a tagged node.
 
 diff -ruN a/src/ggml-cuda/ggml-cuda.cu b/src/ggml-cuda/ggml-cuda.cu
---- a/src/ggml-cuda/ggml-cuda.cu	2026-10-28 09:24:11.430087913 +1100
-+++ b/src/ggml-cuda/ggml-cuda.cu	2026-10-28 09:24:11.432138240 +1100
-@@ -62,6 +62,7 @@
- #include "ggml-cuda/gla.cuh"
- #include "ggml-cuda/gated_delta_net.cuh"
- #include "ggml-cuda/dsv4-hc.cuh"
-+#include "ggml-cuda/zm-hc.cuh"
- #include "ggml-cuda/set.cuh"
- #include "ggml-cuda/set-rows.cuh"
- #include "ggml-cuda/pad_reflect_1d.cuh"
-@@ -2304,6 +2305,10 @@
-             break;
-         case GGML_OP_ADD:
-         case GGML_OP_ADD1: // TODO: more efficient implementation
-+            if (ggml_cuda_is_zm_hc(dst)) {
-+                ggml_cuda_op_zm_hc(ctx, dst);
-+                break;
-+            }
-             ggml_cuda_op_add(ctx, dst);
-             break;
-         case GGML_OP_ADD_ID:
-@@ -3540,6 +3545,12 @@
+diff --git a/src/ggml-cuda/fusion.cu b/src/ggml-cuda/fusion.cu
+index de651e318..50dfd8574 100644
+--- a/src/ggml-cuda/fusion.cu
++++ b/src/ggml-cuda/fusion.cu
+@@ -1,4 +1,5 @@
+ #include "fusion.cuh"
++#include "zm-hc.cuh"
+ #include "graph.cuh"
+ #include "binbcast.cuh"
+ #include "dsv4-hc.cuh"
+@@ -1043,6 +1044,12 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
      GGML_ASSERT(unary_ops.size() == num_unary);
  #endif
  
@@ -40,10 +29,10 @@ diff -ruN a/src/ggml-cuda/ggml-cuda.cu b/src/ggml-cuda/ggml-cuda.cu
      const auto is_equal = [](const std::initializer_list<enum ggml_op> & list1,
                               const std::initializer_list<enum ggml_op> & list2) {
          return std::equal(list1.begin(), list1.end(), list2.begin(), list2.end());
-@@ -3826,6 +3837,13 @@
+@@ -2648,6 +2655,13 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
  
-     ggml_tensor * node = cgraph->nodes[i];
- 
+ // try and fuse nodes and return the number of nodes to skip
+ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 +    // ZeroMoE hyper-connection ops ride on ADD nodes: never let a neighbouring fusion pattern consume them.
 +    for (int zi = 0; zi < 6 && i + zi < cgraph->n_nodes; ++zi) {
 +        if (ggml_cuda_is_zm_hc(cgraph->nodes[i + zi])) {
@@ -51,12 +40,37 @@ diff -ruN a/src/ggml-cuda/ggml-cuda.cu b/src/ggml-cuda/ggml-cuda.cu
 +        }
 +    }
 +
-     if (node->op == GGML_OP_MUL_MAT_ID && cuda_ctx->stream_context().concurrent_events.empty() &&
-             ggml_cuda_match_shared_expert(cgraph, i, i + 3) &&
-             ggml_cuda_should_fuse_mul_mat_vec_q(cgraph->nodes[i + 2]->src[1])) {
-diff -ruN a/src/ggml-cuda/zm-hc.cu b/src/ggml-cuda/zm-hc.cu
---- a/src/ggml-cuda/zm-hc.cu	1970-01-01 10:00:00.000000000 +1000
-+++ b/src/ggml-cuda/zm-hc.cu	2026-10-28 09:24:34.004128434 +1100
+     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
+         return n;
+     }
+diff --git a/src/ggml-cuda/ggml-cuda.cu b/src/ggml-cuda/ggml-cuda.cu
+index 0c6b9be9d..e8db6866c 100644
+--- a/src/ggml-cuda/ggml-cuda.cu
++++ b/src/ggml-cuda/ggml-cuda.cu
+@@ -64,6 +64,7 @@
+ #include "ggml-cuda/gla.cuh"
+ #include "ggml-cuda/gated_delta_net.cuh"
+ #include "ggml-cuda/dsv4-hc.cuh"
++#include "ggml-cuda/zm-hc.cuh"
+ #include "ggml-cuda/set.cuh"
+ #include "ggml-cuda/set-rows.cuh"
+ #include "ggml-cuda/pad_reflect_1d.cuh"
+@@ -2667,6 +2668,10 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+             ggml_cuda_dup(ctx, dst);
+             break;
+         case GGML_OP_ADD:
++            if (ggml_cuda_is_zm_hc(dst)) {
++                ggml_cuda_op_zm_hc(ctx, dst);
++                break;
++            }
+             ggml_cuda_op_add(ctx, dst);
+             break;
+         case GGML_OP_ADD_ID:
+diff --git a/src/ggml-cuda/zm-hc.cu b/src/ggml-cuda/zm-hc.cu
+new file mode 100644
+index 000000000..2ea4104db
+--- /dev/null
++++ b/src/ggml-cuda/zm-hc.cu
 @@ -0,0 +1,65 @@
 +#include "zm-hc.cuh"
 +
@@ -123,9 +137,11 @@ diff -ruN a/src/ggml-cuda/zm-hc.cu b/src/ggml-cuda/zm-hc.cu
 +extern "C" int zeromoe_ggml_cuda_hc_fused_version(void) {
 +    return 1;
 +}
-diff -ruN a/src/ggml-cuda/zm-hc.cuh b/src/ggml-cuda/zm-hc.cuh
---- a/src/ggml-cuda/zm-hc.cuh	1970-01-01 10:00:00.000000000 +1000
-+++ b/src/ggml-cuda/zm-hc.cuh	2026-10-28 09:24:11.432795361 +1100
+diff --git a/src/ggml-cuda/zm-hc.cuh b/src/ggml-cuda/zm-hc.cuh
+new file mode 100644
+index 000000000..c6d58bb9f
+--- /dev/null
++++ b/src/ggml-cuda/zm-hc.cuh
 @@ -0,0 +1,11 @@
 +#pragma once
 +#include "common.cuh"

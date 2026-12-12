@@ -469,7 +469,7 @@ find_package(OpenMP)
 # ---------------------------------------------------------------------------
 # Default to a stable, verified ggml tag in the ggerganov/ggml repo.
 # (The old "b3923" string was not a valid tag in either ggml or llama.cpp.)
-set(ZEROMOE_GGML_COMMIT "8baabd53b77d1c48c6ef8d3b620436292f3f6231" CACHE STRING "llama.cpp commit whose ggml/ directory is built (used when the third_party/llama.cpp submodule is absent)")
+set(ZEROMOE_GGML_COMMIT "a48159cd9903ccaaa585f393ec086a0a921d89b5" CACHE STRING "llama.cpp commit whose ggml/ directory is built (used when the third_party/llama.cpp submodule is absent)")
 set(ZEROMOE_GGML_ROOT "" CACHE PATH "Path to a local ggml checkout (fetched automatically if empty)")
 
 # Disable ggml backends not used by this engine. GGML_CUDA is initialized
