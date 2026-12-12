@@ -177,6 +177,7 @@ bool glm_graph_dflash2_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
       target, *runtime, spec, prompt, distribution, rng,
       [&](int token) { return spec_emit_token(sequence, token, eos_id, emit); }, stats, error,
       greedy);
+  spec_dump_tokens(engine.spec_follow_dump, std::vector<int>(sequence.begin() + long(n), sequence.end()));
   mtp_graph_report(stats);
   return ok;
 }

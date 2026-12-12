@@ -227,7 +227,8 @@ differ at near-tie tokens, because ggml's S > 1 kernels round differently from S
 | config | `spec_type = "draft-mtp"`, `spec_draft_model = <MTP GGUF>`, `mtp_graph = true` | `spec_type = "dflash2"`, `spec_draft_model = <.safetensors>`, optional `spec_dflash2_config = <config.json>` |
 | draft | `models/glm/glm5next_mtp_graph.cpp` (NextN block, dense latent attention, own F16 K/V) | `models/glm/glm_dflash2_graph.cpp` (5 layers, grouped convs, injected target features, candidate selector) |
 | driver | `core/glm_graph_mtp.cpp` -> `speculate()` | `core/glm_graph_dflash2.cpp` -> `speculate_block()` (`models/graph/block_speculation.hpp`) |
-| draft device | `mtp_draft_device` (default: trunk device); ~5 GiB | same; ~2.7 GiB + LM-head copy |
+| draft device | `mtp_draft_device` (default: trunk device); budget computed from the loaded draft (`glm5next_mtp::draft_budget_bytes`: ~5 GiB, ~0.8 GiB with `graph_mtp_cpu_experts`) | same; ~2.7 GiB + LM-head copy |
+| identical-text benchmarks | `spec_follow_tokens = <ids file>` (greedy: emit these ids), `spec_follow_dump = <path>` (write a run's ids) | `spec_follow_dump` only |
 | acceptance (palindrome prompt, 96-192 greedy tokens, k = 7) | d1 71-77%, d2 63-71%, d3 59-71%; 2.8 tokens per cycle | d1 76%, d2 69%, d3 71%, d4 77%; 3.25 tokens per cycle |
 
 Per-position acceptance is `accepted/judged` (the `[MTP-GRAPH-POS]` log line); deeper drafts are not judged after a

@@ -30,5 +30,11 @@ std::unique_ptr<zeromoe::graph::MtpGraphRuntime> create(
     std::shared_ptr<StreamingEngine> owner, const Options &options,
     std::string &error);
 
+// Device bytes the draft built by create() needs at `capacity` positions: the NextN block's tensors (without the
+// routed experts when they run on the CPU), the copy of the trunk's output.weight, the F16 latent K/V, tensor
+// alignment and a workspace cushion. 0 when the trunk/MTP pair is not a valid GLM draft. The single source of truth
+// for the draft's admission budget and for the memory the second-GPU plan keeps free for it.
+size_t draft_budget_bytes(const StreamingEngine &engine, int capacity, bool cpu_experts);
+
 } // namespace glm5next_mtp
 #endif

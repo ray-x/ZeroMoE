@@ -22,8 +22,6 @@ namespace {
 
 using namespace zeromoe::graph;
 
-constexpr size_t kDraftBudgetBytes = size_t{6} << 30;  // NextN weights + head copy + K/V + workspace
-
 }  // namespace
 
 bool glm_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
@@ -34,7 +32,7 @@ bool glm_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
                        int eos_id, const SpecDistribution &distribution,
                        std::vector<int> &sequence, std::mt19937 &rng,
                        const MtpEmitFn &emit, std::string &error,
-                       const SpecGreedy &greedy) {
+                       const SpecGreedy &greedy, const SpecSupport &support) {
   error.clear();
   const auto &c = engine.model_file.architecture_config;
   const size_t D = size_t(c.hidden), V = size_t(c.vocab);
@@ -103,9 +101,13 @@ bool glm_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
                        ? engine.mtp_draft_device
                        : (engine.gpu_device_id >= 0 ? engine.gpu_device_id : 0);
   options.capacity = max_position;
-  options.device_budget = kDraftBudgetBytes;
   options.cpu_experts = zeromoe::graphsettings::active_settings().tun.mtp_cpu_experts.value != 0;
   options.cpu_threads = engine.omp_max_threads;
+  options.device_budget = glm5next_mtp::draft_budget_bytes(engine, options.capacity, options.cpu_experts);
+  if (!options.device_budget) {
+    error = "the MTP GGUF is not a valid GLM NextN draft for this trunk";
+    return false;
+  }
   std::shared_ptr<StreamingEngine> borrowed(std::shared_ptr<void>(), &engine);
   const auto setup_started = std::chrono::steady_clock::now();
   auto runtime = glm5next_mtp::create(borrowed, options, error);
@@ -143,14 +145,18 @@ bool glm_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
   GraphMtpDraft draft(
       std::move(runtime),
       [&engine](int token, float *out) { return spec_embed_token(engine, token, out); }, D);
-  const SpecConfig config{V, D, max_draft, max_new_tokens, eos_id, max_position, /*batch_verify=*/true};
+  SpecConfig config{V, D, max_draft, max_new_tokens, eos_id, max_position, /*batch_verify=*/true};
+  if (!spec_load_follow(engine.spec_follow_tokens, max_new_tokens, config.follow, error)) return false;
+  if (!config.follow.empty())
+    LOG_INFO("[GLM-MTP] following %zu given tokens (%s)\n", config.follow.size(), engine.spec_follow_tokens.c_str());
   SpecStats stats;
   TimedDraft timed_draft(draft);
   const auto speculate_started = std::chrono::steady_clock::now();
   const bool ok = speculate(
       target, timed_draft, config, prompt, distribution, rng,
       [&](int token) { return spec_emit_token(sequence, token, eos_id, emit); }, stats,
-      error, greedy);
+      error, greedy, support);
+  spec_dump_tokens(engine.spec_follow_dump, std::vector<int>(sequence.begin() + long(n), sequence.end()));
   LOG_INFO("[GLM-MTP-PROFILE] speculate=%.1f ms, draft steps=%d total %.1f ms (%.2f ms each)\n",
            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - speculate_started).count(),
            timed_draft.steps, timed_draft.ms, timed_draft.steps ? timed_draft.ms / timed_draft.steps : 0.0);
@@ -165,7 +171,7 @@ bool glm_graph_mtp_run(StreamingEngine &, RAMSafetyManager &, LockFreePrefetcher
                        const std::vector<float> &, int, int,
                        const zeromoe::graph::SpecDistribution &, std::vector<int> &,
                        std::mt19937 &, const MtpEmitFn &, std::string &error,
-                       const zeromoe::graph::SpecGreedy &) {
+                       const zeromoe::graph::SpecGreedy &, const zeromoe::graph::SpecSupport &) {
   error = "graph-native GLM MTP requires the CUDA build";
   return false;
 }

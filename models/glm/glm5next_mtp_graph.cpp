@@ -416,6 +416,30 @@ std::shared_ptr<MtpGraphState> build(std::shared_ptr<StreamingEngine> owner,
 }
 }  // namespace
 
+size_t draft_budget_bytes(const StreamingEngine &engine, int capacity, bool cpu_experts) {
+  Config c;
+  std::string error;
+  if (!read_config(engine, capacity, c, error)) return 0;
+  const std::string prefix = "blk." + std::to_string(c.layer) + ".";
+  size_t weights = 0, tensors = 1;
+  for (const auto &[name, meta] : engine.mtp_model_file.tensors) {
+    if (!name.starts_with(prefix)) continue;
+    const bool routed = name.ends_with("ffn_gate_exps.weight") || name.ends_with("ffn_up_exps.weight") ||
+                        name.ends_with("ffn_down_exps.weight");
+    if (cpu_experts && routed) continue;
+    weights += meta.size_bytes;
+    ++tensors;
+  }
+  const auto *head = resident(engine, "output.weight");
+  if (!head) return 0;
+  weights += head->meta.size_bytes;
+  const size_t padding = tensors * 512;  // ggml tensor alignment in the backend buffer
+  const size_t kv_rows = static_cast<size_t>(((int64_t{capacity} + 255) / 256) * 256);
+  const size_t state = kv_rows * static_cast<size_t>(c.kv_lora) * sizeof(ggml_fp16_t);  // F16 latent K/V
+  constexpr size_t kCushion = 128ull << 20;  // scheduler workspace, mask, allocation granularity
+  return weights + padding + state + kCushion;
+}
+
 std::unique_ptr<MtpGraphRuntime> create(std::shared_ptr<StreamingEngine> owner,
                                         const Options &options, std::string &error) {
   error.clear();

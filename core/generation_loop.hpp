@@ -1496,8 +1496,8 @@ const bool token_loop_diag_enabled =
                 return false;
             return !cancelled();
         };
-        // MTP is graph-native only (engine_runner_model.cpp refuses any other MTP at startup); GLM's NextN runs in the
-        // cluster driver, not here.
+        // Speculation is graph-native only (engine_runner_model.cpp refuses any other MTP at startup): Inkling's DSpark,
+        // GLM5NEXT NextN/DFlash2 and Qwen4Exp MTP/DFlash2 below. The two-host pipelines live in core/cluster_range_net.cpp.
         if (inkling_dspark_ready) {
             const int first_token = zeromoe::graph::detail::greedy_argmax_with_repetition_penalty(
                 logits, sequence, prompt_ids.size(), 1.0f);
@@ -1528,7 +1528,6 @@ const bool token_loop_diag_enabled =
                 [&](std::span<const float> step_logits,
                     const std::vector<int> &context, std::vector<float> &probs) {
                     ZE_NVTX("mtp.sampling");
-                    const auto t_probs = std::chrono::steady_clock::now();
                     if (const float penalty = repeat_penalty;
                         penalty != 1.0f) {
                         mtp_sampling_work.assign(step_logits.begin(),
@@ -1549,18 +1548,6 @@ const bool token_loop_diag_enabled =
                         Sampler::probabilities(step_logits, temperature,
                                                top_p, top_k, probs,
                                                zeromoe::graph::detail::g_input_support);
-                    }
-                    if (const char *prof = std::getenv("ZEROMOE_SAMPLING_PROFILE");
-                        prof && prof[0]) {
-                        static double total_ms = 0.0;
-                        static uint64_t calls = 0;
-                        const double dt = std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - t_probs).count();
-                        total_ms += dt;
-                        if (++calls % 200 == 0)
-                            LOG_INFO("[SAMPLING-PROFILE] calls=%llu total=%.1f ms avg=%.3f ms\n",
-                                     (unsigned long long) calls, total_ms,
-                                     total_ms / double(calls));
                     }
                     return true;
                 };
@@ -1593,7 +1580,7 @@ const bool token_loop_diag_enabled =
                 mtp_started = glm_graph_mtp_run(
                     engine, ram_mgr, prefetcher, prompt_ids, hidden_states, logits, max_new_tokens,
                     mtp_eos_id, mtp_distribution, sequence, sampler.rng, emit_mtp,
-                    mtp_error, mtp_greedy);
+                    mtp_error, mtp_greedy, mtp_support);
             } else {
                 mtp_started = engine.dflash2_enabled
                     ? qwen4exp_graph_dflash2_run(

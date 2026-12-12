@@ -35,4 +35,5 @@ bool glm_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
                        const zeromoe::graph::SpecDistribution &distribution,
                        std::vector<int> &sequence, std::mt19937 &rng,
                        const MtpEmitFn &emit, std::string &error,
-                       const zeromoe::graph::SpecGreedy &greedy = {});
+                       const zeromoe::graph::SpecGreedy &greedy = {},
+                       const zeromoe::graph::SpecSupport &support = {});

@@ -14,6 +14,7 @@
 #include "graph_config.hpp"
 #include "graph_settings_global.hpp"
 #include "ggml_glm5next_graph_impl.hpp"
+#include "glm5next_mtp_graph.hpp"
 
 #if defined(ZEROMOE_USE_GGML_CUDA)
 
@@ -383,7 +384,10 @@ double glm_gpu1_hot_gib(const FullGraph &g) {
       draft = "DFlash2 draft";
     } else if (e.has_mtp_model && e.mtp_draft_device == dev) {
       const bool cpu_experts = zeromoe::graphsettings::active_settings().tun.mtp_cpu_experts.value != 0;
-      reserve_gib += cpu_experts ? 1.0 : 5.4;  // measured 0.71 GB (experts on the CPU) / 5.09 GB (on the GPU) plus workspace
+      // The draft's own budget plus 0.2 GiB of driver/allocator slack. The IQ2_XXS trunk with the Q4_K draft came to
+      // about 1.0 GiB with the experts on the CPU and 5.4 GiB on the GPU, the constants this replaces.
+      const size_t budget = glm5next_mtp::draft_budget_bytes(e, std::max(e.max_t, 1), cpu_experts);
+      reserve_gib += budget ? (double)budget / kGiB + 0.2 : (cpu_experts ? 1.0 : 5.4);
       draft = cpu_experts ? "MTP draft, experts on the CPU" : "MTP draft, experts on the GPU";
     }
     g_gpu1_hot_resolved_gib = std::max(0.0, free_gib - reserve_gib);
