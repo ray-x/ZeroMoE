@@ -99,7 +99,7 @@ struct EngineConfig {
   // For inkling2_loop (Inkling 2 Mini) it is a dflash GGUF and greedy requests decode speculatively.
   std::string dspark_model_path;
   // Inkling 2 DSpark: token ids the draft head scores (whitespace-separated text, '#' comments; or a little-endian u32
-  // .bin list). Lossless: the target verifies every token, only acceptance can change. Empty: the whole vocabulary.
+  // .bin list). Lossless: the target verifies every token, only acceptance can change. Empty: the list shipped in configs/spec/inkling2_draft_vocab.txt (found from the binary); "none": the whole vocabulary.
   std::string dspark_draft_vocab;
   // DSpark speculative decoding on the two-host DeepSeek-V4.1 cluster (docs/models/deepseek41-flash.md). Worker config:
   // dspark_draft = a draft GGUF run on the worker (it decides acceptance and returns the next drafts), or

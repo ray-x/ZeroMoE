@@ -1,6 +1,7 @@
 // EngineRunner phases: load_model.
 // Split from the former run_engine() in src/main.cpp; bodies are unchanged except where
 // a former local became an EngineRunner member of the same name.
+#include <filesystem>
 #include "draft_vocab.hpp"
 #include "glm_graph_dflash2.hpp"
 #include "engine_runner.hpp"
@@ -73,16 +74,27 @@ std::expected<void, std::string> EngineRunner::load_model() {
     // Inkling 2 Mini: the graph loads the draft itself and speculates (greedy requests).
     if (!engine.dspark_model_file.load_header(config.dspark_model_path))
       return std::unexpected("Failed to parse the DSpark draft GGUF (dspark_model_path)");
-    if (!config.dspark_draft_vocab.empty()) {
+    // Draft vocabulary: the configured list, "none" for the full head, or by default the list shipped with
+    // the source tree (configs/spec/inkling2_draft_vocab.txt, found next to the binary's build directory).
+    std::string vocab_path = config.dspark_draft_vocab;
+    if (vocab_path.empty()) {
+      std::error_code ec;
+      const auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+      const auto shipped = exe.parent_path().parent_path() / "configs/spec/inkling2_draft_vocab.txt";
+      if (!ec && std::filesystem::exists(shipped, ec)) vocab_path = shipped.string();
+      else LOG_INFO("[INKLING2-DSPARK] no draft vocabulary (shipped list not found at %s); the draft scores every token\n",
+                    shipped.c_str());
+    }
+    if (!vocab_path.empty() && vocab_path != "none") {
       // The architecture config is not read yet; the head's rows are the vocabulary.
       const auto head = engine.model_file.tensors.find("output.weight");
       const int vocab = head != engine.model_file.tensors.end() && head->second.shape.size() > 1
                             ? int(head->second.shape[1]) : 0;
-      if (std::string err = zeromoe::spec::read_draft_vocab(config.dspark_draft_vocab, vocab,
-              engine.dspark_draft_vocab); !err.empty())
+      if (std::string err = zeromoe::spec::read_draft_vocab(vocab_path, vocab, engine.dspark_draft_vocab);
+          !err.empty())
         return std::unexpected(err);
       LOG_INFO("[INKLING2-DSPARK] draft head scores %zu of %d tokens (%s)\n", engine.dspark_draft_vocab.size(),
-               vocab, config.dspark_draft_vocab.c_str());
+               vocab, vocab_path.c_str());
     }
   } else if (!config.dspark_model_path.empty()) {
     if (detect_model_family(engine.model_file) != ModelFamily::DeepSeek_V41) {

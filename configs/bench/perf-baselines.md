@@ -2227,3 +2227,21 @@ compute, i.e. rounding noise. Details: `docs/build-ggml.md`, "Qwen4 output chang
 
 Not re-measured on 1.2.0: Inkling 2, GLM-5.3 / Flash, MiMo, Ling (DeepSeek-V4.1: re-measured 2026-12-13, unchanged). Any of their frozen text baselines that
 use Q4_K/Q5_K weights in a batched CUDA matmul (prefill, verify windows) may shift for the same reason.
+
+## Inkling 2 DSpark: our own draft vocabulary, now the default (2026-12-13, RTX 5060 Ti)
+
+`configs/spec/inkling2_draft_vocab.txt`: 32,768 ids, the 60 control tokens first, then by token frequency in source
+code (90 MB, weight 0.4), technical docs (34 MB, 0.3) and WikiText-2 prose (13 MB, 0.3), tokenized with the GGUF's
+own BPE and ZeroMoE's inkling2 pre-tokenizer regex. 79% of its ids are in Basalt's list. Used when
+`dspark_draft_vocab` is unset (`"none"` scores every token). Inkling 2 Loop + DSpark Q8_0 draft, RTX 5060 Ti only,
+greedy, 1,200 tokens, binary `bba08f27`, two runs per cell, adaptive DSpark (text is not run-to-run stable; speed only):
+
+| draft vocabulary | conversation tok/s (accepted) | prose tok/s (accepted) |
+|---|---|---|
+| none (full head) | 79.97 / 77.94 (61.5 / 57.4%) | 70.57 / 70.78 (35.0 / 37.7%) |
+| Basalt's list (not in the repo) | 90.96 / 89.45 (57.0 / 53.2%) | 74.37 / 74.33 (42.2 / 42.2%) |
+| **ours** | **89.71 / 92.18** (59.6 / 55.9%) | 73.33 / 71.90 (37.9 / 31.7%) |
+| ours as the default (no config key) | 88.77 (58.7%) | 73.01 (34.2%) |
+
+Conversation +14% over the full head, matching Basalt's list; prose +3% (Basalt +5%). The prose gap is probably the
+corpus: no chat-style text. Plain decode on the same card is about 74.7 tok/s.
