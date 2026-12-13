@@ -1611,6 +1611,10 @@ Qwen 3.8 Flash (Qwen3.8-Flash-Next-UD-IQ3_XXS, `configs/bench/qwen38-flash-iq3xx
 - Device vs host argmax: identical text on all 8 completed requests; the host run also pays for the logits hash.
 - Plain decode with this MTP-tuned config runs out of VRAM after a few prompts on both paths (plan 22.99 of 23.30 GiB);
   a plain config needs a smaller hot set.
+- Draft vocabulary on Qwen (819e9feb, Basalt's `qwen4-mtp.txt`, 106,056 of 248,320 ids, through the shared reader,
+  `graph_mtp_target_head_subset = false`), interleaved n_max 3 runs, mean of requests 2-6: without 50.5 / 48.9, with
+  49.0 / 49.1 tok/s. No gain here: verify and the cold expert lane dominate, not the draft head. GLM's draft is likewise
+  only ~9% of speculation time (4.5-5.4 ms per draft step against ~160 ms per 3-row verify).
 
 ### Inkling 2 Mini prefill depth on the RTX 5060 Ti (2026-12-06, GPU-8a6130f2)
 
