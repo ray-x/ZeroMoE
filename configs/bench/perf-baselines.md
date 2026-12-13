@@ -2360,3 +2360,20 @@ the 57 ms step (<8%); the rest of the CPU time is threads waiting on per-layer G
 bytes (a smaller expert quant) or more VRAM; MTP verify scales the CPU bytes with the rows. The 462 startup
 `[MOE-VRAM] evict_lru found NO victim` errors are a VRAM-unpinned pin tier asking for slots the full pinned set
 already uses (harmless noise).
+
+### Qwen 3.8 Flash plain decode: GPU timeline per token (2026-12-14, `63f98edc`)
+
+UD-IQ3_XXS, RTX 3090 (experts) + RTX 5060 Ti present, `--threads 10`, 2 prompts x 128 tokens, nsys
+`--cuda-graph-trace=node` (decode 32.3 tok/s under tracing vs ~44 without; host times are inflated, kernel and copy
+times are not). Second request, per decode token, GPU 0 kernels + copies:
+
+| | ms/token |
+|---|---|
+| GPU 0 busy | 15.50 |
+| GPU 0 idle while the CPU step runs (cold experts, after the router result) | 5.49 |
+| GPU 0 idle otherwise (launch, host, sync; inflated by tracing) | 9.33 |
+
+Against the untraced ~22.7 ms/token: ~15.5 GPU work + ~5.5 waiting on the CPU experts leaves only ~1.7 ms of host/launch
+idle. Hiding launches or submitting from another thread (the "per-layer host overhead" redesign) can win at most
+~2 ms/token (~7-9%), consistent with the November launch-ahead result. The larger lever is the ~5.5 ms/token the GPU
+waits for the CPU experts (fewer CPU experts or a faster CPU expert path), and the 15.5 ms of GPU work itself.
