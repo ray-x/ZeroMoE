@@ -2313,3 +2313,19 @@ Text identical off vs on in every quiet rep. Only ~16 lane steps per request are
 the skip has nothing to save; the +1-1.5% of 2026-11-08 (UD-Q2_0, 12,000 pool) does not carry over. Default stays off.
 A first rep showed +2% only because the baseline run was slow; a rep disturbed by a parallel build is discarded.
 Current Qwen baselines on this box: plain 44.0-44.2, MTP 50.9-51.1 tok/s.
+
+### GLM-5.3 Flash MTP: CPU/GPU-assist cost during verify steps, rejected (2026-12-13, `c4fe7414`)
+
+AJ-IQ2_XXS, RTX 3090 + RTX 5060 Ti (draft on the 5060 Ti, draft experts on the CPU), MTP n_max 2, 6 prompts x 96
+tokens. Verify cost per 3-row check step, requests 2-6 (independent of acceptance, which moves with the text):
+
+| `graph_assist_cost_us` | ms per check step | decode tok/s, requests 2-6 |
+|---|---|---|
+| 417,600,980 (default) | 120.8 / 120.9 (repeat, identical text) | 18.18 / 18.18 |
+| 500,600,980 | 119.3 | 18.32 |
+| 600,600,980 | 120.9 | 18.30 |
+
+Within ~1%: the split is not what limits verify. Plain steps cost 60 ms; a 3-row check costs ~2 plain steps because the
+rows route to mostly different experts and 58% of GLM's routed experts run on the CPU from DDR (CPU-lane compute
+4.4 -> 11.4 ms per step). Changing the cost also changes the text (CPU Q8_K vs GPU Q8_1 rounding), so tok/s differences
+between costs mostly track per-prompt acceptance.
