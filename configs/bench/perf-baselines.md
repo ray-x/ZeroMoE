@@ -2245,3 +2245,23 @@ greedy, 1,200 tokens, binary `bba08f27`, two runs per cell, adaptive DSpark (tex
 
 Conversation +14% over the full head, matching Basalt's list; prose +3% (Basalt +5%). The prose gap is probably the
 corpus: no chat-style text. Plain decode on the same card is about 74.7 tok/s.
+
+Chat-weighted variant (rejected, 2026-12-13): adding 20k tokens of Inkling's own replies to 60 unrelated chat prompts as a
+fourth class (weights code 0.35, docs 0.2, wiki 0.2, chat 0.25) gave conversation 85.66 / 88.71 vs the shipped list's
+88.46 / 88.50 and prose 71.84 / 71.83 vs 72.39 / 71.87. Too little chat text to move the ranking; shipped list kept.
+
+## DeepSeek V4.1 GSQ-RCO on one host, held-out prompts (2026-12-13)
+
+`DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS` (5 shards, USB SSD) + Engram IQ4_NL, RTX 3090 + RTX 5060 Ti, `host_ram_gb` 118
+(110 GiB), every expert resident (DDR 11,794-11,806 + VRAM 3,554-3,566 of 15,360; 0 disk reads). Same three held-out
+prompts and forced tokens as the UD rows (384/384 tokens identical), binary `c90a45a9`, `[REQUEST-DECODE-WALL]` rates:
+
+| profile | decode per prompt | all three | prefill | per decode token |
+|---|---|---|---|---|
+| `deepseek_v41_iq2xxs_fullres_dual_gpu.toml` (`h2d`, no CPU lane) | 12.66 / 14.21 / 12.12 | 12.9 | 95.0 / 94.9 / 94.2 | 592 MB uploads, 0 CPU experts |
+| same + `split`, `graph_cache_moe_cpu_cold_decode = true` | 13.61 / 14.71 / 14.88 | **14.4** | **10.2 / 8.2 / 6.0** | 284 MB uploads, 39.2 CPU experts |
+| UD-IQ2_XXS, tuned generic config (for reference) | | 13.38 | 62-81 | 381 MB uploads, 46.5 CPU experts, 4.7 SSD reads |
+
+The CPU lane makes GSQ-RCO decode 7.5% faster than UD, but without `deepseek_prefill_expert_rounds` prefill also sends
+every non-VRAM expert to the CPU (98 s of CPU expert time per request). Not yet measured: the same profile with
+`deepseek_prefill_expert_rounds = 7`, `deepseek_prefill_helper_slots = 18` (UD's prefill settings).
