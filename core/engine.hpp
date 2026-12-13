@@ -9,6 +9,7 @@
 #include "taps.hpp"
 #include "direct_io.hpp"
 #include "expert_pack.hpp"
+#include "expert_slot_stride.hpp"  // shared-slot row-LCM padding and its size check
 #include "io_uring_backend.hpp"
 #include "posix_fadvise_compat.hpp"
 #include "perf_timer.hpp"
@@ -3370,26 +3371,14 @@ public:
         return alignment;
     }
 
+    // Row-size LCM for a slot shared by every expert layer this process runs.
+    // Layers that belong to the other node of a cluster split are skipped:
+    // their quant types never enter this node's slots. On mixed-quant (UD)
+    // files this LCM can be gigabytes; callers must check it with
+    // zeromoe::shared_slot_stride_excessive() before padding a shared slot.
     size_t expert_cache_stride_alignment() const {
         size_t alignment = 1;
-        const int n_exp = model_file.architecture_config.n_experts;
-        if (n_exp <= 0) return alignment;
-
-        auto add_row_alignment = [&](const GGUFTensor& t, size_t divisor) {
-            if (divisor == 0 || t.shape.size() < 2) return;
-            const size_t rows = (size_t)t.shape[1];
-            if (rows == 0) return;
-            const size_t per_expert = t.size_bytes / divisor;
-            const size_t row_bytes = per_expert / rows;
-            if (row_bytes == 0) return;
-            const size_t g = std::gcd(alignment, row_bytes);
-            if (alignment > SIZE_MAX / (row_bytes / g)) {
-                alignment = SIZE_MAX;
-                return;
-            }
-            alignment *= row_bytes / g;
-        };
-
+        if (model_file.architecture_config.n_experts <= 0) return alignment;
         // Normally layers_experts is populated by graph_initializer and also
         // includes the optional GLM NextN/MTP routed block.  Keep the target
         // count as a fallback for narrow unit-test engines that call this
@@ -3398,27 +3387,9 @@ public:
                                      ? model_file.architecture_config.n_layers
                                      : static_cast<int>(layers_experts.size());
         for (int l = 0; l < cache_layers; ++l) {
-            const std::string base = "blk." + std::to_string(l) + ".";
-            auto add = [&](const std::string& name, size_t divisor) {
-                auto it = model_file.tensors.find(name);
-                if (it != model_file.tensors.end()) add_row_alignment(it->second, divisor);
-            };
-
-            add(base + "ffn_gate_exps.weight", (size_t)n_exp);
-            add(base + "ffn_up_exps.weight", (size_t)n_exp);
-            add(base + "ffn_down_exps.weight", (size_t)n_exp);
-
-            // Repacked per-expert GGUFs have one tensor per expert.  Their
-            // row alignment is the same constraint, but there is no expert
-            // axis to divide out.
-            if (layer_is_unpacked(l)) {
-                for (int e = 0; e < n_exp; ++e) {
-                    const std::string es = std::to_string(e);
-                    add(base + "ffn_gate." + es + ".weight", 1);
-                    add(base + "ffn_up." + es + ".weight", 1);
-                    add(base + "ffn_down." + es + ".weight", 1);
-                }
-            }
+            if (cluster_layer_outside_range(l)) continue;
+            alignment = zeromoe::lcm_saturating(
+                alignment, expert_cache_layer_stride_alignment(l));
             if (alignment == SIZE_MAX) return alignment;
         }
         return alignment;
