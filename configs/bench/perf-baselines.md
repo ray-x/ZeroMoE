@@ -2298,3 +2298,18 @@ surveyed from, 64 greedy tokens): old profile 32.46 / 32.51 tok/s (first-to-last
 DeepSeek defaults from `a73d9a03`: `deepseek_v41_decode_moe_strategy = "auto"` (split when
 `graph_cache_moe_cpu_cold_decode` is on, else h2d), `deepseek_prefill_expert_rounds = 7`,
 `deepseek_prefill_helper_slots = 18`. The older bench and cluster profiles keep their measured values explicitly.
+
+### Qwen 3.8 Flash: `graph_early_ready_skip_all_hot` re-measured and rejected (2026-12-13, `463df06d` source)
+
+UD-IQ3_XXS, RTX 3090 (experts) + RTX 5060 Ti present, 6 prompts x 128 greedy tokens, `--threads 10`. Mean decode tok/s over the
+six prompts, quiet box (load < 8):
+
+| rep | plain off / on | MTP n_max 3 off / on |
+|---|---|---|
+| 3 | 44.05 / 44.29 | 50.94 / 50.94 |
+| 4 | 44.22 / 44.08 | 50.97 / 51.06 |
+
+Text identical off vs on in every quiet rep. Only ~16 lane steps per request are all-hot with the 8,284-expert pool, so
+the skip has nothing to save; the +1-1.5% of 2026-11-08 (UD-Q2_0, 12,000 pool) does not carry over. Default stays off.
+A first rep showed +2% only because the baseline run was slow; a rep disturbed by a parallel build is discarded.
+Current Qwen baselines on this box: plain 44.0-44.2, MTP 50.9-51.1 tok/s.
