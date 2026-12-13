@@ -1444,6 +1444,26 @@ const bool token_loop_diag_enabled =
     // Pre-allocate decode buffers (single token at a time)
     std::vector<float> decode_hidden(D);
     std::vector<float> normed_last(D);
+    // The LM head on the host for the last row of `hidden_states`, into `logits`: used when the graph did not publish
+    // logits (GLM's prefill graph has no head). output_norm is optional: Qwen4Exp has none, its low-rank HC output mixer
+    // is already the final collapse. False when output.weight is missing.
+    const auto host_head_logits = [&]() {
+        auto norm_it = engine.resident_layers.find("output_norm.weight");
+        if (engine.resident_layers.find("output.weight") == engine.resident_layers.end())
+            return false;
+        const auto diag_lmhead_start = std::chrono::high_resolution_clock::now();
+        const float *last_hidden = hidden_states.data() + ((hidden_states.size() / D - 1) * D);
+        const float *lm_in = last_hidden;
+        if (norm_it != engine.resident_layers.end()) {
+            rmsnorm_proj(engine, "output_norm.weight", last_hidden, normed_last.data(), 1, D,
+                         engine.model_file.architecture_config.eps);
+            lm_in = normed_last.data();
+        }
+        dense_proj(engine, "output.weight", lm_in, logits.data(), 1, D, V);
+        diag_lmhead_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::high_resolution_clock::now() - diag_lmhead_start).count();
+        return true;
+    };
 
     // Reasoning state machine for <think>...</think> tag parsing
     ReasoningParser reasoning;
@@ -1464,6 +1484,14 @@ const bool token_loop_diag_enabled =
     if (!inkling_dspark_ready && inkling2_dspark_loaded(engine))
         LOG_WARN("[INKLING2-DSPARK] this request needs sampling or reuse; decoding without the draft\n");
     if (mtp_context_ready || inkling_dspark_ready) {
+        // The speculative paths start from the prompt's last-token logits; compute them when the prefill graph did not.
+        if (engine.qwen4exp_full_graph_logits_ready) {
+            engine.qwen4exp_full_graph_logits_ready = false;
+        } else if (!host_head_logits()) {
+            engine.qwen4exp_full_graph_failure = "output.weight is missing";
+            LOG_ERROR("[MTP] %s\n", engine.qwen4exp_full_graph_failure.c_str());
+            return;
+        }
         // Per-token timing for the request stats (bench validity, decode rates): the time since the previous emitted token, so
         // a speculation cycle that commits several tokens shows as one long step followed by near-zero ones; sums and rates
         // stay right. The first step includes draft catch-up and graph setup and falls inside kSkipSteps.
@@ -1675,30 +1703,12 @@ const bool token_loop_diag_enabled =
             // logits were not copied; the scans below are skipped
         } else if (have_full_graph_logits) {
             engine.qwen4exp_full_graph_logits_ready = false;
-        } else {
-            // output_norm is optional. Qwen4Exp has no output_norm tensor;
-            // its low-rank HC output mixer is already the final collapse.
-            auto norm_it = engine.resident_layers.find("output_norm.weight");
-            auto lm_it = engine.resident_layers.find("output.weight");
-            if (lm_it == engine.resident_layers.end()) {
-                if (control) {
-                    engine.qwen4exp_full_graph_failure = "output.weight is missing";
-                    return;
-                }
-                break;
+        } else if (!host_head_logits()) {
+            if (control) {
+                engine.qwen4exp_full_graph_failure = "output.weight is missing";
+                return;
             }
-
-            auto diag_lmhead_start = std::chrono::high_resolution_clock::now();
-            const float* lm_in = last_hidden;
-            if (norm_it != engine.resident_layers.end()) {
-                rmsnorm_proj(engine, "output_norm.weight", last_hidden,
-                             normed_last.data(), 1, D,
-                             engine.model_file.architecture_config.eps);
-                lm_in = normed_last.data();
-            }
-            dense_proj(engine, "output.weight", lm_in, logits.data(), 1, D, V);
-            diag_lmhead_ms += std::chrono::duration<double, std::milli>(
-                std::chrono::high_resolution_clock::now() - diag_lmhead_start).count();
+            break;
         }
 
         // Diagnostic: catch corrupted (NaN/Inf) logits at the source, right

@@ -494,15 +494,13 @@ bool qwen4exp_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
         std::chrono::steady_clock::now() - wait_started).count();
     runtime = std::move(result.runtime);
     error = std::move(result.error);
-    if (!runtime) {
-      if (error.empty()) error = "prefill-overlapped MTP graph build failed";
-      return false;
-    }
+    if (!runtime && error.empty()) error = "prefill-overlapped MTP graph build failed";
     factory_ms = post_prefill_wait_ms;
     runtime_ms = result.factory_ms;
     hidden_setup_ms = std::max(0.0, runtime_ms - post_prefill_wait_ms);
     setup_source = "prefill-overlap";
-  } else {
+  }
+  const auto create_sync = [&]() {
     qwen4exp_mtp::Options options;
     options.device = engine.gpu_device_id >= 0 ? engine.gpu_device_id : 0;
     options.capacity = max_position;
@@ -511,11 +509,26 @@ bool qwen4exp_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
     // The engine outlives this call; the draft only borrows it.
     std::shared_ptr<StreamingEngine> borrowed(std::shared_ptr<void>(), &engine);
     const auto draft_setup_started = std::chrono::steady_clock::now();
+    error.clear();
     runtime = qwen4exp_mtp::create(borrowed, options, error);
     factory_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - draft_setup_started).count();
-    if (!runtime) return false;
-    runtime_ms = runtime->memory().total_setup_ms;
+    if (runtime) runtime_ms = runtime->memory().total_setup_ms;
+    setup_source = "sync";
+  };
+  if (!runtime && error.empty()) create_sync();
+  // The narrower verify graphs own scheduler workspaces; when the draft does not fit beside them (a prompt that leaves
+  // less free memory), drop them and run this request at the primary width rather than failing it.
+  if (!runtime && !mtp_widths.empty() && error.find("do not fit") != std::string::npos) {
+    LOG_WARN("[MTP-GRAPH] %s; dropping the narrower verify graphs for this request\n", error.c_str());
+    qwen4exp_full_graph_window_pool_reset();
+    engine.qwen4exp_window_widths.clear();
+    mtp_widths.clear();
+    create_sync();
+  }
+  if (!runtime) {
+    if (error.empty()) error = "MTP draft graph build failed";
+    return false;
   }
   const auto &draft_memory = runtime->memory();
   measure_build_ms = draft_memory.measure_build_ms;

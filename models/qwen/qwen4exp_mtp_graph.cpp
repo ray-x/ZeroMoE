@@ -322,7 +322,9 @@ std::shared_ptr<MtpGraphState> build(
       state_size > opts.device_budget - weight_size ||
       cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess ||
       weight_size > free_bytes || state_size > free_bytes - weight_size) {
-    error = "draft weights and KV do not fit admitted/free device memory";
+    error = "draft weights and KV do not fit admitted/free device memory (weights " +
+            std::to_string(weight_size >> 20) + " MiB + KV " + std::to_string(state_size >> 20) + " MiB, budget " +
+            std::to_string(opts.device_budget >> 20) + " MiB, free " + std::to_string(free_bytes >> 20) + " MiB)";
     return nullptr;
   }
   g->dense.buffer = ggml_backend_alloc_ctx_tensors(g->weight_ctx, g->cuda);
