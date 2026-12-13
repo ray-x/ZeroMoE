@@ -124,6 +124,7 @@ int main(int argc, char **argv) {
     bool unpacked_relaxed_check_ok = test_unpacked_format_relaxed_check();
     bool slab_bytes_max_ok = test_compute_expert_slab_bytes_max();
     bool compact_vram_planner_ok = test_compact_vram_slot_planner();
+    bool mixed_quant_slot_stride_ok = test_mixed_quant_slot_stride();
     bool ram_async_source_hold_ok = test_ram_async_source_hold();
     bool ram_preload_history_retention_ok = test_ram_preload_history_retention();
     bool vram_mixed_sizes_ok = test_vram_cache_mixed_sizes();
@@ -256,6 +257,10 @@ int main(int argc, char **argv) {
     }
     if (!compact_vram_planner_ok) {
         std::cout << "❌ compact VRAM slot planner test FAILED -- see [Test 20b] output above.\n";
+        return 1;
+    }
+    if (!mixed_quant_slot_stride_ok) {
+        std::cout << "❌ mixed-quant shared slot stride test FAILED -- see its [Test 20c] output above.\n";
         return 1;
     }
     if (!ram_async_source_hold_ok) {

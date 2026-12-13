@@ -112,12 +112,43 @@ std::expected<void, std::string> EngineRunner::plan_expert_cache() {
     const bool dsv41_graph_cache =
         engine.family_ops.family == ModelFamily::DeepSeek_V41 &&
         (tuning.cache_moe_graph.value || tuning.cache_moe_decode.value);
+    // A slot shared by all layers must be padded to the row-size LCM of every
+    // layer's quant types. On mixed-quant (UD) files that LCM can be
+    // gigabytes (DeepSeek V4.1 Flash UD-IQ2_XXS: 22 GB for a 12 MB expert),
+    // so check it before any shared pool is sized.
+    const bool shared_stride_excessive =
+        zeromoe::shared_slot_stride_excessive(expert_slab_bytes,
+                                              stride_alignment);
+    if (shared_stride_excessive) {
+      LOG_STREAM_WARN()
+          << "[GPU] Mixed-quant expert rows: a slot shared by all layers would "
+             "need "
+          << (stride_alignment == SIZE_MAX
+                  ? std::string("an overflowing")
+                  : std::to_string(zeromoe::padded_slot_stride(
+                        expert_slab_bytes, stride_alignment)))
+          << " bytes (row LCM " << stride_alignment << ") for a "
+          << expert_slab_bytes
+          << "-byte expert (limit " << zeromoe::kMaxSharedSlotPaddingFactor
+          << "x). DeepSeek sizes its slots per layer; any other pool "
+             "allocated at the shared stride wastes this padding per slot\n";
+    }
     // Compact graph views use each layer's own row stride. Keep one shared
     // model-wide pool for strategy-isolation runs, which compare miss modes
-    // against a fixed shared reserve.
-    dsv41_layer_local_staging = dsv41_graph_cache &&
-                                !config.deepseek_v41_strategy_test_isolation &&
-                                max_layer_stride > 0;
+    // against a fixed shared reserve, unless the shared stride is excessive.
+    dsv41_layer_local_staging =
+        dsv41_graph_cache && max_layer_stride > 0 &&
+        (!config.deepseek_v41_strategy_test_isolation ||
+         shared_stride_excessive);
+    if (dsv41_layer_local_staging && shared_stride_excessive &&
+        config.deepseek_v41_strategy_test_isolation) {
+      LOG_STREAM_WARN()
+          << "[DSV41-CACHE-GRAPH] deepseek_v41_strategy_test_isolation: the "
+             "shared dynamic pool cannot hold this file's mixed-quant layers; "
+             "its "
+          << config.full_moe_vram_dynamic_slots
+          << " dynamic slots are reserved per layer instead\n";
+    }
     if (dsv41_layer_local_staging) {
       expert_slab_bytes = max_layer_stride;
       LOG_INFO("[DSV41-CACHE-GRAPH] layer-local staging: max stride=%zu bytes; "

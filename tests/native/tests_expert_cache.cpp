@@ -1,6 +1,7 @@
 // Native test harness: tests_expert_cache (split from tests/native/main_test.cpp).
 #include "native_tests.hpp"
 #include "deepseek_cache_policy.hpp"
+#include "expert_slot_stride.hpp"
 
 // ------------------------------------------------------------------
 // 19. sanity_check_unpacked_format()'s RELAXATION itself, exercised
@@ -868,3 +869,61 @@ bool test_expert_gpu_accum() {
 }
 
 
+
+// ------------------------------------------------------------------
+// 20c. Mixed-quant shared slot stride. A VRAM slot shared by all layers is
+//      padded to the LCM of every routed projection's row size. Dynamic (UD)
+//      files mix quant types across layers and that LCM explodes: DeepSeek
+//      V4.1 Flash UD-IQ2_XXS made one 12 MB expert slot 22 GB (2026-12-14),
+//      GLM-5.3 UD-IQ2_M 216 MB before it. Row sizes below are the real ones
+//      read from those GGUFs; shared_slot_stride_excessive() must flag them.
+// ------------------------------------------------------------------
+bool test_mixed_quant_slot_stride() {
+    std::cout << "[Test 20c] mixed-quant shared slot stride is bounded...\n";
+    using zeromoe::lcm_saturating;
+    using zeromoe::padded_slot_stride;
+    using zeromoe::shared_slot_stride_excessive;
+    auto lcm_of = [](std::initializer_list<size_t> rows) {
+        size_t a = 1;
+        for (size_t r : rows) a = lcm_saturating(a, r);
+        return a;
+    };
+    bool ok = true;
+    auto check = [&](bool cond, const char *what) {
+        if (!cond) std::cout << "  FAIL: " << what << "\n";
+        ok = ok && cond;
+    };
+
+    // DeepSeek V4.1 Flash UD-IQ2_XXS, all 40 layers: 22 GB slot for 12 MB.
+    const size_t ds_all = lcm_of({594, 666, 738, 756, 882, 1000, 1320, 1640});
+    check(ds_all == 22076901000ull, "DeepSeek UD all-layer row LCM");
+    check(shared_slot_stride_excessive(12072960, ds_all),
+          "DeepSeek UD all-layer shared stride flagged");
+    // Host B of the two-host split (layers 20-39) alone stays bounded.
+    const size_t ds_b = lcm_of({738, 882, 1320, 1640});
+    check(padded_slot_stride(12072960, ds_b) == 15911280,
+          "DeepSeek UD layers 20-39 padded stride");
+    check(!shared_slot_stride_excessive(12072960, ds_b),
+          "DeepSeek UD layers 20-39 not flagged");
+    // Qwen 3.8 Flash UD-IQ3_XXS: 24.6 MB shared stride for a 2.66 MB expert.
+    check(shared_slot_stride_excessive(
+              2662400, lcm_of({180, 360, 820, 980, 1360})),
+          "Qwen UD-IQ3_XXS shared stride flagged");
+    // Files that pad by little must pass: GLM-5.3 Flash, Qwen UD-Q2_0, one quant.
+    check(!shared_slot_stride_excessive(7012352, lcm_of({528, 656, 1056})),
+          "GLM-5.3 Flash not flagged");
+    check(!shared_slot_stride_excessive(1971200, lcm_of({180, 360, 660, 820})),
+          "Qwen UD-Q2_0 not flagged");
+    check(!shared_slot_stride_excessive(10066320, 1320), "single quant not flagged");
+    // Overflow and degenerate inputs.
+    check(lcm_saturating(SIZE_MAX, 7) == SIZE_MAX, "lcm saturates on SIZE_MAX");
+    check(lcm_saturating(SIZE_MAX / 2 + 1, 3) == SIZE_MAX, "lcm saturates on overflow");
+    check(padded_slot_stride(SIZE_MAX - 1, 4) == SIZE_MAX, "padding saturates");
+    check(shared_slot_stride_excessive(4096, SIZE_MAX), "overflowed alignment flagged");
+    check(padded_slot_stride(10, 1) == 10 && padded_slot_stride(10, 4) == 12,
+          "plain padding");
+    check(!shared_slot_stride_excessive(0, ds_all), "empty slot not flagged");
+
+    std::cout << (ok ? "  PASS\n" : "  FAILED\n");
+    return ok;
+}
