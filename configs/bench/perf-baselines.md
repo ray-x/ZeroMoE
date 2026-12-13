@@ -2329,3 +2329,21 @@ Within ~1%: the split is not what limits verify. Plain steps cost 60 ms; a 3-row
 rows route to mostly different experts and 58% of GLM's routed experts run on the CPU from DDR (CPU-lane compute
 4.4 -> 11.4 ms per step). Changing the cost also changes the text (CPU Q8_K vs GPU Q8_1 rounding), so tok/s differences
 between costs mostly track per-prompt acceptance.
+
+### Qwen 3.8 Flash MTP: background draft build (late draft start), rejected (2026-12-13, on `a821c3ab`, not committed)
+
+Every greedy MTP request builds the 1.89 GB draft after prefill (~188 ms upload, inside REQUEST-DECODE-WALL). Tried: build
+it in a `std::async` after the target decode graph is admitted, and let the shared loop start with the draft paused
+(one-token rounds keep the target's wide rows; the draft catches up through the pause/resume path once ready; unit test
+for greedy equality and row pairing passed). UD-IQ3_XXS, RTX 3090, MTP n_max 3, 6 prompts x 128 tokens, 2 reps:
+
+| build | decode tok/s, requests 2-6 | late rounds per request |
+|---|---|---|
+| synchronous (current) | 51.10 / 51.48 | - |
+| background | 47.38 / 48.22 | 1-2 |
+
+Only 1-2 rounds fit in the build window: the build competes with them (GPU upload, a host core), so at most 1-2 tokens
+are recovered (~1%). A late start also moves tokens to other verify-window rows, whose rounding differs, so the text
+and per-prompt acceptance changed (prompt 3: 53 -> 37 tok/s); the free-running rates above are not a cost comparison,
+but nothing suggests a gain worth keeping. Reverted; GLM keeps its draft between requests instead (its 0.7 GB draft
+leaves room; Qwen's would cost the next prefill ~1.7 GiB of workspace).
