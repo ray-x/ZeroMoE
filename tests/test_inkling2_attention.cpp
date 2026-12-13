@@ -15,45 +15,45 @@ int main() {
   if (!ctx || !cpu) throw std::runtime_error("ggml initialization failed");
   ggml_backend_cpu_set_n_threads(cpu, 1);
   ggml_cgraph *graph = ggml_new_graph(ctx);
-  auto *q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2, 2, 2);
-  auto *k = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2, 1, 2);
-  auto *v = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2, 1, 2);
+  auto *q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 4, 2, 2);
+  auto *k = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 4, 1, 2);
+  auto *v = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 4, 1, 2);
   auto *relative = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 2, 2);
   auto *sinks = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2, 2);
   auto *table = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, 4);
   auto *distances = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, 2);
   auto *mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 4, 2, 1, 1);
-  auto *kc = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 2, 4);
-  auto *vc = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 2, 4);
+  auto *kc = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 4, 4);
+  auto *vc = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 4, 4);
   auto *indices = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2);
   auto *out = inkling2::attention(ctx, graph, q, k, v, relative, sinks, table,
-                                   distances, mask, kc, vc, indices, 2, 1, 2, 4, 2);
+                                   nullptr, distances, mask, kc, vc, indices, 2, 1, 4, 4, 2);
   ggml_build_forward_expand(graph, out);
   ggml_cgraph *decode_graph = ggml_new_graph(ctx);
-  auto *dq = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2, 2, 1);
-  auto *dk = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2, 1, 1);
-  auto *dv = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2, 1, 1);
+  auto *dq = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 4, 2, 1);
+  auto *dk = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 4, 1, 1);
+  auto *dv = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 4, 1, 1);
   auto *dr = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 2, 1);
   auto *ds = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2, 1);
   auto *dp = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, 1);
   auto *dm = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 4, 1, 1, 1);
   auto *di = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
   auto *decode = inkling2::attention(ctx, decode_graph, dq, dk, dv, dr, ds, table,
-                                      dp, dm, kc, vc, di, 2, 1, 2, 4, 1);
+                                      nullptr, dp, dm, kc, vc, di, 2, 1, 4, 4, 1);
   ggml_build_forward_expand(decode_graph, decode);
   ggml_cgraph *active_graph = ggml_new_graph(ctx);
-  auto *ak = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2, 2, 2);
-  auto *av = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2, 2, 2);
-  auto *ak_cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 2, 16);
-  auto *av_cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 2, 16);
+  auto *ak = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 4, 2, 2);
+  auto *av = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 4, 2, 2);
+  auto *ak_cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 4, 16);
+  auto *av_cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 4, 16);
   auto *active_indices = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4);
   auto *active_out = inkling2::attention(ctx, active_graph, q, ak, av, relative, sinks,
-      table, distances, mask, ak_cache, av_cache, active_indices, 2, 2, 2, 8, 2, nullptr, 4);
+      table, nullptr, distances, mask, ak_cache, av_cache, active_indices, 2, 2, 4, 8, 2, nullptr, 4);
   ggml_build_forward_expand(active_graph, active_out);
   ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, cpu);
   if (!buffer) throw std::runtime_error("ggml allocation failed");
   ggml_backend_buffer_clear(buffer, 0);
-  const float values[] = {1, 2, 3, 4};
+  const float values[] = {1, 2, 0, 0, 3, 4, 0, 0};
   const int index[] = {0, 1};
   const int positions[] = {0, 4, 4, 4, 1, 0, 4, 4};
   const float inf = -std::numeric_limits<float>::infinity();
@@ -64,13 +64,13 @@ int main() {
   ggml_backend_tensor_set(mask, causal, 0, sizeof(causal));
   if (ggml_backend_graph_compute(cpu, graph) != GGML_STATUS_SUCCESS)
     throw std::runtime_error("attention graph compute failed");
-  float result[8];
+  float result[16];
   ggml_backend_tensor_get(out, result, 0, sizeof(result));
-  const float expected[] = {.5f, 1, .5f, 1, 4.0f / 3, 2, 4.0f / 3, 2};
-  for (int i = 0; i < 8; ++i)
+  const float expected[] = {.5f, 1, 0, 0, .5f, 1, 0, 0, 4.0f / 3, 2, 0, 0, 4.0f / 3, 2, 0, 0};
+  for (int i = 0; i < 16; ++i)
     if (!std::isfinite(result[i]) || std::abs(result[i] - expected[i]) > 1e-5f)
       throw std::runtime_error("attention cache, mask, or sink mismatch");
-  const float next_v[] = {5, 6}, decode_mask[] = {0, 0, 0, inf};
+  const float next_v[] = {5, 6, 0, 0}, decode_mask[] = {0, 0, 0, inf};
   const int decode_index[] = {2}, decode_pos[] = {2, 1, 0, 4};
   ggml_backend_tensor_set(dv, next_v, 0, sizeof(next_v));
   ggml_backend_tensor_set(di, decode_index, 0, sizeof(decode_index));
@@ -78,22 +78,22 @@ int main() {
   ggml_backend_tensor_set(dm, decode_mask, 0, sizeof(decode_mask));
   if (ggml_backend_graph_compute(cpu, decode_graph) != GGML_STATUS_SUCCESS)
     throw std::runtime_error("decode attention graph compute failed");
-  float decoded[4];
+  float decoded[8];
   ggml_backend_tensor_get(decode, decoded, 0, sizeof(decoded));
-  const float decode_expected[] = {2.25f, 3.0f, 2.25f, 3.0f};
-  for (int i = 0; i < 4; ++i)
+  const float decode_expected[] = {2.25f, 3.0f, 0, 0, 2.25f, 3.0f, 0, 0};
+  for (int i = 0; i < 8; ++i)
     if (std::abs(decoded[i] - decode_expected[i]) > 1e-5f)
       throw std::runtime_error("attention prefill-to-decode KV handoff mismatch");
-  const float active_values[] = {1, 2, 10, 20, 3, 4, 30, 40};
+  const float active_values[] = {1, 2, 0, 0, 10, 20, 0, 0, 3, 4, 0, 0, 30, 40, 0, 0};
   const int active_index[] = {0, 8, 1, 9};
   ggml_backend_tensor_set(av, active_values, 0, sizeof(active_values));
   ggml_backend_tensor_set(active_indices, active_index, 0, sizeof(active_index));
   if (ggml_backend_graph_compute(cpu, active_graph) != GGML_STATUS_SUCCESS)
     throw std::runtime_error("active KV attention graph compute failed");
-  float active_result[8];
+  float active_result[16];
   ggml_backend_tensor_get(active_out, active_result, 0, sizeof(active_result));
-  const float active_expected[] = {.5f, 1, 5, 10, 4.0f / 3, 2, 40.0f / 3, 20};
-  for (int i = 0; i < 8; ++i)
+  const float active_expected[] = {.5f, 1, 0, 0, 5, 10, 0, 0, 4.0f / 3, 2, 0, 0, 40.0f / 3, 20, 0, 0};
+  for (int i = 0; i < 16; ++i)
     if (!std::isfinite(active_result[i]) || std::abs(active_result[i] - active_expected[i]) > 1e-5f)
       throw std::runtime_error("active KV window did not preserve physical head stride");
   // Fused-mask oracle: the current four-pass path (project, subtract sinks,
