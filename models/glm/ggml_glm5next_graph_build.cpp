@@ -1166,6 +1166,7 @@ bool build_graph(FullGraph &g) {
   // A cluster range node that does not own the last layer returns the boundary hidden state and has no LM head.
   const bool owns_head = g.engine->cluster_layer_hi <= 0 || g.engine->cluster_layer_hi >= g.n_layers;
   g.greedy_argmax = nullptr;
+  g.logits = nullptr;
   if (owns_head && g.decode_mode && zeromoe::graphsettings::active_settings().tun.cpu_lm_head.value == 0) {
     ggml_tensor *out_norm = resident_tensor(g, g.ctx, "output_norm.weight");
     ggml_tensor *out_w = resident_tensor(g, g.ctx, "output.weight");
@@ -1195,6 +1196,20 @@ bool build_graph(FullGraph &g) {
       if (resident(*g.engine, name) && !resident_tensor(g, g.ctx, name))
         LOG_WARN("[GGML-GLM5NEXT-FULL] decode LM-head preload failed: %s\n",
                  name);
+    }
+    // The first decoded token needs the logits of the prompt's last row. Computing that one row here on the GPU
+    // replaces a host LM head after prefill (~285 ms on GLM-5.3 Flash: the full output matrix on the CPU).
+    ggml_tensor *out_norm = resident_tensor(g, g.ctx, "output_norm.weight");
+    ggml_tensor *out_w = resident_tensor(g, g.ctx, "output.weight");
+    if (out_norm && out_w && g.output->ne[1] >= 1) {
+      ggml_tensor *last = ggml_view_2d(g.ctx, g.output, g.output->ne[0], 1, g.output->nb[1],
+                                       (size_t)(g.output->ne[1] - 1) * g.output->nb[1]);
+      ggml_tensor *lm_in = ggml_mul(
+          g.ctx, ggml_rms_norm(g.ctx, ggml_cont(g.ctx, last), g.engine->model_file.architecture_config.eps),
+          out_norm);
+      g.logits = ggml_mul_mat(g.ctx, out_w, lm_in);
+      ggml_set_output(g.logits);
+      ggml_build_forward_expand(g.graph, g.logits);
     }
   }
   if (g.decode_mode) {

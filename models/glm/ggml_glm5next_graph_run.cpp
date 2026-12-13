@@ -298,6 +298,11 @@ bool glm5next_full_graph_run(StreamingEngine &engine, float *hidden_states,
   g.prev_indexer_seeds.clear();
   g.ran = true;
   glm5next_publish_continuation(engine, g);
+  if (g.logits && engine.qwen4exp_full_graph_logits_target &&
+      engine.qwen4exp_full_graph_logits_target_size == (int)g.logits->ne[0]) {
+    ggml_backend_tensor_get(g.logits, engine.qwen4exp_full_graph_logits_target, 0, ggml_nbytes(g.logits));
+    engine.qwen4exp_full_graph_logits_ready = true;
+  }
   engine.glm5next_full_graph_output_ready = true;
   (void)c;
   return true;
