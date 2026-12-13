@@ -140,31 +140,12 @@ bool glm_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
   };
   GlmGraphTarget stepwise_target(engine, ram_mgr, prefetcher, GlmGraphTarget::Wide::NormalizedHidden);
   GlmWindowTarget window_target(engine, GlmGraphTarget::Wide::NormalizedHidden, window);
-  GlmAdaptiveTarget adaptive_target(stepwise_target, window_target);
-  SpecTarget &target = !use_window ? static_cast<SpecTarget &>(stepwise_target)
-                       : engine.spec_adaptive ? static_cast<SpecTarget &>(adaptive_target)
-                                              : static_cast<SpecTarget &>(window_target);
-  // Window verification: one size (the decode graph is rebuilt to change it), plain rounds on the one-token graph
-  // at a rebuild per switch. Stepwise verification: plain rounds are the same graph, so switching is free.
-  zeromoe::spec::WindowPolicy::Options policy_options;
-  policy_options.block = max_draft + 1;
-  policy_options.sizes = use_window ? std::vector<int>{window} : std::vector<int>{};
-  policy_options.plain = true;
-  policy_options.switch_ms = use_window ? 150.0 : 0.0;
-  // The policy outlives the request: what it measured (plain step, verify, switch cost, acceptance by confidence)
-  // carries over, so later requests start in the better mode instead of paying the learning switches again.
-  static std::unique_ptr<zeromoe::spec::WindowPolicy> kept_policy;
-  static std::pair<int, bool> kept_key{-1, false};
-  if (!kept_policy || kept_key != std::pair<int, bool>{policy_options.block, use_window}) {
-    kept_policy = std::make_unique<zeromoe::spec::WindowPolicy>(policy_options);
-    kept_key = {policy_options.block, use_window};
-  }
-  zeromoe::spec::WindowPolicy &policy = *kept_policy;
+  SpecTarget &target = use_window ? static_cast<SpecTarget &>(window_target)
+                                  : static_cast<SpecTarget &>(stepwise_target);
   GraphMtpDraft draft(
       std::move(runtime),
       [&engine](int token, float *out) { return spec_embed_token(engine, token, out); }, D);
   SpecConfig config{V, D, max_draft, max_new_tokens, eos_id, max_position, /*batch_verify=*/true};
-  if (engine.spec_adaptive) config.policy = &policy;
   if (!spec_load_follow(engine.spec_follow_tokens, max_new_tokens, config.follow, error)) return false;
   if (!config.follow.empty())
     LOG_INFO("[GLM-MTP] following %zu given tokens (%s)\n", config.follow.size(), engine.spec_follow_tokens.c_str());
@@ -180,12 +161,6 @@ bool glm_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - speculate_started).count(),
            timed_draft.steps, timed_draft.ms, timed_draft.steps ? timed_draft.ms / timed_draft.steps : 0.0);
   mtp_graph_report(stats);
-  if (engine.spec_adaptive)
-    LOG_INFO("[GLM-MTP-POLICY] plain rounds %llu of %llu, graph switches %llu (%.0f ms each), plain step %.1f ms, "
-             "%d-row verify %.1f ms, drafting %s\n",
-             (unsigned long long)stats.plain_rounds, (unsigned long long)stats.cycles,
-             (unsigned long long)stats.mode_switches, policy.switch_ms(), policy.cost(1), window,
-             policy.cost(window), policy.skipping() ? "paused" : "on");
   return ok;
 }
 

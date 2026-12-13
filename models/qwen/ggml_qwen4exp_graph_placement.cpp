@@ -62,10 +62,10 @@ bool decode_hot_budget(const StreamingEngine &engine, int kv_capacity,
   constexpr size_t kPerTokenWorkspace = 64ull << 20;
   out.workspace_bytes = kBaseWorkspace + static_cast<size_t>(batch) *
                                              kPerTokenWorkspace;
-  // Narrower MTP verify graphs (adaptive width, or the sampled mtp_gate) are built beside the primary window: they
+  // Narrower MTP verify graphs (the sampled mtp_gate) are built beside the primary window: they
   // share its state and arenas but each owns a scheduler workspace (measured S=2 0.12 GiB, S=3 0.23 GiB on Qwen 3.8
   // Flash). Without this the draft no longer fits after them.
-  if (engine.mtp_enabled && engine.mtp_graph_native && (engine.spec_adaptive || engine.mtp_gate > 0.0)) {
+  if (engine.mtp_enabled && engine.mtp_graph_native && engine.mtp_gate > 0.0) {
     constexpr size_t kSiblingPerToken = 96ull << 20;
     for (int w = 2; w <= std::min(engine.mtp_draft_tokens, 7); ++w)
       out.workspace_bytes = sat_add(out.workspace_bytes, static_cast<size_t>(w) * kSiblingPerToken);
