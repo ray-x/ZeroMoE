@@ -1642,6 +1642,19 @@ RTX 3090 + RTX 5060 Ti, `bench/ling/reference-audit` config and offload args, `p
 Fixed is ~5.6% faster on Ling too; the learned costs settled at CPU 274 / assist0 3878 / assist1 3066 us, which sends
 too much work to the CPU lane. (This config is not the 32-token gate above; compare only within this table.)
 
+Same setup with a larger DDR expert pool (2026-12-13, `045759c4`, fixed costs, one run each):
+
+| `--graph-offload-ddr-gib` / `host_ram_gb` | expert coverage (VRAM 14.4 GiB + DDR) | misses / token | load wait ms / token | decode tok/s, requests 2-6 |
+|---|---:|---:|---:|---:|
+| 64 / 99 (canonical recipe) | 74.4% (DDR 71.2 GiB) | 32 | 64 | 5.71 |
+| 86 / 118 | 89.7% (DDR 88.7 GiB) | 9.7 | 23 | **7.04** (+23%) |
+
+Routed experts total 114.9 GiB. Lowest MemAvailable at 86 was ~14 GiB after seeding (the run_capped limit was 118 GB).
+The remaining gap is the engine's 17.5 GiB of dense host copies, kept after the graph uploads them to the 3090's dense
+arena (16.5 GiB). Text differs from the 64 GiB run on 5 of 6 prompts, as expected when experts move between CPU and GPU
+(see "Per-model gates" in CLAUDE.md). `bench/ling/reference-audit/run.sh` refuses `host_ram_gb = 118` (it wants
+MemAvailable >= host_ram_gb + 21.5 GiB); this run launched the binary through `scripts/run_capped.sh` directly.
+
 GLM device-argmax A/B (819e9feb, plain, interleaved, requests 2-6): device 15.91 / 15.91, host logits
 (`ZEROMOE_LOG_DECODE_LOGITS=1`) 15.49 / 15.46 tok/s, +2.8%. Text: 3 of 6 prompts identical between paths; the others
 diverge after 89-532 characters, the same spread as two runs of one path (dev vs dev: 3 of 6 differ after 199-338).
