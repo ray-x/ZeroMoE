@@ -24,12 +24,14 @@ public:
             const auto doc = toml::parse_file(config.source_config_path);
             if (doc.root.has("deepseek_v41_decode_moe_strategy")) {
                 const std::string mode = doc.root.get_str(
-                    "deepseek_v41_decode_moe_strategy", "h2d");
+                    "deepseek_v41_decode_moe_strategy", "auto");
+                const bool cpu_lane =
+                    zeromoe::graphsettings::active_settings().tun.cache_moe_cpu_cold_decode.value != 0;
                 const int strategy = mode == "h2d" ? 0 : mode == "cpu" ? 1 :
-                                     mode == "split" ? 2 : -1;
+                                     mode == "split" ? 2 : mode == "auto" ? (cpu_lane ? 2 : 0) : -1;
                 if (strategy < 0)
                     throw ApiError(400,
-                        "deepseek_v41_decode_moe_strategy must be h2d, cpu, or split");
+                        "deepseek_v41_decode_moe_strategy must be auto, h2d, cpu, or split");
                 if (strategy != 0 &&
                     zeromoe::graphsettings::active_settings().tun.cache_moe_cpu_cold_decode.value == 0)
                     throw ApiError(400,

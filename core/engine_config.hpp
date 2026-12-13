@@ -85,7 +85,8 @@ struct EngineConfig {
   // Experimental DeepSeek V4.1 decode policy for DDR-resident expert misses.
   // In API mode, only this key may be re-read from source_config_path at a
   // request boundary; it never reconstructs the engine or resident pools.
-  std::string deepseek_v41_decode_moe_strategy = "h2d";
+  // "auto" (default): "split" when the decode CPU lane is on (graph_cache_moe_cpu_cold_decode, default on), else "h2d".
+  std::string deepseek_v41_decode_moe_strategy = "auto";
   // Benchmark isolation: pin the startup VRAM hot set, reserve the configured
   // dynamic slots, and flush only those dynamic identities between requests.
   bool deepseek_v41_strategy_test_isolation = false;
@@ -2258,13 +2259,13 @@ std::string deepseek_trace_dir;
 bool free_dense_host_copies = true;  // keep one copy of each dense weight: free the host copy once a GPU holds it (except tensors host paths read); see core/dense_host_copies.hpp
 int deepseek_miss_upload_device = -1;  // DeepSeek decode: preferred CUDA device for expert uploads on a VRAM miss (-1: round robin over the GPUs)
 int deepseek_pin_device = -1;  // DeepSeek startup pins fill this CUDA device's slots first (-1: no preference)
-int deepseek_prefill_expert_rounds = 0;  // DeepSeek prefill: extra GPU rounds per layer for experts without a VRAM slot (0: CPU lane)
+int deepseek_prefill_expert_rounds = 7;  // DeepSeek prefill: extra GPU rounds per layer for experts without a VRAM slot (0: CPU lane)
 int deepseek_cpu_lane_threads = 0;  // decode CPU lane threads; 0 = physical cores - 1
 std::string inkling_draft_checkpoint;  // Inkling-2-Small DSpark draft (safetensors): exact draft-follow; empty: off
 std::string inkling_expert_placement;  // Inkling static resident-expert map (TSV); empty: experts stay on the CPU
 int deepseek_prefill_read_ahead = 0;  // DeepSeek prefill: read next-layer experts the router pilot names this often (0: off)
 // DeepSeek prefill rounds also on the second GPU: staging slots there, loaded over its own PCIe link (0: off).
-int deepseek_prefill_helper_slots = 0;
+int deepseek_prefill_helper_slots = 18;
 int deepseek_trace_layer = -1;
 int deepseek_trace_pos = -1;
 
@@ -2518,10 +2519,10 @@ inline bool EngineConfig::load(const std::string &path) {
   inkling_draft_checkpoint = doc.root.get_str("inkling_draft_checkpoint");
   inkling_expert_placement = doc.root.get_str("inkling_expert_placement");
   deepseek_pin_device = (int)doc.root.get_int("deepseek_pin_device", -1);
-  deepseek_prefill_expert_rounds = (int)std::clamp<long long>(doc.root.get_int("deepseek_prefill_expert_rounds", 0), 0, 16);
+  deepseek_prefill_expert_rounds = (int)std::clamp<long long>(doc.root.get_int("deepseek_prefill_expert_rounds", 7), 0, 16);
   deepseek_cpu_lane_threads = (int)std::clamp<long long>(doc.root.get_int("deepseek_cpu_lane_threads", 0), 0, 64);
   deepseek_prefill_read_ahead = (int)std::max<long long>(doc.root.get_int("deepseek_prefill_read_ahead", 0), 0);
-  deepseek_prefill_helper_slots = (int)std::clamp<long long>(doc.root.get_int("deepseek_prefill_helper_slots", 0), 0, 256);
+  deepseek_prefill_helper_slots = (int)std::clamp<long long>(doc.root.get_int("deepseek_prefill_helper_slots", 18), 0, 256);
   deepseek_miss_upload_device = (int)doc.root.get_int("deepseek_miss_upload_device", -1);
   free_dense_host_copies = doc.root.get_bool("free_dense_host_copies", true);
   dspark_model_path = doc.root.get_str("dspark_model_path");
@@ -3172,10 +3173,10 @@ gdn_proj_ggml = doc.root.get_bool("gdn_proj_ggml", gdn_proj_ggml);
 }
 
 inline bool EngineConfig::validate() {
-  if (deepseek_v41_decode_moe_strategy != "h2d" &&
+  if (deepseek_v41_decode_moe_strategy != "auto" && deepseek_v41_decode_moe_strategy != "h2d" &&
       deepseek_v41_decode_moe_strategy != "cpu" &&
       deepseek_v41_decode_moe_strategy != "split") {
-    std::cerr << "[CONFIG] deepseek_v41_decode_moe_strategy must be h2d, cpu, or split\n";
+    std::cerr << "[CONFIG] deepseek_v41_decode_moe_strategy must be auto, h2d, cpu, or split\n";
     return false;
   }
   if (deepseek_v41_strategy_test_isolation &&

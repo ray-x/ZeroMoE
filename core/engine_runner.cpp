@@ -342,10 +342,13 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
   engine.dsv41_cpu_lane_threads = config.deepseek_cpu_lane_threads;
   engine.inkling_draft_checkpoint = config.inkling_draft_checkpoint;
   engine.inkling_expert_placement = config.inkling_expert_placement;
-  engine.dsv41_decode_moe_miss_strategy.store(
-      config.deepseek_v41_decode_moe_strategy == "cpu" ? 1 :
-      config.deepseek_v41_decode_moe_strategy == "split" ? 2 : 0,
-      std::memory_order_relaxed);
+  {
+    // "auto": split DDR misses between the CPU lane and uploads when the lane is on, else upload every miss.
+    const std::string &want = config.deepseek_v41_decode_moe_strategy;
+    const bool cpu_lane = zeromoe::graphsettings::active_settings().tun.cache_moe_cpu_cold_decode.value != 0;
+    const int strategy = want == "cpu" ? 1 : want == "split" ? 2 : want == "auto" && cpu_lane ? 2 : 0;
+    engine.dsv41_decode_moe_miss_strategy.store(strategy, std::memory_order_relaxed);
+  }
   engine.dsv41_strategy_test_isolation =
       config.deepseek_v41_strategy_test_isolation;
   engine.cpu_offload_max_experts = config.cpu_offload_max_experts;

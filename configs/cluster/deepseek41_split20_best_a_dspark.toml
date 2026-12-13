@@ -88,6 +88,10 @@ expert_repin_swaps = 4
 expert_repin_min_hits = 2
 expert_evict_freq_bonus = 4096
 
+# Kept at the values this profile was measured with (DeepSeek defaults changed 2026-12-13: auto/split, 7 rounds, 18 helper slots).
+deepseek_prefill_expert_rounds = 0
+deepseek_prefill_helper_slots = 0
+
 [[gpus]]
 device_id = 0
 name = "NVIDIA GeForce RTX 3090"
