@@ -2265,3 +2265,11 @@ prompts and forced tokens as the UD rows (384/384 tokens identical), binary `c90
 The CPU lane makes GSQ-RCO decode 7.5% faster than UD, but without `deepseek_prefill_expert_rounds` prefill also sends
 every non-VRAM expert to the CPU (98 s of CPU expert time per request). Not yet measured: the same profile with
 `deepseek_prefill_expert_rounds = 7`, `deepseek_prefill_helper_slots = 18` (UD's prefill settings).
+
+Inkling DSpark per-width cost (2026-12-13, RTX 5060 Ti, new `rows used` fields: tokens and ms per round). Prose:
+plain steps inside the DSpark loop 13.91 ms (pure plain decode 13.38 ms mean), 3-row rounds 12.65 ms/token (pay),
+8-row rounds 15.58 ms/token (lose; 26 per request). Conversation plain steps 14.42 ms, 4-row rounds 9.8 ms/token.
+The extra ~0.5-1.0 ms per plain step is the per-step draft inject (taps D2H + one inject graph). Tried and rejected:
+queueing plain steps' taps and injecting them in one batch before the next draft. Prose plain steps fell to 13.5 ms,
+but conversation acceptance dropped from 57-59% to 48-51% (85.7 / 82.4 tok/s vs 88.4): the batched inject graph's
+rounding changes the draft's context. Restoring per-step inject returned 58.7% / 88.5 tok/s (two identical runs).

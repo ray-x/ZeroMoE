@@ -1197,7 +1197,8 @@ bool inkling2_dspark_generate(StreamingEngine &engine, int first_token, int posi
       kept_block = block;
     }
     inkling2::WindowPolicy &policy = *kept_policy;
-    std::map<int, long> rows_used;
+    struct WidthStats { long rounds = 0, tokens = 0; double ms = 0; };
+    std::map<int, WidthStats> rows_used;  // per verify width: rounds, tokens emitted, draft + verify + state time
     int anchor = first_token, pos = position;
     bool running = emit(anchor);
     const auto loop_start = clock::now();
@@ -1252,7 +1253,10 @@ bool inkling2_dspark_generate(StreamingEngine &engine, int first_token, int posi
       }
       const auto t3 = clock::now();
       ++rounds;
-      ++rows_used[rows];
+      WidthStats &w = rows_used[rows];
+      ++w.rounds;
+      w.tokens += hits + 1;
+      w.ms += ms(t0, t3);
       drafted += rows - 1;
       accepted += hits;
       policy.observe(rows, hits, ms(t1, t3), ms(t0, t1), drafting, confidence);
@@ -1267,7 +1271,13 @@ bool inkling2_dspark_generate(StreamingEngine &engine, int first_token, int posi
     const double seconds = ms(loop_start, clock::now()) / 1000.0;
     const double n = double(std::max(rounds, 1l));
     std::string used;
-    for (const auto &[r, count] : rows_used) used += (used.empty() ? "" : " ") + std::to_string(r) + "x" + std::to_string(count);
+    // width x rounds (tokens per round, ms per round): shows which widths paid for themselves
+    for (const auto &[r, w] : rows_used) {
+      char buf[96];
+      std::snprintf(buf, sizeof buf, "%dx%ld(%.2f tok, %.2f ms)", r, w.rounds, double(w.tokens) / double(w.rounds),
+                    w.ms / double(w.rounds));
+      used += (used.empty() ? "" : " ") + std::string(buf);
+    }
     LOG_INFO("[INKLING2-DSPARK] tokens=%ld rounds=%ld accepted=%ld/%ld (%.1f%%) draft skipped %ld rounds, rows used %s; "
              "per round: draft=%.2fms verify=%.2fms state=%.2fms; %.2f tok/s\n", emitted, rounds, accepted, drafted,
              drafted ? 100.0 * double(accepted) / double(drafted) : 0.0, skipped, used.c_str(), draft_ms / n,
