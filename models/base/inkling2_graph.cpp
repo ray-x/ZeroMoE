@@ -1188,7 +1188,15 @@ bool inkling2_dspark_generate(StreamingEngine &engine, int first_token, int posi
     };
     long rounds = 0, drafted = 0, accepted = 0, emitted = 1, skipped = 0;
     double draft_ms = 0, verify_ms = 0, update_ms = 0;
-    inkling2::WindowPolicy policy(block);
+    // Kept across requests: verify cost per size and acceptance by confidence carry over, so a new request does not
+    // probe every size again (each probe also builds that size's graph, ~45 ms).
+    static std::unique_ptr<inkling2::WindowPolicy> kept_policy;
+    static int kept_block = 0;
+    if (!kept_policy || kept_block != block) {
+      kept_policy = std::make_unique<inkling2::WindowPolicy>(block);
+      kept_block = block;
+    }
+    inkling2::WindowPolicy &policy = *kept_policy;
     std::map<int, long> rows_used;
     int anchor = first_token, pos = position;
     bool running = emit(anchor);
