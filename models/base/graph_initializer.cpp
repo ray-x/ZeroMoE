@@ -1479,14 +1479,25 @@ if (fam == ModelFamily::Qwen4Exp) {
   }
   if (cluster_range && engine.cluster_layer_hi == 0) engine.cluster_layer_hi = c.n_layers;
   if (fam == ModelFamily::DeepSeek_V41 && engine.cluster_layer_hi > 0) {
-    const auto error = dsv41_layer_range_error(c.n_layers, engine.cluster_layer_lo,
+    const auto range = dsv41_layer_range(c.n_layers, engine.cluster_layer_lo,
         engine.cluster_layer_hi, c.dsv4_compress_ratios,
         c.dsv41_kv_source_layers, c.dsv41_index_source_layers);
-    if (!error.empty() || engine.cluster_split_layer > 0) {
-      LOG_ERROR("[DSV41-RANGE] Unsupported: %s\n", error.empty()
-          ? "in-process split and distributed range cannot be combined" : error.c_str());
+    if (!range.error.empty() || engine.cluster_split_layer > 0) {
+      LOG_ERROR("[DSV41-RANGE] Unsupported: %s\n", range.error.empty()
+          ? "in-process split and distributed range cannot be combined" : range.error.c_str());
       return false;
     }
+    engine.dsv41_mirror_kv_source = range.mirrored_kv_source;
+    // The range that ends where the next one starts sends that range's mirrored source.
+    if (engine.cluster_layer_hi < c.n_layers) {
+      const auto next = dsv41_layer_range(c.n_layers, engine.cluster_layer_hi, c.n_layers,
+          c.dsv4_compress_ratios, c.dsv41_kv_source_layers, c.dsv41_index_source_layers);
+      if (next.error.empty()) engine.dsv41_export_kv_source = next.mirrored_kv_source;
+    }
+    if (engine.dsv41_mirror_kv_source >= 0 || engine.dsv41_export_kv_source >= 0)
+      LOG_INFO("[DSV41-RANGE] layers [%d,%d): mirrors compressed KV source %d, sends source %d rows with each boundary\n",
+               engine.cluster_layer_lo, engine.cluster_layer_hi, engine.dsv41_mirror_kv_source,
+               engine.dsv41_export_kv_source);
   }
   engine.family_ops = resolve_family_ops(fam, c);
   c.cache_shape = engine.family_ops.cache_shape;

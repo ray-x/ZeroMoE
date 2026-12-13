@@ -525,6 +525,36 @@ ggml_tensor *build_v41_engram(FullGraph &g, ggml_context *ctx,
   return ggml_add(ctx, res, ggml_mul(ctx, value_streams, gate));
 }
 
+// Adjustable split, receiving range: the prompt rows of the mirrored ratio-1 KV source (engine.dsv41_mirror_rows,
+// one per prompt token, [key | indexer key]) as this graph's source keys, in the layout the owner's prefill builds
+// (keys after compressed RoPE, indexer keys after their RoPE; both F32 [dim, 1, S]).
+bool v41_mirror_prefill_keys(FullGraph &g, ggml_context *ctx, int source,
+                             std::unordered_map<int, ggml_tensor *> &kv_keys,
+                             std::unordered_map<int, ggml_tensor *> &index_keys) {
+  const auto &e = *g.engine;
+  const int qh = g.qk_nope + g.qk_rope, ikd = e.model_file.architecture_config.dsv4_indexer_key_length;
+  const int rf = e.dsv41_mirror_row_floats();
+  if (e.dsv41_mirror_rows.size() != (size_t)g.S * rf) {
+    LOG_ERROR("[DSV41-GPU-PREFILL] mirrored KV source %d: %zu floats received for %d prompt rows\n", source,
+              e.dsv41_mirror_rows.size(), g.S);
+    return false;
+  }
+  float *key = nullptr, *ikey = nullptr;
+  ggml_tensor *hk = v41_host_f32(g, ctx, {qh, 1, g.S}, "dsv41_mirror_prefill_keys", &key);
+  ggml_tensor *hi = v41_host_f32(g, ctx, {ikd, 1, g.S}, "dsv41_mirror_prefill_ikeys", &ikey);
+  if (!hk || !hi) return false;
+  for (int t = 0; t < g.S; ++t) {
+    std::memcpy(key + (size_t)t * qh, e.dsv41_mirror_rows.data() + (size_t)t * rf, (size_t)qh * sizeof(float));
+    std::memcpy(ikey + (size_t)t * ikd, e.dsv41_mirror_rows.data() + (size_t)t * rf + qh, (size_t)ikd * sizeof(float));
+  }
+  ggml_tensor *dk = ggml_cont(ctx, hk), *di = ggml_cont(ctx, hi);
+  ggml_backend_sched_set_tensor_backend(g.sched, dk, g.cuda);
+  ggml_backend_sched_set_tensor_backend(g.sched, di, g.cuda);
+  kv_keys[source] = dk;
+  index_keys[source] = di;
+  return true;
+}
+
 ggml_tensor *build_v41_attention(
     FullGraph &g, ggml_context *ctx, ggml_tensor *cur, int layer,
     std::unordered_map<int, ggml_tensor *> &kv_keys,
@@ -657,6 +687,12 @@ ggml_tensor *build_v41_attention(
   } else if (ratio != 0) {
     auto it = kv_keys.find(kv_source);
     auto index_it = index_keys.find(kv_source);
+    if ((it == kv_keys.end() || index_it == index_keys.end()) && ratio == 1 &&
+        kv_source == g.engine->dsv41_mirror_kv_source) {
+      if (!v41_mirror_prefill_keys(g, ctx, kv_source, kv_keys, index_keys)) return nullptr;
+      it = kv_keys.find(kv_source);
+      index_it = index_keys.find(kv_source);
+    }
     if (it == kv_keys.end() || index_it == index_keys.end())
       return nullptr;
     compressed = it->second;
@@ -3613,6 +3649,19 @@ bool deepseek_v41_full_graph_run(StreamingEngine &engine, float *hidden_states,
         if (lt.comp_score)
           ggml_backend_tensor_get(lt.comp_score, state.pending_score.data(), offset,
                                   (size_t)tail * qh * sizeof(float));
+      }
+    }
+    if (const int src = engine.dsv41_mirror_kv_source; src >= 0) {
+      // The mirrored source's prompt rows, as the owner's prefill leaves them in its state.
+      auto &state = engine.dsv41_compressed[(size_t)src];
+      const int rf = engine.dsv41_mirror_row_floats(), ikd = state.indexer_key_dim;
+      if (state.ratio != 1 || engine.dsv41_mirror_rows.size() != (size_t)S * rf ||
+          (size_t)S * qh > state.keys.size()) return false;
+      for (int t = 0; t < S; ++t) {
+        std::memcpy(state.keys.data() + (size_t)t * qh, engine.dsv41_mirror_rows.data() + (size_t)t * rf,
+                    (size_t)qh * sizeof(float));
+        std::memcpy(state.indexer_keys.data() + (size_t)t * ikd, engine.dsv41_mirror_rows.data() + (size_t)t * rf + qh,
+                    (size_t)ikd * sizeof(float));
       }
     }
     engine.hc_final_pre_mix.resize((size_t)S * g.HC);

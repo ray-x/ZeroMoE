@@ -320,7 +320,9 @@ static void alloc_dsv41_swa_cache(StreamingEngine &engine,
     const int index_source = source_for(c.dsv41_index_source_layers, l, ratio, c);
     engine.dsv41_kv_source_for_layer[(size_t)l] = kv_source;
     engine.dsv41_index_source_for_layer[(size_t)l] = index_source;
-    if (kv_source == l && !engine.cluster_layer_outside_range(l)) {
+    // A mirrored source (dsv41_layer_range.hpp) is outside this range but keeps its cache here.
+    const bool keeps_cache = !engine.cluster_layer_outside_range(l) || l == engine.dsv41_mirror_kv_source;
+    if (kv_source == l && keeps_cache) {
       const size_t cap = (size_t)dsv4_compressed_cache_capacity(max_ctx, ratio);
       compressed_bytes += cap * (size_t)qh * sizeof(float);
       // A KV source owns the index key cache even when a later layer owns
@@ -335,7 +337,7 @@ static void alloc_dsv41_swa_cache(StreamingEngine &engine,
     return;
   }
   for (int l = 0; l < c.n_layers; ++l) {
-    if (engine.cluster_layer_outside_range(l) ||
+    if ((engine.cluster_layer_outside_range(l) && l != engine.dsv41_mirror_kv_source) ||
         engine.dsv41_kv_source_for_layer[(size_t)l] != l) continue;
     const int ratio = (int)c.dsv4_compress_ratios[(size_t)l];
     const int index_dim = c.dsv4_indexer_key_length;

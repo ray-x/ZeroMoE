@@ -305,14 +305,27 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
     ggml_fp32_to_fp16_row(feat, reinterpret_cast<ggml_fp16_t *>(r.carry.data() + at + 12), static_cast<int64_t>(n));
   };
   std::vector<float> v_streams, v_carry, v_logits, v_hidden;
+  // Adjustable split (dsv41_layer_range.hpp): the master appends the rows its KV source committed for the step's
+  // tokens after the HC carry; they feed this range's mirror of that cache.
+  const size_t mirror_floats = engine.dsv41_mirror_kv_source >= 0 ? static_cast<size_t>(engine.dsv41_mirror_row_floats()) : 0;
+  if (mirror_floats)
+    LOG_INFO("[NET-WORKER] adjustable split: layers [%d,%d) mirror layer %d's compressed KV cache (%zu floats per token)\n",
+             lo, NL, engine.dsv41_mirror_kv_source, mirror_floats);
+  auto take_mirror_rows = [&](const StepView &sv, size_t hc_bytes, int S) {
+    if (!mirror_floats) return;
+    const auto *rows = reinterpret_cast<const float *>(sv.carry + hc_bytes);
+    engine.dsv41_mirror_rows.assign(rows, rows + static_cast<size_t>(S) * mirror_floats);
+  };
   auto verify_step = [&](const StepView &sv, ResultPayload &r, std::string &e) -> StepOutcome {
     const int S = static_cast<int>(sv.n_tokens);
     const size_t floats = static_cast<size_t>(S) * HC * D;
+    const size_t hc_bytes = static_cast<size_t>(S) * HC * sizeof(float);
     if (S > 8 || sv.boundary_bytes != floats * sizeof(float) ||
-        sv.carry_bytes != static_cast<size_t>(S) * HC * sizeof(float)) {
+        sv.carry_bytes != hc_bytes + static_cast<size_t>(S) * mirror_floats * sizeof(float)) {
       e = "verify step: bad token count, boundary or carry size";
       return StepOutcome::Failed;
     }
+    take_mirror_rows(sv, hc_bytes, S);
     if (!(prepared_mask & (1 << S))) {
       if (!deepseek_v41_verify_prepare(engine, lo, NL, S)) { e = "verify graph S=" + std::to_string(S) + " build failed"; return StepOutcome::Failed; }
       prepared_mask |= 1 << S;
@@ -323,7 +336,7 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
     v_logits.resize(static_cast<size_t>(S) * V);
     v_hidden.resize(static_cast<size_t>(S) * D);
     std::memcpy(v_streams.data(), sv.boundary, sv.boundary_bytes);
-    std::memcpy(v_carry.data(), sv.carry, sv.carry_bytes);
+    std::memcpy(v_carry.data(), sv.carry, hc_bytes);
     std::vector<int> ids(sv.token_ids.begin(), sv.token_ids.end());
     DsvRangeIO io;
     io.streams_in = v_streams.data();
@@ -383,7 +396,7 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
     const size_t expected_carry = static_cast<size_t>(HC) * sizeof(float) *
         (dsv41 && is_prefill ? static_cast<size_t>(S) : 1);
     if ((dsv41 && ((!is_prefill && S != 1) || (is_prefill && S < 2) ||
-                   sv.carry_bytes != expected_carry)) ||
+                   sv.carry_bytes != expected_carry + static_cast<size_t>(S) * mirror_floats * sizeof(float))) ||
         (!dsv41 && sv.carry_bytes != 0)) {
       e = "unexpected token batch or HC carry size for the selected graph adapter";
       return StepOutcome::Failed;
@@ -395,7 +408,8 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
     engine.hc_stream_buf.resize(floats);
     if (dsv41) {
       engine.hc_pending_pre_mix.resize(expected_carry / sizeof(float));
-      std::memcpy(engine.hc_pending_pre_mix.data(), sv.carry, sv.carry_bytes);
+      std::memcpy(engine.hc_pending_pre_mix.data(), sv.carry, expected_carry);
+      take_mirror_rows(sv, expected_carry, S);
     }
     std::vector<int> ids(sv.token_ids.begin(), sv.token_ids.end());
     std::vector<float> hidden(static_cast<size_t>(S) * D, 0.0f);
@@ -639,6 +653,19 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
   LOG_INFO("[NET-MASTER] layers [0,%d) -> worker [%d,%d) at %s: %zu prompt tokens, %d decode steps\n", hi, hi, NL,
            config.cluster_connect.c_str(), prompt.size(), live);
 
+  // Adjustable split (dsv41_layer_range.hpp): every step's carry ends with the rows that the worker's mirrored KV
+  // source committed for the step's positions, [token][key | indexer key].
+  std::vector<float> step_carry, mirror_tmp;
+  auto append_mirror_rows = [&](int pos, int S, std::vector<float> &carry_out) {
+    if (engine.dsv41_export_kv_source < 0) return true;
+    if (!deepseek_v41_export_mirror_rows(engine, pos, S, mirror_tmp)) return false;
+    carry_out.insert(carry_out.end(), mirror_tmp.begin(), mirror_tmp.end());
+    return true;
+  };
+  const size_t mirror_floats = engine.dsv41_export_kv_source >= 0 ? static_cast<size_t>(engine.dsv41_mirror_row_floats()) : 0;
+  if (mirror_floats)
+    LOG_INFO("[NET-MASTER] adjustable split: each step carries %zu floats per token of layer %d's KV rows\n", mirror_floats,
+             engine.dsv41_export_kv_source);
   struct T { double compute_ms, rtt_ms, worker_ms; };
   std::vector<T> times;
   std::vector<int> generated;
@@ -674,6 +701,13 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
       } else {
         carry = engine.hc_pending_pre_mix.data();
         carry_bytes = static_cast<size_t>(HC) * sizeof(float);
+      }
+      if (engine.dsv41_export_kv_source >= 0) {  // adjustable split: the worker's mirrored KV source rows follow
+        const auto *hc = static_cast<const float *>(carry);
+        step_carry.assign(hc, hc + carry_bytes / sizeof(float));
+        if (!append_mirror_rows(pos, S, step_carry)) return std::unexpected("cannot export the KV source rows");
+        carry = step_carry.data();
+        carry_bytes = step_carry.size() * sizeof(float);
       }
     }
     const Status st = ms.step(is_prefill, tok.data(), static_cast<std::uint32_t>(S),
@@ -871,7 +905,8 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
       // sees real tokens; every token is the worker's argmax, as in a plain decode.
       if (!mdraft) return std::unexpected("net master: dspark_pipe needs dspark_master_draft");
       const size_t prow = static_cast<size_t>(D) * HC;
-      std::vector<float> phid(static_cast<size_t>(D)), bnd_cur(prow), car_cur(HC), bnd_spec(prow), car_spec(HC);
+      std::vector<float> phid(static_cast<size_t>(D)), bnd_cur(prow), car_cur(HC + mirror_floats), bnd_spec(prow),
+          car_spec(HC + mirror_floats);
       auto a_pass = [&](int tok, int p, std::vector<float> &bnd, std::vector<float> &car) -> std::expected<void, std::string> {
         embed_token(engine, tok, D, phid.data());
         hc_expand_embedding(engine, phid.data(), 1, D);
@@ -883,6 +918,11 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
           return std::unexpected("no boundary streams were produced");
         std::memcpy(bnd.data(), engine.hc_stream_data(), prow * sizeof(float));
         std::memcpy(car.data(), engine.hc_pending_pre_mix.data(), static_cast<size_t>(HC) * sizeof(float));
+        if (mirror_floats) {
+          if (!deepseek_v41_export_mirror_rows(engine, p, 1, mirror_tmp) || mirror_tmp.size() != mirror_floats)
+            return std::unexpected(std::string("cannot export the KV source rows"));
+          std::memcpy(car.data() + HC, mirror_tmp.data(), mirror_floats * sizeof(float));
+        }
         return {};
       };
       // Draft chain: walk the draft block. Its slots predict positions chain_pos0.. ; while every token so far
@@ -906,7 +946,7 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
         const std::int32_t t32 = tok;
         keep_gpus_warm();
         if (ms.submit(false, &t32, 1, bnd_cur.data(), prow * sizeof(float), car_cur.data(),
-                      static_cast<size_t>(HC) * sizeof(float), &why) != Status::Ok)
+                      car_cur.size() * sizeof(float), &why) != Status::Ok)
           return std::unexpected(why);
         return {};
       };
@@ -1035,7 +1075,7 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
         for (int t = 1; t < S; ++t) toks[static_cast<size_t>(t)] = drafts[static_cast<size_t>(t) - 1];
         hidden.resize(static_cast<size_t>(S) * D);
         boundary.resize(row * S);
-        carry.resize(static_cast<size_t>(HC) * S);
+        carry.resize((static_cast<size_t>(HC) + mirror_floats) * S);  // HC carry of every token, then the mirror rows
         for (int t = 0; t < S; ++t) embed_token(engine, toks[static_cast<size_t>(t)], D, hidden.data() + static_cast<size_t>(t) * D);
         hc_expand_embedding(engine, hidden.data(), S, D);
         DsvRangeIO io;
@@ -1043,6 +1083,7 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
         io.carry_in = engine.hc_pending_pre_mix.data();
         io.streams_out = boundary.data();
         io.carry_out = carry.data();
+        if (mirror_floats) io.mirror_out = carry.data() + static_cast<size_t>(HC) * S;
         if (!deepseek_v41_verify_run(engine, 0, hi, pos, S, toks.data(), io, nullptr))
           return std::unexpected("net master: verify pass at pos " + std::to_string(pos));
         a_ms = ms_since(t_pass);
@@ -1118,7 +1159,8 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
     const char *mode_env = std::getenv("ZEROMOE_DSV41_VERIFY_ACCEPT");
     const std::string mode = mode_env && mode_env[0] ? mode_env : "greedy";
     const size_t row = static_cast<size_t>(D) * HC;
-    std::vector<float> hidden(static_cast<size_t>(vn) * D), boundary(row * vn), carry(static_cast<size_t>(HC) * vn);
+    std::vector<float> hidden(static_cast<size_t>(vn) * D), boundary(row * vn),
+        carry((static_cast<size_t>(HC) + mirror_floats) * vn);
     int i = 0, pos = n, passes = 0, disagree = 0, committed = 0;
     double w_a = 0, w_rtt = 0, w_b = 0, w_rb = 0, w_wall = 0;
     int w_passes = 0, w_committed = 0;
@@ -1132,6 +1174,7 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
       io.carry_in = engine.hc_pending_pre_mix.data();
       io.streams_out = boundary.data();
       io.carry_out = carry.data();
+      if (mirror_floats) io.mirror_out = carry.data() + static_cast<size_t>(HC) * vn;
       double a_ms = 0.0;
       if (!deepseek_v41_verify_run(engine, 0, hi, pos, vn, ids, io, &a_ms))
         return std::unexpected("net master: verify pass at pos " + std::to_string(pos) + " failed");

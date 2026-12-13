@@ -633,6 +633,21 @@ public:
     std::vector<Dsv41CompressedLayerState> dsv41_compressed;
     std::vector<int> dsv41_kv_source_for_layer;
     std::vector<int> dsv41_index_source_for_layer;
+    // Adjustable two-host split (dsv41_layer_range.hpp): a range that starts
+    // past a ratio-1 KV source keeps a read-only mirror of that source's cache,
+    // fed with the source's committed rows that arrive with each boundary.
+    // dsv41_mirror_kv_source: the mirrored source on the receiving range (-1:
+    // none). dsv41_export_kv_source: the source whose rows the sending range
+    // appends to each step (-1: none). dsv41_mirror_rows: the rows of the current
+    // step, one per token: compressed key [qk_nope + qk_rope] then indexer key
+    // [dsv4_indexer_key_length], F32.
+    int dsv41_mirror_kv_source = -1;
+    int dsv41_export_kv_source = -1;
+    std::vector<float> dsv41_mirror_rows;
+    int dsv41_mirror_row_floats() const {
+        return model_file.architecture_config.qk_nope + model_file.architecture_config.qk_rope +
+               model_file.architecture_config.dsv4_indexer_key_length;
+    }
     std::vector<std::vector<int>> dsv41_candidate_positions;
     std::vector<int32_t> dsv41_engram_tok_hist;
     int64_t dsv41_engram_next_pos = 0;

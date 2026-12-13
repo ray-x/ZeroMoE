@@ -76,6 +76,7 @@ if kill -0 $worker 2>/dev/null; then
   $SSH "pkill -TERM -f -- '[-]-config $OUT_B/node-b.toml'; sleep 15; pkill -KILL -f -- '[-]-config $OUT_B/node-b.toml'" || true  # [-] keeps pkill from matching this shell's own command line
 fi
 scp -F /dev/null -q -o BatchMode=yes ray@10.0.0.2:"$OUT_B/worker-engine.log" ray@10.0.0.2:"$OUT_B/worker-stdout.log" "$OUT/" || true
-grep -h "NET-SUMMARY\|NET-VERIFY-SUMMARY\|NET-DSPARK-SUMMARY" "$OUT/master-engine.log" | tail -2 | cut -c1-500
+# Every summary tag; `|| true` because pipefail would end the script on a run without one, before the gate checks.
+grep -h "NET-SUMMARY\|NET-VERIFY-SUMMARY\|NET-DSPARK-SUMMARY\|NET-DSPARK-PIPE-SUMMARY" "$OUT/master-engine.log" | tail -2 | cut -c1-500 || true
 python3 $REPO_A/tools/check_full_graph_moe_run.py "$OUT/master-engine.log" --full-fit | tail -1
 python3 $REPO_A/tools/check_full_graph_moe_run.py "$OUT/worker-engine.log" --full-fit | tail -1

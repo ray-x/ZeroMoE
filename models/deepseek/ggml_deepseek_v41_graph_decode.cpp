@@ -120,6 +120,10 @@ struct DecodeGraph : FullGraph {
                 *vis_mask = nullptr;
     ggml_tensor *pair_idx = nullptr;  // verify graphs, ratio > 1: I32 [ratio * S]
     int wb_key = -1, wb_ikey = -1, wb_pkv = -1, wb_psc = -1;  // write-back rows
+    // Mirrored source (engine.dsv41_mirror_kv_source, outside this range): the rows it committed for this pass's
+    // tokens arrive from the previous range; they enter the cache exactly where the owner's commit writes them.
+    bool mirrored = false;
+    ggml_tensor *mirror_key = nullptr, *mirror_ikey = nullptr;  // F32 [qh, S], [ikd, S]
   };
   std::map<int, CompSource> comp_src;
   std::unordered_map<int, ggml_tensor *> comp_kall;  // per compressed layer
@@ -871,6 +875,31 @@ bool build_comp_commit(DecodeGraph &g, const QkvNodes &n, const std::string &p, 
   return true;
 }
 
+void wb_stage_n(DecodeGraph &g, ggml_tensor *src, ggml_tensor *stage, int row);
+
+// Mirrored KV source: this token's committed rows come from the range that owns the source (host input) and are
+// written, staged and kept as build_comp_commit / build_comp_commit_n write the owner's rows. Ratio 1 only (no
+// pending compressor state; dsv41_layer_range.hpp).
+void build_comp_mirror(DecodeGraph &g, DecodeGraph::CompSource &cs) {
+  if (cs.keys_cur) return;
+  auto *keys = cs.keys, *ikeys = cs.ikeys;
+  if (g.S > 1) {  // per-pass copies, as build_comp_commit_n
+    ikeys = ggml_cpy(g.ctx, cs.ikeys, ggml_dup_tensor(g.ctx, cs.ikeys));
+    keys = ggml_cpy(g.ctx, cs.keys, ggml_dup_tensor(g.ctx, cs.keys));
+  }
+  cs.ikeys_cur = ggml_set_rows(g.ctx, ikeys, cs.mirror_ikey, cs.commit_row);
+  cs.keys_cur = ggml_set_rows(g.ctx, keys, cs.mirror_key, cs.commit_row);
+  if (g.S == 1) {
+    ggml_build_forward_expand(g.graph, cs.ikeys_cur);
+    ggml_build_forward_expand(g.graph, cs.keys_cur);
+    wb_stage(g, cs.mirror_ikey, g.wb32, cs.wb_ikey);
+    wb_stage(g, cs.mirror_key, g.wb16, cs.wb_key);
+  } else {
+    wb_stage_n(g, cs.mirror_ikey, g.wb32, cs.wb_ikey);
+    wb_stage_n(g, cs.mirror_key, g.wb16, cs.wb_key);
+  }
+}
+
 // Index-source layer: Lightning-indexer scores over the source's visible
 // indexer keys, sum_h relu(q_h . k) * w_h * scale, and the top-k blocks
 // (shared by the following layers until the next index source).
@@ -1084,6 +1113,7 @@ ggml_tensor *attention_n(DecodeGraph &g, ggml_tensor *cur, int layer) {
   } else if (g.comp_kall.count(layer)) {
     if (eng.dsv41_kv_source_for_layer[(size_t)layer] == layer && !build_comp_commit_n(g, n, p, layer))
       return nullptr;
+    if (auto &cs = g.comp_src.at(eng.dsv41_kv_source_for_layer[(size_t)layer]); cs.mirrored) build_comp_mirror(g, cs);
     if (eng.dsv41_index_source_for_layer[(size_t)layer] == layer && !build_indexer_n(g, n, p, layer))
       return nullptr;
     context = build_comp_attention_n(g, n, p, layer);
@@ -1128,6 +1158,7 @@ ggml_tensor *attention(DecodeGraph &g, ggml_tensor *cur, int layer) {
     const auto &eng = *g.engine;
     if (eng.dsv41_kv_source_for_layer[(size_t)layer] == layer &&
         !build_comp_commit(g, n, p, layer)) return nullptr;
+    if (auto &cs = g.comp_src.at(eng.dsv41_kv_source_for_layer[(size_t)layer]); cs.mirrored) build_comp_mirror(g, cs);
     if (eng.dsv41_index_source_for_layer[(size_t)layer] == layer &&
         !build_indexer(g, n, p, layer)) return nullptr;
     auto *context = build_comp_attention(g, n, p, layer);
@@ -1269,7 +1300,8 @@ bool build(DecodeGraph &g) {
       comp_layers.push_back(l);
       const int ks = l < (int)e.dsv41_kv_source_for_layer.size() ? e.dsv41_kv_source_for_layer[(size_t)l] : -1;
       const int is = l < (int)e.dsv41_index_source_for_layer.size() ? e.dsv41_index_source_for_layer[(size_t)l] : -1;
-      if (ks < lo || ks >= hi || is < lo || is >= hi || ks >= (int)e.dsv41_compressed.size() ||
+      const bool ks_here = (ks >= lo && ks < hi) || (ks >= 0 && ks == e.dsv41_mirror_kv_source);
+      if (!ks_here || is < lo || is >= hi || ks >= (int)e.dsv41_compressed.size() ||
           !e.dsv41_compressed[(size_t)ks].enabled() ||
           e.dsv41_kv_source_for_layer[(size_t)is] != ks)
         comp_ok = false;
@@ -1293,6 +1325,7 @@ bool build(DecodeGraph &g) {
           const auto &st = e.dsv41_compressed[(size_t)ks];
           DecodeGraph::CompSource cs;
           cs.layer = ks; cs.ratio = st.ratio; cs.cap = st.cache_capacity;
+          cs.mirrored = ks < lo || ks >= hi;
           cs.keys = ggml_new_tensor_2d(g.raw_ctx, GGML_TYPE_F16, qh, cs.cap + 1);
           cs.ikeys = ggml_new_tensor_2d(g.raw_ctx, GGML_TYPE_F32, ikd, cs.cap + 1);
           if (cs.ratio > 1) {
@@ -1367,6 +1400,14 @@ bool build(DecodeGraph &g) {
             cs.commit_pos = host_input(g, g.ctx, GGML_TYPE_I32, {S}, S * sizeof(int32_t), ("dsv41_commit_pos_l" + n).c_str());
             cs.vis_mask = host_input(g, g.ctx, GGML_TYPE_F32, {cs.cap + 1, S},
                                      (size_t)(cs.cap + 1) * S * sizeof(float), ("dsv41_vis_mask_l" + n).c_str());
+            if (cs.mirrored) {
+              if (cs.ratio != 1) return false;
+              cs.mirror_key = host_input(g, g.ctx, GGML_TYPE_F32, {qh, S}, (size_t)qh * S * sizeof(float),
+                                         ("dsv41_mirror_key_l" + n).c_str());
+              cs.mirror_ikey = host_input(g, g.ctx, GGML_TYPE_F32, {ikd, S}, (size_t)ikd * S * sizeof(float),
+                                          ("dsv41_mirror_ikey_l" + n).c_str());
+              if (!cs.mirror_key || !cs.mirror_ikey) return false;
+            }
             if (S == 1)
               cs.pend_slot = host_input(g, g.ctx, GGML_TYPE_I64, {1}, sizeof(int64_t), ("dsv41_pend_slot_l" + n).c_str());
             else if (cs.ratio > 1)
@@ -1827,8 +1868,42 @@ void upload_attention_state(DecodeGraph &g) {
   claim_attention_state(g);
 }
 
+// Mirrored KV source: check this pass's rows (engine.dsv41_mirror_rows, one per token) and copy them into the
+// graph's host inputs. A single-token pass also writes them to the host state at once, so the host attention
+// path (no device attention state) reads the same cache.
+void mirror_before_compute(DecodeGraph &g, int pos, int S) {
+  auto &e = *g.engine;
+  if (e.dsv41_mirror_kv_source < 0) return;
+  const auto &c = e.model_file.architecture_config;
+  const int qh = g.qk_nope + g.qk_rope, ikd = c.dsv4_indexer_key_length, rf = e.dsv41_mirror_row_floats();
+  if (e.dsv41_mirror_rows.size() != (size_t)S * rf)
+    throw std::runtime_error("DeepSeek-V4.1 mirrored KV source: expected " + std::to_string(S) +
+                             " rows from the previous range, got " + std::to_string(e.dsv41_mirror_rows.size()) +
+                             " floats");
+  const float *rows = e.dsv41_mirror_rows.data();
+  auto it = g.comp_src.find(e.dsv41_mirror_kv_source);
+  if (it != g.comp_src.end() && it->second.mirror_key) {
+    auto *key = static_cast<float *>(it->second.mirror_key->data);
+    auto *ikey = static_cast<float *>(it->second.mirror_ikey->data);
+    for (int t = 0; t < S; ++t) {
+      std::memcpy(key + (size_t)t * qh, rows + (size_t)t * rf, (size_t)qh * sizeof(float));
+      std::memcpy(ikey + (size_t)t * ikd, rows + (size_t)t * rf + qh, (size_t)ikd * sizeof(float));
+    }
+  } else if (S > 1) {
+    throw std::runtime_error("DeepSeek-V4.1 verify pass over a mirrored KV source needs device attention state");
+  }
+  if (S == 1) {
+    auto &st = e.dsv41_compressed[(size_t)e.dsv41_mirror_kv_source];
+    if (st.ratio == 1 && pos < st.cache_capacity) {
+      std::memcpy(st.keys.data() + (size_t)pos * qh, rows, (size_t)qh * sizeof(float));
+      std::memcpy(st.indexer_keys.data() + (size_t)pos * ikd, rows + qh, (size_t)ikd * sizeof(float));
+    }
+  }
+}
+
 void raw_swa_before_compute(DecodeGraph &g, int pos) {
   engram_before_compute(g, pos);
+  mirror_before_compute(g, pos, 1);
   if (g.raw_k.empty() && g.comp_kall.empty()) return;
   auto &e = *g.engine;
   const int W = g.raw_window, qh = g.qk_nope + g.qk_rope;
@@ -1896,6 +1971,7 @@ void raw_swa_after_compute(DecodeGraph &g, int pos) {
 void verify_before_compute(DecodeGraph &g, int pos) {
   auto &e = *g.engine;
   const int S = g.S;
+  mirror_before_compute(g, pos, S);
   if (!g.engram_rows.empty()) {
     // The pass advances the Engram token history by S tokens; verify_commit
     // restores it and replays only the accepted ones.
@@ -2304,6 +2380,25 @@ bool deepseek_v41_decode_range_run(StreamingEngine &e, int lo, int hi, int pos, 
   return true;
 }
 
+bool deepseek_v41_export_mirror_rows(const StreamingEngine &e, int pos, int S, std::vector<float> &out) {
+  const int src = e.dsv41_export_kv_source;
+  if (src < 0) { out.clear(); return true; }
+  if (src >= (int)e.dsv41_compressed.size()) return false;
+  const auto &st = e.dsv41_compressed[(size_t)src];
+  const auto &c = e.model_file.architecture_config;
+  const int qh = c.qk_nope + c.qk_rope, ikd = c.dsv4_indexer_key_length, rf = e.dsv41_mirror_row_floats();
+  if (st.ratio != 1 || st.key_dim != qh || st.indexer_key_dim != ikd || pos < 0 || S < 1) return false;
+  out.assign((size_t)S * rf, 0.0f);
+  for (int t = 0; t < S; ++t) {
+    const int block = pos + t;  // ratio 1: one committed row per position
+    if (block >= st.cache_capacity) continue;
+    std::memcpy(out.data() + (size_t)t * rf, st.keys.data() + (size_t)block * qh, (size_t)qh * sizeof(float));
+    std::memcpy(out.data() + (size_t)t * rf + qh, st.indexer_keys.data() + (size_t)block * ikd,
+                (size_t)ikd * sizeof(float));
+  }
+  return true;
+}
+
 bool deepseek_v41_verify_prepare(StreamingEngine &e, int lo, int hi, int S) {
   static const int no_tokens[kV41MaxVerifyTokens] = {};
   return S > 1 && decode_prepare_range(e, lo, hi, 0, no_tokens, S);
@@ -2354,6 +2449,22 @@ bool deepseek_v41_verify_run(StreamingEngine &e, int lo, int hi, int pos, int S,
   if (last && io.logits && io.vocab == g.logits->ne[0])
     ggml_backend_tensor_get(g.logits, io.logits, 0, ggml_nbytes(g.logits));
   read_dspark_taps(g, io.taps, S);
+  if (io.mirror_out && e.dsv41_export_kv_source >= 0) {
+    // The staged rows of the exported source, as verify_commit_graph keeps them (row `cap`: nothing committed).
+    auto it = g.comp_src.find(e.dsv41_export_kv_source);
+    if (it == g.comp_src.end() || it->second.mirrored)
+      throw std::runtime_error("DeepSeek-V4.1 verify pass cannot export the next range's KV source rows");
+    const auto &cs = it->second;
+    const int qh = g.qk_nope + g.qk_rope, ikd = e.model_file.architecture_config.dsv4_indexer_key_length;
+    const int rf = e.dsv41_mirror_row_floats();
+    const size_t w32 = (size_t)g.wb32->ne[0];
+    for (int t = 0; t < S; ++t) {
+      float *row = io.mirror_out + (size_t)t * rf;
+      if (pos + t >= cs.cap || cs.ratio != 1) { std::fill(row, row + rf, 0.0f); continue; }
+      ggml_fp16_to_fp32_row(g.raw_stage.data() + ((size_t)cs.wb_key * S + t) * qh, row, qh);
+      std::memcpy(row + qh, g.comp_stage_f32.data() + ((size_t)cs.wb_ikey * S + t) * w32, (size_t)ikd * sizeof(float));
+    }
+  }
   const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
   if (compute_ms) *compute_ms = ms;
   if (++g.runs <= 2)
@@ -2588,4 +2699,5 @@ bool deepseek_v41_verify_run(StreamingEngine &, int, int, int, int, const int *,
 }
 bool deepseek_v41_verify_commit(StreamingEngine &, int, int, int, int) { return false; }
 bool deepseek_v41_decode_rewind(StreamingEngine &, int) { return false; }
+bool deepseek_v41_export_mirror_rows(const StreamingEngine &, int, int, std::vector<float> &) { return false; }
 #endif

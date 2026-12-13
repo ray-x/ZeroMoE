@@ -49,8 +49,15 @@ struct DsvRangeIO {
   float *logits = nullptr;            // vocab logits (last range only; may be null)
   int vocab = 0;
   float *taps = nullptr;   // speculative-drafter taps owned by this range, [token][tap][D] (may be null)
+  // Verify passes on the sending range of an adjustable split: the S rows of engine.dsv41_export_kv_source
+  // ([token][key | indexer key], engine.dsv41_mirror_row_floats() each) for the next range's mirror (may be null).
+  float *mirror_out = nullptr;
 };
 bool deepseek_v41_decode_range_prepare(StreamingEngine &engine, int lo, int hi, int pos, const int *token_ids);
+// Adjustable split, sending range: the committed rows of engine.dsv41_export_kv_source for positions [pos, pos + S)
+// from the host state (after a prefill or a single-token step), [token][key | indexer key]. Empty when nothing is
+// exported; false if the state cannot provide them.
+bool deepseek_v41_export_mirror_rows(const StreamingEngine &engine, int pos, int S, std::vector<float> &out);
 bool deepseek_v41_decode_range_run(StreamingEngine &engine, int lo, int hi, int pos, const int *token_ids,
                                    const DsvRangeIO &io);
 // The unsplit decode step expressed as two ranges split at `split_layer`, using the engine's own hc state exactly as
