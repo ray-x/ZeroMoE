@@ -279,6 +279,7 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
   engine.log_prompts_dir = config.log_prompts_dir;
   engine.qwen4exp_decode_cpu_threads = config.qwen4exp_decode_cpu_threads;
   engine.omp_max_threads = config.omp_max_threads;
+  engine.free_dense_host_copies = config.free_dense_host_copies;
   if (engine.omp_max_threads <= 0) {
 #ifdef _OPENMP
     engine.omp_max_threads = std::max(1, omp_get_max_threads());

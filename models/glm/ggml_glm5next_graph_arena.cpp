@@ -187,10 +187,25 @@ ggml_tensor *resident_tensor(FullGraph &g, ggml_context *ctx,
 ggml_tensor *resident_tensor_uncached(FullGraph &g, ggml_context *ctx,
                                       const std::string &name) {
   const QuantizedTensor *q = resident(*g.engine, name);
-  if (q && !q->host_ptr && graph_dense_weight_name(name))
-    // Host copy was released after an earlier graph uploaded it; read it
-    // from the model file again.
-    return load_full_weight(g, ctx, name, false);
+  if (q && !q->host_ptr && graph_dense_weight_name(name)) {
+    // The host copy was released once the shared dense owner held the weight (free_dense_host_copies): bind the
+    // owner's copy with the resident shape. Only if the owner lacks it, read the weight from the model file.
+    if (type_ok(q->meta.type)) {
+      std::vector<int64_t> shape;
+      for (uint64_t d : q->meta.shape)
+        shape.push_back((int64_t)d);
+      ggml_tensor *t = new_tensor(ctx, (ggml_type)q->meta.type, shape);
+      if (t && dense_weight_bind(g, t, name, nullptr, ggml_nbytes(t))) {
+        ggml_set_name(t, name.c_str());
+        return t;
+      }
+    }
+    ggml_tensor *t = load_full_weight(g, ctx, name, false);
+    if (!t)
+      LOG_WARN("[GGML-GLM5NEXT-FULL] released dense weight %s is not in the dense owner and could not be read from "
+               "the model file\n", name.c_str());
+    return t;
+  }
   if (!q || !type_ok(q->meta.type))
     return nullptr;
   std::vector<int64_t> shape;

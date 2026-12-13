@@ -5,6 +5,7 @@
 // declarations live in ggml_glm5next_graph_impl.hpp.
 
 #include "ggml_glm5next_graph_impl.hpp"
+#include "dense_host_copies.hpp"
 #include "graph_health.hpp"
 #include "graph_settings_global.hpp"
 #include "ggml_bailingmoe3_graph.hpp"
@@ -44,6 +45,63 @@ std::map<int, ggml_backend_buffer_t> g_hot1_buffers;
 
 } // namespace glm5next_graph
 
+namespace {
+
+// Trunk layer of a "blk.<n>." tensor name, or -1 for a tensor outside the blocks.
+int block_layer(const std::string &name) {
+  if (name.rfind("blk.", 0) != 0) return -1;
+  return std::atoi(name.c_str() + 4);
+}
+
+// One copy of each dense weight (free_dense_host_copies, default on). Uploads every trunk dense weight into the shared
+// device owner that all prompt-shaped and S=1 graphs bind from, then frees the host copies no host path reads. Runs
+// before the DDR expert pool is sized and seeded, so the pool can use that memory (Ling 3.1 Flash: about 17 GiB).
+// Later graphs find each weight in the owner by name: resident_tensor_uncached -> load_full_weight -> dense_weight_bind
+// with no source. The MTP draft layer (index >= n_layers) is left alone: its graph uploads it from the host copy.
+void prime_dense_owner(StreamingEngine &engine, int device) {
+  const auto &c = engine.model_file.architecture_config;
+  FullGraph tmp;
+  tmp.engine = &engine;
+  tmp.device = device;
+  tmp.first_dense = c.first_dense;
+  tmp.cuda = static_cast<ggml_backend_t>(ggml_shared_backend(device));
+  if (!tmp.cuda || !init_dense_arena(tmp) || !tmp.dense_owner) {
+    LOG_WARN("[GGML-GLM5NEXT-FULL] one dense copy: the dense owner could not be created at boot; keeping the host "
+             "copies\n");
+    return;
+  }
+  DenseArenaOwner *owner = tmp.dense_owner;
+  const ggml_init_params params{ggml_tensor_overhead() * 4, nullptr, /*no_alloc=*/true};
+  size_t uploaded = 0, failed = 0;
+  for (auto &[name, q] : engine.resident_layers) {
+    if (!q.host_ptr || !graph_dense_weight_name(name) || !type_ok(q.meta.type) || owner->addrs.count(name)) continue;
+    if (block_layer(name) >= c.n_layers || name.find("nextn") != std::string::npos) continue;
+    std::vector<int64_t> shape;
+    for (uint64_t d : q.meta.shape) shape.push_back((int64_t)d);
+    ggml_context *ctx = ggml_init(params);
+    ggml_tensor *t = ctx ? new_tensor(ctx, (ggml_type)q.meta.type, shape) : nullptr;
+    if (t && q.meta.size_bytes >= ggml_nbytes(t) && dense_weight_bind(tmp, t, name, q.host_ptr, q.meta.size_bytes))
+      uploaded += q.meta.size_bytes;
+    else
+      ++failed;
+    if (ctx) ggml_free(ctx);
+  }
+  LOG_INFO("[GGML-GLM5NEXT-FULL] one dense copy: uploaded %.2f GiB of dense weights to the device owner at boot "
+           "(%zu not uploaded; those keep their host copies)\n",
+           uploaded / 1073741824.0, failed);
+  zeromoe::dense_host::release_dense_host_copies(
+      engine, [owner](const std::string &name, const QuantizedTensor &) { return owner->addrs.count(name) != 0; },
+      /*mla_host_paths=*/true, "[GGML-GLM5NEXT-FULL]");
+  // A released weight now lives only in the owner: record that address as its device copy, so resident() still finds
+  // it (a tensor with neither a host nor a device pointer counts as absent).
+  for (auto &[name, q] : engine.resident_layers)
+    if (!q.host_ptr && !q.device_ptr)
+      if (auto it = owner->addrs.find(name); it != owner->addrs.end())
+        q.device_ptr = static_cast<uint8_t *>(it->second.addr);
+}
+
+}  // namespace
+
 bool glm5next_full_graph_enabled() { return true; }
 
 void glm5next_full_graph_set_vram_cache(GpuTopology *topology) {
@@ -76,6 +134,9 @@ bool glm5next_full_graph_bootstrap(StreamingEngine &engine) {
     return false;
   if (partial_configured)
     candidate.device_expert_layers = 0;
+  // Before the expert pool takes its share of host memory (the auto pool size is free memory minus a margin).
+  if (engine.free_dense_host_copies && zeromoe::dense_host::graph_family_releases(engine) && !g_glm5next_dense_owner)
+    prime_dense_owner(engine, candidate.device);
   if (offload_first_layer() >= 0 &&
       !get_offload(engine, candidate.partial_expert_residency
                                ? &candidate.partial_experts

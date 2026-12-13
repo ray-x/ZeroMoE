@@ -2,6 +2,7 @@
 // Split from the former run_engine() in src/main.cpp; bodies are unchanged except where
 // a former local became an EngineRunner member of the same name.
 #include "engine_runner.hpp"
+#include "dense_host_copies.hpp"
 #include "graph_config.hpp"
 #include "graph_settings_global.hpp"
 
@@ -629,29 +630,18 @@ std::expected<void, std::string> EngineRunner::offload_dense_tensors() {
            "this "
         << "matters for your workload.\n";
   }
-  if (config.free_dense_host_copies) {
+  if (config.free_dense_host_copies && !graph_owns_dense && engine.family_ops.family == ModelFamily::DeepSeek_V41) {
     // The decode and prefill graphs bind a dense weight's device pointer whenever it has one, so the host copy of an
-    // uploaded tensor is dead weight (about 7 GiB for DeepSeek-V4.1 UD). Keep every tensor a host path may still read:
-    // norms, routers, Engram and PLE tables, the Q-lora projections of the host QKV node, the LM head (the prompt's last logits are
-    // computed on the host: freeing it made the first token the BOS id) and anything small.
-    size_t freed = 0;
-    int freed_n = 0;
-    for (auto &[name, tensor] : engine.resident_layers) {
-      if (!tensor.host_ptr || !tensor.device_ptr || tensor.meta.size_bytes < (1u << 20)) continue;
-      if (name.find("norm") != std::string::npos || name.find("gate_inp") != std::string::npos ||
-          name.find("engram") != std::string::npos || name.find("ple_") != std::string::npos ||
-          name.find("attn_q_a") != std::string::npos || name.find("attn_q_b") != std::string::npos ||
-          name.find("token_embd") != std::string::npos || name.rfind("output", 0) == 0 || name.find("indexer") != std::string::npos ||
-          name.find("hc_") != std::string::npos)
-        continue;
-      free(tensor.host_ptr);
-      tensor.host_ptr = nullptr;
-      engine.release_host_memory(tensor.meta.size_bytes);
-      freed += tensor.meta.size_bytes;
-      ++freed_n;
-    }
-    LOG_STREAM_INFO() << "[CUDA] free_dense_host_copies: released " << freed_n << " host copies (" << freed / 1e9
-                      << " GB) of tensors that are resident on the GPU\n";
+    // uploaded tensor is dead weight (about 7 GiB for DeepSeek-V4.1 UD). Graphs that own their dense arena (GLM, Ling)
+    // release their copies once the arena holds them (glm5next_full_graph_bootstrap).
+    zeromoe::dense_host::release_dense_host_copies(
+        engine, [](const std::string &, const QuantizedTensor &t) { return t.device_ptr != nullptr; },
+        /*mla_host_paths=*/false, "[CUDA]");
+  } else if (!(config.free_dense_host_copies && graph_owns_dense && zeromoe::dense_host::graph_family_releases(engine))) {
+    // Families without an audited release keep every host copy; say how much, so the cost is visible.
+    zeromoe::dense_host::report_dense_host_copies(engine, config.free_dense_host_copies
+                                                              ? "not released: no audited release for this family yet"
+                                                              : "not released: free_dense_host_copies = false");
   }
   gpu.report_vram_usage("after dense tensor offload");
   gpu.report_vram_breakdown("after dense tensor offload", fast_bytes_used,

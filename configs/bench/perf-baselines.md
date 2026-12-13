@@ -1666,6 +1666,26 @@ arena (16.5 GiB). Text differs from the 64 GiB run on 5 of 6 prompts, as expecte
 (see "Per-model gates" in CLAUDE.md). `bench/ling/reference-audit/run.sh` refuses `host_ram_gb = 118` (it wants
 MemAvailable >= host_ram_gb + 21.5 GiB); this run launched the binary through `scripts/run_capped.sh` directly.
 
+One dense copy (`free_dense_host_copies`, now on by default; uncommitted tree on `3f25f57f`, same setup, 2026-12-13): at boot
+the GLM/Ling graph uploads its dense weights into the shared device owner and frees 14.41 GiB of host copies (603 tensors);
+2.10 GiB stays for host readers (LM head, routers, norms, MLA projections), 0.64 GiB is host-only (token embedding).
+
+| run | DDR pool | requests 2-6 tok/s | misses / token | load wait ms / token | MemAvailable after seeding |
+|---|---|---:|---:|---:|---:|
+| release off | 86 GiB | 7.03 | 9.7 | 23 | 14 GB |
+| release on | 86 GiB | 7.04 | 9.7 | 23 | 27 GB |
+| release on | **100 GiB** | **7.73** | 1.0 | 6.4 | 13 GB |
+
+Release on vs off at 86 GiB: identical text on 6 of 6 prompts (deterministic fixed assist costs), so no host path read a
+freed copy, including on requests 2-6. Ling is at 7.73 tok/s on this 6 x 128 set, against 5.71 with the canonical 64 GiB
+pool (+35%).
+
+GLM-5.3 Flash (AJ-IQ2_XXS, same box, 6 prompts x 96 tokens): the release frees 5.27 GiB (350 tensors; 1.36 GiB kept for
+host readers). Plain 16.24-17.38 off vs 16.25-17.33 on, MTP (2 draft tokens) 16.91-19.21 off vs 16.95-19.16 on;
+identical text on 6 of 6 prompts in both modes. GLM already fit in memory, so the freed RAM changes nothing for its
+speed. Other families log what they keep (`[DENSE-HOST] ... not released`): DeepSeek-V4.1 releases through its engine
+pool as before (now the default), Qwen/Inkling/GLM-5.3 (DSA) are not audited yet.
+
 GLM device-argmax A/B (819e9feb, plain, interleaved, requests 2-6): device 15.91 / 15.91, host logits
 (`ZEROMOE_LOG_DECODE_LOGITS=1`) 15.49 / 15.46 tok/s, +2.8%. Text: 3 of 6 prompts identical between paths; the others
 diverge after 89-532 characters, the same spread as two runs of one path (dev vs dev: 3 of 6 differ after 199-338).

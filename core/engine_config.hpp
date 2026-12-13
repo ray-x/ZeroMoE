@@ -2255,7 +2255,7 @@ struct EngineConfig {
 std::string log_prompts_dir;
 // DeepSeek numerical trace controls are CLI-only and do not enter TOML.
 std::string deepseek_trace_dir;
-bool free_dense_host_copies = false;  // free the host copy of every dense tensor that was uploaded to the GPU (except those host paths read)
+bool free_dense_host_copies = true;  // keep one copy of each dense weight: free the host copy once a GPU holds it (except tensors host paths read); see core/dense_host_copies.hpp
 int deepseek_miss_upload_device = -1;  // DeepSeek decode: preferred CUDA device for expert uploads on a VRAM miss (-1: round robin over the GPUs)
 int deepseek_pin_device = -1;  // DeepSeek startup pins fill this CUDA device's slots first (-1: no preference)
 int deepseek_prefill_expert_rounds = 0;  // DeepSeek prefill: extra GPU rounds per layer for experts without a VRAM slot (0: CPU lane)
@@ -2522,7 +2522,7 @@ inline bool EngineConfig::load(const std::string &path) {
   deepseek_prefill_read_ahead = (int)std::max<long long>(doc.root.get_int("deepseek_prefill_read_ahead", 0), 0);
   deepseek_prefill_helper_slots = (int)std::clamp<long long>(doc.root.get_int("deepseek_prefill_helper_slots", 0), 0, 256);
   deepseek_miss_upload_device = (int)doc.root.get_int("deepseek_miss_upload_device", -1);
-  free_dense_host_copies = doc.root.get_bool("free_dense_host_copies", false);
+  free_dense_host_copies = doc.root.get_bool("free_dense_host_copies", true);
   dspark_model_path = doc.root.get_str("dspark_model_path");
   dspark_draft_vocab = doc.root.get_str("dspark_draft_vocab");
   dspark_dump_path = doc.root.get_str("dspark_dump_path");
