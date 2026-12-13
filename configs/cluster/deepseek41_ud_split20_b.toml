@@ -1,0 +1,121 @@
+# DeepSeek V4.1 Flash UD-IQ2_XXS on two hosts (derived from deepseek41_split20_best_b.toml on 2026-12-14). Host B: layers 20-39; the worker opens all six shards (its graph checks all 40 layers).
+# DeepSeek V4.1 two-host verify profile, host B (RTX 3090 only; the 2080 Ti is left free for a draft), layers [20,40).
+model_path = "/home/ray/models/DeepSeek-V4.1-Flash-1017-UD/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf"
+engram_model_path = "/home/ray/models/DeepSeek-V4.1-Flash-1017-UD/DeepSeek-V4.1-Flash-1017-engram-IQ4_NL.gguf"
+graph_gpu_prefill = true
+graph_cache_moe_graph = true
+graph_cache_moe_decode = true
+graph_cache_moe_async_upload = true
+graph_cache_moe_async_bounce_upload = false
+# UD: per-layer slots leave ~40 spare per layer, too few for a long prefill; cold prefill experts run in extra GPU rounds.
+graph_cache_moe_cpu_cold = true
+# Two hosts: keep h2d decode and no prefill rounds/helpers. Measured 2026-12-14 (ccf3a9cc, GSQ-RCO IQ2_XXS, host A
+# 3090 + 5060 Ti, host B 3090 + 2080 Ti, 10 GbE): the single-host defaults (auto/split CPU lane, 7 prefill rounds,
+# 18 helper slots) on both hosts gave plain decode 25.0 vs 29.7 tok/s (long document, 1,536 forced tokens; per token
+# A 16.8/B 22.8 ms vs 14.3/18.9 ms), prefill 123 vs 166 tok/s (1,338 tokens) and pipelined DSpark 33.1 vs 41.1 tok/s.
+# With 20 layers per host every expert is in RAM and the 800 dynamic VRAM slots cover twice as much per layer as on one
+# host, so uploaded misses are reused; the CPU lane recomputes them each token and competes with attention/net threads.
+graph_cache_moe_cpu_cold_decode = false
+deepseek_v41_decode_moe_strategy = "h2d"
+# UD mixes 8 row sizes (594-1640 B): one shared slot stride would be their LCM, 22 GB. Per-layer slots instead.
+deepseek_v41_strategy_test_isolation = false
+graph_full_graph_decode = true
+graph_engram_storage_mode = 1
+graph_engram_cache_mb = 128
+log_level = "INFO"
+context_size = 4096
+max_new_tokens = 64
+temperature = 0.0
+top_p = 1.0
+prompt_cache = false
+drop_pages = true
+direct_io = false
+io_uring = true
+host_ram_gb = 108.0  # UD layers 20-39 need 88.5 GB DDR + 8 GB headroom (host B has 125 GB)
+host_ram_startup_margin_gib = 8.0
+graph_mem_guard_floor_mb = 8192
+host_pressure_watchdog_floor_mb = 1024
+mem_guard_warn_mb = 16384
+mem_guard_stop_mb = 8192
+mem_guard_poll_ms = 500
+mem_guard_swapout_mib_s = 128.0
+ram_cache_total_experts = 0
+ram_preload_all_experts = true
+require_full_moe_residency = true
+full_moe_vram_dynamic_slots = 800
+full_moe_host_headroom_gb = 8.0
+ram_pinned_budget_gb = 98.0
+freeze_usage_stats = true
+omp_max_threads = 10
+attn_score_threads = 8
+pin_file = "configs/bench/deepseek_v41_ud_iq2xxs_decode_pins.txt"
+prefill_pin_file = ""
+cpu_affinity_layers = []
+cpu_offload_max_experts = 6
+ram_cache_layer_adaptive = false
+moe_ggml_mul_mat_id = false
+pin_strategy = "global_topn"
+pin_global_floor_per_layer = 1
+pin_topk_per_layer = 0
+pin_vram_lru_fraction = 0.0
+pin_ram_fraction = 1.0
+pin_global_tiers = true
+pinned_vram_capacity = 4000
+prefetch_worker_threads = 6
+expert_fetch_threads = 10
+prefetch_attn_pilot = false
+prefetch_pilot_k_adaptive = true
+prefetch_pilot_k_adaptive_threshold = 0.50
+prefetch_pilot_k_adaptive_min_samples = 30
+promote_hit_threshold = 3
+pin_threshold = 8
+active_layer_capacity = 64
+use_active_layer_area = false
+move_on_promotion = true
+expert_gpu_activation = true
+moe_gpu_accum = true
+decode_async_prewarm_max_batch = 3
+decode_async_prewarm_mode = "off"
+active_layer_upload_worker_threads = 2
+ram_vram_promote_top_k = 2
+ram_vram_promote_layer_gate = true
+ram_vram_promote_layer_gate_threshold = 0.65
+ram_vram_promote_layer_gate_min_samples = 30
+ram_vram_promote_layer_gate_top_fraction = 0.3
+speculative_promote_to_active_layer = true
+ram_vram_promote_adaptive = false
+vram_evict_demote_to_ram = false
+dspark_model_path = "/home/ray/models/Lucebox-DSpark-draft-Q2K-Q4K.dflash.sp.gguf"
+cluster_layer_lo = 20
+cluster_layer_hi = 40
+
+# Gradual decode-time re-pinning (DDR keeps every expert of this host's range) and the long-session eviction bonus:
+# forced long-document plain decode 26.7 -> 28.9 tok/s (2026-11-24). Were ZEROMOE_REPIN*/ZEROMOE_EVICT_FREQ_BONUS.
+expert_repin = true
+expert_repin_swaps = 4
+expert_repin_min_hits = 2
+expert_evict_freq_bonus = 4096
+
+# Kept at the values this profile was measured with (DeepSeek defaults changed 2026-12-13: auto/split, 7 rounds, 18 helper slots).
+deepseek_prefill_expert_rounds = 7
+deepseek_prefill_helper_slots = 18
+
+[[gpus]]
+device_id = 0
+name = "NVIDIA GeForce RTX 3090"
+role = "dense+moe"
+vram_gb = 24.0
+dense_gb = 7.9
+kv_cache_gb = 2.0
+moe_cache_gb = 19.0  # UD: 20.1 left 0.87 GB free during prefill, under the 1 GB graph floor
+active_layer_slots = 0
+
+[[gpus]]
+device_id = 1
+name = "NVIDIA GeForce RTX 2080 Ti"
+role = "moe"
+vram_gb = 11.0
+dense_gb = 0.0
+kv_cache_gb = 0.0
+moe_cache_gb = 8.6
+active_layer_slots = 0

@@ -69,7 +69,12 @@ env ${WARM:+ZEROMOE_GPU_KEEP_WARM_US=$WARM} ${NOGRAPH:+GGML_CUDA_DISABLE_GRAPHS=
   --cluster-live-steps ${LIVE:-64} --cluster-boundary-out "$OUT/boundary-host-a" ${TRACE:+--trace-dir "$OUT/trace" --trace-pos $TRACE} \
   --log-file "$OUT/master-engine.log" > "$OUT/master-stdout.log" 2>&1 || echo "master exit=$?" >> "$OUT/master-stdout.log"
 for i in $(seq 1 40); do kill -0 $worker 2>/dev/null || break; sleep 3; done
-kill -0 $worker 2>/dev/null && echo "WORKER STILL RUNNING after master exit" >> "$OUT/master-stdout.log"
+if kill -0 $worker 2>/dev/null; then
+  # The master failed before it could shut the worker down (e.g. at startup). Stop this run's worker only: match its
+  # node-b.toml path, never the process name, so another session's zeromoe is left alone.
+  echo "WORKER STILL RUNNING after master exit; stopping it" >> "$OUT/master-stdout.log"
+  $SSH "pkill -TERM -f -- '[-]-config $OUT_B/node-b.toml'; sleep 15; pkill -KILL -f -- '[-]-config $OUT_B/node-b.toml'" || true  # [-] keeps pkill from matching this shell's own command line
+fi
 scp -F /dev/null -q -o BatchMode=yes ray@10.0.0.2:"$OUT_B/worker-engine.log" ray@10.0.0.2:"$OUT_B/worker-stdout.log" "$OUT/" || true
 grep -h "NET-SUMMARY\|NET-VERIFY-SUMMARY\|NET-DSPARK-SUMMARY" "$OUT/master-engine.log" | tail -2 | cut -c1-500
 python3 $REPO_A/tools/check_full_graph_moe_run.py "$OUT/master-engine.log" --full-fit | tail -1
