@@ -2390,3 +2390,11 @@ memory delivers (GLM's CPU experts reach ~62 GB/s). Unlike GLM, Qwen's CPU step 
 job split over 10 threads, plus fork/barrier, activation quantization and the result upload), not bandwidth-bound.
 With the GPU idle ~5.5 ms/token waiting on it, halving the per-layer CPU step would be worth roughly 2.5-3 ms/token
 (~12%, estimate). Next measurement: a per-call breakdown of the lane CPU step (quantize, kernels, barrier, upload).
+
+Per-call timing of the lane's CPU graph (temporary timers, since removed; 2 prompts x 128 tokens, second request,
+45.4 tok/s): 48 lane calls per token, 54.3 CPU experts (111 MB), 5.49 ms of CPU graph per token. A call costs
+~40 us plus ~78 us per CPU expert (1 expert 116 us, 2: 196, 3: 271, 4: 348; all-hot calls 7 us). So per-call overhead
+is only ~1.1 ms/token; ~4.2 ms is the per-expert cost, which runs at ~26 GB/s (2.05 MB per 78 us), about a third of
+what GLM's CPU experts reach. The difference: GLM's calls hold many experts, Qwen's hold 1-2, so ggml splits one small
+expert's three matmuls over 10 threads with a barrier after each (libgomp spin ~55% of samples). Lever to test: the CPU
+`mul_mat_id` rate for 1-2 experts per call at 10 threads (gate/up/down as one parallel pass, or fewer threads per op).
