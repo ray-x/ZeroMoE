@@ -1666,7 +1666,7 @@ arena (16.5 GiB). Text differs from the 64 GiB run on 5 of 6 prompts, as expecte
 (see "Per-model gates" in CLAUDE.md). `bench/ling/reference-audit/run.sh` refuses `host_ram_gb = 118` (it wants
 MemAvailable >= host_ram_gb + 21.5 GiB); this run launched the binary through `scripts/run_capped.sh` directly.
 
-One dense copy (`free_dense_host_copies`, now on by default; uncommitted tree on `3f25f57f`, same setup, 2026-12-13): at boot
+One dense copy (`free_dense_host_copies`, now on by default; `050a5fd3`, same setup, 2026-12-13): at boot
 the GLM/Ling graph uploads its dense weights into the shared device owner and frees 14.41 GiB of host copies (603 tensors);
 2.10 GiB stays for host readers (LM head, routers, norms, MLA projections), 0.64 GiB is host-only (token embedding).
 
