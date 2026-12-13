@@ -27,6 +27,8 @@ struct MtpGraphState : GraphCore {
   // Empty: logits index = token id over the full vocabulary. Otherwise the draft head scores only these tokens
   // (unique ids, logits[i] is the score of logit_token_ids[i]) and the runtime expands to the full vocabulary with -inf.
   std::vector<int32_t> logit_token_ids;
+  // The head tensor is bound to another graph's device buffer (not uploaded into this draft's weights).
+  bool head_aliased = false;
   // Optional device top-k of the draft logits: ids [k, rows] over the scored
   // subset and their values [1, k, rows].
   ggml_tensor *logits_topk_idx = nullptr, *logits_topk_val = nullptr;

@@ -18,6 +18,10 @@
 #include <limits>
 #include <numeric>
 
+// The trunk decode graph's device copy of a dense weight (ggml_qwen4exp_graph_arena.cpp).
+bool qwen4exp_full_graph_dense_alias(const StreamingEngine &engine, const char *name,
+                                     ggml_backend_buffer_t *buffer, void **addr, ggml_type *type);
+
 namespace qwen4exp_mtp {
 namespace {
 using namespace zeromoe::graph;
@@ -248,6 +252,26 @@ std::shared_ptr<MtpGraphState> build(
     if (head && subset_rows > 0) {
       out_dims[1] = static_cast<int64_t>(subset_rows);
       expected_bytes = ggml_row_size(type, dims[0]) * subset_rows;
+    }
+    // The full head is the trunk's own output.weight: bind the trunk decode graph's device copy instead of uploading
+    // a second one (0.6 GB and ~52 ms per request on Qwen 3.8 Flash). Bound before the weight buffer is sized, so the
+    // allocator skips it.
+    if (head && subset_rows == 0) {
+      ggml_backend_buffer_t trunk_buffer = nullptr;
+      void *trunk_addr = nullptr;
+      ggml_type trunk_type = type;
+      if (qwen4exp_full_graph_dense_alias(*g->engine, name.c_str(), &trunk_buffer, &trunk_addr, &trunk_type) &&
+          ggml_backend_buffer_get_type(trunk_buffer) == ggml_backend_get_default_buffer_type(g->cuda)) {
+        auto *t = new_tensor(g->weight_ctx, trunk_type, out_dims);
+        if (t && ggml_backend_tensor_alloc(trunk_buffer, t, trunk_addr) == GGML_STATUS_SUCCESS) {
+          ggml_set_name(t, name.c_str());
+          weights[suffix] = t;
+          g->head_aliased = true;
+          return true;
+        }
+        error = "could not bind the trunk output.weight for the draft head";
+        return false;
+      }
     }
     auto *t = new_tensor(g->weight_ctx, type, out_dims);
     if (!t || ggml_nbytes(t) != expected_bytes) {
@@ -505,9 +529,18 @@ std::shared_ptr<MtpGraphState> build(
            head->meta.type == head_meta.type && head->meta.shape == head_meta.shape &&
            head->meta.size_bytes == head_meta.size_bytes;
   };
-  g->prepare_position = [raw, heads = c.Hkv, built = static_cast<int>(S)](
+  ggml_tensor *const head_tensor = g->head_aliased ? weights.at("output.weight") : nullptr;
+  g->prepare_position = [raw, heads = c.Hkv, built = static_cast<int>(S), head_tensor](
                             int position, int n_tokens) -> std::string {
     if (n_tokens < 1) return "draft batch must append at least one row";
+    if (head_tensor) {  // the trunk graph that owns the aliased head must still hold it at the same address
+      ggml_backend_buffer_t buffer = nullptr;
+      void *addr = nullptr;
+      ggml_type type = head_tensor->type;
+      if (!qwen4exp_full_graph_dense_alias(*raw->engine, "output.weight", &buffer, &addr, &type) ||
+          addr != head_tensor->data || type != head_tensor->type)
+        return "the trunk graph holding the draft's head was rebuilt";
+    }
     // The graph is built for `built` rows and always computes all of them, so
     // every row's position/index/mask must be valid even when this replay
     // appends fewer: rows past the batch duplicate the last real row (the next
@@ -530,9 +563,9 @@ std::shared_ptr<MtpGraphState> build(
   const double build_ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - build_started).count();
   LOG_INFO("[MTP-GRAPH-BUILD] weights=%zu state=%zu weight_upload_ms=%.2f "
-           "head_upload_ms=%.2f build_ms=%.2f\n",
+           "head_upload_ms=%.2f build_ms=%.2f head=%s\n",
            g->device_weight_bytes, g->device_state_bytes, weight_upload_ms,
-           head_upload_ms, build_ms);
+           head_upload_ms, build_ms, g->head_aliased ? "trunk" : "copy");
   return g;
 }
 } // namespace
@@ -562,7 +595,10 @@ size_t qwen4exp_mtp_draft_budget_bytes(const StreamingEngine &engine, int capaci
   qwen4exp_mtp::Config c;
   std::string error;
   if (!qwen4exp_mtp::read_config(engine, capacity, c, error)) return 0;
-  // What create()/build() uploads: every tensor of the NextN block plus a copy of the trunk's output.weight.
+  // Every tensor of the NextN block plus the size of the trunk's output.weight. The full head binds the trunk decode
+  // graph's device copy instead of uploading one, but the planner keeps reserving it: after a few requests the free
+  // memory left at draft admission falls by ~0.35 GiB more than the head saves (Qwen 3.8 Flash, 2026-12-13), so the
+  // head's share stays as admission headroom rather than going to hot experts.
   const std::string prefix = "blk." + std::to_string(c.layer) + ".";
   size_t weights = 0, tensors = 1;
   for (const auto &entry : engine.mtp_model_file.tensors)

@@ -1109,6 +1109,22 @@ void *alloc_registered_host(FullGraph &g, size_t bytes) {
 
 } // namespace qwen4exp_graph
 
+bool qwen4exp_full_graph_dense_alias(const StreamingEngine &engine, const char *name,
+                                     ggml_backend_buffer_t *buffer, void **addr, ggml_type *type) {
+  if (!g_graph || g_graph->engine != &engine) return false;
+  const FullGraph &g = *g_graph;
+  const FullGraph &owner = g.dense_source_graph ? *g.dense_source_graph : g;
+  if (!owner.dense.buffer) return false;
+  const auto it = owner.dense_addrs.find(name);
+  const QuantizedTensor *q = resident(engine, name);
+  if (it == owner.dense_addrs.end() || !q || q->meta.shape.empty()) return false;
+  *buffer = owner.dense.buffer;
+  *addr = it->second;
+  *type = dense_requant_target(static_cast<ggml_type>(q->meta.type),
+                                               static_cast<int64_t>(q->meta.shape[0]), name);
+  return true;
+}
+
 size_t qwen35moe_full_graph_dense_weight_bytes(
     const StreamingEngine &engine) {
   size_t total = 0;
