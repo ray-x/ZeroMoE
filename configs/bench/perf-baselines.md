@@ -2377,3 +2377,16 @@ Against the untraced ~22.7 ms/token: ~15.5 GPU work + ~5.5 waiting on the CPU ex
 idle. Hiding launches or submitting from another thread (the "per-layer host overhead" redesign) can win at most
 ~2 ms/token (~7-9%), consistent with the November launch-ahead result. The larger lever is the ~5.5 ms/token the GPU
 waits for the CPU experts (fewer CPU experts or a faster CPU expert path), and the 15.5 ms of GPU work itself.
+
+### Qwen 3.8 Flash plain decode: CPU profile (2026-12-14, `5dfb5734`)
+
+UD-IQ3_XXS (2.05 MB per expert, 8,703 of 24,576 experts in VRAM), RTX 3090, Xeon W-2235, `--threads 10`, 6 prompts x 128
+tokens, `perf record -F 499` (41.3-44.8 tok/s under perf; 21.1 ms per decode token). Samples inside the decode windows,
+per token: expert dot kernels (`iq4_nl` 8.7%, `iq2_s` 6.9%, `iq3_xxs` 6.2% of all samples) 34.3 ms of thread time,
+about 3.4 ms of wall time on 10 threads; `quantize_row_q8_K_ref` 1.4 ms of thread time; libgomp spin ~55% of samples.
+37% of the 48 lane steps per token are all-hot; the rest carry ~1-2 CPU experts each (~40-60 per token, ~80-120 MB).
+That is ~25-35 GB/s inside the kernels and ~13-19 GB/s over the whole 6.4 ms CPU step, far below the ~75-80 GB/s this
+memory delivers (GLM's CPU experts reach ~62 GB/s). Unlike GLM, Qwen's CPU step is per-layer latency-bound (a 2-4 MB
+job split over 10 threads, plus fork/barrier, activation quantization and the result upload), not bandwidth-bound.
+With the GPU idle ~5.5 ms/token waiting on it, halving the per-layer CPU step would be worth roughly 2.5-3 ms/token
+(~12%, estimate). Next measurement: a per-call breakdown of the lane CPU step (quantize, kernels, barrier, upload).
