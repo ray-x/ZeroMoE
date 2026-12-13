@@ -1592,6 +1592,18 @@ GLM-5.3 Flash (configs of the glm53flash-spec verification, CPU-placed experts, 
 | MTP, fixed window | 819e9feb | 13.27 | final build |
 | MTP, 1 draft token (2-row verify) | 819e9feb | 14.12 | 84-98% accepted; still below plain |
 
+GLM after the prefill LM head (4d040884) and the kept draft (102540ea), 6 prompts x 96 tokens:
+
+| mode | commit | decode tok/s | note |
+|---|---|---:|---|
+| plain | 4d040884 | 16.81 | was 15.85: the host LM head after prefill cost ~283 ms per request |
+| MTP, 1 draft token | 4d040884 | 14.59 | |
+| MTP, 1 draft token, draft kept between requests | 102540ea | 14.77 | draft setup 107 -> 0.03 ms |
+
+MTP remains below plain on this box: steady speculation runs ~15.3 tok/s against ~17 for plain, because each verify row
+adds CPU expert work (ggml's CPU MUL_MAT_ID already shares an expert's weights across rows; the rows simply pick
+different experts). DeepSeek and Qwen already published prompt logits from prefill (4 ms gap), so only GLM gained.
+
 GLM device-argmax A/B (819e9feb, plain, interleaved, requests 2-6): device 15.91 / 15.91, host logits
 (`ZEROMOE_LOG_DECODE_LOGITS=1`) 15.49 / 15.46 tok/s, +2.8%. Text: 3 of 6 prompts identical between paths; the others
 diverge after 89-532 characters, the same spread as two runs of one path (dev vs dev: 3 of 6 differ after 199-338).
