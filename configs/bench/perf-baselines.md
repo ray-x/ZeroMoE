@@ -1592,6 +1592,10 @@ GLM-5.3 Flash (configs of the glm53flash-spec verification, CPU-placed experts, 
 | MTP, fixed window | 819e9feb | 13.27 | final build |
 | MTP, 1 draft token (2-row verify) | 819e9feb | 14.12 | 84-98% accepted; still below plain |
 
+GLM device-argmax A/B (819e9feb, plain, interleaved, requests 2-6): device 15.91 / 15.91, host logits
+(`ZEROMOE_LOG_DECODE_LOGITS=1`) 15.49 / 15.46 tok/s, +2.8%. Text: 3 of 6 prompts identical between paths; the others
+diverge after 89-532 characters, the same spread as two runs of one path (dev vs dev: 3 of 6 differ after 199-338).
+
 - Before ba5e5b4d every GLM MTP request started from all-zero prompt logits (the prefill graph has no LM head): greedy
   output began with token 0 ('!'), sampled with a random token, in this branch and in 29178fdf.
 - GLM free-running text is not bit-reproducible on this config: two plain runs differ after 123-256 characters on 3 of 6
