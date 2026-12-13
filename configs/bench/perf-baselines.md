@@ -2398,3 +2398,18 @@ is only ~1.1 ms/token; ~4.2 ms is the per-expert cost, which runs at ~26 GB/s (2
 what GLM's CPU experts reach. The difference: GLM's calls hold many experts, Qwen's hold 1-2, so ggml splits one small
 expert's three matmuls over 10 threads with a barrier after each (libgomp spin ~55% of samples). Lever to test: the CPU
 `mul_mat_id` rate for 1-2 experts per call at 10 threads (gate/up/down as one parallel pass, or fewer threads per op).
+
+Standalone ggml CPU benchmark of one Qwen expert FFN (2026-12-14; gate/up 2560x640 IQ3_XXS or IQ2_S, down 640x2560
+IQ4_NL, 1 token, 128 experts so weights stream from DDR; the prebuilt ggml the engine links). Per expert:
+
+| gate/up type | k experts per call | 3 threads | 6 threads | 10 threads |
+|---|---|---|---|---|
+| IQ3_XXS | 1 | 192 us | 113 us | 113 us |
+| IQ3_XXS | 4 | 178 us | 94 us (23 GB/s) | 94 us |
+| IQ2_S | 1 | 163 us | 97 us | 104 us |
+| IQ2_S | 4 | 150 us | 81 us (24 GB/s) | 83 us |
+
+Per op at k=4: IQ3_XXS gate 31 us/expert (20 GB/s), IQ2_S gate 25 us (21 GB/s), IQ4_NL down 24-28 us (34-39 GB/s).
+Time scales with physical cores (6) and not with hyperthreads, and more experts per call barely helps: the lane step is
+bound by the IQ3_XXS/IQ2_S dot-product kernels (~3.5 GB/s per core), not by thread sync or DDR. Levers: faster
+AVX-512 IQ3_XXS/IQ2_S CPU kernels (ggml patch), or a CPU-faster quant for the CPU-resident experts (new GGUF).
