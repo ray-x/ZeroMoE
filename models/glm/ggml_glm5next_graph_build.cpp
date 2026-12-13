@@ -3,6 +3,7 @@
 // Split out of the former single-file ggml_qwen4exp_graph.cpp; shared
 // declarations live in ggml_glm5next_graph_impl.hpp.
 
+#include <cstdio>
 #include <chrono>
 #include <future>
 #include "ggml_bailingmoe3_graph.hpp"
@@ -70,6 +71,21 @@ EarlyReadyLane *adopt_cold_lane(FullGraph &g, int layer,
       if (assist2_dev >= 0 && assist2_dev != assist_dev && gpu_assist2_slots_for(g.S) > 0)
         shared2 = make_ring(shared_weak[1], assist2_dev, gpu_assist2_slots_for(g.S));
       lane->balanced_assist = true;  // CPU / assist split by measured per-expert cost (GLM)
+      // Fixed per-expert costs by default (measured on an RTX 3090 + RTX 5060 Ti, 2026-12-13): learned costs follow timing
+      // noise, so the CPU/GPU split and with it the output changed from run to run; fixed, it repeats at the same speed.
+      // "learn" keeps the online estimate.
+      if (const std::string &setting = zeromoe::graphsettings::active_settings().tun.assist_cost_us.value;
+          setting != "learn" && !EarlyReadyLane::balance_fixed) {
+        const std::string costs = setting.empty() ? "417,600,980" : setting;
+        double c[3] = {0, 0, 0};
+        if (std::sscanf(costs.c_str(), "%lf,%lf,%lf", &c[0], &c[1], &c[2]) == 3 && c[0] > 0 && c[1] > 0 && c[2] > 0) {
+          EarlyReadyLane::balance_set_fixed(c[0], c[1], c[2]);
+          LOG_INFO("[GLM5NEXT-LANE] GPU assist split uses fixed per-expert costs CPU %.0f, assist0 %.0f, assist1 %.0f us\n",
+                   c[0], c[1], c[2]);
+        } else {
+          LOG_WARN("[GLM5NEXT-LANE] ignoring graph_assist_cost_us=\"%s\" (want three positive numbers)\n", costs.c_str());
+        }
+      }
       if (pilot_copy_on() && g.decode_mode && stage_layer_active(g, layer)) {
         if (StageRuntime *st = get_stage(g)) {
           const int set = layer % StageRuntime::kSets;

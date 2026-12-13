@@ -175,8 +175,18 @@ struct EarlyReadyLane {
   // lanes of the process. Off: the fixed split below (device 0 takes half the ready experts, device 1 all but one).
   bool balanced_assist = false;
   static inline double balance_cost_us[3] = {700.0, 900.0, 900.0};  // CPU, assist 0, assist 1 (optimistic start)
+  // Fixed costs (setting assist_cost_us): the split then depends only on the routed experts, so a request computes the
+  // same experts on the same device every run and its output repeats. Learned costs follow timing noise.
+  static inline bool balance_fixed = false;
   static void balance_update(int path, double sample_us) {
+    if (balance_fixed) return;
     balance_cost_us[path] += 0.05 * (sample_us - balance_cost_us[path]);
+  }
+  static void balance_set_fixed(double cpu, double assist0, double assist1) {
+    balance_cost_us[0] = cpu;
+    balance_cost_us[1] = assist0;
+    balance_cost_us[2] = assist1;
+    balance_fixed = true;
   }
   // Pilot-staged experts (family-provided): the family copied this layer's predicted cold experts into a device ring
   // while the previous layer ran. `staged_take` waits for that copy and returns how many slots hold which experts

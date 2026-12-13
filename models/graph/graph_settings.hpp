@@ -101,6 +101,7 @@ struct GraphSettings {
   Resolved<long> dense_scratch_reserve_mb;
   Resolved<long> offload_first_layer;      // -1 = no offload tier
   Resolved<long> gpu_assist_slots;
+  Resolved<std::string> assist_cost_us;  // "cpu,assist0,assist1" fixed per-expert costs for the balanced split
   Resolved<long> use_gpu1;                 // bool
   // GLM graph offload tier (GLM-5.x, GLM-DSA, Ling); MiMo's own knobs are the fields above.
   Resolved<long> offload_thp;              // bool: huge pages for the arena
@@ -581,6 +582,8 @@ inline const std::vector<Field<std::string>> &text_fields() {
        claims_for(Family::Qwen), {}, false},
       {"mtp_draft_vocab", ZEROMOE_SETTINGS_REF(tun.mtp_draft_vocab), std::string(), Parse::Text,
        claims_for(Family::Qwen), {}, false},
+      {"assist_cost_us", ZEROMOE_SETTINGS_REF(tun.assist_cost_us), std::string(), Parse::Text,
+       claims_for(Family::Glm), {}, false},
       {"dense_requant", ZEROMOE_SETTINGS_REF(tun.dense_requant), std::string(), Parse::Text,
        claims_for(Family::Qwen), {}, false},
       {"remote_experts", ZEROMOE_SETTINGS_REF(tun.remote_experts), std::string(), Parse::Text,
@@ -702,6 +705,7 @@ inline const char *meaning(const std::string &name) {
       {"dense_scratch_reserve_mb", "Dense scratch reserve in MB (default 256)."},
       {"offload_first_layer", "First GLM/Ling layer in the host offload tier; -1 leaves the tier disabled."},
       {"gpu_assist_slots", "Concurrent staging slots for host experts computed on GPU; consumes extra VRAM."},
+      {"assist_cost_us", "GLM balanced GPU assist: fixed per-expert costs \"cpu,assist0,assist1\" in microseconds; empty = 417,600,980 (RTX 3090 + RTX 5060 Ti). \"learn\" estimates them from timings, which makes the CPU/GPU split, and so the output, differ from run to run."},
       {"gpu_assist2_slots", "Second assist-ring staging slots (0..8); used by GLM and MiMo."},
       {"use_gpu1", "Allow MiMo's second-GPU path when the configured topology provides one."},
       {"ingraph_moe", "MiMo in-graph MoE (default on)."},
