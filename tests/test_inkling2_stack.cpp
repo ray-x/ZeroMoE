@@ -173,7 +173,7 @@ struct Fixture {
           hooks.attention = [&](ggml_tensor *q, ggml_tensor *k, ggml_tensor *v,
                                 ggml_tensor *r, ggml_tensor *sink) {
             return inkling2::attention(ctx, g.graph, q, k, v, r, sink, table,
-                                       g.positions, g.mask, keys[slot], values[slot],
+                                       nullptr, g.positions, g.mask, keys[slot], values[slot],
                                        g.indices, 1, 1, D, capacity, tokens);
           };
           hooks.moe = [&](ggml_tensor *input) {
