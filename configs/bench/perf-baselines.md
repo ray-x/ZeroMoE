@@ -2411,5 +2411,6 @@ IQ4_NL, 1 token, 128 experts so weights stream from DDR; the prebuilt ggml the e
 
 Per op at k=4: IQ3_XXS gate 31 us/expert (20 GB/s), IQ2_S gate 25 us (21 GB/s), IQ4_NL down 24-28 us (34-39 GB/s).
 Time scales with physical cores (6) and not with hyperthreads, and more experts per call barely helps: the lane step is
-bound by the IQ3_XXS/IQ2_S dot-product kernels (~3.5 GB/s per core), not by thread sync or DDR. Levers: faster
-AVX-512 IQ3_XXS/IQ2_S CPU kernels (ggml patch), or a CPU-faster quant for the CPU-resident experts (new GGUF).
+bound by the IQ3_XXS/IQ2_S dot-product kernels (~3.5 GB/s per core), not by thread sync or DDR. These kernels
+already carry our AVX-512 patches (0017 IQ3_XXS, 0037 IQ2_S), so a new kernel is not a cheap lever; the remaining one
+is a CPU-faster quant (e.g. Q2_0 with the VNNI kernel, patches 0001/0016) for the CPU-resident experts (new GGUF).
