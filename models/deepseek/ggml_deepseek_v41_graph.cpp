@@ -1354,6 +1354,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
           const auto strategy = static_cast<zeromoe::deepseek_graph::DecodeMissStrategy>(
               e.dsv41_decode_moe_miss_strategy.load(std::memory_order_relaxed));
           // With lane reads in this layer the CPU lane is busy with them: DDR misses go to the GPU.
+          // Splitting these too was measured on 2026-12-13: -5% (the lane becomes the critical path).
           cpu_miss = lane_read[(size_t)expert] != 0 ||
               (lane_read_ids.empty() && zeromoe::deepseek_graph::decode_miss_uses_cpu(
                   strategy, decode_ddr_miss_ordinal++));

@@ -1435,6 +1435,12 @@ ggml `8baabd53b` 0.27 + 35 patches); branch = `refactor/spec-shared` `045759c4` 
 unchanged (+0.4%, noise) and prefill +1-3%. The per-token profile is the same, so the 2026-12-06 analysis of what
 remains (uploads, CPU lane, SSD misses; DSpark single-host ceiling +3%) still holds.
 
+At the user's 110 GiB setting (`host_ram_gb = 118`, pinned 117; 2026-12-13), branch `aefad365`, two runs:
+13.62 / 14.38 / 12.30 and 13.61 / 14.35 / 12.32 tok/s, **all three 13.38 / 13.37**, prefill 62.2-62.6 / 73.1 / 81.1-81.3,
+4.85 SSD reads, 383 MB uploads, 46.5 CPU experts per token, 384/384 tokens, lowest MemAvailable ~16 GB. Same as the
+119 baseline (13.35). A third run (`ab-b118`) gave 12.80 with prompt 1 disturbed (1.21 ms per CPU expert instead of
+0.90). Splitting DDR misses in lane-read layers too lost 5% (experiment doc, 2026-12-13).
+
 ## Qwen 3.8 Flash UD-IQ3_XXS, prefill: gate/up pair on by default (2026-12-06)
 
 RTX 3090 only, governor `performance`. Model `Qwen3.8-Flash-Next-UD-IQ3_XXS`, 4 shards, 83.63 GB, 176.9 B parameters,

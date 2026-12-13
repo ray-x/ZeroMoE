@@ -705,6 +705,24 @@ Decode:
 
 The wait moved from the CPU lane to PCIe. No gain beyond noise; all 896 forced tokens matched. Reverted.
 
+### Splitting DDR misses in lane-read layers too (2026-12-13, tried, reverted)
+
+In a layer where the CPU lane reads SSD experts, every DDR miss goes to the GPU. Applying the every-other split there as
+well (temporary switch, removed) was run interleaved on/off/on/off: `refactor/spec-shared` `aefad365`, ggml 1.2.0
+`a48159cd`, RTX 3090 + RTX 5060 Ti, UD-IQ2_XXS with packs, held-out prompts and forced tokens, `host_ram_gb = 118`
+(110 GiB, the user's setting from 2026-12-13), pinned 117.
+
+| split in lane-read layers | decode per prompt | all three | uploads MB/token | CPU experts/token | DDR misses to GPU in lane layers (3 prompts) |
+|---|---|---:|---:|---:|---|
+| off (current) | 13.62 / 14.38 / 12.30, 13.61 / 14.35 / 12.32 | **13.38 / 13.37** | 383 | 46.5 | 743 / 944 / 1,427 |
+| on | 13.17 / 13.61 / 11.52, 13.15 / 13.60 / 11.52 | 12.70 / 12.69 | 349 | 52.4 | 284 / 371 / 601 |
+
+-5%, 384/384 forced tokens in all four runs. Uploads fall 9%, but the lane (reading 7-14 ms plus 34-43 ms of compute
+per token) becomes the critical path, although `merge_wait_ms` still reads 0.0: that counter does not show lane-bound
+decode. With the floor(n/2) and cost-split results above, the every-other split sits at the balance point between the
+CPU lane and the 3090 link; moving work either way loses. The off rows are the reference at `host_ram_gb = 118`:
+13.38 tok/s, the same as the 119 baseline (13.35), prefill 62.2-62.6 / 73.1 / 81.1-81.3.
+
 ## 2026-12-04: replays for plan items 2 and 4 (trace `t3-routes`, 11 requests, no engine run)
 
 Item 2, which experts DDR keeps (SSD expert reads; today: 6,093 in prefill, 1.18 per decode token):
