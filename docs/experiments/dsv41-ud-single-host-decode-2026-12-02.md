@@ -194,7 +194,7 @@ fraction 0.5 puts 10.06 GiB / 1,022 experts on the mirror drive. Not created (cr
 
 ## Correction and GSQ-RCO plain control (2026-12-02, same host, binary and request set)
 
-The 32.05 tok/s I used as GSQ-RCO's plain decode all session is a DSpark (speculative) number; the plain figure on record is 15-20 tok/s. Every "UD is 1.9-2x slower than GSQ-RCO" statement above compared UD plain with a DSpark result and is withdrawn, as is the "34 ms compute floor is GSQ-RCO's whole token".
+(Correction 2026-12-13: the 32.05 tok/s is plain decode on a best-case in-sample request, not DSpark; see perf-baselines.) The 32.05 tok/s I used as GSQ-RCO's plain decode all session is a DSpark (speculative) number; the plain figure on record is 15-20 tok/s. Every "UD is 1.9-2x slower than GSQ-RCO" statement above compared UD plain with a DSpark result and is withdrawn, as is the "34 ms compute floor is GSQ-RCO's whole token".
 GSQ-RCO shards were read from the USB drive at startup only (138.2 GB in 295 s); decode and prefill read 0 bytes from it (100% of experts resident, DDR 101.4 GB + VRAM 32.8 GB, 3,726 VRAM slots with 3,566 pinned).
 Plain decode, tok/s bench / btree / math / review: GSQ-RCO (repo config: 2,539 pins, every miss uploaded) 20.2 / 13.3 / 9.0 / 9.4 (warm 43 / 70 / 106 / 101 ms), uploads 30 / 142 / 255 / 240 GB per request; UD (best config) 13.1 / 11.6 / 12.2 / 11.7 (warm 72 / 84 / 79 / 83 ms), uploads 24 / 55 / 52 / 60 GB.
 Prefill of the 958-token prompt: GSQ-RCO 98 tok/s (9.7 s), UD 15.8 tok/s (60.7 s of SSD-bound CPU-lane work). GSQ-RCO's repo settings were not tuned for unseen prompts; the tuned run follows.

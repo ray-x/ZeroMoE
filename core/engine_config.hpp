@@ -2300,11 +2300,11 @@ inline std::string trim(const std::string &s) {
 }
 
 inline std::string strip_comment(const std::string &line) {
-  bool in_string = false;
+  char quote = 0; // '"' basic string, '\'' TOML literal string
   for (size_t i = 0; i < line.size(); ++i) {
-    if (line[i] == '"')
-      in_string = !in_string;
-    if (line[i] == '#' && !in_string)
+    if ((line[i] == '"' || line[i] == '\'') && (quote == 0 || quote == line[i]))
+      quote = quote ? 0 : line[i];
+    if (line[i] == '#' && quote == 0)
       return line.substr(0, i);
   }
   return line;
@@ -2386,8 +2386,9 @@ inline Value parse_value(const std::string &raw) {
   if (s.empty())
     return v;
 
-  // Quoted string
-  if (s.front() == '"' && s.back() == '"') {
+  // Quoted string: basic "..." or TOML literal '...' (several bench configs use
+  // the literal form; without this their paths kept the quotes and failed to open).
+  if (s.size() >= 2 && ((s.front() == '"' && s.back() == '"') || (s.front() == '\'' && s.back() == '\''))) {
     v.type = Value::String;
     v.str = s.substr(1, s.size() - 2);
     return v;
