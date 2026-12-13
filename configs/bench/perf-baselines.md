@@ -1614,6 +1614,18 @@ followed timing noise (non-repeatable output) and MTP verify passes skewed them.
 MTP is now ~8.5% faster than plain on GLM-5.3 Flash. MTP text equals plain on 1 of 6 prompts (the 2-row verify graph
 rounds differently from the 1-row decode graph); both are deterministic.
 
+Ling 3.1 Flash shares the GPU-assist lane and the same default (577c39f5, 2026-12-13). Ling-3.1-flash-AD-IQ1_S,
+RTX 3090 + RTX 5060 Ti, `bench/ling/reference-audit` config and offload args, `pinned_vram_capacity` 3700, ctx 512,
+6 prompts x 128 tokens, greedy, plain decode, requests 2-6:
+
+| assist costs | decode tok/s (run 1 / run 2) | repeat runs |
+|---|---:|---|
+| fixed 417,600,980 (default) | 5.75 / 5.67 | identical text on 6 of 6 |
+| `learn` | 5.43 / 5.38 | 5 of 6 diverge, after 0-323 characters |
+
+Fixed is ~5.6% faster on Ling too; the learned costs settled at CPU 274 / assist0 3878 / assist1 3066 us, which sends
+too much work to the CPU lane. (This config is not the 32-token gate above; compare only within this table.)
+
 GLM device-argmax A/B (819e9feb, plain, interleaved, requests 2-6): device 15.91 / 15.91, host logits
 (`ZEROMOE_LOG_DECODE_LOGITS=1`) 15.49 / 15.46 tok/s, +2.8%. Text: 3 of 6 prompts identical between paths; the others
 diverge after 89-532 characters, the same spread as two runs of one path (dev vs dev: 3 of 6 differ after 199-338).
