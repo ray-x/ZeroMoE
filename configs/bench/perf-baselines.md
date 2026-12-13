@@ -1642,8 +1642,10 @@ Qwen 3.8 Flash (Qwen3.8-Flash-Next-UD-IQ3_XXS, `configs/bench/qwen38-flash-iq3xx
 | plain, host argmax (`ZEROMOE_LOG_DECODE_LOGITS=1`) | f00b3fc0 | 44.1, 40.7 |
 
 - Device vs host argmax: identical text on all 8 completed requests; the host run also pays for the logits hash.
-- Plain decode with this MTP-tuned config runs out of VRAM after a few prompts on both paths (plan 22.99 of 23.30 GiB);
-  a plain config needs a smaller hot set.
+- Plain decode with this MTP-tuned config ran out of VRAM after a few prompts (plan 22.99 of 23.30 GiB). Cause: the
+  decode budget did not reserve the next prefill's workspace (~1.7 GiB); fixed in the planner (9ca988f0). With the
+  fix, plain (8703 hot experts, all requests complete, no soft-tier evictions): 42.9 / 43.8 tok/s for requests 2-6,
+  against MTP n_max 3 at 50.4-51.1: MTP is ~17% faster than plain on Qwen 3.8 Flash.
 - Draft head bound to the trunk's device `output.weight` (b159b017; no second 0.5 GB upload per request), n_max 3,
   mean of requests 2-6: 50.9 / 51.1 tok/s against 50.5 / 48.9 before; draft setup 245 -> 190 ms; text identical on all
   6 prompts. The planner still reserves the head's size (as admission headroom: handing it to hot experts made the
