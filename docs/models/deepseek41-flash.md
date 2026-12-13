@@ -6,6 +6,23 @@
   optimizations below have not been compared with llama.cpp (teacher-forced), and the 90%-of-llama.cpp
   and `check_full_graph_moe_perf.py` gates have not been run. See "Open acceptance gaps".
 
+## Update 2026-12-13: single host, GSQ-RCO on unseen prompts 12.9 -> 18.0 tok/s (now the defaults)
+
+RTX 3090 (PCIe 3 x16) + RTX 5060 Ti, `DeepSeek-V4.1-Flash-1017-GSQ-RCO` IQ2_XXS + Engram IQ4_NL (every expert in DDR or
+VRAM at 110 GiB host RAM), profile `configs/bench/deepseek_v41_iq2xxs_fullres_dual_gpu.toml` at `a73d9a03`. Three held-out
+prompts (867-1,060 tokens) with 128 forced tokens each, identical in every run:
+
+| profile | decode tok/s | prefill tok/s |
+|---|---|---|
+| frozen 2026-11-20 profile (h2d, no CPU lane, 160 dynamic slots) | 12.9 | 95 |
+| current profile and defaults | **17.97** | 88-96 |
+
+The 32.05 tok/s below is in-sample: the pin file was surveyed from that same 959-token request (reproduced on 2026-12-13
+at 32.5). Defaults changed in `a73d9a03`: `deepseek_v41_decode_moe_strategy = "auto"` (split when
+`graph_cache_moe_cpu_cold_decode` is on), `deepseek_prefill_expert_rounds = 7`, `deepseek_prefill_helper_slots = 18`.
+Pin count and survey pins have no effect under full residency; the dynamic slot count does. Steps and per-token numbers:
+`configs/bench/perf-baselines.md`, "GSQ-RCO single host".
+
 ## Update 2026-11-24 (3): single host on the cluster branch, prefill 267.6 tok/s at 3,316 tokens, decode 32.05 tok/s
 
 Host A alone (RTX 3090 + RTX 5060 Ti), `3825913`, profiles `configs/bench/deepseek_v41_iq2xxs_fullres_dual_gpu.toml`

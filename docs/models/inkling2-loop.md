@@ -9,6 +9,18 @@ shared `GraphCore`, scheduler, arenas, placement, cache, and routed-MoE
 infrastructure. It must not add a separate graph/runtime or use the legacy
 layer-by-layer CUDA MoE executor.
 
+## Decode baseline, 2026-12-13 (RTX 5060 Ti only, Inkling 2 Mini, DSpark Q8_0 draft)
+
+| mode | conversation prompt | prose prompt |
+|---|---|---|
+| plain (device argmax) | ~74.7 | ~74.7 |
+| DSpark, full draft head | 78-80 | 70.6-70.8 |
+| DSpark, shipped 32,768-id draft vocabulary (default since `c90a45a9`) | **88.5-92.2** | 71.9-73.3 |
+
+`configs/spec/inkling2_draft_vocab.txt` is loaded when `dspark_draft_vocab` is empty; `"none"` restores the full head.
+Rejected: a chat-weighted vocabulary (no gain), batched draft inject (acceptance 58.7% -> 48-51%). Details:
+`configs/bench/perf-baselines.md`.
+
 ## Frozen inputs
 
 | Item | Value |
