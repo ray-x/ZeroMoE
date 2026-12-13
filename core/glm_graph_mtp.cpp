@@ -100,7 +100,8 @@ bool glm_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
   options.device = engine.mtp_draft_device >= 0
                        ? engine.mtp_draft_device
                        : (engine.gpu_device_id >= 0 ? engine.gpu_device_id : 0);
-  options.capacity = max_position;
+  // Rounded up so the kept draft (below) fits the next request too; its K/V is ~2.5 KB per position.
+  options.capacity = std::min(std::max(engine.max_t, max_position), (max_position + 511) / 512 * 512);
   options.cpu_experts = zeromoe::graphsettings::active_settings().tun.mtp_cpu_experts.value != 0;
   options.cpu_threads = engine.omp_max_threads;
   options.device_budget = glm5next_mtp::draft_budget_bytes(engine, options.capacity, options.cpu_experts);
@@ -108,18 +109,40 @@ bool glm_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
     error = "the MTP GGUF is not a valid GLM NextN draft for this trunk";
     return false;
   }
+  // The draft is kept between requests: re-creating it uploads its weights again (~105 ms for the 0.7 GB NextN block).
+  // A reset clears its K/V and cursor, which is all a fresh draft would differ in.
+  struct KeptDraft {
+    std::unique_ptr<MtpGraphRuntime> runtime;
+    int device = -1, capacity = 0;
+    bool cpu_experts = false;
+  };
+  static KeptDraft kept;
   std::shared_ptr<StreamingEngine> borrowed(std::shared_ptr<void>(), &engine);
   const auto setup_started = std::chrono::steady_clock::now();
-  auto runtime = glm5next_mtp::create(borrowed, options, error);
+  std::unique_ptr<MtpGraphRuntime> runtime;
+  const char *setup_source = "create";
+  if (kept.runtime && kept.device == options.device && kept.capacity >= max_position &&
+      kept.cpu_experts == options.cpu_experts) {
+    runtime = std::move(kept.runtime);
+    if (runtime->reset(error)) {
+      setup_source = "kept";
+    } else {
+      LOG_WARN("[GLM-MTP] kept draft could not be reset (%s); creating a new one\n", error.c_str());
+      runtime.reset();
+      error.clear();
+    }
+  }
+  kept.runtime.reset();
+  if (!runtime) runtime = glm5next_mtp::create(borrowed, options, error);
   if (!runtime) return false;
   // The draft may live on another GPU; the trunk's calls expect their own device current.
   if (engine.gpu_device_id >= 0) cudaSetDevice(engine.gpu_device_id);
   const auto &memory = runtime->memory();
-  LOG_INFO("[GLM-MTP-GRAPH-SETUP] setup_ms=%.2f weights=%zu state=%zu "
+  LOG_INFO("[GLM-MTP-GRAPH-SETUP] setup_ms=%.2f source=%s weights=%zu state=%zu "
            "device_workspace=%zu host_workspace=%zu\n",
            std::chrono::duration<double, std::milli>(
                std::chrono::steady_clock::now() - setup_started).count(),
-           memory.weights, memory.state, memory.device_workspace, memory.host_workspace);
+           setup_source, memory.weights, memory.state, memory.device_workspace, memory.host_workspace);
 
   // Times the draft's steps (the shared GraphMtpDraft is left untouched).
   struct TimedDraft final : SpecDraft {
@@ -161,6 +184,12 @@ bool glm_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - speculate_started).count(),
            timed_draft.steps, timed_draft.ms, timed_draft.steps ? timed_draft.ms / timed_draft.steps : 0.0);
   mtp_graph_report(stats);
+  if (ok) {
+    kept.runtime = draft.release();
+    kept.device = options.device;
+    kept.capacity = options.capacity;
+    kept.cpu_experts = options.cpu_experts;
+  }
   return ok;
 }
 

@@ -75,6 +75,8 @@ class GraphMtpDraft final : public SpecDraft {
   int next_position() const override { return runtime_->next_position(); }
   bool skip_to(int position, std::string &error) override { return runtime_->skip_to(position, error); }
   const MtpGraphMemory &memory() const { return runtime_->memory(); }
+  // Hands the runtime back (e.g. to keep its uploaded weights for the next request); the draft is unusable after.
+  std::unique_ptr<MtpGraphRuntime> release() { return std::move(runtime_); }
 
  private:
   std::unique_ptr<MtpGraphRuntime> runtime_;
