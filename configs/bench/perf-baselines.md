@@ -1590,12 +1590,19 @@ GLM-5.3 Flash (configs of the glm53flash-spec verification, CPU-placed experts, 
 | MTP, fixed 3-row window | ba5e5b4d | 13.75 | 69.6% accepted |
 | MTP, adaptive (removed in 819e9feb) | ba5e5b4d | 12.51 | plain rounds 73-82 ms, 3-row verify 170-208 ms, switch ~160 ms |
 | MTP, fixed window | 819e9feb | 13.27 | final build |
+| MTP, 1 draft token (2-row verify) | 819e9feb | 14.12 | 84-98% accepted; still below plain |
 
 - Before ba5e5b4d every GLM MTP request started from all-zero prompt logits (the prefill graph has no LM head): greedy
   output began with token 0 ('!'), sampled with a random token, in this branch and in 29178fdf.
 - GLM free-running text is not bit-reproducible on this config: two plain runs differ after 123-256 characters on 3 of 6
   prompts. MTP greedy matched plain exactly on 2 of 6 prompts.
 - MTP loses to plain here: a 3-row verify costs ~2.3-2.7 plain steps, and the draft reserve leaves fewer hot experts.
+
+DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS (`configs/bench/deepseek_v41_ud_iq2xxs_fullres_dual_gpu.toml` with
+`host_ram_gb = 98`), 819e9feb, 2 prompts x 64 tokens, greedy: device argmax 4.31 / 6.09 tok/s, host logits
+(`ZEROMOE_LOG_DECODE_LOGITS=1`) 4.26 / 6.02 tok/s, identical text on both requests. The rate includes one-time graph
+setup; the gain is ~1%. The first host launch stopped at the memory guard during preload (swap-out); it passed after the
+shards were dropped from the page cache.
 
 Qwen 3.8 Flash (Qwen3.8-Flash-Next-UD-IQ3_XXS, `configs/bench/qwen38-flash-iq3xxs-two-gpu-mtp.toml` without
 `draft_vocab`, 6 prompts x 128 tokens):
