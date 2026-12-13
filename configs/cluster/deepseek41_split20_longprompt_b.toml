@@ -7,6 +7,12 @@ graph_cache_moe_decode = true
 graph_cache_moe_async_upload = true
 graph_cache_moe_async_bounce_upload = false
 graph_cache_moe_cpu_cold = false
+# Two hosts: keep h2d decode and no prefill rounds/helpers. Measured 2026-12-14 (ccf3a9cc, GSQ-RCO IQ2_XXS, host A
+# 3090 + 5060 Ti, host B 3090 + 2080 Ti, 10 GbE): the single-host defaults (auto/split CPU lane, 7 prefill rounds,
+# 18 helper slots) on both hosts gave plain decode 25.0 vs 29.7 tok/s (long document, 1,536 forced tokens; per token
+# A 16.8/B 22.8 ms vs 14.3/18.9 ms), prefill 123 vs 166 tok/s (1,338 tokens) and pipelined DSpark 33.1 vs 41.1 tok/s.
+# With 20 layers per host every expert is in RAM and the 800 dynamic VRAM slots cover twice as much per layer as on one
+# host, so uploaded misses are reused; the CPU lane recomputes them each token and competes with attention/net threads.
 graph_cache_moe_cpu_cold_decode = false
 deepseek_v41_decode_moe_strategy = "h2d"
 deepseek_v41_strategy_test_isolation = true

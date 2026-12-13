@@ -2414,3 +2414,20 @@ Time scales with physical cores (6) and not with hyperthreads, and more experts 
 bound by the IQ3_XXS/IQ2_S dot-product kernels (~3.5 GB/s per core), not by thread sync or DDR. These kernels
 already carry our AVX-512 patches (0017 IQ3_XXS, 0037 IQ2_S), so a new kernel is not a cheap lever; the remaining one
 is a CPU-faster quant (e.g. Q2_0 with the VNNI kernel, patches 0001/0016) for the CPU-resident experts (new GGUF).
+
+### DeepSeek V4.1 Flash two-host: single-host defaults A/B (2026-12-14, `ccf3a9cc`)
+
+GSQ-RCO IQ2_XXS + Engram IQ4_NL; host A RTX 3090 + RTX 5060 Ti (layers 0-19, Xeon W-2235), host B RTX 3090 + RTX 2080 Ti
+(layers 20-39, Xeon W-2255), 10 GbE; one binary built for sm_75/86/120a and copied to host B. `best_*` configs, warm runs.
+
+| run | h2d, no prefill rounds (best_* configs) | auto/split CPU lane + 7 prefill rounds + 18 helpers |
+|---|---|---|
+| plain decode, long document, 1,536 forced tokens | **29.7 tok/s** (A 14.28 + B 18.87 + link 0.54 ms) | 25.0 (A 16.75 + B 22.76 + link 0.56 ms) |
+| prefill, 1,338 tokens | **166.3 tok/s** | 123.0 |
+| pipelined DSpark, benchmark prompt, 512 tokens | **41.1 tok/s** (74.2% hits) | 33.1 (78.9% hits) |
+
+The single-host defaults lose on two hosts: each host keeps all its experts in RAM and its 800 dynamic VRAM slots cover 20
+layers, so uploaded misses are reused (host A 13,211 swap-ins vs 9,304 with the lane), while the CPU lane recomputes
+them every token on cores shared with attention and network threads. The two-host configs keep h2d (commented there).
+First runs after a cold start were lower (plain 28.4, DSpark 36.9). Host A's RTX 5060 Ti during DSpark decode: 9,780 MiB
+before the 4.93 GB draft, 15,054 of 16,311 MiB with it (~1.2 GB margin, not over-reserved); plain leaves ~6.5 GB unused.

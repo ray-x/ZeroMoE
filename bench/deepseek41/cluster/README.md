@@ -49,5 +49,8 @@ cache; single-step prefill workspace grows with the prompt and the memory plan d
 | prefill 1,338 tokens (best_* configs) | 164.6 |
 | prefill 2,406 tokens (longprompt configs) | **218.8** |
 
+The single-host DeepSeek defaults (auto/split CPU lane, 7 prefill rounds, 18 helper slots) lose on two hosts: 2026-12-14 A/B
+plain 25.0 vs 29.7 tok/s, prefill 123 vs 166, DSpark 33.1 vs 41.1 (`configs/bench/perf-baselines.md`). Keep h2d.
+
 Details, rejected experiments and raw numbers: `build_mtp_results/2026-11-23-dsv41-rdma-overlap/summary.md` and
 `build_mtp_results/2026-11-21-dsv41-verify-cluster/dspark-summary.md`.
