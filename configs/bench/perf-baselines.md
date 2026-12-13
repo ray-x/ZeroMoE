@@ -1419,6 +1419,22 @@ uploaded, 46.5 CPU experts. The second run's prompt 2 is disturbed: its CPU lane
 on the same work while snapper's cleanup and a btrfs qgroup scan ran. A run on a quiet box without emptying the caches
 was OOM-killed (about 4 GiB of reclaimable kernel cache and 4.8 GiB of inactive file pages were not freed).
 
+### ggml 1.2.0 + device argmax vs master, `host_ram_gb = 114` (2026-12-13)
+
+Same host, model, config (`deepseek_v41_ud_iq2xxs_generic_dual_gpu.toml` with `host_ram_gb = 114`, pinned 113), packs,
+held-out prompts and forced tokens; run back to back from emptied caches. master = `build_master` (source `3f56b17e`,
+ggml `8baabd53b` 0.27 + 35 patches); branch = `refactor/spec-shared` `045759c4` (ggml 1.2.0 `a48159cd`, device argmax).
+
+| build | decode per prompt | all three | prefill | per decode token |
+|---|---|---:|---|---|
+| master | 13.25 / 13.87 / 12.04 | 13.01 | 57.6 / 68.5 / 74.8 | 5.72 SSD reads, 388 MB uploads, 46.1 CPU experts |
+| branch | 13.27 / 14.02 / 12.05 | 13.06 | 58.6 / 70.2 / 77.2 | 5.70 SSD reads, 385 MB uploads, 46.2 CPU experts |
+| 2026-12-06 single run at 114 | 13.20 / 13.73 / 12.01 | 12.94 | 57.9 / 68.4 / 74.9 | 5.72 SSD reads |
+
+384/384 forced tokens match in both runs; no guard block. ggml 1.2.0 and the device argmax leave DeepSeek decode
+unchanged (+0.4%, noise) and prefill +1-3%. The per-token profile is the same, so the 2026-12-06 analysis of what
+remains (uploads, CPU lane, SSD misses; DSpark single-host ceiling +3%) still holds.
+
 ## Qwen 3.8 Flash UD-IQ3_XXS, prefill: gate/up pair on by default (2026-12-06)
 
 RTX 3090 only, governor `performance`. Model `Qwen3.8-Flash-Next-UD-IQ3_XXS`, 4 shards, 83.63 GB, 176.9 B parameters,
@@ -2165,5 +2181,5 @@ bit-identical to 0.27.0. Teacher-forced NLL scored on the 0.27.0 text favours 0.
 scored on the 1.2.0 text the gap shrinks (0.386 vs 0.397); the remaining spread is the same size as forcing cuBLAS F32
 compute, i.e. rounding noise. Details: `docs/build-ggml.md`, "Qwen4 output change on 1.2.0".
 
-Not re-measured on 1.2.0: Inkling 2, GLM-5.3 / Flash, DeepSeek-V4.1, MiMo, Ling. Any of their frozen text baselines that
+Not re-measured on 1.2.0: Inkling 2, GLM-5.3 / Flash, MiMo, Ling (DeepSeek-V4.1: re-measured 2026-12-13, unchanged). Any of their frozen text baselines that
 use Q4_K/Q5_K weights in a batched CUDA matmul (prefill, verify windows) may shift for the same reason.
