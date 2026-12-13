@@ -32,7 +32,7 @@ profile is a correctness starter, not a performance recommendation.
 
 The decode bands above were measured once on the merged master (`b02ed63`), 2026-10-21, on the
 box in `docs/GLM5.3-baseline.md` §1: Xeon W-2235 (6C/12T, AVX-512 VNNI), 125 GiB RAM, RTX 3090
-(24 GiB, PCIe 4) + RTX 5060 Ti (16 GiB, PCIe 3), two NVMe. The reference binary is
+(24 GiB, PCIe 3 x16) + RTX 5060 Ti (16 GiB, PCIe 3 x8), two NVMe. The reference binary is
 `build/zeromoe`, built Release with a local ggml checkout (`ZEROMOE_GGML_ROOT=<local
 llama.cpp>/ggml`) and, for those measurements, a prebuilt ggml tree carrying the early-CPU
 scheduler host-node hook. An in-tree ggml build against a manually edited fork silently drops

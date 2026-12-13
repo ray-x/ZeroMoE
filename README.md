@@ -74,15 +74,18 @@ CUDA MoE models run through the shared full-graph runtime. Each supported GGUF a
 
 | Model family | Quant / GGUF used in tests | Hardware | Prefill (peak) | Decode (peak seek/speed) | Notes |
 |---|---|---|---|---|---|
-| **GLM 5.3 Flash** | AJ IQ2_XXS / GSQ-RCO Q2_K/Q3_K/Q4_K (3.0-bit) | 3090 + 5060 Ti | **272.7 tok/s** (4090 tokens, AJ IQ2_XXS) | **15.84 tok/s** (in-sample, GSQ-RCO fitted ranking) | Mixed quant variants tested; prefill/decode tuned differently; needs retest/tuning for consistent peak numbers. See [perf-baselines](configs/bench/perf-baselines.md). |
-| **GLM 5.3 DSA** | UD-IQ2_M | 3090 + 5060 Ti | **12.95 tok/s** (426 tokens) | **2.06 tok/s** (first-to-last, with retarget) | SSD-bandwidth bound full-graph path. |
-| **Qwen 3.8 Flash** | GSQ-RCO Q2_0 / UD-IQ1_M / Q2_0 (hybrid) (+ MTP draft Q4_K_M for MTP runs) | 3090 only | **548 tok/s** (5895 tokens, UD-IQ1_M) | **83.0 tok/s** (with MTP, GSQ-RCO Q2_0) | Merged across Q2_0/IQ1_M variants; MTP gives up to 1.72x speedup. See [perf-baselines](configs/bench/perf-baselines.md). |
-| **DeepSeek V4.1 Flash** | See [bench config](configs/bench/deepseek_v41_100gib_ddr_17gib_vram_dual_gpu.toml) | 3090 + 5060 Ti | ~29 tok/s (817 tokens) | **4.0-4.5 tok/s** | Dual-GPU offload. |
+| **GLM 5.3 Flash** | AJ IQ2_XXS (decode); AJ IQ2_XXS / GSQ-RCO 3.0-bit (prefill) | 3090 + 5060 Ti | **272.7 tok/s** (4090 tokens, AJ IQ2_XXS, 2026-10-16) | **16.7 tok/s** plain, **18.0 tok/s** with MTP (6 unseen prompts, 2026-12-13) | The earlier 15.84 tok/s (GSQ-RCO) was in-sample: its expert ranking was fitted on the same prompts. See [perf-baselines](configs/bench/perf-baselines.md). |
+| **GLM 5.3 DSA** | UD-IQ2_M | 3090 + 5060 Ti | **12.95 tok/s** (426 tokens) | **1.9-2.1 tok/s** (with retarget; best run 2.06 first-to-last) | SSD-bandwidth bound full-graph path. |
+| **Qwen 3.8 Flash** | GSQ-RCO Q2_0 / UD-IQ1_M (+ MTP draft Q4_K_M for MTP runs) | 3090 only | **548 tok/s** (5895 tokens, UD-IQ1_M, 2026-10-16) | **45-50 tok/s** plain, **64-83 tok/s** with MTP (6 prompts, GSQ-RCO Q2_0) | MTP gives 1.32-1.72x depending on the prompt. See [perf-baselines](configs/bench/perf-baselines.md). |
+| **DeepSeek V4.1 Flash** | UD-IQ2_XXS, see [bench config](configs/bench/deepseek_v41_ud_iq2xxs_generic_dual_gpu.toml) | 3090 + 5060 Ti | **62-81 tok/s** (held-out prompts) | **13.4 tok/s** (held-out prompts, 110 GiB host RAM, 2026-12-13) | Partly resident experts: VRAM + DDR pool + SSD; CPU lane for part of the misses. |
 | **MiMo V2.6 Flash** | See [bench config](configs/bench/mimo26_flash_gsq_rco_3bit_ingraph_dual.toml) | 3090 + 5060 Ti | **80.4 tok/s** (1022 tokens) | **13.4-15.7 tok/s** | Dual-GPU, in-graph decode. |
-| **Ling** | See [bench config](configs/bench/ling/) | 3090 + 5060 Ti | **22.2 tok/s** (1771 tokens) | **10.1 tok/s** | Full-graph prefill. |
-| **Ornith 1.5 122B** | `qwen35moe` GGUF (IQ3_XXS) | 3090 only | **~103 tok/s** (1024-token batches) | **~24-35 tok/s** (full-graph, usage hotset) | **Supported, untuned, unoptimized**; See [ornith-1.5-122b.md](docs/models/ornith-1.5-122b.md). |
+| **Ling 3.1 Flash** | AD-IQ1_S, see [bench config](configs/bench/ling/) | 3090 + 5060 Ti | **22.2 tok/s** (1771 tokens) | **10.1 tok/s** (32-token check prompt); **7.7 tok/s** on 6 varied prompts x 128 tokens with a 100 GiB DDR pool | Full-graph prefill. Host RAM is the limit: see [ling31-flash.md](docs/models/ling31-flash.md). |
+| **Inkling 2 Mini** | UD-IQ3_XXS (+ DSpark draft Q8_0) | 3090 only | - | **80-87 tok/s** plain; DSpark 56-149 tok/s by prompt | DSpark helps on code and long-context rewrites, and loses to plain on prose. See [perf-baselines](configs/bench/perf-baselines.md). |
+| **Inkling 2 Small** | IQ2_XXS (split GGUF) | 3090 + 2080 Ti (second host) | **50.5 tok/s** (1,024 tokens) | **13.0 tok/s** (2.2x llama.cpp) | See [inkling2-small.md](docs/models/inkling2-small.md). |
+| **Qwen 3.6 35B-A3B** | UD-IQ2_M (`qwen35moe`) | 5060 Ti only | - | **115 tok/s** (95.9% of llama.cpp) | Full-fit; passed the graph, parity and decode gates. See [qwen36-35b-a3b.md](docs/models/qwen36-35b-a3b.md). |
+| **Ornith 1.5 122B** | `qwen35moe` GGUF (IQ3_XXS) | 3090 only | **~103 tok/s** (1024-token batches) | **23.5-30.9 tok/s** (full-graph, usage hotset) | **Supported, untuned, unoptimized**; See [ornith-1.5-122b.md](docs/models/ornith-1.5-122b.md). |
 
-*All numbers are from [configs/bench/perf-baselines.md](configs/bench/perf-baselines.md) on the hardware above. Performance varies by quantization, placement, and run conditions. See individual model docs in [docs/models/](docs/models/) for specific setup.*
+*Numbers are from [configs/bench/perf-baselines.md](configs/bench/perf-baselines.md) and the model docs in [docs/models/](docs/models/), on the hardware above unless a row names other GPUs. Performance varies by quantization, placement, and run conditions. See individual model docs in [docs/models/](docs/models/) for specific setup.*
 
 ## Development
 
