@@ -1636,6 +1636,11 @@ followed timing noise (non-repeatable output) and MTP verify passes skewed them.
 MTP is now ~8.5% faster than plain on GLM-5.3 Flash. MTP text equals plain on 1 of 6 prompts (the 2-row verify graph
 rounds differently from the 1-row decode graph); both are deterministic.
 
+GLM CPU-cost sweep (2026-12-13, `5800a634`, plain, same box and prompts, 96 tokens, requests 2-6; assist costs fixed at
+600 / 980): CPU 300 -> 15.27, 350 -> 16.56, **417 (default) -> 16.68 / 16.63**, 600 -> 15.99, 800 -> 15.31 tok/s. Higher
+CPU costs send more experts to the GPU assist (3,639 -> 4,807) and its tail wait grows (0.6 -> 1.8 ms/token); lower ones
+overload the CPU lane. The default is at the optimum.
+
 Ling 3.1 Flash shares the GPU-assist lane and the same default (577c39f5, 2026-12-13). Ling-3.1-flash-AD-IQ1_S,
 RTX 3090 + RTX 5060 Ti, `bench/ling/reference-audit` config and offload args, `pinned_vram_capacity` 3700, ctx 512,
 6 prompts x 128 tokens, greedy, plain decode, requests 2-6:
