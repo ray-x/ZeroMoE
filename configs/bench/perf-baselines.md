@@ -1600,9 +1600,19 @@ GLM after the prefill LM head (4d040884) and the kept draft (102540ea), 6 prompt
 | MTP, 1 draft token | 4d040884 | 14.59 | |
 | MTP, 1 draft token, draft kept between requests | 102540ea | 14.77 | draft setup 107 -> 0.03 ms |
 
-MTP remains below plain on this box: steady speculation runs ~15.3 tok/s against ~17 for plain, because each verify row
-adds CPU expert work (ggml's CPU MUL_MAT_ID already shares an expert's weights across rows; the rows simply pick
-different experts). DeepSeek and Qwen already published prompt logits from prefill (4 ms gap), so only GLM gained.
+DeepSeek and Qwen already published prompt logits from prefill (4 ms gap), so only GLM gained.
+
+GLM with fixed GPU-assist costs (577c39f5, setting `graph_assist_cost_us`, default 417,600,980): the learned costs
+followed timing noise (non-repeatable output) and MTP verify passes skewed them. Same box and prompts:
+
+| mode | decode tok/s | repeat runs |
+|---|---:|---|
+| plain | 16.64 / 16.68 / 16.66 | identical text (was: 3-4 of 6 prompts diverged) |
+| MTP, 1 draft token | 18.03 / 18.06 | identical text |
+| MTP, 2 draft tokens | 18.06 | 69-82% accepted |
+
+MTP is now ~8.5% faster than plain on GLM-5.3 Flash. MTP text equals plain on 1 of 6 prompts (the 2-row verify graph
+rounds differently from the 1-row decode graph); both are deterministic.
 
 GLM device-argmax A/B (819e9feb, plain, interleaved, requests 2-6): device 15.91 / 15.91, host logits
 (`ZEROMOE_LOG_DECODE_LOGITS=1`) 15.49 / 15.46 tok/s, +2.8%. Text: 3 of 6 prompts identical between paths; the others
