@@ -1576,6 +1576,42 @@ prompts and configs of the 2026-12-06 Basalt comparison. Rate from `[REQUEST-DEC
   different lengths.
 - Basalt on this card (2026-12-06): conversation 80.7, prose 70.5.
 
+### GLM-5.3 Flash and Qwen 3.8 Flash speculation and greedy device argmax (2026-12-13, RTX 3090 + RTX 5060 Ti)
+
+Branch `refactor/spec-shared`, quiet box (both GPUs free; the user stopped `llama-nanbeige.service`), `--threads 10`,
+greedy unless noted. Rates from `[STATS]` decode wall (sum of tokens / sum of decode wall).
+
+GLM-5.3 Flash (configs of the glm53flash-spec verification, CPU-placed experts, 6 prompts x 96 tokens,
+`--graph-alloc-floor-mib 512`, usage file `glm53flash_usage_base_plus_decode100.txt`):
+
+| mode | commit | decode tok/s | note |
+|---|---|---:|---|
+| plain, device argmax | ba5e5b4d | 16.05 | |
+| MTP, fixed 3-row window | ba5e5b4d | 13.75 | 69.6% accepted |
+| MTP, adaptive (removed in 819e9feb) | ba5e5b4d | 12.51 | plain rounds 73-82 ms, 3-row verify 170-208 ms, switch ~160 ms |
+| MTP, fixed window | 819e9feb | 13.27 | final build |
+
+- Before ba5e5b4d every GLM MTP request started from all-zero prompt logits (the prefill graph has no LM head): greedy
+  output began with token 0 ('!'), sampled with a random token, in this branch and in 29178fdf.
+- GLM free-running text is not bit-reproducible on this config: two plain runs differ after 123-256 characters on 3 of 6
+  prompts. MTP greedy matched plain exactly on 2 of 6 prompts.
+- MTP loses to plain here: a 3-row verify costs ~2.3-2.7 plain steps, and the draft reserve leaves fewer hot experts.
+
+Qwen 3.8 Flash (Qwen3.8-Flash-Next-UD-IQ3_XXS, `configs/bench/qwen38-flash-iq3xxs-two-gpu-mtp.toml` without
+`draft_vocab`, 6 prompts x 128 tokens):
+
+| mode | commit | per-request decode tok/s |
+|---|---|---|
+| MTP n_max 1 | f00b3fc0 | 43.7 45.7 33.5 45.5 45.9 44.8 |
+| MTP n_max 3 | f00b3fc0 | 47.0 53.0 51.5 51.5 49.1 47.4 |
+| MTP n_max 3 adaptive (removed) | ba5e5b4d + fallback | 42.4 44.6 50.9 29.8 44.9 43.4 (4-row verify in 77 of 79 rounds) |
+| plain, device argmax | f00b3fc0 | 46.8, 42.0 (steady requests) |
+| plain, host argmax (`ZEROMOE_LOG_DECODE_LOGITS=1`) | f00b3fc0 | 44.1, 40.7 |
+
+- Device vs host argmax: identical text on all 8 completed requests; the host run also pays for the logits hash.
+- Plain decode with this MTP-tuned config runs out of VRAM after a few prompts on both paths (plan 22.99 of 23.30 GiB);
+  a plain config needs a smaller hot set.
+
 ### Inkling 2 Mini prefill depth on the RTX 5060 Ti (2026-12-06, GPU-8a6130f2)
 
 `UD-IQ3_XXS` GGUF, no draft, the first 33,000 characters of Basalt's `prefill` fixture text (an `/etc/services` file) as
