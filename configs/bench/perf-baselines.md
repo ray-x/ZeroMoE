@@ -2347,3 +2347,16 @@ are recovered (~1%). A late start also moves tokens to other verify-window rows,
 and per-prompt acceptance changed (prompt 3: 53 -> 37 tok/s); the free-running rates above are not a cost comparison,
 but nothing suggests a gain worth keeping. Reverted; GLM keeps its draft between requests instead (its 0.7 GB draft
 leaves room; Qwen's would cost the next prefill ~1.7 GiB of workspace).
+
+### GLM-5.3 Flash plain decode: CPU profile (2026-12-13, `b12e13a0`)
+
+AJ-IQ2_XXS, RTX 3090 + RTX 5060 Ti, Xeon W-2235 (6 cores, 4-channel DDR4-2933), `--threads 10`, 6 prompts x 96 tokens,
+`perf record -F 299` (decode 16.3-17.5 tok/s under perf). Decode-portion CPU samples: libgomp spin-wait 52%,
+`ggml_vec_dot_iq2_xxs_q8_K` 36.7% + `iq2_s` 3.1%, libcuda 4%. Expert kernels take ~22 ms of wall time per token
+(about 220 ms of thread time over 10 threads) for ~1.36 GB of expert weights (194 CPU experts x 7.0 MB), i.e. ~62 GB/s
+against ~75-80 GB/s practical (93.9 theoretical) for this memory. A perfect CPU kernel would save at most ~4-5 ms of
+the 57 ms step (<8%); the rest of the CPU time is threads waiting on per-layer GPU work. Both GPUs are full of experts
+(3090 2,275, 5060 Ti 2,339 = 38% of 12,096; 40% of routed traffic). GLM decode gains on this box need fewer expert
+bytes (a smaller expert quant) or more VRAM; MTP verify scales the CPU bytes with the rows. The 462 startup
+`[MOE-VRAM] evict_lru found NO victim` errors are a VRAM-unpinned pin tier asking for slots the full pinned set
+already uses (harmless noise).
