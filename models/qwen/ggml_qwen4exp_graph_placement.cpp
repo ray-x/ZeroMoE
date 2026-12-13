@@ -82,6 +82,20 @@ bool decode_hot_budget(const StreamingEngine &engine, int kv_capacity,
     out.reserve_bytes = sat_add(out.reserve_bytes,
                                 qwen4exp_mtp_draft_budget_bytes(engine, engine.max_t));
   out.reserve_bytes = out.reserve_bytes > qwen4exp_decode_reserve_trim_bytes() ? out.reserve_bytes - qwen4exp_decode_reserve_trim_bytes() : 0;
+  // The decode arenas stay allocated while the next request prefills, so the prefill graph's workspace (a near-constant
+  // ~1.7 GiB for short chunks with op offload) has to fit beside them. MTP's draft reserve happened to cover it; plain
+  // decode reserved 1.25 GiB, so the hot set filled the card and every prefill evicted soft-tier experts (re-uploaded at
+  // the next decode: 17 tok/s requests) until one ran out of memory.
+  {
+    const bool op_offload = qwen4exp_prefill_op_offload_enabled() && engine.qwen4exp_gpu_stage_layers.empty() &&
+                            !engine.qwen4exp_cpu_offload;
+    constexpr int kTypicalPrefillChunk = 64;
+    // Plus what the plan does not itemize (CUDA/cuBLAS context, retained prefill buffers): measured ~0.35 GiB short with
+    // the bare estimate (1.40 GiB free against 1.71 needed, Qwen 3.8 Flash, RTX 3090).
+    constexpr size_t kUnplanned = 512ull << 20;
+    out.reserve_bytes = std::max(out.reserve_bytes,
+                                 estimate_prefill_workspace_bytes(kTypicalPrefillChunk, op_offload) + kUnplanned);
+  }
 
   int active_device = -1;
   if (cudaGetDevice(&active_device) != cudaSuccess)
