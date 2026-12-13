@@ -2273,3 +2273,28 @@ The extra ~0.5-1.0 ms per plain step is the per-step draft inject (taps D2H + on
 queueing plain steps' taps and injecting them in one batch before the next draft. Prose plain steps fell to 13.5 ms,
 but conversation acceptance dropped from 57-59% to 48-51% (85.7 / 82.4 tok/s vs 88.4): the batched inject graph's
 rounding changes the draft's context. Restoring per-step inject returned 58.7% / 88.5 tok/s (two identical runs).
+
+### GSQ-RCO single host: CPU lane, prefill rounds, dynamic slots (2026-12-13, now the profile and defaults, `a73d9a03`)
+
+Same model, hardware, held-out prompts and forced tokens as the table above (384/384 identical in every row). Each row
+adds one change to the one above it:
+
+| change | decode per prompt | all three | prefill | uploads / CPU experts per token |
+|---|---|---|---|---|
+| `split` + CPU lane | 13.61 / 14.71 / 14.88 | 14.4 | 6-10 | 284 MB / 39.2 |
+| + `deepseek_prefill_expert_rounds = 7`, `deepseek_prefill_helper_slots = 18` | 16.03 / 17.06 / 14.80 | 15.9 | 78-84 | 287 MB / 39.3 |
+| + 1,600 pins / floor 40 / `move_on_promotion = false` | 16.05 / 16.95 / 14.82 | 15.9 | 78-84 | no effect: full residency fixes VRAM placement |
+| + pins from a 30-prompt survey (instead of the request's own) | 16.57 / 15.89 / 15.05 | 15.8 | 77-84 | no effect, same reason |
+| `full_moe_vram_dynamic_slots` 160 -> 480 | 17.59 / 18.76 / 16.13 | 17.4 | 84-90 | 217 MB / 35.9 |
+| 160 -> 800, `full_moe_host_headroom_gb` 5 -> 2.5 | 18.05 / 19.57 / 16.60 | 18.0 | 88-96 | 190 MB / 34.6 |
+| repo profile `deepseek_v41_iq2xxs_fullres_dual_gpu.toml` at `a73d9a03` (defaults) | 18.02 / 19.54 / 16.60 | **17.97** | 88-96 | 190 MB / 34.5 |
+
+1,000 and 2,000 dynamic slots do not fit at 110 GiB: each dynamic slot moves a resident expert from VRAM to DDR, and the
+full-residency DDR complement plus headroom then exceeds the budget (startup stops with a logged reason). 18.0 tok/s is
++34% over UD-IQ2_XXS (13.38) on the same prompts. In-sample reference (the 959-token benchmark prompt the pin file was
+surveyed from, 64 greedy tokens): old profile 32.46 / 32.51 tok/s (first-to-last 32.00 / 32.05, the recorded value);
+`split` + prefill rounds 33.22 / 34.21; prefill 105 vs 85 tok/s there.
+
+DeepSeek defaults from `a73d9a03`: `deepseek_v41_decode_moe_strategy = "auto"` (split when
+`graph_cache_moe_cpu_cold_decode` is on, else h2d), `deepseek_prefill_expert_rounds = 7`,
+`deepseek_prefill_helper_slots = 18`. The older bench and cluster profiles keep their measured values explicitly.
