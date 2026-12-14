@@ -1377,6 +1377,28 @@ Pipelined DSpark costs about the slower half plus the redo of missed guesses, so
 predictions vs split 20; same-split noise floor 99.41%) but slower here, 21.3 tok/s (A 28.77 + B 17.62 ms; host A's
 cache swap-ins 2.7k -> 35.7k), so split 20 stays for this pair. It is meant for a weaker second host.
 
+Host A decode profile at split 20 (`nsys`, 2026-12-14, `b71b47c2`, committed `deepseek41_ud_split20_*` configs, 253 steady
+tokens; A 23.8 ms/token traced, 20.5 untraced):
+
+| per token | ms |
+|---|---:|
+| RTX 3090 kernels | 9.7 |
+| expert uploads to the 3090 (102 MB, ~13 misses, 12.2 GB/s from pinned DDR); zero overlap with 3090 kernels | 8.4 |
+| RTX 5060 Ti kernels (1.5 of it overlapping 3090 work) | 2.6 |
+| GPUs idle, not counting the wait for host B: many gaps of 5-60 us | 2.9 |
+
+The 3090 <-> 5060 Ti handoffs already use async copies and events (about 1 ms of idle gaps, 0.05 ms in stream syncs), so
+replacing host syncs there is not worth doing. What is left is hiding uploads behind the resident experts of the same
+layer (estimated 1.5-2 ms/token, not built or measured).
+
+Bits per weight of the files compared (551.9 B parameters, Engram excluded; read from the GGUF headers):
+
+| file | size | whole | experts | non-expert |
+|---|---:|---:|---:|---:|
+| GSQ-RCO IQ2_XXS | 138.2 GB | 2.00 | 1.94 | 5.94 |
+| UD-IQ1_M (shards 1-4 of 5; 5 is the shared Engram) | 139.8 GB | 2.03 | 1.95 | 7.31 |
+| UD-IQ2_XXS | 165.3 GB | 2.40 | 2.31 | 8.11 |
+
 DeepSeek-V4.1 Flash UD-IQ2_XXS prefill, RTX 3090 + RTX 5060 Ti, 2026-12-04, b57d9b47 plus uncommitted changes, `generic-buf118` config, two runs per arm, three unseen prompts (1,040 / 867 / 1,060 tokens),
 forced decode tokens: `deepseek_prefill_expert_rounds = 7` + `deepseek_prefill_helper_slots = 18` (rounds also on the 5060 Ti) gives 60.3 / 77.6 / 87.5 tok/s against 54.0 / 66.9 / 75.8 with 12 rounds and
 no helper (+11% / +16% / +15%); decode 10.37 against 10.56 (-2%, within noise). Off by default. Same experiment doc.
