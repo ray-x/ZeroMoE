@@ -1451,6 +1451,11 @@ with the pinned experts, so every decode miss uploads to the 5060 Ti (19,955 of 
 20.5 ms/token (+0.57 ms per miss). A 2:1 / 1:1 3090:5060 upload pattern could not be tested with this layout (no free
 3090 slots; the patterns fell back to the 5060 Ti and measured the same). `pin_threshold` 4 or 16 changes nothing: the
 2,844 pins are capped by the per-layer compact slot regions, not by the threshold.
+A proper 3090:5060 Ti split (same day, binary 9b977835, temporary options since removed): the 5060 Ti kept 15 slots
+per layer unpinned (300; those pins moved to the 3090, 2,844 pins in total). Host A ms/token: control 20.45
+(uploads 198 GB to the 3090, 14 GB to the 5060 Ti = startup pins only); 15 free, misses to the 3090 first 21.51
+(151 / 55 GB); 2:1 pattern 21.62 (148 / 60 GB); 1:1 21.70 (141 / 68 GB). Every share moved to the 5060 Ti's x8 link
+and slower compute costs more than the second copy path saves; misses stay on the 3090.
 
 UD longprompt configs (`deepseek41_ud_split20_longprompt_{a,b}.toml`: expert caches 1.5 GB smaller on each 3090, 1 GB on
 host A's 5060 Ti, 1.4 GB on host B's 2080 Ti; same day, one run each): 2,406 tokens prefill 20.2 s (**118.9 tok/s**, A 9.21 s
