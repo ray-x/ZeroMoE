@@ -63,7 +63,7 @@ done
 cd "$REPO_A"
 ulimit -c 0
 env ${WARM:+ZEROMOE_GPU_KEEP_WARM_US=$WARM} ${NOGRAPH:+GGML_CUDA_DISABLE_GRAPHS=1} ${VERIFY_N:+ZEROMOE_DSV41_VERIFY_N=$VERIFY_N} ${VERIFY_ACCEPT:+ZEROMOE_DSV41_VERIFY_ACCEPT=$VERIFY_ACCEPT} \
-  CUDA_VISIBLE_DEVICES=0,1 ${AOMP:+OMP_WAIT_POLICY=$AOMP} NVIDIA_TF32_OVERRIDE=0 OMP_NUM_THREADS=10 scripts/run_capped.sh --limit-gb 100 -- ${NSYS:+nsys profile -t cuda,osrt --cuda-graph-trace=${NSYS_GRAPH:-node} ${NSYS_EXTRA:--s none} --cpuctxsw=none -o "$OUT/master" --force-overwrite true} "$BIN_A" \
+  CUDA_VISIBLE_DEVICES=0,1 ${AOMP:+OMP_WAIT_POLICY=$AOMP} NVIDIA_TF32_OVERRIDE=0 OMP_NUM_THREADS=10 scripts/run_capped.sh --limit-gb ${A_LIMIT_GB:-100} -- ${NSYS:+nsys profile -t cuda,osrt --cuda-graph-trace=${NSYS_GRAPH:-node} ${NSYS_EXTRA:--s none} --cpuctxsw=none -o "$OUT/master" --force-overwrite true} "$BIN_A" \
   --config "$OUT/node-a.toml" --cluster-connect ${LINK_B:-10.0.1.2}:17601 \
   --cluster-prompt-tokens "$(resolve "${PROMPT:-prompt-tokens.txt}")" ${FORCED:+--cluster-decode-tokens "$HERE/forced-tokens.txt"} \
   --cluster-live-steps ${LIVE:-64} --cluster-boundary-out "$OUT/boundary-host-a" ${TRACE:+--trace-dir "$OUT/trace" --trace-pos $TRACE} \

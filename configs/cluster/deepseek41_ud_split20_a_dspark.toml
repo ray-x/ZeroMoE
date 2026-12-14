@@ -2,6 +2,11 @@
 # DeepSeek V4.1 two-host verify profile, host A (RTX 3090 + RTX 5060 Ti), layers [0,20).
 # Root keys from the 31 tok/s single-host profile (2026-11-21-dsv41-verify/single-host.toml); range, caches and
 # pins from the 2026-11-20 pair profile.
+# Layout D (single-host UD 2026-12-02): decode misses upload to the 3090, startup pins fill the second card first.
+# UD two hosts 2026-12-14 (long document, 1,536 forced tokens): plain decode 17.5 -> 20.4 tok/s with this layout.
+deepseek_miss_upload_device = 0
+deepseek_pin_device = 1
+deepseek_prefill_read_ahead = 4
 model_path = "/home/ray/vllm-workspace/ud-model-shards/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf"  # not the folder: it also holds the Engram file, which would join the model inventory
 engram_model_path = "/home/ray/vllm-workspace/ud-model-shards/DeepSeek-V4.1-Flash-1017-engram-IQ4_NL.gguf"
 graph_gpu_prefill = true

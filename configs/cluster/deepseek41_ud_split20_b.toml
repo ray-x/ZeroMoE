@@ -1,5 +1,10 @@
 # DeepSeek V4.1 Flash UD-IQ2_XXS on two hosts (derived from deepseek41_split20_best_b.toml on 2026-12-14). Host B: layers 20-39; the worker opens all six shards (its graph checks all 40 layers).
 # DeepSeek V4.1 two-host verify profile, host B (RTX 3090 only; the 2080 Ti is left free for a draft), layers [20,40).
+# Layout D (single-host UD 2026-12-02): decode misses upload to the 3090, startup pins fill the second card first.
+# UD two hosts 2026-12-14 (long document, 1,536 forced tokens): plain decode 17.5 -> 20.4 tok/s with this layout.
+deepseek_miss_upload_device = 0
+deepseek_pin_device = 1
+deepseek_prefill_read_ahead = 4
 model_path = "/home/ray/models/DeepSeek-V4.1-Flash-1017-UD/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf"
 engram_model_path = "/home/ray/models/DeepSeek-V4.1-Flash-1017-UD/DeepSeek-V4.1-Flash-1017-engram-IQ4_NL.gguf"
 graph_gpu_prefill = true
@@ -15,8 +20,10 @@ graph_cache_moe_cpu_cold = true
 # A 16.8/B 22.8 ms vs 14.3/18.9 ms), prefill 123 vs 166 tok/s (1,338 tokens) and pipelined DSpark 33.1 vs 41.1 tok/s.
 # With 20 layers per host every expert is in RAM and the 800 dynamic VRAM slots cover twice as much per layer as on one
 # host, so uploaded misses are reused; the CPU lane recomputes them each token and competes with attention/net threads.
-graph_cache_moe_cpu_cold_decode = false
-deepseek_v41_decode_moe_strategy = "h2d"
+# UD differs (2026-12-14, b71b47c2, layout D on both hosts): host B's layers 20-39 took 27.98 ms/token with h2d
+# and 23.79 ms with the auto/split CPU lane (plain decode 20.4 -> 21.9 tok/s); host A keeps h2d (20.5 ms either way).
+graph_cache_moe_cpu_cold_decode = true
+deepseek_v41_decode_moe_strategy = "auto"
 # UD mixes 8 row sizes (594-1640 B): one shared slot stride would be their LCM, 22 GB. Per-layer slots instead.
 deepseek_v41_strategy_test_isolation = false
 graph_full_graph_decode = true
@@ -107,7 +114,7 @@ role = "dense+moe"
 vram_gb = 24.0
 dense_gb = 7.9
 kv_cache_gb = 2.0
-moe_cache_gb = 19.0  # UD: 20.1 left 0.87 GB free during prefill, under the 1 GB graph floor
+moe_cache_gb = 19.6  # layout D leaves more room on the 3090 (20.1 still under the 1 GB prefill floor)
 active_layer_slots = 0
 
 [[gpus]]
@@ -117,5 +124,5 @@ role = "moe"
 vram_gb = 11.0
 dense_gb = 0.0
 kv_cache_gb = 0.0
-moe_cache_gb = 8.6
+moe_cache_gb = 10.0
 active_layer_slots = 0

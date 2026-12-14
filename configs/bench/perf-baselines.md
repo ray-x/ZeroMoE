@@ -1362,6 +1362,21 @@ and `ram_pinned_budget_gb = 100`, 959-token prompt, 512 free-running tokens, one
 
 Same setup, 2026-12-03, `deepseek_v41_decode_moe_strategy` = `h2d` on host A and `split` on host B: plain decode with fixed tokens 22.2 / 22.0 tok/s (split on both: 20.7 / 20.7), pipelined DSpark 30.12 tok/s free-running (split on both: 28.98), one DSpark run each.
 
+**Current best, 2026-12-14** (same GPUs and model file `DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-0000{1..6}-of-00006.gguf`, both governors `performance`, one run each;
+`b71b47c2` = `ccf3a9cc` + slot-stride fix + adjustable split, which gave 100% identical predictions to `ccf3a9cc` at split 20):
+
+| setup (split 20) | plain decode, 1,338-token document, 1,536 forced tokens | prefill | DSpark, 959-token prompt, 512 free-running tokens |
+|---|---|---:|---|
+| committed UD configs before (h2d on both) | 17.5 tok/s (A 24.22 + B 32.50 ms) | 87.5 | - |
+| + layout D (`deepseek_miss_upload_device = 0`, `deepseek_pin_device = 1`) | 20.4 (A 20.46 + B 27.98) | 98.8 | - |
+| + host B split lane (now `deepseek41_ud_split20_*.toml`) | **22.4** (A 20.54 + B 23.63) | 98.2 | **33.47** (71.2% hits; redo 5.12 + spec 22.20 + wait 1.30 ms) |
+| roles swapped (B master layers 0-19, split lane on both) | 23.0 (B 20.84 + A 22.12) | 96.9 | 33.48 (72.4%; draft on the 2080 Ti) |
+
+Pipelined DSpark costs about the slower half plus the redo of missed guesses, so the two layouts tie. Adjustable split
+(`cluster_layer_hi` 24/28/32/36; the later range mirrors layer 20's compressed KV): split 24 is correct (99.48% equal
+predictions vs split 20; same-split noise floor 99.41%) but slower here, 21.3 tok/s (A 28.77 + B 17.62 ms; host A's
+cache swap-ins 2.7k -> 35.7k), so split 20 stays for this pair. It is meant for a weaker second host.
+
 DeepSeek-V4.1 Flash UD-IQ2_XXS prefill, RTX 3090 + RTX 5060 Ti, 2026-12-04, b57d9b47 plus uncommitted changes, `generic-buf118` config, two runs per arm, three unseen prompts (1,040 / 867 / 1,060 tokens),
 forced decode tokens: `deepseek_prefill_expert_rounds = 7` + `deepseek_prefill_helper_slots = 18` (rounds also on the 5060 Ti) gives 60.3 / 77.6 / 87.5 tok/s against 54.0 / 66.9 / 75.8 with 12 rounds and
 no helper (+11% / +16% / +15%); decode 10.37 against 10.56 (-2%, within noise). Off by default. Same experiment doc.
