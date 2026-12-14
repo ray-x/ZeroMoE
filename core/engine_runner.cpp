@@ -336,10 +336,6 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
   engine.decode_async_prewarm_max_batch = config.decode_async_prewarm_max_batch;
   engine.decode_async_prewarm_nonblocking = mode == "async";
   engine.dsv41_miss_upload_device = config.deepseek_miss_upload_device;
-  engine.dsv41_decode_split_gpu_first = std::max(0, config.deepseek_v41_decode_split_gpu_first);
-  if (engine.dsv41_decode_split_gpu_first > 0)
-    LOG_INFO("[DSV41-SPLIT] each layer's first %d DDR decode misses upload to the GPU before CPU/GPU alternation\n",
-             engine.dsv41_decode_split_gpu_first);
   engine.dsv41_prefill_expert_rounds = config.deepseek_prefill_expert_rounds;
   engine.dsv41_prefill_helper_slots = config.deepseek_prefill_helper_slots;
   engine.dsv41_prefill_read_ahead = config.deepseek_prefill_read_ahead;

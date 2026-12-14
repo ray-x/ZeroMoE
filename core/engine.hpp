@@ -391,7 +391,6 @@ public:
     // DeepSeek V4.1 DDR-miss mode, reloaded at API request boundaries for
     // strategy A/B tests without rebuilding the model or cache pools.
     std::atomic<int> dsv41_decode_moe_miss_strategy{0};
-    int dsv41_decode_split_gpu_first = 0;  // split strategy: DDR misses per layer sent to the GPU first
     int dsv41_miss_upload_device = -1;  // preferred CUDA device for decode-miss uploads (-1: round robin)
     int dsv41_prefill_expert_rounds = 0;  // extra GPU rounds per layer for prefill experts without a VRAM slot
     int dsv41_prefill_helper_slots = 0;  // those rounds also on the second GPU, with this many staging slots there

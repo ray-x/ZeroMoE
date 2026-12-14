@@ -87,8 +87,6 @@ struct EngineConfig {
   // request boundary; it never reconstructs the engine or resident pools.
   // "auto" (default): "split" when the decode CPU lane is on (graph_cache_moe_cpu_cold_decode, default on), else "h2d".
   std::string deepseek_v41_decode_moe_strategy = "auto";
-  // split strategy: this many of a layer's DDR misses go to the GPU before CPU/GPU alternation (0: CPU takes the first).
-  int deepseek_v41_decode_split_gpu_first = 0;
   // Benchmark isolation: pin the startup VRAM hot set, reserve the configured
   // dynamic slots, and flush only those dynamic identities between requests.
   bool deepseek_v41_strategy_test_isolation = false;
@@ -2515,8 +2513,6 @@ inline bool EngineConfig::load(const std::string &path) {
   model_path = doc.root.get_str("model_path");
   deepseek_v41_decode_moe_strategy = doc.root.get_str(
       "deepseek_v41_decode_moe_strategy", deepseek_v41_decode_moe_strategy);
-    deepseek_v41_decode_split_gpu_first = (int)doc.root.get_int(
-        "deepseek_v41_decode_split_gpu_first", deepseek_v41_decode_split_gpu_first);
   deepseek_v41_strategy_test_isolation = doc.root.get_bool(
       "deepseek_v41_strategy_test_isolation", deepseek_v41_strategy_test_isolation);
   engram_model_path = doc.root.get_str("engram_model_path");

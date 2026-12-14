@@ -1410,6 +1410,10 @@ takes every other one; default 0). Host B `powersave`, long document, 1,536 forc
 DSpark, free-running 512 tokens, ABAB: 0 = 28.06 / 29.42 tok/s (71.2% hits), 1 = 32.12 / 32.72 (75.1%). Not yet measured
 with host B on `performance`, so the default is unchanged.
 
+With host B on `performance` (2026-12-14, 20:15-20:40, ABAB, same workloads) the gain is gone: plain decode 0 = 22.3 / 22.4
+tok/s (host B 23.72 / 23.60 ms), 1 = 21.0 / 21.0 (26.61 / 26.60 ms); DSpark 0 = 32.91 / 33.86, 1 = 32.79 / 33.47. The faster
+CPU computes the first miss sooner than the upload; the powersave gain came from the slow CPU. The setting was removed.
+
 Bits per weight of the files compared (551.9 B parameters, Engram excluded; read from the GGUF headers):
 
 | file | size | whole | experts | non-expert |

@@ -20,14 +20,12 @@ parse_decode_miss_strategy(std::string_view value) {
   return std::nullopt;
 }
 
-// Split: a layer's first `gpu_first` DDR misses upload to the GPU, then CPU and GPU alternate, CPU first.
 inline bool decode_miss_uses_cpu(DecodeMissStrategy strategy,
-                                 size_t ddr_miss_ordinal, size_t gpu_first = 0) {
+                                 size_t ddr_miss_ordinal) {
   switch (strategy) {
   case DecodeMissStrategy::H2D: return false;
   case DecodeMissStrategy::Cpu: return true;
-  case DecodeMissStrategy::Split:
-    return ddr_miss_ordinal >= gpu_first && ((ddr_miss_ordinal - gpu_first) & 1U) == 0;
+  case DecodeMissStrategy::Split: return (ddr_miss_ordinal & 1U) == 0;
   }
   return false;
 }

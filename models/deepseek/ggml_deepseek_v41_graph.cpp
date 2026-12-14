@@ -1393,8 +1393,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
           // Splitting these too was measured on 2026-12-13: -5% (the lane becomes the critical path).
           cpu_miss = lane_read[(size_t)expert] != 0 ||
               (lane_read_ids.empty() && zeromoe::deepseek_graph::decode_miss_uses_cpu(
-                  strategy, decode_ddr_miss_ordinal++,
-                  (size_t)e.dsv41_decode_split_gpu_first));
+                  strategy, decode_ddr_miss_ordinal++));
           if (!cpu_miss && !lane_read_ids.empty()) ++g_v41_decode_lane_stats.read_layer_ddr_misses;
         }
         if (cpu_miss && lane_read[(size_t)expert]) {
