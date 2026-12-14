@@ -1393,6 +1393,23 @@ building either: there are 8.5 upload bursts per token of about 1 ms each, but t
 63 us of routed-expert and 43 us of shared-expert matmuls on the 3090 (grouped by launch dimensions), so at most about
 0.9 ms/token on host A could be hidden. The next layer's attention needs this layer's output, so it cannot move ahead.
 
+One host against two, same input (2026-12-14, `77f3d316`, one run each): UD-IQ2_XXS, 959-token prompt, 512 forced decode
+tokens (`bench/deepseek41/cluster/forced-tokens.txt`, which continues the long document, not this prompt: same input for every
+arm, but predictions cannot be cross-checked, and a teacher-forced generated-token file only echoes the forced ids).
+Host A CPU `performance`, host B `powersave`. Decode rate from the whole decode wall time.
+
+| setup | decode tok/s | prefill tok/s |
+|---|---:|---:|
+| host A alone (`deepseek_v41_ud_iq2xxs_generic_dual_gpu.toml`, `host_ram_gb = 118`, emptied caches), two requests | 15.4 / 15.4 | 82 / 89.6 |
+| two hosts, `deepseek41_ud_split20_*_plain.toml` | 20.0 | 87.9 |
+| two hosts, host B `deepseek_v41_decode_split_gpu_first = 1` | 22.0 | 90.2 |
+
+`deepseek_v41_decode_split_gpu_first` (host B; how many of a layer's missed experts upload to the GPU before the CPU lane
+takes every other one; default 0). Host B `powersave`, long document, 1,536 forced tokens: 0 = 32.19 ms/token on host B
+(18.5 tok/s), 1 = 28.64 (20.1), 2 = 29.21 (19.9); predictions 1537/1537, 1536, 1536 against the split-20 control. Pipelined
+DSpark, free-running 512 tokens, ABAB: 0 = 28.06 / 29.42 tok/s (71.2% hits), 1 = 32.12 / 32.72 (75.1%). Not yet measured
+with host B on `performance`, so the default is unchanged.
+
 Bits per weight of the files compared (551.9 B parameters, Engram excluded; read from the GGUF headers):
 
 | file | size | whole | experts | non-expert |
