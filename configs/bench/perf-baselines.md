@@ -1392,6 +1392,10 @@ replacing host syncs there is not worth doing. Overlapping uploads with the same
 building either: there are 8.5 upload bursts per token of about 1 ms each, but the block waiting behind one holds only about
 63 us of routed-expert and 43 us of shared-expert matmuls on the 3090 (grouped by launch dimensions), so at most about
 0.9 ms/token on host A could be hidden. The next layer's attention needs this layer's output, so it cannot move ahead.
+Splitting each layer's dense Q8_0 matmuls between a host's two GPUs is not worth building either: on host A they total
+about 230 us per layer (largest 63 us, the query projection), so moving a third to the 5060 Ti saves about 75 us, while
+each 3090 <-> 5060 Ti handoff costs about 10-40 us and a per-matmul split needs about ten per layer. One handoff per layer
+would need a tensor-parallel attention block for at most ~1 ms/token per host (estimate, not built).
 
 One host against two, same input (2026-12-14, `77f3d316`, one run each): UD-IQ2_XXS, 959-token prompt, 512 forced decode
 tokens (`bench/deepseek41/cluster/forced-tokens.txt`, which continues the long document, not this prompt: same input for every
