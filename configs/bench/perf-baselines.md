@@ -1414,6 +1414,13 @@ With host B on `performance` (2026-12-14, 20:15-20:40, ABAB, same workloads) the
 tok/s (host B 23.72 / 23.60 ms), 1 = 21.0 / 21.0 (26.61 / 26.60 ms); DSpark 0 = 32.91 / 33.86, 1 = 32.79 / 33.47. The faster
 CPU computes the first miss sooner than the upload; the powersave gain came from the slow CPU. The setting was removed.
 
+Two-host UD prefill against prompt length (2026-12-14, committed `deepseek41_ud_split20_*_plain.toml`, both `performance`,
+one run each): 959 tokens A 4.61 s + B 5.79 s; 1,338 tokens A 6.07 s + B 7.15 s; 2,406 tokens stops with a CUDA
+allocation failure on host A's 3090 (`cublas_handle`, ~2 GB free after the 18.6 GB cache; as for GSQ, 2,406 tokens needs
+a longprompt config, which UD does not have yet). A straight line through the two points: A 0.9 s + 3.85 ms/token, B 2.4 s
++ 3.6 ms/token. Chunked prefill pipelined across the hosts would then save about 1.5% at 1,338 tokens (two chunks; three
+lose) and about 16% at 4,000 tokens. Not built.
+
 Bits per weight of the files compared (551.9 B parameters, Engram excluded; read from the GGUF headers):
 
 | file | size | whole | experts | non-expert |
