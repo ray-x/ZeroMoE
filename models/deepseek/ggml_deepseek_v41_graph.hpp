@@ -83,8 +83,17 @@ int deepseek_v41_full_graph_device_expert_layers();
 bool deepseek_v41_rebalance_prefill_dynamic_cache(
     StreamingEngine &engine, RAMSafetyManager &ram,
     const std::vector<uint64_t> &prefill_route_counts);
+// Prefill of S prompt tokens at positions pos_base..pos_base+S-1. pos_base > 0 continues the prompt from the host
+// attention state the previous chunk left: it must start where that chunk ended, on a block boundary of every
+// compressed layer, with no decode step in between.
 bool deepseek_v41_full_graph_prepare(StreamingEngine &engine, int S,
                                      int pos_base, const int *token_ids);
+bool deepseek_v41_prefill_continuation_supported(const StreamingEngine &engine);
+bool deepseek_v41_prefill_continues_at(const StreamingEngine &engine, int pos_base);
+// A decode step changes the host attention state: the next prefill chunk can no longer continue the prompt.
+void deepseek_v41_prefill_forget_continuation();
+// Prefill rewrote the host attention state: no decode graph's device copy is current any more.
+void deepseek_v41_decode_forget_attention_state();
 bool deepseek_v41_full_graph_run(StreamingEngine &engine, float *hidden_states,
                                  int S, int pos_base, const int *token_ids);
 void deepseek_v41_full_graph_shutdown();

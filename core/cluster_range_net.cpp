@@ -139,6 +139,14 @@ int glm_cluster_prefill_chunk(const StreamingEngine &) {
   return v > 0 ? static_cast<int>(v) : glm5next_default_prefill_chunk();
 }
 
+// DeepSeek: graph_prefill_chunk tokens per cluster prefill step (a multiple of 8, at least 64), or the whole prompt
+// when it is unset or the prompt fits in one chunk.
+int dsv41_cluster_prefill_chunk(int prompt_tokens) {
+  const long v = zeromoe::graphsettings::active_settings().tun.prefill_chunk.value;
+  if (v <= 0 || v >= prompt_tokens) return prompt_tokens;
+  return std::max(64, static_cast<int>(v / 8 * 8));
+}
+
 bool read_token_file(const std::string &path, std::vector<int> &out, std::string &err) {
   std::ifstream in(path);
   if (!in) { err = "cannot open token file: " + path; return false; }
@@ -736,16 +744,85 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
   };
 
   const int n = static_cast<int>(prompt.size());
-  // DeepSeek now builds the same batched prefill graph on each layer range.
-  // One boundary transfer carries all prompt rows and per-token HC gates.
+  // DeepSeek builds the same batched prefill graph on each layer range; by default one boundary transfer carries all
+  // prompt rows and per-token HC gates. With graph_prefill_chunk set it goes in chunks of that many tokens (rounded
+  // down to a multiple of 8, so each chunk starts on a compressed block boundary); each range continues its prefill at
+  // the chunk's position, and the graph's VRAM workspace stays bounded by the chunk.
   // GLM (plain residual): the prompt goes in chunks of at most prefill_chunk_tokens(), so the prefill graph's VRAM
   // workspace is bounded no matter how long the prompt is (each range continues its prefill at the chunk's position).
-  const int chunk = plain ? glm_cluster_prefill_chunk(engine) : n;
+  const int chunk = plain ? glm_cluster_prefill_chunk(engine) : dsv41_cluster_prefill_chunk(n);
   std::expected<int, std::string> first = std::unexpected(std::string("empty prompt"));
-  for (int off = 0; off < n; off += chunk) {
-    const int len = std::min(chunk, n - off);
-    first = step(true, prompt.data() + off, len, off);
+  if (dsv41 && chunk < n) {
+    // Pipelined chunks: this range computes chunk k + 1 while the worker computes chunk k (one step in flight).
+    // submit() has sent the whole frame when it returns, so the next chunk may overwrite the boundary buffers.
+    const auto t_all = Clock::now();
+    int chunks = 0;
+    double a_ms = 0, wait_ms = 0, b_ms = 0;
+    auto collect_one = [&]() -> std::expected<int, std::string> {
+      ResultPayload out;
+      std::string why;
+      const auto t_wait = Clock::now();
+      if (const Status st = ms.collect(out, &why); st != Status::Ok)
+        return std::unexpected(std::string("collect: ") + status_name(st) + " " + why);
+      wait_ms += ms_since(t_wait);
+      if (out.ids.empty()) return std::unexpected(std::string("empty result"));
+      if (out.carry.size() < static_cast<size_t>(HC) * sizeof(float))
+        return std::unexpected(std::string("worker returned an invalid HC carry"));
+      engine.hc_pending_pre_mix.resize(HC);
+      std::memcpy(engine.hc_pending_pre_mix.data(), out.carry.data(), static_cast<size_t>(HC) * sizeof(float));
+      b_ms += out.us_compute / 1000.0;
+      last_out = std::move(out);
+      return last_out.ids[0];
+    };
+    bool inflight = false;
+    for (int off = 0; off < n; off += chunk) {
+      const int len = std::min(chunk, n - off);
+      const int *ids = prompt.data() + off;
+      std::vector<float> hidden(static_cast<size_t>(len) * D, 0.0f);
+      for (int s = 0; s < len; ++s) embed_token(engine, ids[s], D, hidden.data() + static_cast<size_t>(s) * D);
+      hc_expand_embedding(engine, hidden.data(), len, D);
+      const auto t_fwd = Clock::now();
+      layers_forward_gguf(engine, ram_mgr, prefetcher, hidden.data(), len, off, ids);
+      const double compute_ms = ms_since(t_fwd);
+      a_ms += compute_ms;
+      engine.full_graph_output_ready = false;
+      engine.qwen4exp_full_graph_output_ready = false;
+      if (!engine.qwen4exp_full_graph_failure.empty())
+        return std::unexpected("net master: prefill: graph failed: " + engine.qwen4exp_full_graph_failure);
+      const size_t bytes = static_cast<size_t>(len) * HC * D * sizeof(float);
+      if (engine.hc_stream_elems() * sizeof(float) < bytes ||
+          engine.hc_final_pre_mix.size() != static_cast<size_t>(len) * HC)
+        return std::unexpected(std::string("net master: prefill: the range produced no boundary for the chunk"));
+      step_carry.assign(engine.hc_final_pre_mix.begin(), engine.hc_final_pre_mix.end());
+      if (!append_mirror_rows(off, len, step_carry))
+        return std::unexpected(std::string("net master: prefill: cannot export the KV source rows"));
+      if (inflight) {
+        first = collect_one();
+        if (!first) return std::unexpected("net master: prefill: " + first.error());
+      }
+      std::vector<std::int32_t> tok(ids, ids + len);
+      std::string why;
+      keep_gpus_warm();
+      if (const Status st = ms.submit(true, tok.data(), static_cast<std::uint32_t>(len), engine.hc_stream_data(), bytes,
+                                      step_carry.data(), step_carry.size() * sizeof(float), &why);
+          st != Status::Ok)
+        return std::unexpected(std::string("net master: prefill: submit: ") + status_name(st) + " " + why);
+      inflight = true;
+      ++chunks;
+      LOG_INFO("[NET-TIME] prefill-chunk tokens=%d pos=%d a_compute_ms=%.3f\n", len, off, compute_ms);
+    }
+    first = collect_one();
     if (!first) return std::unexpected("net master: prefill: " + first.error());
+    prefill_total_ms = ms_since(t_all);
+    LOG_INFO("[NET-TIME] prefill tokens=%d pos=0 pipelined chunks=%d of %d: wall_ms=%.3f a_compute_ms=%.3f "
+             "b_compute_ms=%.3f a_wait_ms=%.3f\n",
+             n, chunks, chunk, prefill_total_ms, a_ms, b_ms, wait_ms);
+  } else {
+    for (int off = 0; off < n; off += chunk) {
+      const int len = std::min(chunk, n - off);
+      first = step(true, prompt.data() + off, len, off);
+      if (!first) return std::unexpected("net master: prefill: " + first.error());
+    }
   }
   if (!first) return std::unexpected("net master: prefill: " + first.error());
   generated.push_back(*first);

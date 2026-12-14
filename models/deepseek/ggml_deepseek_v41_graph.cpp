@@ -180,6 +180,9 @@ struct V41PrefillSite {
   const int *token_ids = nullptr;
 };
 std::vector<V41PrefillSite> g_v41_prefill_sites;
+// Chunked prefill: the prompt position where the last prefill chunk ended (the host attention state holds the
+// positions before it), or -1. A chunk at pos_base > 0 must start exactly there.
+int g_v41_prefill_next_pos = -1;
 struct V41HcSite {
   StreamingEngine *engine = nullptr;
   int layer = -1;
@@ -525,9 +528,34 @@ ggml_tensor *build_v41_engram(FullGraph &g, ggml_context *ctx,
   return ggml_add(ctx, res, ggml_mul(ctx, value_streams, gate));
 }
 
+// Chunked prefill: the first `n` compressed keys and indexer keys of KV source `source` that the earlier chunks left in
+// the host state (F32 [qh, 1, n] and [ikd, 1, n] on the graph GPU, in the layout this graph builds its own).
+bool v41_prev_compressed_keys(FullGraph &g, ggml_context *ctx, int source, int n, ggml_tensor *&keys,
+                              ggml_tensor *&ikeys) {
+  const auto &st = g.engine->dsv41_compressed[(size_t)source];
+  const int qh = g.qk_nope + g.qk_rope, ikd = g.engine->model_file.architecture_config.dsv4_indexer_key_length;
+  if (n <= 0 || st.indexer_key_dim != ikd || (size_t)n * qh > st.keys.size() ||
+      (size_t)n * ikd > st.indexer_keys.size()) {
+    LOG_ERROR("[DSV41-GPU-PREFILL] KV source %d: the host state holds no %d earlier compressed rows\n", source, n);
+    return false;
+  }
+  float *key = nullptr, *ikey = nullptr;
+  ggml_tensor *hk = v41_host_f32(g, ctx, {qh, 1, n}, "dsv41_prev_keys", &key);
+  ggml_tensor *hi = v41_host_f32(g, ctx, {ikd, 1, n}, "dsv41_prev_ikeys", &ikey);
+  if (!hk || !hi) return false;
+  std::memcpy(key, st.keys.data(), (size_t)n * qh * sizeof(float));
+  std::memcpy(ikey, st.indexer_keys.data(), (size_t)n * ikd * sizeof(float));
+  keys = ggml_cont(ctx, hk);
+  ikeys = ggml_cont(ctx, hi);
+  ggml_backend_sched_set_tensor_backend(g.sched, keys, g.cuda);
+  ggml_backend_sched_set_tensor_backend(g.sched, ikeys, g.cuda);
+  return true;
+}
+
 // Adjustable split, receiving range: the prompt rows of the mirrored ratio-1 KV source (engine.dsv41_mirror_rows,
 // one per prompt token, [key | indexer key]) as this graph's source keys, in the layout the owner's prefill builds
-// (keys after compressed RoPE, indexer keys after their RoPE; both F32 [dim, 1, S]).
+// (keys after compressed RoPE, indexer keys after their RoPE; both F32 [dim, 1, S]). A chunk at pos_base > 0 puts the
+// earlier chunks' rows from the host state first.
 bool v41_mirror_prefill_keys(FullGraph &g, ggml_context *ctx, int source,
                              std::unordered_map<int, ggml_tensor *> &kv_keys,
                              std::unordered_map<int, ggml_tensor *> &index_keys) {
@@ -550,6 +578,12 @@ bool v41_mirror_prefill_keys(FullGraph &g, ggml_context *ctx, int source,
   ggml_tensor *dk = ggml_cont(ctx, hk), *di = ggml_cont(ctx, hi);
   ggml_backend_sched_set_tensor_backend(g.sched, dk, g.cuda);
   ggml_backend_sched_set_tensor_backend(g.sched, di, g.cuda);
+  if (g.pos_base > 0) {  // ratio 1: one row per earlier prompt token
+    ggml_tensor *pk = nullptr, *pi = nullptr;
+    if (!v41_prev_compressed_keys(g, ctx, source, g.pos_base, pk, pi)) return false;
+    dk = ggml_concat(ctx, pk, dk, 2);
+    di = ggml_concat(ctx, pi, di, 2);
+  }
   kv_keys[source] = dk;
   index_keys[source] = di;
   return true;
@@ -650,7 +684,7 @@ ggml_tensor *build_v41_attention(
         g, ctx, "block_pos:" + std::to_string(blocks) + ":" + std::to_string(ratio), GGML_TYPE_I32,
         {blocks}, "dsv41_graph_block_positions", [&](void *d) {
           auto *block_data = static_cast<int32_t *>(d);
-          for (int b = 0; b < blocks; ++b) block_data[b] = b * ratio;
+          for (int b = 0; b < blocks; ++b) block_data[b] = g.pos_base + b * ratio;
         });
     if (!block_pos)
       return nullptr;
@@ -659,8 +693,7 @@ ggml_tensor *build_v41_attention(
                                g.qk_nope, g.qk_rope, block_pos,
                                n_ctx_orig, theta, freq_scale, ext_factor,
                                attn_factor);
-    lt.keys = compressed;
-    kv_keys[layer] = compressed;
+    lt.keys = compressed;  // this chunk's blocks only
 
     // The indexer consumes the pooled latent before compressed RoPE, and its
     // source weights are attached to the KV owner in the V4.1 GGUF.
@@ -681,9 +714,17 @@ ggml_tensor *build_v41_attention(
                        idim - g.qk_rope, g.qk_rope, block_pos,
                        n_ctx_orig, theta, freq_scale, ext_factor,
                        attn_factor);
-    lt.indexer_keys = ik;
-    index_keys[layer] = ik;
+    lt.indexer_keys = ik;  // this chunk's rows only: the run writes them to the host state at pos_base / ratio
     ncompressed = blocks;
+    if (g.pos_base > 0) {  // the earlier chunks' blocks come first (pos_base is a multiple of every ratio)
+      ggml_tensor *pk = nullptr, *pi = nullptr;
+      if (!v41_prev_compressed_keys(g, ctx, layer, g.pos_base / ratio, pk, pi)) return nullptr;
+      compressed = ggml_concat(ctx, pk, compressed, 2);
+      ik = ggml_concat(ctx, pi, ik, 2);
+      ncompressed += g.pos_base / ratio;
+    }
+    kv_keys[layer] = compressed;
+    index_keys[layer] = ik;
   } else if (ratio != 0) {
     auto it = kv_keys.find(kv_source);
     auto index_it = index_keys.find(kv_source);
@@ -699,12 +740,29 @@ ggml_tensor *build_v41_attention(
     ncompressed = static_cast<int>(compressed->ne[2]);
   }
 
+  const int window = g.sliding_window > 0 ? g.sliding_window : g.S;
+  // Chunked prefill: the earlier chunks' raw rows that this chunk's queries still see (the last window - 1 positions,
+  // from the host window ring engine.KVc) precede this chunk's own.
+  const int nprev_raw = g.pos_base > 0 ? std::min(window - 1, g.pos_base) : 0;
   ggml_tensor *sequence = raw;
+  if (nprev_raw > 0) {
+    float *prev = nullptr;
+    ggml_tensor *host = v41_host_f32(g, ctx, {qh, 1, nprev_raw}, "dsv41_prev_raw_kv", &prev);
+    if (!host) return nullptr;
+    const float *ring = g.engine->KVc[(size_t)layer];
+    for (int j = 0; j < nprev_raw; ++j)
+      std::memcpy(prev + (size_t)j * qh, ring + (size_t)((g.pos_base - nprev_raw + j) % window) * qh,
+                  (size_t)qh * sizeof(float));
+    ggml_tensor *dev = ggml_cont(ctx, host);
+    ggml_backend_sched_set_tensor_backend(g.sched, dev, g.cuda);
+    sequence = ggml_concat(ctx, dev, raw, 2);
+  }
+  const int nraw = nprev_raw + g.S;
   if (compressed)
     sequence = ggml_concat(
         ctx, sequence,
         ggml_reshape_3d(ctx, compressed, qh, 1, ncompressed), 2);
-  const int key_count = g.S + ncompressed;
+  const int key_count = nraw + ncompressed;
   const int padded = ((key_count + 255) / 256) * 256;
   if (padded > key_count) {
     ggml_tensor *pad = v41_shared_input(
@@ -717,19 +775,23 @@ ggml_tensor *build_v41_attention(
     sequence = ggml_concat(ctx, sequence, pad, 2);
   }
   ggml_tensor *real = ggml_reshape_4d(ctx, sequence, qh, 1, padded, 1);
-  const int window = g.sliding_window > 0 ? g.sliding_window : g.S;
+  // Positions are absolute: query qpos is prompt position pos_base + qpos, raw key kpos is position
+  // pos_base - nprev_raw + kpos, compressed key i is block i of the prompt.
   ggml_tensor *mask = v41_shared_input(
       g, ctx, "mask:" + std::to_string(padded) + ":" + std::to_string(g.S) + ":" + std::to_string(window) + ":" +
                   std::to_string(ratio) + ":" + std::to_string(key_count),
       GGML_TYPE_F32, {padded, g.S, 1, 1}, "dsv41_graph_attention_mask", [&](void *d) {
         auto *mask_data = static_cast<float *>(d);
         for (int qpos = 0; qpos < g.S; ++qpos) {
+          const int aq = g.pos_base + qpos;
           for (int kpos = 0; kpos < padded; ++kpos) {
             bool visible = false;
-            if (kpos < g.S)
-              visible = kpos <= qpos && kpos >= std::max(0, qpos - window + 1);
-            else if (kpos < key_count)
-              visible = (kpos - g.S) < (qpos + 1) / std::max(1, ratio);
+            if (kpos < nraw) {
+              const int ak = g.pos_base - nprev_raw + kpos;
+              visible = ak <= aq && ak >= std::max(0, aq - window + 1);
+            } else if (kpos < key_count) {
+              visible = (kpos - nraw) < (aq + 1) / std::max(1, ratio);
+            }
             mask_data[(size_t)qpos * padded + kpos] = visible ? 0.0f : -INFINITY;
           }
         }
@@ -761,7 +823,8 @@ ggml_tensor *build_v41_attention(
             auto *causal_data = static_cast<float *>(d);
             for (int t = 0; t < g.S; ++t)
               for (int kpos = 0; kpos < ncompressed; ++kpos)
-                causal_data[(size_t)t * ncompressed + kpos] = kpos < (t + 1) / ratio ? 0.0f : -INFINITY;
+                causal_data[(size_t)t * ncompressed + kpos] =
+                    kpos < (g.pos_base + t + 1) / ratio ? 0.0f : -INFINITY;
           });
       if (!causal) return nullptr;
       const int topk = c.dsv4_indexer_top_k;
@@ -792,7 +855,7 @@ ggml_tensor *build_v41_attention(
       if (it == index_masks.end()) return nullptr;
       compressed_mask = it->second;
     }
-    auto *raw_mask = ggml_cont(ctx, ggml_view_2d(ctx, mask, g.S, g.S,
+    auto *raw_mask = ggml_cont(ctx, ggml_view_2d(ctx, mask, nraw, g.S,
                                                 mask->nb[1], 0));
     auto *combined = ggml_concat(ctx, raw_mask, compressed_mask, 0);
     if (padded > key_count) {
@@ -3042,12 +3105,12 @@ bool build_v41_gpu_trunk(FullGraph &g, const int *token_ids) {
         g.dsv41_dspark_rows = rows;
       }
     }
-    g_v41_prefill_sites.push_back({g.engine, l, g.S, 0, token_ids});
+    g_v41_prefill_sites.push_back({g.engine, l, g.S, g.pos_base, token_ids});
     auto *site = &g_v41_prefill_sites.back();
     if (std::find(c.dsv41_engram_layer_ids.begin(), c.dsv41_engram_layer_ids.end(), l)
           != c.dsv41_engram_layer_ids.end()) {
       std::vector<float> rows;
-      if (!deepseek41_engram_embedding_rows(*g.engine, l, g.S, 0, token_ids, rows)) { LOG_ERROR("[DSV41-GPU-PREFILL] trunk build failed at line %d\n", __LINE__); return false; }
+      if (!deepseek41_engram_embedding_rows(*g.engine, l, g.S, g.pos_base, token_ids, rows)) { LOG_ERROR("[DSV41-GPU-PREFILL] trunk build failed at line %d\n", __LINE__); return false; }
       float *data = nullptr;
       auto *emb = v41_host_f32(g, g.ctx,
           {(int64_t)(rows.size() / g.S), g.S}, "dsv41_engram_rows", &data);
@@ -3130,8 +3193,9 @@ bool build_v41_graph(FullGraph &g, const int *token_ids) {
   if (!g.positions)
     return false;
   for (int s = 0; s < g.S; ++s)
-    pos_data[s] = s;
+    pos_data[s] = g.pos_base + s;
 
+  if (g.pos_base > 0 && !v41_gpu_prefill_enabled()) return false;  // chunks only on the GPU trunk
   if (v41_gpu_prefill_enabled()) {
     if (!build_v41_gpu_trunk(g, token_ids)) return false;
   } else {
@@ -3469,15 +3533,16 @@ void deepseek_v41_full_graph_shutdown() {
 
 bool deepseek_v41_full_graph_prepare(StreamingEngine &engine, int S,
                                      int pos_base, const int *token_ids) {
-  if (!v41_full_graph_enabled() || S <= 1 || pos_base != 0 || !token_ids ||
+  if (!v41_full_graph_enabled() || S <= 1 || pos_base < 0 || !token_ids ||
       engine.family_ops.family != ModelFamily::DeepSeek_V41)
     return false;
   const auto &c = engine.model_file.architecture_config;
   if (c.first_dense != 0 || c.hc_mult <= 1 ||
       c.dsv4_compress_ratios.size() < (size_t)c.n_layers)
     return false;
+  if (pos_base > 0 && !deepseek_v41_prefill_continues_at(engine, pos_base)) return false;
   if (g_dsv41_graph && g_dsv41_graph->ready &&
-      g_dsv41_graph->engine == &engine && g_dsv41_graph->S == S) {
+      g_dsv41_graph->engine == &engine && g_dsv41_graph->S == S && g_dsv41_graph->pos_base == pos_base) {
     for (auto &site : g_v41_prefill_sites)
       site.token_ids = token_ids;
     for (const auto &[layer, tensor] : g_dsv41_graph->dsv41_engram_embeddings) {
@@ -3497,6 +3562,7 @@ bool deepseek_v41_full_graph_prepare(StreamingEngine &engine, int S,
   g->engine = &engine;
   g->device = engine.gpu_device_id >= 0 ? engine.gpu_device_id : 0;
   g->S = S;
+  g->pos_base = pos_base;
   g->D = c.hidden;
   g->HC = std::max(1, c.hc_mult);
   g->n_layers = c.n_layers;
@@ -3546,15 +3612,33 @@ bool deepseek_v41_full_graph_prepare(StreamingEngine &engine, int S,
     return false;
   }
   g_dsv41_graph = std::move(g);
-  LOG_INFO("[GGML-DSV41-FULL] graph prepared for prompt S=%d\n", S);
+  LOG_INFO("[GGML-DSV41-FULL] graph prepared for prompt S=%d pos_base=%d\n", S, pos_base);
   return true;
 }
 
+bool deepseek_v41_prefill_continuation_supported(const StreamingEngine &engine) {
+  return v41_full_graph_enabled() && v41_gpu_prefill_enabled() && engine.sliding_window > 0;
+}
+
+bool deepseek_v41_prefill_continues_at(const StreamingEngine &engine, int pos_base) {
+  if (!deepseek_v41_prefill_continuation_supported(engine) || pos_base <= 0 || pos_base != g_v41_prefill_next_pos)
+    return false;
+  // A chunk starts on a block boundary of every compressed layer, so no compressor rows are pending.
+  const auto &c = engine.model_file.architecture_config;
+  for (int64_t r : c.dsv4_compress_ratios)
+    if (r > 0 && pos_base % r != 0) return false;
+  for (const auto &st : engine.dsv41_compressed)
+    if (st.enabled() && st.pending_count != 0) return false;
+  return true;
+}
+
+void deepseek_v41_prefill_forget_continuation() { g_v41_prefill_next_pos = -1; }
+
 bool deepseek_v41_full_graph_run(StreamingEngine &engine, float *hidden_states,
                                  int S, int pos_base, const int *) {
-  if (!v41_full_graph_enabled() || !hidden_states || S <= 1 || pos_base != 0 ||
+  if (!v41_full_graph_enabled() || !hidden_states || S <= 1 || pos_base < 0 ||
       !g_dsv41_graph || !g_dsv41_graph->ready ||
-      g_dsv41_graph->engine != &engine || g_dsv41_graph->S != S)
+      g_dsv41_graph->engine != &engine || g_dsv41_graph->S != S || g_dsv41_graph->pos_base != pos_base)
     return false;
   std::unique_ptr<FullGraph> graph = std::move(g_dsv41_graph);
   FullGraph &g = *graph;
@@ -3623,23 +3707,29 @@ bool deepseek_v41_full_graph_run(StreamingEngine &engine, float *hidden_states,
   if (g.dsv41_final_pre_mix) {
     const int qh = g.qk_nope + g.qk_rope;
     const int window = engine.sliding_window > 0 ? engine.sliding_window : engine.max_t;
-    for (auto &state : engine.dsv41_compressed) state.reset();
-    // The GPU head-attention and indexer mirrors hold the previous request's
-    // window, compressed keys and indexer keys; drop them with the host state.
+    // A prompt's first chunk starts a new state; a later chunk appends its rows at pos_base.
+    if (pos_base == 0)
+      for (auto &state : engine.dsv41_compressed) state.reset();
+    // The GPU head-attention and indexer mirrors and the decode graphs' device copies hold an older window,
+    // compressed keys and indexer keys; drop them with the host state.
     if (engine.gpu) engine.gpu->dsv41_head_attention_invalidate();
+    deepseek_v41_decode_forget_attention_state();
     for (const auto &lt : g.dsv41_layers) {
       std::vector<float> raw((size_t)S * qh);
       ggml_backend_tensor_get(lt.raw_kv, raw.data(), 0, raw.size() * sizeof(float));
       for (int t = std::max(0, S - window); t < S; ++t)
-        std::memcpy(engine.KVc[(size_t)lt.layer] + (size_t)(t % window) * qh,
+        std::memcpy(engine.KVc[(size_t)lt.layer] + (size_t)((pos_base + t) % window) * qh,
                     raw.data() + (size_t)t * qh, (size_t)qh * sizeof(float));
       if (!lt.keys) continue;
       auto &state = engine.dsv41_compressed[(size_t)lt.layer];
-      const int blocks = S / lt.ratio;
-      if ((size_t)blocks * qh > state.keys.size() ||
-          ggml_nbytes(lt.indexer_keys) > state.indexer_keys.size() * sizeof(float)) return false;
-      ggml_backend_tensor_get(lt.keys, state.keys.data(), 0, (size_t)blocks * qh * sizeof(float));
-      ggml_backend_tensor_get(lt.indexer_keys, state.indexer_keys.data(), 0, ggml_nbytes(lt.indexer_keys));
+      const int blocks = S / lt.ratio, first = pos_base / lt.ratio;
+      const size_t ikd = (size_t)state.indexer_key_dim;
+      if ((size_t)(first + blocks) * qh > state.keys.size() ||
+          ggml_nbytes(lt.indexer_keys) != (size_t)blocks * ikd * sizeof(float) ||
+          (size_t)(first + blocks) * ikd > state.indexer_keys.size()) return false;
+      ggml_backend_tensor_get(lt.keys, state.keys.data() + (size_t)first * qh, 0, (size_t)blocks * qh * sizeof(float));
+      ggml_backend_tensor_get(lt.indexer_keys, state.indexer_keys.data() + (size_t)first * ikd, 0,
+                              ggml_nbytes(lt.indexer_keys));
       const int tail = S % lt.ratio;
       state.pending_count = tail;
       if (tail) {
@@ -3656,14 +3746,18 @@ bool deepseek_v41_full_graph_run(StreamingEngine &engine, float *hidden_states,
       auto &state = engine.dsv41_compressed[(size_t)src];
       const int rf = engine.dsv41_mirror_row_floats(), ikd = state.indexer_key_dim;
       if (state.ratio != 1 || engine.dsv41_mirror_rows.size() != (size_t)S * rf ||
-          (size_t)S * qh > state.keys.size()) return false;
+          (size_t)(pos_base + S) * qh > state.keys.size() ||
+          (size_t)(pos_base + S) * ikd > state.indexer_keys.size()) return false;
       for (int t = 0; t < S; ++t) {
-        std::memcpy(state.keys.data() + (size_t)t * qh, engine.dsv41_mirror_rows.data() + (size_t)t * rf,
+        const size_t row = (size_t)(pos_base + t);
+        std::memcpy(state.keys.data() + row * qh, engine.dsv41_mirror_rows.data() + (size_t)t * rf,
                     (size_t)qh * sizeof(float));
-        std::memcpy(state.indexer_keys.data() + (size_t)t * ikd, engine.dsv41_mirror_rows.data() + (size_t)t * rf + qh,
+        std::memcpy(state.indexer_keys.data() + row * ikd, engine.dsv41_mirror_rows.data() + (size_t)t * rf + qh,
                     (size_t)ikd * sizeof(float));
       }
     }
+    // The next chunk may continue here once the prompt's state is complete; an odd end leaves rows pending.
+    g_v41_prefill_next_pos = pos_base + S;
     engine.hc_final_pre_mix.resize((size_t)S * g.HC);
     ggml_backend_tensor_get(g.dsv41_final_pre_mix, engine.hc_final_pre_mix.data(), 0,
                             engine.hc_final_pre_mix.size() * sizeof(float));
@@ -3722,6 +3816,9 @@ int deepseek_v41_full_graph_device_expert_layers() { return 0; }
 bool deepseek_v41_full_graph_prepare(StreamingEngine &, int, int, const int *) {
   return false;
 }
+bool deepseek_v41_prefill_continuation_supported(const StreamingEngine &) { return false; }
+bool deepseek_v41_prefill_continues_at(const StreamingEngine &, int) { return false; }
+void deepseek_v41_prefill_forget_continuation() {}
 bool deepseek_v41_full_graph_run(StreamingEngine &, float *, int, int,
                                  const int *) {
   return false;

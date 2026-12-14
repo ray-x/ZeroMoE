@@ -988,6 +988,8 @@ const bool token_loop_diag_enabled =
                                                                            : std::max<size_t>(min_batch, ((pc_n_graph / 2) / 8) * 8);
             cap = (int)pc_n_graph;
             LOG_STREAM_INFO() << "[PREFILL] graph declined; retrying with a batch of " << pc_n_graph << " tokens\n";
+            // The declined build may have recorded a required-graph failure; a smaller batch that builds supersedes it.
+            engine.qwen4exp_full_graph_failure.clear();
             graph_built = build_first();
         }
         pc_graph_cap = cap;

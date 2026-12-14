@@ -2507,6 +2507,7 @@ bool deepseek_v41_verify_commit(StreamingEngine &e, int lo, int hi, int S, int a
   if (hi < 0) hi = e.model_file.architecture_config.n_layers;
   DecodeGraph *gp = find_verify_graph(&e, lo, hi, S);
   if (!gp || gp->verify_pos < 0 || accepted < 1 || accepted > S) return false;
+  deepseek_v41_prefill_forget_continuation();  // committed decode rows: the prompt can no longer be continued
   verify_commit_graph(*gp, accepted);
   return true;
 }
@@ -2671,7 +2672,9 @@ void deepseek_v41_full_graph_decode_shutdown() {
   decode.reset(); runtime_engine = nullptr; runtime_ram = nullptr;
   runtime_prefetch = nullptr; runtime_scratch = nullptr;
 }
+void deepseek_v41_decode_forget_attention_state() { g_attention_state_owner.clear(); }
 #else
+void deepseek_v41_decode_forget_attention_state() {}
 bool deepseek_v41_graph_runtime(StreamingEngine &, RAMSafetyManager *&,
                                 LockFreePrefetcher *&, LayerScratch *&) { return false; }
 bool deepseek_v41_full_graph_decode_enabled() { return false; }

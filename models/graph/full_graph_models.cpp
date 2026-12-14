@@ -1533,13 +1533,18 @@ class DeepseekV41GraphModel final
     // The shared TOML/CLI batch limit remains available for explicit runs.
     return e.prefill_batch_tokens > 0 ? e.prefill_batch_tokens : 0;
   }
+  // A prompt longer than one batch continues from the previous chunk's host attention state (prepare checks that the
+  // chunk starts where the last one ended).
+  bool supports_prefill_continuation(const StreamingEngine &e) const override {
+    return deepseek_v41_prefill_continuation_supported(e);
+  }
 
   bool accepts(const StreamingEngine &e, const ModelGraphRequest &r) const {
     if (e.cluster_layer_hi > 0 && r.phase == ModelGraphPhase::Prefill)
       return supports_architecture(e) &&
-             r.pos_base == 0 && r.n_tokens > 1;
+             r.pos_base >= 0 && r.n_tokens > 1;
     return supports_architecture(e) &&
-           (r.phase == ModelGraphPhase::Prefill ? r.pos_base == 0
+           (r.phase == ModelGraphPhase::Prefill ? r.pos_base == 0 || (r.pos_base > 0 && r.n_tokens > 1)
                : r.n_tokens == 1 && r.pos_base >= 0);
   }
   bool prefill_prepare(StreamingEngine &e,
@@ -1552,6 +1557,7 @@ class DeepseekV41GraphModel final
                                        r.pos_base, r.token_ids);
   }
   bool decode_prepare(StreamingEngine &e, const ModelGraphRequest &r) const {
+    deepseek_v41_prefill_forget_continuation();
     if (e.cluster_layer_hi > 0)
       return deepseek_v41_decode_range_prepare(e, e.cluster_layer_lo, e.cluster_layer_hi,
                                                r.pos_base, r.token_ids);

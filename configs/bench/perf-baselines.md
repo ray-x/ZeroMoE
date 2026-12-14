@@ -1430,6 +1430,28 @@ anyway, and each chunk pays the per-pass cost (mostly expert uploads) again. Two
 at 2,406 tokens and about 8% at 4,000 (not 16%). Chunked prefill would also need the DeepSeek prefill graph to start
 at pos > 0 (it accepts only pos 0: ggml_deepseek_v41_graph.cpp prepare/run and the adapter's accepts()).
 
+Chunked, pipelined two-host prefill (2026-12-14, built on 56c755f0 + this change, binary 837298a7; `graph_prefill_chunk`
+on host A's config, default 0 = whole prompt; both CPUs `performance`; host A 3090 + 5060 Ti, host B 3090 + 2080 Ti; UD-IQ2_XXS):
+the prefill graph now continues a prompt at pos > 0 from the host attention state (earlier window rows, compressed and
+indexer keys as inputs), and the master computes chunk k + 1 while host B computes chunk k.
+
+| prompt, configs | whole prompt | chunked, pipelined |
+|---|---|---|
+| 1,338 tokens, regular, 512-token chunks | 13.5-13.8 s | 14.4 s (A 8.3 s + B 10.6 s compute; each chunk re-uploads experts) |
+| 2,406 tokens | regular: CUDA OOM; longprompt: 20.2 s (118.9 tok/s), decode 20.7 tok/s | regular, 2 x 1,208: **18.7 s (128.5 tok/s)**, decode **22.7 tok/s** |
+| 959 tokens + pipelined DSpark, 512-token chunks | prefill 10.8 s, DSpark 33.71 / 34.07 tok/s (71.2% hits) | prefill 10.9 s, DSpark 34.26 / 35.33 (77.5% hits) |
+
+Default (no chunking) is unchanged: 1,537/1,537 predictions equal to the split-20 control (long document, 1,536 forced
+tokens). With 512-token chunks 1,526/1,537 equal (first difference at decode step 22; the prompt's prediction is the
+same). Use chunks of about half the prompt for prompts over ~1,500 tokens on the regular configs; the longprompt
+configs are then not needed.
+
+Host A decode-miss placement (same day, forced tokens, host B unchanged): `deepseek_pin_device = 0` fills the 3090
+with the pinned experts, so every decode miss uploads to the 5060 Ti (19,955 of 21,972 uploads): host A 27.9 vs
+20.5 ms/token (+0.57 ms per miss). A 2:1 / 1:1 3090:5060 upload pattern could not be tested with this layout (no free
+3090 slots; the patterns fell back to the 5060 Ti and measured the same). `pin_threshold` 4 or 16 changes nothing: the
+2,844 pins are capped by the per-layer compact slot regions, not by the threshold.
+
 UD longprompt configs (`deepseek41_ud_split20_longprompt_{a,b}.toml`: expert caches 1.5 GB smaller on each 3090, 1 GB on
 host A's 5060 Ti, 1.4 GB on host B's 2080 Ti; same day, one run each): 2,406 tokens prefill 20.2 s (**118.9 tok/s**, A 9.21 s
 + B 10.46 s), then 512 free-running tokens at 20.7 tok/s. On the 1,338-token document with 1,536 forced tokens: prefill

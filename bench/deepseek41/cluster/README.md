@@ -43,6 +43,8 @@ cache; single-step prefill workspace grows with the prompt and the memory plan d
 UD-IQ2_XXS: `deepseek41_ud_split20_longprompt_{a,b}.toml` (also 1.4 GB smaller on host B's 2080 Ti). With the regular UD
 configs a 2,406-token prompt fails on host A's 3090; the longprompt pair prefills it at 118.9 tok/s and costs about 4% of
 decode speed (21.5 against 22.3 tok/s).
+Alternatively keep the regular UD configs and add `graph_prefill_chunk = <about half the prompt>` (multiple of 8) to
+host A's config: the prompt then goes in chunks pipelined across the hosts (2,406 tokens: 18.7 s, decode 22.7 tok/s).
 
 | run (10 GbE) | tok/s |
 |---|---:|
