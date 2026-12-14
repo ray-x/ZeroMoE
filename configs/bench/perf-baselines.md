@@ -1477,6 +1477,15 @@ governors `performance`; the UD split-20 configs with only `model_path` changed;
 tokens: 29.1 (first read over NFS) / 30.6 tok/s (A 14.21 + B 17.97 ms); 1,338-token document with 1,536 forced tokens
 27.3 tok/s (A 15.85 + B 20.23 ms; UD-IQ2_XXS 22.5); prefill 97-103 tok/s. Pipelined DSpark (threshold 0.55, 959-token
 prompt, 512 tokens): 40.14 / 41.76 tok/s (74.4% hits; UD-IQ2_XXS 33.87, 71.2%).
+With the committed UD configs of be2f5192 (host B hot pins on its 3090, decode releasing startup pins at 2,800 / 1,600
+slots; only `model_path` changed; 2026-12-15, governors `performance`): 1,338-token document, 1,536 forced tokens,
+**32.2 tok/s** plain (A 13.27 + B 17.28 ms; 1527/1537 predictions equal to the old-config run), prefill **107.7 tok/s**.
+Larger decode pools (3,600 / 2,000) 32.5 tok/s but prefill 103.7, so not kept. Pipelined DSpark, same 959-token prompt,
+matched back-to-back: old configs 41.64 tok/s (74.4% hits, redo 3.63 + draft/spec 17.40 + wait 1.71 ms), new configs
+**47.84** tok/s (84.5% hits, 2.05 + 15.23 + 2.31 ms; 45.64 in a first run). The two outputs differ from token 7, so part of
+the gain is the text: at the old hit rate the new configs would give about 22.2 ms/token (~45 tok/s, about +8%).
+CUDA graphs off (`GGML_CUDA_DISABLE_GRAPHS=1`, UD-IQ2_XXS, same forced run): 23.5 vs 25.9 tok/s (A 19.28 vs 17.09, B 22.67
+vs 21.00 ms), so the per-segment graph launches (~41 per token on host B, ~116 us each) stay.
 
 Host B decode profile at split 20 (`nsys` on host B, 2026-12-15, binary debd9e3585f3, 959-token prompt, 256 forced tokens,
 B 23.7 ms traced): 3090 kernels 11.1 ms/token (1.4 of it the lane-merge wait for CPU experts), expert uploads to the 3090
