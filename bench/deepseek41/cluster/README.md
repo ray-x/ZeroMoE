@@ -40,6 +40,9 @@ Plain decode: `CFG_A=deepseek41_split20_best_a_plain.toml CFG_B=deepseek41_split
 Long document: add `PROMPT=long-prompt-tokens.txt LIVE=1536`.
 Prompts of ~2,400 tokens: `deepseek41_split20_longprompt_{a,b}.toml` (1.5 GB smaller 3090 caches, 1 GB smaller 5060 Ti
 cache; single-step prefill workspace grows with the prompt and the memory plan does not count it).
+UD-IQ2_XXS: `deepseek41_ud_split20_longprompt_{a,b}.toml` (also 1.4 GB smaller on host B's 2080 Ti). With the regular UD
+configs a 2,406-token prompt fails on host A's 3090; the longprompt pair prefills it at 118.9 tok/s and costs about 4% of
+decode speed (21.5 against 22.3 tok/s).
 
 | run (10 GbE) | tok/s |
 |---|---:|

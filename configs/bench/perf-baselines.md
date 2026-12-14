@@ -1421,6 +1421,12 @@ a longprompt config, which UD does not have yet). A straight line through the tw
 + 3.6 ms/token. Chunked prefill pipelined across the hosts would then save about 1.5% at 1,338 tokens (two chunks; three
 lose) and about 16% at 4,000 tokens. Not built.
 
+UD longprompt configs (`deepseek41_ud_split20_longprompt_{a,b}.toml`: expert caches 1.5 GB smaller on each 3090, 1 GB on
+host A's 5060 Ti, 1.4 GB on host B's 2080 Ti; same day, one run each): 2,406 tokens prefill 20.2 s (**118.9 tok/s**, A 9.21 s
++ B 10.46 s), then 512 free-running tokens at 20.7 tok/s. On the 1,338-token document with 1,536 forced tokens: prefill
+97.4 tok/s, decode 21.5 tok/s (A 21.28 + B 24.61 ms) against 22.3-22.4 with the regular configs (-4%); predictions
+1524/1537 equal to the split-20 control. With 10.0 GB on the 2080 Ti host B's prefill graph failed to allocate (1.19 GB free).
+
 Bits per weight of the files compared (551.9 B parameters, Engram excluded; read from the GGUF headers):
 
 | file | size | whole | experts | non-expert |
