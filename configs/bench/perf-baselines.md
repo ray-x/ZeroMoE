@@ -1489,6 +1489,31 @@ predictions equal; DSpark 33.87 -> 34.98 tok/s (75.3% hits; free-running). Trace
 per matmul, was 79), 0.9 ms overlapping. The same on host A (pins on its 3090, 5060 Ti cooler) is slower (A 20.45 -> 20.70),
 so host A keeps layout D. Host B's uploads (5.8 ms) are now its largest serial cost.
 
+`full_moe_vram_dynamic_slots` per host (2026-12-15, binary e81c7c8f1969 = `b5099831`, governors `performance`, UD split 20 with
+host B's hot-pin config, long document with 1,536 forced tokens; one run each, host B varies ~0.9 ms between identical runs):
+
+| dynamic slots A / B | host A ms | host B ms | plain decode | prefill 1,338 tokens |
+|---|---:|---:|---:|---:|
+| 500 / 500 | 22.41 | 25.83 | 20.5 tok/s | 98.0 tok/s |
+| 800 / 800 (configs) | 20.49 | 23.17 | 22.6 | 98.9 |
+| 1,200 / 1,200 | 18.98 | 21.48 | 24.4 | 92.2 |
+| 1,600 / 1,600 | 17.89 | 20.87 | 25.5 | 86.9 |
+| 2,000 / 2,000 | 17.33 | 21.11 (dynamic slots spill onto the 2080 Ti: 23 GB uploaded there) | 25.7 | 81.5 |
+| 2,000 / 1,600 | 17.31 | 21.68 | 25.3 | 85.3 |
+| 2,800 / 1,600 | 16.92 | 20.77 | 26.2 | 79.6 |
+
+Predictions 1526-1535 of 1537 equal to the control. More evictable slots and fewer pins cut decode uploads (host B
+210 -> 155 GB) but prefill uploads more. Pipelined DSpark barely moves (host A's DSpark config, 959-token prompt, 512
+tokens): 800 slots 35.15 tok/s (75.3%), A 1,600 / B 1,600 35.66 (75.7%), A 2,000 / B 1,600 35.39 (78.3%): per token the
+master's draft + speculative pass (~20 ms) and host B's step (~21 ms) are now about equal, so both must get faster.
+
+DSpark draft precision (same day, same binary): the BF16/MXFP4 draft `dspark-DeepSeek-V4.1-Flash-1017-BF16.gguf` (8.5 GB;
+host A's 5060 Ti cache 10 -> 6.4 GB to fit it) against the Q2_K/Q4_K draft (4.9 GB). Pipelined: 75.9% vs 75.3% hits,
+30.77 vs 35.15 tok/s. Batched verify, up to 5 drafts (host B's 3090 cache 19.2 GB: at 19.6 the verify graph found 0.98 GB
+free, under the 1 GB floor): threshold 0.55 2.20 vs 2.15 tokens per pass, 25.43 vs 28.84 tok/s; threshold 0 2.73 vs 2.63,
+19.07 vs 19.92 tok/s. BF16 keeps 2-4% more tokens per pass but costs more per pass; batched verify loses to the pipeline
+with either draft on two hosts. The Q2_K draft stays.
+
 UD longprompt configs (`deepseek41_ud_split20_longprompt_{a,b}.toml`: expert caches 1.5 GB smaller on each 3090, 1 GB on
 host A's 5060 Ti, 1.4 GB on host B's 2080 Ti; same day, one run each): 2,406 tokens prefill 20.2 s (**118.9 tok/s**, A 9.21 s
 + B 10.46 s), then 512 free-running tokens at 20.7 tok/s. On the 1,338-token document with 1,536 forced tokens: prefill
