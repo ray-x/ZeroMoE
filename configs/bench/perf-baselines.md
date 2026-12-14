@@ -1424,6 +1424,11 @@ allocation failure on host A's 3090 (`cublas_handle`, ~2 GB free after the 18.6 
 a longprompt config, which UD does not have yet). A straight line through the two points: A 0.9 s + 3.85 ms/token, B 2.4 s
 + 3.6 ms/token. Chunked prefill pipelined across the hosts would then save about 1.5% at 1,338 tokens (two chunks; three
 lose) and about 16% at 4,000 tokens. Not built.
+With the longprompt configs' two points (1,338 tokens A 6.16 s, B 7.26 s; 2,406 tokens A 9.21 s, B 10.46 s) the line
+is A 2.3 s + 2.86 ms/token, B 3.3 s + 3.0 ms/token: per-token cost falls as long prompts touch nearly every expert
+anyway, and each chunk pays the per-pass cost (mostly expert uploads) again. Two pipelined chunks then save about 1%
+at 2,406 tokens and about 8% at 4,000 (not 16%). Chunked prefill would also need the DeepSeek prefill graph to start
+at pos > 0 (it accepts only pos 0: ggml_deepseek_v41_graph.cpp prepare/run and the adapter's accepts()).
 
 UD longprompt configs (`deepseek41_ud_split20_longprompt_{a,b}.toml`: expert caches 1.5 GB smaller on each 3090, 1 GB on
 host A's 5060 Ti, 1.4 GB on host B's 2080 Ti; same day, one run each): 2,406 tokens prefill 20.2 s (**118.9 tok/s**, A 9.21 s
