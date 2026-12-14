@@ -1460,6 +1460,24 @@ of a layer to the 5060 Ti 20.80 (183 / 24 GB); every second 20.60 (173 / 35 GB).
 Host A averages 0.65 misses per layer, so few layers have a second miss to move, and the extra expert pool on the
 5060 Ti costs about what the second copy path saves. No gain; misses stay on the 3090.
 
+Split 24 with host A's DDR raised (2026-12-15, binary debd9e3585f3 = `f9d31627`, governors `performance`; host A
+`host_ram_gb` 108, `ram_pinned_budget_gb` 92, 3090 `moe_cache_gb` 17.4 because layers 20-23's dense weights left 0.79 GB,
+under the 1 GB prefill floor, at 18.6): all 84.7 GB of layers 0-23 stay in DDR, yet host A 28.74 + B 17.57 ms = 21.4 tok/s
+(split 20: 20.50 + 23.49 = 22.5), 1527/1537 predictions equal, host A uploads 314 GB vs 198 GB. Each layer moved costs
+host A 2.06 ms and saves host B 1.48 ms (host B's CPU lane handles its misses more cheaply), so the 29% larger expert
+bytes of layers 20-39 (88.5 vs 68.4 GB) are still best left on host B. DSpark 26.68 tok/s (74.2%) vs 33.87 at split 20.
+Splits 21-23 are not possible: layers 21-23 reuse layer 20's indexer selection (index sources 20, 24, 28, 32, 36). Sending
+that selection (512 ints per token) would allow them; by the per-layer costs above it would gain at most ~4% DSpark at
+split 21 and nothing plain, so it is not built.
+
+UD-IQ1_M on the same pair (a different quant, recorded separately; `DeepSeek-V4.1-Flash-1017-UD-IQ1_M-0000{1..4}-of-00005.gguf`,
+57.3 GB experts in layers 0-19 and 74.9 GB in 20-39; host A reads it from host B over NFS 4.2; 2026-12-15, binary debd9e3585f3,
+governors `performance`; the UD split-20 configs with only `model_path` changed; DSpark `dspark_target` = shard 2, which holds
+`output`/`token_embd`): host A's caches hold 4,468 expert slots (UD-IQ2_XXS 3,644). Plain decode, 959-token prompt, 512
+tokens: 29.1 (first read over NFS) / 30.6 tok/s (A 14.21 + B 17.97 ms); 1,338-token document with 1,536 forced tokens
+27.3 tok/s (A 15.85 + B 20.23 ms; UD-IQ2_XXS 22.5); prefill 97-103 tok/s. Pipelined DSpark (threshold 0.55, 959-token
+prompt, 512 tokens): 40.14 / 41.76 tok/s (74.4% hits; UD-IQ2_XXS 33.87, 71.2%).
+
 UD longprompt configs (`deepseek41_ud_split20_longprompt_{a,b}.toml`: expert caches 1.5 GB smaller on each 3090, 1 GB on
 host A's 5060 Ti, 1.4 GB on host B's 2080 Ti; same day, one run each): 2,406 tokens prefill 20.2 s (**118.9 tok/s**, A 9.21 s
 + B 10.46 s), then 512 free-running tokens at 20.7 tok/s. On the 1,338-token document with 1,536 forced tokens: prefill
