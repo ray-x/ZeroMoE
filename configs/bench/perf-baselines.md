@@ -1486,6 +1486,14 @@ matched back-to-back: old configs 41.64 tok/s (74.4% hits, redo 3.63 + draft/spe
 the gain is the text: at the old hit rate the new configs would give about 22.2 ms/token (~45 tok/s, about +8%).
 CUDA graphs off (`GGML_CUDA_DISABLE_GRAPHS=1`, UD-IQ2_XXS, same forced run): 23.5 vs 25.9 tok/s (A 19.28 vs 17.09, B 22.67
 vs 21.00 ms), so the per-segment graph launches (~41 per token on host B, ~116 us each) stay.
+Per-layer hand-off (UD-IQ2_XXS, same forced run, `[DSV41-DECODE-ROUTE-NODE]`, binary da66ad57613e): the routing node's
+own CPU time is 0.37 ms/token on host A and 0.49 on host B over 20 layers (~20-25 us per layer; nearly all of it the miss
+uploads' issue), so the idle gaps at layer boundaries are the scheduler's hand-off (sync, route D2H, payload H2D + sync,
+graph launch). From host B's trace, kernels 11.1 + uploads 5.75 ms of a 20.3 ms step leave at most ~1.8 ms for all gaps.
+Rejected: the prefill mapped payload (copy kernel from pinned memory) used in decode too, 26.4 -> 24.3 tok/s (A 17.03 ->
+19.12, B 20.31 -> 21.59 ms; 1537/1537 predictions equal; reverted, diff kept out of tree). Two guesses per DSpark step
+(top-2 in the pipe) not built: it saves at most ~2 of the ~4.5 ms/token redo cost, but host A's guess pass would route
+two tokens (~1.6x the experts) against ~1 ms of slack to host B, an estimated net -3 to -4 ms/token.
 
 Host B decode profile at split 20 (`nsys` on host B, 2026-12-15, binary debd9e3585f3, 959-token prompt, 256 forced tokens,
 B 23.7 ms traced): 3090 kernels 11.1 ms/token (1.4 of it the lane-merge wait for CPU experts), expert uploads to the 3090

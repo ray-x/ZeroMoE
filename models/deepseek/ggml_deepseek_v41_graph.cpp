@@ -166,6 +166,8 @@ namespace {
 struct V41DecodeLaneStats {
   uint64_t layers = 0, misses = 0, cpu_experts = 0, cpu_jobs = 0;
   double worker_ms = 0.0, merge_wait_ms = 0.0;
+  // CPU time of the routing node (v41_cache_routes_node): routing/slot lookup, miss uploads, payload write.
+  double node_route_ms = 0.0, node_upload_ms = 0.0, node_payload_ms = 0.0;
   // Jobs that first read SSD-only experts: how many, their experts, the time spent reading, their whole job time
   // (worker_ms includes the reads), and the DDR misses of those layers, which all go to the GPU.
   uint64_t read_jobs = 0, read_experts = 0, read_layer_ddr_misses = 0;
@@ -2247,8 +2249,12 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
     return std::chrono::duration<double, std::milli>(b - a).count();
   };
   if (g.decode_mode) {
-    ++g_v41_decode_lane_stats.layers;
-    g_v41_decode_lane_stats.misses += (uint64_t)misses;
+    auto &st = g_v41_decode_lane_stats;
+    ++st.layers;
+    st.misses += (uint64_t)misses;
+    st.node_route_ms += ms(start, routed);
+    st.node_upload_ms += ms(routed, uploaded);
+    st.node_payload_ms += ms(uploaded, done);
   }
   Logger::instance().log(g.decode_mode ? LogLevel::DEBUG : LogLevel::INFO,
            "[DSV41-CACHE-MOE] layer=%d tokens=%d held=%zu misses=%d "
@@ -3388,6 +3394,9 @@ void v41_decode_lane_stats_log_and_reset(uint64_t tokens) {
              (unsigned long long)s.read_jobs, (unsigned long long)s.read_experts, s.read_ms, s.read_job_ms,
              (unsigned long long)s.read_layer_ddr_misses, s.read_jobs / n, s.read_experts / n, s.read_ms / n,
              (s.worker_ms - s.read_ms) / n);
+    LOG_INFO("[DSV41-DECODE-ROUTE-NODE] per token: route %.3f + upload %.3f + payload %.3f = %.3f ms over %.1f layers\n",
+             s.node_route_ms / n, s.node_upload_ms / n, s.node_payload_ms / n,
+             (s.node_route_ms + s.node_upload_ms + s.node_payload_ms) / n, s.layers / n);
   }
   s = V41DecodeLaneStats{};
 }

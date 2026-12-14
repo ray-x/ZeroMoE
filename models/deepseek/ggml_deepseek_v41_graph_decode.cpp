@@ -2599,7 +2599,14 @@ void deepseek_v41_full_graph_decode_shutdown() {
              decode->prefetch_vram_bytes / 1.0e9,
              static_cast<unsigned long long>(decode->prefetch_vram_ready),
              static_cast<unsigned long long>(decode->prefetch_vram_failures));
-  v41_decode_lane_stats_log_and_reset(decode ? decode->runs : 0);
+  {
+    // Layer-range (cluster) nodes run range graphs only; count their tokens when there is no full decode graph.
+    uint64_t lane_tokens = decode ? decode->runs : 0;
+    if (!lane_tokens)
+      for (const auto &range : range_graphs)
+        if (range) lane_tokens = std::max<uint64_t>(lane_tokens, range->runs);
+    v41_decode_lane_stats_log_and_reset(lane_tokens);
+  }
   if (decode && decode->runs > 0)
     LOG_INFO("[GGML-DSV41-DECODE] summary runs=%llu first=%.3f ms "
              "warm_mean=%.3f ms (%llu runs); graph-owned MoE bytes=0\n",
