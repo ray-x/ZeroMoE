@@ -2844,6 +2844,8 @@ void test_dsv41_decode_miss_strategy() {
     assert(!decode_miss_uses_cpu(DecodeMissStrategy::H2D, i));
     assert(decode_miss_uses_cpu(DecodeMissStrategy::Cpu, i));
     assert(decode_miss_uses_cpu(DecodeMissStrategy::Split, i) == ((i & 1U) == 0));
+    assert(decode_miss_uses_cpu(DecodeMissStrategy::Split, i, 1) == ((i & 1U) == 1));
+    assert(decode_miss_uses_cpu(DecodeMissStrategy::Split, i, 2) == (i >= 2 && (i & 1U) == 0));
   }
   assert(requires_vram_route_validation(true, false));
   assert(!requires_vram_route_validation(true, true));
