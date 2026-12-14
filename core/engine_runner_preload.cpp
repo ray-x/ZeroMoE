@@ -218,11 +218,18 @@ std::vector<StreamingEngine::UsageEntry> EngineRunner::sanitize_usage_entries(
 
 std::expected<void, std::string> EngineRunner::preload_experts() {
   std::unordered_map<int, int> compact_layer_capacity;
+  std::unordered_map<int, std::map<int, int>> compact_region_slots;  // layer -> CUDA device -> region slots
   if (gpu.topology.expert_compact_layout) {
     for (const auto &slot : gpu.topology.expert_vram_cache)
-      if (slot.pool_layer >= 0)
+      if (slot.pool_layer >= 0) {
         ++compact_layer_capacity[slot.pool_layer];
+        ++compact_region_slots[slot.pool_layer][slot.gpu_id];
+      }
   }
+  // deepseek_pin_device == deepseek_miss_upload_device: the hottest pins go to that GPU, but each layer's evictable
+  // slots stay there too (decode misses upload into them); the other GPU takes the cooler pins and fills up.
+  const bool pin_hot_keep_misses = gpu.topology.expert_compact_layout && config.deepseek_pin_device >= 0 &&
+                                   config.deepseek_pin_device == config.deepseek_miss_upload_device;
   if (dsv41_layer_local_staging) {
     const int active_layers = std::count_if(
         expert_layer_slab_bytes.begin(), expert_layer_slab_bytes.end(),
@@ -1826,6 +1833,21 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
             (cpu_affinity || option_b_active || global_topn || prefix_vram)
                 ? layer_max
                 : topk;
+        // pin_hot_keep_misses: the hottest (layer_max - other GPUs' region slots) pins of this layer go to the pin
+        // device, the rest fill the other GPU, so the pin device keeps every evictable slot of the layer.
+        int hot_quota = -1, other_device = -1, hot_placed = 0;
+        if (pin_hot_keep_misses) {
+          auto reg = compact_region_slots.find(layer);
+          if (reg != compact_region_slots.end()) {
+            int other_slots = 0, other_max = 0;
+            for (auto [dev, slots] : reg->second)
+              if (dev != config.deepseek_pin_device) {
+                other_slots += slots;
+                if (slots > other_max) other_max = slots, other_device = dev;
+              }
+            hot_quota = std::max(0, layer_max - other_slots);
+          }
+        }
         for (int i = 0; i < n && i < layer_max;) {
           int chunk_end =
               std::min(n, std::min(layer_max, i + PRELOAD_URING_CHUNK));
@@ -1873,13 +1895,17 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
               }
               // deepseek_pin_device: pins fill that GPU's slots first (so its card can hold pins only), then any GPU.
               const bool pin_first = config.deepseek_pin_device >= 0 && target_gpu < 0;
+              int pin_target = pin_first ? config.deepseek_pin_device : target_gpu;
+              if (pin_first && hot_quota >= 0 && hot_placed >= hot_quota && other_device >= 0)
+                pin_target = other_device;
               ExpertLocation* loc = gpu.topology.upload_expert(
                   v[i + j].layer, v[i + j].expert, s.slab_buffer,
-                  s.slab_capacity, pin_first ? config.deepseek_pin_device : target_gpu, true);
+                  s.slab_capacity, pin_target, true);
               if (!loc && pin_first)
                 loc = gpu.topology.upload_expert(v[i + j].layer, v[i + j].expert,
                                                  s.slab_buffer, s.slab_capacity, -1, true);
               if (loc && gpu.topology.pin_expert(v[i + j].layer, v[i + j].expert)) {
+                if (loc->gpu_id == config.deepseek_pin_device) ++hot_placed;
                 gpu.topology.mark_startup_preloaded(v[i + j].layer, v[i + j].expert);
                 ++pinned;
                 ++total_pinned;  // Three-tier: track global pinned count

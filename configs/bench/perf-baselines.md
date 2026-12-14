@@ -1478,6 +1478,17 @@ tokens: 29.1 (first read over NFS) / 30.6 tok/s (A 14.21 + B 17.97 ms); 1,338-to
 27.3 tok/s (A 15.85 + B 20.23 ms; UD-IQ2_XXS 22.5); prefill 97-103 tok/s. Pipelined DSpark (threshold 0.55, 959-token
 prompt, 512 tokens): 40.14 / 41.76 tok/s (74.4% hits; UD-IQ2_XXS 33.87, 71.2%).
 
+Host B decode profile at split 20 (`nsys` on host B, 2026-12-15, binary debd9e3585f3, 959-token prompt, 256 forced tokens,
+B 23.7 ms traced): 3090 kernels 11.1 ms/token (1.4 of it the lane-merge wait for CPU experts), expert uploads to the 3090
+5.75 ms (70 MB, ~4.4 misses, almost no overlap), 2080 Ti kernels 5.1 ms of which only 2.1 overlap the 3090, GPUs idle ~4.2 ms.
+Per layer the 2080 Ti's three expert matmuls took ~240 us against ~120 us for the 3090's share, because layout D pinned each
+layer's hottest experts on the 2080 Ti first. `deepseek_pin_device` = `deepseek_miss_upload_device` = 0 now puts the hottest
+pins of each layer on the 3090 while keeping that layer's evictable slots there, and the cooler pins fill the 2080 Ti
+(binary d587be045997, forced tokens on the long document): host B 23.61 -> 22.93 ms, 22.4 -> 22.8 tok/s, 1535/1537
+predictions equal; DSpark 33.87 -> 34.98 tok/s (75.3% hits; free-running). Traced again: 2080 Ti kernels 2.52 ms (35 us
+per matmul, was 79), 0.9 ms overlapping. The same on host A (pins on its 3090, 5060 Ti cooler) is slower (A 20.45 -> 20.70),
+so host A keeps layout D. Host B's uploads (5.8 ms) are now its largest serial cost.
+
 UD longprompt configs (`deepseek41_ud_split20_longprompt_{a,b}.toml`: expert caches 1.5 GB smaller on each 3090, 1 GB on
 host A's 5060 Ti, 1.4 GB on host B's 2080 Ti; same day, one run each): 2,406 tokens prefill 20.2 s (**118.9 tok/s**, A 9.21 s
 + B 10.46 s), then 512 free-running tokens at 20.7 tok/s. On the 1,338-token document with 1,536 forced tokens: prefill

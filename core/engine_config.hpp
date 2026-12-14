@@ -2258,7 +2258,9 @@ std::string log_prompts_dir;
 std::string deepseek_trace_dir;
 bool free_dense_host_copies = true;  // keep one copy of each dense weight: free the host copy once a GPU holds it (except tensors host paths read); see core/dense_host_copies.hpp
 int deepseek_miss_upload_device = -1;  // DeepSeek decode: preferred CUDA device for expert uploads on a VRAM miss (-1: round robin over the GPUs)
-int deepseek_pin_device = -1;  // DeepSeek startup pins fill this CUDA device's slots first (-1: no preference)
+int deepseek_pin_device = -1;  // DeepSeek startup pins fill this CUDA device's slots first (-1: no preference); when it equals
+                               // deepseek_miss_upload_device, each layer's hottest pins go there but its evictable slots stay
+                               // there too, and the cooler pins fill the other GPU
 int deepseek_prefill_expert_rounds = 7;  // DeepSeek prefill: extra GPU rounds per layer for experts without a VRAM slot (0: CPU lane)
 int deepseek_cpu_lane_threads = 0;  // decode CPU lane threads; 0 = physical cores - 1
 std::string inkling_draft_checkpoint;  // Inkling-2-Small DSpark draft (safetensors): exact draft-follow; empty: off

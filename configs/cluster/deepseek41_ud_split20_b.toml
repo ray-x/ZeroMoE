@@ -2,8 +2,10 @@
 # DeepSeek V4.1 two-host verify profile, host B (RTX 3090 only; the 2080 Ti is left free for a draft), layers [20,40).
 # Layout D (single-host UD 2026-12-02): decode misses upload to the 3090, startup pins fill the second card first.
 # UD two hosts 2026-12-14 (long document, 1,536 forced tokens): plain decode 17.5 -> 20.4 tok/s with this layout.
+# 2026-12-15: pin device = miss device puts each layer's hottest pins on the 3090 (its evictable slots stay there) and the
+# cooler pins on the 2080 Ti, whose expert matmuls the 3090 otherwise waits for: host B 23.61 -> 22.93 ms/token.
 deepseek_miss_upload_device = 0
-deepseek_pin_device = 1
+deepseek_pin_device = 0
 deepseek_prefill_read_ahead = 4
 model_path = "/home/ray/models/DeepSeek-V4.1-Flash-1017-UD/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf"
 engram_model_path = "/home/ray/models/DeepSeek-V4.1-Flash-1017-UD/DeepSeek-V4.1-Flash-1017-engram-IQ4_NL.gguf"
