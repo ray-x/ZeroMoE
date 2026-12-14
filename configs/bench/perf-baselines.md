@@ -1388,8 +1388,10 @@ tokens; A 23.8 ms/token traced, 20.5 untraced):
 | GPUs idle, not counting the wait for host B: many gaps of 5-60 us | 2.9 |
 
 The 3090 <-> 5060 Ti handoffs already use async copies and events (about 1 ms of idle gaps, 0.05 ms in stream syncs), so
-replacing host syncs there is not worth doing. What is left is hiding uploads behind the resident experts of the same
-layer (estimated 1.5-2 ms/token, not built or measured).
+replacing host syncs there is not worth doing. Overlapping uploads with the same layer's resident experts is not worth
+building either: there are 8.5 upload bursts per token of about 1 ms each, but the block waiting behind one holds only about
+63 us of routed-expert and 43 us of shared-expert matmuls on the 3090 (grouped by launch dimensions), so at most about
+0.9 ms/token on host A could be hidden. The next layer's attention needs this layer's output, so it cannot move ahead.
 
 Bits per weight of the files compared (551.9 B parameters, Engram excluded; read from the GGUF headers):
 
