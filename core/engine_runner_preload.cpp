@@ -248,6 +248,17 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
     }
     LOG_INFO("[DSV41-CACHE-GRAPH] reserving at least %d evictable slots "
              "per routed layer\n", reserve);
+    const int decode_requested = config.full_moe_vram_decode_dynamic_slots;
+    if (decode_requested > requested) {
+      const int decode_reserve = decode_requested / active_layers + (decode_requested % active_layers != 0);
+      gpu.topology.prefill_reserve_per_layer = reserve;
+      gpu.topology.decode_release_per_layer = std::max(0, decode_reserve - reserve);
+      gpu.topology.decode_release_gpu = config.deepseek_miss_upload_device;
+      gpu.topology.startup_pin_order.assign(expert_layer_slab_bytes.size(), {});
+      LOG_INFO("[DSV41-CACHE-GRAPH] decode releases %d startup pins per layer, the coldest on GPU %d first (%d -> %d "
+               "evictable slots per layer while decoding; prefill re-pins those still resident)\n",
+               gpu.topology.decode_release_per_layer, config.deepseek_miss_upload_device, reserve, decode_reserve);
+    }
   }
   int strict_pin_failures = 0;
   int tier1_pin_fail = 0, tier2_pin_fail = 0;
@@ -1909,6 +1920,8 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
                 gpu.topology.mark_startup_preloaded(v[i + j].layer, v[i + j].expert);
                 ++pinned;
                 ++total_pinned;  // Three-tier: track global pinned count
+                if ((size_t)v[i + j].layer < gpu.topology.startup_pin_order.size())
+                  gpu.topology.startup_pin_order[(size_t)v[i + j].layer].push_back(v[i + j].expert);
               } else if (!loc) {
                 ++tier1_upload_fail;
               } else {

@@ -1514,6 +1514,15 @@ free, under the 1 GB floor): threshold 0.55 2.20 vs 2.15 tokens per pass, 25.43 
 19.07 vs 19.92 tok/s. BF16 keeps 2-4% more tokens per pass but costs more per pass; batched verify loses to the pipeline
 with either draft on two hosts. The Q2_K draft stays.
 
+Decode-phase pin release (`full_moe_vram_decode_dynamic_slots`, 2026-12-15, binary 1f1a7c5162b3): prefill keeps the
+800-slot pin layout; the first decode step unpins each layer's coldest startup pins, those on the decode-miss GPU first,
+until the decode count is reached (nothing is copied; the experts stay resident until evicted), and the next prefill
+re-pins the released experts still resident. A 800 -> 2,800, B 800 -> 1,600, long document with 1,536 forced tokens:
+prefill 98.9 tok/s, host A 17.01 + B 20.44 ms = **26.3 tok/s** (static 800/800: 98.9 and 22.6; static 2,800/1,600: 79.6
+and 26.2), 1529/1537 predictions equal. Releasing the coldest pins regardless of GPU freed host B's 2080 Ti slots (52 GB
+of misses uploaded there; B 22.24 ms). DSpark (A 800 -> 2,000, B 800 -> 1,600) 35.12 / 34.20 tok/s (75.1% / 69.9%
+hits), unchanged. The re-pin on a second prefill in one session is not yet measured.
+
 UD longprompt configs (`deepseek41_ud_split20_longprompt_{a,b}.toml`: expert caches 1.5 GB smaller on each 3090, 1 GB on
 host A's 5060 Ti, 1.4 GB on host B's 2080 Ti; same day, one run each): 2,406 tokens prefill 20.2 s (**118.9 tok/s**, A 9.21 s
 + B 10.46 s), then 512 free-running tokens at 20.7 tok/s. On the 1,338-token document with 1,536 forced tokens: prefill

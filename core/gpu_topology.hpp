@@ -2411,6 +2411,80 @@ public:
     uint64_t repin_swaps_total = 0;
     uint64_t repin_cross_gpu_total = 0;
 
+    // Decode-phase pin release (full_moe_vram_decode_dynamic_slots): startup pins per layer, hottest first, and how
+    // many to release while decoding. Prefill keeps prefill_reserve_per_layer evictable slots per layer region.
+    std::vector<std::vector<int>> startup_pin_order;
+    std::vector<std::vector<int>> decode_released;  // per layer: experts released at the last switch to decode
+    int decode_release_per_layer = 0;
+    int prefill_reserve_per_layer = 0;
+    int decode_release_gpu = -1;  // release this GPU's pins first (the decode-miss upload device)
+    bool decode_pins_released = false;
+    size_t decode_pin_switches = 0;
+
+    // decode = true: unpin decode_release_per_layer startup pins per layer, the coldest on decode_release_gpu first,
+    // then the coldest elsewhere (their slots become evictable; the experts stay resident until evicted).
+    // decode = false: re-pin the released experts still resident, keeping at least prefill_reserve_per_layer
+    // evictable slots in the layer's region. Returns the number of slots changed.
+    int set_decode_pin_release(bool decode) {
+        GPU_TOPO_TIMED_LOCK(lock);
+        if (decode_release_per_layer <= 0 || decode == decode_pins_released) return 0;
+        decode_pins_released = decode;
+        ++decode_pin_switches;
+        std::unordered_map<uint64_t, size_t> where;
+        std::vector<int> evictable(startup_pin_order.size(), 0);
+        for (size_t i = 0; i < expert_vram_cache.size(); ++i) {
+            const auto &x = expert_vram_cache[i];
+            if (x.layer_idx >= 0 && x.expert_id >= 0 && x.device_ptr)
+                where[((uint64_t)x.layer_idx << 32) | (uint32_t)x.expert_id] = i;
+            if (!x.pinned && x.pool_layer >= 0 && (size_t)x.pool_layer < evictable.size()) ++evictable[x.pool_layer];
+        }
+        auto slot_of = [&](size_t layer, int expert) -> ExpertLocation * {
+            auto it = where.find(((uint64_t)layer << 32) | (uint32_t)expert);
+            return it == where.end() ? nullptr : &expert_vram_cache[it->second];
+        };
+        auto drop_unpinned_index = [&](size_t idx) {
+            for (size_t i = 0; i < unpinned_slot_indices.size(); ++i)
+                if (unpinned_slot_indices[i] == idx) {
+                    unpinned_slot_indices[i] = unpinned_slot_indices.back();
+                    unpinned_slot_indices.pop_back();
+                    return;
+                }
+        };
+        decode_released.resize(startup_pin_order.size());
+        int changed = 0;
+        for (size_t layer = 0; layer < startup_pin_order.size(); ++layer) {
+            auto &released = decode_released[layer];
+            if (decode) {
+                released.clear();
+                const auto &order = startup_pin_order[layer];
+                for (int pass = 0; pass < 2 && (int)released.size() < decode_release_per_layer; ++pass)
+                    for (size_t k = order.size(); k-- > 0 && (int)released.size() < decode_release_per_layer;) {
+                        ExpertLocation *x = slot_of(layer, order[k]);
+                        if (!x || !x->pinned || ((x->gpu_id == decode_release_gpu) != (pass == 0))) continue;
+                        x->pinned = false;
+                        unpinned_slot_indices.push_back((size_t)(x - expert_vram_cache.data()));
+                        perf().n_pinned_resident.fetch_sub(1, std::memory_order_relaxed);
+                        released.push_back(order[k]);
+                        ++changed;
+                    }
+            } else {
+                int budget = evictable[layer] - prefill_reserve_per_layer;
+                for (int expert : released) {
+                    if (budget <= 0) break;
+                    ExpertLocation *x = slot_of(layer, expert);
+                    if (!x || x->pinned) continue;
+                    x->pinned = true;
+                    drop_unpinned_index((size_t)(x - expert_vram_cache.data()));
+                    perf().n_pinned_resident.fetch_add(1, std::memory_order_relaxed);
+                    ++changed;
+                    --budget;
+                }
+                released.clear();
+            }
+        }
+        return changed;
+    }
+
     bool pin_expert(int layer, int expert_id) {
         GPU_TOPO_TIMED_LOCK(lock);
         for (auto& loc : expert_vram_cache) {

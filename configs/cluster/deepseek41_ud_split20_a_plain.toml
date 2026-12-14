@@ -50,6 +50,9 @@ ram_cache_total_experts = 0
 ram_preload_all_experts = true
 require_full_moe_residency = true
 full_moe_vram_dynamic_slots = 800
+# 2026-12-15: decode releases startup pins (on the miss device first) up to this many evictable slots; prefill keeps
+# the 800-slot layout (prefill 98.9 tok/s either way). host A 20.49 -> 17.01 ms/token.
+full_moe_vram_decode_dynamic_slots = 2800
 full_moe_host_headroom_gb = 8.0
 ram_pinned_budget_gb = 80.0
 freeze_usage_stats = true

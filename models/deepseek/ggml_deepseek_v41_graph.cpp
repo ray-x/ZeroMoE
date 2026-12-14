@@ -1199,6 +1199,12 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   } ram_pins(*ram, (size_t)c.n_experts);
   RamPinGuard cpu_spill_pins(*ram, (size_t)c.n_experts);
   ram->keep_copied_experts.store(g.decode_mode, std::memory_order_relaxed);
+  if (topo->decode_release_per_layer > 0 && topo->decode_pins_released != g.decode_mode) {
+    const int changed = topo->set_decode_pin_release(g.decode_mode);
+    if (topo->decode_pin_switches <= 4)
+      LOG_INFO("[DSV41-CACHE-GRAPH] %s: %d startup pins %s\n", g.decode_mode ? "decode" : "prefill", changed,
+               g.decode_mode ? "released for reuse" : "re-pinned");
+  }
   const bool async_upload = !site.cpu_cold_prefill &&
       zeromoe::graphsettings::active_settings().tun.cache_moe_async_upload.value != 0;
   const bool prefer_bounce_upload = async_upload &&

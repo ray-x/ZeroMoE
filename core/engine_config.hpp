@@ -1367,6 +1367,10 @@ struct EngineConfig {
   // DDR so a graph upload cannot evict the only resident copy.
   int full_moe_vram_dynamic_slots = 0;
   bool full_moe_vram_dynamic_slots_explicit = false;
+  // DeepSeek compact cache: evictable slots wanted during decode (0: same as full_moe_vram_dynamic_slots). Above the
+  // prefill count, the first decode step unpins each layer's coldest startup pins; the next prefill re-pins those
+  // still resident. Prefill keeps its pins (fewer uploads), decode gets more reusable slots (fewer misses).
+  int full_moe_vram_decode_dynamic_slots = 0;
   // Preserve host budget for prompt activations and request scratch after
   // the full DDR expert complement has been placed.
   double full_moe_host_headroom_gb = 0.0;
@@ -2976,6 +2980,8 @@ inline bool EngineConfig::load(const std::string &path) {
   full_moe_vram_dynamic_slots =
       (int)doc.root.get_int("full_moe_vram_dynamic_slots", full_moe_vram_dynamic_slots);
   full_moe_vram_dynamic_slots_explicit = doc.root.has("full_moe_vram_dynamic_slots");
+  full_moe_vram_decode_dynamic_slots = std::max(
+      0, (int)doc.root.get_int("full_moe_vram_decode_dynamic_slots", full_moe_vram_decode_dynamic_slots));
   full_moe_host_headroom_gb =
       doc.root.get_double("full_moe_host_headroom_gb", full_moe_host_headroom_gb);
   full_moe_host_headroom_gb_explicit = doc.root.has("full_moe_host_headroom_gb");
