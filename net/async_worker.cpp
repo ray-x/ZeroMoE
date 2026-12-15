@@ -328,7 +328,15 @@ void AsyncWorkerSession::engine_loop() {
           } else {
             flushed = false;
             if (trace_engine_) trace_engine_->record(Phase::WorkerEngineBegin, c.seq, c.session);
-            oc = handler_.step_in_place(static_cast<MsgType>(c.msg_type), view, cancel_, result_scratch_, err);
+            try {
+              oc = handler_.step_in_place(static_cast<MsgType>(c.msg_type), view, cancel_, result_scratch_, err);
+            } catch (const std::exception &ex) {
+              oc = StepOutcome::Failed;
+              err = std::string("worker step threw: ") + ex.what();
+            } catch (...) {
+              oc = StepOutcome::Failed;
+              err = "worker step threw an unknown exception";
+            }
           }
         } else {
           err = "undecodable step";

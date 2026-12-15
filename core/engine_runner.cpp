@@ -7,6 +7,7 @@
 #include "dsv41_trace.hpp"
 #include <algorithm>
 #include <cstdlib>
+#include <exception>
 #include <thread>
 #ifdef _OPENMP
 #include <omp.h>
@@ -213,11 +214,19 @@ std::expected<void, std::string> EngineRunner::run() {
   if (auto result = start_workers(); !result)
     return result;
   const bool range_driver = !config.cluster_boundary_out.empty() || !config.cluster_boundary_in.empty();
-  auto serve_result = !config.cluster_serve.empty()     ? run_net_worker()
-                      : !config.cluster_connect.empty() ? run_net_master()
-                      : range_driver                    ? run_range_driver()
-                      : config.serve_api                ? run_api()
-                                                        : run_repl();
+  std::expected<void, std::string> serve_result =
+      std::unexpected(std::string("request did not run"));
+  try {
+    serve_result = !config.cluster_serve.empty()     ? run_net_worker()
+                   : !config.cluster_connect.empty() ? run_net_master()
+                   : range_driver                    ? run_range_driver()
+                   : config.serve_api                ? run_api()
+                                                     : run_repl();
+  } catch (const std::exception &ex) {
+    serve_result = std::unexpected(std::string("request failed: ") + ex.what());
+  } catch (...) {
+    serve_result = std::unexpected(std::string("request failed: unknown exception"));
+  }
   if (!serve_result)
     request_failure = serve_result.error();
   if (auto result = shutdown_and_report(); !result)
