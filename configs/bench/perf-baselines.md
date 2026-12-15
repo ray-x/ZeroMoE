@@ -1495,6 +1495,29 @@ Rejected: the prefill mapped payload (copy kernel from pinned memory) used in de
 (top-2 in the pipe) not built: it saves at most ~2 of the ~4.5 ms/token redo cost, but host A's guess pass would route
 two tokens (~1.6x the experts) against ~1 ms of slack to host B, an estimated net -3 to -4 ms/token.
 
+GSQ-RCO-IQ2_XXS retest with the UD changes (2026-12-15, binary dfb6553778aa = 7b2cc927, host A RTX 3090 + 5060 Ti, host B
+RTX 3090 + 2080 Ti, both `performance`; long document, 1,536 forced tokens; DSpark 512 tokens, 959-token prompt).
+Old = the committed `deepseek41_split20_best_*` configs (shared pool 800 + re-pin). New = per-layer slots, hot pins,
+decode release 2,800 / 1,600 (DSpark 2,000), which also needs the prefill CPU lane, 7 expert rounds and UD's dense/cache
+budgets (scratch configs, not committed):
+
+| | plain tok/s (A + B ms) | prefill tok/s | DSpark tok/s (hits) |
+|---|---|---|---|
+| old | 31.4 (13.99 + 17.41) | 166.6 | 37.0 (74.2%) |
+| new | 32.0 (13.80 + 16.98), 1525/1537 predictions equal | **110.4** | 41.6 (78.9%) |
+
+Not adopted: decode is level and prefill loses a third. The DSpark pair is not conclusive (hit rates differ; the old
+configs gave 37.3 and 41.6 in two identical runs on 2026-12-14). With host B on `powersave` the old configs read 28.4
+plain and 124 prefill, so check both governors. Per-layer slots without the rounds (they need
+`graph_cache_moe_cpu_cold = true`; `deepseek_prefill_expert_rounds` is otherwise ignored) fail in prefill with "evict_lru
+found NO victim", and the engine then runs into the 100 GB memory cap instead of failing the request (open).
+
+UD-IQ2_XXS, decode releasing every startup pin (`full_moe_vram_decode_dynamic_slots = 100000`) against 2,800 / 1,600,
+same binary, back to back: 26.3 (17.04 + 20.50 ms) vs 25.6 (17.77 + 20.88 ms), prefill 98.6 vs 94.9, 1532/1537 equal.
+The partial setting read 25.9-26.6 in earlier runs today, so this is no measurable difference.
+`expert_repin` does nothing with per-layer slots (it only promotes experts out of shared-pool slots), yet it still keeps
+every expert in DDR.
+
 Host B decode profile at split 20 (`nsys` on host B, 2026-12-15, binary debd9e3585f3, 959-token prompt, 256 forced tokens,
 B 23.7 ms traced): 3090 kernels 11.1 ms/token (1.4 of it the lane-merge wait for CPU experts), expert uploads to the 3090
 5.75 ms (70 MB, ~4.4 misses, almost no overlap), 2080 Ti kernels 5.1 ms of which only 2.1 overlap the 3090, GPUs idle ~4.2 ms.
