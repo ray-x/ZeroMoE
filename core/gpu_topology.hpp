@@ -518,6 +518,9 @@ public:
     // has one pool shared by every layer; mixed-quant models have a few.
     bool expert_size_class_layout = false;
     int expert_size_class_min_layers = 2;
+    int decode_evict_policy_ = 0;  // 0 current, 1 bounded freq, 2 lru
+    uint64_t decode_evict_freq_cap_ = 8;
+    uint64_t decode_evict_freq_bonus_ = 64;
     std::vector<int> expert_layer_pool;
     std::vector<size_t> expert_pool_strides;
     int expert_dynamic_min_slots_per_pool = 0;
@@ -1744,6 +1747,17 @@ public:
         expert_size_class_min_layers = config
             ? std::max(1, config->deepseek_size_class_merge_min_layers)
             : kCompactSizeClassMinLayers;
+        decode_evict_policy_ = 0;
+        decode_evict_freq_cap_ = 8;
+        decode_evict_freq_bonus_ = 64;
+        if (config) {
+            if (config->deepseek_decode_evict_policy == "bounded")
+                decode_evict_policy_ = 1;
+            else if (config->deepseek_decode_evict_policy == "lru")
+                decode_evict_policy_ = 2;
+            decode_evict_freq_cap_ = (uint64_t)std::max(0, config->deepseek_decode_evict_freq_cap);
+            decode_evict_freq_bonus_ = (uint64_t)std::max(0, config->deepseek_decode_evict_freq_bonus);
+        }
         expert_dynamic_min_slots_per_pool = expert_size_class_layout
             ? std::max(0, compact_dynamic_min_slots_per_pool) : 0;
         expert_layer_pool = expert_size_class_layout
@@ -3366,7 +3380,8 @@ public:
     ExpertLocation* evict_lru(size_t needed_bytes, int* out_old_layer = nullptr,
                               int* out_old_expert = nullptr, int restrict_gpu_id = -1,
                               int required_layer = -1,
-                              bool skip_dynamic_reserve = false) {
+                              bool skip_dynamic_reserve = false,
+                              bool decode_demand_policy = false) {
         GPU_TOPO_TIMED_LOCK(lock);
         // Whole-function cost -- never directly timed before. Unlike a plain
         // comparison-only scan, this loop can call cudaEventQuery (a real
@@ -3379,6 +3394,13 @@ public:
         // t_upload_expert_async), and promote_active_to_main.
         PERF_SCOPE(t_evict_lru);
         ExpertLocation* victim = nullptr;
+        size_t victim_index = 0;
+        const int decode_policy = decode_demand_policy ? decode_evict_policy_ : 0;
+        auto eviction_score = [&](const ExpertLocation &loc) {
+            return decode_demand_eviction_score(
+                loc, decode_policy, decode_evict_freq_cap_,
+                decode_evict_freq_bonus_);
+        };
         // Iterates unpinned_slot_indices, NOT expert_vram_cache directly --
         // see that vector's own comment. Permanently pinned slots are
         // excluded from this set at the source (pin_expert removes them),
@@ -3480,6 +3502,7 @@ public:
             // age class, retain the existing recency+frequency policy.
             if (!victim) {
                 victim = &loc;
+                victim_index = _idx;
             } else {
                 const bool loc_completed =
                     in_prefill && prefill_current_layer >= 0 &&
@@ -3487,10 +3510,16 @@ public:
                 const bool victim_completed =
                     in_prefill && prefill_current_layer >= 0 &&
                     victim->layer_idx < prefill_current_layer;
+                const auto loc_score = eviction_score(loc);
+                const auto victim_score = eviction_score(*victim);
+                const bool tie_better =
+                    decode_policy != 0 && loc_score == victim_score &&
+                    _idx < victim_index;
                 if (loc_completed != victim_completed ||
                     (loc_completed == victim_completed &&
-                     loc.eviction_score() < victim->eviction_score())) {
+                     (loc_score < victim_score || tie_better))) {
                     victim = &loc;
+                    victim_index = _idx;
                 }
             }
         }
@@ -3714,7 +3743,8 @@ public:
     ExpertLocation* upload_expert(int layer, int expert_id,
                                    const uint8_t* host_data, size_t bytes,
                                    int target_gpu_id = -1,
-                                   bool startup_plain_copy = false) {
+                                   bool startup_plain_copy = false,
+                                   bool decode_demand_policy = false) {
         if (expert_vram_cache_cap == 0 || !host_data || bytes == 0) return nullptr;
         GPU_TOPO_TIMED_LOCK(lock);
 
@@ -3727,7 +3757,8 @@ public:
         ExpertLocation* slot = evict_lru(
             bytes, &old_layer, &old_expert, target_gpu_id, layer,
             startup_plain_copy && expert_compact_layout &&
-                (expert_size_class_layout || expert_compact_shared_dynamic_slots > 0));
+                (expert_size_class_layout || expert_compact_shared_dynamic_slots > 0),
+            decode_demand_policy);
         if (!slot || !slot->device_ptr) {
             // Previously silent -- a real run showed this path (or the
             // cudaMemcpy failure below) responsible for a startup preload
@@ -3966,7 +3997,8 @@ public:
                                          const uint8_t* host_data, size_t bytes,
                                          int target_gpu_id = -1,
                                          bool src_already_pinned = false,
-                                         bool prefer_bounce = false) {
+                                         bool prefer_bounce = false,
+                                         bool decode_demand_policy = false) {
         if (expert_vram_cache_cap == 0 || !host_data || bytes == 0) return nullptr;
         GPU_TOPO_TIMED_LOCK(lock);
         // Whole-function cost -- had ZERO instrumentation of any kind before
@@ -4004,7 +4036,8 @@ public:
                 return &inflight;
         }
 
-        ExpertLocation* slot = evict_lru(bytes, nullptr, nullptr, target_gpu_id, layer);
+        ExpertLocation* slot = evict_lru(bytes, nullptr, nullptr, target_gpu_id, layer,
+                                         false, decode_demand_policy);
         if (!slot || !slot->device_ptr) return nullptr;
 
         size_t copy_bytes = std::min(bytes, slot->size);
@@ -4138,6 +4171,22 @@ public:
         vram_swap_stats[swap_key(layer, expert_id)].swap_in++;
         expert_index[swap_key(layer, expert_id)] = (size_t)(slot - expert_vram_cache.data());
         return slot;
+    }
+
+    // Score used only when a decode-demand upload asks for the opt-in
+    // DeepSeek size-class ranking. policy: 0 current eviction_score(),
+    // 1 recency + bounded frequency bonus, 2 recency only. Wide arithmetic
+    // avoids overflow; the default policy returns the exact existing score.
+    static unsigned __int128 decode_demand_eviction_score(
+        const ExpertLocation &loc, int policy, uint64_t freq_cap,
+        uint64_t freq_bonus) {
+        if (policy == 2) return (unsigned __int128)loc.last_used_clock;
+        if (policy == 1) {
+            const uint64_t hits = std::min<uint64_t>(loc.hit_count, freq_cap);
+            return (unsigned __int128)loc.last_used_clock +
+                   (unsigned __int128)hits * (unsigned __int128)freq_bonus;
+        }
+        return (unsigned __int128)loc.eviction_score();
     }
 
     // ========== Three-Tier Caching: Active Layer Area ==========

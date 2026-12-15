@@ -378,6 +378,23 @@ bool test_compact_vram_slot_planner() {
          gsq_physical[6] - gsq_dynamic[6] >= 50 &&
          gsq_dynamic[1] > gsq_dynamic[5];
 
+    // Decode-demand eviction ranking: current keeps the exact existing score,
+    // bounded caps the frequency term, and lru is recency-only.
+    {
+        ExpertLocation loc;
+        loc.last_used_clock = 1234;
+        loc.hit_count = 100;
+        const auto current = GpuTopology::decode_demand_eviction_score(
+            loc, 0, 8, 64);
+        const auto bounded = GpuTopology::decode_demand_eviction_score(
+            loc, 1, 8, 64);
+        const auto lru = GpuTopology::decode_demand_eviction_score(
+            loc, 2, 8, 64);
+        ok = ok && current == (unsigned __int128)loc.eviction_score() &&
+             bounded == (unsigned __int128)(1234 + 8 * 64) &&
+             lru == (unsigned __int128)1234;
+    }
+
     // Match the configured decimal-byte pools from the DeepSeek run. The
     // 3090 pool ends at 8 mod 16, so reserving a 16-byte-aligned dynamic tail
     // must align its start down and leave only the final 8 bytes unused.

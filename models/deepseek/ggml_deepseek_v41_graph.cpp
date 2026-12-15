@@ -1219,6 +1219,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       zeromoe::graphsettings::active_settings().tun.cache_moe_async_upload.value != 0;
   const bool prefer_bounce_upload = async_upload &&
       zeromoe::graphsettings::active_settings().tun.cache_moe_async_bounce_upload.value != 0;
+  const bool decode_demand_evict = g.decode_mode && topo->expert_size_class_layout;
   std::vector<ExpertLocation *> pending_locations((size_t)c.n_experts, nullptr);
   std::vector<ExpertLocation *> held_locations((size_t)c.n_experts, nullptr);
   site.cpu_experts.clear();
@@ -1548,7 +1549,8 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
             std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
             loc = topo->upload_expert_async(site.layer, expert, block->slab_buffer,
                                             bytes, preferred, block->slab_pinned,
-                                            prefer_bounce_upload);
+                                            prefer_bounce_upload,
+                                            decode_demand_evict);
             // The preferred GPU often has no free slot for this layer. Try any
             // GPU asynchronously before the synchronous fallback below, which
             // copies on the copy stream and blocks the host until everything
@@ -1559,7 +1561,8 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
             if (!loc)
               loc = topo->upload_expert_async(site.layer, expert, block->slab_buffer,
                                               bytes, -1, block->slab_pinned,
-                                              prefer_bounce_upload);
+                                              prefer_bounce_upload,
+                                              decode_demand_evict);
             if (loc) {
               // Protect the slot before another cache worker can observe its
               // completed event and evict it. The graph will not read the data
@@ -1594,8 +1597,11 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
           // race a background promotion worker.
           {
             std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
-            loc = topo->upload_expert(site.layer, expert, block->slab_buffer, bytes, preferred);
-            if (!loc) loc = topo->upload_expert(site.layer, expert, block->slab_buffer, bytes);
+            loc = topo->upload_expert(site.layer, expert, block->slab_buffer, bytes,
+                                      preferred, false, decode_demand_evict);
+            if (!loc)
+              loc = topo->upload_expert(site.layer, expert, block->slab_buffer, bytes,
+                                        -1, false, decode_demand_evict);
             if (loc && loc->device_ptr && loc->upload_ready) {
               if (!topo->hold_for_compute(site.layer, expert, loc->device_ptr, false))
                 throw std::runtime_error(
@@ -1606,8 +1612,11 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
           }
           if (loc) ram_pins.release((size_t)expert);
         } else {
-          loc = topo->upload_expert(site.layer, expert, block->slab_buffer, bytes, preferred);
-          if (!loc) loc = topo->upload_expert(site.layer, expert, block->slab_buffer, bytes);
+          loc = topo->upload_expert(site.layer, expert, block->slab_buffer, bytes,
+                                    preferred, false, decode_demand_evict);
+          if (!loc)
+            loc = topo->upload_expert(site.layer, expert, block->slab_buffer, bytes,
+                                      -1, false, decode_demand_evict);
           if (loc) ram_pins.release((size_t)expert);
         }
       }

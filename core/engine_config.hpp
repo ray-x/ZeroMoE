@@ -1362,6 +1362,13 @@ struct EngineConfig {
   // Per-hit bonus in the VRAM expert cache's eviction score (last_used_clock + hits * bonus); 64 = one hit is worth
   // 64 accesses of recency. The DeepSeek two-host long-session recipe uses 4096.
   int expert_evict_freq_bonus = 64;
+  // DeepSeek size-class decode-demand victim ranking (default current keeps
+  // eviction_score unchanged): "current", "bounded" (last_used_clock +
+  // min(hits, cap) * bonus), or "lru" (last_used_clock only). Scoped to
+  // decode demand uploads; re-pin and speculative/prefetch keep eviction_score.
+  std::string deepseek_decode_evict_policy = "current";
+  int deepseek_decode_evict_freq_cap = 8;
+  int deepseek_decode_evict_freq_bonus = 64;
   // Leave this many VRAM cache slots unfilled and evictable for graph-time
   // staging. Strict residency places the corresponding source experts in
   // DDR so a graph upload cannot evict the only resident copy.
@@ -2984,6 +2991,14 @@ inline bool EngineConfig::load(const std::string &path) {
   expert_repin_swaps = (int)doc.root.get_int("expert_repin_swaps", expert_repin_swaps);
   expert_repin_min_hits = (int)doc.root.get_int("expert_repin_min_hits", expert_repin_min_hits);
   expert_evict_freq_bonus = (int)doc.root.get_int("expert_evict_freq_bonus", expert_evict_freq_bonus);
+  deepseek_decode_evict_policy = doc.root.get_str(
+      "deepseek_decode_evict_policy", deepseek_decode_evict_policy);
+  deepseek_decode_evict_freq_cap = (int)std::clamp<long long>(
+      doc.root.get_int("deepseek_decode_evict_freq_cap", deepseek_decode_evict_freq_cap),
+      0, 1024);
+  deepseek_decode_evict_freq_bonus = (int)std::clamp<long long>(
+      doc.root.get_int("deepseek_decode_evict_freq_bonus", deepseek_decode_evict_freq_bonus),
+      0, 1000000);
   full_moe_vram_dynamic_slots =
       (int)doc.root.get_int("full_moe_vram_dynamic_slots", full_moe_vram_dynamic_slots);
   full_moe_vram_dynamic_slots_explicit = doc.root.has("full_moe_vram_dynamic_slots");
@@ -3188,6 +3203,12 @@ gdn_proj_ggml = doc.root.get_bool("gdn_proj_ggml", gdn_proj_ggml);
 }
 
 inline bool EngineConfig::validate() {
+  if (deepseek_decode_evict_policy != "current" &&
+      deepseek_decode_evict_policy != "bounded" &&
+      deepseek_decode_evict_policy != "lru") {
+    std::cerr << "[CONFIG] deepseek_decode_evict_policy must be current, bounded, or lru\n";
+    return false;
+  }
   if (deepseek_v41_decode_moe_strategy != "auto" && deepseek_v41_decode_moe_strategy != "h2d" &&
       deepseek_v41_decode_moe_strategy != "cpu" &&
       deepseek_v41_decode_moe_strategy != "split") {
