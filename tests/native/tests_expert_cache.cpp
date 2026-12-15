@@ -285,6 +285,99 @@ bool test_compact_vram_slot_planner() {
          shared[0] > 0 && shared[1] > 0 &&
          core_shared == std::vector<size_t>({128, 0});
 
+    // Size-class pools keep the same useful capacity as per-layer regions,
+    // but allow every layer with an identical aligned stride to share it.
+    // A single-layer class merges into the next larger stride when the merge
+    // padding is small (realistic close strides here).
+    std::vector<size_t> class_layer_bytes = {100, 105, 100};
+    std::vector<size_t> class_strides;
+    const auto layer_classes = GpuTopology::compact_size_classes(
+        class_layer_bytes, class_strides);
+    const auto class_counts = GpuTopology::compact_size_class_slot_counts(
+        1000, 4, class_layer_bytes);
+    ok = ok && class_strides == std::vector<size_t>({105}) &&
+         layer_classes == std::vector<int>({0, 0, 0}) &&
+         class_counts == std::vector<int>({9});
+
+    // A small class merges into the next larger stride; a small largest
+    // stride absorbs the preceding group so no one-layer pool remains.
+    std::vector<size_t> merged_mix = {100, 100, 100, 100,
+                                      102, 102, 102, 102, 102,
+                                      104, 104};
+    std::vector<size_t> merged_strides;
+    const auto merged_classes = GpuTopology::compact_size_classes(
+        merged_mix, merged_strides, 4);
+    ok = ok && merged_strides == std::vector<size_t>({100, 104}) &&
+         merged_classes == std::vector<int>({0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1});
+
+    // The configured threshold controls merging: two-layer classes stay
+    // separate at threshold two (the code default), while a single-layer
+    // class still merges upward when the stride padding is bounded.
+    std::vector<size_t> pair_layers = {100, 100, 105, 105};
+    std::vector<size_t> pair_strides;
+    const auto pair_classes = GpuTopology::compact_size_classes(
+        pair_layers, pair_strides, 2);
+    ok = ok && pair_strides == std::vector<size_t>({100, 105}) &&
+         pair_classes == std::vector<int>({0, 0, 1, 1});
+    std::vector<size_t> single_layers = {100, 105, 105};
+    std::vector<size_t> single_strides;
+    const auto single_classes = GpuTopology::compact_size_classes(
+        single_layers, single_strides, 2);
+    ok = ok && single_strides == std::vector<size_t>({105}) &&
+         single_classes == std::vector<int>({0, 0, 0});
+    // A merge whose padding would exceed the cap is left unmerged (like the
+    // UD single-layer class whose alignment LCM would inflate its stride).
+    std::vector<size_t> expensive_layers = {10, 20};
+    std::vector<size_t> expensive_strides;
+    const auto expensive_classes = GpuTopology::compact_size_classes(
+        expensive_layers, expensive_strides, 2);
+    ok = ok && expensive_strides == std::vector<size_t>({10, 20}) &&
+         expensive_classes == std::vector<int>({0, 1});
+
+    // GSQ-like layer mix {3,6,3,3,3,1,1} across ascending strides: merging
+    // yields three shared pools with 9, 6 and 5 layers instead of two
+    // single-layer classes.
+    std::vector<size_t> gsq_strides_in;
+    const int gsq_counts[] = {3, 6, 3, 3, 3, 1, 1};
+    for (int stride = 0; stride < 7; ++stride)
+        for (int i = 0; i < gsq_counts[stride]; ++i)
+            gsq_strides_in.push_back(
+                1000000 + (size_t)stride * 30000);
+    std::vector<size_t> gsq_merged_strides;
+    const auto gsq_merged_classes = GpuTopology::compact_size_classes(
+        gsq_strides_in, gsq_merged_strides, 4);
+    std::vector<int> gsq_merged_layers(gsq_merged_strides.size(), 0);
+    for (int pool : gsq_merged_classes)
+        if (pool >= 0) ++gsq_merged_layers[(size_t)pool];
+    ok = ok && gsq_merged_strides == std::vector<size_t>(
+             {1030000, 1090000, 1180000}) &&
+         gsq_merged_layers == std::vector<int>({9, 6, 5});
+
+    std::vector<int> dynamic_physical = {6, 2};
+    const auto class_dynamic = GpuTopology::compact_size_class_dynamic_counts(
+        4, dynamic_physical, {8, 4}, 1);
+    ok = ok && class_dynamic == std::vector<int>({3, 1});
+    const auto capped_dynamic = GpuTopology::compact_size_class_dynamic_counts(
+        8, dynamic_physical, {8, 4}, 1);
+    ok = ok && capped_dynamic == std::vector<int>({6, 2});
+
+    // GSQ-like layer mix: seven classes with {3,6,3,3,3,1,1} layers. The
+    // reserve follows layer counts so the single-layer classes keep their
+    // pin capacity; an equal split would give class 6 all 111 GPU-0 slots
+    // and leave only the other GPU's 42 slots for pins.
+    const std::vector<int> gsq_physical = {333, 333, 333, 665, 333, 111, 111};
+    const std::vector<size_t> gsq_layers = {3, 6, 3, 3, 3, 1, 1};
+    const auto gsq_dynamic = GpuTopology::compact_size_class_dynamic_counts(
+        1058, gsq_physical, gsq_layers, 6);
+    size_t gsq_dynamic_total = 0;
+    for (int count : gsq_dynamic) gsq_dynamic_total += (size_t)count;
+    ok = ok && gsq_dynamic_total == 1058 &&
+         gsq_dynamic[5] > 0 && gsq_dynamic[5] <= 60 &&
+         gsq_physical[5] - gsq_dynamic[5] >= 50 &&
+         gsq_dynamic[6] > 0 && gsq_dynamic[6] <= 60 &&
+         gsq_physical[6] - gsq_dynamic[6] >= 50 &&
+         gsq_dynamic[1] > gsq_dynamic[5];
+
     // Match the configured decimal-byte pools from the DeepSeek run. The
     // 3090 pool ends at 8 mod 16, so reserving a 16-byte-aligned dynamic tail
     // must align its start down and leave only the final 8 bytes unused.
