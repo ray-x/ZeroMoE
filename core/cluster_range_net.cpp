@@ -71,6 +71,49 @@ void keep_gpus_warm() {
   }
   cudaSetDevice(prev);
 }
+
+// Keep every GPU at working clocks while the worker waits for the master's
+// first step after the master connects (typically the master's layer-range
+// compute, a few seconds). A size-class cache may place evictable slots on the
+// secondary GPU, and the first slab H2D to a GPU that dropped to idle clocks
+// blocks the host ~100 ms. Starts only after accept, not while the server is
+// sitting idle waiting for a master to connect; stops on the first step.
+void keep_gpus_warm_while_waiting(const std::atomic<bool> &stop) {
+  const auto started = std::chrono::steady_clock::now();
+  int n = 0, prev = 0;
+  if (cudaGetDeviceCount(&n) != cudaSuccess || n <= 0) return;
+  cudaGetDevice(&prev);
+  std::vector<cudaStream_t> streams(static_cast<size_t>(n), nullptr);
+  for (int d = 0; d < n; ++d) {
+    cudaSetDevice(d);
+    if (cudaStreamCreateWithFlags(&streams[(size_t)d], cudaStreamNonBlocking) != cudaSuccess) {
+      cudaGetLastError();
+      streams[(size_t)d] = nullptr;
+    }
+  }
+  while (!stop.load(std::memory_order_relaxed)) {
+    for (int d = 0; d < n; ++d) {
+      if (!streams[(size_t)d]) continue;
+      cudaSetDevice(d);
+      dspark_keep_warm_launch(streams[(size_t)d], 100000);
+    }
+    for (int d = 0; d < n; ++d) {
+      if (!streams[(size_t)d]) continue;
+      cudaSetDevice(d);
+      cudaStreamSynchronize(streams[(size_t)d]);
+    }
+  }
+  for (int d = 0; d < n; ++d) {
+    if (!streams[(size_t)d]) continue;
+    cudaSetDevice(d);
+    cudaStreamDestroy(streams[(size_t)d]);
+  }
+  cudaSetDevice(prev);
+  const double seconds = std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - started).count();
+  LOG_INFO("[GPU] Wait clock keep-warm: %d GPU(s) active for %.2f s while waiting for the first step\n",
+           n, seconds);
+}
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 
@@ -194,9 +237,23 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
   TcpListener listener;
   if (listener.listen(host, port, &err) != Status::Ok) return std::unexpected("net worker: listen: " + err);
   LOG_INFO("[NET-WORKER] layers [%d,%d) listening on %s:%u\n", lo, hi, host.c_str(), listener.bound_port());
+  struct IdleKeeper {
+    std::atomic<bool> stop{false};
+    std::thread thread;
+    ~IdleKeeper() {
+      stop.store(true, std::memory_order_relaxed);
+      if (thread.joinable()) thread.join();
+    }
+  } idle_keeper;
   TcpSocket sock;
   if (listener.accept(sock, deadline_after(Millis(30 * 60 * 1000)), &err) != Status::Ok)
     return std::unexpected("net worker: accept: " + err);
+  const bool idle_keeper_enabled = dsv41 && engine.gpu &&
+      engine.gpu->topology.expert_size_class_layout;
+  if (idle_keeper_enabled)
+    idle_keeper.thread = std::thread([&] {
+      keep_gpus_warm_while_waiting(idle_keeper.stop);
+    });
   sock.tune(SocketOptions{});
   ClusterLink link(std::move(sock));
   {
@@ -576,7 +633,8 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
   };
   {
     auto inner = handler.on_step;
-    handler.on_step = [inner](MsgType kind, const StepView &sv, ResultPayload &r, std::string &e) {
+    handler.on_step = [inner, &idle_keeper](MsgType kind, const StepView &sv, ResultPayload &r, std::string &e) {
+      idle_keeper.stop.store(true, std::memory_order_relaxed);
       const StepOutcome o = inner(kind, sv, r, e);
       // The next step arrives after the master's range and the link; launch off the reply path.
       if (keep_warm_us() > 0) std::thread([] { keep_gpus_warm(); }).detach();

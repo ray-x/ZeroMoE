@@ -914,6 +914,7 @@ struct V41CachePool {
   size_t stride = 0;
   int slots = 0;
   bool shared_dynamic = false;
+  int pool_id = -1;
 };
 
 static bool v41_cache_pool_slot(const V41CachePool &pool, const uint8_t *ptr,
@@ -936,11 +937,16 @@ static bool v41_cache_pool_slot(const V41CachePool &pool, const uint8_t *ptr,
 
 static bool v41_cache_pool_matches_location(const V41CachePool &pool,
                                             const ExpertLocation &loc,
-                                            int layer, bool compact) {
+                                            int layer, const GpuTopology &topo) {
   if (loc.gpu_id != pool.device) return false;
-  if (compact &&
-      (pool.shared_dynamic ? loc.pool_layer != -1 : loc.pool_layer != layer))
+  if (topo.expert_size_class_layout) {
+    const int required_pool = topo.expert_pool_for_layer(layer);
+    if (required_pool < 0 || pool.pool_id != required_pool ||
+        loc.pool_id != required_pool) return false;
+  } else if (topo.expert_compact_layout &&
+      (pool.shared_dynamic ? loc.pool_layer != -1 : loc.pool_layer != layer)) {
     return false;
+  }
   int physical = -1;
   return v41_cache_pool_slot(pool, loc.device_ptr, physical);
 }
@@ -1020,6 +1026,8 @@ struct V41CacheMoeSite {
   // order (most routed first); deferred_pins holds their DDR blocks, pinned until uploaded.
   int rounds = 0;          // extra rounds built into this layer's graph
   int round_capacity = 0;  // slots one round fills: this layer's unpinned slots on the graph GPU
+  int prefill_stage_cap = 0;  // size-class route-node staging budget per layer
+  int prefill_round_cap = 0;  // size-class graph-GPU batch budget per round
   // deepseek_prefill_helper_slots: staging on the second GPU (not cache slots). Each round also loads this many deferred
   // experts there and computes them; their routes are the second half of the round node's output.
   V41CachePool helper;
@@ -1266,14 +1274,13 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
           throw std::runtime_error("DeepSeek prefill could not hold resident expert");
         site.holds.push_back({topo, site.layer, expert, loc->device_ptr});
         held_locations[(size_t)expert] = loc;
-        if (topo->expert_compact_layout && loc->pool_layer != site.layer &&
-            loc->pool_layer != -1)
+        if (!topo->expert_slot_matches_layer(*loc, site.layer))
           throw std::runtime_error("DeepSeek compact cache returned an expert from the wrong layer region");
         for (size_t b = 0; b < site.pools.size(); ++b) {
           const auto &pool = site.pools[b];
           int physical_slot = -1;
           if (!v41_cache_pool_matches_location(
-                  pool, *loc, site.layer, topo->expert_compact_layout) ||
+                  pool, *loc, site.layer, *topo) ||
               !v41_cache_pool_slot(pool, loc->device_ptr, physical_slot))
             continue;
           if (physical_slot < 0)
@@ -1368,6 +1375,20 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
     int staged = 0;
     for (int expert : load_ids) {
       ++misses;
+      // In a size-class pool every layer of a stride shares the same
+      // evictable slots. Stage only this layer's share here; the rest go
+      // through the graph rounds, where the helper GPU copies can overlap
+      // the graph-GPU uploads instead of serializing in the route node.
+      if (topo->expert_size_class_layout && site.prefill_stage_cap > 0 &&
+          staged >= site.prefill_stage_cap) {
+        site.cpu_experts.push_back(expert);
+        cpu_routed[(size_t)expert] = 1;
+        cpu_spill_pins.blocks[(size_t)expert] = ram_pins.take((size_t)expert);
+        if (!cpu_spill_pins.blocks[(size_t)expert])
+          throw std::runtime_error(
+              "DeepSeek prefill deferred expert has no pinned DDR block");
+        continue;
+      }
       auto *block = batch_blocks[(size_t)expert];
       const size_t bytes = block->gate_proj.meta.size_bytes +
                            block->up_proj.meta.size_bytes + block->down_proj.meta.size_bytes;
@@ -1410,14 +1431,13 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       ram_pins.release((size_t)expert);
       ++staged;
       ++staged_misses;
-      if (topo->expert_compact_layout && loc->pool_layer != site.layer &&
-          loc->pool_layer != -1)
+      if (!topo->expert_slot_matches_layer(*loc, site.layer))
         throw std::runtime_error("DeepSeek compact cache returned an expert from the wrong layer region");
       for (size_t b = 0; b < site.pools.size(); ++b) {
         const auto &pool = site.pools[b];
         int physical_slot = -1;
         if (!v41_cache_pool_matches_location(
-                pool, *loc, site.layer, topo->expert_compact_layout) ||
+                pool, *loc, site.layer, *topo) ||
             !v41_cache_pool_slot(pool, loc->device_ptr, physical_slot))
           continue;
         if (physical_slot < 0)
@@ -1557,6 +1577,18 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
           if (loc) continue;
         }
         if (async_upload) {
+          // A size-class prefill can defer a miss to a graph round instead of
+          // trying the synchronous fallback (which would log a no-victim error
+          // for the expected full-pool case).
+          if (!loc && !g.decode_mode && g.S > 1 && site.rounds > 0 &&
+              topo->expert_size_class_layout) {
+            site.cpu_experts.push_back(expert);
+            cpu_routed[(size_t)expert] = 1;
+            cpu_spill_pins.blocks[(size_t)expert] = ram_pins.take((size_t)expert);
+            if (!cpu_spill_pins.blocks[(size_t)expert])
+              throw std::runtime_error("DeepSeek prefill round has no pinned DDR expert");
+            continue;
+          }
           // Synchronous fallback must also become non-evictable before the
           // cache lock is released; otherwise the later batch validation can
           // race a background promotion worker.
@@ -1572,16 +1604,27 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
               held_locations[(size_t)expert] = loc;
             }
           }
-          ram_pins.release((size_t)expert);
+          if (loc) ram_pins.release((size_t)expert);
         } else {
           loc = topo->upload_expert(site.layer, expert, block->slab_buffer, bytes, preferred);
           if (!loc) loc = topo->upload_expert(site.layer, expert, block->slab_buffer, bytes);
-          ram_pins.release((size_t)expert);
+          if (loc) ram_pins.release((size_t)expert);
         }
       }
+      // H2D-only prefill has no CPU lane to absorb a full size-class pool.
+      // Keep the pinned DDR source and compute this expert in a later GPU
+      // round instead of retrying uploads until the host memory cap kills the
+      // process. The final validation below still handles decode failures.
+      if (!loc && !g.decode_mode && g.S > 1 && site.rounds > 0) {
+        site.cpu_experts.push_back(expert);
+        cpu_routed[(size_t)expert] = 1;  // excluded from initial-round VRAM validation
+        cpu_spill_pins.blocks[(size_t)expert] = ram_pins.take((size_t)expert);
+        if (!cpu_spill_pins.blocks[(size_t)expert])
+          throw std::runtime_error("DeepSeek prefill round has no pinned DDR expert");
+        continue;
+      }
       if (async_upload) continue;
-      if (topo->expert_compact_layout && loc &&
-          loc->pool_layer != site.layer && loc->pool_layer != -1)
+      if (loc && !topo->expert_slot_matches_layer(*loc, site.layer))
         throw std::runtime_error(
             "DeepSeek compact cache returned an expert from the wrong layer region");
       if (!loc || !loc->device_ptr || (!loc->upload_ready && !async_upload) ||
@@ -1596,7 +1639,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
         const auto& pool = site.pools[b];
         int physical_slot = -1;
         if (!v41_cache_pool_matches_location(
-                pool, *loc, site.layer, topo->expert_compact_layout) ||
+                pool, *loc, site.layer, *topo) ||
             !v41_cache_pool_slot(pool, loc->device_ptr, physical_slot))
           continue;
         if (physical_slot < 0)
@@ -1651,7 +1694,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
           const auto& pool = site.pools[b];
           int physical_slot = -1;
           if (!v41_cache_pool_matches_location(
-                  pool, *loc, site.layer, topo->expert_compact_layout) ||
+                  pool, *loc, site.layer, *topo) ||
               !v41_cache_pool_slot(pool, loc->device_ptr, physical_slot))
             continue;
           if (physical_slot < 0)
@@ -1699,7 +1742,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
           if (loc.gpu_id != pool.device || loc.layer_idx != site.layer ||
               !loc.upload_ready ||
               !v41_cache_pool_matches_location(
-                  pool, loc, site.layer, topo->expert_compact_layout))
+                  pool, loc, site.layer, *topo))
             continue;
           ++ready_same_layer;
           if (!topo->hold_for_compute(loc.layer_idx, loc.expert_id,
@@ -1734,11 +1777,9 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
           for (size_t slot_index : topo->unpinned_slot_indices) {
             if (slot_index >= topo->expert_vram_cache.size()) continue;
             const auto &slot = topo->expert_vram_cache[slot_index];
-            if (slot.gpu_id == pool.device && !slot.memcpy_broken)
-              if (!topo->expert_compact_layout ||
-                  (pool.shared_dynamic ? slot.pool_layer == -1
-                                       : slot.pool_layer == site.layer))
-                ++local_dynamic_slots;
+            if (slot.gpu_id == pool.device && !slot.memcpy_broken &&
+                v41_cache_pool_matches_location(pool, slot, site.layer, *topo))
+              ++local_dynamic_slots;
           }
           for (int expert = 0; expert < c.n_experts; ++expert) {
             auto *block = cpu_spill_pins.blocks[(size_t)expert];
@@ -1794,10 +1835,13 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
                     pool.slots, ready_same_layer, ddr_dummy_candidates,
                     local_dynamic_slots,
                     topo->expert_compact_layout ? 1 : 0);
-          throw std::runtime_error(
-              "DeepSeek cache graph cannot stage a same-layer dummy on GPU " +
-              std::to_string(pool.device) + " at layer " +
-              std::to_string(site.layer) + ": " + stage_plan.error);
+          // Size-class pools can still stage a routed replica into the local
+          // dynamic reserve below; the final dummy check reports failure.
+          if (!topo->expert_size_class_layout)
+            throw std::runtime_error(
+                "DeepSeek cache graph cannot stage a same-layer dummy on GPU " +
+                std::to_string(pool.device) + " at layer " +
+                std::to_string(site.layer) + ": " + stage_plan.error);
         }
         for (int expert : stage_plan.expert_ids) {
           auto *block = cpu_spill_pins.blocks[(size_t)expert];
@@ -1812,13 +1856,13 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
             if (loc && loc->gpu_id == pool.device && loc->device_ptr &&
                 loc->upload_ready &&
                 v41_cache_pool_matches_location(
-                    pool, *loc, site.layer, topo->expert_compact_layout)) {
+                    pool, *loc, site.layer, *topo)) {
               held = topo->hold_for_compute(site.layer, expert,
                                             loc->device_ptr, false);
             } else if (!loc ||
                        !v41_cache_pool_matches_location(
                            pool, *loc, site.layer,
-                           topo->expert_compact_layout)) {
+                           *topo)) {
               // Use the existing cache allocation. The DDR source remains
               // pinned by cpu_spill_pins while the CPU worker uses it.
               auto *victim = topo->evict_lru(
@@ -1831,7 +1875,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
                   loc->upload_ready &&
                   v41_cache_pool_matches_location(
                       pool, *loc, site.layer,
-                      topo->expert_compact_layout) &&
+                      *topo) &&
                   topo->hold_for_compute(site.layer, expert,
                                          loc->device_ptr, false);
             }
@@ -1854,6 +1898,38 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
           }
         }
       }
+      // A size-class pool does not guarantee that every layer has a pinned
+      // resident on every GPU. With the H2D-only prefill there is no CPU spill
+      // table to borrow a dummy from, so stage one routed DDR expert into the
+      // local dynamic reserve and hold the resulting VRAM slot for this layer.
+      if (dummy[b].empty() && !g.decode_mode && g.S > 1) {
+        for (int expert = 0; expert < c.n_experts && dummy[b].empty(); ++expert) {
+          if (!scratch->expert_freq[(size_t)expert]) continue;
+          auto *block = ram->get_expert(e, site.layer, expert);
+          if (!block || !block->slab_buffer) continue;
+          ram->ram_pin(*block);
+          const size_t bytes = block->gate_proj.meta.size_bytes +
+              block->up_proj.meta.size_bytes + block->down_proj.meta.size_bytes;
+          ExpertLocation *loc = nullptr;
+          {
+            std::lock_guard<std::recursive_mutex> lock(topo->cache_mutex);
+            loc = topo->find_expert(site.layer, expert);
+            if (!loc || !v41_cache_pool_matches_location(pool, *loc, site.layer, *topo))
+              loc = topo->upload_expert_replica(site.layer, expert, block->slab_buffer,
+                                                bytes, pool.device);
+            if (loc && loc->device_ptr && loc->upload_ready &&
+                v41_cache_pool_matches_location(pool, *loc, site.layer, *topo) &&
+                topo->hold_for_compute(site.layer, expert, loc->device_ptr, false)) {
+              int physical_id = -1;
+              if (!v41_cache_pool_slot(pool, loc->device_ptr, physical_id))
+                throw std::runtime_error("DeepSeek H2D dummy slot is outside its size pool");
+              site.holds.push_back({topo, site.layer, expert, loc->device_ptr});
+              dummy[b].push_back(physical_id);
+            }
+          }
+          ram->ram_unpin(*block);
+        }
+      }
       if (dummy[b].empty()) {
         LOG_ERROR("[DSV41-CACHE-MOE] layer=%d GPU=%d has no same-layer dummy slot: pool_slots=%d selected_slots=%zu ready_same_layer=%zu pinned_DDR_candidates=%zu compact=%d\n",
                   site.layer, pool.device, pool.slots, selected_slots,
@@ -1872,14 +1948,17 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
 
   // Prefill rounds take the spill first; what exceeds their capacity stays on the CPU lane. Deferred experts keep
   // owner < 0, so this round's payload masks their routes like any other spilled expert.
-  if (site.cpu_cold_prefill && site.rounds > 0 && !site.cpu_experts.empty()) {
+  if (!g.decode_mode && g.S > 1 && site.rounds > 0 && !site.cpu_experts.empty()) {
     int capacity = 0;
     {
       std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
       for (const auto &slot : topo->expert_vram_cache)
-        if (slot.gpu_id == g.device && slot.pool_layer == site.layer && !slot.pinned && !slot.memcpy_broken)
+        if (slot.gpu_id == g.device && !slot.pinned && !slot.memcpy_broken &&
+            topo->expert_slot_matches_layer(slot, site.layer))
           ++capacity;
     }
+    if (topo->expert_size_class_layout && site.prefill_round_cap > 0)
+      capacity = std::min(capacity, site.prefill_round_cap);
     site.round_capacity = capacity;
     const size_t n = std::min(site.cpu_experts.size(), (size_t)site.rounds * (size_t)(capacity + site.helper.slots));
     site.deferred.assign(site.cpu_experts.begin(), site.cpu_experts.begin() + n);
@@ -1887,6 +1966,11 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
     for (int expert : site.deferred) site.deferred_pins.push_back(cpu_spill_pins.take((size_t)expert));
     site.cpu_experts.erase(site.cpu_experts.begin(), site.cpu_experts.begin() + n);
     site.deferred_ram = ram;
+    if (!site.cpu_cold_graph && !site.cpu_experts.empty())
+      throw std::runtime_error(
+          "DeepSeek H2D prefill needs more GPU rounds: layer=" +
+          std::to_string(site.layer) + " uncomputed=" +
+          std::to_string(site.cpu_experts.size()));
   }
 
   // GPU merge without a lane job: nothing to add, release the GPU's wait now.
@@ -2194,7 +2278,14 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   if (!g.decode_mode && g.S >= 512 && async_upload && site.layer + 1 < g.dsv41_layer_hi &&
       topo->expert_compact_layout) {
     const int next = site.layer + 1;
-    const int budget = topo->expert_compact_shared_dynamic_slots - misses - 16;
+    int budget = topo->expert_compact_shared_dynamic_slots - misses - 16;
+    if (topo->expert_size_class_layout) {
+      budget = 0;
+      for (const auto &slot : topo->expert_vram_cache)
+        if (slot.dynamic_reserved && topo->expert_slot_matches_layer(slot, next))
+          ++budget;
+      budget = std::max(0, budget - 16);
+    }
     // Candidates: experts the GPU pilot predicts for the next layer (src[2],
     // [topk, S]), most-predicted first; experts it never predicts are skipped.
     std::vector<std::pair<uint64_t, int>> cand;
@@ -2504,6 +2595,14 @@ bool v41_decode_gpu_router_ok(const FullGraph &g) {
          tun.pilot_cold_k.value == 0 && !v41_native_f32();
 }
 
+static int v41_prefill_rounds_needed(int overflow, int slots_per_round,
+                                      int fallback_rounds) {
+  if (overflow <= 0) return 0;
+  return slots_per_round > 0
+      ? (overflow + slots_per_round - 1) / slots_per_round
+      : fallback_rounds;
+}
+
 ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
                                  const int *token_ids,
                                  const int *decode_pos = nullptr) {
@@ -2563,7 +2662,44 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
     if (!marker) return nullptr;
     g.gpu1_buffers.push_back(marker); // marker only; the topology owns the pool
     ggml_backend_buffer_set_usage(marker, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-    if (topo.expert_compact_layout) {
+    if (topo.expert_size_class_layout) {
+      const int pool_id = topo.expert_pool_for_layer(layer);
+      std::vector<const ExpertLocation *> slots;
+      for (const auto &loc : topo.expert_vram_cache)
+        if (loc.gpu_id == dev.id && loc.pool_id == pool_id)
+          slots.push_back(&loc);
+      if (pool_id < 0 || slots.empty()) {
+        LOG_ERROR("[DSV41-CACHE-MOE] layer=%d GPU=%d has no matching expert size pool\n",
+                  layer, dev.id);
+        return nullptr;
+      }
+      std::sort(slots.begin(), slots.end(), [](const auto *a, const auto *b) {
+        return a->offset < b->offset;
+      });
+      const size_t base_offset = slots.front()->offset;
+      const size_t stride = topo.expert_pool_strides[(size_t)pool_id];
+      const size_t declared_stride = topo.expert_slot_stride_for_layer(layer);
+      bool valid = stride >= required_bytes && stride == declared_stride &&
+                   base_offset <= dev.expert_cache_size &&
+                   slots.size() <= (dev.expert_cache_size - base_offset) / stride;
+      for (size_t i = 0; valid && i < slots.size(); ++i) {
+        const auto &slot = *slots[i];
+        valid = slot.pool_id == pool_id && slot.size == stride &&
+                i <= (std::numeric_limits<size_t>::max() - base_offset) / stride &&
+                slot.offset == base_offset + i * stride &&
+                slot.offset <= dev.expert_cache_size &&
+                slot.size <= dev.expert_cache_size - slot.offset &&
+                slot.device_ptr == dev.expert_cache_pool + slot.offset;
+      }
+      if (!valid) {
+        LOG_ERROR("[DSV41-CACHE-MOE] size pool=%d layer=%d GPU=%d failed bounds/contiguity checks\n",
+                  pool_id, layer, dev.id);
+        return nullptr;
+      }
+      site->pools.push_back({dev.id, backend, marker,
+          dev.expert_cache_pool + base_offset, stride, (int)slots.size(),
+          false, pool_id});
+    } else if (topo.expert_compact_layout) {
       std::vector<const ExpertLocation *> slots;
       for (const auto &loc : topo.expert_vram_cache)
         if (loc.gpu_id == dev.id && loc.pool_layer == layer)
@@ -2787,6 +2923,21 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
       t->nb[2] = pool.stride; t->nb[3] = pool.stride * pool.slots;
       t->data = pool.base + offset; t->buffer = pool.marker;
       ggml_set_name(t, ("dsv41_cache_view_gpu" + std::to_string(pool.device)).c_str());
+      // Size-class pools are shared by every layer of a stride; tell MMQ's
+      // tile-width heuristic this layer's share of the slots. Prefill only:
+      // decode uses MMVQ, and verify rows have not been tuned with it.
+      if (!g.decode_mode && g.S > 1 && topo.expert_size_class_layout &&
+          pool.pool_id >= 0) {
+        int pool_layers = 0;
+        for (int p : topo.expert_layer_pool)
+          if (p == pool.pool_id) ++pool_layers;
+        if (pool_layers > 0) {
+          const int share = std::max(1, (pool.slots + pool_layers - 1) /
+                                            pool_layers);
+          if (share < pool.slots)
+            zeromoe_ggml_set_mmq_expert_hint(t, share);
+        }
+      }
       return t;
   };
   for (size_t b = 0; b < ptr->pools.size(); ++b) {
@@ -2945,7 +3096,79 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
   };
   for (auto &[branch, pool] : remote)
     if (!add_remote(branch, pool)) return nullptr;
-  const int rounds = !g.decode_mode && g.S > 1 && ptr->cpu_cold_graph ? g.engine->dsv41_prefill_expert_rounds : 0;
+  // Rounds are the overflow mechanism for either a CPU-cold lane or an
+  // H2D-only graph. In particular, size-class pools must not silently ignore
+  // them merely because cache_moe_cpu_cold is disabled.
+  int rounds = !g.decode_mode && g.S > 1 ? g.engine->dsv41_prefill_expert_rounds : 0;
+  const int configured_rounds = rounds;
+  int prefill_round_overflow = -1;
+  int prefill_round_cap = 0;
+  if (rounds > 0 && topo.expert_size_class_layout) {
+    // Do not pay for unused extra MoE rounds in every layer. The route node
+    // can stage misses into the unpinned class slots; for CPU-cold prefill
+    // cap each layer's route staging and each graph round to its fair share
+    // of the class reserve so excess experts go through the round path,
+    // where the helper GPU staging overlaps the graph-GPU uploads.
+    int capacity = 0;
+    int stage_slots = 0;
+    std::vector<uint8_t> pinned_resident((size_t)c.n_experts, 0);
+    int pinned_resident_count = 0;
+    for (const auto &slot : topo.expert_vram_cache) {
+      if (!slot.memcpy_broken && !slot.pinned &&
+          topo.expert_slot_matches_layer(slot, layer)) {
+        ++stage_slots;
+        if (slot.gpu_id == g.device) ++capacity;
+      }
+      if (slot.pinned && slot.layer_idx == layer && slot.expert_id >= 0 &&
+          slot.expert_id < c.n_experts &&
+          topo.expert_slot_matches_layer(slot, layer) &&
+          !pinned_resident[(size_t)slot.expert_id]) {
+        pinned_resident[(size_t)slot.expert_id] = 1;
+        ++pinned_resident_count;
+      }
+    }
+    int route_cap = stage_slots;
+    int round_cap = capacity;
+    int pool_layers = 0;
+    int overflow = 0;
+    int slots_per_round = capacity;
+    if (ptr->cpu_cold_prefill) {
+      const int layer_pool = topo.expert_pool_for_layer(layer);
+      for (int l = 0; layer_pool >= 0 &&
+                      l < (int)topo.expert_layer_pool.size(); ++l)
+        if (topo.expert_layer_pool[(size_t)l] == layer_pool) ++pool_layers;
+      const int share = std::max(1, pool_layers);
+      route_cap = stage_slots > 0
+          ? std::min(stage_slots, (stage_slots + share - 1) / share) : 0;
+      round_cap = capacity > 0
+          ? std::min(capacity, (capacity + share - 1) / share) : 0;
+      ptr->prefill_stage_cap = route_cap;
+      ptr->prefill_round_cap = round_cap;
+      overflow = std::max(0, c.n_experts - pinned_resident_count - route_cap);
+      prefill_round_overflow = overflow;
+      prefill_round_cap = round_cap;
+      const bool helper_planned = g.engine->dsv41_prefill_helper_slots > 0 &&
+          g.gpu1 && topo.expert_compact_layout &&
+          (size_t)layer < topo.expert_layer_slab_bytes.size();
+      slots_per_round = round_cap +
+          (helper_planned ? g.engine->dsv41_prefill_helper_slots : 0);
+    } else {
+      overflow = std::max(0, c.n_experts - pinned_resident_count - stage_slots);
+    }
+    const int needed =
+        v41_prefill_rounds_needed(overflow, slots_per_round, configured_rounds);
+    if (needed > configured_rounds)
+      throw std::runtime_error(
+          "DeepSeek prefill layer " + std::to_string(layer) +
+          " needs " + std::to_string(needed) +
+          " GPU expert rounds but deepseek_prefill_expert_rounds is " +
+          std::to_string(configured_rounds));
+    if (needed != configured_rounds)
+      LOG_INFO("[DSV41-CACHE-MOE] layer=%d prefill rounds=%d (overflow=%d pinned=%d stage=%d route_cap=%d round_cap=%d pool_layers=%d)\n",
+               layer, needed, overflow, pinned_resident_count,
+               stage_slots, route_cap, round_cap, pool_layers);
+    rounds = needed;
+  }
   if (rounds > 0 && has_graph_pool && mmid_inactive_route_id(false, true) == -1 &&
       v41_type_skips_masked_routes((int)gm->type) && v41_type_skips_masked_routes((int)um->type) &&
       v41_type_skips_masked_routes((int)dm->type)) {
@@ -2980,6 +3203,24 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
         helper_x = ggml_cont(g.ctx, x3);
         ggml_backend_sched_set_tensor_backend(g.sched, helper_x, g.gpu1);
         break;
+      }
+    }
+    if (prefill_round_overflow >= 0 && topo.expert_size_class_layout) {
+      const int needed = v41_prefill_rounds_needed(
+          prefill_round_overflow, prefill_round_cap + ptr->helper.slots,
+          configured_rounds);
+      if (needed > configured_rounds)
+        throw std::runtime_error(
+            "DeepSeek prefill layer " + std::to_string(layer) + " needs " +
+            std::to_string(needed) + " GPU expert rounds with " +
+            std::to_string(ptr->helper.slots) +
+            " helper slots but deepseek_prefill_expert_rounds is " +
+            std::to_string(configured_rounds));
+      if (needed > rounds) {
+        LOG_INFO("[DSV41-CACHE-MOE] layer=%d prefill rounds raised %d -> %d with %d helper slot(s)\n",
+                 layer, rounds, needed, ptr->helper.slots);
+        rounds = needed;
+        ptr->rounds = rounds;
       }
     }
     const int route_width = (helper_x ? 4 : 2) * c.topk;
@@ -3360,7 +3601,6 @@ bool build_v41_graph(FullGraph &g, const int *token_ids) {
 }
 
 } // namespace
-
 
 void v41_cache_moe_sites_reset() {
   for (auto &site : g_v41_decode_cache_sites)
