@@ -1518,6 +1518,12 @@ The partial setting read 25.9-26.6 in earlier runs today, so this is no measurab
 `expert_repin` does nothing with per-layer slots (it only promotes experts out of shared-pool slots), yet it still keeps
 every expert in DDR.
 
+GSQ-RCO with decode release on top of its shared pool (prefill layout unchanged; needed a small preload change, reverted;
+binary a08a0f2df07b, same hosts and runs as above): long document plain 31.4 -> 31.2 tok/s (A 13.93 -> 14.13, B 17.45 ->
+17.42 ms; 1528/1537 predictions equal), prefill 166.6 both, misses/token 4.27 -> 4.28 (A) and 5.48 -> 5.88 (B); DSpark
+41.6 (74.2% hits) -> 38.4 (77.9%). No gain: not adopted. The current-config DSpark run read 37.0 and 41.6 in two
+identical runs today, so single DSpark pairs cannot show differences under ~10%.
+
 Host B decode profile at split 20 (`nsys` on host B, 2026-12-15, binary debd9e3585f3, 959-token prompt, 256 forced tokens,
 B 23.7 ms traced): 3090 kernels 11.1 ms/token (1.4 of it the lane-merge wait for CPU experts), expert uploads to the 3090
 5.75 ms (70 MB, ~4.4 misses, almost no overlap), 2080 Ti kernels 5.1 ms of which only 2.1 overlap the 3090, GPUs idle ~4.2 ms.
