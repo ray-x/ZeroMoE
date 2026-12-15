@@ -2652,3 +2652,62 @@ layers, so uploaded misses are reused (host A 13,211 swap-ins vs 9,304 with the 
 them every token on cores shared with attention and network threads. The two-host configs keep h2d (commented there).
 First runs after a cold start were lower (plain 28.4, DSpark 36.9). Host A's RTX 5060 Ti during DSpark decode: 9,780 MiB
 before the 4.93 GB draft, 15,054 of 16,311 MiB with it (~1.2 GB margin, not over-reserved); plain leaves ~6.5 GB unused.
+
+## DeepSeek V4.1 size-class VRAM cache, merged small classes, and idle-GPU wake fix (2026-12-16)
+
+Worktree `/home/ray/Projects/ZeroMoE/.worktrees/dsv41-two-host` (branch `perf/dsv41-two-host`, HEAD `711e0d76`,
+dirty). Hosts: A RTX 3090 + RTX 5060 Ti, B RTX 3090 + RTX 2080 Ti, split 20; CPU governors `performance` on both.
+Model: DeepSeek-V4.1-Flash-1017 GSQ-RCO IQ2_XXS + Engram IQ4_NL; host A reads the local NVMe copy, host B its local
+copy. Long workload: 1,338 prompt tokens, 1,536 forced decode tokens (`DEC15-SIZE...` runs under
+`build_mtp_results/2026-11-23-dsv41-rdma-overlap/`). Configs: `configs/cluster/deepseek41_split20_best_*`
+(1100 dynamic slots, rounds 7, helper 0, `deepseek_miss_upload_device = 0`). This is warm-file-cache evidence;
+both the benchmark server and model files were resident.
+
+### Cache layout and merges
+
+- Size-class pools now merge small classes (`deepseek_size_class_merge_min_layers`, default **2**: only single-layer
+  classes merge) with a **10% group-padding cap**; each merged pool stride is the row-alignment LCM of its members, so
+  every member still has a valid `MUL_MAT_ID` view. Stride padding is logged per host: GSQ A 0 B / B 122,757,120 B
+  (0.176%); UD A and B 0 B. The cap rejects UD's expensive single-layer-to-10-layer merge (which had inflated
+  stride to 12,474,000 B and cost 6.9 GB / ~324 pins on A).
+- `full_moe_vram_dynamic_slots = 1100`; threshold 2, 3, 4 trials on GSQ:
+  - threshold 4: padding A 5.16% / B 5.63%; pins 2906 / 1899; deferrals 0 / 0-1; prefill 167.5-168.7, decode 31.7-31.8
+  - threshold 3: padding 5.16% / 1.63%; pins 2906 / 2017; deferrals 0 / 192; prefill 169.2, decode 32.2
+  - threshold 2 (adopted): padding 0% / 0.18%; pins 3113 / 2062; deferrals 250 / 417; prefill 168.8, decode 32.7
+- **GSQ final repeats, binary `76112891…`** (identical GSQ layout to final capped binary `79ab9614…`):
+  prefill **168.1 / 168.3 / 168.7 tok/s** (median 168.3, range 7931.1-7957.3 ms); decode **32.7 / 32.6 / 32.7**
+  (median 32.7). Final capped binary sanity run `dec15-sizeclass-gsq-long30-finalcap` (79ab9614):
+  **168.5 tok/s prefill / 32.6 decode** (prefill 7942.6 ms; A compute 3603/3580-3603 ms range, B compute ~4050 ms).
+  Old-layout baseline repeats on the same hosts (`dec15-gsq-base-long`/`old-long`/`rel-long`): prefill
+  8030.4/8033.5/8031.4 ms (166.6 tok/s median), decode 31.4/31.4/31.2; binary `a08a0f2d` (two) and `dfb65537` (one).
+  The final size-class build is +1.7% prefill and +4.1% decode vs the old-layout median.
+- **B layer-20 wake stall**: size-class prefill's first slab-sized H2D to idle GPU 1 (2080 Ti) blocked ~107 ms in
+  `cudaMemcpyAsync` (`find/evict/prep/copy/event` split: `copy=107.14`). A synchronous graph-build warm-up absorbed it
+  but moved the 107 ms into the timed request. Final fix: the cluster worker keeps both GPUs at working clocks with
+  the existing `dspark_keep_warm_launch` spin kernel on private streams **only while waiting for its first request**
+  (logged separately: ~217-222 s idle-wait; GPU usage outside the measured request). The sink is stopped on the first
+  step. B layer 20 is now `upload_loop_ms=3.3 ms` (`async_ms=3.0`) vs ~110 ms before.
+- UD final plain/prefill on 79ab9614 (`dec15-sizeclass-ud-long12-mergecap`, configs = committed
+  `deepseek41_ud_split20_a_plain.toml` / `_b.toml`): **prefill 100.5 tok/s** (13,310.3 ms), **decode 26.4 tok/s**
+  (A 17.33 + B 20.15 + link 0.46 ms). Old layout baseline `dec15-ud-rel-part`: 94.9 prefill / 25.6 decode.
+  UD relall (`dec15-sizeclass-ud-rel-all`, `full_moe_vram_decode_dynamic_slots=100000`): prefill 100.9, decode 26.1
+  (baseline `dec15-ud-rel-all`: 98.6 / 26.3); no gain from full release.
+- **GSQ DSpark** (`dec15-sizeclass-gsq-dspark2`, configs with A GPU 1 `moe_cache_gb=10.0` for the 5.1 GB draft,
+  binary 79ab9614): **43.18 tok/s** (512 tokens, 398 hit / 113 miss, 77.9%; 959-token prefill 3.52 s). Old baseline
+  `dec15-gsq-base-ds`/`dsrep1`: 41.56 tok/s (range 37.0-41.6 across earlier repeats).
+- **UD DSpark** (`dec15-sizeclass-ud-dspark1`, configs `dec15-ud-s20-ds` / DSpark GPU1 10 GB, binary 79ab9614):
+  **35.05 tok/s** (512 tokens, 414 hit / 97 miss, 81.0%). Old baseline `dec15-ud-s20-ds`: 33.87 tok/s.
+- **Cross-model 0047 check**: GLM-5.3-Flash-AJ-IQ2_XXS (single GPU, `configs/bench/glm53flash_AJ_IQ2XXS_wholelayer8_cpu.toml`
+  copy with `moe_cache_gb=12.0`), 23-token prompt, 8 greedy tokens, patched `libggml-*` (`8d2a9e7f…`) vs unpatched
+  `build_master_ggml12` libs (same GGML `a48159cd…`, no `mmq_expert_hint` symbol): both generated the identical
+  text `DNS: Domain Name System\n\n##`. The hint stays 0 on ordinary weight views.
+- Forced decode output vs old-layout baseline: final GSQ repeats match 1526-1529 / 1537 tokens (same ~1,525-1,535
+  range recorded in the handoff for expert-placement changes); generated token files are in each run's
+  `boundary-host-a/generated.txt`.
+
+### Notes / follow-ups
+
+- `deepseek_size_class_merge_min_layers` is a TOML root setting (default 2 in code; no env var). `1` disables
+  merging. The 10% padding cap is a code constant; no per-config override.
+- The old shared-pool/layer-local cleanup and re-pin/pin-release unification are still follow-up work; the size-class
+  path retains the legacy shared-pool code path behind the existing selection.
