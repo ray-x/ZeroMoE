@@ -396,6 +396,8 @@ public:
     bool dsv41_decode_cpu_admission = false;
     int dsv41_decode_cpu_admission_min_misses = 2;
     int dsv41_decode_cpu_admission_copies_per_token = 1;
+    bool dsv41_decode_profile_tags = false;
+    bool dsv41_decode_cpu_early_submit = false;
     int dsv41_prefill_expert_rounds = 0;  // extra GPU rounds per layer for prefill experts without a VRAM slot
     int dsv41_prefill_helper_slots = 0;  // those rounds also on the second GPU, with this many staging slots there
     // Threads of the DeepSeek decode CPU lane; 0 = physical cores minus one, which stays free for the main thread

@@ -163,6 +163,11 @@ void v41_pin_decode_main_thread(bool pin) {
 
 namespace {
 
+uint64_t v41_profile_steady_ns() {
+  return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 struct V41DecodeLaneStats {
   uint64_t layers = 0, misses = 0, cpu_experts = 0, cpu_jobs = 0;
   double worker_ms = 0.0, merge_wait_ms = 0.0;
@@ -1450,6 +1455,357 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
     for (const auto &[count, expert] : cand) prefetch->push_hint(next, expert);
     LOG_INFO("[DSV41-PREFILL-READAHEAD] layer=%d next_layer_reads=%zu\n", site.layer, cand.size());
   }
+  auto submit_cpu_job = [&]() {
+      if (site.cpu_cold_graph && !site.cpu_experts.empty()) {
+        if (!site.cpu_cold_prefill) {
+          site.cpu_route_weights.assign(site.cpu_experts.size(), 0.0f);
+          for (size_t i = 0; i < site.cpu_experts.size(); ++i) {
+            for (int k = 0; k < c.topk; ++k) {
+              if (scratch->tok_topk_ids[(size_t)k] == site.cpu_experts[i])
+                site.cpu_route_weights[i] += scratch->tok_topk_weights[(size_t)k];
+            }
+          }
+        }
+        const int layer = site.layer;
+        const int dim = g.D;
+        const int inter = c.moe_inter;
+        const int token_count = g.S;
+        const int topk = c.topk;
+        const int *route_ids = scratch->tok_topk_ids.data();
+        const float *route_weights = scratch->tok_topk_weights.data();
+        const float *cpu_input_data = site.cpu_cold_prefill
+            ? scratch->normed.data() : site.cpu_input.data();
+        const int cpu_expert_count = c.n_experts;
+        std::vector<int> cpu_expert_ids = site.cpu_experts;
+        bool cpu_spill_ids_match = cpu_expert_ids.size() <= (size_t)cpu_expert_count;
+        std::vector<uint8_t> cpu_spill_ids_seen((size_t)cpu_expert_count, 0);
+        for (size_t i = 0; i < cpu_expert_ids.size(); ++i) {
+          const int expert = cpu_expert_ids[i];
+          if (expert < 0 || expert >= cpu_expert_count) {
+            cpu_spill_ids_match = false;
+            LOG_ERROR("[DSV41-CACHE-MOE-CPU] layer=%d spill ID invalid before worker: index=%zu id=%d range=[0,%d)\n",
+                      layer, i, expert, cpu_expert_count);
+            continue;
+          }
+          if (cpu_spill_ids_seen[(size_t)expert]) {
+            cpu_spill_ids_match = false;
+            LOG_ERROR("[DSV41-CACHE-MOE-CPU] layer=%d duplicate spill ID before worker: index=%zu id=%d\n",
+                      layer, i, expert);
+          }
+          cpu_spill_ids_seen[(size_t)expert] = 1;
+        }
+        if (!site.cpu_cold_prefill && !cpu_spill_ids_match)
+          throw std::runtime_error("DeepSeek decode CPU spill IDs failed validation");
+        const bool cpu_prefill = site.cpu_cold_prefill;
+        float *cpu_output_data = site.cpu_output_data;
+        const float clamp = layer < (int)c.swiglu_clamp_exp.size()
+            ? c.swiglu_clamp_exp[(size_t)layer] : 0.0f;
+        const bool cpu_tag_profile = !cpu_prefill && g.decode_mode &&
+            e.dsv41_decode_profile_tags;
+        const int cpu_tag_pos = site.decode_pos ? *site.decode_pos : -1;
+        site.cpu_job = V41CpuLaneWorker::instance().submit([&site, ram, &e, layer,
+            dim, inter, token_count, topk, route_ids, route_weights,
+            cpu_input_data, cpu_output_data, cpu_prefill, cpu_expert_count,
+            cpu_expert_ids = std::move(cpu_expert_ids),
+            cpu_spill_ids_match, lane_read_ids = std::move(lane_read_ids),
+            lane_flag = site.cpu_cold_prefill ? nullptr : site.lane_flag_host,
+            cpu_spill_pins = std::move(cpu_spill_pins), clamp,
+            cpu_tag_profile, cpu_tag_pos]() mutable {
+          const uint64_t tag_worker_start_ns =
+              cpu_tag_profile ? v41_profile_steady_ns() : 0;
+          const size_t tag_experts = cpu_expert_ids.size();
+          // Raised last, also on an exception (the GPU must not wait forever; the error surfaces at the next get()).
+          struct RaiseOnExit {
+            unsigned *flag;
+            bool profile;
+            int pos;
+            int layer;
+            size_t experts;
+            uint64_t start_ns;
+            ~RaiseOnExit() {
+              if (flag) {
+                if (profile) {
+                  const uint64_t ready_ns = v41_profile_steady_ns();
+                  LOG_INFO("[DSV41-CPU-TAG] pos=%d layer=%d event=ready ns=%llu start_ns=%llu experts=%zu\n",
+                           pos, layer, (unsigned long long)ready_ns,
+                           (unsigned long long)start_ns, experts);
+                }
+                v41_lane_signal(flag, 1);
+              }
+            }
+          } raise_on_exit{lane_flag, cpu_tag_profile, cpu_tag_pos, layer,
+                          tag_experts, tag_worker_start_ns};
+          if (cpu_tag_profile) {
+            LOG_INFO("[DSV41-CPU-TAG] pos=%d layer=%d event=start ns=%llu experts=%zu\n",
+                     cpu_tag_pos, layer,
+                     (unsigned long long)tag_worker_start_ns, tag_experts);
+          }
+          const auto cpu_begin = std::chrono::steady_clock::now();
+          site.cpu_read_ms = 0.0;
+          site.cpu_read_experts = 0;
+          // Decode misses are bandwidth-bound single-token dots. SMT siblings
+          // only add contention, so use at most one OpenMP thread per physical
+          // core, and by default leave one core to the main thread. The worker
+          // thread is shared, so every job sets its own team size.
+          const int decode_threads = e.dsv41_cpu_lane_threads > 0
+              ? e.dsv41_cpu_lane_threads
+              : std::max(1, (int)std::thread::hardware_concurrency() / 2 - 1);
+          omp_set_num_threads(cpu_prefill ? V41CpuLaneWorker::instance().default_threads()
+                                          : decode_threads);
+          v41_pin_lane_team(!cpu_prefill && token_count == 1 ? decode_threads : 0);
+          std::vector<int> worker_expert_ids;
+          std::vector<MoEExpertBlock *> blocks;
+          if (cpu_prefill) {
+            if (cpu_spill_pins.blocks.size() != (size_t)cpu_expert_count)
+              throw std::runtime_error("DeepSeek prefill pinned-block table has wrong size");
+            worker_expert_ids.reserve((size_t)cpu_expert_count);
+            blocks.reserve((size_t)cpu_expert_count);
+            for (int expert = 0; expert < cpu_expert_count; ++expert) {
+              auto *block = cpu_spill_pins.blocks[(size_t)expert];
+              if (!block) continue;
+              worker_expert_ids.push_back(expert);
+              blocks.push_back(block);
+            }
+            bool spill_ids_match = cpu_spill_ids_match &&
+                cpu_expert_ids.size() == worker_expert_ids.size();
+            std::vector<uint8_t> listed((size_t)cpu_expert_count, 0);
+            for (size_t i = 0; i < cpu_expert_ids.size(); ++i) {
+              const int expert = cpu_expert_ids[i];
+              if (expert < 0 || expert >= cpu_expert_count ||
+                  listed[(size_t)expert] ||
+                  !cpu_spill_pins.blocks[(size_t)expert]) {
+                spill_ids_match = false;
+                continue;
+              }
+              listed[(size_t)expert] = 1;
+            }
+            for (int expert : worker_expert_ids) {
+              if (!listed[(size_t)expert]) {
+                spill_ids_match = false;
+                break;
+              }
+            }
+            if (!spill_ids_match) {
+              LOG_ERROR("[DSV41-CACHE-MOE-CPU] layer=%d spill ID snapshot disagrees with pinned DDR expert table; using table identities (listed=%zu pinned=%zu)\n",
+                        layer, cpu_expert_ids.size(), worker_expert_ids.size());
+            }
+          } else {
+            site.cpu_read_experts = lane_read_ids.size();
+            if (!lane_read_ids.empty()) {
+              const auto read_begin = std::chrono::steady_clock::now();
+              // SSD-only misses: load them all at once (each load reads its three tensors in parallel too); the guard
+              // releases the pins get_expert takes.
+              std::vector<std::future<MoEExpertBlock *>> reads;
+              for (size_t i = 1; i < lane_read_ids.size(); ++i)
+                reads.push_back(std::async(std::launch::async, [&, id = lane_read_ids[i]] {
+                  return ram->get_expert(e, layer, id, true);
+                }));
+              cpu_spill_pins.blocks[(size_t)lane_read_ids[0]] = ram->get_expert(e, layer, lane_read_ids[0], true);
+              for (size_t i = 1; i < lane_read_ids.size(); ++i)
+                cpu_spill_pins.blocks[(size_t)lane_read_ids[i]] = reads[i - 1].get();
+              site.cpu_read_ms = std::chrono::duration<double, std::milli>(
+                  std::chrono::steady_clock::now() - read_begin).count();
+            }
+            worker_expert_ids = std::move(cpu_expert_ids);
+            blocks.assign(worker_expert_ids.size(), nullptr);
+            for (size_t i = 0; i < worker_expert_ids.size(); ++i) {
+              const int expert = worker_expert_ids[i];
+              if (expert < 0 || expert >= cpu_expert_count)
+                throw std::runtime_error(
+                    "DeepSeek CPU spill list invalid before DDR lookup: index=" +
+                    std::to_string(i) + " id=" + std::to_string(expert));
+              blocks[i] = cpu_spill_pins.blocks[(size_t)expert];
+              if (!blocks[i])
+                throw std::runtime_error(
+                    "DeepSeek CPU spill block lost its DDR pin before worker start");
+            }
+          }
+          const size_t count = worker_expert_ids.size();
+          for (size_t i = 0; i < count; ++i) {
+            auto *block = blocks[i];
+            if (!block || !block->gate_proj.host_ptr || !block->up_proj.host_ptr ||
+                !block->down_proj.host_ptr)
+              throw std::runtime_error("DeepSeek CPU cold lane could not resolve DDR expert");
+          }
+          if (cpu_prefill) {
+            struct Route {
+              int token;
+              float weight;
+            };
+            std::vector<uint8_t> is_cpu((size_t)cpu_expert_count, 0);
+            std::vector<std::vector<Route>> routes(is_cpu.size());
+            for (int expert : worker_expert_ids)
+              is_cpu[(size_t)expert] = 1;
+            for (int token = 0; token < token_count; ++token) {
+              for (int k = 0; k < topk; ++k) {
+                const size_t flat = (size_t)token * (size_t)topk + (size_t)k;
+                const int expert = route_ids[flat];
+                if (expert >= 0 && (size_t)expert < is_cpu.size() && is_cpu[(size_t)expert])
+                  routes[(size_t)expert].push_back({token, route_weights[flat]});
+              }
+            }
+            std::vector<float> compact_input, expert_output;
+            std::vector<float> gate, up;
+            for (size_t i = 0; i < count; ++i) {
+              const int expert = worker_expert_ids[i];
+              const auto &expert_routes = routes[(size_t)expert];
+              if (expert_routes.empty()) continue;
+              const size_t n = expert_routes.size();
+              compact_input.resize(n * (size_t)dim);
+              expert_output.resize(n * (size_t)dim);
+              gate.resize(n * (size_t)inter);
+              up.resize(n * (size_t)inter);
+              for (size_t r = 0; r < n; ++r) {
+                const size_t source = (size_t)expert_routes[r].token * (size_t)dim;
+                std::memcpy(compact_input.data() + r * (size_t)dim,
+                            cpu_input_data + source,
+                            (size_t)dim * sizeof(float));
+              }
+              const auto &block = *blocks[i];
+              expert_ffn_cpu(compact_input.data(), expert_output.data(),
+                  block.gate_proj.host_ptr, block.gate_proj.meta,
+                  block.up_proj.host_ptr, block.up_proj.meta,
+                  block.down_proj.host_ptr, block.down_proj.meta,
+                  gate.data(), up.data(), (int)n, dim, inter, clamp, layer, expert);
+              for (size_t r = 0; r < n; ++r) {
+                const size_t target = (size_t)expert_routes[r].token * (size_t)dim;
+                const float weight = expert_routes[r].weight;
+                for (int d = 0; d < dim; ++d)
+                  cpu_output_data[target + (size_t)d] +=
+                      weight * expert_output[r * (size_t)dim + (size_t)d];
+              }
+            }
+            site.cpu_scalar_experts = count;
+            site.cpu_job_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - cpu_begin).count();
+            return;
+          }
+          bool ggml_grouped = false;
+          if (count >= 2 &&
+              blocks[0]->gate_proj.meta.type == GGUFType::Q2_K &&
+              blocks[0]->up_proj.meta.type == GGUFType::Q2_K &&
+              blocks[0]->down_proj.meta.type == GGUFType::Q3_K) {
+            std::vector<GgmlQwenCpuExpertRef> refs(count);
+            for (size_t i = 0; i < count; ++i) {
+              const auto &block = *blocks[i];
+              refs[i] = {block.gate_proj.host_ptr, block.up_proj.host_ptr,
+                         block.down_proj.host_ptr,
+                         block.gate_proj.meta.size_bytes,
+                         block.up_proj.meta.size_bytes,
+                         block.down_proj.meta.size_bytes,
+                         static_cast<uint32_t>(block.gate_proj.meta.type),
+                         static_cast<uint32_t>(block.up_proj.meta.type),
+                         static_cast<uint32_t>(block.down_proj.meta.type)};
+            }
+            ggml_grouped = GgmlQwenCpuMoeRunner::instance().run(
+                site.cpu_input.data(), cpu_output_data, refs.data(),
+                static_cast<int>(count), site.cpu_route_weights.data(), dim,
+                inter, static_cast<int>(count), clamp);
+          }
+          const bool quant_grouped = !ggml_grouped && count >= 1 &&
+              expert_ffn_cpu_grouped_ddr(
+                  site.cpu_input.data(), cpu_output_data, blocks,
+                  site.cpu_route_weights.data(), dim, inter, clamp, layer);
+          const bool grouped = ggml_grouped || quant_grouped;
+          site.cpu_ggml_grouped_experts = ggml_grouped ? count : 0;
+          site.cpu_quant_grouped_experts = quant_grouped ? count : 0;
+          site.cpu_scalar_experts = grouped ? 0 : count;
+          if (!grouped) {
+            std::vector<float> gate((size_t)inter), up((size_t)inter), down((size_t)dim);
+            for (size_t i = 0; i < count; ++i) {
+              const auto &block = *blocks[i];
+              expert_ffn_cpu(site.cpu_input.data(), down.data(),
+                  block.gate_proj.host_ptr, block.gate_proj.meta,
+                  block.up_proj.host_ptr, block.up_proj.meta,
+                  block.down_proj.host_ptr, block.down_proj.meta,
+                  gate.data(), up.data(), 1, dim, inter, clamp, layer,
+                  worker_expert_ids[i]);
+              const float weight = site.cpu_route_weights[i];
+              for (int d = 0; d < dim; ++d)
+                cpu_output_data[(size_t)d] += weight * down[(size_t)d];
+            }
+          }
+          site.cpu_job_ms = std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - cpu_begin).count();
+        });
+      }
+  };
+  const bool profile_tags = g.decode_mode && e.dsv41_decode_profile_tags;
+  const int tag_pos = site.decode_pos ? *site.decode_pos : -1;
+  const uint64_t tag_route_ns = profile_tags ? v41_profile_steady_ns() : 0;
+  uint64_t tag_classified_ns = 0, tag_submit_ns = 0, tag_loop_done_ns = 0;
+  const bool early_cpu_submit = g.decode_mode && site.cpu_cold_graph &&
+      e.dsv41_decode_cpu_early_submit;
+  // Classification pre-pass for the early CPU-submit A/B: keep the existing
+  // decode loop for hits/GPU uploads, but reserve CPU misses and submit the
+  // CPU lane job before any demand upload is issued. The default path
+  // (early_cpu_submit=false) leaves the original loop/order untouched.
+  std::vector<uint8_t> preclassified_cpu;
+  std::vector<uint8_t> preclassified_gpu;
+  std::vector<uint8_t> preclassified_admission;
+  std::vector<uint32_t> preclassified_max_hits;
+  if (early_cpu_submit) {
+    preclassified_cpu.assign((size_t)c.n_experts, 0);
+    preclassified_gpu.assign((size_t)c.n_experts, 0);
+    preclassified_admission.assign((size_t)c.n_experts, 0);
+    preclassified_max_hits.assign((size_t)c.n_experts, UINT32_MAX);
+    for (int expert = 0; expert < c.n_experts; ++expert) {
+      if (!scratch->expert_freq[(size_t)expert]) continue;
+      ExpertLocation *loc = held_locations[(size_t)expert];
+      if (!loc) {
+        std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
+        loc = topo->find_expert(site.layer, expert);
+      }
+      if (loc && loc->device_ptr && loc->upload_ready) continue;
+      bool cpu_miss = false;
+      if (g.decode_mode && site.cpu_cold_graph) {
+        const auto strategy = static_cast<zeromoe::deepseek_graph::DecodeMissStrategy>(
+            e.dsv41_decode_moe_miss_strategy.load(std::memory_order_relaxed));
+        cpu_miss = lane_read[(size_t)expert] != 0 ||
+            (lane_read_ids.empty() && zeromoe::deepseek_graph::decode_miss_uses_cpu(
+                strategy, decode_ddr_miss_ordinal++));
+        if (!cpu_miss && !lane_read_ids.empty())
+          ++g_v41_decode_lane_stats.read_layer_ddr_misses;
+      }
+      ++misses;
+      bool admission_attempt = false;
+      uint32_t admission_max_victim_hits = UINT32_MAX;
+      if (cpu_miss) {
+        const int reuse = note_cpu_miss_reuse(expert);
+        const bool lane = lane_read[(size_t)expert] != 0;
+        if (!lane && g.decode_mode && g.S == 1 && site.cpu_cold_graph &&
+            e.dsv41_decode_cpu_admission &&
+            reuse >= e.dsv41_decode_cpu_admission_min_misses) {
+          auto &st = g_v41_decode_lane_stats;
+          const int pos = site.decode_pos ? *site.decode_pos : 0;
+          if (st.cpu_admit_pos != pos) {
+            st.cpu_admit_pos = pos;
+            st.cpu_admit_copies = 0;
+          }
+          ++st.cpu_admit_candidates;
+          if (e.dsv41_decode_cpu_admission_copies_per_token > 0 &&
+              st.cpu_admit_copies < e.dsv41_decode_cpu_admission_copies_per_token) {
+            cpu_miss = false;
+            admission_attempt = true;
+            admission_max_victim_hits = (uint32_t)std::min(reuse, 65535);
+          } else {
+            ++st.cpu_admit_budget_skips;
+          }
+        }
+        if (cpu_miss) {
+          serve_cpu_miss(expert, lane);
+          preclassified_cpu[(size_t)expert] = 1;
+          continue;
+        }
+      }
+      preclassified_gpu[(size_t)expert] = 1;
+      preclassified_admission[(size_t)expert] = admission_attempt ? 1 : 0;
+      preclassified_max_hits[(size_t)expert] = admission_max_victim_hits;
+    }
+    tag_classified_ns = profile_tags ? v41_profile_steady_ns() : 0;
+    submit_cpu_job();
+    tag_submit_ns = profile_tags ? v41_profile_steady_ns() : 0;
+  }
   if (site.cpu_cold_prefill) {
     int staged = 0;
     for (int expert : load_ids) {
@@ -1531,6 +1887,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   } else {
     for (int expert = 0; expert < c.n_experts; ++expert) {
       if (!scratch->expert_freq[(size_t)expert]) continue;
+      if (!preclassified_cpu.empty() && preclassified_cpu[(size_t)expert]) continue;
       ExpertLocation* loc = nullptr;
       if (async_upload) {
         // Keep identity lookup and hold atomic with respect to cache eviction.
@@ -1555,6 +1912,12 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       if (loc && loc->device_ptr && loc->upload_ready && ram_pins.blocks[(size_t)expert])
         ram_pins.release((size_t)expert);
       if (!loc || !loc->device_ptr || !loc->upload_ready) {
+        bool admission_attempt = false;
+        uint32_t admission_max_victim_hits = UINT32_MAX;
+        if (!preclassified_gpu.empty() && preclassified_gpu[(size_t)expert]) {
+          admission_attempt = preclassified_admission[(size_t)expert] != 0;
+          admission_max_victim_hits = preclassified_max_hits[(size_t)expert];
+        } else {
         bool cpu_miss = false;
         if (g.decode_mode && site.cpu_cold_graph) {
           const auto strategy = static_cast<zeromoe::deepseek_graph::DecodeMissStrategy>(
@@ -1566,8 +1929,6 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
                   strategy, decode_ddr_miss_ordinal++));
           if (!cpu_miss && !lane_read_ids.empty()) ++g_v41_decode_lane_stats.read_layer_ddr_misses;
         }
-        bool admission_attempt = false;
-        uint32_t admission_max_victim_hits = UINT32_MAX;
         if (cpu_miss) {
           ++misses;
           const int reuse = note_cpu_miss_reuse(expert);
@@ -1600,6 +1961,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
         } else {
           ++misses;
         }
+        }
         auto* block = batch_blocks[(size_t)expert];
         if (!block) {
           block = ram->get_expert(e, site.layer, expert);
@@ -1622,7 +1984,8 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
                                             bytes, preferred, block->slab_pinned,
                                             prefer_bounce_upload,
                                             decode_demand_evict,
-                                            admission_max_victim_hits);
+                                            admission_max_victim_hits,
+                                            ExpertUploadSource::Demand, tag_pos);
             // The preferred GPU often has no free slot for this layer. Try any
             // GPU asynchronously before the synchronous fallback below, which
             // copies on the copy stream and blocks the host until everything
@@ -1635,7 +1998,8 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
                                               bytes, -1, block->slab_pinned,
                                               prefer_bounce_upload,
                                               decode_demand_evict,
-                                              admission_max_victim_hits);
+                                              admission_max_victim_hits,
+                                              ExpertUploadSource::Demand, tag_pos);
             if (loc) {
               // Protect the slot before another cache worker can observe its
               // completed event and evict it. The graph will not read the data
@@ -1678,11 +2042,13 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
             std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
             loc = topo->upload_expert(site.layer, expert, block->slab_buffer, bytes,
                                       preferred, false, decode_demand_evict,
-                                      admission_max_victim_hits);
+                                      admission_max_victim_hits,
+                                      ExpertUploadSource::Demand, tag_pos);
             if (!loc)
               loc = topo->upload_expert(site.layer, expert, block->slab_buffer, bytes,
                                         -1, false, decode_demand_evict,
-                                        admission_max_victim_hits);
+                                        admission_max_victim_hits,
+                                        ExpertUploadSource::Demand, tag_pos);
             if (loc && loc->device_ptr && loc->upload_ready) {
               if (!topo->hold_for_compute(site.layer, expert, loc->device_ptr, false))
                 throw std::runtime_error(
@@ -1695,11 +2061,13 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
         } else {
           loc = topo->upload_expert(site.layer, expert, block->slab_buffer, bytes,
                                     preferred, false, decode_demand_evict,
-                                    admission_max_victim_hits);
+                                    admission_max_victim_hits,
+                                    ExpertUploadSource::Demand, tag_pos);
           if (!loc)
             loc = topo->upload_expert(site.layer, expert, block->slab_buffer, bytes,
                                       -1, false, decode_demand_evict,
-                                      admission_max_victim_hits);
+                                      admission_max_victim_hits,
+                                      ExpertUploadSource::Demand, tag_pos);
           if (loc) ram_pins.release((size_t)expert);
         }
         if (admission_attempt) {
@@ -1753,6 +2121,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
         if (!pending_locations[(size_t)expert])
           throw std::runtime_error("DeepSeek cache graph expert is outside bound pools");
     }
+    if (profile_tags) tag_loop_done_ns = v41_profile_steady_ns();
     if (async_upload) {
       // Order each device's GGML graph stream after its own cache uploads.
       // This leaves the host free and lets a ready GPU branch compute while
@@ -2077,250 +2446,12 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
 
   // GPU merge without a lane job: nothing to add, release the GPU's wait now.
   if (site.lane_flag_host && site.cpu_experts.empty()) v41_lane_signal(site.lane_flag_host, 1);
-  if (site.cpu_cold_graph && !site.cpu_experts.empty()) {
-    if (!site.cpu_cold_prefill) {
-      site.cpu_route_weights.assign(site.cpu_experts.size(), 0.0f);
-      for (size_t i = 0; i < site.cpu_experts.size(); ++i) {
-        for (int k = 0; k < c.topk; ++k) {
-          if (scratch->tok_topk_ids[(size_t)k] == site.cpu_experts[i])
-            site.cpu_route_weights[i] += scratch->tok_topk_weights[(size_t)k];
-        }
-      }
-    }
-    const int layer = site.layer;
-    const int dim = g.D;
-    const int inter = c.moe_inter;
-    const int token_count = g.S;
-    const int topk = c.topk;
-    const int *route_ids = scratch->tok_topk_ids.data();
-    const float *route_weights = scratch->tok_topk_weights.data();
-    const float *cpu_input_data = site.cpu_cold_prefill
-        ? scratch->normed.data() : site.cpu_input.data();
-    const int cpu_expert_count = c.n_experts;
-    std::vector<int> cpu_expert_ids = site.cpu_experts;
-    bool cpu_spill_ids_match = cpu_expert_ids.size() <= (size_t)cpu_expert_count;
-    std::vector<uint8_t> cpu_spill_ids_seen((size_t)cpu_expert_count, 0);
-    for (size_t i = 0; i < cpu_expert_ids.size(); ++i) {
-      const int expert = cpu_expert_ids[i];
-      if (expert < 0 || expert >= cpu_expert_count) {
-        cpu_spill_ids_match = false;
-        LOG_ERROR("[DSV41-CACHE-MOE-CPU] layer=%d spill ID invalid before worker: index=%zu id=%d range=[0,%d)\n",
-                  layer, i, expert, cpu_expert_count);
-        continue;
-      }
-      if (cpu_spill_ids_seen[(size_t)expert]) {
-        cpu_spill_ids_match = false;
-        LOG_ERROR("[DSV41-CACHE-MOE-CPU] layer=%d duplicate spill ID before worker: index=%zu id=%d\n",
-                  layer, i, expert);
-      }
-      cpu_spill_ids_seen[(size_t)expert] = 1;
-    }
-    if (!site.cpu_cold_prefill && !cpu_spill_ids_match)
-      throw std::runtime_error("DeepSeek decode CPU spill IDs failed validation");
-    const bool cpu_prefill = site.cpu_cold_prefill;
-    float *cpu_output_data = site.cpu_output_data;
-    const float clamp = layer < (int)c.swiglu_clamp_exp.size()
-        ? c.swiglu_clamp_exp[(size_t)layer] : 0.0f;
-    site.cpu_job = V41CpuLaneWorker::instance().submit([&site, ram, &e, layer,
-        dim, inter, token_count, topk, route_ids, route_weights,
-        cpu_input_data, cpu_output_data, cpu_prefill, cpu_expert_count,
-        cpu_expert_ids = std::move(cpu_expert_ids),
-        cpu_spill_ids_match, lane_read_ids = std::move(lane_read_ids),
-        lane_flag = site.cpu_cold_prefill ? nullptr : site.lane_flag_host,
-        cpu_spill_pins = std::move(cpu_spill_pins), clamp]() mutable {
-      // Raised last, also on an exception (the GPU must not wait forever; the error surfaces at the next get()).
-      struct RaiseOnExit {
-        unsigned *flag;
-        ~RaiseOnExit() { if (flag) v41_lane_signal(flag, 1); }
-      } raise_on_exit{lane_flag};
-      const auto cpu_begin = std::chrono::steady_clock::now();
-      site.cpu_read_ms = 0.0;
-      site.cpu_read_experts = 0;
-      // Decode misses are bandwidth-bound single-token dots. SMT siblings
-      // only add contention, so use at most one OpenMP thread per physical
-      // core, and by default leave one core to the main thread. The worker
-      // thread is shared, so every job sets its own team size.
-      const int decode_threads = e.dsv41_cpu_lane_threads > 0
-          ? e.dsv41_cpu_lane_threads
-          : std::max(1, (int)std::thread::hardware_concurrency() / 2 - 1);
-      omp_set_num_threads(cpu_prefill ? V41CpuLaneWorker::instance().default_threads()
-                                      : decode_threads);
-      v41_pin_lane_team(!cpu_prefill && token_count == 1 ? decode_threads : 0);
-      std::vector<int> worker_expert_ids;
-      std::vector<MoEExpertBlock *> blocks;
-      if (cpu_prefill) {
-        if (cpu_spill_pins.blocks.size() != (size_t)cpu_expert_count)
-          throw std::runtime_error("DeepSeek prefill pinned-block table has wrong size");
-        worker_expert_ids.reserve((size_t)cpu_expert_count);
-        blocks.reserve((size_t)cpu_expert_count);
-        for (int expert = 0; expert < cpu_expert_count; ++expert) {
-          auto *block = cpu_spill_pins.blocks[(size_t)expert];
-          if (!block) continue;
-          worker_expert_ids.push_back(expert);
-          blocks.push_back(block);
-        }
-        bool spill_ids_match = cpu_spill_ids_match &&
-            cpu_expert_ids.size() == worker_expert_ids.size();
-        std::vector<uint8_t> listed((size_t)cpu_expert_count, 0);
-        for (size_t i = 0; i < cpu_expert_ids.size(); ++i) {
-          const int expert = cpu_expert_ids[i];
-          if (expert < 0 || expert >= cpu_expert_count ||
-              listed[(size_t)expert] ||
-              !cpu_spill_pins.blocks[(size_t)expert]) {
-            spill_ids_match = false;
-            continue;
-          }
-          listed[(size_t)expert] = 1;
-        }
-        for (int expert : worker_expert_ids) {
-          if (!listed[(size_t)expert]) {
-            spill_ids_match = false;
-            break;
-          }
-        }
-        if (!spill_ids_match) {
-          LOG_ERROR("[DSV41-CACHE-MOE-CPU] layer=%d spill ID snapshot disagrees with pinned DDR expert table; using table identities (listed=%zu pinned=%zu)\n",
-                    layer, cpu_expert_ids.size(), worker_expert_ids.size());
-        }
-      } else {
-        site.cpu_read_experts = lane_read_ids.size();
-        if (!lane_read_ids.empty()) {
-          const auto read_begin = std::chrono::steady_clock::now();
-          // SSD-only misses: load them all at once (each load reads its three tensors in parallel too); the guard
-          // releases the pins get_expert takes.
-          std::vector<std::future<MoEExpertBlock *>> reads;
-          for (size_t i = 1; i < lane_read_ids.size(); ++i)
-            reads.push_back(std::async(std::launch::async, [&, id = lane_read_ids[i]] {
-              return ram->get_expert(e, layer, id, true);
-            }));
-          cpu_spill_pins.blocks[(size_t)lane_read_ids[0]] = ram->get_expert(e, layer, lane_read_ids[0], true);
-          for (size_t i = 1; i < lane_read_ids.size(); ++i)
-            cpu_spill_pins.blocks[(size_t)lane_read_ids[i]] = reads[i - 1].get();
-          site.cpu_read_ms = std::chrono::duration<double, std::milli>(
-              std::chrono::steady_clock::now() - read_begin).count();
-        }
-        worker_expert_ids = std::move(cpu_expert_ids);
-        blocks.assign(worker_expert_ids.size(), nullptr);
-        for (size_t i = 0; i < worker_expert_ids.size(); ++i) {
-          const int expert = worker_expert_ids[i];
-          if (expert < 0 || expert >= cpu_expert_count)
-            throw std::runtime_error(
-                "DeepSeek CPU spill list invalid before DDR lookup: index=" +
-                std::to_string(i) + " id=" + std::to_string(expert));
-          blocks[i] = cpu_spill_pins.blocks[(size_t)expert];
-          if (!blocks[i])
-            throw std::runtime_error(
-                "DeepSeek CPU spill block lost its DDR pin before worker start");
-        }
-      }
-      const size_t count = worker_expert_ids.size();
-      for (size_t i = 0; i < count; ++i) {
-        auto *block = blocks[i];
-        if (!block || !block->gate_proj.host_ptr || !block->up_proj.host_ptr ||
-            !block->down_proj.host_ptr)
-          throw std::runtime_error("DeepSeek CPU cold lane could not resolve DDR expert");
-      }
-      if (cpu_prefill) {
-        struct Route {
-          int token;
-          float weight;
-        };
-        std::vector<uint8_t> is_cpu((size_t)cpu_expert_count, 0);
-        std::vector<std::vector<Route>> routes(is_cpu.size());
-        for (int expert : worker_expert_ids)
-          is_cpu[(size_t)expert] = 1;
-        for (int token = 0; token < token_count; ++token) {
-          for (int k = 0; k < topk; ++k) {
-            const size_t flat = (size_t)token * (size_t)topk + (size_t)k;
-            const int expert = route_ids[flat];
-            if (expert >= 0 && (size_t)expert < is_cpu.size() && is_cpu[(size_t)expert])
-              routes[(size_t)expert].push_back({token, route_weights[flat]});
-          }
-        }
-        std::vector<float> compact_input, expert_output;
-        std::vector<float> gate, up;
-        for (size_t i = 0; i < count; ++i) {
-          const int expert = worker_expert_ids[i];
-          const auto &expert_routes = routes[(size_t)expert];
-          if (expert_routes.empty()) continue;
-          const size_t n = expert_routes.size();
-          compact_input.resize(n * (size_t)dim);
-          expert_output.resize(n * (size_t)dim);
-          gate.resize(n * (size_t)inter);
-          up.resize(n * (size_t)inter);
-          for (size_t r = 0; r < n; ++r) {
-            const size_t source = (size_t)expert_routes[r].token * (size_t)dim;
-            std::memcpy(compact_input.data() + r * (size_t)dim,
-                        cpu_input_data + source,
-                        (size_t)dim * sizeof(float));
-          }
-          const auto &block = *blocks[i];
-          expert_ffn_cpu(compact_input.data(), expert_output.data(),
-              block.gate_proj.host_ptr, block.gate_proj.meta,
-              block.up_proj.host_ptr, block.up_proj.meta,
-              block.down_proj.host_ptr, block.down_proj.meta,
-              gate.data(), up.data(), (int)n, dim, inter, clamp, layer, expert);
-          for (size_t r = 0; r < n; ++r) {
-            const size_t target = (size_t)expert_routes[r].token * (size_t)dim;
-            const float weight = expert_routes[r].weight;
-            for (int d = 0; d < dim; ++d)
-              cpu_output_data[target + (size_t)d] +=
-                  weight * expert_output[r * (size_t)dim + (size_t)d];
-          }
-        }
-        site.cpu_scalar_experts = count;
-        site.cpu_job_ms = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - cpu_begin).count();
-        return;
-      }
-      bool ggml_grouped = false;
-      if (count >= 2 &&
-          blocks[0]->gate_proj.meta.type == GGUFType::Q2_K &&
-          blocks[0]->up_proj.meta.type == GGUFType::Q2_K &&
-          blocks[0]->down_proj.meta.type == GGUFType::Q3_K) {
-        std::vector<GgmlQwenCpuExpertRef> refs(count);
-        for (size_t i = 0; i < count; ++i) {
-          const auto &block = *blocks[i];
-          refs[i] = {block.gate_proj.host_ptr, block.up_proj.host_ptr,
-                     block.down_proj.host_ptr,
-                     block.gate_proj.meta.size_bytes,
-                     block.up_proj.meta.size_bytes,
-                     block.down_proj.meta.size_bytes,
-                     static_cast<uint32_t>(block.gate_proj.meta.type),
-                     static_cast<uint32_t>(block.up_proj.meta.type),
-                     static_cast<uint32_t>(block.down_proj.meta.type)};
-        }
-        ggml_grouped = GgmlQwenCpuMoeRunner::instance().run(
-            site.cpu_input.data(), cpu_output_data, refs.data(),
-            static_cast<int>(count), site.cpu_route_weights.data(), dim,
-            inter, static_cast<int>(count), clamp);
-      }
-      const bool quant_grouped = !ggml_grouped && count >= 1 &&
-          expert_ffn_cpu_grouped_ddr(
-              site.cpu_input.data(), cpu_output_data, blocks,
-              site.cpu_route_weights.data(), dim, inter, clamp, layer);
-      const bool grouped = ggml_grouped || quant_grouped;
-      site.cpu_ggml_grouped_experts = ggml_grouped ? count : 0;
-      site.cpu_quant_grouped_experts = quant_grouped ? count : 0;
-      site.cpu_scalar_experts = grouped ? 0 : count;
-      if (!grouped) {
-        std::vector<float> gate((size_t)inter), up((size_t)inter), down((size_t)dim);
-        for (size_t i = 0; i < count; ++i) {
-          const auto &block = *blocks[i];
-          expert_ffn_cpu(site.cpu_input.data(), down.data(),
-              block.gate_proj.host_ptr, block.gate_proj.meta,
-              block.up_proj.host_ptr, block.up_proj.meta,
-              block.down_proj.host_ptr, block.down_proj.meta,
-              gate.data(), up.data(), 1, dim, inter, clamp, layer,
-              worker_expert_ids[i]);
-          const float weight = site.cpu_route_weights[i];
-          for (int d = 0; d < dim; ++d)
-            cpu_output_data[(size_t)d] += weight * down[(size_t)d];
-        }
-      }
-      site.cpu_job_ms = std::chrono::duration<double, std::milli>(
-          std::chrono::steady_clock::now() - cpu_begin).count();
-    });
+  if (!early_cpu_submit) {
+    if (profile_tags) tag_classified_ns = v41_profile_steady_ns();
+    submit_cpu_job();
+    if (profile_tags) tag_submit_ns = v41_profile_steady_ns();
+  } else if (profile_tags && tag_loop_done_ns == 0) {
+    tag_loop_done_ns = v41_profile_steady_ns();
   }
   const auto uploaded = std::chrono::steady_clock::now();
   auto *data = static_cast<float *>(dst->data);
@@ -2428,7 +2559,9 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       {
         std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
         loc = topo->upload_expert_async(next, expert, block->slab_buffer, bytes, -1,
-                                        block->slab_pinned, prefer_bounce_upload);
+                                        block->slab_pinned, prefer_bounce_upload,
+                                        false, UINT32_MAX,
+                                        ExpertUploadSource::PrefillPrefetch, -1);
       }
       if (!loc) break;  // no evictable slot left
       ++prefetched;
@@ -2448,6 +2581,16 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
     st.node_route_ms += ms(start, routed);
     st.node_upload_ms += ms(routed, uploaded);
     st.node_payload_ms += ms(uploaded, done);
+  }
+  if (profile_tags) {
+    const uint64_t now_ns = v41_profile_steady_ns();
+    LOG_INFO("[DSV41-MERGE-TAG] pos=%d layer=%d early_submit=%d cpu_experts=%zu cpu_jobs=%d "
+             "route_ns=%llu classified_ns=%llu submit_ns=%llu loop_done_ns=%llu done_ns=%llu\n",
+             tag_pos, site.layer, early_cpu_submit ? 1 : 0, site.cpu_experts.size(),
+             site.cpu_experts.empty() ? 0 : 1,
+             (unsigned long long)tag_route_ns, (unsigned long long)tag_classified_ns,
+             (unsigned long long)tag_submit_ns, (unsigned long long)tag_loop_done_ns,
+             (unsigned long long)now_ns);
   }
   Logger::instance().log(g.decode_mode ? LogLevel::DEBUG : LogLevel::INFO,
            "[DSV41-CACHE-MOE] layer=%d tokens=%d held=%zu misses=%d "
@@ -2631,6 +2774,12 @@ void v41_cache_cpu_merge_node(ggml_tensor *dst, int ith, int, void *ud) {
 bool v41_lane_merge_enqueue(const ggml_tensor *node, void *stream, void *user) {
   auto *site = static_cast<V41CacheMoeSite::MergeOp *>(user)->site;
   const ggml_tensor *gpu = node->src[0];
+  if (site && site->g && site->g->decode_mode &&
+      site->g->engine->dsv41_decode_profile_tags) {
+    LOG_INFO("[DSV41-MERGE-ENQUEUE] pos=%d layer=%d enqueue_ns=%llu\n",
+             site->decode_pos ? *site->decode_pos : -1, site->layer,
+             (unsigned long long)v41_profile_steady_ns());
+  }
   return site && site->lane_out_host && site->lane_flag_host && gpu && gpu->type == GGML_TYPE_F32 &&
          ggml_is_contiguous(gpu) && (size_t)ggml_nelements(gpu) == site->lane_out_elements &&
          dsv41_lane_merge_launch(static_cast<const float *>(gpu->data), static_cast<float *>(node->data),

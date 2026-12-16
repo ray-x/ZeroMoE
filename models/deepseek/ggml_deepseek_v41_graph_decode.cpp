@@ -400,7 +400,9 @@ void prefetch_next_layer(DecodeGraph &g, int layer, const float *hidden) {
     {
       std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
       loc = topo->upload_expert_async(target, best, block->slab_buffer,
-                                      bytes, -1, block->slab_pinned, false);
+                                      bytes, -1, block->slab_pinned, false,
+                                      false, UINT32_MAX,
+                                      ExpertUploadSource::DecodePrefetch, g.pos);
     }
     if (!loc || !loc->device_ptr) {
       g.ram->ram_unpin(*block);

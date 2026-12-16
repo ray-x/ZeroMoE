@@ -453,6 +453,25 @@ struct ExpertLocation {
     }
 };
 
+enum class ExpertUploadSource : int {
+    Other = 0,
+    Demand = 1,
+    PrefillPrefetch = 2,
+    DecodePrefetch = 3,
+    Repin = 4,
+};
+
+inline const char *expert_upload_source_name(ExpertUploadSource source) {
+    switch (source) {
+    case ExpertUploadSource::Demand: return "demand";
+    case ExpertUploadSource::PrefillPrefetch: return "prefill_prefetch";
+    case ExpertUploadSource::DecodePrefetch: return "decode_prefetch";
+    case ExpertUploadSource::Repin: return "repin";
+    case ExpertUploadSource::Other: return "other";
+    }
+    return "unknown";
+}
+
 class GpuTopology {
 public:
     std::vector<GpuDevice> devices;
@@ -521,6 +540,7 @@ public:
     int decode_evict_policy_ = 0;  // 0 current, 1 bounded freq, 2 lru
     uint64_t decode_evict_freq_cap_ = 8;
     uint64_t decode_evict_freq_bonus_ = 64;
+    bool upload_tag_log_ = false;
     std::vector<int> expert_layer_pool;
     std::vector<size_t> expert_pool_strides;
     int expert_dynamic_min_slots_per_pool = 0;
@@ -1750,6 +1770,7 @@ public:
         decode_evict_policy_ = 0;
         decode_evict_freq_cap_ = 8;
         decode_evict_freq_bonus_ = 64;
+        upload_tag_log_ = false;
         if (config) {
             if (config->deepseek_decode_evict_policy == "bounded")
                 decode_evict_policy_ = 1;
@@ -1757,6 +1778,7 @@ public:
                 decode_evict_policy_ = 2;
             decode_evict_freq_cap_ = (uint64_t)std::max(0, config->deepseek_decode_evict_freq_cap);
             decode_evict_freq_bonus_ = (uint64_t)std::max(0, config->deepseek_decode_evict_freq_bonus);
+            upload_tag_log_ = config->deepseek_decode_profile_tags;
         }
         expert_dynamic_min_slots_per_pool = expert_size_class_layout
             ? std::max(0, compact_dynamic_min_slots_per_pool) : 0;
@@ -3750,8 +3772,14 @@ public:
                                    int target_gpu_id = -1,
                                    bool startup_plain_copy = false,
                                    bool decode_demand_policy = false,
-                                   uint32_t max_victim_hits = UINT32_MAX) {
+                                   uint32_t max_victim_hits = UINT32_MAX,
+                                   ExpertUploadSource source = ExpertUploadSource::Other,
+                                   int tag_pos = -1) {
         if (expert_vram_cache_cap == 0 || !host_data || bytes == 0) return nullptr;
+        const uint64_t tag_t0_ns = upload_tag_log_
+            ? (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  std::chrono::steady_clock::now().time_since_epoch()).count()
+            : 0;
         GPU_TOPO_TIMED_LOCK(lock);
 
         // Check if already cached
@@ -3967,6 +3995,14 @@ public:
         slot->last_used_clock = ++cache_clock;
         vram_swap_stats[swap_key(layer, expert_id)].swap_in++;
         expert_index[swap_key(layer, expert_id)] = (size_t)(slot - expert_vram_cache.data());
+        if (upload_tag_log_) {
+            const uint64_t now_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            LOG_INFO("[DSV41-UPLOAD-TAG] src=%s kind=sync layer=%d expert=%d dst_gpu=%d bytes=%zu pos=%d call_start_ns=%llu enqueue_ns=%llu\n",
+                     expert_upload_source_name(source), layer, expert_id, slot->gpu_id,
+                     copy_bytes, tag_pos, (unsigned long long)tag_t0_ns,
+                     (unsigned long long)now_ns);
+        }
         return slot;
     }
 
@@ -4005,8 +4041,14 @@ public:
                                          bool src_already_pinned = false,
                                          bool prefer_bounce = false,
                                          bool decode_demand_policy = false,
-                                         uint32_t max_victim_hits = UINT32_MAX) {
+                                         uint32_t max_victim_hits = UINT32_MAX,
+                                         ExpertUploadSource source = ExpertUploadSource::Other,
+                                         int tag_pos = -1) {
         if (expert_vram_cache_cap == 0 || !host_data || bytes == 0) return nullptr;
+        const uint64_t tag_t0_ns = upload_tag_log_
+            ? (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  std::chrono::steady_clock::now().time_since_epoch()).count()
+            : 0;
         GPU_TOPO_TIMED_LOCK(lock);
         // Whole-function cost -- had ZERO instrumentation of any kind before
         // this (not even a memcpy sub-timer like upload_expert's
@@ -4177,6 +4219,14 @@ public:
         slot->last_used_clock = ++cache_clock;
         vram_swap_stats[swap_key(layer, expert_id)].swap_in++;
         expert_index[swap_key(layer, expert_id)] = (size_t)(slot - expert_vram_cache.data());
+        if (upload_tag_log_) {
+            const uint64_t now_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            LOG_INFO("[DSV41-UPLOAD-TAG] src=%s kind=async layer=%d expert=%d dst_gpu=%d bytes=%zu pos=%d call_start_ns=%llu enqueue_ns=%llu\n",
+                     expert_upload_source_name(source), layer, expert_id, slot->gpu_id,
+                     copy_bytes, tag_pos, (unsigned long long)tag_t0_ns,
+                     (unsigned long long)now_ns);
+        }
         return slot;
     }
 

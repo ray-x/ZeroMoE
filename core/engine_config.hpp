@@ -1379,6 +1379,13 @@ struct EngineConfig {
   bool deepseek_decode_cpu_admission = false;
   int deepseek_decode_cpu_admission_min_misses = 2;
   int deepseek_decode_cpu_admission_copies_per_token = 1;
+  // Opt-in diagnostic tags for upload attribution and merge readiness A/Bs:
+  // logs each demand/speculative/prefill/repin copy with layer/pos/destination
+  // and per-layer CPU submit/worker/ready timestamps.
+  bool deepseek_decode_profile_tags = false;
+  // Opt-in merge-readiness A/B: classify CPU misses and submit the CPU lane
+  // job before dispatching demand uploads, instead of after the upload loop.
+  bool deepseek_decode_cpu_early_submit = false;
   // Leave this many VRAM cache slots unfilled and evictable for graph-time
   // staging. Strict residency places the corresponding source experts in
   // DDR so a graph upload cannot evict the only resident copy.
@@ -3024,6 +3031,10 @@ inline bool EngineConfig::load(const std::string &path) {
           doc.root.get_int("deepseek_decode_cpu_admission_copies_per_token",
                            deepseek_decode_cpu_admission_copies_per_token),
           0, 1024);
+  deepseek_decode_profile_tags = doc.root.get_bool(
+      "deepseek_decode_profile_tags", deepseek_decode_profile_tags);
+  deepseek_decode_cpu_early_submit = doc.root.get_bool(
+      "deepseek_decode_cpu_early_submit", deepseek_decode_cpu_early_submit);
   full_moe_vram_dynamic_slots =
       (int)doc.root.get_int("full_moe_vram_dynamic_slots", full_moe_vram_dynamic_slots);
   full_moe_vram_dynamic_slots_explicit = doc.root.has("full_moe_vram_dynamic_slots");

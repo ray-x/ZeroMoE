@@ -351,6 +351,8 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
       config.deepseek_decode_cpu_admission_min_misses;
   engine.dsv41_decode_cpu_admission_copies_per_token =
       config.deepseek_decode_cpu_admission_copies_per_token;
+  engine.dsv41_decode_profile_tags = config.deepseek_decode_profile_tags;
+  engine.dsv41_decode_cpu_early_submit = config.deepseek_decode_cpu_early_submit;
   engine.dsv41_prefill_expert_rounds = config.deepseek_prefill_expert_rounds;
   engine.dsv41_prefill_helper_slots = config.deepseek_prefill_helper_slots;
   engine.dsv41_prefill_read_ahead = config.deepseek_prefill_read_ahead;
