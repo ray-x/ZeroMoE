@@ -1537,10 +1537,10 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
                   LOG_INFO("[DSV41-CPU-TAG] pos=%d layer=%d event=ready ns=%llu start_ns=%llu experts=%zu\n",
                            pos, layer, (unsigned long long)ready_ns,
                            (unsigned long long)start_ns, experts);
-                  LOG_INFO("[DSV41-CPU-STAGE] pos=%d layer=%d experts=%zu total_ms=%.3f alloc_ms=%.3f gate_ms=%.3f up_ms=%.3f act_ms=%.3f down_ms=%.3f final_ms=%.3f scalar=%d quant_grouped=%d ggml_grouped=%d\n",
+                  LOG_INFO("[DSV41-CPU-STAGE] pos=%d layer=%d experts=%zu total_ms=%.3f alloc_ms=%.3f gate_ms=%.3f up_ms=%.3f act_ms=%.3f down_ms=%.3f final_ms=%.3f quant_ms=%.3f parallel_ms=%.3f scalar=%d quant_grouped=%d ggml_grouped=%d\n",
                            pos, layer, experts, pr.total_ms, pr.alloc_ms, pr.gate_ms, pr.up_ms,
-                           pr.act_ms, pr.down_ms, pr.final_ms, pr.scalar_experts,
-                           pr.quant_grouped_experts, pr.ggml_grouped_experts);
+                           pr.act_ms, pr.down_ms, pr.final_ms, pr.quant_ms, pr.parallel_ms,
+                           pr.scalar_experts, pr.quant_grouped_experts, pr.ggml_grouped_experts);
                 }
                 v41_lane_signal(flag, 1);
               }

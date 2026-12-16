@@ -16,6 +16,8 @@
 #include <cstdint>
 #include <mutex>
 #include <vector>
+extern "C" void zeromoe_cpu_stage_add_quant(double ms);
+extern "C" void zeromoe_cpu_stage_add_parallel(double ms);
 // Keep these two ggml-internal declarations local instead of including
 // ggml-common.h: that header defines QK_K/QK8_0 macros and block_q*_0 types
 // which intentionally have different compatibility structs in kernels_cpu.hpp.
@@ -2661,6 +2663,7 @@ bool matmul_iqxxs_ggml_grouped_impl(float *const *y, const float *x,
     // exercise this helper from nested callers.
     quantize_row_q8_K(x + static_cast<int64_t>(s) * I,
                       xq.data() + static_cast<size_t>(s) * nblocks, I);
+  const auto tq = std::chrono::high_resolution_clock::now();
 
   const int64_t total = static_cast<int64_t>(n_matrices) * S * O;
 #pragma omp parallel for num_threads(qwen_cpu_grouped_threads()) schedule(static)
@@ -2674,6 +2677,8 @@ bool matmul_iqxxs_ggml_grouped_impl(float *const *y, const float *x,
         dot(row, xq.data() + static_cast<size_t>(s) * nblocks, I);
   }
   const auto t1 = std::chrono::high_resolution_clock::now();
+  zeromoe_cpu_stage_add_quant(std::chrono::duration<double, std::milli>(tq - t0).count());
+  zeromoe_cpu_stage_add_parallel(std::chrono::duration<double, std::milli>(t1 - tq).count());
   PerfCounters::atomic_add(perf().t_cpu_dot,
                            std::chrono::duration<double>(t1 - t0).count());
   return true;

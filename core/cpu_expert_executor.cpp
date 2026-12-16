@@ -16,6 +16,15 @@ CpuExpertStageProfile &cpu_expert_stage_profile() {
   return profile;
 }
 
+extern "C" void zeromoe_cpu_stage_add_quant(double ms) {
+  auto &p = cpu_expert_stage_profile();
+  if (p.enabled) p.quant_ms += ms;
+}
+extern "C" void zeromoe_cpu_stage_add_parallel(double ms) {
+  auto &p = cpu_expert_stage_profile();
+  if (p.enabled) p.parallel_ms += ms;
+}
+
 void expert_ffn_cpu(const float *input, float *output,
                     const uint8_t *gate_data, const GGUFTensor &gate_meta,
                     const uint8_t *up_data, const GGUFTensor &up_meta,
