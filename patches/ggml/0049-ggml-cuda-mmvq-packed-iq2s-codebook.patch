@@ -1,0 +1,252 @@
+MMVQ: packed IQ2_S codebook for the sm_75 four-row gate/up path
+
+The canonical iq2s_grid is 8 KiB (1024 entries x 8 bytes), but every byte is
+one of three magnitudes: 8, 25, or 43. Encode each 8-byte entry as a 16-bit
+selector (eight 2-bit palette indices) and reconstruct its two 32-bit words
+with two __byte_perm instructions from palette 0x002b1908. The table shrinks
+to 2 KiB with identical 1,024 entries and unchanged index order. Signs,
+scales, DP4A and accumulation order are unchanged.
+
+Generated from iq2s_grid with an exhaustive equality check over all 1,024
+entries (selector table SHA256 7667e7a5...). Scope the new dot function and
+template instantiation to the sm_75 routed top-6 one-token IQ2_S gate/up
+shape already selected by patch 0048 (four rows / small_k = true). All other
+GPUs, shapes, types, and IQ2_S down keep the original codebook path.
+
+Standalone four-row sm_75 probe (synthetic random weights): two active routes
+35.97 -> 24.38 us (32.2%), six active routes 95.52 -> 60.42 us (36.7%),
+90 registers/thread vs 96, five resident blocks/SM both, no local memory;
+28/28 output comparisons bit-identical per pass.
+
+--- a/src/ggml-cuda/vecdotq.cuh
++++ b/src/ggml-cuda/vecdotq.cuh
+@@ -1229,6 +1229,128 @@
+     return d * sumi;
+ }
+ 
++// ZeroMoE: lossless packed IQ2_S codebook (2 KiB vs 8 KiB).  The canonical
++// iq2s_grid holds only bytes 8, 25 and 43; each 16-bit selector stores
++// eight 2-bit palette indices for the eight magnitudes of one entry.
++// Generated from iq2s_grid with an exhaustive equality check; index order
++// is unchanged. Reconstruct words with palette 0x002b1908 via __byte_perm.
++static const __device__ uint16_t iq2s_grid_packed[1024] = {
++    0, 2, 17, 32, 34, 257, 272, 274, 289, 512, 514, 529, 544, 4097, 4112, 4114,
++    4129, 4352, 4354, 4369, 4384, 4609, 4624, 4626, 4641, 8192, 8194, 8209, 8224, 8449, 8464, 8704,
++    8721, 8738, 5, 20, 22, 37, 260, 262, 277, 292, 517, 532, 4100, 4102, 4117, 4132,
++    4357, 4372, 4374, 4389, 4612, 4629, 4644, 8197, 8212, 8452, 8454, 8469, 8709, 8724, 8, 10,
++    25, 40, 265, 280, 520, 554, 4105, 4120, 4122, 4137, 4360, 4377, 8200, 8217, 8234, 8472,
++    8714, 65, 80, 82, 97, 320, 322, 337, 352, 577, 592, 594, 609, 4160, 4162, 4177,
++    4192, 4194, 4417, 4432, 4434, 4449, 4672, 4674, 4689, 8257, 8272, 8274, 8289, 8512, 8529, 8544,
++    8769, 8784, 68, 70, 85, 100, 102, 325, 340, 342, 357, 580, 597, 612, 4165, 4180,
++    4182, 4197, 4420, 4422, 4437, 4452, 4677, 4692, 8260, 8262, 8277, 8292, 8517, 8532, 8772, 73,
++    88, 90, 105, 328, 345, 4168, 4185, 4200, 4425, 4440, 4680, 8265, 8280, 8520, 128, 130,
++    145, 160, 385, 400, 402, 417, 640, 657, 674, 4225, 4240, 4242, 4257, 4480, 4482, 4497,
++    4512, 4737, 4752, 8320, 8337, 8592, 8866, 133, 148, 388, 390, 405, 420, 645, 4228, 4245,
++    4260, 4485, 4500, 4740, 8325, 8580, 136, 393, 408, 650, 680, 682, 4488, 8617, 1025, 1040,
++    1042, 1057, 1280, 1282, 1297, 1312, 1537, 1552, 1554, 5120, 5122, 5137, 5152, 5377, 5392, 5394,
++    5409, 5632, 5634, 5649, 5664, 9217, 9232, 9234, 9472, 9489, 9504, 9729, 9744, 1028, 1030, 1045,
++    1060, 1062, 1285, 1300, 1302, 1317, 1540, 1542, 1557, 1572, 5125, 5140, 5142, 5157, 5380, 5382,
++    5397, 5412, 5637, 5652, 9220, 9222, 9237, 9252, 9477, 9492, 1033, 1048, 1065, 1288, 1305, 1545,
++    1560, 5128, 5145, 5385, 5400, 9225, 9240, 9480, 1088, 1090, 1105, 1120, 1345, 1360, 1362, 1377,
++    1600, 1617, 1632, 5185, 5200, 5202, 5217, 5440, 5442, 5457, 5472, 5697, 5712, 9280, 9282, 9297,
++    9312, 9537, 9552, 9792, 1093, 1108, 1110, 1125, 1348, 1350, 1365, 1380, 1605, 1620, 5188, 5190,
++    5205, 5220, 5445, 5460, 5700, 9285, 9300, 9540, 1096, 1113, 1128, 1353, 1368, 1608, 5193, 5208,
++    5448, 9288, 9834, 1153, 1168, 1170, 1185, 1408, 1425, 1440, 1665, 5248, 5250, 5265, 5280, 5505,
++    5520, 5760, 9345, 9360, 1156, 1158, 1173, 1188, 1413, 1428, 1668, 5253, 5268, 5508, 5797, 9862,
++    1176, 1416, 5256, 5530, 2048, 2050, 2065, 2080, 2305, 2320, 2322, 2337, 2560, 2577, 2594, 6145,
++    6160, 6400, 6402, 6417, 6672, 10240, 10274, 10512, 10786, 2053, 2068, 2308, 2310, 2325, 2565, 6148,
++    6150, 6165, 6405, 6420, 6660, 10245, 10260, 10500, 2056, 2090, 2570, 2600, 2602, 6168, 6408, 10280,
++    10282, 10792, 2113, 2128, 2130, 2145, 2368, 2385, 2400, 2625, 2640, 6208, 6210, 6225, 6240, 6465,
++    6480, 6720, 10305, 10320, 10560, 2116, 2133, 2148, 2373, 2388, 2628, 6213, 6228, 6468, 6742, 10308,
++    2121, 2136, 2376, 6216, 6505, 2176, 2193, 2433, 2448, 6273, 6288, 6528, 10402, 10914, 2181, 2196,
++    2436, 10645, 2218, 2698, 6808, 10408, 10410, 16385, 16400, 16402, 16417, 16640, 16642, 16657, 16672, 16674,
++    16897, 16912, 16914, 20480, 20482, 20497, 20512, 20514, 20737, 20752, 20754, 20769, 20992, 20994, 21009, 24577,
++    24592, 24832, 24849, 24864, 25089, 25104, 16388, 16390, 16405, 16420, 16645, 16660, 16662, 16677, 16900, 16902,
++    16917, 20485, 20500, 20502, 20517, 20740, 20742, 20757, 20772, 20997, 21012, 24580, 24582, 24597, 24612, 24837,
++    24852, 25092, 16393, 16408, 16648, 16650, 16665, 16680, 16920, 20488, 20505, 20520, 20745, 20760, 21000, 24585,
++    24600, 16448, 16450, 16465, 16480, 16482, 16705, 16720, 16722, 16737, 16960, 16962, 16977, 16992, 20545, 20560,
++    20562, 20577, 20800, 20802, 20817, 20832, 21057, 21072, 24640, 24642, 24657, 24672, 24897, 24912, 25152, 16453,
++    16468, 16470, 16485, 16708, 16710, 16725, 16740, 16965, 16980, 20548, 20550, 20565, 20580, 20805, 20820, 21060,
++    21094, 24645, 24660, 24900, 16456, 16458, 16473, 16488, 16713, 16728, 16968, 20553, 20568, 20808, 24648, 25177,
++    16513, 16528, 16545, 16768, 16770, 16785, 16800, 17025, 17040, 20608, 20610, 20625, 20640, 20865, 20880, 21120,
++    24720, 24960, 16516, 16518, 16533, 16548, 16773, 16788, 17028, 20613, 20628, 20868, 24708, 24982, 16521, 16536,
++    16776, 20616, 17408, 17410, 17425, 17440, 17665, 17680, 17682, 17697, 17920, 17922, 17937, 17952, 21505, 21520,
++    21522, 21537, 21760, 21762, 21777, 21792, 22017, 22032, 25600, 25602, 25617, 25632, 25857, 25872, 17413, 17428,
++    17430, 17445, 17668, 17670, 17685, 17700, 17925, 17940, 21508, 21510, 21525, 21540, 21765, 21780, 22020, 25605,
++    25620, 25860, 17416, 17433, 17448, 17673, 17688, 17928, 21513, 21528, 21768, 22057, 25608, 17473, 17488, 17490,
++    17505, 17728, 17730, 17745, 17760, 17985, 18000, 21568, 21570, 21585, 21600, 21825, 21840, 22080, 25665, 25680,
++    25920, 17476, 17478, 17493, 17508, 17733, 17748, 17988, 21573, 21588, 21828, 25668, 17481, 17496, 17736, 18010,
++    21576, 17536, 17538, 17553, 17568, 17793, 17808, 18048, 21633, 21648, 21888, 21922, 25728, 17541, 17556, 17796,
++    21636, 17544, 17833, 25753, 26280, 18433, 18448, 18450, 18688, 18690, 18705, 18720, 18945, 18960, 22528, 22545,
++    22560, 22785, 22800, 23040, 26640, 26880, 18436, 18438, 18453, 18468, 18693, 18708, 18948, 22533, 22548, 22788,
++    26628, 26917, 18456, 18696, 22536, 22810, 27145, 18496, 18513, 18528, 18753, 18768, 19008, 22593, 22608, 22848,
++    26688, 18501, 18516, 18756, 22596, 22630, 23140, 26950, 18504, 26968, 18561, 18576, 18816, 23185, 27040, 18564,
++    19110, 22666, 27273, 32768, 32770, 32785, 32800, 33025, 33040, 33057, 33280, 33297, 36865, 36880, 37120, 37122,
++    37137, 37152, 37377, 40960, 40977, 41217, 41232, 32773, 32788, 32805, 33028, 33030, 33045, 33060, 33285, 33300,
++    36868, 36870, 36885, 36900, 37125, 37140, 40965, 40980, 41220, 41509, 32776, 32793, 32810, 33033, 33048, 36873,
++    36888, 37128, 32833, 32848, 32850, 32865, 33088, 33090, 33105, 33120, 33345, 36928, 36930, 36945, 36960, 37185,
++    37200, 37440, 41025, 41040, 41280, 32836, 32838, 32853, 32868, 33093, 33108, 33348, 36933, 36948, 37188, 41028,
++    41062, 32841, 32856, 33096, 33385, 36936, 32896, 32913, 33153, 33168, 36993, 37008, 37248, 41602, 32901, 32916,
++    36996, 37525, 33418, 37288, 37290, 41098, 41610, 33793, 33808, 33825, 34048, 34050, 34065, 34080, 34320, 37888,
++    37890, 37905, 37920, 38145, 38160, 38400, 41985, 42000, 42240, 33796, 33813, 34053, 34068, 37893, 37908, 38148,
++    38182, 33801, 33816, 34056, 37896, 42522, 33856, 33858, 33873, 33888, 34113, 34128, 34368, 37953, 37968, 38208,
++    42048, 42322, 33861, 33876, 34116, 37956, 42340, 42565, 33864, 37978, 38488, 33921, 33936, 34176, 34450, 38016,
++    42657, 33924, 38053, 38278, 42376, 34816, 34833, 34850, 35088, 35330, 35362, 38913, 38928, 39168, 43522, 43554,
++    38916, 39445, 34826, 34858, 35338, 35368, 35370, 43018, 43048, 43050, 43560, 34881, 34896, 35136, 38976, 43105,
++    43600, 34884, 35173, 39241, 34978, 35488, 43650, 39316, 43158, 34984, 34986, 35464, 35466, 35496, 43176, 43690,
++};
++
++static __device__ __forceinline__ float vec_dot_iq2_s_q8_1_packed(
++    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
++
++    const block_iq2_s * bq2 = (const block_iq2_s *) vbq + kbx;
++
++    const int       qs_packed = get_int_b2(bq2->qs, iqs/2);
++    const uint8_t * qs        = (const uint8_t *) &qs_packed;
++
++    const int qh = bq2->qh[iqs/2];
++
++    const int       signs_packed_32 = get_int_b2(bq2->qs, QK_K/32 + iqs/2);
++    const uint8_t * signs_packed_8  = (const uint8_t *) &signs_packed_32;
++
++    const int ls0 = bq2->scales[iqs/2] & 0x0F;
++    const int ls1 = bq2->scales[iqs/2] >> 4;
++
++    int sumi0 = 0;
++    int sumi1 = 0;
++#pragma unroll
++    for (int l0 = 0; l0 < 8; l0 += 2) {
++        const unsigned index = qs[l0/2] | ((qh << (8-l0)) & 0x300);
++        const unsigned pair  = iq2s_grid_packed[index];
++        const unsigned grid_pos[2] = {
++            __byte_perm(0x002b1908u, 0, pair & 0x3333u),
++            __byte_perm(0x002b1908u, 0, (pair >> 2) & 0x3333u)
++        };
++
++        const int signs0 = __vcmpne4(((signs_packed_8[l0/2] & 0x03) << 7) | ((signs_packed_8[l0/2] & 0x0C) << 21), 0x00000000);
++        const int signs1 = __vcmpne4(((signs_packed_8[l0/2] & 0x30) << 3) | ((signs_packed_8[l0/2] & 0xC0) << 17), 0x00000000);
++
++        const int grid_l = __vsub4(grid_pos[0] ^ signs0, signs0);
++        const int grid_h = __vsub4(grid_pos[1] ^ signs1, signs1);
++
++        const int u0 = get_int_b4(bq8_1[iqs/2].qs, l0 + 0);
++        const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
++
++        if (l0 < 4) {
++            sumi0 = ggml_cuda_dp4a(grid_l, u0, sumi0);
++            sumi0 = ggml_cuda_dp4a(grid_h, u1, sumi0);
++        } else {
++            sumi1 = ggml_cuda_dp4a(grid_l, u0, sumi1);
++            sumi1 = ggml_cuda_dp4a(grid_h, u1, sumi1);
++        }
++    }
++    const int sumi = (sumi0*ls0 + sumi1*ls1 + (sumi0 + sumi1)/2)/4;
++
++    const float d = __half2float(bq2->d) * __low2float(bq8_1[iqs/2].ds);
++    return d * sumi;
++}
++
+ #define VDR_IQ3_XXS_Q8_1_MMVQ 2
+ #define VDR_IQ3_XXS_Q8_1_MMQ  2
+ 
+--- a/src/ggml-cuda/mmvq.cu
++++ b/src/ggml-cuda/mmvq.cu
+@@ -729,7 +729,7 @@
+     return 1;
+ }
+ 
+-template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false>
++template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false, bool packed_iq2s = false>
+ __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
+ static __global__ void mul_mat_vec_q(
+         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
+@@ -751,7 +751,9 @@
+     constexpr int rows_per_cuda_block = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
+     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+ 
+-    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
++    static_assert(!packed_iq2s || type == GGML_TYPE_IQ2_S, "packed IQ2_S dot requires GGML_TYPE_IQ2_S");
++    constexpr vec_dot_q_cuda_t vec_dot_q_cuda =
++        packed_iq2s ? vec_dot_iq2_s_q8_1_packed : get_vec_dot_q_cuda(type);
+ 
+     const     int tid = warp_size*threadIdx.y + threadIdx.x;
+     const     int row0 = rows_per_cuda_block*blockIdx.x;
+@@ -1176,7 +1178,7 @@
+     return {block_nums, block_dims};
+ }
+ 
+-template<ggml_type type, int c_ncols_dst, bool small_k = false, bool halve_iters = false>
++template<ggml_type type, int c_ncols_dst, bool small_k = false, bool halve_iters = false, bool packed_iq2s = false>
+ static void mul_mat_vec_q_switch_fusion(
+         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
+         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
+@@ -1194,7 +1196,7 @@
+     // activation quantisations. Larger batches keep the unfused path.
+     if (has_fusion) {
+         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
+-        ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters>, launch_params,
++        ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters, packed_iq2s>, launch_params,
+              vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
+              channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+              sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
+@@ -1202,7 +1204,7 @@
+     }
+ 
+     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
+-    ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters>, launch_params,
++    ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters, packed_iq2s>, launch_params,
+         vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
+         channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+         sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
+@@ -1361,9 +1363,18 @@
+             // static, else MSVC lambda capture breaks the constexpr uses below
+             static constexpr int c_ncols_dst = 1;
+ 
++            // ZeroMoE: packed codebook only for the sm_75 IQ2_S gate/up routed
++            // decode shape specialized by patch 0048 (four rows, small_k=true).
++            const bool use_packed_iq2s =
++                type == GGML_TYPE_IQ2_S && has_ids && c_ncols_dst == 1 &&
++                nchannels_dst == 6 && table_id == MMVQ_PARAMETERS_TURING &&
++                GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_TURING &&
++                ncols_x == 5120 && nrows_x == 2304;
++
+             // Tag types keep the flags compile-time, so __launch_bounds__ matches what is launched.
+-            const auto launch = [&](auto small_k_tag, auto halve_iters_tag) {
++            const auto launch = [&](auto small_k_tag, auto halve_iters_tag, auto packed_iq2s_tag) {
+                 constexpr bool c_small_k = decltype(small_k_tag)::value;
++                constexpr bool c_packed_iq2s = decltype(packed_iq2s_tag)::value;
+                 // Types the table does not promote would compile a second, identical kernel.
+                 constexpr bool c_promoted =
+                     calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GB10, false, true) !=
+@@ -1373,7 +1384,7 @@
+ 
+                 const std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst + (fusion.shared_up != nullptr),
+                                                                               nsamples_dst, warp_size, table_id, c_small_k, c_halve_iters);
+-                mul_mat_vec_q_switch_fusion<type, c_ncols_dst, c_small_k, c_halve_iters>(
++                mul_mat_vec_q_switch_fusion<type, c_ncols_dst, c_small_k, c_halve_iters, c_packed_iq2s>(
+                     vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                     channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
+                     stride_sample_x, stride_sample_y, stride_sample_dst, dims.first, dims.second, 0, ids_stride,
+@@ -1381,11 +1392,19 @@
+             };
+ 
+             if (should_use_small_k(c_ncols_dst)) {
+-                launch(std::true_type{},  std::false_type{});
++                if constexpr (type == GGML_TYPE_IQ2_S) {
++                    if (use_packed_iq2s) {
++                        launch(std::true_type{}, std::false_type{}, std::true_type{});
++                    } else {
++                        launch(std::true_type{}, std::false_type{}, std::false_type{});
++                    }
++                } else {
++                    launch(std::true_type{}, std::false_type{}, std::false_type{});
++                }
+             } else if (should_halve_iters()) {
+-                launch(std::false_type{}, std::true_type{});
++                launch(std::false_type{}, std::true_type{}, std::false_type{});
+             } else {
+-                launch(std::false_type{}, std::false_type{});
++                launch(std::false_type{}, std::false_type{}, std::false_type{});
+             }
+         } break;
+         case 2: {
