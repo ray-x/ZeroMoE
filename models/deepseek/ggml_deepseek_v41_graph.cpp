@@ -2597,6 +2597,27 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
              (unsigned long long)tag_submit_ns, (unsigned long long)tag_loop_done_ns,
              (unsigned long long)now_ns);
   }
+  if (e.dsv41_decode_prefetch_predict && g.decode_mode && g.S == 1) {
+    const auto &tl = e.dsv41_decode_prefetch_layers;
+    if (std::find(tl.begin(), tl.end(), site.layer) != tl.end()) {
+      for (int expert = 0; expert < c.n_experts; ++expert) {
+        if (!scratch->expert_freq[(size_t)expert]) continue;
+        const char *kind = "other";
+        int gpu = -1;
+        if (cpu_routed[(size_t)expert]) {
+          kind = "cpu";
+        } else if (pending_locations[(size_t)expert]) {
+          kind = "upload";
+          gpu = pending_locations[(size_t)expert]->gpu_id;
+        } else if (held_locations[(size_t)expert]) {
+          kind = "resident";
+          gpu = held_locations[(size_t)expert]->gpu_id;
+        }
+        LOG_INFO("[DSV41-PROUTE] pos=%d layer=%d expert=%d kind=%s gpu=%d\n",
+                 tag_pos, site.layer, expert, kind, gpu);
+      }
+    }
+  }
   Logger::instance().log(g.decode_mode ? LogLevel::DEBUG : LogLevel::INFO,
            "[DSV41-CACHE-MOE] layer=%d tokens=%d held=%zu misses=%d "
            "staged=%d cpu_spill=%zu deferred=%zu round_capacity=%d helper_slots=%d "

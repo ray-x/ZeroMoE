@@ -1386,6 +1386,11 @@ struct EngineConfig {
   // Opt-in merge-readiness A/B: classify CPU misses and submit the CPU lane
   // job before dispatching demand uploads, instead of after the upload loop.
   bool deepseek_decode_cpu_early_submit = false;
+  // Prediction-only next-layer prefetch trial on the active GPU-HC decode
+  // graph. Computes one predicted next-layer expert per listed target layer
+  // (default 35..39) on the GPU, reads it back and logs it without transfers.
+  bool deepseek_decode_prefetch_predict = false;
+  std::vector<int> deepseek_decode_prefetch_layers;
   // Leave this many VRAM cache slots unfilled and evictable for graph-time
   // staging. Strict residency places the corresponding source experts in
   // DDR so a graph upload cannot evict the only resident copy.
@@ -3035,6 +3040,13 @@ inline bool EngineConfig::load(const std::string &path) {
       "deepseek_decode_profile_tags", deepseek_decode_profile_tags);
   deepseek_decode_cpu_early_submit = doc.root.get_bool(
       "deepseek_decode_cpu_early_submit", deepseek_decode_cpu_early_submit);
+  deepseek_decode_prefetch_predict = doc.root.get_bool(
+      "deepseek_decode_prefetch_predict", deepseek_decode_prefetch_predict);
+  deepseek_decode_prefetch_layers =
+      doc.root.get_int_array("deepseek_decode_prefetch_layers");
+  if (deepseek_decode_prefetch_predict &&
+      deepseek_decode_prefetch_layers.empty())
+    deepseek_decode_prefetch_layers = {35, 36, 37, 38, 39};
   full_moe_vram_dynamic_slots =
       (int)doc.root.get_int("full_moe_vram_dynamic_slots", full_moe_vram_dynamic_slots);
   full_moe_vram_dynamic_slots_explicit = doc.root.has("full_moe_vram_dynamic_slots");

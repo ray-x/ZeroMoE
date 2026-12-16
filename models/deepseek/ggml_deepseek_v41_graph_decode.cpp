@@ -80,6 +80,12 @@ struct DecodeGraph : FullGraph {
   // The target layer has a per-layer dynamic VRAM reserve, so its real route can
   // consume the prefetched slot or evict it after the copy finishes.
   std::vector<PendingPrefetchSource> pending_prefetch_sources;
+  struct PrefetchPrediction {
+    int source_layer = -1;
+    int target_layer = -1;
+    ggml_tensor *value = nullptr;
+  };
+  std::vector<PrefetchPrediction> prefetch_preds;
   uint64_t prefetch_candidates = 0;
   uint64_t prefetch_disk_hints = 0;
   uint64_t prefetch_ram_only = 0;
@@ -265,6 +271,69 @@ ggml_tensor *weight(DecodeGraph &g, const std::string &name) {
   ggml_set_name(t, name.c_str());
   g.weights.emplace(name, t);
   return t;
+}
+
+ggml_tensor *prefetch_weight(DecodeGraph &g, const std::string &name) {
+  if (auto it = g.weights.find(name); it != g.weights.end())
+    return it->second;
+  const auto *q = resident(*g.engine, name);
+  if (!q || !type_ok(q->meta.type)) return nullptr;
+  std::vector<int64_t> shape(q->meta.shape.begin(), q->meta.shape.end());
+  ggml_tensor *t = new_tensor(g.ctx, static_cast<ggml_type>(q->meta.type), shape);
+  if (!t || ggml_nbytes(t) > q->meta.size_bytes) return nullptr;
+  if (q->device_ptr) {
+    t->data = q->device_ptr;
+    t->buffer = g.dense.buffer;
+  } else {
+    t = resident_tensor(g, g.ctx, name);
+    if (!t) return nullptr;
+  }
+  ggml_set_name(t, name.c_str());
+  g.weights.emplace(name, t);
+  return t;
+}
+
+bool add_prefetch_prediction(DecodeGraph &g, int source, int target, ggml_tensor *res) {
+  auto &c = g.engine->model_file.architecture_config;
+  const std::string p = "blk." + std::to_string(target) + ".";
+  auto *norm = prefetch_weight(g, p + "ffn_norm.weight");
+  auto *router = prefetch_weight(g, p + "ffn_gate_inp.weight");
+  auto *bias = prefetch_weight(g, p + "exp_probs_b.bias");
+  if (!norm || !router) {
+    LOG_WARN("[DSV41-PREDICT] target layer=%d missing router/norm weight; prediction skipped\n",
+             target);
+    return false;
+  }
+  auto *hidden = ggml_reshape_2d(g.ctx,
+      ggml_view_1d(g.ctx, res, g.D, 0), g.D, 1);
+  auto *normed = ggml_mul(g.ctx, ggml_rms_norm(g.ctx, hidden, c.eps), norm);
+  auto *logits = ggml_mul_mat(g.ctx, router, normed);
+  auto *probs = ggml_sqrt(g.ctx, ggml_softplus(g.ctx, logits));
+  if (bias) probs = ggml_add(g.ctx, probs, bias);
+  auto *pred = ggml_argmax(g.ctx, probs);
+  if (!hidden || !normed || !logits || !probs || !pred) return false;
+  for (ggml_tensor *t : {hidden, normed, logits, probs, pred})
+    ggml_backend_sched_set_tensor_backend(g.sched, t, g.cuda);
+  ggml_set_name(pred, ("dsv41_pred_l" + std::to_string(target)).c_str());
+  ggml_set_output(pred);
+  ggml_build_forward_expand(g.graph, pred);
+  g.prefetch_preds.push_back({source, target, pred});
+  return true;
+}
+
+void read_prefetch_predictions(DecodeGraph &g, int pos) {
+  if (g.prefetch_preds.empty() || !g.engine->dsv41_decode_prefetch_predict) return;
+  const auto t0 = std::chrono::steady_clock::now();
+  for (const auto &p : g.prefetch_preds) {
+    int32_t id = -1;
+    ggml_backend_tensor_get(p.value, &id, 0, sizeof(int32_t));
+    LOG_INFO("[DSV41-PREDICT] pos=%d source_layer=%d target_layer=%d expert=%d\n",
+             pos, p.source_layer, p.target_layer, (int)id);
+  }
+  const double us = std::chrono::duration<double, std::micro>(
+      std::chrono::steady_clock::now() - t0).count();
+  LOG_INFO("[DSV41-PREDICT-COST] pos=%d layers=%zu d2h_us=%.1f\n",
+           pos, g.prefetch_preds.size(), us);
 }
 
 void engram_node(ggml_tensor *dst, const ggml_tensor *a, int ith, int,
@@ -1588,6 +1657,16 @@ bool build(DecodeGraph &g) {
     if (gpu_hc_decode) {
       res = hc_post(g, g.ctx, ffn_out, res, gpu_post, gpu_comb);
       if (!res) return nullptr;
+      if (g.S == 1 && g.engine->dsv41_decode_prefetch_predict) {
+        const int target = l + 1;
+        const auto &tl = g.engine->dsv41_decode_prefetch_layers;
+        if (target < g.n_layers &&
+            std::find(tl.begin(), tl.end(), target) != tl.end()) {
+          if (!add_prefetch_prediction(g, l, target, res))
+            LOG_WARN("[DSV41-PREDICT] prediction node unavailable source_layer=%d target_layer=%d\n",
+                     l, target);
+        }
+      }
     } else {
       ggml_tensor *post_ffn_args[] = {ffn_out, res};
       res = ggml_custom_4d(
@@ -2228,6 +2307,7 @@ bool deepseek_v41_full_graph_decode_run(StreamingEngine &e, float *hidden,
     // legacy forward would apply state transitions twice: fail the request.
     throw std::runtime_error("DeepSeek-V4.1 decode graph compute failed");
   }
+  read_prefetch_predictions(g, pos);
   ggml_backend_tensor_get(g.output, hidden, 0, g.D * sizeof(float));
   ggml_backend_tensor_get(g.final_streams, e.hc_stream_data(), 0,
                            g.D * g.HC * sizeof(float));
@@ -2348,6 +2428,7 @@ bool deepseek_v41_decode_range_run(StreamingEngine &e, int lo, int hi, int pos, 
   v41_repin_after_pass();
   if (status != GGML_STATUS_SUCCESS)
     throw std::runtime_error("DeepSeek-V4.1 decode range graph compute failed");
+  read_prefetch_predictions(g, pos);
   if (io.streams_out)
     ggml_backend_tensor_get(g.final_streams, io.streams_out, 0, (size_t)g.D * g.HC * sizeof(float));
   if (io.carry_out && g.dsv41_final_pre_mix)

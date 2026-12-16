@@ -807,9 +807,11 @@ std::expected<void, std::string> EngineRunner::setup_vram_expert_cache() {
              config.deepseek_decode_cpu_admission_copies_per_token,
              gpu.topology.expert_size_class_layout
                  ? "size-class decode demand" : "non-size-class (inactive)");
-    LOG_INFO("[DSV41-CACHE-POLICY] profile_tags=%d cpu_early_submit=%d\n",
+    LOG_INFO("[DSV41-CACHE-POLICY] profile_tags=%d cpu_early_submit=%d prefetch_predict=%d prefetch_layers=%zu\n",
              config.deepseek_decode_profile_tags ? 1 : 0,
-             config.deepseek_decode_cpu_early_submit ? 1 : 0);
+             config.deepseek_decode_cpu_early_submit ? 1 : 0,
+             config.deepseek_decode_prefetch_predict ? 1 : 0,
+             config.deepseek_decode_prefetch_layers.size());
   }
   return {};
 }
