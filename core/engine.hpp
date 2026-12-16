@@ -393,6 +393,9 @@ public:
     std::atomic<int> dsv41_decode_moe_miss_strategy{0};
     int dsv41_miss_upload_device = -1;  // preferred CUDA device for decode-miss uploads (-1: round robin)
     int dsv41_decode_cpu_reuse_window = 64;  // decode-token window for CPU-miss reuse logging
+    bool dsv41_decode_cpu_admission = false;
+    int dsv41_decode_cpu_admission_min_misses = 2;
+    int dsv41_decode_cpu_admission_copies_per_token = 1;
     int dsv41_prefill_expert_rounds = 0;  // extra GPU rounds per layer for prefill experts without a VRAM slot
     int dsv41_prefill_helper_slots = 0;  // those rounds also on the second GPU, with this many staging slots there
     // Threads of the DeepSeek decode CPU lane; 0 = physical cores minus one, which stays free for the main thread

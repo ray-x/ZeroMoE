@@ -346,6 +346,11 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
   engine.decode_async_prewarm_nonblocking = mode == "async";
   engine.dsv41_miss_upload_device = config.deepseek_miss_upload_device;
   engine.dsv41_decode_cpu_reuse_window = config.deepseek_decode_cpu_reuse_window;
+  engine.dsv41_decode_cpu_admission = config.deepseek_decode_cpu_admission;
+  engine.dsv41_decode_cpu_admission_min_misses =
+      config.deepseek_decode_cpu_admission_min_misses;
+  engine.dsv41_decode_cpu_admission_copies_per_token =
+      config.deepseek_decode_cpu_admission_copies_per_token;
   engine.dsv41_prefill_expert_rounds = config.deepseek_prefill_expert_rounds;
   engine.dsv41_prefill_helper_slots = config.deepseek_prefill_helper_slots;
   engine.dsv41_prefill_read_ahead = config.deepseek_prefill_read_ahead;

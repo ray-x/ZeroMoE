@@ -469,6 +469,50 @@ bool test_compact_vram_slot_planner() {
         hold_topology.expert_vram_cache[0].layer_idx == -1;
     ok = ok && hold_acquired && held_slot_protected && released_slot_reusable;
 
+    // Admission victim filter: a recurring CPU miss may displace only a
+    // compatible victim whose hit_count does not exceed its observed reuse
+    // count; hotter victims are skipped without mutating their slots, and an
+    // unrestricted request still picks the normal coldest victim.
+    GpuTopology hit_topology;
+    auto add_hit_slot = [&](int expert, uint64_t clock, uint32_t hits) {
+        ExpertLocation slot;
+        slot.gpu_id = 0;
+        slot.device_ptr = held_bytes.data();
+        slot.size = held_bytes.size();
+        slot.pool_layer = -1;
+        slot.layer_idx = 3;
+        slot.expert_id = expert;
+        slot.last_used_clock = clock;
+        slot.hit_count = hits;
+        slot.upload_ready = true;
+        hit_topology.expert_vram_cache.push_back(slot);
+    };
+    add_hit_slot(20, 1, 5);
+    add_hit_slot(21, 10, 1);
+    hit_topology.expert_vram_cache_cap = 2;
+    hit_topology.unpinned_slot_indices = {0, 1};
+    const uint64_t saved_bonus =
+        ExpertLocation::freq_bonus_ticks_value;
+    ExpertLocation::freq_bonus_ticks_value = 0;  // make slot 0 the coldest
+    ExpertLocation *limited = hit_topology.evict_lru(
+        1, nullptr, nullptr, -1, 3, false, false, 2);
+    const bool limited_skips_hot = limited ==
+        &hit_topology.expert_vram_cache[1] &&
+        hit_topology.expert_vram_cache[0].layer_idx == 3;
+    // Once the chosen victim is cleared, its slot is empty again; remove it
+    // from the candidate set so the repeated test exercises the hot-slot skip.
+    hit_topology.unpinned_slot_indices = {0};
+    const bool restricted_rejects_only_hot =
+        hit_topology.evict_lru(1, nullptr, nullptr, -1, 3, false, false, 1)
+            == nullptr &&
+        hit_topology.expert_vram_cache[0].layer_idx == 3;
+    const bool unrestricted_takes_hot =
+        hit_topology.evict_lru(1, nullptr, nullptr, -1, 3) ==
+        &hit_topology.expert_vram_cache[0];
+    ExpertLocation::freq_bonus_ticks_value = saved_bonus;
+    ok = ok && limited_skips_hot && restricted_rejects_only_hot &&
+         unrestricted_takes_hot;
+
     std::cout << "  counts=";
     for (int count : counts) std::cout << count << " ";
     std::cout << "used=" << used << " bytes, hybrid-static-used="

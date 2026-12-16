@@ -3381,7 +3381,8 @@ public:
                               int* out_old_expert = nullptr, int restrict_gpu_id = -1,
                               int required_layer = -1,
                               bool skip_dynamic_reserve = false,
-                              bool decode_demand_policy = false) {
+                              bool decode_demand_policy = false,
+                              uint32_t max_victim_hits = UINT32_MAX) {
         GPU_TOPO_TIMED_LOCK(lock);
         // Whole-function cost -- never directly timed before. Unlike a plain
         // comparison-only scan, this loop can call cudaEventQuery (a real
@@ -3428,6 +3429,10 @@ public:
                 continue;  // never truncate an expert into a smaller compact slot
             }
             if (loc.layer_idx == -1) { victim = &loc; break; } // empty slot preferred
+            if (max_victim_hits != UINT32_MAX &&
+                loc.hit_count > max_victim_hits) {
+                continue;  // admission policy: do not displace a hotter resident
+            }
             // Defensive only, should be unreachable by construction: if a
             // slot in unpinned_slot_indices is somehow ALSO pinned (a
             // maintenance-site desync between pin_expert and this vector --
@@ -3744,7 +3749,8 @@ public:
                                    const uint8_t* host_data, size_t bytes,
                                    int target_gpu_id = -1,
                                    bool startup_plain_copy = false,
-                                   bool decode_demand_policy = false) {
+                                   bool decode_demand_policy = false,
+                                   uint32_t max_victim_hits = UINT32_MAX) {
         if (expert_vram_cache_cap == 0 || !host_data || bytes == 0) return nullptr;
         GPU_TOPO_TIMED_LOCK(lock);
 
@@ -3758,7 +3764,7 @@ public:
             bytes, &old_layer, &old_expert, target_gpu_id, layer,
             startup_plain_copy && expert_compact_layout &&
                 (expert_size_class_layout || expert_compact_shared_dynamic_slots > 0),
-            decode_demand_policy);
+            decode_demand_policy, max_victim_hits);
         if (!slot || !slot->device_ptr) {
             // Previously silent -- a real run showed this path (or the
             // cudaMemcpy failure below) responsible for a startup preload
@@ -3998,7 +4004,8 @@ public:
                                          int target_gpu_id = -1,
                                          bool src_already_pinned = false,
                                          bool prefer_bounce = false,
-                                         bool decode_demand_policy = false) {
+                                         bool decode_demand_policy = false,
+                                         uint32_t max_victim_hits = UINT32_MAX) {
         if (expert_vram_cache_cap == 0 || !host_data || bytes == 0) return nullptr;
         GPU_TOPO_TIMED_LOCK(lock);
         // Whole-function cost -- had ZERO instrumentation of any kind before
@@ -4037,7 +4044,7 @@ public:
         }
 
         ExpertLocation* slot = evict_lru(bytes, nullptr, nullptr, target_gpu_id, layer,
-                                         false, decode_demand_policy);
+                                         false, decode_demand_policy, max_victim_hits);
         if (!slot || !slot->device_ptr) return nullptr;
 
         size_t copy_bytes = std::min(bytes, slot->size);

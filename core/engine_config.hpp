@@ -1372,6 +1372,13 @@ struct EngineConfig {
   // Aging window (decode tokens) for the per-(layer, expert) CPU-served
   // decode-miss reuse counter used by the admission experiment logs.
   int deepseek_decode_cpu_reuse_window = 64;
+  // Opt-in decode CPU-miss admission: after a CPU-served DDR expert repeats
+  // within the reuse window, try a normal demand upload when an eligible
+  // victim on the destination GPU is no hotter than the observed reuse
+  // count. Failed admission falls back to the CPU lane.
+  bool deepseek_decode_cpu_admission = false;
+  int deepseek_decode_cpu_admission_min_misses = 2;
+  int deepseek_decode_cpu_admission_copies_per_token = 1;
   // Leave this many VRAM cache slots unfilled and evictable for graph-time
   // staging. Strict residency places the corresponding source experts in
   // DDR so a graph upload cannot evict the only resident copy.
@@ -3006,6 +3013,17 @@ inline bool EngineConfig::load(const std::string &path) {
       doc.root.get_int("deepseek_decode_cpu_reuse_window",
                        deepseek_decode_cpu_reuse_window),
       0, 65535);
+  deepseek_decode_cpu_admission = doc.root.get_bool(
+      "deepseek_decode_cpu_admission", deepseek_decode_cpu_admission);
+  deepseek_decode_cpu_admission_min_misses = (int)std::clamp<long long>(
+      doc.root.get_int("deepseek_decode_cpu_admission_min_misses",
+                       deepseek_decode_cpu_admission_min_misses),
+      1, 65535);
+  deepseek_decode_cpu_admission_copies_per_token =
+      (int)std::clamp<long long>(
+          doc.root.get_int("deepseek_decode_cpu_admission_copies_per_token",
+                           deepseek_decode_cpu_admission_copies_per_token),
+          0, 1024);
   full_moe_vram_dynamic_slots =
       (int)doc.root.get_int("full_moe_vram_dynamic_slots", full_moe_vram_dynamic_slots);
   full_moe_vram_dynamic_slots_explicit = doc.root.has("full_moe_vram_dynamic_slots");

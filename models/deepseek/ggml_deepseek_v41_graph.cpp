@@ -177,6 +177,16 @@ struct V41DecodeLaneStats {
   // see how many CPU misses are recurring identities before enabling admission.
   uint64_t cpu_reuse_first = 0, cpu_reuse_repeat = 0;
   uint64_t cpu_reuse_hist[4] = {0, 0, 0, 0};
+  // Opt-in CPU-miss admission experiment: candidate repeat misses, admitted
+  // uploads, and reasons admission did not proceed.
+  uint64_t cpu_admit_candidates = 0, cpu_admit_success = 0;
+  uint64_t cpu_admit_no_victim = 0, cpu_admit_budget_skips = 0;
+  int cpu_admit_pos = -1;
+  int cpu_admit_copies = 0;
+  bool cpu_admit_enabled = false;
+  int cpu_admit_min_misses = 0;
+  int cpu_admit_copies_per_token = 0;
+  int cpu_reuse_window = 0;
 } g_v41_decode_lane_stats;
 
 struct V41PrefillSite {
@@ -1265,9 +1275,14 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   int gpu_misses = 0;
   size_t decode_ddr_miss_ordinal = 0;
   int staged_misses = 0;
-  // Group CPU-served decode misses by their aging reuse count (per layer and
-  // expert) before any admission policy changes runtime behavior.
-  auto note_cpu_miss_reuse = [&](int expert) {
+  // Record a CPU-served decode miss in the aging reuse counter and return its
+  // current reuse count. Kept side-effect complete for the admission gate.
+  auto note_cpu_miss_reuse = [&](int expert) -> int {
+    auto &st = g_v41_decode_lane_stats;
+    st.cpu_reuse_window = e.dsv41_decode_cpu_reuse_window;
+    st.cpu_admit_enabled = e.dsv41_decode_cpu_admission;
+    st.cpu_admit_min_misses = e.dsv41_decode_cpu_admission_min_misses;
+    st.cpu_admit_copies_per_token = e.dsv41_decode_cpu_admission_copies_per_token;
     if (site.cpu_reuse_count.size() != (size_t)c.n_experts)
       site.cpu_reuse_count.assign((size_t)c.n_experts, 0);
     if (site.cpu_reuse_last_pos.size() != (size_t)c.n_experts)
@@ -1277,7 +1292,6 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
         site.cpu_reuse_count[(size_t)expert],
         site.cpu_reuse_last_pos[(size_t)expert], pos,
         e.dsv41_decode_cpu_reuse_window);
-    auto &st = g_v41_decode_lane_stats;
     if (reuse <= 1) {
       ++st.cpu_reuse_first;
     } else {
@@ -1285,12 +1299,46 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       const int bucket = reuse == 2 ? 0 : reuse <= 4 ? 1 : reuse <= 8 ? 2 : 3;
       ++st.cpu_reuse_hist[bucket];
     }
+    return reuse;
   };
   // CPU-selected DDR misses have no VRAM location by design. Keep them out
   // of the async-upload completion validation below; their pinned DDR blocks
   // are consumed by the CPU lane and merged into the graph output separately.
   std::vector<uint8_t> cpu_routed((size_t)c.n_experts, 0);
   std::vector<MoEExpertBlock *> batch_blocks((size_t)c.n_experts, nullptr);
+  auto serve_cpu_miss = [&](int expert, bool lane_read_only) {
+    site.cpu_experts.push_back(expert);
+    cpu_routed[(size_t)expert] = 1;
+    if (lane_read_only) return;  // read by the CPU lane itself
+    // Normally every CPU-selected miss is already pinned by the
+    // batched load_ids pass. A concurrent cache promotion can make a
+    // routed VRAM hit disappear between that classification and this
+    // dispatch. Full-residency mode keeps an authoritative DDR source,
+    // so recover the exact expert from that tier instead of failing the
+    // entire request or attempting an H2D miss path.
+    if (!ram_pins.blocks[(size_t)expert]) {
+      auto *recovered = ram->get_expert(e, site.layer, expert);
+      if (!recovered || !recovered->slab_buffer)
+        throw std::runtime_error(
+            "DeepSeek CPU decode miss escaped the batched DDR set and "
+            "has no resident DDR source: layer=" +
+            std::to_string(site.layer) + " expert=" +
+            std::to_string(expert));
+      ram->ram_pin(*recovered);
+      ram_pins.blocks[(size_t)expert] = recovered;
+      batch_blocks[(size_t)expert] = recovered;
+      LOG_WARN("[DSV41-CACHE-MOE-CPU] layer=%d expert=%d recovered a DDR-resident CPU miss omitted by the initial cache snapshot\n",
+               site.layer, expert);
+    }
+    auto *miss_block = ram_pins.blocks[(size_t)expert];
+    if (!miss_block || !miss_block->slab_buffer)
+      throw std::runtime_error(
+          "DeepSeek CPU decode miss lost its pinned DDR source: layer=" +
+          std::to_string(site.layer) + " expert=" +
+          std::to_string(expert));
+    cpu_spill_pins.blocks[(size_t)expert] =
+        ram_pins.take((size_t)expert);
+  };
   std::vector<int> load_ids;
   if (site.cpu_cold_prefill) {
     // Protect all routed cache hits before uploading misses. Otherwise an
@@ -1518,49 +1566,40 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
                   strategy, decode_ddr_miss_ordinal++));
           if (!cpu_miss && !lane_read_ids.empty()) ++g_v41_decode_lane_stats.read_layer_ddr_misses;
         }
-        if (cpu_miss && lane_read[(size_t)expert]) {
-          ++misses;
-          note_cpu_miss_reuse(expert);
-          site.cpu_experts.push_back(expert);
-          cpu_routed[(size_t)expert] = 1;
-          continue;  // read by the CPU lane
-        }
+        bool admission_attempt = false;
+        uint32_t admission_max_victim_hits = UINT32_MAX;
         if (cpu_miss) {
           ++misses;
-          note_cpu_miss_reuse(expert);
-          site.cpu_experts.push_back(expert);
-          cpu_routed[(size_t)expert] = 1;
-          // Normally every CPU-selected miss is already pinned by the
-          // batched load_ids pass. A concurrent cache promotion can make a
-          // routed VRAM hit disappear between that classification and this
-          // dispatch. Full-residency mode keeps an authoritative DDR source,
-          // so recover the exact expert from that tier instead of failing the
-          // entire request or attempting an H2D miss path.
-          if (!ram_pins.blocks[(size_t)expert]) {
-            auto *recovered = ram->get_expert(e, site.layer, expert);
-            if (!recovered || !recovered->slab_buffer)
-              throw std::runtime_error(
-                  "DeepSeek CPU decode miss escaped the batched DDR set and "
-                  "has no resident DDR source: layer=" +
-                  std::to_string(site.layer) + " expert=" +
-                  std::to_string(expert));
-            ram->ram_pin(*recovered);
-            ram_pins.blocks[(size_t)expert] = recovered;
-            batch_blocks[(size_t)expert] = recovered;
-            LOG_WARN("[DSV41-CACHE-MOE-CPU] layer=%d expert=%d recovered a DDR-resident CPU miss omitted by the initial cache snapshot\n",
-                     site.layer, expert);
+          const int reuse = note_cpu_miss_reuse(expert);
+          const bool lane = lane_read[(size_t)expert] != 0;
+          if (!lane && g.decode_mode && g.S == 1 && site.cpu_cold_graph &&
+              e.dsv41_decode_cpu_admission &&
+              reuse >= e.dsv41_decode_cpu_admission_min_misses) {
+            auto &st = g_v41_decode_lane_stats;
+            const int pos = site.decode_pos ? *site.decode_pos : 0;
+            if (st.cpu_admit_pos != pos) {
+              st.cpu_admit_pos = pos;
+              st.cpu_admit_copies = 0;
+            }
+            ++st.cpu_admit_candidates;
+            if (e.dsv41_decode_cpu_admission_copies_per_token > 0 &&
+                st.cpu_admit_copies <
+                    e.dsv41_decode_cpu_admission_copies_per_token) {
+              cpu_miss = false;
+              admission_attempt = true;
+              admission_max_victim_hits =
+                  (uint32_t)std::min(reuse, 65535);
+            } else {
+              ++st.cpu_admit_budget_skips;
+            }
           }
-          auto *block = ram_pins.blocks[(size_t)expert];
-          if (!block || !block->slab_buffer)
-            throw std::runtime_error(
-                "DeepSeek CPU decode miss lost its pinned DDR source: layer=" +
-                std::to_string(site.layer) + " expert=" +
-                std::to_string(expert));
-          cpu_spill_pins.blocks[(size_t)expert] =
-              ram_pins.take((size_t)expert);
-          continue;
+          if (cpu_miss) {
+            serve_cpu_miss(expert, lane);
+            continue;
+          }
+        } else {
+          ++misses;
         }
-        ++misses;
         auto* block = batch_blocks[(size_t)expert];
         if (!block) {
           block = ram->get_expert(e, site.layer, expert);
@@ -1582,7 +1621,8 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
             loc = topo->upload_expert_async(site.layer, expert, block->slab_buffer,
                                             bytes, preferred, block->slab_pinned,
                                             prefer_bounce_upload,
-                                            decode_demand_evict);
+                                            decode_demand_evict,
+                                            admission_max_victim_hits);
             // The preferred GPU often has no free slot for this layer. Try any
             // GPU asynchronously before the synchronous fallback below, which
             // copies on the copy stream and blocks the host until everything
@@ -1594,7 +1634,8 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
               loc = topo->upload_expert_async(site.layer, expert, block->slab_buffer,
                                               bytes, -1, block->slab_pinned,
                                               prefer_bounce_upload,
-                                              decode_demand_evict);
+                                              decode_demand_evict,
+                                              admission_max_victim_hits);
             if (loc) {
               // Protect the slot before another cache worker can observe its
               // completed event and evict it. The graph will not read the data
@@ -1609,7 +1650,13 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
             }
           }
           if (loc && upload_was_already_ready) ram_pins.release((size_t)expert);
-          if (loc) continue;
+          if (loc) {
+            if (admission_attempt) {
+              ++g_v41_decode_lane_stats.cpu_admit_success;
+              ++g_v41_decode_lane_stats.cpu_admit_copies;
+            }
+            continue;
+          }
         }
         if (async_upload) {
           // A size-class prefill can defer a miss to a graph round instead of
@@ -1630,10 +1677,12 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
           {
             std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
             loc = topo->upload_expert(site.layer, expert, block->slab_buffer, bytes,
-                                      preferred, false, decode_demand_evict);
+                                      preferred, false, decode_demand_evict,
+                                      admission_max_victim_hits);
             if (!loc)
               loc = topo->upload_expert(site.layer, expert, block->slab_buffer, bytes,
-                                        -1, false, decode_demand_evict);
+                                        -1, false, decode_demand_evict,
+                                        admission_max_victim_hits);
             if (loc && loc->device_ptr && loc->upload_ready) {
               if (!topo->hold_for_compute(site.layer, expert, loc->device_ptr, false))
                 throw std::runtime_error(
@@ -1645,11 +1694,23 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
           if (loc) ram_pins.release((size_t)expert);
         } else {
           loc = topo->upload_expert(site.layer, expert, block->slab_buffer, bytes,
-                                    preferred, false, decode_demand_evict);
+                                    preferred, false, decode_demand_evict,
+                                    admission_max_victim_hits);
           if (!loc)
             loc = topo->upload_expert(site.layer, expert, block->slab_buffer, bytes,
-                                      -1, false, decode_demand_evict);
+                                      -1, false, decode_demand_evict,
+                                      admission_max_victim_hits);
           if (loc) ram_pins.release((size_t)expert);
+        }
+        if (admission_attempt) {
+          if (loc && loc->device_ptr && loc->upload_ready) {
+            ++g_v41_decode_lane_stats.cpu_admit_success;
+            ++g_v41_decode_lane_stats.cpu_admit_copies;
+          } else {
+            ++g_v41_decode_lane_stats.cpu_admit_no_victim;
+            serve_cpu_miss(expert, false);
+            continue;
+          }
         }
       }
       // H2D-only prefill has no CPU lane to absorb a full size-class pool.
@@ -3678,11 +3739,19 @@ void v41_decode_lane_stats_log_and_reset(uint64_t tokens) {
     LOG_INFO("[DSV41-DECODE-ROUTE-NODE] per token: route %.3f + upload %.3f + payload %.3f = %.3f ms over %.1f layers\n",
              s.node_route_ms / n, s.node_upload_ms / n, s.node_payload_ms / n,
              (s.node_route_ms + s.node_upload_ms + s.node_payload_ms) / n, s.layers / n);
-    LOG_INFO("[DSV41-DECODE-REUSE] cpu_misses=%llu first=%llu repeat=%llu (2nd=%llu 3-4th=%llu 5-8th=%llu 9+=%llu)\n",
+    LOG_INFO("[DSV41-DECODE-REUSE] window=%d cpu_misses=%llu first=%llu repeat=%llu (2nd=%llu 3-4th=%llu 5-8th=%llu 9+=%llu)\n",
+             s.cpu_reuse_window,
              (unsigned long long)(s.cpu_reuse_first + s.cpu_reuse_repeat),
              (unsigned long long)s.cpu_reuse_first, (unsigned long long)s.cpu_reuse_repeat,
              (unsigned long long)s.cpu_reuse_hist[0], (unsigned long long)s.cpu_reuse_hist[1],
              (unsigned long long)s.cpu_reuse_hist[2], (unsigned long long)s.cpu_reuse_hist[3]);
+    LOG_INFO("[DSV41-DECODE-ADMIT] enabled=%d min_misses=%d copies_per_token=%d candidates=%llu admitted=%llu no_victim=%llu budget_skips=%llu\n",
+             s.cpu_admit_enabled ? 1 : 0, s.cpu_admit_min_misses,
+             s.cpu_admit_copies_per_token,
+             (unsigned long long)s.cpu_admit_candidates,
+             (unsigned long long)s.cpu_admit_success,
+             (unsigned long long)s.cpu_admit_no_victim,
+             (unsigned long long)s.cpu_admit_budget_skips);
   }
   s = V41DecodeLaneStats{};
 }
