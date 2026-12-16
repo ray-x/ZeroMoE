@@ -3536,7 +3536,11 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
     int round_cap = capacity;
     int pool_layers = 0;
     int overflow = 0;
-    int slots_per_round = capacity;
+    const bool helper_planned = g.engine->dsv41_prefill_helper_slots > 0 &&
+        g.gpu1 && topo.expert_compact_layout &&
+        (size_t)layer < topo.expert_layer_slab_bytes.size();
+    int slots_per_round = capacity +
+        (helper_planned ? g.engine->dsv41_prefill_helper_slots : 0);
     if (ptr->cpu_cold_prefill) {
       const int layer_pool = topo.expert_pool_for_layer(layer);
       for (int l = 0; layer_pool >= 0 &&
@@ -3552,9 +3556,6 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
       overflow = std::max(0, c.n_experts - pinned_resident_count - route_cap);
       prefill_round_overflow = overflow;
       prefill_round_cap = round_cap;
-      const bool helper_planned = g.engine->dsv41_prefill_helper_slots > 0 &&
-          g.gpu1 && topo.expert_compact_layout &&
-          (size_t)layer < topo.expert_layer_slab_bytes.size();
       slots_per_round = round_cap +
           (helper_planned ? g.engine->dsv41_prefill_helper_slots : 0);
     } else {
