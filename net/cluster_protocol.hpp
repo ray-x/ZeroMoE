@@ -19,7 +19,7 @@ constexpr std::uint32_t kMagic = 0x4C434D5Au;  // bytes "ZMCL" on the wire
 constexpr std::uint16_t kProtocolVersion = 1;
 constexpr std::size_t kHeaderSize = 32;
 // Largest accepted payload. A bad length can never make the receiver allocate more than this.
-constexpr std::uint64_t kMaxPayloadBytes = 256ull << 20;
+constexpr std::uint64_t kMaxPayloadBytes = 1ull << 30;
 
 enum class MsgType : std::uint16_t {
   Hello = 1,
