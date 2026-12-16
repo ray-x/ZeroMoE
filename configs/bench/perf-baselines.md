@@ -2656,14 +2656,15 @@ before the 4.93 GB draft, 15,054 of 16,311 MiB with it (~1.2 GB margin, not over
 ## DeepSeek V4.1 size-class VRAM cache, merged small classes, and wait clock warm-up (2026-12-16)
 
 Committed source: worktree `/home/ray/Projects/ZeroMoE/.worktrees/dsv41-two-host`, branch `perf/dsv41-two-host`,
-commit **`efdb52b644f886411fb007ce6a42d0202219bde6`** (clean; no dirty files in build paths).
+commit **`efdb52b644f886411fb007ce6a42d0202219bde6`** (clean; no dirty files in build paths; merged into
+`master` by `757ddfa9`, with docs-only `44c49b22` added on top and identical build-path tree).
 Measured binary: **`c1e10146079fde98777dccaa122c52dc6b2720ab715b567709b6f3a96c135b04`**
 (`build_bins/zeromoe-c1e10146`, provenance PASS both hosts, GGML base `a48159cd9903ccaaa585f393ec086a0a921d89b5`,
 patch manifest `7a12199a5152047caca91cb7ff206c34e492e35f9863bd206bc0e194d0675905`, `libggml-base` `8d2a9e7f…`).
 (The docs/design guide added after this commit is docs-only outside build paths.)
 Hosts: A RTX 3090 + RTX 5060 Ti, B RTX 3090 + RTX 2080 Ti, split 20; CPU governors `performance` on both.
 Model: DeepSeek-V4.1-Flash-1017 GSQ-RCO IQ2_XXS + Engram IQ4_NL (`best_a_plain`/`best_b` configs, 1100 dynamic
-slots, rounds 7, helper 0, `deepseek_miss_upload_device = 0`); host A reads local NVMe copy, host B its local local copy.
+slots, rounds 7, helper 0, `deepseek_miss_upload_device = 0`); host A reads local NVMe copy, host B its local copy.
 Long workload: 1,338 prompt tokens, 1,536 forced decode tokens. Runs are under
 `build_mtp_results/2026-11-23-dsv41-rdma-overlap/`.
 
@@ -2712,3 +2713,11 @@ Long workload: 1,338 prompt tokens, 1,536 forced decode tokens. Runs are under
 The UD decode gap is tracked in `docs/design/deepseek41-decode-cache-policy.md` (committed separately): victim ranking
 at the current pin budget first, then pin release, validated on held-out prompts toward the 30 tok/s UD target.
 Existing shared-pool/layer-local deletion and re-pin/pin-release unification remain follow-up work.
+
+### Decode-cache policy follow-up status (2026-12-16, unmerged)
+
+On the cleanup binary (`44c49b22` / `cc582ae1…`, same build paths as merged `757ddfa9`), the config-only victim-ranking
+sweep on UD plain gave: `expert_evict_freq_bonus` 4096 = 26.3 decode / 100.8 prefill; 64 = 26.0 / 100.8; 0 = 26.0 /
+100.7 (governors `performance`). The opt-in decode-demand ranking policy was then implemented on unmerged branch commit
+`ca5f4e81` (`deepseek_decode_evict_policy` = `current` default / `bounded` / `lru`); candidate timing is pending because
+a host reboot reset both CPU governors to `powersave`. The merged master does not include `ca5f4e81`.
