@@ -1191,6 +1191,45 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   if (site.prev) site.prev->release();
   auto *topo = ram->vram_cache;
   topo->prefill_current_layer = site.layer;
+  // Prefill H2D uploads should drive both PCIe links. Weight the choice by
+  // each GPU's VRAM share, which tracks the link capacity of the mixed cards
+  // used by the split-20 profile; decode keeps its existing round-robin or
+  // preferred-device policy.
+  std::vector<double> prefill_upload_weight(site.pools.size(), 1.0);
+  std::vector<uint64_t> prefill_upload_count(site.pools.size(), 0);
+  auto prefill_pool_device = [&](size_t b) { return site.pools[b].device; };
+  if (!g.decode_mode && g.S > 1) {
+    for (size_t b = 0; b < site.pools.size(); ++b) {
+      const int device = prefill_pool_device(b);
+      double weight = 1.0;
+      if (device >= 0 && (size_t)device < topo->devices.size()) {
+        const double gb = (double)topo->devices[(size_t)device].total_vram / 1.0e9;
+        if (gb > 0.0) weight = gb;
+      }
+      prefill_upload_weight[b] = weight;
+    }
+  }
+  auto pick_prefill_pool = [&]() -> int {
+    int best = -1;
+    double best_ratio = 0.0;
+    for (size_t b = 0; b < site.pools.size(); ++b) {
+      const double ratio =
+          (double)(prefill_upload_count[b] + 1) / prefill_upload_weight[b];
+      if (best < 0 || ratio < best_ratio) {
+        best = (int)b;
+        best_ratio = ratio;
+      }
+    }
+    if (best >= 0) ++prefill_upload_count[(size_t)best];
+    return best;
+  };
+  auto note_prefill_upload_device = [&](int device) {
+    for (size_t b = 0; b < site.pools.size(); ++b)
+      if (prefill_pool_device(b) == device) {
+        ++prefill_upload_count[b];
+        return;
+      }
+  };
   // LayerScratch was sized for this batch before graph execution. Reuse its
   // routed-output scratch for the router's zeroing step; the graph computes
   // the actual MoE output separately on the GPUs.
@@ -2039,7 +2078,16 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
         // Round robin over the pools, unless a decode miss has a preferred upload GPU (deepseek_miss_upload_device): a slower link
         // (this host's x8 5060 Ti) makes every second upload slower. A full preferred pool still falls back to any GPU below.
         const int round_robin = site.pools[(size_t)(gpu_misses++ % site.pools.size())].device;
-        const int preferred = g.decode_mode && e.dsv41_miss_upload_device >= 0 ? e.dsv41_miss_upload_device : round_robin;
+        int preferred = g.decode_mode && e.dsv41_miss_upload_device >= 0 ? e.dsv41_miss_upload_device : round_robin;
+        if (!g.decode_mode && g.S > 1 && !site.pools.empty()) {
+          const int b = pick_prefill_pool();
+          if (b >= 0) {
+            preferred = site.pools[(size_t)b].device;
+            // The picker already accounts for this attempt; undo it and
+            // count the actual destination below when the upload succeeds.
+            --prefill_upload_count[(size_t)b];
+          }
+        }
         if (async_upload && (!loc || !loc->device_ptr)) {
           bool upload_was_already_ready = false;
           {
@@ -2079,6 +2127,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
           }
           if (loc && upload_was_already_ready) ram_pins.release((size_t)expert);
           if (loc) {
+            if (!g.decode_mode && g.S > 1) note_prefill_upload_device(loc->gpu_id);
             if (admission_attempt) {
               ++g_v41_decode_lane_stats.cpu_admit_success;
               ++g_v41_decode_lane_stats.cpu_admit_copies;
@@ -2620,12 +2669,30 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       const size_t bytes = block->gate_proj.meta.size_bytes + block->up_proj.meta.size_bytes +
                            block->down_proj.meta.size_bytes;
       ExpertLocation *loc = nullptr;
-      {
-        std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
-        loc = topo->upload_expert_async(next, expert, block->slab_buffer, bytes, -1,
-                                        block->slab_pinned, prefer_bounce_upload,
-                                        false, UINT32_MAX,
-                                        ExpertUploadSource::PrefillPrefetch, -1);
+      // Try the weighted target first, then any remaining pool so a full
+      // secondary GPU does not stop the prefetch loop.
+      std::vector<int> order(site.pools.size());
+      for (size_t b = 0; b < site.pools.size(); ++b) order[b] = (int)b;
+      std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+        const double ra =
+            (double)(prefill_upload_count[(size_t)a] + 1) / prefill_upload_weight[(size_t)a];
+        const double rb =
+            (double)(prefill_upload_count[(size_t)b] + 1) / prefill_upload_weight[(size_t)b];
+        return ra < rb;
+      });
+      for (int b : order) {
+        {
+          std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
+          loc = topo->upload_expert_async(next, expert, block->slab_buffer, bytes,
+                                          prefill_pool_device((size_t)b),
+                                          block->slab_pinned, prefer_bounce_upload,
+                                          false, UINT32_MAX,
+                                          ExpertUploadSource::PrefillPrefetch, -1);
+        }
+        if (loc) {
+          ++prefill_upload_count[(size_t)b];
+          break;
+        }
       }
       if (!loc) break;  // no evictable slot left
       ++prefetched;

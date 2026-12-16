@@ -781,9 +781,11 @@ std::expected<void, std::string> EngineRunner::setup_vram_expert_cache() {
     const int compact_shared_dynamic_slots =
         dsv41_size_class_pools ? std::max(0, config.full_moe_vram_dynamic_slots) : 0;
     const int compact_shared_dynamic_gpu_id =
-        dsv41_shared_dynamic_pool && gpu.topology.core_gpu >= 0
-            ? gpu.topology.devices[(size_t)gpu.topology.core_gpu].id
-            : -1;
+        dsv41_shared_dynamic_pool && config.deepseek_shared_dynamic_split
+            ? -2
+            : (dsv41_shared_dynamic_pool && gpu.topology.core_gpu >= 0
+                   ? gpu.topology.devices[(size_t)gpu.topology.core_gpu].id
+                   : -1);
     gpu.setup_expert_cache(expert_slab_bytes, cfg.n_experts, fallback_config,
                            expert_layer_slab_bytes,
                            fallback_gb <= 0.0 ||
