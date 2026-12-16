@@ -394,6 +394,20 @@ bool test_compact_vram_slot_planner() {
              bounded == (unsigned __int128)(1234 + 8 * 64) &&
              lru == (unsigned __int128)1234;
     }
+    // Aging CPU-miss reuse counter: repeats within the decode-token window
+    // increment, a gap longer than the window restarts the streak, and a
+    // non-monotonic position also restarts it.
+    {
+        uint16_t count = 0;
+        int last_pos = -1;
+        using zeromoe::deepseek_graph::record_cpu_miss_reuse;
+        ok = ok && record_cpu_miss_reuse(count, last_pos, 100, 64) == 1 &&
+             record_cpu_miss_reuse(count, last_pos, 120, 64) == 2 &&
+             record_cpu_miss_reuse(count, last_pos, 184, 64) == 3 &&
+             record_cpu_miss_reuse(count, last_pos, 249, 64) == 1 &&
+             record_cpu_miss_reuse(count, last_pos, 200, 64) == 1 &&
+             record_cpu_miss_reuse(count, last_pos, 201, 0) == 1;
+    }
 
     // Match the configured decimal-byte pools from the DeepSeek run. The
     // 3090 pool ends at 8 mod 16, so reserving a 16-byte-aligned dynamic tail

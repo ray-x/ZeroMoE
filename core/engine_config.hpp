@@ -1369,6 +1369,9 @@ struct EngineConfig {
   std::string deepseek_decode_evict_policy = "current";
   int deepseek_decode_evict_freq_cap = 8;
   int deepseek_decode_evict_freq_bonus = 64;
+  // Aging window (decode tokens) for the per-(layer, expert) CPU-served
+  // decode-miss reuse counter used by the admission experiment logs.
+  int deepseek_decode_cpu_reuse_window = 64;
   // Leave this many VRAM cache slots unfilled and evictable for graph-time
   // staging. Strict residency places the corresponding source experts in
   // DDR so a graph upload cannot evict the only resident copy.
@@ -2999,6 +3002,10 @@ inline bool EngineConfig::load(const std::string &path) {
   deepseek_decode_evict_freq_bonus = (int)std::clamp<long long>(
       doc.root.get_int("deepseek_decode_evict_freq_bonus", deepseek_decode_evict_freq_bonus),
       0, 1000000);
+  deepseek_decode_cpu_reuse_window = (int)std::clamp<long long>(
+      doc.root.get_int("deepseek_decode_cpu_reuse_window",
+                       deepseek_decode_cpu_reuse_window),
+      0, 65535);
   full_moe_vram_dynamic_slots =
       (int)doc.root.get_int("full_moe_vram_dynamic_slots", full_moe_vram_dynamic_slots);
   full_moe_vram_dynamic_slots_explicit = doc.root.has("full_moe_vram_dynamic_slots");

@@ -172,6 +172,11 @@ struct V41DecodeLaneStats {
   // (worker_ms includes the reads), and the DDR misses of those layers, which all go to the GPU.
   uint64_t read_jobs = 0, read_experts = 0, read_layer_ddr_misses = 0;
   double read_ms = 0.0, read_job_ms = 0.0;
+  // CPU-served decode misses grouped by the aging per-(layer, expert) reuse
+  // count at e.dsv41_decode_cpu_reuse_window. Admission tuning uses this to
+  // see how many CPU misses are recurring identities before enabling admission.
+  uint64_t cpu_reuse_first = 0, cpu_reuse_repeat = 0;
+  uint64_t cpu_reuse_hist[4] = {0, 0, 0, 0};
 } g_v41_decode_lane_stats;
 
 struct V41PrefillSite {
@@ -1011,6 +1016,10 @@ struct V41CacheMoeSite {
   std::future<void> cpu_job;
   std::vector<int> cpu_experts;
   std::vector<float> cpu_route_weights;
+  // Per-layer aging CPU-miss reuse counters (indexed by expert id) for the
+  // decode admission experiment; retained for the life of the decode graph.
+  std::vector<uint16_t> cpu_reuse_count;
+  std::vector<int> cpu_reuse_last_pos;
   std::vector<float> cpu_input;
   std::vector<float> cpu_output;
   float *cpu_output_data = nullptr;
@@ -1256,6 +1265,27 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   int gpu_misses = 0;
   size_t decode_ddr_miss_ordinal = 0;
   int staged_misses = 0;
+  // Group CPU-served decode misses by their aging reuse count (per layer and
+  // expert) before any admission policy changes runtime behavior.
+  auto note_cpu_miss_reuse = [&](int expert) {
+    if (site.cpu_reuse_count.size() != (size_t)c.n_experts)
+      site.cpu_reuse_count.assign((size_t)c.n_experts, 0);
+    if (site.cpu_reuse_last_pos.size() != (size_t)c.n_experts)
+      site.cpu_reuse_last_pos.assign((size_t)c.n_experts, -1);
+    const int pos = site.decode_pos ? *site.decode_pos : 0;
+    const int reuse = zeromoe::deepseek_graph::record_cpu_miss_reuse(
+        site.cpu_reuse_count[(size_t)expert],
+        site.cpu_reuse_last_pos[(size_t)expert], pos,
+        e.dsv41_decode_cpu_reuse_window);
+    auto &st = g_v41_decode_lane_stats;
+    if (reuse <= 1) {
+      ++st.cpu_reuse_first;
+    } else {
+      ++st.cpu_reuse_repeat;
+      const int bucket = reuse == 2 ? 0 : reuse <= 4 ? 1 : reuse <= 8 ? 2 : 3;
+      ++st.cpu_reuse_hist[bucket];
+    }
+  };
   // CPU-selected DDR misses have no VRAM location by design. Keep them out
   // of the async-upload completion validation below; their pinned DDR blocks
   // are consumed by the CPU lane and merged into the graph output separately.
@@ -1490,12 +1520,14 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
         }
         if (cpu_miss && lane_read[(size_t)expert]) {
           ++misses;
+          note_cpu_miss_reuse(expert);
           site.cpu_experts.push_back(expert);
           cpu_routed[(size_t)expert] = 1;
           continue;  // read by the CPU lane
         }
         if (cpu_miss) {
           ++misses;
+          note_cpu_miss_reuse(expert);
           site.cpu_experts.push_back(expert);
           cpu_routed[(size_t)expert] = 1;
           // Normally every CPU-selected miss is already pinned by the
@@ -3646,6 +3678,11 @@ void v41_decode_lane_stats_log_and_reset(uint64_t tokens) {
     LOG_INFO("[DSV41-DECODE-ROUTE-NODE] per token: route %.3f + upload %.3f + payload %.3f = %.3f ms over %.1f layers\n",
              s.node_route_ms / n, s.node_upload_ms / n, s.node_payload_ms / n,
              (s.node_route_ms + s.node_upload_ms + s.node_payload_ms) / n, s.layers / n);
+    LOG_INFO("[DSV41-DECODE-REUSE] cpu_misses=%llu first=%llu repeat=%llu (2nd=%llu 3-4th=%llu 5-8th=%llu 9+=%llu)\n",
+             (unsigned long long)(s.cpu_reuse_first + s.cpu_reuse_repeat),
+             (unsigned long long)s.cpu_reuse_first, (unsigned long long)s.cpu_reuse_repeat,
+             (unsigned long long)s.cpu_reuse_hist[0], (unsigned long long)s.cpu_reuse_hist[1],
+             (unsigned long long)s.cpu_reuse_hist[2], (unsigned long long)s.cpu_reuse_hist[3]);
   }
   s = V41DecodeLaneStats{};
 }
