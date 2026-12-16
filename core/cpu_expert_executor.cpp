@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <ctime>
 
 CpuExpertStageProfile &cpu_expert_stage_profile() {
   static thread_local CpuExpertStageProfile profile;
@@ -23,6 +24,15 @@ extern "C" void zeromoe_cpu_stage_add_quant(double ms) {
 extern "C" void zeromoe_cpu_stage_add_parallel(double ms) {
   auto &p = cpu_expert_stage_profile();
   if (p.enabled) p.parallel_ms += ms;
+}
+extern "C" void zeromoe_cpu_stage_note_threads(int max_threads, int threads) {
+  auto &p = cpu_expert_stage_profile();
+  if (p.enabled) { p.omp_max_threads = max_threads; p.omp_threads = threads; }
+}
+static double process_cpu_ms_now() {
+  struct timespec ts;
+  clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+  return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
 }
 
 void expert_ffn_cpu(const float *input, float *output,
@@ -91,6 +101,7 @@ bool expert_ffn_cpu_grouped_ddr(
   const bool profiled = stage_profile.enabled;
   auto stage_now = [] { return std::chrono::steady_clock::now(); };
   const auto stage_t0 = t0;
+  const double stage_cpu0 = profiled ? process_cpu_ms_now() : 0.0;
   std::vector<const uint8_t *> gate_weights((size_t)n), up_weights((size_t)n),
       down_weights((size_t)n);
   std::vector<float *> gate((size_t)n), up((size_t)n), down((size_t)n);
@@ -217,6 +228,7 @@ bool expert_ffn_cpu_grouped_ddr(
     stage_profile.down_ms = ms(stage_t3, stage_t4);
     stage_profile.final_ms = ms(stage_t4, stage_t5);
     stage_profile.total_ms = ms(stage_t0, stage_t5);
+    stage_profile.process_cpu_ms = process_cpu_ms_now() - stage_cpu0;
     stage_profile.experts = n;
   }
   perf().t_cpu_expert.fetch_add(

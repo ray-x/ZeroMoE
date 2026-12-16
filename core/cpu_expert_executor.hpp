@@ -19,6 +19,9 @@ struct CpuExpertStageProfile {
   double final_ms = 0.0;
   double quant_ms = 0.0;
   double parallel_ms = 0.0;
+  double process_cpu_ms = 0.0;
+  int omp_max_threads = 0;
+  int omp_threads = 0;
   int experts = 0;
   int scalar_experts = 0;
   int quant_grouped_experts = 0;

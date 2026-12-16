@@ -18,6 +18,7 @@
 #include <vector>
 extern "C" void zeromoe_cpu_stage_add_quant(double ms);
 extern "C" void zeromoe_cpu_stage_add_parallel(double ms);
+extern "C" void zeromoe_cpu_stage_note_threads(int max_threads, int threads);
 // Keep these two ggml-internal declarations local instead of including
 // ggml-common.h: that header defines QK_K/QK8_0 macros and block_q*_0 types
 // which intentionally have different compatibility structs in kernels_cpu.hpp.
@@ -2666,15 +2667,21 @@ bool matmul_iqxxs_ggml_grouped_impl(float *const *y, const float *x,
   const auto tq = std::chrono::high_resolution_clock::now();
 
   const int64_t total = static_cast<int64_t>(n_matrices) * S * O;
-#pragma omp parallel for num_threads(qwen_cpu_grouped_threads()) schedule(static)
-  for (int64_t flat = 0; flat < total; ++flat) {
-    const int o = static_cast<int>(flat % O);
-    const int64_t matrix_row = flat / O;
-    const int s = static_cast<int>(matrix_row % S);
-    const int m = static_cast<int>(matrix_row / S);
-    const uint8_t *row = W_quantized[m] + static_cast<size_t>(o) * row_bytes;
-    y[m][static_cast<int64_t>(s) * O + o] =
-        dot(row, xq.data() + static_cast<size_t>(s) * nblocks, I);
+  const int nt = qwen_cpu_grouped_threads();
+#pragma omp parallel num_threads(nt)
+  {
+    if (omp_get_thread_num() == 0)
+      zeromoe_cpu_stage_note_threads(nt, omp_get_num_threads());
+#pragma omp for schedule(static)
+    for (int64_t flat = 0; flat < total; ++flat) {
+      const int o = static_cast<int>(flat % O);
+      const int64_t matrix_row = flat / O;
+      const int s = static_cast<int>(matrix_row % S);
+      const int m = static_cast<int>(matrix_row / S);
+      const uint8_t *row = W_quantized[m] + static_cast<size_t>(o) * row_bytes;
+      y[m][static_cast<int64_t>(s) * O + o] =
+          dot(row, xq.data() + static_cast<size_t>(s) * nblocks, I);
+    }
   }
   const auto t1 = std::chrono::high_resolution_clock::now();
   zeromoe_cpu_stage_add_quant(std::chrono::duration<double, std::milli>(tq - t0).count());
