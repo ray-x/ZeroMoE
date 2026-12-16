@@ -38,6 +38,8 @@
 #include <mutex>
 #include <stdexcept>
 #include <unordered_set>
+#include <dirent.h>
+#include <sstream>
 
 #if defined(ZEROMOE_USE_GGML_CUDA)
 
@@ -166,6 +168,50 @@ namespace {
 uint64_t v41_profile_steady_ns() {
   return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
       std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+void v41_profile_log_threads(const char *tag) {
+  static std::atomic<int> calls{0};
+  if (tag[0] == 'j' && calls.fetch_add(1) > 1) return;
+  DIR *d = opendir("/proc/self/task");
+  if (!d) return;
+  long clk = sysconf(_SC_CLK_TCK);
+  while (struct dirent *ent = readdir(d)) {
+    if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+    const std::string base = std::string("/proc/self/task/") + ent->d_name;
+    std::ifstream cf(base + "/comm");
+    std::string comm;
+    std::getline(cf, comm);
+    std::ifstream sf(base + "/stat");
+    std::string line;
+    std::getline(sf, line);
+    auto rp = line.rfind(')');
+    double cpu = -1;
+    int psr = -1;
+    if (rp != std::string::npos) {
+      std::istringstream iss(line.substr(rp + 2));
+      std::string tok;
+      int idx = 2; // state is field 3
+      unsigned long long ut = 0, st = 0;
+      while (iss >> tok) {
+        ++idx;
+        if (idx == 14) ut = std::strtoull(tok.c_str(), nullptr, 10);
+        if (idx == 15) st = std::strtoull(tok.c_str(), nullptr, 10);
+        if (idx == 39) { psr = std::atoi(tok.c_str()); break; }
+      }
+      cpu = clk > 0 ? double(ut + st) / clk : 0.0;
+    }
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    std::string aff;
+    if (sched_getaffinity(std::atoi(ent->d_name), sizeof(set), &set) == 0) {
+      for (int c = 0; c < CPU_SETSIZE; ++c)
+        if (CPU_ISSET(c, &set)) { if (!aff.empty()) aff += ':'; aff += std::to_string(c); }
+    }
+    LOG_INFO("[DSV41-PROFILE-THREAD] tag=%s tid=%s comm=%s cpu_s=%.3f psr=%d aff=%s\n",
+             tag, ent->d_name, comm.c_str(), cpu, psr, aff.c_str());
+  }
+  closedir(d);
 }
 
 struct V41DecodeLaneStats {
@@ -1542,6 +1588,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
                            pr.act_ms, pr.down_ms, pr.final_ms, pr.quant_ms, pr.parallel_ms,
                            pr.process_cpu_ms, pr.omp_max_threads, pr.omp_threads,
                            pr.scalar_experts, pr.quant_grouped_experts, pr.ggml_grouped_experts);
+                  v41_profile_log_threads("job");
                 }
                 v41_lane_signal(flag, 1);
               }
@@ -3934,6 +3981,7 @@ void v41_decode_lane_stats_log_and_reset(uint64_t tokens) {
              (unsigned long long)s.cpu_reuse_first, (unsigned long long)s.cpu_reuse_repeat,
              (unsigned long long)s.cpu_reuse_hist[0], (unsigned long long)s.cpu_reuse_hist[1],
              (unsigned long long)s.cpu_reuse_hist[2], (unsigned long long)s.cpu_reuse_hist[3]);
+    v41_profile_log_threads("end");
     LOG_INFO("[DSV41-DECODE-ADMIT] enabled=%d min_misses=%d copies_per_token=%d candidates=%llu admitted=%llu no_victim=%llu budget_skips=%llu\n",
              s.cpu_admit_enabled ? 1 : 0, s.cpu_admit_min_misses,
              s.cpu_admit_copies_per_token,
