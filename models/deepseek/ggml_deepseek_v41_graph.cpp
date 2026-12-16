@@ -1198,6 +1198,11 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
                         scratch->tok_topk_weights.data(), count);
     }
   }
+  const bool profile_tags = g.decode_mode && e.dsv41_decode_profile_tags;
+  const int tag_pos = site.decode_pos ? *site.decode_pos : -1;
+  const uint64_t tag_route_ns = profile_tags ? v41_profile_steady_ns() : 0;
+  uint64_t tag_snapshot_ns = 0, tag_batch_ns = 0;
+  uint64_t tag_classified_ns = 0, tag_submit_ns = 0, tag_loop_done_ns = 0;
   // This graph reads experts from the main VRAM cache directly. The native
   // prefill warmup instead fills the separate active-layer pool and launches
   // speculative main-cache promotions, neither of which its GPU nodes use.
@@ -1405,6 +1410,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       held_locations[(size_t)expert] = loc;
     }
   }
+  if (profile_tags) tag_snapshot_ns = v41_profile_steady_ns();
   // Decode: a miss that is only on disk goes to the CPU lane, which reads it on its own thread; the main thread loads
   // only the DDR-resident misses and starts their uploads without waiting for the SSD.
   std::vector<uint8_t> lane_read((size_t)c.n_experts, 0);
@@ -1433,6 +1439,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       batch_blocks[(size_t)load_ids[i]] = block;
     }
   }
+  if (profile_tags) tag_batch_ns = v41_profile_steady_ns();
   // After this layer's own reads, so they are not delayed by the next layer's.
   if (site.read_ahead && prefetch && dst->src[1]) {
     const int next = site.layer + 1;
@@ -1730,10 +1737,6 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
         });
       }
   };
-  const bool profile_tags = g.decode_mode && e.dsv41_decode_profile_tags;
-  const int tag_pos = site.decode_pos ? *site.decode_pos : -1;
-  const uint64_t tag_route_ns = profile_tags ? v41_profile_steady_ns() : 0;
-  uint64_t tag_classified_ns = 0, tag_submit_ns = 0, tag_loop_done_ns = 0;
   const bool early_cpu_submit = g.decode_mode && site.cpu_cold_graph &&
       e.dsv41_decode_cpu_early_submit;
   // Classification pre-pass for the early CPU-submit A/B: keep the existing
@@ -2585,10 +2588,12 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   if (profile_tags) {
     const uint64_t now_ns = v41_profile_steady_ns();
     LOG_INFO("[DSV41-MERGE-TAG] pos=%d layer=%d early_submit=%d cpu_experts=%zu cpu_jobs=%d "
-             "route_ns=%llu classified_ns=%llu submit_ns=%llu loop_done_ns=%llu done_ns=%llu\n",
+             "route_ns=%llu snapshot_ns=%llu batch_ns=%llu classified_ns=%llu submit_ns=%llu "
+             "loop_done_ns=%llu done_ns=%llu\n",
              tag_pos, site.layer, early_cpu_submit ? 1 : 0, site.cpu_experts.size(),
              site.cpu_experts.empty() ? 0 : 1,
-             (unsigned long long)tag_route_ns, (unsigned long long)tag_classified_ns,
+             (unsigned long long)tag_route_ns, (unsigned long long)tag_snapshot_ns,
+             (unsigned long long)tag_batch_ns, (unsigned long long)tag_classified_ns,
              (unsigned long long)tag_submit_ns, (unsigned long long)tag_loop_done_ns,
              (unsigned long long)now_ns);
   }
