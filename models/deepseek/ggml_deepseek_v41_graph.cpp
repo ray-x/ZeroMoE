@@ -1533,9 +1533,14 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
               if (flag) {
                 if (profile) {
                   const uint64_t ready_ns = v41_profile_steady_ns();
+                  const auto &pr = cpu_expert_stage_profile();
                   LOG_INFO("[DSV41-CPU-TAG] pos=%d layer=%d event=ready ns=%llu start_ns=%llu experts=%zu\n",
                            pos, layer, (unsigned long long)ready_ns,
                            (unsigned long long)start_ns, experts);
+                  LOG_INFO("[DSV41-CPU-STAGE] pos=%d layer=%d experts=%zu total_ms=%.3f alloc_ms=%.3f gate_ms=%.3f up_ms=%.3f act_ms=%.3f down_ms=%.3f final_ms=%.3f scalar=%d quant_grouped=%d ggml_grouped=%d\n",
+                           pos, layer, experts, pr.total_ms, pr.alloc_ms, pr.gate_ms, pr.up_ms,
+                           pr.act_ms, pr.down_ms, pr.final_ms, pr.scalar_experts,
+                           pr.quant_grouped_experts, pr.ggml_grouped_experts);
                 }
                 v41_lane_signal(flag, 1);
               }
@@ -1543,6 +1548,8 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
           } raise_on_exit{lane_flag, cpu_tag_profile, cpu_tag_pos, layer,
                           tag_experts, tag_worker_start_ns};
           if (cpu_tag_profile) {
+            cpu_expert_stage_profile() = CpuExpertStageProfile{};
+            cpu_expert_stage_profile().enabled = true;
             LOG_INFO("[DSV41-CPU-TAG] pos=%d layer=%d event=start ns=%llu experts=%zu\n",
                      cpu_tag_pos, layer,
                      (unsigned long long)tag_worker_start_ns, tag_experts);
@@ -1717,6 +1724,12 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
           site.cpu_ggml_grouped_experts = ggml_grouped ? count : 0;
           site.cpu_quant_grouped_experts = quant_grouped ? count : 0;
           site.cpu_scalar_experts = grouped ? 0 : count;
+          if (cpu_tag_profile) {
+            auto &pr = cpu_expert_stage_profile();
+            pr.ggml_grouped_experts = site.cpu_ggml_grouped_experts;
+            pr.quant_grouped_experts = site.cpu_quant_grouped_experts;
+            pr.scalar_experts = site.cpu_scalar_experts;
+          }
           if (!grouped) {
             std::vector<float> gate((size_t)inter), up((size_t)inter), down((size_t)dim);
             for (size_t i = 0; i < count; ++i) {

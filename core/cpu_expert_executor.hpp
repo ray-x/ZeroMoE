@@ -7,6 +7,23 @@
 
 struct MoEExpertBlock;
 
+// Opt-in thread-local stage timing for the decode CPU lane profile tags.
+struct CpuExpertStageProfile {
+  bool enabled = false;
+  double total_ms = 0.0;
+  double alloc_ms = 0.0;
+  double gate_ms = 0.0;
+  double up_ms = 0.0;
+  double act_ms = 0.0;
+  double down_ms = 0.0;
+  double final_ms = 0.0;
+  int experts = 0;
+  int scalar_experts = 0;
+  int quant_grouped_experts = 0;
+  int ggml_grouped_experts = 0;
+};
+CpuExpertStageProfile &cpu_expert_stage_profile();
+
 void expert_ffn_cpu(const float *input, float *output,
                     const uint8_t *gate_data, const GGUFTensor &gate_meta,
                     const uint8_t *up_data, const GGUFTensor &up_meta,

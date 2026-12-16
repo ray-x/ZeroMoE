@@ -11,6 +11,11 @@
 #include <chrono>
 #include <cmath>
 
+CpuExpertStageProfile &cpu_expert_stage_profile() {
+  static thread_local CpuExpertStageProfile profile;
+  return profile;
+}
+
 void expert_ffn_cpu(const float *input, float *output,
                     const uint8_t *gate_data, const GGUFTensor &gate_meta,
                     const uint8_t *up_data, const GGUFTensor &up_meta,
@@ -73,6 +78,10 @@ bool expert_ffn_cpu_grouped_ddr(
   if (!input || !output || !weights || n < 1 || D <= 0 || moe_inter <= 0)
     return false;
   const auto t0 = std::chrono::steady_clock::now();
+  auto &stage_profile = cpu_expert_stage_profile();
+  const bool profiled = stage_profile.enabled;
+  auto stage_now = [] { return std::chrono::steady_clock::now(); };
+  const auto stage_t0 = t0;
   std::vector<const uint8_t *> gate_weights((size_t)n), up_weights((size_t)n),
       down_weights((size_t)n);
   std::vector<float *> gate((size_t)n), up((size_t)n), down((size_t)n);
@@ -98,6 +107,7 @@ bool expert_ffn_cpu_grouped_ddr(
     up[(size_t)i] = up_storage.data() + (size_t)i * moe_inter;
     down[(size_t)i] = down_storage.data() + (size_t)i * D;
   }
+  auto stage_t1 = profiled ? stage_now() : std::chrono::steady_clock::time_point{};
   const auto grouped_projection = [&](float *const *dst,
                                       const uint8_t *const *w,
                                       GGUFType type) {
@@ -141,10 +151,15 @@ bool expert_ffn_cpu_grouped_ddr(
       matmul_iq1_m_ggml_q8k_grouped_pair(
           gate.data(), up.data(), input, gate_weights.data(),
           up_weights.data(), n, 1, D, moe_inter);
-  if (!iq1m_gate_up_pair &&
-      (!grouped_projection(gate.data(), gate_weights.data(), gate_type) ||
-       !grouped_projection(up.data(), up_weights.data(), up_type)))
-    return false;
+  auto stage_t_gate = std::chrono::steady_clock::time_point{};
+  bool gate_up_ok = true;
+  if (!iq1m_gate_up_pair) {
+    gate_up_ok = grouped_projection(gate.data(), gate_weights.data(), gate_type);
+    stage_t_gate = profiled ? stage_now() : std::chrono::steady_clock::time_point{};
+    gate_up_ok = gate_up_ok && grouped_projection(up.data(), up_weights.data(), up_type);
+  }
+  if (!gate_up_ok) return false;
+  auto stage_t2 = profiled ? stage_now() : std::chrono::steady_clock::time_point{};
   for (int i = 0; i < n; ++i) {
     if (swiglu_clamp_fused()) {
       swiglu_clamp_fused_inplace(gate[(size_t)i], up[(size_t)i],
@@ -156,6 +171,7 @@ bool expert_ffn_cpu_grouped_ddr(
     }
     down_inputs[(size_t)i] = gate[(size_t)i];
   }
+  auto stage_t3 = profiled ? stage_now() : std::chrono::steady_clock::time_point{};
   bool grouped_down = false;
   if (down_type == GGUFType::IQ1_M)
     grouped_down = matmul_iq1_m_ggml_q8k_grouped_inputs(
@@ -172,6 +188,7 @@ bool expert_ffn_cpu_grouped_ddr(
         return false;
     }
   }
+  auto stage_t4 = profiled ? stage_now() : std::chrono::steady_clock::time_point{};
   for (int i = 0; i < n; ++i) {
     const float weight = weights[(size_t)i];
     const float *expert_out = down[(size_t)i];
@@ -179,6 +196,20 @@ bool expert_ffn_cpu_grouped_ddr(
       result[(size_t)d] += weight * expert_out[d];
   }
   for (int d = 0; d < D; ++d) output[d] += result[(size_t)d];
+  if (profiled) {
+    const auto stage_t5 = stage_now();
+    const auto ms = [](auto a, auto b) {
+      return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    stage_profile.alloc_ms = ms(stage_t0, stage_t1);
+    stage_profile.gate_ms = ms(stage_t1, stage_t_gate);
+    stage_profile.up_ms = ms(stage_t_gate, stage_t2);
+    stage_profile.act_ms = ms(stage_t2, stage_t3);
+    stage_profile.down_ms = ms(stage_t3, stage_t4);
+    stage_profile.final_ms = ms(stage_t4, stage_t5);
+    stage_profile.total_ms = ms(stage_t0, stage_t5);
+    stage_profile.experts = n;
+  }
   perf().t_cpu_expert.fetch_add(
       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
       std::memory_order_relaxed);
