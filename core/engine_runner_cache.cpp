@@ -35,6 +35,8 @@ std::expected<void, std::string> EngineRunner::plan_expert_cache() {
   cache_layers = static_cast<int>(engine.layers_experts.size());
   expert_layer_slab_bytes.assign((size_t)std::max(0, cache_layers),
                                  0);
+  expert_layer_slot_alignments.assign((size_t)std::max(0, cache_layers),
+                                      1);
   if (cfg.n_experts > 0 && cfg.moe_inter > 0) {
     // Real per-expert byte size, accounting for each projection's own quant
     // type (e.g. GLM-5.2 UD ships gate/up=Q2_K, down=Q3_K — a flat "2-bit
@@ -56,6 +58,7 @@ std::expected<void, std::string> EngineRunner::plan_expert_cache() {
       // retain the smaller 4 KiB-only layout.
       constexpr size_t COMPACT_REGION_ALIGNMENT = 4096;
       size_t layer_slot_bytes = raw_layer_bytes;
+      size_t layer_slot_alignment = 1;
       if (layer_slot_bytes > 0) {
         size_t slot_alignment = COMPACT_REGION_ALIGNMENT;
         // The GLM5NEXT/Ling full graphs alias resident slots as MUL_MAT_ID
@@ -99,8 +102,10 @@ std::expected<void, std::string> EngineRunner::plan_expert_cache() {
         if (rem != 0 && layer_slot_bytes <= SIZE_MAX - (slot_alignment - rem)) {
           layer_slot_bytes += slot_alignment - rem;
         }
+        layer_slot_alignment = slot_alignment;
       }
       expert_layer_slab_bytes[(size_t)l] = layer_slot_bytes;
+      expert_layer_slot_alignments[(size_t)l] = layer_slot_alignment;
       expert_slab_bytes = std::max(expert_slab_bytes, raw_layer_bytes);
     }
     const size_t stride_alignment = engine.expert_cache_stride_alignment();
@@ -395,7 +400,8 @@ std::expected<void, std::string> EngineRunner::setup_vram_expert_cache() {
   const FullGraphModel *graph_model = engine.family_ops.graph_model;
   if (!graph_mode) {
     gpu.setup_expert_cache(expert_slab_bytes, cfg.n_experts, config,
-                           expert_layer_slab_bytes);
+                           expert_layer_slab_bytes, false, 0, -1, false, 0,
+                           expert_layer_slot_alignments);
   } else {
     // 2026-09-09: two real, measured incidents, both from this same
     // decision point.
@@ -771,10 +777,9 @@ std::expected<void, std::string> EngineRunner::setup_vram_expert_cache() {
         engine.family_ops.family == ModelFamily::DeepSeek_V41 &&
         (graph_tuning.cache_moe_graph.value != 0 ||
          graph_tuning.cache_moe_decode.value != 0);
+    const bool dsv41_size_class_pools = dsv41_shared_dynamic_pool;
     const int compact_shared_dynamic_slots =
-        dsv41_shared_dynamic_pool && !dsv41_layer_local_staging
-        ? std::max(0, config.full_moe_vram_dynamic_slots)
-        : 0;
+        dsv41_size_class_pools ? std::max(0, config.full_moe_vram_dynamic_slots) : 0;
     const int compact_shared_dynamic_gpu_id =
         dsv41_shared_dynamic_pool && gpu.topology.core_gpu >= 0
             ? gpu.topology.devices[(size_t)gpu.topology.core_gpu].id
@@ -785,7 +790,10 @@ std::expected<void, std::string> EngineRunner::setup_vram_expert_cache() {
                                option_b_disable_legacy_cache || core_cache_disabled,
                            dsv41_shared_dynamic_pool
                                ? compact_shared_dynamic_slots : 0,
-                           compact_shared_dynamic_gpu_id);
+                           compact_shared_dynamic_gpu_id,
+                           dsv41_size_class_pools,
+                           engine.model_file.architecture_config.topk,
+                           expert_layer_slot_alignments);
   }
   return {};
 }

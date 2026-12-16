@@ -1477,6 +1477,52 @@ governors `performance`; the UD split-20 configs with only `model_path` changed;
 tokens: 29.1 (first read over NFS) / 30.6 tok/s (A 14.21 + B 17.97 ms); 1,338-token document with 1,536 forced tokens
 27.3 tok/s (A 15.85 + B 20.23 ms; UD-IQ2_XXS 22.5); prefill 97-103 tok/s. Pipelined DSpark (threshold 0.55, 959-token
 prompt, 512 tokens): 40.14 / 41.76 tok/s (74.4% hits; UD-IQ2_XXS 33.87, 71.2%).
+With the committed UD configs of be2f5192 (host B hot pins on its 3090, decode releasing startup pins at 2,800 / 1,600
+slots; only `model_path` changed; 2026-12-15, governors `performance`): 1,338-token document, 1,536 forced tokens,
+**32.2 tok/s** plain (A 13.27 + B 17.28 ms; 1527/1537 predictions equal to the old-config run), prefill **107.7 tok/s**.
+Larger decode pools (3,600 / 2,000) 32.5 tok/s but prefill 103.7, so not kept. Pipelined DSpark, same 959-token prompt,
+matched back-to-back: old configs 41.64 tok/s (74.4% hits, redo 3.63 + draft/spec 17.40 + wait 1.71 ms), new configs
+**47.84** tok/s (84.5% hits, 2.05 + 15.23 + 2.31 ms; 45.64 in a first run). The two outputs differ from token 7, so part of
+the gain is the text: at the old hit rate the new configs would give about 22.2 ms/token (~45 tok/s, about +8%).
+CUDA graphs off (`GGML_CUDA_DISABLE_GRAPHS=1`, UD-IQ2_XXS, same forced run): 23.5 vs 25.9 tok/s (A 19.28 vs 17.09, B 22.67
+vs 21.00 ms), so the per-segment graph launches (~41 per token on host B, ~116 us each) stay.
+Per-layer hand-off (UD-IQ2_XXS, same forced run, `[DSV41-DECODE-ROUTE-NODE]`, binary da66ad57613e): the routing node's
+own CPU time is 0.37 ms/token on host A and 0.49 on host B over 20 layers (~20-25 us per layer; nearly all of it the miss
+uploads' issue), so the idle gaps at layer boundaries are the scheduler's hand-off (sync, route D2H, payload H2D + sync,
+graph launch). From host B's trace, kernels 11.1 + uploads 5.75 ms of a 20.3 ms step leave at most ~1.8 ms for all gaps.
+Rejected: the prefill mapped payload (copy kernel from pinned memory) used in decode too, 26.4 -> 24.3 tok/s (A 17.03 ->
+19.12, B 20.31 -> 21.59 ms; 1537/1537 predictions equal; reverted, diff kept out of tree). Two guesses per DSpark step
+(top-2 in the pipe) not built: it saves at most ~2 of the ~4.5 ms/token redo cost, but host A's guess pass would route
+two tokens (~1.6x the experts) against ~1 ms of slack to host B, an estimated net -3 to -4 ms/token.
+
+GSQ-RCO-IQ2_XXS retest with the UD changes (2026-12-15, binary dfb6553778aa = 7b2cc927, host A RTX 3090 + 5060 Ti, host B
+RTX 3090 + 2080 Ti, both `performance`; long document, 1,536 forced tokens; DSpark 512 tokens, 959-token prompt).
+Old = the committed `deepseek41_split20_best_*` configs (shared pool 800 + re-pin). New = per-layer slots, hot pins,
+decode release 2,800 / 1,600 (DSpark 2,000), which also needs the prefill CPU lane, 7 expert rounds and UD's dense/cache
+budgets (scratch configs, not committed):
+
+| | plain tok/s (A + B ms) | prefill tok/s | DSpark tok/s (hits) |
+|---|---|---|---|
+| old | 31.4 (13.99 + 17.41) | 166.6 | 37.0 (74.2%) |
+| new | 32.0 (13.80 + 16.98), 1525/1537 predictions equal | **110.4** | 41.6 (78.9%) |
+
+Not adopted: decode is level and prefill loses a third. The DSpark pair is not conclusive (hit rates differ; the old
+configs gave 37.3 and 41.6 in two identical runs on 2026-12-14). With host B on `powersave` the old configs read 28.4
+plain and 124 prefill, so check both governors. Per-layer slots without the rounds (they need
+`graph_cache_moe_cpu_cold = true`; `deepseek_prefill_expert_rounds` is otherwise ignored) fail in prefill with "evict_lru
+found NO victim", and the engine then runs into the 100 GB memory cap instead of failing the request (open).
+
+UD-IQ2_XXS, decode releasing every startup pin (`full_moe_vram_decode_dynamic_slots = 100000`) against 2,800 / 1,600,
+same binary, back to back: 26.3 (17.04 + 20.50 ms) vs 25.6 (17.77 + 20.88 ms), prefill 98.6 vs 94.9, 1532/1537 equal.
+The partial setting read 25.9-26.6 in earlier runs today, so this is no measurable difference.
+`expert_repin` does nothing with per-layer slots (it only promotes experts out of shared-pool slots), yet it still keeps
+every expert in DDR.
+
+GSQ-RCO with decode release on top of its shared pool (prefill layout unchanged; needed a small preload change, reverted;
+binary a08a0f2df07b, same hosts and runs as above): long document plain 31.4 -> 31.2 tok/s (A 13.93 -> 14.13, B 17.45 ->
+17.42 ms; 1528/1537 predictions equal), prefill 166.6 both, misses/token 4.27 -> 4.28 (A) and 5.48 -> 5.88 (B); DSpark
+41.6 (74.2% hits) -> 38.4 (77.9%). No gain: not adopted. The current-config DSpark run read 37.0 and 41.6 in two
+identical runs today, so single DSpark pairs cannot show differences under ~10%.
 
 Host B decode profile at split 20 (`nsys` on host B, 2026-12-15, binary debd9e3585f3, 959-token prompt, 256 forced tokens,
 B 23.7 ms traced): 3090 kernels 11.1 ms/token (1.4 of it the lane-merge wait for CPU experts), expert uploads to the 3090
@@ -2606,3 +2652,63 @@ layers, so uploaded misses are reused (host A 13,211 swap-ins vs 9,304 with the 
 them every token on cores shared with attention and network threads. The two-host configs keep h2d (commented there).
 First runs after a cold start were lower (plain 28.4, DSpark 36.9). Host A's RTX 5060 Ti during DSpark decode: 9,780 MiB
 before the 4.93 GB draft, 15,054 of 16,311 MiB with it (~1.2 GB margin, not over-reserved); plain leaves ~6.5 GB unused.
+
+## DeepSeek V4.1 size-class VRAM cache, merged small classes, and wait clock warm-up (2026-12-16)
+
+Committed source: worktree `/home/ray/Projects/ZeroMoE/.worktrees/dsv41-two-host`, branch `perf/dsv41-two-host`,
+commit **`efdb52b644f886411fb007ce6a42d0202219bde6`** (clean; no dirty files in build paths).
+Measured binary: **`c1e10146079fde98777dccaa122c52dc6b2720ab715b567709b6f3a96c135b04`**
+(`build_bins/zeromoe-c1e10146`, provenance PASS both hosts, GGML base `a48159cd9903ccaaa585f393ec086a0a921d89b5`,
+patch manifest `7a12199a5152047caca91cb7ff206c34e492e35f9863bd206bc0e194d0675905`, `libggml-base` `8d2a9e7f…`).
+(The docs/design guide added after this commit is docs-only outside build paths.)
+Hosts: A RTX 3090 + RTX 5060 Ti, B RTX 3090 + RTX 2080 Ti, split 20; CPU governors `performance` on both.
+Model: DeepSeek-V4.1-Flash-1017 GSQ-RCO IQ2_XXS + Engram IQ4_NL (`best_a_plain`/`best_b` configs, 1100 dynamic
+slots, rounds 7, helper 0, `deepseek_miss_upload_device = 0`); host A reads local NVMe copy, host B its local local copy.
+Long workload: 1,338 prompt tokens, 1,536 forced decode tokens. Runs are under
+`build_mtp_results/2026-11-23-dsv41-rdma-overlap/`.
+
+### Size-class layout / merge decision
+
+- `deepseek_size_class_merge_min_layers` defaults to **2**: only single-layer classes merge, with a 10% group
+  padding cap; each merged pool stride is the row-alignment LCM of all members. Per-host stride padding is logged:
+  GSQ A 0 B, B 122,757,120 B (0.176% of B's per-layer expert bytes); UD A and B 0 B.
+- Threshold trials on GSQ (all with 1100 slots):
+  - threshold 4: padding A 5.16% / B 5.63%; pins 2906 / 1899; deferrals A 0 / B 0-1; prefill 167.5-168.7, decode 31.7-31.8
+  - threshold 3: padding A 5.16% / B 1.63%; pins 2906 / 2017; deferrals A 0 / B 192; prefill 169.2, decode 32.2
+  - threshold 2 (adopted): padding A 0% / B 0.18%; pins A 3113 / B 2062; deferrals A 250 / B 417; prefill 168.8, decode 32.7
+- Deferrals were not the prefill bottleneck (threshold 2 has the most and the best prefill); single-layer class
+  capacity and the idle-GPU wake stall were. The 10% cap keeps UD's single-layer class standalone; without it UD
+  merged a 1-layer into a 10-layer class and padding jumped to 9.78% (6.9 GB, pins 2842 -> 2518, decode 25.4).
+
+### Committed-binary results (source `efdb52b6`, binary `c1e10146`)
+
+| Run | Prefill tok/s | Decode tok/s | Notes |
+|---|---:|---:|---|
+| `dec16-sizeclass-gsq-commit2` | **169.0** | **32.7** | 7918.6 ms; A 13.75 + B 16.29 + link 0.51 ms |
+| `dec16-sizeclass-gsq-commit3` | **168.8** | **32.8** | 7927.1 ms; A 13.75 + B 16.24 + link 0.50 ms |
+| `dec16-sizeclass-gsq-commit4` | **169.0** | **32.8** | 7919.4 ms; A 13.77 + B 16.28 + link 0.48 ms |
+| `dec16-sizeclass-gsq-commit1` (outlier) | 143.8 | 31.2 | Host A compute 4983 ms (normally ~3600); B normal 4014 ms |
+| old-layout baseline 3 runs (`dec15-gsq-*long`) | 166.6 median | 31.4 median | prefill 8030.4/8033.5/8031.4 ms; bin `a08a0f2d`/`dfb65537` |
+| `dec16-sizeclass-ud-commit1` | **100.9** | **26.0** | UD plain, committed `deepseek41_ud_split20_a_plain/b` configs |
+| `dec16-sizeclass-ud-rel-all` | **101.1** | **26.1** | UD full decode release (`dynamic_decode=100000`), no gain |
+| `dec16-sizeclass-gsq-dspark1` | — | **40.83** | 512 tokens, 398 hit / 113 miss; 12.73 s wall; old 41.56 (range 37.0-41.6) |
+| `dec16-sizeclass-ud-dspark1` | — | **35.15** | 512 tokens, 414 hit / 97 miss; 14.76 s wall; old 33.87 (range 34-35.7) |
+
+- Forced decode output vs old-layout baseline: **1526-1529 / 1537** tokens match (expected expert-layout delta range).
+- **Honest wait clock warm-up accounting**: the old shared-pool layout never sent a first slab H2D to the idle secondary
+  GPU and had no wake stall. Without the wait warm-up, size-class prefill is about **166 tok/s** (same as old layout);
+  the +1.7% prefill improvement above comes from keeping GPUs at working clocks during the master's first-range compute.
+  `keep_gpus_warm_while_waiting` now starts only **after `listener.accept` returns when the master connects** and stops
+  at the first `on_step`; measured wait is **5.40 s** (log `[GPU] Wait clock keep-warm: 2 GPU(s) active for 5.40 s`),
+  not while the server sits idle waiting for a connection (an earlier 217-222 s idle spin was rejected). B layer-20
+  upload loop drops from ~107 ms to ~2.2 ms with the warm-up.
+- **Cross-model 0047 check**: GLM-5.3-Flash-AJ-IQ2_XXS, single GPU, config
+  `glm53flash_AJ_IQ2XXS_wholelayer8_cpu.toml` copy with `moe_cache_gb=12.0`, 23-token prompt, 8 greedy tokens,
+  patched libs (`8d2a9e7f…`) vs unpatched `build_master_ggml12` libs (same GGML `a48159cd…`, no hint symbol):
+  identical output `DNS: Domain Name System\n\n##`.
+
+### Follow-up design
+
+The UD decode gap is tracked in `docs/design/deepseek41-decode-cache-policy.md` (committed separately): victim ranking
+at the current pin budget first, then pin release, validated on held-out prompts toward the 30 tok/s UD target.
+Existing shared-pool/layer-local deletion and re-pin/pin-release unification remain follow-up work.

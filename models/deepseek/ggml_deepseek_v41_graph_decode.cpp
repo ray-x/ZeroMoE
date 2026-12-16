@@ -17,6 +17,8 @@
 #include "dense_dispatch.hpp"
 #include "moe_router.hpp"
 #include "dsv41_engram.hpp"
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <map>
 #include <stdexcept>
@@ -174,6 +176,8 @@ RAMSafetyManager *runtime_ram = nullptr;
 zeromoe::graph::CacheBackedMoeRuntime runtime_moe;
 LockFreePrefetcher *runtime_prefetch = nullptr;
 LayerScratch *runtime_scratch = nullptr;
+std::atomic<uint64_t> g_v41_repin_ns{0};
+std::atomic<uint64_t> g_v41_repin_calls{0};
 
 void release_decode_prefetch_sources(DecodeGraph &g) {
   if (g.pending_prefetch_sources.empty()) return;
@@ -2492,7 +2496,14 @@ void v41_repin_after_pass() {
       }
       return h;
     };
+  // Host-side cost between graph passes; nsys shows it only as an untraced CPU gap.
+  const auto repin_start = std::chrono::steady_clock::now();
   runtime_ram->vram_cache->repin_step(swaps, (uint32_t)hits, src);
+  const uint64_t repin_ns = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now() - repin_start).count());
+  g_v41_repin_ns.fetch_add(repin_ns, std::memory_order_relaxed);
+  g_v41_repin_calls.fetch_add(1, std::memory_order_relaxed);
 }
 bool deepseek_v41_decode_rewind(StreamingEngine &e, int pos) {
   bool any = false;
@@ -2599,7 +2610,34 @@ void deepseek_v41_full_graph_decode_shutdown() {
              decode->prefetch_vram_bytes / 1.0e9,
              static_cast<unsigned long long>(decode->prefetch_vram_ready),
              static_cast<unsigned long long>(decode->prefetch_vram_failures));
-  v41_decode_lane_stats_log_and_reset(decode ? decode->runs : 0);
+  {
+    // Layer-range (cluster) nodes run range graphs only; count their tokens when there is no full decode graph.
+    uint64_t lane_tokens = decode ? decode->runs : 0;
+    if (!lane_tokens)
+      for (const auto &range : range_graphs)
+        if (range) lane_tokens = std::max<uint64_t>(lane_tokens, range->runs);
+    v41_decode_lane_stats_log_and_reset(lane_tokens);
+    const uint64_t repin_calls =
+        g_v41_repin_calls.exchange(0, std::memory_order_relaxed);
+    const uint64_t repin_ns =
+        g_v41_repin_ns.exchange(0, std::memory_order_relaxed);
+    if (repin_calls || repin_ns) {
+      const uint64_t repin_swaps =
+          runtime_ram && runtime_ram->vram_cache
+              ? runtime_ram->vram_cache->repin_swaps_total : 0;
+      const uint64_t repin_cross =
+          runtime_ram && runtime_ram->vram_cache
+              ? runtime_ram->vram_cache->repin_cross_gpu_total : 0;
+      LOG_INFO("[DSV41-REPIN] repin_step calls=%llu total=%.3f ms mean=%.1f us/call tokens=%llu per_token=%.1f us swaps=%llu cross_gpu=%llu\n",
+               static_cast<unsigned long long>(repin_calls),
+               static_cast<double>(repin_ns) / 1.0e6,
+               repin_calls ? static_cast<double>(repin_ns) / 1.0e3 / repin_calls : 0.0,
+               static_cast<unsigned long long>(lane_tokens),
+               lane_tokens ? static_cast<double>(repin_ns) / 1.0e3 / lane_tokens : 0.0,
+               static_cast<unsigned long long>(repin_swaps),
+               static_cast<unsigned long long>(repin_cross));
+    }
+  }
   if (decode && decode->runs > 0)
     LOG_INFO("[GGML-DSV41-DECODE] summary runs=%llu first=%.3f ms "
              "warm_mean=%.3f ms (%llu runs); graph-owned MoE bytes=0\n",

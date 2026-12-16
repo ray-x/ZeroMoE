@@ -43,8 +43,11 @@ std::expected<void, std::string> EngineRunner::validate_expert_placement() {
   uint64_t vram_slots = 0;
   uint64_t vram_bytes = 0;
   for (const auto &slot : ram_mgr.vram_cache->expert_vram_cache) {
-    if (slot.pool_layer < 0 || slot.pool_layer >= cache_layers || slot.size == 0)
+    if (ram_mgr.vram_cache->expert_size_class_layout) {
+      if (slot.pool_id < 0 || slot.size == 0) continue;
+    } else if (slot.pool_layer < 0 || slot.pool_layer >= cache_layers || slot.size == 0) {
       continue;
+    }
     ++vram_slots;
     if (vram_bytes > std::numeric_limits<uint64_t>::max() - slot.size)
       vram_bytes = std::numeric_limits<uint64_t>::max();

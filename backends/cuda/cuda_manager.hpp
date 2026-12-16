@@ -2389,11 +2389,17 @@ public:
                             const std::vector<size_t>& layer_slab_bytes = {},
                             bool disable_auto_cache = false,
                             int compact_shared_dynamic_slots = 0,
-                            int compact_shared_dynamic_gpu_id = -1) {
+                            int compact_shared_dynamic_gpu_id = -1,
+                            bool compact_size_class_layout = false,
+                            int compact_dynamic_min_slots_per_pool = 0,
+                            const std::vector<size_t>& layer_slot_alignments = {}) {
         topology.allocate_expert_cache(expert_slab_bytes, n_experts, &config,
                                        layer_slab_bytes, disable_auto_cache,
                                        compact_shared_dynamic_slots,
-                                       compact_shared_dynamic_gpu_id);
+                                       compact_shared_dynamic_gpu_id,
+                                       compact_size_class_layout,
+                                       compact_dynamic_min_slots_per_pool,
+                                       layer_slot_alignments);
 
         // Three-tier caching: Allocate active layer area for temporary expert storage
         // This provides a workspace for current-layer experts without evicting LRU residents

@@ -2272,6 +2272,11 @@ std::string inkling_expert_placement;  // Inkling static resident-expert map (TS
 int deepseek_prefill_read_ahead = 0;  // DeepSeek prefill: read next-layer experts the router pilot names this often (0: off)
 // DeepSeek prefill rounds also on the second GPU: staging slots there, loaded over its own PCIe link (0: off).
 int deepseek_prefill_helper_slots = 18;
+// DeepSeek size-class VRAM pools: classes shared by fewer than this many
+// layers merge into a larger class whose stride is row-aligned for every
+// member (1 disables merging; default 2 merges single-layer classes while
+// preserving multi-layer size classes and minimizing stride padding).
+int deepseek_size_class_merge_min_layers = 2;
 int deepseek_trace_layer = -1;
 int deepseek_trace_pos = -1;
 
@@ -2529,6 +2534,8 @@ inline bool EngineConfig::load(const std::string &path) {
   deepseek_cpu_lane_threads = (int)std::clamp<long long>(doc.root.get_int("deepseek_cpu_lane_threads", 0), 0, 64);
   deepseek_prefill_read_ahead = (int)std::max<long long>(doc.root.get_int("deepseek_prefill_read_ahead", 0), 0);
   deepseek_prefill_helper_slots = (int)std::clamp<long long>(doc.root.get_int("deepseek_prefill_helper_slots", 18), 0, 256);
+  deepseek_size_class_merge_min_layers = (int)std::clamp<long long>(
+      doc.root.get_int("deepseek_size_class_merge_min_layers", 2), 1, 64);
   deepseek_miss_upload_device = (int)doc.root.get_int("deepseek_miss_upload_device", -1);
   free_dense_host_copies = doc.root.get_bool("free_dense_host_copies", true);
   dspark_model_path = doc.root.get_str("dspark_model_path");

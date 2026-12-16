@@ -1,0 +1,56 @@
+ggml-cuda: optional per-layer slot-share hint for MMQ MUL_MAT_ID tile selection
+
+A pooled expert cache view can expose more expert slots in src0->ne[2] than
+one layer accounts for (for example, slots shared by other layers of the same
+size class). The MMQ heuristic then underestimates columns per slot and picks
+a much narrower tile; the deeper sink is that the calibrated tile width should
+track the per-layer slot count the old layout had. Allow a weight view (src0)
+to carry that share in op_params[5] (0 keeps upstream behaviour) and use it
+only for the columns-per-expert estimate. Arithmetic is unchanged.
+
+--- a/include/ggml.h
++++ b/include/ggml.h
+@@ -1329,6 +1329,10 @@
+     // quantizers already take the block sum from the quantized values, so this is a marker only.
+     GGML_API bool zeromoe_ggml_set_reference_q8(struct ggml_tensor * a);
+ 
++    // ZeroMoE: optional expert-slot share hint on a pooled MUL_MAT_ID weight view (src0); 0 = use ne[2].
++    // Used only for the MMQ tile-width estimate; arithmetic is unchanged.
++    GGML_API bool zeromoe_ggml_set_mmq_expert_hint(struct ggml_tensor * a, int32_t share);
++
+     // A: k columns, n rows => [ne03, ne02, n, k]
+     // B: k columns, m rows  (i.e. we transpose it internally) => [ne03 * x, ne02 * y, m, k]
+     // result is n columns, m rows => [ne03 * x, ne02 * y, m, n]
+--- a/src/ggml.c
++++ b/src/ggml.c
+@@ -3406,6 +3406,14 @@
+     return true;
+ }
+ 
++bool zeromoe_ggml_set_mmq_expert_hint(struct ggml_tensor * a, int32_t share) {
++    if (!a || share < 0) {
++        return false;
++    }
++    ggml_set_op_params_i32(a, 5, share);
++    return true;
++}
++
+ static inline bool ggml_can_mul_mat(const struct ggml_tensor * t0, const struct ggml_tensor * t1) {
+     static_assert(GGML_MAX_DIMS == 4, "GGML_MAX_DIMS is not 4 - update this function");
+ 
+--- a/src/ggml-cuda/mmq.cu
++++ b/src/ggml-cuda/mmq.cu
+@@ -268,7 +268,12 @@
+             ncols_opt = ne12;
+ 
+             // Each expert only sees ne12*n_expert_used/ne02 tokens on average.
+-            ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
++            // ZeroMoE: pooled cache views can carry more slots than one
++            // layer's share; honour the optional per-layer slot-share hint
++            // stored on the weight view (src0).
++            const int64_t hinted = ggml_get_op_params_i32(src0, 5);
++            const int64_t n_experts_opt = hinted > 0 && hinted < ne02 ? hinted : ne02;
++            ncols_opt = (ne12*n_expert_used + n_experts_opt - 1) / n_experts_opt;
+         }
+ 
+         J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);

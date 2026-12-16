@@ -182,7 +182,16 @@ Status WorkerSession::serve(std::string *reason) {
       }
       ResultPayload out;
       std::string err;
-      const StepOutcome oc = handler_.step(h.type, step, cancel_, out, err);
+      StepOutcome oc = StepOutcome::Failed;
+      try {
+        oc = handler_.step(h.type, step, cancel_, out, err);
+      } catch (const std::exception &ex) {
+        oc = StepOutcome::Failed;
+        err = std::string("worker step threw: ") + ex.what();
+      } catch (...) {
+        oc = StepOutcome::Failed;
+        err = "worker step threw an unknown exception";
+      }
       if (oc == StepOutcome::Failed) {
         result = fail(Status::Failed, h.seq, h.session, err.empty() ? "step failed" : err, &why);
         break;

@@ -2,6 +2,7 @@
 // Implements Profiles A/B/C from optimize.md
 #pragma once
 #include <cuda_runtime.h>
+#include <chrono>
 #include "graph_config.hpp"
 #include "gpu_selection.hpp"
 #include "graph_settings_global.hpp"
@@ -17,6 +18,7 @@
 #include <cstdlib>
 #include <numeric>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <unordered_map>
 #include <utility>
@@ -202,6 +204,13 @@ struct ExpertLocation {
     // layer gets slots sized to that layer's real packed expert slab, so
     // eviction must only reuse a slot from the requested layer's region.
     int pool_layer = -1;
+    // DeepSeek size-class layout: slots are interchangeable only with other
+    // layers whose aligned expert stride belongs to the same class. Keep this
+    // separate from pool_layer, which GLM's graph uses for true layer regions.
+    int pool_id = -1;
+    // Startup preload must leave these slots available for request-time
+    // misses. They otherwise behave exactly like every other unpinned slot.
+    bool dynamic_reserved = false;
     uint64_t last_used_clock = 0;
     uint32_t hit_count = 0;    // frequency signal for eviction scoring (power-law routing)
     int layer_idx = -1;
@@ -493,6 +502,7 @@ public:
     size_t expert_max_slab_size = 0;   // largest real/aligned slab, for staging
     int expert_n_experts = 0;
     std::vector<size_t> expert_layer_slab_bytes;
+    std::vector<size_t> expert_layer_slot_alignments;
     // Explicit CPU-affinity layers do not dispatch routed experts to VRAM.
     // Retain the list so compact-cache reindexing after a topology update
     // preserves the same redistributed physical ownership.
@@ -504,6 +514,13 @@ public:
     // hot set byte-efficient.
     int expert_compact_shared_dynamic_slots = 0;
     int expert_compact_shared_dynamic_gpu_id = -1;
+    // One region per aligned expert stride. A single-stride model therefore
+    // has one pool shared by every layer; mixed-quant models have a few.
+    bool expert_size_class_layout = false;
+    int expert_size_class_min_layers = 2;
+    std::vector<int> expert_layer_pool;
+    std::vector<size_t> expert_pool_strides;
+    int expert_dynamic_min_slots_per_pool = 0;
     int expert_full_layer_prefix = 0;
     uint64_t cache_clock = 0;
 
@@ -1283,6 +1300,268 @@ public:
         slot.promoted_at_rank = -1;
     }
 
+    int expert_pool_for_layer(int layer) const {
+        if (!expert_size_class_layout || layer < 0 ||
+            (size_t)layer >= expert_layer_pool.size()) return -1;
+        return expert_layer_pool[(size_t)layer];
+    }
+
+    // Physical slot stride for a layer. In size-class mode a layer whose
+    // original stride was merged into a larger class uses the shared pool's
+    // stride (which may include the class's padding).
+    size_t expert_slot_stride_for_layer(int layer) const {
+        if (expert_size_class_layout) {
+            const int pool = expert_pool_for_layer(layer);
+            return pool >= 0 && (size_t)pool < expert_pool_strides.size()
+                ? expert_pool_strides[(size_t)pool] : 0;
+        }
+        if (layer >= 0 && (size_t)layer < expert_layer_slab_bytes.size())
+            return expert_layer_slab_bytes[(size_t)layer];
+        return 0;
+    }
+
+    bool expert_slot_matches_layer(const ExpertLocation &slot, int layer) const {
+        if (!expert_compact_layout) return true;
+        if (expert_size_class_layout) {
+            const int pool = expert_pool_for_layer(layer);
+            return pool >= 0 && slot.pool_id == pool;
+        }
+        return slot.pool_layer == layer || slot.pool_layer == -1;
+    }
+
+    // Assign each unique aligned stride one size class. The returned vector
+    // maps layer -> class; strides are emitted in first-use layer order.
+    // A class shared by fewer than min_layers layers is merged into the next
+    // larger stride so small classes do not fragment into tiny pools (for
+    // example a stride used by a single layer can only hold one layer's
+    // experts and cannot borrow space from any other class). Merging rounds
+    // the smaller stride up to the larger one, bounded by that class's slot
+    // padding; the largest class absorbs any preceding groups until it reaches
+    // min_layers as well.
+    static constexpr int kCompactSizeClassMinLayers = 2;
+    // A small class only merges upward when the resulting group's slot-stride
+    // padding stays below this fraction of the group's original expert bytes.
+    // UD-IQ2_XXS has a single-layer class whose row-alignment LCM with the
+    // next class would inflate its slots ~24%; leave such a class alone.
+    static constexpr double kCompactSizeClassMaxMergePadding = 0.10;
+    static std::vector<int> compact_size_classes(
+        const std::vector<size_t> &layer_slab_bytes,
+        std::vector<size_t> &pool_strides,
+        int min_layers = kCompactSizeClassMinLayers,
+        const std::vector<size_t> &layer_alignments = {}) {
+        pool_strides.clear();
+        std::vector<int> result(layer_slab_bytes.size(), -1);
+        std::map<size_t, int> counts;
+        std::map<size_t, size_t> stride_align;
+        for (size_t layer = 0; layer < layer_slab_bytes.size(); ++layer) {
+            const size_t bytes = layer_slab_bytes[layer];
+            if (bytes == 0) continue;
+            ++counts[bytes];
+            size_t alignment = 1;
+            if (layer < layer_alignments.size() &&
+                layer_alignments[layer] > 1)
+                alignment = layer_alignments[layer];
+            size_t &combined = stride_align[bytes];
+            if (combined == 0) combined = 1;
+            const size_t g = std::gcd(combined, alignment);
+            if (combined <= SIZE_MAX / (alignment / g))
+                combined *= alignment / g;
+        }
+        if (counts.empty()) return result;
+
+        struct Group {
+            size_t max_stride;
+            size_t stride;
+            size_t align;
+            int layers;
+            unsigned long long original_bytes;
+        };
+        auto combine_align = [](size_t a, size_t b) {
+            const size_t g = std::gcd(a, b);
+            return a <= SIZE_MAX / (b / g) ? a * (b / g) : SIZE_MAX;
+        };
+        auto padded_stride = [](size_t stride, size_t align) {
+            if (align <= 1) return stride;
+            const size_t rem = stride % align;
+            return rem == 0 || stride > SIZE_MAX - (align - rem)
+                ? stride : stride + align - rem;
+        };
+        std::vector<Group> groups;
+        for (const auto &[stride, layers] : counts)
+            groups.push_back({stride, stride, stride_align[stride], layers,
+                              (unsigned long long)stride *
+                                  (unsigned long long)layers});
+        auto merge_groups = [&](size_t a, size_t b, bool &within_cap) {
+            const Group &ga = groups[a];
+            const Group &gb = groups[b];
+            const size_t max_stride = std::max(ga.max_stride, gb.max_stride);
+            const size_t align = combine_align(ga.align, gb.align);
+            if (align == SIZE_MAX) {
+                within_cap = false;
+                return;
+            }
+            const size_t stride = padded_stride(max_stride, align);
+            const int layers = ga.layers + gb.layers;
+            const unsigned long long original =
+                ga.original_bytes + gb.original_bytes;
+            const long double padded =
+                (long double)stride * (long double)layers;
+            within_cap = padded <=
+                (long double)original *
+                    (1.0 + kCompactSizeClassMaxMergePadding);
+            if (!within_cap) return;
+            Group merged{max_stride, stride, align, layers, original};
+            const size_t keep = std::min(a, b);
+            const size_t drop = std::max(a, b);
+            groups[keep] = merged;
+            groups.erase(groups.begin() + (std::ptrdiff_t)drop);
+        };
+
+        for (size_t i = 0; i < groups.size();) {
+            if (groups[i].layers >= min_layers) {
+                ++i;
+                continue;
+            }
+            if (groups.size() == 1) break;
+            bool within_cap = false;
+            if (i + 1 < groups.size()) {
+                merge_groups(i, i + 1, within_cap);
+                if (within_cap) continue;
+                ++i;
+            } else {
+                merge_groups(i - 1, i, within_cap);
+                if (within_cap) continue;
+                break;
+            }
+        }
+
+        std::map<size_t, size_t> target_stride;
+        // Groups stay contiguous sorted ranges of the original classes; the
+        // first group whose max_stride reaches an original stride owns it.
+        size_t gi = 0;
+        for (const auto &[stride, layers] : counts) {
+            (void)layers;
+            while (gi + 1 < groups.size() &&
+                   stride > groups[gi].max_stride)
+                ++gi;
+            target_stride[stride] = groups[gi].stride;
+        }
+        for (size_t layer = 0; layer < layer_slab_bytes.size(); ++layer) {
+            const size_t stride = layer_slab_bytes[layer];
+            if (stride == 0) continue;
+            const size_t target = target_stride[stride];
+            auto pi = std::find(pool_strides.begin(), pool_strides.end(), target);
+            if (pi == pool_strides.end()) {
+                pool_strides.push_back(target);
+                pi = std::prev(pool_strides.end());
+            }
+            result[layer] = (int)std::distance(pool_strides.begin(), pi);
+        }
+        return result;
+    }
+
+    // Balance physical slots by each class's share of the model's expert
+    // bytes. Equivalently, every class gets the same resident fraction of its
+    // unique experts as closely as integer slots permit. Each class gets one
+    // slot first when possible, and no class gets more slots than its unique
+    // local experts. Deterministic and purely arithmetic for native tests.
+    static std::vector<int> compact_size_class_slot_counts(
+        size_t cache_bytes, int n_experts_total,
+        const std::vector<size_t> &layer_slab_bytes,
+        const std::vector<int> &excluded_layers = {},
+        const std::vector<size_t> &layer_alignments = {},
+        int min_layers = kCompactSizeClassMinLayers) {
+        std::vector<size_t> strides;
+        const auto layer_pool = compact_size_classes(
+            layer_slab_bytes, strides, min_layers, layer_alignments);
+        std::vector<int> counts(strides.size(), 0);
+        if (cache_bytes == 0 || n_experts_total <= 0) return counts;
+        std::vector<size_t> unique(strides.size(), 0);
+        for (size_t layer = 0; layer < layer_slab_bytes.size(); ++layer) {
+            const int pool = layer_pool[layer];
+            if (pool < 0 || std::find(excluded_layers.begin(), excluded_layers.end(),
+                                      (int)layer) != excluded_layers.end()) continue;
+            unique[(size_t)pool] += (size_t)n_experts_total;
+        }
+        size_t used = 0;
+        // A floor prevents a small class from disappearing solely because a
+        // larger class was visited first. Classes with no local layers have
+        // zero unique experts and receive no physical allocation.
+        for (size_t pool = 0; pool < strides.size(); ++pool) {
+            if (unique[pool] == 0 || strides[pool] > cache_bytes - used) continue;
+            counts[pool] = 1;
+            used += strides[pool];
+        }
+        for (;;) {
+            int best = -1;
+            long double best_fraction = 0;
+            for (size_t pool = 0; pool < strides.size(); ++pool) {
+                if ((size_t)counts[pool] >= unique[pool] ||
+                    strides[pool] > cache_bytes - used) continue;
+                const long double fraction =
+                    (long double)counts[pool] / (long double)unique[pool];
+                if (best < 0 || fraction < best_fraction) {
+                    best = (int)pool;
+                    best_fraction = fraction;
+                }
+            }
+            if (best < 0) break;
+            ++counts[(size_t)best];
+            used += strides[(size_t)best];
+        }
+        return counts;
+    }
+
+    // Distribute the global dynamic reserve across classes in proportion to
+    // staging_weights (the allocator passes the number of layers sharing the
+    // class), capped by each GPU's physical class capacities.
+    static std::vector<int> compact_size_class_dynamic_counts(
+        size_t requested, const std::vector<int> &physical,
+        const std::vector<size_t> &staging_weights, int minimum_per_pool = 0) {
+        std::vector<int> dynamic(physical.size(), 0);
+        if (requested == 0) return dynamic;
+        size_t assigned = 0;
+        for (size_t pool = 0; pool < physical.size() && assigned < requested; ++pool) {
+            if (physical[pool] <= 0) continue;
+            const int floor = std::min(physical[pool], std::max(0, minimum_per_pool));
+            dynamic[pool] = floor;
+            assigned += (size_t)floor;
+        }
+        if (assigned > requested) {
+            // Remove only above-one slots, preserving a usable reserve in as
+            // many classes as the requested global count can cover.
+            for (size_t pool = physical.size(); pool-- > 0 && assigned > requested;) {
+                const size_t floor = dynamic[pool] > 0 ? 1 : 0;
+                const size_t remove = std::min(assigned - requested,
+                    (size_t)dynamic[pool] - floor);
+                dynamic[pool] -= (int)remove;
+                assigned -= remove;
+            }
+            for (size_t pool = physical.size(); pool-- > 0 && assigned > requested;) {
+                if (dynamic[pool] == 0) continue;
+                --dynamic[pool];
+                --assigned;
+            }
+        }
+        while (assigned < requested) {
+            int best = -1;
+            long double best_fraction = 0;
+            for (size_t pool = 0; pool < physical.size(); ++pool) {
+                if (dynamic[pool] >= physical[pool] || staging_weights[pool] == 0) continue;
+                const long double fraction = (long double)dynamic[pool] /
+                    (long double)std::min<size_t>(physical[pool], staging_weights[pool]);
+                if (best < 0 || fraction < best_fraction) {
+                    best = (int)pool;
+                    best_fraction = fraction;
+                }
+            }
+            if (best < 0) break;
+            ++dynamic[(size_t)best];
+            ++assigned;
+        }
+        return dynamic;
+    }
+
     // Build a balanced compact-cache plan for one physical VRAM pool. The
     // plan gives every MoE layer the same number of resident expert slots as
     // far as the byte budget permits, instead of charging every slot at the
@@ -1430,10 +1709,16 @@ public:
                                 const std::vector<size_t>& layer_slab_bytes = {},
                                 bool disable_auto_cache = false,
                                 int compact_shared_dynamic_slots = 0,
-                                int compact_shared_dynamic_gpu_id = -1) {
+                                int compact_shared_dynamic_gpu_id = -1,
+                                bool compact_size_class_layout = false,
+                                int compact_dynamic_min_slots_per_pool = 0,
+                                const std::vector<size_t>& layer_slot_alignments = {}) {
         expert_max_slab_size = expert_slab_bytes;
         expert_n_experts = n_experts_total;
         expert_layer_slab_bytes = layer_slab_bytes;
+        expert_layer_slot_alignments = layer_slot_alignments;
+        if (expert_layer_slot_alignments.size() < layer_slab_bytes.size())
+            expert_layer_slot_alignments.resize(layer_slab_bytes.size(), 1);
         expert_cpu_affinity_layers = config ? config->cpu_affinity_layers
                                             : std::vector<int>{};
         expert_full_layer_prefix = config
@@ -1455,6 +1740,18 @@ public:
             ? std::max(0, compact_shared_dynamic_slots) : 0;
         expert_compact_shared_dynamic_gpu_id = expert_compact_layout
             ? compact_shared_dynamic_gpu_id : -1;
+        expert_size_class_layout = expert_compact_layout && compact_size_class_layout;
+        expert_size_class_min_layers = config
+            ? std::max(1, config->deepseek_size_class_merge_min_layers)
+            : kCompactSizeClassMinLayers;
+        expert_dynamic_min_slots_per_pool = expert_size_class_layout
+            ? std::max(0, compact_dynamic_min_slots_per_pool) : 0;
+        expert_layer_pool = expert_size_class_layout
+            ? compact_size_classes(expert_layer_slab_bytes, expert_pool_strides,
+                                   expert_size_class_min_layers,
+                                   expert_layer_slot_alignments)
+            : std::vector<int>{};
+        if (!expert_size_class_layout) expert_pool_strides.clear();
         // The scalar is still the legacy fallback and the staging-buffer
         // maximum. It is intentionally hidden from consumers that need a
         // contiguous resident-layer view when compact mode is active.
@@ -1590,6 +1887,187 @@ public:
 
         if (expert_compact_layout && expert_n_experts > 0 &&
             !expert_layer_slab_bytes.empty()) {
+            if (expert_size_class_layout) {
+                if (expert_full_layer_prefix > 0) {
+                    LOG_STREAM_ERROR() << "[GPU] DeepSeek size-class pools do not support full-layer prefix regions\n";
+                    expert_vram_cache_cap = 0;
+                    expert_vram_cache.clear();
+                    unpinned_slot_indices.clear();
+                    return;
+                }
+                const size_t pools = expert_pool_strides.size();
+                std::vector<size_t> unique_experts(pools, 0);
+                for (size_t layer = 0; layer < expert_layer_pool.size(); ++layer) {
+                    const int pool = expert_layer_pool[layer];
+                    if (pool < 0 || std::find(expert_cpu_affinity_layers.begin(),
+                            expert_cpu_affinity_layers.end(), (int)layer) != expert_cpu_affinity_layers.end()) continue;
+                    unique_experts[(size_t)pool] += (size_t)expert_n_experts;
+                }
+                std::vector<std::vector<int>> physical(vault_gpus.size());
+                std::vector<size_t> physical_totals(vault_gpus.size(), 0);
+                for (size_t i = 0; i < vault_gpus.size(); ++i) {
+                    physical[i] = compact_size_class_slot_counts(
+                        devices[(size_t)vault_gpus[i]].expert_cache_size,
+                        expert_n_experts, expert_layer_slab_bytes,
+                        expert_cpu_affinity_layers,
+                        expert_layer_slot_alignments,
+                        expert_size_class_min_layers);
+                    physical_totals[i] = (size_t)std::accumulate(
+                        physical[i].begin(), physical[i].end(), 0);
+                }
+                const size_t requested = (size_t)std::max(0, expert_compact_shared_dynamic_slots);
+                std::vector<size_t> dynamic_requests(vault_gpus.size(), 0);
+                int preferred = -1;
+                for (size_t i = 0; i < vault_gpus.size(); ++i)
+                    if (devices[(size_t)vault_gpus[i]].id == expert_compact_shared_dynamic_gpu_id)
+                        preferred = (int)i;
+                // Every participating GPU needs a local miss/dummy reserve in
+                // every class it binds. Prefer the decode upload device for
+                // the remainder, but never strand another GPU with zero
+                // evictable slots merely because the preferred pool is large.
+                size_t assigned = 0;
+                for (size_t i = 0; i < vault_gpus.size(); ++i)
+                    for (size_t pool = 0; pool < pools; ++pool)
+                        if (physical[i][pool] > 0 && dynamic_requests[i] < physical_totals[i]) {
+                            const size_t floor = (size_t)std::min(
+                                physical[i][pool], expert_dynamic_min_slots_per_pool);
+                            dynamic_requests[i] += floor;
+                            assigned += floor;
+                        }
+                if (requested > 0 && assigned > requested) {
+                    LOG_STREAM_ERROR() << "[GPU] Size-class dynamic reserve " << requested
+                        << " is below the per-GPU/per-class floor " << assigned << "\n";
+                    expert_vram_cache_cap = 0;
+                    expert_vram_cache.clear();
+                    unpinned_slot_indices.clear();
+                    return;
+                }
+                if (preferred >= 0 && physical_totals[(size_t)preferred] -
+                        dynamic_requests[(size_t)preferred] >= requested - assigned) {
+                    dynamic_requests[(size_t)preferred] += requested - assigned;
+                    assigned = requested;
+                } else {
+                    while (assigned < requested) {
+                        int best = -1;
+                        long double best_fraction = 0;
+                        for (size_t i = 0; i < vault_gpus.size(); ++i) {
+                            if (dynamic_requests[i] >= physical_totals[i]) continue;
+                            const long double fraction = physical_totals[i]
+                                ? (long double)dynamic_requests[i] / (long double)physical_totals[i]
+                                : 1.0L;
+                            if (best < 0 || fraction < best_fraction) {
+                                best = (int)i;
+                                best_fraction = fraction;
+                            }
+                        }
+                        if (best < 0) break;
+                        ++dynamic_requests[(size_t)best];
+                        ++assigned;
+                    }
+                }
+                std::vector<std::vector<int>> dynamic(vault_gpus.size());
+                size_t assigned_dynamic = 0;
+                // Dynamic slots stage the current layer's simultaneous miss
+                // set, not long-term residency. Split the reserve across
+                // classes in proportion to the number of layers sharing each
+                // class, matching the old per-layer reserve: equal split
+                // starves small classes of pin slots, so global_topn has to
+                // skip hot experts there and pins lower-traffic ones.
+                std::vector<size_t> staging_weights(pools, 0);
+                for (size_t pool = 0; pool < pools; ++pool)
+                    staging_weights[pool] =
+                        unique_experts[pool] / (size_t)expert_n_experts;
+                for (size_t i = 0; i < vault_gpus.size(); ++i) {
+                    dynamic[i] = compact_size_class_dynamic_counts(
+                        dynamic_requests[i], physical[i], staging_weights,
+                        expert_dynamic_min_slots_per_pool);
+                    assigned_dynamic += (size_t)std::accumulate(
+                        dynamic[i].begin(), dynamic[i].end(), 0);
+                }
+                if (assigned_dynamic != requested) {
+                    LOG_STREAM_ERROR() << "[GPU] Size-class dynamic reserve requested "
+                        << requested << " slot(s), but only " << assigned_dynamic << " fit\n";
+                    expert_vram_cache_cap = 0;
+                    expert_vram_cache.clear();
+                    unpinned_slot_indices.clear();
+                    return;
+                }
+
+                expert_vram_cache_cap = 0;
+                for (size_t total : physical_totals) expert_vram_cache_cap += total;
+                expert_vram_cache.resize(expert_vram_cache_cap);
+                size_t slot_index = 0;
+                for (size_t i = 0; i < vault_gpus.size(); ++i) {
+                    auto &dev = devices[(size_t)vault_gpus[i]];
+                    size_t offset = 0;
+                    for (size_t pool = 0; pool < pools; ++pool) {
+                        const size_t stride = expert_pool_strides[pool];
+                        for (int slot_in_pool = 0; slot_in_pool < physical[i][pool]; ++slot_in_pool) {
+                            auto &slot = expert_vram_cache[slot_index++];
+                            slot.gpu_id = dev.id;
+                            slot.device_ptr = dev.expert_cache_pool + offset;
+                            slot.offset = offset;
+                            slot.size = stride;
+                            slot.pool_layer = -1;
+                            slot.pool_id = (int)pool;
+                            slot.dynamic_reserved = slot_in_pool < dynamic[i][pool];
+                            slot.layer_idx = -1;
+                            slot.expert_id = -1;
+                            slot.last_used_clock = 0;
+                            slot.hit_count = 0;
+                            if (!slot.upload_event) {
+                                cudaSetDevice(dev.id);
+                                cudaEventCreate(&slot.upload_event);
+                            }
+                            offset += stride;
+                        }
+                        if (physical[i][pool] > 0)
+                            LOG_STREAM_INFO() << "[GPU] Expert size pool " << pool << ": GPU " << dev.id
+                                << " stride=" << stride << " slots=" << physical[i][pool]
+                                << " dynamic=" << dynamic[i][pool] << "\n";
+                    }
+                }
+                unpinned_slot_indices.clear();
+                unpinned_slot_indices.reserve(expert_vram_cache_cap);
+                for (size_t i = 0; i < expert_vram_cache_cap; ++i)
+                    unpinned_slot_indices.push_back(i);
+                LOG_STREAM_INFO() << "[GPU] Compact expert VRAM cache: "
+                    << expert_vram_cache_cap << " slots in " << pools
+                    << " size class(es), " << assigned_dynamic
+                    << " dynamically reserved across " << vault_gpus.size() << " GPU(s)\n";
+                unsigned long long original_bytes = 0;
+                unsigned long long padded_bytes = 0;
+                size_t local_layers = 0;
+                for (size_t layer = 0; layer < expert_layer_pool.size(); ++layer) {
+                    const int pool = expert_layer_pool[layer];
+                    if (pool < 0 ||
+                        std::find(expert_cpu_affinity_layers.begin(),
+                                  expert_cpu_affinity_layers.end(),
+                                  (int)layer) != expert_cpu_affinity_layers.end())
+                        continue;
+                    ++local_layers;
+                    original_bytes += (unsigned long long)
+                        expert_layer_slab_bytes[layer] *
+                        (unsigned long long)expert_n_experts;
+                    padded_bytes += (unsigned long long)
+                        expert_pool_strides[(size_t)pool] *
+                        (unsigned long long)expert_n_experts;
+                }
+                const unsigned long long waste_bytes =
+                    padded_bytes > original_bytes
+                        ? padded_bytes - original_bytes : 0;
+                LOG_STREAM_INFO() << "[GPU] Size-class merge threshold "
+                    << expert_size_class_min_layers
+                    << " layer(s): stride padding " << waste_bytes
+                    << " bytes ("
+                    << (original_bytes
+                            ? 100.0 * (double)waste_bytes / (double)original_bytes
+                            : 0.0)
+                    << "% of " << original_bytes
+                    << " original per-layer expert bytes, " << local_layers
+                    << " local layers)\n";
+                return;
+            }
             const int requested_dynamic = expert_compact_shared_dynamic_slots;
             std::vector<size_t> vault_pool_bytes;
             vault_pool_bytes.reserve(vault_gpus.size());
@@ -2340,6 +2818,95 @@ public:
                    const std::function<HostSrc(int, int)> &host_src = nullptr) {
         GPU_TOPO_TIMED_LOCK(lock);
         if (!expert_compact_layout || max_swaps <= 0) return 0;
+        if (expert_size_class_layout) {
+            // Every slot in a layer's size class is graph-compatible. Re-pin
+            // the hot slot in place and release the cold pin in place: no D2D
+            // copy, DDR read, event, or temporary second identity is needed.
+            // The number of pinned slots per layer and the total evictable
+            // reserve stay constant.
+            std::vector<size_t> hot;
+            for (size_t i : unpinned_slot_indices) {
+                const auto &x = expert_vram_cache[i];
+                if (x.layer_idx < 0 || !x.upload_ready || x.temp_pin_count > 0 ||
+                    x.memcpy_broken || !x.device_ptr || x.hit_count < min_hits)
+                    continue;
+                hot.push_back(i);
+            }
+            std::sort(hot.begin(), hot.end(), [&](size_t a, size_t b) {
+                if (expert_vram_cache[a].hit_count != expert_vram_cache[b].hit_count)
+                    return expert_vram_cache[a].hit_count > expert_vram_cache[b].hit_count;
+                return a < b;
+            });
+            // Coldest eligible pinned slot per layer. Building this once
+            // keeps the pass O(hot + slots); rescanning every layer for
+            // every hot candidate cost several milliseconds per token once
+            // decode pin release enlarged the unpinned set.
+            std::unordered_map<int, size_t> coldest;
+            coldest.reserve(32);
+            auto refresh_coldest = [&](int layer) {
+                size_t yi = expert_vram_cache.size();
+                for (size_t i = 0; i < expert_vram_cache.size(); ++i) {
+                    const auto &candidate = expert_vram_cache[i];
+                    if (!candidate.pinned || candidate.layer_idx != layer ||
+                        candidate.temp_pin_count > 0 || !candidate.upload_ready ||
+                        !candidate.device_ptr || candidate.memcpy_broken) continue;
+                    if (yi == expert_vram_cache.size() ||
+                        candidate.eviction_score() < expert_vram_cache[yi].eviction_score())
+                        yi = i;
+                }
+                if (yi == expert_vram_cache.size()) coldest.erase(layer);
+                else coldest[layer] = yi;
+            };
+            for (size_t i = 0; i < expert_vram_cache.size(); ++i) {
+                const auto &candidate = expert_vram_cache[i];
+                if (!candidate.pinned || candidate.layer_idx < 0 ||
+                    candidate.temp_pin_count > 0 || !candidate.upload_ready ||
+                    !candidate.device_ptr || candidate.memcpy_broken) continue;
+                auto it = coldest.find(candidate.layer_idx);
+                if (it == coldest.end()) {
+                    coldest.emplace(candidate.layer_idx, i);
+                } else if (candidate.eviction_score() <
+                           expert_vram_cache[it->second].eviction_score()) {
+                    it->second = i;
+                }
+            }
+            int swaps = 0;
+            std::vector<int> unpinned_pos(expert_vram_cache.size(), -1);
+            for (size_t i = 0; i < unpinned_slot_indices.size(); ++i)
+                if (unpinned_slot_indices[i] < unpinned_pos.size())
+                    unpinned_pos[unpinned_slot_indices[i]] = (int)i;
+            auto remove_unpinned = [&](size_t index) {
+                const int at = index < unpinned_pos.size() ? unpinned_pos[index] : -1;
+                if (at < 0 || (size_t)at >= unpinned_slot_indices.size() ||
+                    unpinned_slot_indices[(size_t)at] != index)
+                    return;
+                const size_t last = unpinned_slot_indices.back();
+                unpinned_slot_indices[(size_t)at] = last;
+                unpinned_pos[last] = at;
+                unpinned_slot_indices.pop_back();
+                unpinned_pos[index] = -1;
+            };
+            for (size_t xi : hot) {
+                if (swaps >= max_swaps) break;
+                auto &x = expert_vram_cache[xi];
+                auto it = coldest.find(x.layer_idx);
+                if (it == coldest.end()) continue;
+                const size_t yi = it->second;
+                if ((uint64_t)expert_vram_cache[yi].hit_count * 2 >= x.hit_count) continue;
+                const int layer = x.layer_idx;
+                auto &y = expert_vram_cache[yi];
+                y.pinned = false;
+                unpinned_slot_indices.push_back(yi);
+                unpinned_pos[yi] = (int)(unpinned_slot_indices.size() - 1);
+                x.pinned = true;
+                remove_unpinned(xi);
+                ++repin_swaps_total;
+                repin_cross_gpu_total += x.gpu_id != y.gpu_id ? 1 : 0;
+                ++swaps;
+                refresh_coldest(layer);
+            }
+            return swaps;
+        }
         std::vector<size_t> hot;
         for (size_t i : unpinned_slot_indices) {
             const auto &x = expert_vram_cache[i];
@@ -2417,6 +2984,7 @@ public:
     std::vector<std::vector<int>> decode_released;  // per layer: experts released at the last switch to decode
     int decode_release_per_layer = 0;
     int prefill_reserve_per_layer = 0;
+    std::vector<int> prefill_reserve_per_pool;
     int decode_release_gpu = -1;  // release this GPU's pins first (the decode-miss upload device)
     bool decode_pins_released = false;
     size_t decode_pin_switches = 0;
@@ -2431,12 +2999,19 @@ public:
         decode_pins_released = decode;
         ++decode_pin_switches;
         std::unordered_map<uint64_t, size_t> where;
-        std::vector<int> evictable(startup_pin_order.size(), 0);
+        const size_t regions = expert_size_class_layout
+            ? expert_pool_strides.size() : startup_pin_order.size();
+        std::vector<int> evictable(regions, 0);
         for (size_t i = 0; i < expert_vram_cache.size(); ++i) {
             const auto &x = expert_vram_cache[i];
             if (x.layer_idx >= 0 && x.expert_id >= 0 && x.device_ptr)
                 where[((uint64_t)x.layer_idx << 32) | (uint32_t)x.expert_id] = i;
-            if (!x.pinned && x.pool_layer >= 0 && (size_t)x.pool_layer < evictable.size()) ++evictable[x.pool_layer];
+            if (!x.pinned && expert_size_class_layout && x.pool_id >= 0 &&
+                (size_t)x.pool_id < evictable.size())
+                ++evictable[(size_t)x.pool_id];
+            else if (!x.pinned && !expert_size_class_layout && x.pool_layer >= 0 &&
+                     (size_t)x.pool_layer < evictable.size())
+                ++evictable[(size_t)x.pool_layer];
         }
         auto slot_of = [&](size_t layer, int expert) -> ExpertLocation * {
             auto it = where.find(((uint64_t)layer << 32) | (uint32_t)expert);
@@ -2468,7 +3043,14 @@ public:
                         ++changed;
                     }
             } else {
-                int budget = evictable[layer] - prefill_reserve_per_layer;
+                int budget = 0;
+                if (expert_size_class_layout) {
+                    const int pool = expert_pool_for_layer((int)layer);
+                    if (pool >= 0 && (size_t)pool < prefill_reserve_per_pool.size())
+                        budget = evictable[(size_t)pool] - prefill_reserve_per_pool[(size_t)pool];
+                } else {
+                    budget = evictable[layer] - prefill_reserve_per_layer;
+                }
                 for (int expert : released) {
                     if (budget <= 0) break;
                     ExpertLocation *x = slot_of(layer, expert);
@@ -2478,6 +3060,10 @@ public:
                     perf().n_pinned_resident.fetch_add(1, std::memory_order_relaxed);
                     ++changed;
                     --budget;
+                    if (expert_size_class_layout) {
+                        const int pool = expert_pool_for_layer((int)layer);
+                        if (pool >= 0) --evictable[(size_t)pool];
+                    }
                 }
                 released.clear();
             }
@@ -2780,7 +3366,7 @@ public:
     ExpertLocation* evict_lru(size_t needed_bytes, int* out_old_layer = nullptr,
                               int* out_old_expert = nullptr, int restrict_gpu_id = -1,
                               int required_layer = -1,
-                              bool skip_shared_dynamic = false) {
+                              bool skip_dynamic_reserve = false) {
         GPU_TOPO_TIMED_LOCK(lock);
         // Whole-function cost -- never directly timed before. Unlike a plain
         // comparison-only scan, this loop can call cudaEventQuery (a real
@@ -2801,15 +3387,20 @@ public:
         for (size_t _idx : unpinned_slot_indices) {
             auto& loc = expert_vram_cache[_idx];
             if (loc.memcpy_broken) continue;  // permanently excluded -- see its own comment
-            // Startup pins must never consume the shared dynamic reserve:
-            // a pinned shared slot is permanently lost to prefill staging.
-            if (skip_shared_dynamic && loc.pool_layer == -1) continue;
+            // Startup pins must never consume a request-time dynamic reserve.
+            if (skip_dynamic_reserve &&
+                (loc.dynamic_reserved ||
+                 (!expert_size_class_layout && expert_compact_shared_dynamic_slots > 0 &&
+                  loc.pool_layer == -1))) continue;
             if (restrict_gpu_id >= 0 && loc.gpu_id != restrict_gpu_id) {
                 continue;  // targeted scan: this device ONLY -- restrict_gpu_id=-1 (default) never filters at all
             }
-            if (expert_compact_layout && required_layer >= 0 &&
-                loc.pool_layer != required_layer && loc.pool_layer != -1) {
-                continue;  // compact layer slots stay local; shared slots are global
+            if (expert_compact_layout && required_layer >= 0) {
+                if (expert_size_class_layout) {
+                    if (loc.pool_id != expert_pool_for_layer(required_layer)) continue;
+                } else if (loc.pool_layer != required_layer && loc.pool_layer != -1) {
+                    continue;  // legacy compact layer slots stay local; shared slots are global
+                }
             }
             if (needed_bytes > loc.size) {
                 continue;  // never truncate an expert into a smaller compact slot
@@ -2928,7 +3519,11 @@ public:
                 // validation would have to catch on every subsequent
                 // lookup for the old identity instead of just missing
                 // cleanly.
-                expert_index.erase(swap_key(victim->layer_idx, victim->expert_id));
+                const uint64_t old_key = swap_key(victim->layer_idx, victim->expert_id);
+                const auto old_index = expert_index.find(old_key);
+                if (old_index != expert_index.end() &&
+                    old_index->second == (size_t)(victim - expert_vram_cache.data()))
+                    expert_index.erase(old_index);
             }
             victim->layer_idx = -1;
             victim->expert_id = -1;
@@ -3077,6 +3672,32 @@ public:
         return false;
     }
 
+    // Stage a temporary same-layer replica for a masked-route dummy on one
+    // specific GPU. Unlike upload_expert(), this deliberately does not change
+    // expert_index: the authoritative resident may be pinned on another GPU.
+    // hold_for_compute/release_hold still find this exact pointer by their
+    // linear fallback, and evict_lru only removes an index owned by the victim.
+    ExpertLocation *upload_expert_replica(int layer, int expert_id,
+                                          const uint8_t *host_data, size_t bytes,
+                                          int target_gpu_id) {
+        if (expert_vram_cache_cap == 0 || !host_data || bytes == 0 || target_gpu_id < 0)
+            return nullptr;
+        GPU_TOPO_TIMED_LOCK(lock);
+        ExpertLocation *slot = evict_lru(bytes, nullptr, nullptr, target_gpu_id, layer);
+        if (!slot || !slot->device_ptr || bytes > slot->size) return nullptr;
+        cudaSetDevice(slot->gpu_id);
+        if (cudaMemcpy(slot->device_ptr, host_data, bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaGetLastError();
+            return nullptr;
+        }
+        slot->layer_idx = layer;
+        slot->expert_id = expert_id;
+        slot->last_used_clock = ++cache_clock;
+        slot->hit_count = 0;
+        slot->upload_ready = true;
+        return slot;
+    }
+
     // Upload an expert slab from host memory into a VRAM cache slot.
     // Returns the slot if successful, nullptr if cache is full/not available.
     // target_gpu_id: optional hint restricting this upload to a specific
@@ -3106,7 +3727,7 @@ public:
         ExpertLocation* slot = evict_lru(
             bytes, &old_layer, &old_expert, target_gpu_id, layer,
             startup_plain_copy && expert_compact_layout &&
-                expert_compact_shared_dynamic_slots > 0);
+                (expert_size_class_layout || expert_compact_shared_dynamic_slots > 0));
         if (!slot || !slot->device_ptr) {
             // Previously silent -- a real run showed this path (or the
             // cudaMemcpy failure below) responsible for a startup preload

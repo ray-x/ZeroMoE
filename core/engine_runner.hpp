@@ -96,6 +96,7 @@ private:
   bool dsv41_layer_local_staging = false;
   int cache_layers = 0;
   std::vector<size_t> expert_layer_slab_bytes;
+  std::vector<size_t> expert_layer_slot_alignments;
   bool graph_mode = false;
   bool graph_ram_cache = false;
   bool graph_uses_native_moe_cache = false;
