@@ -378,6 +378,37 @@ bool test_compact_vram_slot_planner() {
          gsq_physical[6] - gsq_dynamic[6] >= 50 &&
          gsq_dynamic[1] > gsq_dynamic[5];
 
+    // Decode-demand eviction ranking: current keeps the exact existing score,
+    // bounded caps the frequency term, and lru is recency-only.
+    {
+        ExpertLocation loc;
+        loc.last_used_clock = 1234;
+        loc.hit_count = 100;
+        const auto current = GpuTopology::decode_demand_eviction_score(
+            loc, 0, 8, 64);
+        const auto bounded = GpuTopology::decode_demand_eviction_score(
+            loc, 1, 8, 64);
+        const auto lru = GpuTopology::decode_demand_eviction_score(
+            loc, 2, 8, 64);
+        ok = ok && current == (unsigned __int128)loc.eviction_score() &&
+             bounded == (unsigned __int128)(1234 + 8 * 64) &&
+             lru == (unsigned __int128)1234;
+    }
+    // Aging CPU-miss reuse counter: repeats within the decode-token window
+    // increment, a gap longer than the window restarts the streak, and a
+    // non-monotonic position also restarts it.
+    {
+        uint16_t count = 0;
+        int last_pos = -1;
+        using zeromoe::deepseek_graph::record_cpu_miss_reuse;
+        ok = ok && record_cpu_miss_reuse(count, last_pos, 100, 64) == 1 &&
+             record_cpu_miss_reuse(count, last_pos, 120, 64) == 2 &&
+             record_cpu_miss_reuse(count, last_pos, 184, 64) == 3 &&
+             record_cpu_miss_reuse(count, last_pos, 249, 64) == 1 &&
+             record_cpu_miss_reuse(count, last_pos, 200, 64) == 1 &&
+             record_cpu_miss_reuse(count, last_pos, 201, 0) == 1;
+    }
+
     // Match the configured decimal-byte pools from the DeepSeek run. The
     // 3090 pool ends at 8 mod 16, so reserving a 16-byte-aligned dynamic tail
     // must align its start down and leave only the final 8 bytes unused.
@@ -437,6 +468,50 @@ bool test_compact_vram_slot_planner() {
         &hold_topology.expert_vram_cache[0] &&
         hold_topology.expert_vram_cache[0].layer_idx == -1;
     ok = ok && hold_acquired && held_slot_protected && released_slot_reusable;
+
+    // Admission victim filter: a recurring CPU miss may displace only a
+    // compatible victim whose hit_count does not exceed its observed reuse
+    // count; hotter victims are skipped without mutating their slots, and an
+    // unrestricted request still picks the normal coldest victim.
+    GpuTopology hit_topology;
+    auto add_hit_slot = [&](int expert, uint64_t clock, uint32_t hits) {
+        ExpertLocation slot;
+        slot.gpu_id = 0;
+        slot.device_ptr = held_bytes.data();
+        slot.size = held_bytes.size();
+        slot.pool_layer = -1;
+        slot.layer_idx = 3;
+        slot.expert_id = expert;
+        slot.last_used_clock = clock;
+        slot.hit_count = hits;
+        slot.upload_ready = true;
+        hit_topology.expert_vram_cache.push_back(slot);
+    };
+    add_hit_slot(20, 1, 5);
+    add_hit_slot(21, 10, 1);
+    hit_topology.expert_vram_cache_cap = 2;
+    hit_topology.unpinned_slot_indices = {0, 1};
+    const uint64_t saved_bonus =
+        ExpertLocation::freq_bonus_ticks_value;
+    ExpertLocation::freq_bonus_ticks_value = 0;  // make slot 0 the coldest
+    ExpertLocation *limited = hit_topology.evict_lru(
+        1, nullptr, nullptr, -1, 3, false, false, 2);
+    const bool limited_skips_hot = limited ==
+        &hit_topology.expert_vram_cache[1] &&
+        hit_topology.expert_vram_cache[0].layer_idx == 3;
+    // Once the chosen victim is cleared, its slot is empty again; remove it
+    // from the candidate set so the repeated test exercises the hot-slot skip.
+    hit_topology.unpinned_slot_indices = {0};
+    const bool restricted_rejects_only_hot =
+        hit_topology.evict_lru(1, nullptr, nullptr, -1, 3, false, false, 1)
+            == nullptr &&
+        hit_topology.expert_vram_cache[0].layer_idx == 3;
+    const bool unrestricted_takes_hot =
+        hit_topology.evict_lru(1, nullptr, nullptr, -1, 3) ==
+        &hit_topology.expert_vram_cache[0];
+    ExpertLocation::freq_bonus_ticks_value = saved_bonus;
+    ok = ok && limited_skips_hot && restricted_rejects_only_hot &&
+         unrestricted_takes_hot;
 
     std::cout << "  counts=";
     for (int count : counts) std::cout << count << " ";

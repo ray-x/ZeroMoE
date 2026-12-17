@@ -781,9 +781,11 @@ std::expected<void, std::string> EngineRunner::setup_vram_expert_cache() {
     const int compact_shared_dynamic_slots =
         dsv41_size_class_pools ? std::max(0, config.full_moe_vram_dynamic_slots) : 0;
     const int compact_shared_dynamic_gpu_id =
-        dsv41_shared_dynamic_pool && gpu.topology.core_gpu >= 0
-            ? gpu.topology.devices[(size_t)gpu.topology.core_gpu].id
-            : -1;
+        dsv41_shared_dynamic_pool && config.deepseek_shared_dynamic_split
+            ? -2
+            : (dsv41_shared_dynamic_pool && gpu.topology.core_gpu >= 0
+                   ? gpu.topology.devices[(size_t)gpu.topology.core_gpu].id
+                   : -1);
     gpu.setup_expert_cache(expert_slab_bytes, cfg.n_experts, fallback_config,
                            expert_layer_slab_bytes,
                            fallback_gb <= 0.0 ||
@@ -794,6 +796,24 @@ std::expected<void, std::string> EngineRunner::setup_vram_expert_cache() {
                            dsv41_size_class_pools,
                            engine.model_file.architecture_config.topk,
                            expert_layer_slot_alignments);
+  }
+  if (engine.family_ops.family == ModelFamily::DeepSeek_V41) {
+    LOG_INFO("[DSV41-CACHE-POLICY] decode_evict_policy=%s freq_cap=%d freq_bonus=%d current_freq_bonus=%d cpu_reuse_window=%d cpu_admission=%d min_misses=%d copies_per_token=%d scope=%s\n",
+             config.deepseek_decode_evict_policy.c_str(),
+             config.deepseek_decode_evict_freq_cap,
+             config.deepseek_decode_evict_freq_bonus,
+             config.expert_evict_freq_bonus,
+             config.deepseek_decode_cpu_reuse_window,
+             config.deepseek_decode_cpu_admission ? 1 : 0,
+             config.deepseek_decode_cpu_admission_min_misses,
+             config.deepseek_decode_cpu_admission_copies_per_token,
+             gpu.topology.expert_size_class_layout
+                 ? "size-class decode demand" : "non-size-class (inactive)");
+    LOG_INFO("[DSV41-CACHE-POLICY] profile_tags=%d cpu_early_submit=%d prefetch_predict=%d prefetch_layers=%zu\n",
+             config.deepseek_decode_profile_tags ? 1 : 0,
+             config.deepseek_decode_cpu_early_submit ? 1 : 0,
+             config.deepseek_decode_prefetch_predict ? 1 : 0,
+             config.deepseek_decode_prefetch_layers.size());
   }
   return {};
 }

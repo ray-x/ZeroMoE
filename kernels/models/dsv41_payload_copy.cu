@@ -11,6 +11,11 @@ __global__ void dsv41_copy_mapped_kernel(const float *src, float *dst, size_t n)
     dst[i] = src[i];
 }
 
+__global__ void dsv41_copy_to_mapped_kernel(const float *src, float *dst, size_t n) {
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x)
+    dst[i] = src[i];
+}
+
 __global__ void dsv41_lane_merge_kernel(const float *gpu, float *dst, const volatile float *lane, unsigned *flag,
                                         size_t n) {
   __shared__ int ready;
@@ -49,5 +54,13 @@ extern "C" bool dsv41_copy_mapped_launch(const float *mapped_src, float *dst, si
   const int threads = 256;
   const int blocks = (int)std::min<size_t>(256, (n + threads - 1) / threads);
   dsv41_copy_mapped_kernel<<<blocks, threads, 0, static_cast<cudaStream_t>(stream)>>>(mapped_src, dst, n);
+  return cudaGetLastError() == cudaSuccess;
+}
+
+extern "C" bool dsv41_copy_device_to_mapped_launch(const float *src, float *mapped_dst, size_t n, void *stream) {
+  if (!n) return true;
+  const int threads = 256;
+  const int blocks = (int)std::min<size_t>(256, (n + threads - 1) / threads);
+  dsv41_copy_to_mapped_kernel<<<blocks, threads, 0, static_cast<cudaStream_t>(stream)>>>(src, mapped_dst, n);
   return cudaGetLastError() == cudaSuccess;
 }

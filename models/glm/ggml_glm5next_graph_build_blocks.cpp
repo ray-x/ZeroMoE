@@ -32,6 +32,19 @@ ggml_tensor *hc_contig(ggml_context *ctx, ggml_tensor *t) {
   return t && !ggml_is_contiguous(t) ? ggml_cont(ctx, t) : t;
 }
 
+ggml_tensor *hc_pre_reference(ggml_context *ctx, ggml_tensor *x,
+                              ggml_tensor *weights) {
+  // Match llama.cpp's unfused multiply/add order; quantized routing can amplify rounding changes.
+  ggml_tensor *result = nullptr;
+  for (int64_t h = 0; h < x->ne[1]; ++h) {
+    auto *xh = ggml_view_2d(ctx, x, x->ne[0], x->ne[2], x->nb[2], h * x->nb[1]);
+    auto *wh = ggml_view_2d(ctx, weights, 1, x->ne[2], weights->nb[1], h * weights->nb[0]);
+    auto *cur = ggml_mul(ctx, xh, wh);
+    result = result ? ggml_add(ctx, result, cur) : cur;
+  }
+  return result;
+}
+
 ggml_tensor *hc_pre(FullGraph &g, ggml_context *ctx, ggml_tensor *x,
                     ggml_tensor *fn, ggml_tensor *scale, ggml_tensor *base,
                     ggml_tensor **post, ggml_tensor **comb,

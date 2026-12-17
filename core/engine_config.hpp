@@ -1362,6 +1362,35 @@ struct EngineConfig {
   // Per-hit bonus in the VRAM expert cache's eviction score (last_used_clock + hits * bonus); 64 = one hit is worth
   // 64 accesses of recency. The DeepSeek two-host long-session recipe uses 4096.
   int expert_evict_freq_bonus = 64;
+  // DeepSeek size-class decode-demand victim ranking (default current keeps
+  // eviction_score unchanged): "current", "bounded" (last_used_clock +
+  // min(hits, cap) * bonus), or "lru" (last_used_clock only). Scoped to
+  // decode demand uploads; re-pin and speculative/prefetch keep eviction_score.
+  std::string deepseek_decode_evict_policy = "current";
+  int deepseek_decode_evict_freq_cap = 8;
+  int deepseek_decode_evict_freq_bonus = 64;
+  // Aging window (decode tokens) for the per-(layer, expert) CPU-served
+  // decode-miss reuse counter used by the admission experiment logs.
+  int deepseek_decode_cpu_reuse_window = 64;
+  // Opt-in decode CPU-miss admission: after a CPU-served DDR expert repeats
+  // within the reuse window, try a normal demand upload when an eligible
+  // victim on the destination GPU is no hotter than the observed reuse
+  // count. Failed admission falls back to the CPU lane.
+  bool deepseek_decode_cpu_admission = false;
+  int deepseek_decode_cpu_admission_min_misses = 2;
+  int deepseek_decode_cpu_admission_copies_per_token = 1;
+  // Opt-in diagnostic tags for upload attribution and merge readiness A/Bs:
+  // logs each demand/speculative/prefill/repin copy with layer/pos/destination
+  // and per-layer CPU submit/worker/ready timestamps.
+  bool deepseek_decode_profile_tags = false;
+  // Opt-in merge-readiness A/B: classify CPU misses and submit the CPU lane
+  // job before dispatching demand uploads, instead of after the upload loop.
+  bool deepseek_decode_cpu_early_submit = false;
+  // Prediction-only next-layer prefetch trial on the active GPU-HC decode
+  // graph. Computes one predicted next-layer expert per listed target layer
+  // (default 35..39) on the GPU, reads it back and logs it without transfers.
+  bool deepseek_decode_prefetch_predict = false;
+  std::vector<int> deepseek_decode_prefetch_layers;
   // Leave this many VRAM cache slots unfilled and evictable for graph-time
   // staging. Strict residency places the corresponding source experts in
   // DDR so a graph upload cannot evict the only resident copy.
@@ -2262,6 +2291,11 @@ std::string log_prompts_dir;
 std::string deepseek_trace_dir;
 bool free_dense_host_copies = true;  // keep one copy of each dense weight: free the host copy once a GPU holds it (except tensors host paths read); see core/dense_host_copies.hpp
 int deepseek_miss_upload_device = -1;  // DeepSeek decode: preferred CUDA device for expert uploads on a VRAM miss (-1: round robin over the GPUs)
+bool deepseek_shared_dynamic_split = false;  // DeepSeek size-class cache: spread the shared evictable reserve across GPUs instead of putting it all on the core GPU
+  // Opt-in long-prefill row pruning (Basalt prompt skip). Requires the
+  // worker to receive the absolute prompt end with each chunk; zero keeps
+  // the legacy protocol and full-row graph.
+  bool deepseek_prompt_skip = false;
 int deepseek_pin_device = -1;  // DeepSeek startup pins fill this CUDA device's slots first (-1: no preference); when it equals
                                // deepseek_miss_upload_device, each layer's hottest pins go there but its evictable slots stay
                                // there too, and the cooler pins fill the other GPU
@@ -2537,6 +2571,8 @@ inline bool EngineConfig::load(const std::string &path) {
   deepseek_size_class_merge_min_layers = (int)std::clamp<long long>(
       doc.root.get_int("deepseek_size_class_merge_min_layers", 2), 1, 64);
   deepseek_miss_upload_device = (int)doc.root.get_int("deepseek_miss_upload_device", -1);
+  deepseek_shared_dynamic_split = doc.root.get_bool("deepseek_shared_dynamic_split", false);
+  deepseek_prompt_skip = doc.root.get_bool("deepseek_prompt_skip", false);
   free_dense_host_copies = doc.root.get_bool("free_dense_host_copies", true);
   dspark_model_path = doc.root.get_str("dspark_model_path");
   dspark_draft_vocab = doc.root.get_str("dspark_draft_vocab");
@@ -2984,6 +3020,40 @@ inline bool EngineConfig::load(const std::string &path) {
   expert_repin_swaps = (int)doc.root.get_int("expert_repin_swaps", expert_repin_swaps);
   expert_repin_min_hits = (int)doc.root.get_int("expert_repin_min_hits", expert_repin_min_hits);
   expert_evict_freq_bonus = (int)doc.root.get_int("expert_evict_freq_bonus", expert_evict_freq_bonus);
+  deepseek_decode_evict_policy = doc.root.get_str(
+      "deepseek_decode_evict_policy", deepseek_decode_evict_policy);
+  deepseek_decode_evict_freq_cap = (int)std::clamp<long long>(
+      doc.root.get_int("deepseek_decode_evict_freq_cap", deepseek_decode_evict_freq_cap),
+      0, 1024);
+  deepseek_decode_evict_freq_bonus = (int)std::clamp<long long>(
+      doc.root.get_int("deepseek_decode_evict_freq_bonus", deepseek_decode_evict_freq_bonus),
+      0, 1000000);
+  deepseek_decode_cpu_reuse_window = (int)std::clamp<long long>(
+      doc.root.get_int("deepseek_decode_cpu_reuse_window",
+                       deepseek_decode_cpu_reuse_window),
+      0, 65535);
+  deepseek_decode_cpu_admission = doc.root.get_bool(
+      "deepseek_decode_cpu_admission", deepseek_decode_cpu_admission);
+  deepseek_decode_cpu_admission_min_misses = (int)std::clamp<long long>(
+      doc.root.get_int("deepseek_decode_cpu_admission_min_misses",
+                       deepseek_decode_cpu_admission_min_misses),
+      1, 65535);
+  deepseek_decode_cpu_admission_copies_per_token =
+      (int)std::clamp<long long>(
+          doc.root.get_int("deepseek_decode_cpu_admission_copies_per_token",
+                           deepseek_decode_cpu_admission_copies_per_token),
+          0, 1024);
+  deepseek_decode_profile_tags = doc.root.get_bool(
+      "deepseek_decode_profile_tags", deepseek_decode_profile_tags);
+  deepseek_decode_cpu_early_submit = doc.root.get_bool(
+      "deepseek_decode_cpu_early_submit", deepseek_decode_cpu_early_submit);
+  deepseek_decode_prefetch_predict = doc.root.get_bool(
+      "deepseek_decode_prefetch_predict", deepseek_decode_prefetch_predict);
+  deepseek_decode_prefetch_layers =
+      doc.root.get_int_array("deepseek_decode_prefetch_layers");
+  if (deepseek_decode_prefetch_predict &&
+      deepseek_decode_prefetch_layers.empty())
+    deepseek_decode_prefetch_layers = {35, 36, 37, 38, 39};
   full_moe_vram_dynamic_slots =
       (int)doc.root.get_int("full_moe_vram_dynamic_slots", full_moe_vram_dynamic_slots);
   full_moe_vram_dynamic_slots_explicit = doc.root.has("full_moe_vram_dynamic_slots");
@@ -3188,6 +3258,12 @@ gdn_proj_ggml = doc.root.get_bool("gdn_proj_ggml", gdn_proj_ggml);
 }
 
 inline bool EngineConfig::validate() {
+  if (deepseek_decode_evict_policy != "current" &&
+      deepseek_decode_evict_policy != "bounded" &&
+      deepseek_decode_evict_policy != "lru") {
+    std::cerr << "[CONFIG] deepseek_decode_evict_policy must be current, bounded, or lru\n";
+    return false;
+  }
   if (deepseek_v41_decode_moe_strategy != "auto" && deepseek_v41_decode_moe_strategy != "h2d" &&
       deepseek_v41_decode_moe_strategy != "cpu" &&
       deepseek_v41_decode_moe_strategy != "split") {

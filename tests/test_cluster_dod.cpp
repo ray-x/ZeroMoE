@@ -130,8 +130,18 @@ void test_inplace_codecs() {
   StepRef s;
   CHECK(decode_step_ref(frame.data(), frame.size(), s) == Status::Ok);
   CHECK(s.pos_base == 5 && s.n_tokens == 3 && s.token(0) == 11 && s.token(1) == -1 && s.token(2) == 70000);
-  CHECK(s.carry[0] == 9 && s.boundary[15] == 15 && s.boundary_bytes == 16);
+  CHECK(s.carry[0] == 9 && s.boundary[15] == 15 && s.boundary_bytes == 16 && s.prompt_end == 0);
   CHECK(decode_step_ref(frame.data(), frame.size() - 1, s) == Status::BadPayload);
+
+  // Optional prompt_end appends four bytes without changing legacy frames.
+  const std::size_t np = encode_step_prefix_into(buf, sizeof(buf), 5, toks, 3, 16, carry, 4, 8192);
+  CHECK(np == n + 4 && np == step_prefix_size(3, 4, 8192));
+  std::vector<std::uint8_t> frame_prompt(buf, buf + np);
+  for (int i = 0; i < 16; ++i) frame_prompt.push_back(static_cast<std::uint8_t>(i));
+  CHECK(decode_step_ref(frame_prompt.data(), frame_prompt.size(), s) == Status::Ok);
+  CHECK(s.prompt_end == 8192 && s.boundary[15] == 15 && s.carry[0] == 9);
+  StepView sv;
+  CHECK(decode_step(frame_prompt.data(), frame_prompt.size(), sv) == Status::Ok && sv.prompt_end == 8192);
 
   const std::int32_t ids[6] = {1, 2, 3, 4, 5, -6};
   const float lg[6] = {0.5f, -1.f, 2.f, 3.f, 4.f, 5.5f};

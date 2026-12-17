@@ -1,4 +1,5 @@
 #include "dsv41_layer_range.hpp"
+#include "dsv41_prompt_skip.hpp"
 #include <cstdlib>
 #define CHECK(x) do { if (!(x)) { std::cerr << "failed at line " << __LINE__ << "\n"; return 1; } } while (0)
 #include <iostream>
@@ -28,5 +29,80 @@ int main() {
   CHECK(!error(-1,20).empty() && !error(20,41).empty() && !error(20,20).empty());
   CHECK(!dsv41_layer_range_error(40,0,40,{},kv,index).empty());
   CHECK(!dsv41_layer_range_error(40,0,40,ratios,kv,{}).empty());
-  std::cout << "DeepSeek range dependency checks passed\n";
+
+  // Exact DeepSeek V4.1 GGUF topology: raw 0-1, ratio 2 through 19,
+  // ratio 1 from 20. Basalt's skip layer is therefore 20 and its cutoff
+  // is stop - 20 * 127 - 128 = stop - 2668.
+  const std::vector<int64_t> no_engram;
+  CHECK(dsv41_prompt_skip_layer(40, ratios, no_engram) == 20);
+  CHECK(dsv41_prompt_skip_far_below(8192, 40, 20, 128) == 5524);
+  CHECK(dsv41_prompt_skip_local_cut(0, 3072, 8192, 40, ratios, no_engram, 128) == 3072);
+  CHECK(dsv41_prompt_skip_local_cut(3072, 3072, 8192, 40, ratios, no_engram, 128) == 2452);
+  CHECK(dsv41_prompt_skip_local_cut(6144, 2048, 8192, 40, ratios, no_engram, 128) == 0);
+  CHECK(dsv41_prompt_skip_local_cut(0, 3072, 16384, 40, ratios, no_engram, 128) == 3072);
+  CHECK(dsv41_prompt_skip_local_cut(13312, 3072, 16384, 40, ratios, no_engram, 128) == 404);
+  CHECK(dsv41_prompt_skip_local_cut(0, 959, 0, 40, ratios, no_engram, 128) == 0);
+  CHECK(dsv41_prompt_skip_local_cut(0, 959, 959, 40, ratios, no_engram, 128) == 0);
+  const std::vector<int64_t> late_engram{20};
+  CHECK(dsv41_prompt_skip_layer(40, ratios, late_engram) == -1);
+  CHECK(dsv41_prompt_skip_local_cut(0, 3072, 8192, 40, ratios, late_engram, 128) == 0);
+  auto wrong_ratio = ratios;
+  wrong_ratio[39] = 2;
+  CHECK(dsv41_prompt_skip_layer(40, wrong_ratio, no_engram) == -1);
+
+  // Exact closure: layer L runs 1 + 127 * (39 - L) full rows; layer L > 20 needs the full rows of L - 1 as input.
+  const std::vector<int64_t> engram{1, 14};
+  const auto topo = dsv41_skip_topology(40, ratios, kv, engram, 128);
+  CHECK(topo.layer == 20 && topo.error.empty());
+  const auto plan = dsv41_skip_plan(topo, 40, 8192, 128);
+  CHECK(plan.active() && plan.rows[0].full0 == 0 && plan.rows[19].raw0 == 0);
+  for (int l = 20; l < 40; ++l) CHECK(plan.rows[l].full0 == 8191 - 127 * (39 - l));
+  for (int l = 21; l < 40; ++l) CHECK(plan.rows[l].raw0 == plan.rows[l - 1].full0);
+  CHECK(plan.rows[20].full0 == 5778 && plan.rows[20].raw0 == 5651);
+  // Every computed row's window keys are computed, and decode at N sees each layer's last 127 raw rows.
+  for (int l = 20; l < 40; ++l) {
+    CHECK(plan.rows[l].raw0 <= plan.rows[l].full0 - 127);
+    CHECK(plan.rows[l].raw0 <= 8192 - 127);
+  }
+  auto row_layers = [&](const Dsv41SkipChunk &c, int S) {
+    int64_t n = 0;
+    for (const auto &l : c.layers) n += S - l.full0;
+    return n;
+  };
+  // 8K prompt in chunks of 3072, 3072, 2048 on the range [20, 40).
+  const auto c0 = dsv41_skip_chunk(plan, 0, 3072, 20, 40);
+  CHECK(c0.pruned && c0.n_run == 1 && c0.layers[0].compress && c0.layers[0].raw0 == 3072 && !c0.layers[1].runs(3072));
+  const auto c1 = dsv41_skip_chunk(plan, 3072, 3072, 20, 40);
+  CHECK(c1.layers[0].raw0 == 2579 && c1.layers[0].full0 == 2706 && c1.layers[1].raw0 == 2706);
+  CHECK(c1.n_run == 4 && c1.layers[3].raw0 == 2960 && c1.layers[3].full0 == 3072);  // layer 23: raw KV only
+  const auto c2 = dsv41_skip_chunk(plan, 6144, 2048, 20, 40);
+  CHECK(c2.n_run == 20 && c2.out0 == 2047 && c2.layers[19].raw0 == 1920);
+  CHECK(row_layers(c2, 2048) == 23433);  // the uniform tail runs 20 * 2048 = 40960
+  // Short prompts still prune the top layers.
+  const auto short_plan = dsv41_skip_plan(topo, 40, 1338, 128);
+  CHECK(row_layers(dsv41_skip_chunk(short_plan, 0, 1338, 20, 40), 1338) == 19038);
+  // Split at 24: A prunes layers 21-23 and hands B only the rows layer 24 reads.
+  const auto a24 = dsv41_skip_chunk(plan, 6144, 2048, 0, 24);
+  CHECK(a24.out0 == plan.rows[23].full0 - 6144 && dsv41_skip_input_row0(plan, 6144, 2048, 24) == a24.out0);
+  CHECK(a24.layers[19].full0 == 0 && a24.layers[20].compress);
+  CHECK(dsv41_skip_chunk(plan, 6144, 2048, 0, 20).out0 == 0 && !dsv41_skip_chunk(plan, 0, 3072, 0, 20).pruned);
+  // A DSpark tap on layer 39 keeps the last 512 positions of its input.
+  const std::vector<int> taps{39};
+  const auto tapped = dsv41_skip_plan(topo, 40, 8192, 128, taps, 512);
+  CHECK(tapped.rows[39].raw0 == 8192 - 512 && tapped.rows[38].full0 == 8192 - 512);
+  CHECK(tapped.rows[37].full0 == 8192 - 512 - 127);
+  // Granularity only adds rows.
+  const auto coarse = dsv41_skip_plan(topo, 40, 8192, 128, {}, 0, 64);
+  for (int l = 20; l < 40; ++l)
+    CHECK(coarse.rows[l].full0 % 64 == 0 && coarse.rows[l].full0 <= plan.rows[l].full0 &&
+          coarse.rows[l].raw0 <= coarse.rows[l].full0 - 127);
+  // Disabled: unknown prompt end, a later KV owner, a late Engram layer, no window.
+  CHECK(!dsv41_skip_plan(topo, 40, 0, 128).active());
+  CHECK(!dsv41_skip_chunk(dsv41_skip_plan(topo, 40, 0, 128), 0, 3072, 20, 40).pruned);
+  const std::vector<int64_t> late_kv{2, 8, 14, 20, 30};
+  CHECK(dsv41_skip_topology(40, ratios, late_kv, engram, 128).layer == -1);
+  CHECK(dsv41_skip_topology(40, ratios, std::vector<int64_t>{2, 8, 14}, engram, 128).layer == -1);
+  CHECK(dsv41_skip_topology(40, ratios, kv, late_engram, 128).layer == -1);
+  CHECK(dsv41_skip_topology(40, ratios, kv, engram, 0).layer == -1);
+  std::cout << "DeepSeek range dependency and prompt-skip checks passed\n";
 }

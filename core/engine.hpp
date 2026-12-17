@@ -392,6 +392,14 @@ public:
     // strategy A/B tests without rebuilding the model or cache pools.
     std::atomic<int> dsv41_decode_moe_miss_strategy{0};
     int dsv41_miss_upload_device = -1;  // preferred CUDA device for decode-miss uploads (-1: round robin)
+    int dsv41_decode_cpu_reuse_window = 64;  // decode-token window for CPU-miss reuse logging
+    bool dsv41_decode_cpu_admission = false;
+    int dsv41_decode_cpu_admission_min_misses = 2;
+    int dsv41_decode_cpu_admission_copies_per_token = 1;
+    bool dsv41_decode_profile_tags = false;
+    bool dsv41_decode_cpu_early_submit = false;
+    bool dsv41_decode_prefetch_predict = false;
+    std::vector<int> dsv41_decode_prefetch_layers;
     int dsv41_prefill_expert_rounds = 0;  // extra GPU rounds per layer for prefill experts without a VRAM slot
     int dsv41_prefill_helper_slots = 0;  // those rounds also on the second GPU, with this many staging slots there
     // Threads of the DeepSeek decode CPU lane; 0 = physical cores minus one, which stays free for the main thread
@@ -481,6 +489,10 @@ public:
     int prefill_batch_tokens = 0; // EngineConfig::prefill_batch_tokens (0 = family default)
     int cluster_split_layer = 0;  // EngineConfig::cluster_split_layer (0 = unsplit decode graph)
     int cluster_layer_lo = 0;     // EngineConfig::cluster_layer_lo / _hi (hi 0 = whole model)
+    // Opt-in Basalt-style prompt skip. The cluster master sends the
+    // absolute prompt end with each prefill chunk; zero disables pruning.
+    bool dsv41_prompt_skip = false;
+    int64_t dsv41_prefill_prompt_end = 0;
     int cluster_layer_hi = 0;
     // EngineConfig::expert_repin / _swaps / _min_hits (decode-time re-pinning; DeepSeek V4.1 graph decode).
     bool expert_repin = false;

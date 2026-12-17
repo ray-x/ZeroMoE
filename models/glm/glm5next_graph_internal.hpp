@@ -232,6 +232,9 @@ struct FullGraph : zeromoe::graph::GraphCore {
   // DeepSeek V4.1 prefill range (layer bounds are global model indices).
   int dsv41_layer_lo = 0;
   int dsv41_layer_hi = 0;
+  // Prefill only: GPU1 copy of the layer's FFN input, filled by an early
+  // peer-copy marker on the graph GPU before the route node queues uploads.
+  ggml_tensor *dsv41_x3_remote = nullptr;
   // DSpark taps of the prompt (HC mean of each target_layers layer input), last `dsv41_dspark_rows` tokens.
   std::vector<ggml_tensor *> dsv41_dspark_taps;
   int dsv41_dspark_rows = 0;
@@ -360,6 +363,17 @@ struct FullGraph : zeromoe::graph::GraphCore {
     ggml_tensor *indexer_keys = nullptr; // [indexer_key_dim, floor(S/ratio)]
   };
   std::vector<Dsv41LayerTensors> dsv41_layers;
+  // Source tensors retained for an optional prompt-skip tail graph. The
+  // tail borrows, but never owns, these device pointers; the source graph
+  // stays alive until the tail has finished.
+  std::unordered_map<int, ggml_tensor *> dsv41_kv_keys;
+  std::unordered_map<int, ggml_tensor *> dsv41_index_keys;
+  std::unordered_map<int, ggml_tensor *> dsv41_index_masks;
+  // Zero is the ordinary full-range graph. Positive means this graph ran
+  // only through the prompt-skip compressor and must run its tail next.
+  int dsv41_prompt_skip_cut = 0;
+  int64_t dsv41_reference_raw_floor = 0;
+  const int *dsv41_tokens = nullptr;
   ggml_tensor *dsv41_final_pre_mix = nullptr;
   std::vector<std::pair<int, ggml_tensor *>> dsv41_engram_embeddings;
   std::vector<std::pair<int, std::vector<float>>> dsv41_engram_host_rows;
@@ -756,6 +770,7 @@ ggml_tensor *hc_pre(FullGraph &g, ggml_context *ctx, ggml_tensor *x,
                     ggml_tensor **post, ggml_tensor **comb,
                     ggml_tensor **pre_gate = nullptr,
                     ggml_tensor *collapse_carry = nullptr);
+ggml_tensor *hc_pre_reference(ggml_context *ctx, ggml_tensor *x, ggml_tensor *weights);
 ggml_tensor *hc_post(FullGraph &g, ggml_context *ctx, ggml_tensor *x, ggml_tensor *residual, ggml_tensor *post, ggml_tensor *comb);
 
 }  // namespace glm5next_graph

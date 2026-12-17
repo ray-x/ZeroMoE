@@ -12,6 +12,7 @@
 #include <string>
 
 #include "engine.hpp"
+#include "dense_host_policy.hpp"
 #include "logger.hpp"
 
 namespace zeromoe::dense_host {
@@ -26,17 +27,7 @@ namespace zeromoe::dense_host {
 // With mla_host_paths (the GLM family) also:
 //   attn_kv_a: the GLM-DSA host path reads it and silently skips its work when the copy is missing.
 //   attn_k_b / attn_v_b: the layer-by-layer MLA path builds its WUK/WUV caches from them.
-inline bool dense_host_copy_needed(const std::string &name, size_t bytes, bool mla_host_paths) {
-  if (bytes < (1u << 20)) return true;
-  static const char *const kKeep[] = {"norm",     "gate_inp", "engram",     "ple_",    "attn_q_a",
-                                      "attn_q_b", "token_embd", "indexer", "hc_"};
-  for (const char *k : kKeep)
-    if (name.find(k) != std::string::npos) return true;
-  if (mla_host_paths)
-    for (const char *k : {"attn_kv_a", "attn_k_b", "attn_v_b"})
-      if (name.find(k) != std::string::npos) return true;
-  return name.rfind("output", 0) == 0;
-}
+// DeepSeek-V4.1 host attention and layered/shared-expert paths read attention and FFN weights.
 
 // Frees the host copy of every resident dense weight for which on_device(name, tensor) is true and that no host path
 // needs. Returns the bytes freed and logs freed and kept totals under `tag`.
@@ -51,7 +42,8 @@ size_t release_dense_host_copies(StreamingEngine &engine, OnDevice &&on_device, 
       host_only += bytes;
       continue;
     }
-    if (dense_host_copy_needed(name, bytes, mla_host_paths)) {
+    if (dense_host_copy_needed(name, bytes, mla_host_paths,
+                               engine.family_ops.family == ModelFamily::DeepSeek_V41)) {
       kept += bytes;
       ++kept_n;
       continue;

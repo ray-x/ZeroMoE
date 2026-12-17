@@ -1,0 +1,43 @@
+MMVQ: four rows per block on sm_75 for routed IQ2_S/IQ2_XXS/IQ3_XXS decode
+
+The routed decode gate/up and down projections use one output row per block,
+with four warps covering only 16 quant blocks per iteration: K=5120 (20 blocks)
+leaves one warp active on iteration 2, K=2304 (9 blocks) leaves most threads
+idle. Masked routes (id < 0) still launch all blocks to write one zero per block.
+Standalone sm_75 microbenchmarks measured 21.7% (IQ2_S gate/up), 29.3%
+(IQ2_XXS gate/up) and 33.1% (IQ3_XXS down) faster with four rows per block,
+and 54-59% lower zero-active-route dispatch time, with bit-identical outputs
+for 0-6 active routes.
+
+Reuse the existing small_k template flag to select calc_rows_per_block's
+nwarps (4 on Turing) path only for the exact measured routed one-token decode
+shapes on sm_75 (has_ids, ncols_dst==1, topk==6: IQ2_S/IQ2_XXS 5120x2304,
+IQ3_XXS 2304x5120). The quantized dot functions, accumulation order and
+thread-to-K mapping are unchanged; only the rows per block and grid change.
+Other GPUs, shapes, dense matvecs and the already-four-row IQ2_S down case are
+unchanged.
+
+--- a/src/ggml-cuda/mmvq.cu
++++ b/src/ggml-cuda/mmvq.cu
+@@ -1295,6 +1295,21 @@
+         const bool is_nvidia_turing_plus  = GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_TURING;
+         const bool is_nvidia_pascal_older = GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_VOLTA;
+ 
++        // ZeroMoE: four rows per block on sm_75 for the three measured routed
++        // decode shapes (IQ2_S/IQ2_XXS gate+up K=5120, IQ3_XXS down K=2304).
++        // On Turing these lookup-heavy IQ dots are block/occupancy limited;
++        // four rows amortize block setup and share the activation vector, and
++        // cut masked-route dispatch overhead by 4x. Scoped to routed
++        // one-token decode with top-6 and the exact projection shapes.
++        if (has_ids && c_ncols_dst == 1 && nchannels_dst == 6 &&
++                table_id == MMVQ_PARAMETERS_TURING &&
++                GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_TURING &&
++                ((ncols_x == 5120 && nrows_x == 2304 &&
++                  (type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ2_XXS)) ||
++                 (ncols_x == 2304 && nrows_x == 5120 && type == GGML_TYPE_IQ3_XXS))) {
++            return true;
++        }
++
+         if (is_nvidia_turing_plus) {
+             if (ncols_dst == 1 &&
+                     std::find(iq_slow_turing.begin(), iq_slow_turing.end(), type) != iq_slow_turing.end()) {
