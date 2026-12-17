@@ -372,6 +372,7 @@ struct FullGraph : zeromoe::graph::GraphCore {
   // Zero is the ordinary full-range graph. Positive means this graph ran
   // only through the prompt-skip compressor and must run its tail next.
   int dsv41_prompt_skip_cut = 0;
+  int64_t dsv41_reference_raw_floor = 0;
   const int *dsv41_tokens = nullptr;
   ggml_tensor *dsv41_final_pre_mix = nullptr;
   std::vector<std::pair<int, ggml_tensor *>> dsv41_engram_embeddings;
@@ -769,6 +770,7 @@ ggml_tensor *hc_pre(FullGraph &g, ggml_context *ctx, ggml_tensor *x,
                     ggml_tensor **post, ggml_tensor **comb,
                     ggml_tensor **pre_gate = nullptr,
                     ggml_tensor *collapse_carry = nullptr);
+ggml_tensor *hc_pre_reference(ggml_context *ctx, ggml_tensor *x, ggml_tensor *weights);
 ggml_tensor *hc_post(FullGraph &g, ggml_context *ctx, ggml_tensor *x, ggml_tensor *residual, ggml_tensor *post, ggml_tensor *comb);
 
 }  // namespace glm5next_graph

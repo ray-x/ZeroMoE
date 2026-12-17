@@ -17,6 +17,8 @@
 #include "dsv4_compressed_attention.hpp"
 #include "kernels_cpu.hpp" // CPU kernel backend (AVX-512 or NEON, selected by build script)
 #include "rope.hpp" // the REAL, unit-tested RoPE (no CUDA / no AVX-512 deps)
+#include "dsv41_rope.hpp"
+#include "dense_host_policy.hpp"
 #include "hyper_connections.hpp" // the REAL Sinkhorn normalization (DeepSeek-V4)
 #include "route_usage.hpp" // CUDA-free routing histogram used by CPU and GPU paths
 #include "safetensors_adapter.hpp" // DFlash/DSpark safetensors adapter boundary
@@ -601,12 +603,34 @@ void test_rope() {
   std::cout << " PASSED\n";
 }
 
+void test_dsv41_dense_host_policy() {
+  constexpr size_t large = 2u << 20;
+  for (const char *name : {"blk.0.attn_kv.weight", "blk.0.attn_output_a.weight",
+                           "blk.0.attn_output_b.weight", "blk.2.attn_compressor_kv.weight"}) {
+    assert(zeromoe::dense_host::dense_host_copy_needed(name, large, false, true));
+    assert(!zeromoe::dense_host::dense_host_copy_needed(name, large, false, false));
+  }
+  assert(zeromoe::dense_host::dense_host_copy_needed("blk.0.ffn_up_shexp.weight", large, false, true));
+  assert(!zeromoe::dense_host::dense_host_copy_needed("blk.0.ffn_up_shexp.weight", large, false, false));
+}
+
 // DeepSeek-V4-specific RoPE pieces: the dsv4_mscale attn-factor formula
 // (rope_yarn_inplace's dsv4_mscale=true branch) and the inverse/"de-rope"
 // function (rope_yarn_inplace_inverse). See rope.hpp's own comments for the
 // derivation this test is checking against.
 void test_dsv4_rope() {
   std::cout << "[TEST] DeepSeek-V4 RoPE (dsv4_mscale + inverse)..." << std::flush;
+
+  // The pinned llama.cpp DeepSeek-V4.1 graph cancels ggml's YaRN magnitude.
+  for (float ext : {0.0f, 1.0f}) {
+    const float freq = 1.0f / 16.0f;
+    float v[] = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    rope_yarn_inplace(v, 8, 0, 10000.0f, ext, freq,
+                      dsv41_rope::host_attn_factor(ext, freq), 0.0f, 65536, true);
+    assert(std::fabs(v[0] - 1.0f) < 1e-6f);
+    const float ggml_magnitude = ext == 0.0f ? 1.0f : 1.0f + 0.1f * std::log(16.0f);
+    assert(std::fabs(dsv41_rope::ggml_attn_factor(ext, freq) * ggml_magnitude - 1.0f) < 1e-6f);
+  }
 
   // --- Case 1: dsv4_mscale formula, known-answer against the documented
   // closed form mscale = attn_factor / (1 + 0.1*log(1/freq_scale)), computed
@@ -3038,6 +3062,7 @@ int main(int argc, char **argv) {
       {"reasoning_parser", test_reasoning_parser},
       {"rope", test_rope},
       {"dsv4_rope", test_dsv4_rope},
+      {"dsv41_dense_host_policy", test_dsv41_dense_host_policy},
       {"sinkhorn", test_sinkhorn_normalize},
       {"sqrtsoftplus", test_sqrtsoftplus_gating},
       {"swa_ring_index", test_swa_ring_index},
