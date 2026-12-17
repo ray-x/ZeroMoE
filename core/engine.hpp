@@ -489,6 +489,10 @@ public:
     int prefill_batch_tokens = 0; // EngineConfig::prefill_batch_tokens (0 = family default)
     int cluster_split_layer = 0;  // EngineConfig::cluster_split_layer (0 = unsplit decode graph)
     int cluster_layer_lo = 0;     // EngineConfig::cluster_layer_lo / _hi (hi 0 = whole model)
+    // Opt-in Basalt-style prompt skip. The cluster master sends the
+    // absolute prompt end with each prefill chunk; zero disables pruning.
+    bool dsv41_prompt_skip = false;
+    int64_t dsv41_prefill_prompt_end = 0;
     int cluster_layer_hi = 0;
     // EngineConfig::expert_repin / _swaps / _min_hits (decode-time re-pinning; DeepSeek V4.1 graph decode).
     bool expert_repin = false;

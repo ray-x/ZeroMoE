@@ -174,6 +174,10 @@ Status decode_session_params(const std::uint8_t *p, std::size_t n, SessionParams
 struct StepView {
   std::uint32_t pos_base = 0;
   std::uint32_t n_tokens = 0;
+  // Optional absolute position after the last prompt token; zero means
+  // unknown and keeps the legacy prefix layout. Used by opt-in long-prefill
+  // row pruning; decode steps leave it zero.
+  std::uint32_t prompt_end = 0;
   std::vector<std::int32_t> token_ids;  // n_tokens entries (copied out by decode_step)
   const std::uint8_t *boundary = nullptr;  // points into the receive buffer
   std::uint64_t boundary_bytes = 0;
@@ -187,7 +191,8 @@ std::vector<std::uint8_t> encode_step_prefix(std::uint32_t pos_base,
                                              const std::int32_t *tokens,
                                              std::uint32_t n_tokens,
                                              std::uint64_t boundary_bytes,
-                                             const void *carry, std::uint64_t carry_bytes);
+                                             const void *carry, std::uint64_t carry_bytes,
+                                             std::uint32_t prompt_end = 0);
 Status decode_step(const std::uint8_t *p, std::size_t n, StepView &out);
 
 // ---- allocation-free data plane ------------------------------------------------------------------
@@ -200,6 +205,7 @@ Status decode_step(const std::uint8_t *p, std::size_t n, StepView &out);
 struct StepRef {
   std::uint32_t pos_base = 0;
   std::uint32_t n_tokens = 0;
+  std::uint32_t prompt_end = 0;  // optional; zero preserves the legacy prefix
   const std::uint8_t *tokens = nullptr;  // n_tokens little-endian int32, possibly unaligned
   const std::uint8_t *carry = nullptr;
   std::uint64_t carry_bytes = 0;
@@ -208,14 +214,18 @@ struct StepRef {
   std::int32_t token(std::uint32_t i) const;
 };
 Status decode_step_ref(const std::uint8_t *p, std::size_t n, StepRef &out);
-constexpr std::size_t step_prefix_size(std::uint32_t n_tokens, std::uint64_t carry_bytes) {
-  return 24 + 4ull * n_tokens + carry_bytes;
+constexpr std::size_t step_prefix_size(std::uint32_t n_tokens, std::uint64_t carry_bytes,
+                                       std::uint32_t prompt_end = 0) {
+  return 24 + 4ull * n_tokens + carry_bytes + (prompt_end != 0 ? 4 : 0);
 }
 // Writes the same bytes as encode_step_prefix. Returns the size, or 0 when `cap` is too small.
+// A nonzero prompt_end appends one u32 after the carry; the decoder infers
+// its presence from the exact remaining frame size, so legacy frames are
+// unchanged and need no protocol-version bump.
 std::size_t encode_step_prefix_into(std::uint8_t *dst, std::size_t cap, std::uint32_t pos_base,
                                     const std::int32_t *tokens, std::uint32_t n_tokens,
                                     std::uint64_t boundary_bytes, const void *carry,
-                                    std::uint64_t carry_bytes);
+                                    std::uint64_t carry_bytes, std::uint32_t prompt_end = 0);
 
 struct ResultRef {
   ResultMode mode = ResultMode::TopK;

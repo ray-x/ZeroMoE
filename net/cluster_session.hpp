@@ -136,7 +136,7 @@ class MasterSession {
   unsigned outstanding() const { return count_; }
   Status submit(bool prefill, const std::int32_t *tokens, std::uint32_t n_tokens, const void *boundary,
                 std::size_t boundary_bytes, const void *carry, std::size_t carry_bytes,
-                std::string *reason = nullptr);
+                std::string *reason = nullptr, std::uint32_t prompt_end = 0);
   Status collect(ResultPayload &out, std::string *reason = nullptr);
 
   // Move the worker back to `pos` (<= position()). Refused if the worker cannot.

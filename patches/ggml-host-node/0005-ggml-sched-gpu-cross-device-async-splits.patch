@@ -1,0 +1,43 @@
+Allow independent GPU backends to run no-input splits asynchronously.
+
+The previous-split synchronization exists because the allocator can reuse
+buffer regions between splits. That reuse is per backend allocator: two
+different CUDA devices do not share an allocation arena. A no-input split
+also has no scheduler tensor dependency on the preceding split. Synchronizing
+the preceding device in this case therefore serializes independent GPUs and
+can expose the full preceding graph on the critical path.
+
+Keep the synchronization for CPU/GPU transitions and same-backend ordering.
+The host-read and host-buffer lifetime rules below are unchanged. Any split
+with inputs still follows the normal copy/event dependency path.
+
+--- a/src/ggml-backend.cpp
++++ b/src/ggml-backend.cpp
+@@ -2741,7 +2741,12 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
+ static enum ggml_status ggml_backend_sched_run_plain_split(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, int prev_backend_id) {
+     const int split_backend_id = split->backend_id;
+     ggml_backend_t split_backend = sched->backends[split_backend_id];
+-    if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
++    bool both_gpu = false;
++    if (prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
++        both_gpu = ggml_backend_dev_type(ggml_backend_get_device(sched->backends[prev_backend_id])) == GGML_BACKEND_DEVICE_TYPE_GPU &&
++                   ggml_backend_dev_type(ggml_backend_get_device(split_backend)) == GGML_BACKEND_DEVICE_TYPE_GPU;
++    }
++    if (!both_gpu && split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
+         if (sched->events[prev_backend_id][sched->cur_copy] != NULL) {
+             ggml_backend_event_synchronize(sched->events[prev_backend_id][sched->cur_copy]);
+         } else {
+@@ -2832,7 +2837,12 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+ 
+         // ensure the previous split's async work has completed before we start
+         // this split, the allocator may have reused buffer regions across splits
+-        if (!early_cpu && split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
++        bool both_gpu = false;
++        if (prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
++            both_gpu = ggml_backend_dev_type(ggml_backend_get_device(sched->backends[prev_backend_id])) == GGML_BACKEND_DEVICE_TYPE_GPU &&
++                       ggml_backend_dev_type(ggml_backend_get_device(split_backend)) == GGML_BACKEND_DEVICE_TYPE_GPU;
++        }
++        if (!early_cpu && !both_gpu && split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
+             if (sched->events[prev_backend_id][sched->cur_copy] != NULL) {
+                 ggml_backend_event_synchronize(sched->events[prev_backend_id][sched->cur_copy]);
+             } else {

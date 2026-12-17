@@ -22,6 +22,7 @@
 #include "cpu_expert_executor.hpp"
 #include "cuda_device_op.hpp"
 #include "dsv41_payload_copy.h"
+#include "dsv41_prompt_skip.hpp"
 #include <algorithm>
 #include <map>
 #include <omp.h>
@@ -51,6 +52,9 @@ namespace glm5next_graph {
 namespace {
 
 std::unique_ptr<FullGraph> g_dsv41_graph;
+// While a prompt-skip tail is built/executed, its layer-20 source graph is
+// retained here so KV/indexer/mask tensors can be borrowed without a copy.
+FullGraph *g_v41_prompt_skip_head = nullptr;
 
 // One long-lived thread runs every CPU cold-lane job. A fresh std::async thread per layer made libgomp build and
 // tear down a new OpenMP team for each job (bench: +0.26 ms per expert at 10 threads; 1.47 ms per expert in the
@@ -1070,6 +1074,40 @@ struct V41CacheMoeSite {
   size_t lane_out_elements = 0;
   struct MergeOp { zeromoe::graph::CudaDeviceOpContext op; V41CacheMoeSite *site = nullptr; };
   std::unique_ptr<MergeOp> merge_op;
+  struct X3PeerCopy {
+    zeromoe::graph::CudaDeviceOpContext op;
+    ggml_tensor *src = nullptr;
+    ggml_tensor *dst = nullptr;
+    ggml_backend_t dst_backend = nullptr;
+    cudaEvent_t ev = nullptr;
+    cudaEvent_t done = nullptr;
+    cudaStream_t copy_src = nullptr, copy_dst = nullptr;
+    int src_dev = 0, dst_dev = 1;
+    size_t bytes = 0;
+  };
+  std::unique_ptr<X3PeerCopy> x3_copy;
+  // Deferred prefetch batch: queued by a device marker after this layer's
+  // FFN merge so its H2D copies fill the next layer's attention window instead
+  // of finishing early and leaving the copy engines idle.
+  struct PrefetchItem { int expert = -1; MoEExpertBlock *block = nullptr; size_t bytes = 0; };
+  struct PrefetchGateOp {
+    zeromoe::graph::CudaDeviceOpContext op;
+    V41CacheMoeSite *site = nullptr;
+    cudaEvent_t ev = nullptr;
+  };
+  std::unique_ptr<PrefetchGateOp> prefetch_gate;
+  std::vector<PrefetchItem> gated_prefetch;
+  int gated_next_layer = -1;
+  RAMSafetyManager *gated_ram = nullptr;
+  bool gated_prefer_bounce = false;
+  std::vector<double> gated_pool_weight;
+  std::vector<uint64_t> gated_pool_count;
+  std::vector<std::pair<int, cudaStream_t>> prefetch_copy_streams;
+  // One completion event per pool's device for the current layer's demand
+  // uploads, recorded on the copy stream before next-layer prefetch copies
+  // are queued. Waiting on this single event guarantees compute starts as
+  // soon as its own experts have landed, while prefetch H2Ds continue.
+  std::vector<cudaEvent_t> demand_done;
   ggml_tensor *payload_node = nullptr;
   std::vector<std::unique_ptr<PayloadOp>> payload_ops;
   std::vector<V41CachePool> pools;
@@ -1125,6 +1163,10 @@ struct V41CacheMoeSite {
       if (x->ev) cudaEventDestroy(x->ev);
       if (x->host) cudaFreeHost(x->host);
     }
+    if (x3_copy && x3_copy->ev) cudaEventDestroy(x3_copy->ev);
+    if (x3_copy && x3_copy->done) cudaEventDestroy(x3_copy->done);
+    if (prefetch_gate && prefetch_gate->ev) cudaEventDestroy(prefetch_gate->ev);
+    for (cudaEvent_t ev : demand_done) if (ev) cudaEventDestroy(ev);
     if (payload_host) cudaFreeHost(payload_host);
     if (cpu_job.valid()) cpu_job.wait();  // the lane may still be finishing after it raised the merge flag
     if (lane_out_host) cudaFreeHost(lane_out_host);
@@ -1199,10 +1241,16 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   std::vector<uint64_t> prefill_upload_count(site.pools.size(), 0);
   auto prefill_pool_device = [&](size_t b) { return site.pools[b].device; };
   if (!g.decode_mode && g.S > 1) {
+    const bool two_pools = site.pools.size() == 2;
     for (size_t b = 0; b < site.pools.size(); ++b) {
       const int device = prefill_pool_device(b);
       double weight = 1.0;
-      if (device >= 0 && (size_t)device < topo->devices.size()) {
+      if (two_pools) {
+        // The core/graph GPU is on the x16 link; the secondary vault GPU is
+        // x8 on both two-host nodes. Balance DMA bytes by link width rather
+        // than VRAM capacity so neither copy stream becomes the bottleneck.
+        weight = (site.pools[b].backend == g.cuda) ? 2.0 : 1.0;
+      } else if (device >= 0 && (size_t)device < topo->devices.size()) {
         const double gb = (double)topo->devices[(size_t)device].total_vram / 1.0e9;
         if (gb > 0.0) weight = gb;
       }
@@ -2238,23 +2286,36 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
     if (async_upload) {
       // Order each device's GGML graph stream after its own cache uploads.
       // This leaves the host free and lets a ready GPU branch compute while
-      // the other device is still receiving its cold experts.
-      for (const auto& pool : site.pools) {
+      // the other device is still receiving its cold experts. Use one event
+      // recorded on the copy stream right after the demand copies (before
+      // next-layer prefetch copies are queued) so prefetch work cannot extend
+      // the compute stream's dependency.
+      if (site.demand_done.size() < site.pools.size())
+        site.demand_done.resize(site.pools.size(), nullptr);
+      for (size_t b = 0; b < site.pools.size(); ++b) {
+        const auto& pool = site.pools[b];
         const bool has_pending =
             std::any_of(pending_locations.begin(), pending_locations.end(),
                         [&](const auto* loc) { return loc && loc->gpu_id == pool.device; });
         if (!has_pending) continue;
-        cudaSetDevice(pool.device);
-        cudaStream_t graph_stream = zeromoe_ggml_backend_cuda_get_stream(pool.backend);
-        if (!graph_stream)
-          throw std::runtime_error("DeepSeek async cache graph stream is unavailable");
-        for (int expert = 0; expert < c.n_experts; ++expert) {
-          auto* pending = pending_locations[(size_t)expert];
-          if (!pending || pending->gpu_id != pool.device) continue;
-          if (!pending->upload_event ||
-              cudaStreamWaitEvent(graph_stream, pending->upload_event, 0) != cudaSuccess)
-            throw std::runtime_error("DeepSeek async cache graph could not order an upload");
+        if (!site.demand_done[b]) {
+          int prev = 0;
+          cudaGetDevice(&prev);
+          cudaSetDevice(pool.device);
+          const cudaError_t ev_err = cudaEventCreateWithFlags(&site.demand_done[b], cudaEventDisableTiming);
+          cudaSetDevice(prev);
+          if (ev_err != cudaSuccess) {
+            cudaGetLastError();
+            throw std::runtime_error("DeepSeek async cache graph could not create demand event");
+          }
         }
+        cudaSetDevice(pool.device);
+        cudaStream_t copy_stream = topo->devices[(size_t)pool.device].copy_stream;
+        cudaStream_t graph_stream = zeromoe_ggml_backend_cuda_get_stream(pool.backend);
+        if (!copy_stream || !graph_stream ||
+            cudaEventRecord(site.demand_done[b], copy_stream) != cudaSuccess ||
+            cudaStreamWaitEvent(graph_stream, site.demand_done[b], 0) != cudaSuccess)
+          throw std::runtime_error("DeepSeek async cache graph could not order an upload");
       }
       for (int expert = 0; expert < c.n_experts; ++expert) {
         if (!zeromoe::deepseek_graph::requires_vram_route_validation(
@@ -2658,8 +2719,12 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
         if (v12[(size_t)expert] >= min_votes) cand.push_back({v12[(size_t)expert], expert});
       std::stable_sort(cand.begin(), cand.end(), [](auto &a, auto &b) { return a.first > b.first; });
     }
+    site.gated_prefetch.clear();
+    site.gated_ram = nullptr;
+    site.gated_next_layer = -1;
+    const int first_budget = std::min(budget, 64);
     for (const auto &[f, expert] : cand) {
-      if (prefetched >= budget) break;
+      if (prefetched + (int)site.gated_prefetch.size() >= budget) break;
       {
         std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
         if (topo->find_expert(next, expert)) continue;
@@ -2668,6 +2733,17 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       if (!block || !block->slab_buffer) continue;
       const size_t bytes = block->gate_proj.meta.size_bytes + block->up_proj.meta.size_bytes +
                            block->down_proj.meta.size_bytes;
+      if (prefetched >= first_budget) {
+        if (site.gated_next_layer < 0) {
+          site.gated_next_layer = next;
+          site.gated_ram = ram;
+          site.gated_prefer_bounce = prefer_bounce_upload;
+          site.gated_pool_weight = prefill_upload_weight;
+          site.gated_pool_count.assign(site.pools.size(), 0);
+        }
+        site.gated_prefetch.push_back({expert, block, bytes});
+        continue;
+      }
       ExpertLocation *loc = nullptr;
       // Try the weighted target first, then any remaining pool so a full
       // secondary GPU does not stop the prefetch loop.
@@ -2697,6 +2773,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       if (!loc) break;  // no evictable slot left
       ++prefetched;
     }
+    prefetched += (int)site.gated_prefetch.size();
   }
   // Preserve the native prefill-to-decode retention signal without cleaning
   // the unrelated active-layer pool while graph weights are in flight.
@@ -2945,12 +3022,122 @@ bool v41_payload_mapped_copy(const ggml_tensor *node, void *stream, void *user) 
   return po.site && po.site->payload_host &&
          dsv41_copy_mapped_launch(po.site->payload_host, static_cast<float *>(node->data), po.site->payload_floats, stream);
 }
+// Runs in the graph GPU's split right after the layer's normed FFN input x3 is
+// queued. Record an event on that stream, then queue the GPU1 copy on GPU1's
+// own stream before the route node queues expert uploads, so critical-path
+// copies do not sit behind hundreds of prefetched expert H2Ds.
+bool v41_x3_peer_copy(const ggml_tensor *node, void *stream, void *user) {
+  auto &x = *static_cast<V41CacheMoeSite::X3PeerCopy *>(user);
+  auto s0 = static_cast<cudaStream_t>(stream);
+  if (!x.src || !x.dst || !x.src->data || !x.dst->data || !x.dst_backend || !x.ev || !s0)
+    return false;
+  int prev = 0;
+  if (cudaGetDevice(&prev) != cudaSuccess) return false;
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  cudaStreamIsCapturing(s0, &cap);
+  cudaError_t err = cudaEventRecordWithFlags(x.ev, s0, cap == cudaStreamCaptureStatusActive
+                                                          ? cudaEventRecordExternal : cudaEventRecordDefault);
+  if (err != cudaSuccess) { cudaSetDevice(prev); cudaGetLastError(); return false; }
+  cudaSetDevice(x.dst_dev);
+  cudaStream_t s1 = zeromoe_ggml_backend_cuda_get_stream(x.dst_backend);
+  if (!s1) { cudaSetDevice(prev); return false; }
+  err = cudaStreamWaitEvent(s1, x.ev, cap == cudaStreamCaptureStatusActive
+                                            ? cudaEventWaitExternal : cudaEventWaitDefault);
+  if (err == cudaSuccess)
+    err = cudaMemcpyPeerAsync(x.dst->data, x.dst_dev, x.src->data, x.src_dev,
+                              x.bytes, s1);
+  if (err == cudaSuccess && x.done) {
+    err = cudaEventRecordWithFlags(x.done, s1, cap == cudaStreamCaptureStatusActive
+                                                 ? cudaEventRecordExternal : cudaEventRecordDefault);
+    if (err == cudaSuccess) {
+      const unsigned wait_flags = cap == cudaStreamCaptureStatusActive
+                                      ? cudaEventWaitExternal : cudaEventWaitDefault;
+      if (x.copy_src) {
+        cudaSetDevice(x.src_dev);
+        if (cudaStreamWaitEvent(x.copy_src, x.done, wait_flags) != cudaSuccess)
+          cudaGetLastError();
+      }
+      if (x.copy_dst) {
+        cudaSetDevice(x.dst_dev);
+        if (cudaStreamWaitEvent(x.copy_dst, x.done, wait_flags) != cudaSuccess)
+          cudaGetLastError();
+      }
+    }
+  }
+  cudaSetDevice(prev);
+  if (err != cudaSuccess) { cudaGetLastError(); return false; }
+  return true;
+}
+bool v41_prefetch_gate(const ggml_tensor *node, void *stream, void *user) {
+  auto *gate = static_cast<V41CacheMoeSite::PrefetchGateOp *>(user);
+  auto *site = gate ? gate->site : nullptr;
+  if (!site || !gate->ev) return true;
+  int prev = 0;
+  if (cudaGetDevice(&prev) != cudaSuccess) return true;
+  auto s0 = static_cast<cudaStream_t>(stream);
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  cudaStreamIsCapturing(s0, &cap);
+  const bool capturing = cap == cudaStreamCaptureStatusActive;
+  cudaError_t err = cudaEventRecordWithFlags(gate->ev, s0,
+      capturing ? cudaEventRecordExternal : cudaEventRecordDefault);
+  if (err == cudaSuccess) {
+    for (const auto &[dev, cs] : site->prefetch_copy_streams) {
+      if (!cs) continue;
+      cudaSetDevice(dev);
+      if (cudaStreamWaitEvent(cs, gate->ev, capturing ? cudaEventWaitExternal : cudaEventWaitDefault) != cudaSuccess)
+        cudaGetLastError();
+    }
+  } else {
+    cudaGetLastError();
+  }
+  auto *ram = site->gated_ram;
+  auto *topo = ram ? ram->vram_cache : nullptr;
+  const int next = site->gated_next_layer;
+  if (topo && next >= 0 && !site->gated_prefetch.empty() && !site->pools.empty()) {
+    if (site->gated_pool_count.size() != site->pools.size())
+      site->gated_pool_count.assign(site->pools.size(), 0);
+    if (site->gated_pool_weight.size() != site->pools.size())
+      site->gated_pool_weight.assign(site->pools.size(), 1.0);
+    std::vector<int> order(site->pools.size());
+    for (auto &item : site->gated_prefetch) {
+      if (!item.block || !item.block->slab_buffer) continue;
+      for (size_t b = 0; b < site->pools.size(); ++b) order[b] = (int)b;
+      std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+        const double ra = (double)(site->gated_pool_count[(size_t)a] + 1) /
+                          site->gated_pool_weight[(size_t)a];
+        const double rb = (double)(site->gated_pool_count[(size_t)b] + 1) /
+                          site->gated_pool_weight[(size_t)b];
+        return ra < rb;
+      });
+      ExpertLocation *loc = nullptr;
+      for (int b : order) {
+        {
+          std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
+          if (topo->find_expert(next, item.expert)) { loc = nullptr; break; }
+          loc = topo->upload_expert_async(next, item.expert, item.block->slab_buffer, item.bytes,
+                                          site->pools[(size_t)b].device,
+                                          item.block->slab_pinned, site->gated_prefer_bounce,
+                                          false, UINT32_MAX,
+                                          ExpertUploadSource::PrefillPrefetch, -1);
+        }
+        if (loc) { ++site->gated_pool_count[(size_t)b]; break; }
+      }
+    }
+  }
+  site->gated_prefetch.clear();
+  site->gated_ram = nullptr;
+  site->gated_next_layer = -1;
+  cudaSetDevice(prev);
+  return true;
+}
 bool v41_xfer_send(const ggml_tensor *node, void *stream, void *user) {
   auto &x = *static_cast<V41CacheMoeSite::Xfer *>(user);
   auto s = static_cast<cudaStream_t>(stream);
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   cudaStreamIsCapturing(s, &cap);
-  return cudaMemcpyAsync(x.host, node->src[2]->data, x.bytes, cudaMemcpyDeviceToHost, s) == cudaSuccess &&
+  if (!x.host || !node->src[2] || !node->src[2]->data || x.bytes % sizeof(float) != 0) return false;
+  return dsv41_copy_device_to_mapped_launch(static_cast<const float *>(node->src[2]->data), x.host,
+                                            x.bytes / sizeof(float), s) &&
          cudaEventRecordWithFlags(x.ev, s, cap == cudaStreamCaptureStatusActive
                                               ? cudaEventRecordExternal : cudaEventRecordDefault) == cudaSuccess;
 }
@@ -2959,9 +3146,10 @@ bool v41_xfer_recv(const ggml_tensor *node, void *stream, void *user) {
   auto s = static_cast<cudaStream_t>(stream);
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   cudaStreamIsCapturing(s, &cap);
+  if (!x.host || !node->data || x.bytes % sizeof(float) != 0) return false;
   return cudaStreamWaitEvent(s, x.ev, cap == cudaStreamCaptureStatusActive
                                           ? cudaEventWaitExternal : cudaEventWaitDefault) == cudaSuccess &&
-         cudaMemcpyAsync(node->data, x.host, x.bytes, cudaMemcpyHostToDevice, s) == cudaSuccess;
+         dsv41_copy_mapped_launch(x.host, static_cast<float *>(node->data), x.bytes / sizeof(float), s);
 }
 // A CUDA-backend marker (patches/ggml-host-node/0001): CPY of a dummy leaf into
 // a graph-allocated output; `dep` is a formal source that orders it.
@@ -2972,7 +3160,9 @@ ggml_tensor *v41_xfer_marker(FullGraph &g, zeromoe::graph::CudaDeviceOpContext &
                              bool full_output = true) {
   auto *dst = full_output ? ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, g.D, g.S)
                           : ggml_new_tensor_1d(g.ctx, GGML_TYPE_F32, 1);
-  auto *m = ggml_cpy(g.ctx, ggml_dup_tensor(g.ctx, dst), dst);
+  auto *dummy = ggml_dup_tensor(g.ctx, dst);
+  ggml_backend_sched_set_tensor_backend(g.sched, dummy, backend);
+  auto *m = ggml_cpy(g.ctx, dummy, dst);
   m->extra = &op;
   m->src[2] = dep;
   ggml_set_name(m, (std::string(name) + std::to_string(layer)).c_str());
@@ -3288,6 +3478,46 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
   }
   if (!x) x = ggml_cont(g.ctx, ggml_view_2d(g.ctx, payload, g.D, g.S, payload->nb[1], 0));
   auto *x3 = ggml_reshape_3d(g.ctx, x, g.D, 1, g.S);
+  bool has_remote_pool = false;
+  for (const auto &pool : ptr->pools)
+    if (pool.backend != g.cuda) has_remote_pool = true;
+  if (!g.decode_mode && g.S > 1 && has_remote_pool && g.gpu1) {
+    if (!g.dsv41_x3_remote) {
+      g.dsv41_x3_remote = ggml_new_tensor_3d(g.ctx, GGML_TYPE_F32, g.D, 1, g.S);
+      if (!g.dsv41_x3_remote) return nullptr;
+      ggml_set_name(g.dsv41_x3_remote, "dsv41_x3_remote");
+      ggml_backend_sched_set_tensor_backend(g.sched, g.dsv41_x3_remote, g.gpu1);
+    }
+    ptr->x3_copy = std::make_unique<V41CacheMoeSite::X3PeerCopy>();
+    auto &xc = *ptr->x3_copy;
+    xc.op.enqueue = v41_x3_peer_copy;
+    xc.op.user = &xc;
+    xc.src = x3;
+    xc.dst = g.dsv41_x3_remote;
+    xc.dst_backend = g.gpu1;
+    xc.src_dev = g.device;
+    xc.dst_dev = g.device == 0 ? 1 : 0;
+    xc.bytes = (size_t)g.D * g.S * sizeof(float);
+    int prev = 0;
+    cudaGetDevice(&prev);
+    cudaSetDevice(xc.src_dev);
+    const bool ev_ok = cudaEventCreateWithFlags(&xc.ev, cudaEventDisableTiming) == cudaSuccess;
+    bool done_ok = true;
+    if (ev_ok) {
+      cudaSetDevice(xc.dst_dev);
+      done_ok = cudaEventCreateWithFlags(&xc.done, cudaEventDisableTiming) == cudaSuccess;
+    }
+    cudaSetDevice(prev);
+    if (!ev_ok || !done_ok) { cudaGetLastError(); return nullptr; }
+    if (xc.src_dev >= 0 && (size_t)xc.src_dev < topo.devices.size())
+      xc.copy_src = topo.devices[(size_t)xc.src_dev].copy_stream;
+    if (xc.dst_dev >= 0 && (size_t)xc.dst_dev < topo.devices.size())
+      xc.copy_dst = topo.devices[(size_t)xc.dst_dev].copy_stream;
+    auto *marker = v41_xfer_marker(g, xc.op, x3, g.cuda,
+                                   "dsv41_x3_peer_l", layer, false);
+    if (!marker) return nullptr;
+    ggml_build_forward_expand(g.graph, marker);
+  }
   ggml_tensor *sum = nullptr;
   moe_routed::ExpertWeights graph_pool_weights;  // the graph GPU's compact pool, reused by the prefill rounds
   bool has_graph_pool = false;
@@ -3393,7 +3623,9 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
         // (with the CPU lane's [D, S] input columns they were 2 x 15.5 MB per layer and GPU at 944 tokens, and the
         // single-host prefill graph no longer fit on the 3090).
         auto *dst = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, route_width, g.S);
-        auto *m = ggml_cpy(g.ctx, ggml_dup_tensor(g.ctx, dst), dst);
+        auto *dummy = ggml_dup_tensor(g.ctx, dst);
+        ggml_backend_sched_set_tensor_backend(g.sched, dummy, pool.backend);
+        auto *m = ggml_cpy(g.ctx, dummy, dst);
         m->extra = &po->op;
         ggml_set_name(m, ("dsv41_payload_mapped_l" + std::to_string(layer) + "_gpu" + std::to_string(pool.device)).c_str());
         ggml_backend_sched_set_tensor_backend(g.sched, m, pool.backend);
@@ -3420,7 +3652,10 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
       if (t && t->op != GGML_OP_VIEW && t->op != GGML_OP_RESHAPE && t->op != GGML_OP_NONE)
         ggml_backend_sched_set_tensor_backend(g.sched, t, pool.backend);
     const float clamp = layer < (int)c.swiglu_clamp_exp.size() ? c.swiglu_clamp_exp[layer] : 0.0f;
-    auto ffn = moe_routed::expert_ffn(g.ctx, ew, x3, ids, clamp, swiglu_clamp_fused());
+    ggml_tensor *ffn_input = x3;
+    if (pool.backend != g.cuda && g.dsv41_x3_remote && g.dsv41_x3_remote->ne[2] == x3->ne[2])
+      ffn_input = g.dsv41_x3_remote;
+    auto ffn = moe_routed::expert_ffn(g.ctx, ew, ffn_input, ids, clamp, swiglu_clamp_fused());
     if (!ffn.down) {
       LOG_ERROR("[DSV41-CACHE-MOE] layer=%d GPU %d expert FFN node construction failed\n",
                 layer, pool.device);
@@ -3475,7 +3710,8 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
     cudaGetDevice(&prev);
     cudaSetDevice(pool.device);
     const bool ok = cudaEventCreateWithFlags(&x->ev, cudaEventDisableTiming) == cudaSuccess &&
-                    cudaHostAlloc(reinterpret_cast<void **>(&x->host), x->bytes, cudaHostAllocPortable) == cudaSuccess;
+                    cudaHostAlloc(reinterpret_cast<void **>(&x->host), x->bytes,
+                                  cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess;
     cudaSetDevice(prev);
     if (!ok) { LOG_ERROR("[DSV41-CACHE-MOE] layer=%d cross-GPU transfer setup failed\n", layer); return false; }
     x->send.enqueue = v41_xfer_send; x->send.user = x.get();
@@ -3606,7 +3842,8 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
         helper_weights.down = pool_tensor(ptr->helper, dm, gb + ub, c.moe_inter, g.D);
         if (!helper_weights.valid()) return nullptr;
         // One copy of the layer's FFN input on the helper, shared by all its rounds.
-        helper_x = ggml_cont(g.ctx, x3);
+        helper_x = g.dsv41_x3_remote && g.dsv41_x3_remote->ne[2] == x3->ne[2]
+                       ? g.dsv41_x3_remote : ggml_cont(g.ctx, x3);
         ggml_backend_sched_set_tensor_backend(g.sched, helper_x, g.gpu1);
         break;
       }
@@ -3686,6 +3923,30 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
     }
     if (helper_sum && !add_remote(helper_sum, ptr->helper)) return nullptr;
   }
+  if (!g.decode_mode && g.S >= 512 && topo.expert_compact_layout) {
+    if (!ptr->prefetch_gate) {
+      ptr->prefetch_gate = std::make_unique<V41CacheMoeSite::PrefetchGateOp>();
+      ptr->prefetch_gate->site = ptr;
+      ptr->prefetch_gate->op.enqueue = v41_prefetch_gate;
+      ptr->prefetch_gate->op.user = ptr->prefetch_gate.get();
+      int prev = 0;
+      cudaGetDevice(&prev);
+      cudaSetDevice(g.device);
+      const bool ev_ok = cudaEventCreateWithFlags(&ptr->prefetch_gate->ev, cudaEventDisableTiming) == cudaSuccess;
+      cudaSetDevice(prev);
+      if (!ev_ok) { cudaGetLastError(); return nullptr; }
+      if (ptr->prefetch_copy_streams.empty())
+        for (int vi : topo.vault_gpus) {
+          const int dev = topo.devices[(size_t)vi].id;
+          if (dev >= 0 && dev < (int)topo.devices.size() && topo.devices[(size_t)dev].copy_stream)
+            ptr->prefetch_copy_streams.push_back({dev, topo.devices[(size_t)dev].copy_stream});
+        }
+    }
+    auto *marker = v41_xfer_marker(g, ptr->prefetch_gate->op, combined, g.cuda,
+                                   "dsv41_prefetch_gate_l", layer, false);
+    if (!marker) return nullptr;
+    ggml_build_forward_expand(g.graph, marker);
+  }
   if (!ptr->cpu_cold_graph) return combined;
   if (g.decode_mode && g.S == 1) {  // single-token decode: the GPU adds the lane's result
     const size_t n = (size_t)g.D * g.S;
@@ -3729,6 +3990,47 @@ bool build_v41_gpu_trunk(FullGraph &g, const int *token_ids) {
   g_v41_cache_sites.clear();
   g_v41_cache_sites.reserve((size_t)g.n_layers);
   std::unordered_map<int, ggml_tensor *> kv_keys, index_keys, index_masks;
+  if (g_v41_prompt_skip_head) {
+    // Borrow a tensor produced by the retained head graph without copying it.
+    // keep_dim1 >= 0 keeps only the trailing keep_dim1 columns of dim 1 (the
+    // head's query rows that this tail graph re-runs).
+    auto borrow = [&](ggml_tensor *src, int64_t keep_dim1 = -1) -> ggml_tensor * {
+      if (!src || !src->data) return nullptr;
+      int64_t ne[GGML_MAX_DIMS];
+      for (int i = 0; i < GGML_MAX_DIMS; ++i) ne[i] = src->ne[i];
+      size_t offset = 0;
+      if (keep_dim1 >= 0) {
+        if (keep_dim1 <= 0 || keep_dim1 > src->ne[1]) return nullptr;
+        ne[1] = keep_dim1;
+        offset = static_cast<size_t>(src->ne[1] - keep_dim1) * src->nb[1];
+        if (offset >= ggml_nbytes(src)) return nullptr;
+      }
+      auto *t = ggml_new_tensor(g.ctx, src->type, GGML_MAX_DIMS, ne);
+      if (!t) return nullptr;
+      for (int i = 0; i < GGML_MAX_DIMS; ++i) t->nb[i] = src->nb[i];
+      t->data = static_cast<uint8_t *>(src->data) + offset;
+      t->buffer = src->buffer;
+      ggml_backend_sched_set_tensor_backend(g.sched, t, g.cuda);
+      return t;
+    };
+    for (const auto &[source, tensor] : g_v41_prompt_skip_head->dsv41_kv_keys) {
+      auto *t = borrow(tensor);
+      if (!t) return false;
+      kv_keys[source] = t;
+    }
+    for (const auto &[source, tensor] : g_v41_prompt_skip_head->dsv41_index_keys) {
+      auto *t = borrow(tensor);
+      if (!t) return false;
+      index_keys[source] = t;
+    }
+    for (const auto &[source, tensor] : g_v41_prompt_skip_head->dsv41_index_masks) {
+      // The head computed the selection mask for all S_head query rows; the
+      // tail runs only the trailing g.S rows, so take the trailing columns.
+      auto *t = borrow(tensor, g.S);
+      if (!t) return false;
+      index_masks[source] = t;
+    }
+  }
   auto *res = g.input;
   // The native V4.1 contract carries the prior FFN gate into attention.
   // Its first collapse selects the embedding's stream zero.
@@ -3817,6 +4119,9 @@ bool build_v41_gpu_trunk(FullGraph &g, const int *token_ids) {
   }
   g.final_streams = res;
   g.dsv41_final_pre_mix = carry;
+  g.dsv41_kv_keys = std::move(kv_keys);
+  g.dsv41_index_keys = std::move(index_keys);
+  g.dsv41_index_masks = std::move(index_masks);
   g.output = g.dsv41_layer_hi == g.n_layers
       ? ggml_dsv4_hc_pre(g.ctx, ggml_cont(g.ctx, res), ggml_cont(g.ctx, carry))
       : nullptr;
@@ -4197,6 +4502,7 @@ int deepseek_v41_full_graph_device_expert_layers() {
 
 void deepseek_v41_full_graph_shutdown() {
   deepseek_v41_full_graph_decode_shutdown();
+  g_v41_prompt_skip_head = nullptr;
   g_dsv41_graph.reset();
   g_v41_prefill_sites.clear();
   // DeepSeek's GraphCore borrows the shared GLM dense arena. Release it with
@@ -4206,8 +4512,47 @@ void deepseek_v41_full_graph_shutdown() {
   glm5next_full_graph_shutdown();
 }
 
+bool v41_full_graph_prepare_range(StreamingEngine &engine, int S,
+                                  int pos_base, const int *token_ids,
+                                  int range_lo, int range_hi,
+                                  bool check_continuation);
+
 bool deepseek_v41_full_graph_prepare(StreamingEngine &engine, int S,
                                      int pos_base, const int *token_ids) {
+  const auto &c = engine.model_file.architecture_config;
+  int lo = engine.cluster_layer_hi > 0 ? engine.cluster_layer_lo : 0;
+  int hi = engine.cluster_layer_hi > 0 ? engine.cluster_layer_hi : c.n_layers;
+  int cut = 0;
+  if (engine.dsv41_prompt_skip && engine.cluster_layer_hi > 0 &&
+      engine.dsv41_prefill_prompt_end > 0) {
+    const int skip = dsv41_prompt_skip_layer(c.n_layers, c.dsv4_compress_ratios,
+                                             c.dsv41_engram_layer_ids);
+    if (skip == lo && hi == c.n_layers) {
+      cut = dsv41_prompt_skip_local_cut(pos_base, S, engine.dsv41_prefill_prompt_end,
+                                        c.n_layers, c.dsv4_compress_ratios,
+                                        c.dsv41_engram_layer_ids,
+                                        c.sliding_window > 0 ? c.sliding_window : 128);
+      if (cut > 0) {
+        lo = skip;
+        hi = skip + 1;
+      }
+    }
+  }
+  if (!v41_full_graph_prepare_range(engine, S, pos_base, token_ids, lo, hi, true))
+    return false;
+  if (cut > 0) {
+    g_dsv41_graph->dsv41_prompt_skip_cut = cut;
+    LOG_INFO("[DSV41-PROMPT-SKIP] pos=%d tokens=%d prompt_end=%lld: %d row(s) stop after layer %d; tail starts at row %d\n",
+             pos_base, S, (long long)engine.dsv41_prefill_prompt_end, cut, lo,
+             std::max(0, S - std::max(2, S - cut)));
+  }
+  return true;
+}
+
+bool v41_full_graph_prepare_range(StreamingEngine &engine, int S,
+                                  int pos_base, const int *token_ids,
+                                  int range_lo, int range_hi,
+                                  bool check_continuation) {
   if (!v41_full_graph_enabled() || S <= 1 || pos_base < 0 || !token_ids ||
       engine.family_ops.family != ModelFamily::DeepSeek_V41)
     return false;
@@ -4215,7 +4560,7 @@ bool deepseek_v41_full_graph_prepare(StreamingEngine &engine, int S,
   if (c.first_dense != 0 || c.hc_mult <= 1 ||
       c.dsv4_compress_ratios.size() < (size_t)c.n_layers)
     return false;
-  if (pos_base > 0 && !deepseek_v41_prefill_continues_at(engine, pos_base)) return false;
+  if (check_continuation && pos_base > 0 && !deepseek_v41_prefill_continues_at(engine, pos_base)) return false;
   if (g_dsv41_graph && g_dsv41_graph->ready &&
       g_dsv41_graph->engine == &engine && g_dsv41_graph->S == S && g_dsv41_graph->pos_base == pos_base) {
     for (auto &site : g_v41_prefill_sites)
@@ -4238,11 +4583,12 @@ bool deepseek_v41_full_graph_prepare(StreamingEngine &engine, int S,
   g->device = engine.gpu_device_id >= 0 ? engine.gpu_device_id : 0;
   g->S = S;
   g->pos_base = pos_base;
+  g->dsv41_tokens = token_ids;
   g->D = c.hidden;
   g->HC = std::max(1, c.hc_mult);
   g->n_layers = c.n_layers;
-  g->dsv41_layer_lo = engine.cluster_layer_hi > 0 ? engine.cluster_layer_lo : 0;
-  g->dsv41_layer_hi = engine.cluster_layer_hi > 0 ? engine.cluster_layer_hi : c.n_layers;
+  g->dsv41_layer_lo = range_lo;
+  g->dsv41_layer_hi = range_hi;
   g->H = c.n_heads;
   g->qk_nope = c.qk_nope;
   g->qk_rope = c.qk_rope;
@@ -4308,6 +4654,71 @@ bool deepseek_v41_prefill_continues_at(const StreamingEngine &engine, int pos_ba
 }
 
 void deepseek_v41_prefill_forget_continuation() { g_v41_prefill_next_pos = -1; }
+
+bool v41_prompt_skip_tail_run(StreamingEngine &engine,
+                              std::unique_ptr<FullGraph> head,
+                              float *hidden_states, int S, int pos_base) {
+  const int cut = head ? head->dsv41_prompt_skip_cut : 0;
+  if (!head || cut <= 0 || cut > S || S <= 1 || !head->dsv41_tokens) return false;
+  const auto &c = engine.model_file.architecture_config;
+  const int tail_S = std::min(S, std::max(2, S - cut));
+  const int tail_pos = pos_base + S - tail_S;
+  const int tail_lo = head->dsv41_layer_hi;
+  const int *tail_tokens = head->dsv41_tokens + (S - tail_S);
+  const size_t row_stream = (size_t)head->D * head->HC;
+  const size_t row_carry = (size_t)head->HC;
+  const float *full_streams = engine.hc_stream_data();
+  if (engine.hc_stream_elems() < (size_t)S * row_stream ||
+      engine.hc_final_pre_mix.size() != (size_t)S * row_carry)
+    return false;
+  std::vector<float> tail_streams(full_streams + (size_t)(S - tail_S) * row_stream,
+                                  full_streams + (size_t)S * row_stream);
+  std::vector<float> tail_carry(engine.hc_final_pre_mix.begin() + (S - tail_S) * row_carry,
+                                engine.hc_final_pre_mix.end());
+  engine.hc_stream_buf = std::move(tail_streams);
+  engine.hc_pending_pre_mix = std::move(tail_carry);
+
+  // The global MoE site list is rebuilt for the tail. Release those sites
+  // now, but retain `head`: its KV/indexer/mask device tensors are borrowed
+  // by the tail graph.
+  v41_cache_moe_sites_drop(head.get());
+  g_v41_prompt_skip_head = head.get();
+  bool ran = false;
+  try {
+    const bool built = v41_full_graph_prepare_range(engine, tail_S, tail_pos,
+                                                    tail_tokens, tail_lo,
+                                                    c.n_layers, false);
+    if (!built) {
+      g_v41_prompt_skip_head = nullptr;
+      LOG_ERROR("[DSV41-PROMPT-SKIP] tail graph build failed layers=[%d,%d) S=%d pos=%d\n",
+                tail_lo, c.n_layers, tail_S, tail_pos);
+      return false;
+    }
+    ran = deepseek_v41_full_graph_run(
+        engine, hidden_states + (size_t)(S - tail_S) * head->D,
+        tail_S, tail_pos, nullptr);
+  } catch (...) {
+    // Do not leave a graph holding borrowed tensors after its source dies.
+    g_dsv41_graph.reset();
+    g_v41_prompt_skip_head = nullptr;
+    throw;
+  }
+  g_v41_prompt_skip_head = nullptr;
+  if (!ran) return false;
+
+  // The cluster protocol carries full-chunk buffers. Far rows have no
+  // meaningful tail output by design; retain their zero initialization and
+  // put the exact trailing rows back at their original offsets.
+  std::vector<float> full_out((size_t)S * row_stream, 0.0f);
+  std::memcpy(full_out.data() + (size_t)(S - tail_S) * row_stream,
+              engine.hc_stream_data(), (size_t)tail_S * row_stream * sizeof(float));
+  std::vector<float> full_mix((size_t)S * row_carry, 0.0f);
+  std::memcpy(full_mix.data() + (size_t)(S - tail_S) * row_carry,
+              engine.hc_final_pre_mix.data(), (size_t)tail_S * row_carry * sizeof(float));
+  engine.hc_stream_buf = std::move(full_out);
+  engine.hc_final_pre_mix = std::move(full_mix);
+  return true;
+}
 
 bool deepseek_v41_full_graph_run(StreamingEngine &engine, float *hidden_states,
                                  int S, int pos_base, const int *) {
@@ -4459,6 +4870,13 @@ bool deepseek_v41_full_graph_run(StreamingEngine &engine, float *hidden_states,
   if (engine.hc_final_pre_mix.size() != final_mix_n)
     return false;
   if (!g.output) {
+    if (g.dsv41_prompt_skip_cut > 0) {
+      const bool tail_ok = v41_prompt_skip_tail_run(engine, std::move(graph),
+                                                    hidden_states, S, pos_base);
+      engine.deepseek_v4_full_graph_output_ready = tail_ok;
+      failure.done = tail_ok;
+      return tail_ok;
+    }
     engine.deepseek_v4_full_graph_output_ready = false;
     failure.done = true;
     return true;

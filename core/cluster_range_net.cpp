@@ -450,6 +450,7 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
   handler.on_step = [&](MsgType kind, const StepView &sv, ResultPayload &r, std::string &e) -> StepOutcome {
     const int S = static_cast<int>(sv.n_tokens);
     const bool is_prefill = kind == MsgType::PrefillChunk;
+    engine.dsv41_prefill_prompt_end = is_prefill ? sv.prompt_end : 0;
     // No ROLLBACK since the last verify pass: the master kept all of it.
     if (pending_S && !commit_pending(pending_S, e)) return StepOutcome::Failed;
     if (dsv41 && !is_prefill && S > 1) return verify_step(sv, r, e);
@@ -862,7 +863,8 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
       std::string why;
       keep_gpus_warm();
       if (const Status st = ms.submit(true, tok.data(), static_cast<std::uint32_t>(len), engine.hc_stream_data(), bytes,
-                                      step_carry.data(), step_carry.size() * sizeof(float), &why);
+                                      step_carry.data(), step_carry.size() * sizeof(float), &why,
+                                      engine.dsv41_prompt_skip ? static_cast<std::uint32_t>(n) : 0);
           st != Status::Ok)
         return std::unexpected(std::string("net master: prefill: submit: ") + status_name(st) + " " + why);
       inflight = true;

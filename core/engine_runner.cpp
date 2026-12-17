@@ -277,6 +277,7 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
   engine.prefill_batch_tokens = config.prefill_batch_tokens;
   engine.cluster_split_layer = config.cluster_split_layer;
   engine.cluster_layer_lo = config.cluster_layer_lo;
+  engine.dsv41_prompt_skip = config.deepseek_prompt_skip;
   engine.cluster_layer_hi = config.cluster_layer_hi;
   engine.expert_repin = config.expert_repin;
   engine.expert_repin_swaps = config.expert_repin_swaps;

@@ -278,7 +278,7 @@ Status MasterSession::begin(const SessionParams &params, std::string &reason) {
 
 Status MasterSession::submit(bool prefill, const std::int32_t *tokens, std::uint32_t n_tokens, const void *boundary,
                              std::size_t boundary_bytes, const void *carry, std::size_t carry_bytes,
-                             std::string *reason) {
+                             std::string *reason, std::uint32_t prompt_end) {
   if (state_ != SessionState::Active) { if (reason) *reason = "session not active"; return Status::Protocol; }
   std::lock_guard<std::mutex> g(mu_);
   if (count_ >= kWindow) { if (reason) *reason = "window full"; return Status::Protocol; }
@@ -287,10 +287,10 @@ Status MasterSession::submit(bool prefill, const std::int32_t *tokens, std::uint
   // A stack buffer for small prefixes keeps the decode path free of heap use.
   std::uint8_t small[512];
   std::vector<std::uint8_t> big;
-  const std::size_t need = step_prefix_size(n_tokens, carry_bytes);
+  const std::size_t need = step_prefix_size(n_tokens, carry_bytes, prompt_end);
   std::uint8_t *pre = small;
   if (need > sizeof(small)) { big.resize(need); pre = big.data(); }
-  encode_step_prefix_into(pre, need, send_pos_, tokens, n_tokens, boundary_bytes, carry, carry_bytes);
+  encode_step_prefix_into(pre, need, send_pos_, tokens, n_tokens, boundary_bytes, carry, carry_bytes, prompt_end);
   // Sent under the lock: a CANCEL from another thread can then never overtake a step it is meant to cover.
   const Status st = link_.send(prefill ? MsgType::PrefillChunk : MsgType::DecodeStep, id_, seq, 0, pre, need, boundary,
                                boundary_bytes, step_timeout_);

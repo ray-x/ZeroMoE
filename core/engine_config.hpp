@@ -2292,6 +2292,10 @@ std::string deepseek_trace_dir;
 bool free_dense_host_copies = true;  // keep one copy of each dense weight: free the host copy once a GPU holds it (except tensors host paths read); see core/dense_host_copies.hpp
 int deepseek_miss_upload_device = -1;  // DeepSeek decode: preferred CUDA device for expert uploads on a VRAM miss (-1: round robin over the GPUs)
 bool deepseek_shared_dynamic_split = false;  // DeepSeek size-class cache: spread the shared evictable reserve across GPUs instead of putting it all on the core GPU
+  // Opt-in long-prefill row pruning (Basalt prompt skip). Requires the
+  // worker to receive the absolute prompt end with each chunk; zero keeps
+  // the legacy protocol and full-row graph.
+  bool deepseek_prompt_skip = false;
 int deepseek_pin_device = -1;  // DeepSeek startup pins fill this CUDA device's slots first (-1: no preference); when it equals
                                // deepseek_miss_upload_device, each layer's hottest pins go there but its evictable slots stay
                                // there too, and the cooler pins fill the other GPU
@@ -2568,6 +2572,7 @@ inline bool EngineConfig::load(const std::string &path) {
       doc.root.get_int("deepseek_size_class_merge_min_layers", 2), 1, 64);
   deepseek_miss_upload_device = (int)doc.root.get_int("deepseek_miss_upload_device", -1);
   deepseek_shared_dynamic_split = doc.root.get_bool("deepseek_shared_dynamic_split", false);
+  deepseek_prompt_skip = doc.root.get_bool("deepseek_prompt_skip", false);
   free_dense_host_copies = doc.root.get_bool("free_dense_host_copies", true);
   dspark_model_path = doc.root.get_str("dspark_model_path");
   dspark_draft_vocab = doc.root.get_str("dspark_draft_vocab");
