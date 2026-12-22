@@ -220,6 +220,7 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
   std::unordered_map<int, int> compact_layer_capacity;
   std::unordered_map<int, std::map<int, int>> compact_region_slots;  // layer -> CUDA device -> region slots
   std::unordered_map<int, int> compact_pool_capacity;
+  std::unordered_map<int, int> compact_pool_total;
   std::unordered_map<int, int> compact_pool_remaining;
   if (gpu.topology.expert_compact_layout) {
     for (const auto &slot : gpu.topology.expert_vram_cache) {
@@ -227,8 +228,11 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
         ++compact_layer_capacity[slot.pool_layer];
         ++compact_region_slots[slot.pool_layer][slot.gpu_id];
       }
-      if (gpu.topology.expert_size_class_layout && !slot.dynamic_reserved)
-        ++compact_pool_capacity[slot.pool_id];
+      if (gpu.topology.expert_size_class_layout) {
+        ++compact_pool_total[slot.pool_id];
+        if (!slot.dynamic_reserved)
+          ++compact_pool_capacity[slot.pool_id];
+      }
     }
     compact_pool_remaining = compact_pool_capacity;
   }
@@ -1700,14 +1704,30 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
         }
         const long dynamic_vram_slots =
             config.require_full_moe_residency ? std::max(0, config.full_moe_vram_dynamic_slots) : 0;
+        std::unordered_map<int, int> lrfu_pool_budget;
+        if (config.expert_pin_release_prewarm && gpu.topology.expert_size_class_layout) {
+          for (const auto &[pool, total] : compact_pool_total) {
+            const int cap = compact_pool_capacity.count(pool) ? compact_pool_capacity[pool] : 0;
+            const int rem = compact_pool_remaining.count(pool) ? compact_pool_remaining[pool] : 0;
+            const int pins_in_pool = std::max(0, cap - rem);
+            lrfu_pool_budget[pool] = std::max(0, total - pins_in_pool);
+          }
+        }
         if (config.require_full_moe_residency) {
           const long cache_capacity = (long)std::min<size_t>(
               ram_mgr.vram_cache->expert_vram_cache_cap, (size_t)std::numeric_limits<long>::max());
           const long after_pins = std::max(0L, cache_capacity - planned_pin_slots);
-          lru_budget = std::min(lru_budget, std::max(0L, after_pins - dynamic_vram_slots));
+          if (config.expert_pin_release_prewarm)
+            lru_budget = std::min(lru_budget, after_pins);
+          else
+            lru_budget = std::min(lru_budget, std::max(0L, after_pins - dynamic_vram_slots));
         }
-        const long lru_taken = rank_remaining(pin_start, vram_room, lru_budget, global_lru_count,
-            gpu.topology.expert_size_class_layout ? &compact_pool_remaining : nullptr);
+        const long lru_taken = rank_remaining(
+            pin_start, vram_room, lru_budget, global_lru_count,
+            gpu.topology.expert_size_class_layout
+                ? (config.expert_pin_release_prewarm ? &lrfu_pool_budget
+                                                     : &compact_pool_remaining)
+                : nullptr);
         if (config.require_full_moe_residency) {
           if (!global_tiers)
             return std::unexpected("full-MoE residency requires the global three-tier planner");
@@ -2049,11 +2069,14 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
                           v[i + j].layer, v[i + j].expert);
               } else if (gpu.topology.upload_expert(
                              v[i + j].layer, v[i + j].expert, s.slab_buffer,
-                             s.slab_capacity, target_gpu, true)) {
+                             s.slab_capacity, target_gpu, true,
+                             false, UINT32_MAX, ExpertUploadSource::Other, -1,
+                             config.expert_pin_release_prewarm,
+                             config.expert_pin_release_prewarm)) {
                 gpu.topology.mark_startup_preloaded(v[i + j].layer,
                                                     v[i + j].expert);
                 ++vram_lru;
-                if (config.require_full_moe_residency) {
+                if (config.require_full_moe_residency && !config.expert_pin_release_prewarm) {
                   if (gpu.topology.pin_expert(v[i + j].layer,
                                               v[i + j].expert)) {
                     ++strict_vram_pinned;

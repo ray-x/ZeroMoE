@@ -3431,7 +3431,8 @@ public:
                               int required_layer = -1,
                               bool skip_dynamic_reserve = false,
                               bool decode_demand_policy = false,
-                              uint32_t max_victim_hits = UINT32_MAX) {
+                              uint32_t max_victim_hits = UINT32_MAX,
+                              bool only_dynamic_reserve = false) {
         GPU_TOPO_TIMED_LOCK(lock);
         // Whole-function cost -- never directly timed before. Unlike a plain
         // comparison-only scan, this loop can call cudaEventQuery (a real
@@ -3464,6 +3465,7 @@ public:
                 (loc.dynamic_reserved ||
                  (!expert_size_class_layout && expert_compact_shared_dynamic_slots > 0 &&
                   loc.pool_layer == -1))) continue;
+            if (only_dynamic_reserve && !loc.dynamic_reserved) continue;
             if (restrict_gpu_id >= 0 && loc.gpu_id != restrict_gpu_id) {
                 continue;  // targeted scan: this device ONLY -- restrict_gpu_id=-1 (default) never filters at all
             }
@@ -3801,7 +3803,9 @@ public:
                                    bool decode_demand_policy = false,
                                    uint32_t max_victim_hits = UINT32_MAX,
                                    ExpertUploadSource source = ExpertUploadSource::Other,
-                                   int tag_pos = -1) {
+                                   int tag_pos = -1,
+                                   bool allow_dynamic_reserve = false,
+                                   bool only_dynamic_reserve = false) {
         if (expert_vram_cache_cap == 0 || !host_data || bytes == 0) return nullptr;
         const uint64_t tag_t0_ns = upload_tag_log_
             ? (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -3817,9 +3821,9 @@ public:
         int old_layer = -1, old_expert = -1;
         ExpertLocation* slot = evict_lru(
             bytes, &old_layer, &old_expert, target_gpu_id, layer,
-            startup_plain_copy && expert_compact_layout &&
+            startup_plain_copy && !allow_dynamic_reserve && expert_compact_layout &&
                 (expert_size_class_layout || expert_compact_shared_dynamic_slots > 0),
-            decode_demand_policy, max_victim_hits);
+            decode_demand_policy, max_victim_hits, only_dynamic_reserve);
         if (!slot || !slot->device_ptr) {
             // Previously silent -- a real run showed this path (or the
             // cudaMemcpy failure below) responsible for a startup preload
