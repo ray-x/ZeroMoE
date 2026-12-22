@@ -798,11 +798,12 @@ std::expected<void, std::string> EngineRunner::setup_vram_expert_cache() {
                            expert_layer_slot_alignments);
   }
   if (engine.family_ops.family == ModelFamily::DeepSeek_V41) {
-    LOG_INFO("[DSV41-CACHE-POLICY] decode_evict_policy=%s freq_cap=%d freq_bonus=%d current_freq_bonus=%d cpu_reuse_window=%d cpu_admission=%d min_misses=%d copies_per_token=%d scope=%s\n",
+    LOG_INFO("[DSV41-CACHE-POLICY] decode_evict_policy=%s freq_cap=%d freq_bonus=%d current_freq_bonus=%d hit_decay_interval=%d cpu_reuse_window=%d cpu_admission=%d min_misses=%d copies_per_token=%d scope=%s\n",
              config.deepseek_decode_evict_policy.c_str(),
              config.deepseek_decode_evict_freq_cap,
              config.deepseek_decode_evict_freq_bonus,
              config.expert_evict_freq_bonus,
+             config.expert_hit_decay_interval,
              config.deepseek_decode_cpu_reuse_window,
              config.deepseek_decode_cpu_admission ? 1 : 0,
              config.deepseek_decode_cpu_admission_min_misses,

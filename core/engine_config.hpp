@@ -1362,6 +1362,9 @@ struct EngineConfig {
   // Per-hit bonus in the VRAM expert cache's eviction score (last_used_clock + hits * bonus); 64 = one hit is worth
   // 64 accesses of recency. The DeepSeek two-host long-session recipe uses 4096.
   int expert_evict_freq_bonus = 64;
+  // Number of VRAM cache hits between global hit_count halvings (0 disables decay). The historical constant is
+  // 4096; a longer interval keeps frequency signal through longer decode runs (offline decayed-LRFU study).
+  int expert_hit_decay_interval = 4096;
   // DeepSeek size-class decode-demand victim ranking (default current keeps
   // eviction_score unchanged): "current", "bounded" (last_used_clock +
   // min(hits, cap) * bonus), or "lru" (last_used_clock only). Scoped to
@@ -3042,6 +3045,9 @@ inline bool EngineConfig::load(const std::string &path) {
   expert_repin_swaps = (int)doc.root.get_int("expert_repin_swaps", expert_repin_swaps);
   expert_repin_min_hits = (int)doc.root.get_int("expert_repin_min_hits", expert_repin_min_hits);
   expert_evict_freq_bonus = (int)doc.root.get_int("expert_evict_freq_bonus", expert_evict_freq_bonus);
+  expert_hit_decay_interval = (int)std::clamp<long long>(
+      doc.root.get_int("expert_hit_decay_interval", expert_hit_decay_interval),
+      0, 1000000000);
   deepseek_decode_evict_policy = doc.root.get_str(
       "deepseek_decode_evict_policy", deepseek_decode_evict_policy);
   deepseek_decode_evict_freq_cap = (int)std::clamp<long long>(

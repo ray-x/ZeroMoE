@@ -666,7 +666,8 @@ public:
 
     // Periodic decay of hit_count so a once-hot expert doesn't stay
     // permanently sticky after routing patterns shift (e.g. topic change).
-    static constexpr uint32_t HIT_DECAY_INTERVAL = 4096;
+    static constexpr uint32_t DEFAULT_HIT_DECAY_INTERVAL = 4096;
+    uint32_t hit_decay_interval_ = DEFAULT_HIT_DECAY_INTERVAL;
     uint64_t hits_since_decay = 0;
 
     // Guards all reads/writes of expert_vram_cache slot state (layer_idx,
@@ -1774,6 +1775,7 @@ public:
         decode_evict_policy_ = 0;
         decode_evict_freq_cap_ = 8;
         decode_evict_freq_bonus_ = 64;
+        hit_decay_interval_ = DEFAULT_HIT_DECAY_INTERVAL;
         upload_tag_log_ = false;
         if (config) {
             if (config->deepseek_decode_evict_policy == "bounded")
@@ -1782,6 +1784,8 @@ public:
                 decode_evict_policy_ = 2;
             decode_evict_freq_cap_ = (uint64_t)std::max(0, config->deepseek_decode_evict_freq_cap);
             decode_evict_freq_bonus_ = (uint64_t)std::max(0, config->deepseek_decode_evict_freq_bonus);
+            hit_decay_interval_ = (uint32_t)std::clamp<long long>(
+                config->expert_hit_decay_interval, 0, 1000000000);
             upload_tag_log_ = config->deepseek_decode_profile_tags;
         }
         expert_dynamic_min_slots_per_pool = expert_size_class_layout
@@ -2625,7 +2629,8 @@ public:
         note_startup_preload_hit(layer, expert_id);
         loc.last_used_clock = ++cache_clock;
         if (loc.hit_count < UINT32_MAX) loc.hit_count++;
-        if (++hits_since_decay >= HIT_DECAY_INTERVAL) decay_hit_counts();
+        if (hit_decay_interval_ > 0 &&
+            ++hits_since_decay >= hit_decay_interval_) decay_hit_counts();
         return &loc;
     }
 
