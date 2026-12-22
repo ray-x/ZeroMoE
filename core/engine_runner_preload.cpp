@@ -284,7 +284,8 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
   // experts must stay uploadable from the pinned RAM tier). Without either,
   // the per-layer DDR complement is enough.
   const bool ddr_keeps_all_experts =
-      config.expert_repin || gpu.topology.decode_release_per_layer > 0;
+      config.expert_repin ||
+      (gpu.topology.decode_release_per_layer > 0 && !config.expert_pin_release_prewarm);
   int strict_pin_failures = 0;
   int tier1_pin_fail = 0, tier2_pin_fail = 0;
   std::vector<StreamingEngine::UsageEntry> strategy_test_manifest;
@@ -319,6 +320,12 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
     const bool usage_file_had_entries = !entries.empty();
     entries =
         sanitize_usage_entries(config.pin_file, "pin_file", std::move(entries));
+    if (config.expert_pin_release_prewarm && !entries.empty()) {
+      for (const auto &entry : entries)
+        gpu.topology.seed_lrfu_usage(entry.layer, entry.expert, entry.count);
+      LOG_STREAM_INFO() << "[PIN] LRFU pre-warm seeded " << entries.size()
+                        << " usage entries from " << config.pin_file << "\n";
+    }
     maxc = 0;
     for (const auto &entry : entries)
       maxc = std::max(maxc, entry.count);

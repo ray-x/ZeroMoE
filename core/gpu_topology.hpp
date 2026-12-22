@@ -668,6 +668,9 @@ public:
     // permanently sticky after routing patterns shift (e.g. topic change).
     static constexpr uint32_t DEFAULT_HIT_DECAY_INTERVAL = 4096;
     uint32_t hit_decay_interval_ = DEFAULT_HIT_DECAY_INTERVAL;
+    // Optional pin-file usage counts used to seed a newly uploaded slot's
+    // LRFU hit_count. Empty unless expert_pin_release_prewarm is enabled.
+    std::unordered_map<uint64_t, uint32_t> lrfu_usage_seed_;
     uint64_t hits_since_decay = 0;
 
     // Guards all reads/writes of expert_vram_cache slot state (layer_idx,
@@ -3120,6 +3123,17 @@ public:
         return changed;
     }
 
+    void seed_lrfu_usage(int layer, int expert_id, uint64_t count) {
+        if (layer < 0 || expert_id < 0 || count == 0) return;
+        GPU_TOPO_TIMED_LOCK(lock);
+        lrfu_usage_seed_[swap_key(layer, expert_id)] =
+            (uint32_t)std::min<uint64_t>(count, UINT32_MAX);
+    }
+    uint32_t lrfu_seed_hits_locked(int layer, int expert_id) const {
+        const auto it = lrfu_usage_seed_.find(swap_key(layer, expert_id));
+        return it == lrfu_usage_seed_.end() ? 0 : it->second;
+    }
+
     bool pin_expert(int layer, int expert_id) {
         GPU_TOPO_TIMED_LOCK(lock);
         for (auto& loc : expert_vram_cache) {
@@ -3762,7 +3776,7 @@ public:
         slot->layer_idx = layer;
         slot->expert_id = expert_id;
         slot->last_used_clock = ++cache_clock;
-        slot->hit_count = 0;
+        slot->hit_count = lrfu_seed_hits_locked(layer, expert_id);
         slot->upload_ready = true;
         return slot;
     }
@@ -4006,6 +4020,7 @@ public:
         slot->layer_idx = layer;
         slot->expert_id = expert_id;
         slot->last_used_clock = ++cache_clock;
+        slot->hit_count = lrfu_seed_hits_locked(layer, expert_id);
         vram_swap_stats[swap_key(layer, expert_id)].swap_in++;
         expert_index[swap_key(layer, expert_id)] = (size_t)(slot - expert_vram_cache.data());
         if (upload_tag_log_) {
@@ -4230,6 +4245,7 @@ public:
         slot->layer_idx = layer;
         slot->expert_id = expert_id;
         slot->last_used_clock = ++cache_clock;
+        slot->hit_count = lrfu_seed_hits_locked(layer, expert_id);
         vram_swap_stats[swap_key(layer, expert_id)].swap_in++;
         expert_index[swap_key(layer, expert_id)] = (size_t)(slot - expert_vram_cache.data());
         if (upload_tag_log_) {

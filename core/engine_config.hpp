@@ -1365,6 +1365,9 @@ struct EngineConfig {
   // Number of VRAM cache hits between global hit_count halvings (0 disables decay). The historical constant is
   // 4096; a longer interval keeps frequency signal through longer decode runs (offline decayed-LRFU study).
   int expert_hit_decay_interval = 4096;
+  // Pre-warm LRFU hit counts from the pin-file usage counts on upload: released startup pins keep their
+  // historical frequency score instead of starting at zero, so full decode pin release remains protected.
+  bool expert_pin_release_prewarm = false;
   // DeepSeek size-class decode-demand victim ranking (default current keeps
   // eviction_score unchanged): "current", "bounded" (last_used_clock +
   // min(hits, cap) * bonus), or "lru" (last_used_clock only). Scoped to
@@ -3048,6 +3051,8 @@ inline bool EngineConfig::load(const std::string &path) {
   expert_hit_decay_interval = (int)std::clamp<long long>(
       doc.root.get_int("expert_hit_decay_interval", expert_hit_decay_interval),
       0, 1000000000);
+  expert_pin_release_prewarm = doc.root.get_bool(
+      "expert_pin_release_prewarm", expert_pin_release_prewarm);
   deepseek_decode_evict_policy = doc.root.get_str(
       "deepseek_decode_evict_policy", deepseek_decode_evict_policy);
   deepseek_decode_evict_freq_cap = (int)std::clamp<long long>(
