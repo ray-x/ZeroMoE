@@ -125,7 +125,7 @@ class MasterSession {
   // Anything else: the session is Failed and the link should be closed.
   Status step(bool prefill, const std::int32_t *tokens, std::uint32_t n_tokens, const void *boundary,
               std::size_t boundary_bytes, const void *carry, std::size_t carry_bytes,
-              ResultPayload &out, std::string *reason = nullptr);
+              ResultPayload &out, std::string *reason = nullptr, std::uint32_t prompt_end = 0);
 
   // ---- pipelined form (needs the coroutine worker; the blocking WorkerSession runs one step at a time) ----
   // submit() sends a step and returns at once; collect() returns the oldest outstanding step's answer, in order.

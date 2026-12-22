@@ -235,6 +235,11 @@ struct FullGraph : zeromoe::graph::GraphCore {
   // Prefill only: GPU1 copy of the layer's FFN input, filled by an early
   // peer-copy marker on the graph GPU before the route node queues uploads.
   ggml_tensor *dsv41_x3_remote = nullptr;
+  // Prefill only: one mapped pinned [D, S] host buffer shared by every layer's cross-GPU branch transfer. Layers run one
+  // after another (each transfer completes before the next layer's input exists), so per-layer copies only cost
+  // 40 x D x S x 4 bytes of pinned host RAM (5 GB at 6,144 rows).
+  std::shared_ptr<float> dsv41_xfer_host;
+  size_t dsv41_xfer_host_bytes = 0;
   // DSpark taps of the prompt (HC mean of each target_layers layer input), last `dsv41_dspark_rows` tokens.
   std::vector<ggml_tensor *> dsv41_dspark_taps;
   int dsv41_dspark_rows = 0;
@@ -356,11 +361,18 @@ struct FullGraph : zeromoe::graph::GraphCore {
     int ratio = 0;
     int kv_source = -1;
     int index_source = -1;
+    int pos_base = 0;
     ggml_tensor *raw_kv = nullptr;       // [qh, S], rotated raw SWA K==V
     ggml_tensor *comp_kv = nullptr;      // [qh, S], source compressor output
     ggml_tensor *comp_score = nullptr;   // [qh, S], pooling logits
     ggml_tensor *keys = nullptr;         // [qh, floor(S/ratio)]
     ggml_tensor *indexer_keys = nullptr; // [indexer_key_dim, floor(S/ratio)]
+    // The graph outputs the run reads back: raw_kv's rows from raw_first on (the sliding window), and the compressor
+    // outputs' last S % ratio rows (null when none). The full tensors are ordinary temporaries.
+    ggml_tensor *raw_out = nullptr;
+    int raw_first = 0;
+    ggml_tensor *comp_kv_tail = nullptr;
+    ggml_tensor *comp_score_tail = nullptr;
   };
   std::vector<Dsv41LayerTensors> dsv41_layers;
   // Source tensors retained for an optional prompt-skip tail graph. The
@@ -372,10 +384,17 @@ struct FullGraph : zeromoe::graph::GraphCore {
   // Zero is the ordinary full-range graph. Positive means this graph ran
   // only through the prompt-skip compressor and must run its tail next.
   int dsv41_prompt_skip_cut = 0;
+  int64_t dsv41_closure_prompt_end = 0;
+  int64_t dsv41_closure_raw_floor = 0;
+  std::vector<int> dsv41_closure_tap_layers;
+  int dsv41_closure_tap_window = 0;
   int64_t dsv41_reference_raw_floor = 0;
   const int *dsv41_tokens = nullptr;
   ggml_tensor *dsv41_final_pre_mix = nullptr;
   std::vector<std::pair<int, ggml_tensor *>> dsv41_engram_embeddings;
+  std::vector<int> dsv41_engram_filled_tokens;  // the prompt tokens whose Engram rows the embedding inputs hold
+  ggml_tensor *dsv41_row_index = nullptr;
+  std::vector<ggml_tensor *> dsv41_shape_leaves;  // FILL shape sources, bound to one shared buffer before allocation  // prefill: I32 0..S-1, the row indices of in-place sub-chunk joins
   std::vector<std::pair<int, std::vector<float>>> dsv41_engram_host_rows;
   std::vector<ggml_tensor *> dsv4_layer_outputs;
   // Decode-only per-layer timing marks (enabled at DEBUG verbosity):

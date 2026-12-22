@@ -115,6 +115,18 @@ struct Dsv41SkipPlan {
   bool active() const { return layer >= 0; }
 };
 
+inline int dsv41_skip_tap_rows(int64_t prompt_end, int64_t pos_base, int rows, int window) {
+  const int retain = std::max(1, window);
+  return static_cast<int>(std::clamp<int64_t>(
+      pos_base + rows - std::max<int64_t>(0, prompt_end - retain),
+      0, std::min(rows, retain)));
+}
+
+inline int dsv41_skip_raw_prefix(int raw_start, int chunk_pos, int window) {
+  const int reference_start = std::max(0, chunk_pos - (window - 1));
+  return std::max(0, raw_start - reference_start);
+}
+
 // `granularity` rounds each first row down to a multiple of itself (absolute positions), top-down, so rounding only
 // adds rows. `tap_layers` read their layer's input for the last `tap_window` positions.
 inline Dsv41SkipPlan dsv41_skip_plan(const Dsv41SkipTopology &topology, int n_layers,

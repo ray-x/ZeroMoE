@@ -114,6 +114,58 @@ bool run(ggml_backend_t backend, ggml_type type, int tokens) {
   ggml_free(ctx);
   return ok;
 }
+
+bool run_pruned_batch(ggml_backend_t backend, ggml_type type) {
+  constexpr int tokens = 64, retained = 2, prefix = tokens - retained;
+  auto *ctx = ggml_init({ggml_tensor_overhead() * 128 +
+                         ggml_graph_overhead_custom(128, false) + 4096,
+                         nullptr, true});
+  if (!ctx) throw std::runtime_error("context allocation failed");
+  auto tensor = [&] { return ggml_new_tensor_3d(ctx, type, D, D, E); };
+  moe_routed::ExpertWeights w{nullptr, tensor(), tensor(), tensor()};
+  auto *input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, 1, tokens);
+  auto *ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, K, tokens);
+  auto *inactive = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, K, prefix);
+  auto *tail_ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, K, retained);
+  auto *tail_input = ggml_cont(ctx, ggml_view_3d(
+      ctx, input, D, 1, retained, input->nb[1], input->nb[2], prefix * input->nb[2]));
+  auto *padded_input = ggml_pad_ext(ctx, tail_input, 0, 0, 0, 0, prefix, 0, 0, 0);
+  auto *padded_ids = ggml_concat(ctx, inactive, tail_ids, 1);
+  auto full = moe_routed::expert_ffn(ctx, w, input, ids);
+  auto pruned = moe_routed::expert_ffn(ctx, w, padded_input, padded_ids);
+  auto *graph = ggml_new_graph_custom(ctx, 128, false);
+  for (auto *t : {full.down, pruned.down}) {
+    ggml_set_output(t);
+    ggml_build_forward_expand(graph, t);
+  }
+  auto buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+  if (!buffer) throw std::runtime_error("backend allocation failed");
+  auto weight = weights(type, 0.1f, false);
+  for (auto *t : {w.gate, w.up, w.down})
+    ggml_backend_tensor_set(t, weight.data(), 0, weight.size());
+  std::vector<float> x(size_t(D) * tokens);
+  std::vector<int32_t> routes(size_t(K) * tokens), missing(size_t(K) * prefix, -1);
+  for (int t = 0; t < tokens; ++t) {
+    for (int d = 0; d < D; ++d) x[size_t(t) * D + d] = std::sin(float(t + d) * 0.1f);
+    for (int k = 0; k < K; ++k) routes[size_t(t) * K + k] = (t + k) % E;
+  }
+  ggml_backend_tensor_set(input, x.data(), 0, x.size() * sizeof(float));
+  ggml_backend_tensor_set(ids, routes.data(), 0, routes.size() * sizeof(int32_t));
+  ggml_backend_tensor_set(inactive, missing.data(), 0, missing.size() * sizeof(int32_t));
+  ggml_backend_tensor_set(tail_ids, routes.data() + size_t(prefix) * K, 0, retained * K * sizeof(int32_t));
+  if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS)
+    throw std::runtime_error("pruned batch graph compute failed");
+  std::vector<float> expected(size_t(D) * K * tokens), actual(expected.size());
+  ggml_backend_tensor_get(full.down, expected.data(), 0, expected.size() * sizeof(float));
+  ggml_backend_tensor_get(pruned.down, actual.data(), 0, actual.size() * sizeof(float));
+  bool ok = true;
+  for (size_t i = 0; i < actual.size(); ++i)
+    ok &= std::isfinite(actual[i]) && (i < size_t(prefix) * K * D ? actual[i] == 0.0f : actual[i] == expected[i]);
+  std::printf("%s padded inactive prefix %s\n", ggml_type_name(type), ok ? "PASS" : "FAIL");
+  ggml_backend_buffer_free(buffer);
+  ggml_free(ctx);
+  return ok;
+}
 }  // namespace
 
 int main() {
@@ -124,6 +176,8 @@ int main() {
                     GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS,
                     GGML_TYPE_Q2_K})
     for (int tokens : {1, 4, 32, 64, 2688}) ok &= run(backend, type, tokens);
+  for (auto type : {GGML_TYPE_IQ2_XXS, GGML_TYPE_Q2_K})
+    ok &= run_pruned_batch(backend, type);
   ggml_backend_free(backend);
   return ok ? 0 : 1;
 }

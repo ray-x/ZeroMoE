@@ -225,12 +225,15 @@ inline FfnNodes expert_ffn_situ(ggml_context *ctx, const ExpertWeights &w,
 // gate/up -> SwiGLU -> down for the experts named by `ids` ([topk, n_tokens]).
 // `input3` is [D, 1, n_tokens]. `clamp` > 1e-6 applies the model's SwiGLU
 // clamp: `clamp_fused` clamps gate/up before the activation, otherwise the
-// activation output is clamped.
+// activation output is clamped. `clamp_single_op` computes the clamp_fused form
+// with one GGML_GLU_OP_SWIGLU_CLAMP node instead of clamp, clamp, silu, mul
+// (the CUDA kernel applies the same fminf/fmaxf, silu and product per element,
+// so results are bitwise equal for finite values; one pass instead of four).
 inline FfnNodes expert_ffn_with_projection_ids(
     ggml_context *ctx, const ExpertWeights &w, ggml_tensor *input3,
     ggml_tensor *gate_ids, ggml_tensor *up_ids, ggml_tensor *down_ids,
     float clamp = 0.0f, bool clamp_fused = false,
-    bool fuse_gate_up_pair = false) {
+    bool fuse_gate_up_pair = false, bool clamp_single_op = false) {
   FfnNodes n;
   if (fuse_gate_up_pair && !w.gate_up) {
     n.gate_up = ggml_mul_mat_id_pair(ctx, w.gate, w.up, input3, gate_ids);
@@ -255,7 +258,9 @@ inline FfnNodes expert_ffn_with_projection_ids(
                            up_ids ? up_ids : gate_ids);
     n.gate = mul_mat_id_any(ctx, w.gate, input3, gate_ids);
   }
-  if (clamp > 1e-6f && clamp_fused) {
+  if (clamp > 1e-6f && clamp_fused && clamp_single_op) {
+    n.act = ggml_swiglu_clamp(ctx, n.gate, n.up, clamp);
+  } else if (clamp > 1e-6f && clamp_fused) {
     ggml_tensor *up_c = ggml_clamp(ctx, n.up, -clamp, clamp);
     ggml_tensor *gate_c = ggml_clamp(ctx, n.gate, -INFINITY, clamp);
     n.act = ggml_mul(ctx, ggml_silu(ctx, gate_c), up_c);
@@ -280,9 +285,11 @@ inline FfnNodes expert_ffn_with_down_ids(
 inline FfnNodes expert_ffn(ggml_context *ctx, const ExpertWeights &w,
                            ggml_tensor *input3, ggml_tensor *ids,
                            float clamp = 0.0f, bool clamp_fused = false,
-                           bool fuse_gate_up_pair = false) {
+                           bool fuse_gate_up_pair = false,
+                           bool clamp_single_op = false) {
   return expert_ffn_with_projection_ids(ctx, w, input3, ids, ids, ids, clamp,
-                                        clamp_fused, fuse_gate_up_pair);
+                                        clamp_fused, fuse_gate_up_pair,
+                                        clamp_single_op);
 }
 
 // Sum over the top-k axis of `experts` ([D, topk, n_tokens]) -> [D, n_tokens].

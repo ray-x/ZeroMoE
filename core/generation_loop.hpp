@@ -15,6 +15,7 @@
 #include "ggml_qwen4exp_graph.hpp"
 #include "ggml_glm5next_graph.hpp"
 #include "ggml_deepseek_v41_graph.hpp"
+#include "dsv41_engram.hpp"
 #include "spec_tokens.hpp"
 #include "inkling2_graph.hpp"
 #include "inkling2_draft_checkpoint.hpp"
@@ -890,6 +891,11 @@ const bool token_loop_diag_enabled =
         engine.spec_taps = {};
     }
 
+    if (engine.family_ops.family == ModelFamily::DeepSeek_V41) {
+        engine.dsv41_prefill_prompt_end = static_cast<int64_t>(prompt_ids.size());
+        engine.dsv41_prefill_resume_floor = 0;
+    }
+
     // Embed the prompt tokens
     std::vector<float> hidden_states(pc_n_new * D, 0.0f);
     std::vector<float> logits(V);
@@ -940,6 +946,11 @@ const bool token_loop_diag_enabled =
     };
     size_t pc_n_batched = pc_n_new;
     int pc_graph_cap = 0;
+    // DeepSeek Engram rows of the chunks after the first, read in the background while the first chunk computes.
+    struct EngramPrefetchJoin {
+        std::thread t;
+        ~EngramPrefetchJoin() { if (t.joinable()) t.join(); }
+    } engram_prefetch;
     // The KV/state caches hold engine.max_t positions (the config's context_size). A longer prompt would write past them,
     // so it is refused here with the value to raise instead of being run.
     if (engine.max_t > 0 && prompt_ids.size() + 1 > (size_t)engine.max_t) {
@@ -1008,6 +1019,13 @@ const bool token_loop_diag_enabled =
         }
         if (graph_built) {
             pc_n_batched = pc_n_graph;
+            // The first chunk's build has read its own Engram rows; a later chunk's build would read its rows on the
+            // prefill's critical path (0.6 s per 8K chunk). Start them now, into the shared row cache.
+            if (engine.family_ops.family == ModelFamily::DeepSeek_V41 && engine.cluster_layer_hi == 0 &&
+                pc_reuse + pc_n_graph < prompt_ids.size())
+                deepseek41_engram_prefetch_prompt(engine, 0, engine.model_file.architecture_config.n_layers,
+                                                  prompt_ids, engram_prefetch.t,
+                                                  static_cast<int>(pc_reuse + pc_n_graph));
         } else if (!bench_silent) {
             std::cerr << "\n[WARN] prefill graph declined (see the engine log); falling back to the "
                          "legacy whole-prompt prefill, which is much slower for long prompts\n";

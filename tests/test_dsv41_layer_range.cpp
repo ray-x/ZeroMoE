@@ -4,6 +4,72 @@
 #define CHECK(x) do { if (!(x)) { std::cerr << "failed at line " << __LINE__ << "\n"; return 1; } } while (0)
 #include <iostream>
 #include <vector>
+#include <cmath>
+#include <limits>
+
+// A causal shared-KV/window stack checks the closure across real chunk
+// boundaries, including intermediate rows retained only for the wire ABI.
+bool check_closure_execution(const Dsv41SkipTopology &topology, int N, int chunk_size) {
+  constexpr int layers = 40, owner = 20, window = 128;
+  const std::vector<int> taps{14, 32, 39};
+  const auto plan = dsv41_skip_plan(topology, layers, N, window, taps, 512);
+  std::vector<std::vector<double>> reference(layers + 1, std::vector<double>(N));
+  for (int p = 0; p < N; ++p) reference[0][p] = (p % 17) / 32.0;
+  auto step = [](double input, double sum, double key) {
+    return input * 0.5 + sum / 512.0 + key * 0.125;
+  };
+  for (int l = 0; l < layers; ++l)
+    for (int p = 0; p < N; ++p) {
+      double sum = 0;
+      for (int k = std::max(0, p - window + 1); k <= p; ++k) sum += reference[l][k];
+      const int selected = (p * 17 + l * 31) % (p + 1);
+      reference[l + 1][p] = step(reference[l][p], sum, l >= owner ? reference[owner][selected] : 0);
+    }
+  const double poison = std::numeric_limits<double>::quiet_NaN();
+  std::vector<std::vector<double>> raw(layers, std::vector<double>(N, poison));
+  std::vector<double> keys(N, poison);
+  std::vector<std::vector<double>> tap_rows(taps.size(), std::vector<double>(N, poison));
+  for (int pos = 0; pos < N; pos += chunk_size) {
+    const int S = std::min(chunk_size, N - pos);
+    const auto chunk = dsv41_skip_chunk(plan, pos, S, 0, layers);
+    std::vector<double> input(reference[0].begin() + pos, reference[0].begin() + pos + S);
+    int row0 = 0;
+    for (int l = 0; l < layers; ++l) {
+      const int count = dsv41_skip_tap_rows(N, pos, S, 512);
+      for (size_t k = 0; k < taps.size(); ++k)
+        if (l == taps[k]) {
+          if (S - row0 < count) return false;
+          for (int t = S - count; t < S; ++t) tap_rows[k][pos + t] = input[t];
+        }
+      for (int t = row0; t < S; ++t) raw[l][pos + t] = input[t];
+      if (l == owner)
+        for (int t = 0; t < S; ++t) keys[pos + t] = input[t];
+      const int full0 = std::max(row0, std::min(chunk.layers[l].full0, S - 2));
+      std::vector<double> output(S, poison);
+      for (int t = full0; t < S; ++t) {
+        const int p = pos + t;
+        double sum = 0;
+        for (int k = std::max<int64_t>({0, p - window + 1, plan.rows[l].raw0}); k <= p; ++k)
+          sum += raw[l][k];
+        const int selected = (p * 17 + l * 31) % (p + 1);
+        output[t] = step(input[t], sum, l >= owner ? keys[selected] : 0);
+        if (p >= plan.rows[l].full0 && output[t] != reference[l + 1][p]) return false;
+      }
+      input = std::move(output);
+      row0 = full0;
+    }
+    if (pos + S == N && input.back() != reference.back().back()) return false;
+  }
+  for (int p = 0; p < N; ++p) if (keys[p] != reference[owner][p]) return false;
+  for (size_t k = 0; k < taps.size(); ++k)
+    for (int p = std::max(0, N - 512); p < N; ++p)
+      if (tap_rows[k][p] != reference[taps[k]][p]) return false;
+  for (int l = 0; l < layers; ++l)
+    for (int p = N - window + 1; p < N; ++p)
+      if (raw[l][p] != reference[l][p]) return false;
+  return true;
+}
+
 int main() {
   std::vector<int64_t> ratios(40, 2);
   ratios[0] = ratios[1] = 0;
@@ -56,6 +122,13 @@ int main() {
   CHECK(topo.layer == 20 && topo.error.empty());
   const auto plan = dsv41_skip_plan(topo, 40, 8192, 128);
   CHECK(plan.active() && plan.rows[0].full0 == 0 && plan.rows[19].raw0 == 0);
+  // Missing raw keys stay as masked columns so later compressed keys keep
+  // their unpruned attention positions, including across chunk boundaries.
+  CHECK(dsv41_skip_raw_prefix(0, 0, 128) == 0);
+  CHECK(dsv41_skip_raw_prefix(1, 0, 128) == 1);
+  CHECK(dsv41_skip_raw_prefix(1, 64, 128) == 1);
+  CHECK(dsv41_skip_raw_prefix(900, 1024, 128) == 3);
+  CHECK(dsv41_skip_raw_prefix(897, 1024, 128) == 0);
   for (int l = 20; l < 40; ++l) CHECK(plan.rows[l].full0 == 8191 - 127 * (39 - l));
   for (int l = 21; l < 40; ++l) CHECK(plan.rows[l].raw0 == plan.rows[l - 1].full0);
   CHECK(plan.rows[20].full0 == 5778 && plan.rows[20].raw0 == 5651);
@@ -104,5 +177,8 @@ int main() {
   CHECK(dsv41_skip_topology(40, ratios, std::vector<int64_t>{2, 8, 14}, engram, 128).layer == -1);
   CHECK(dsv41_skip_topology(40, ratios, kv, late_engram, 128).layer == -1);
   CHECK(dsv41_skip_topology(40, ratios, kv, engram, 0).layer == -1);
+  for (int N : {1025, 1338, 2048, 3073, 4096, 8192, 16384})
+    for (int chunk_size : {1024, 3072})
+      CHECK(check_closure_execution(topo, N, chunk_size));
   std::cout << "DeepSeek range dependency and prompt-skip checks passed\n";
 }

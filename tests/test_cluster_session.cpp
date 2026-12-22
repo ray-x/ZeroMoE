@@ -43,6 +43,7 @@ struct MockHandler final : WorkerHandler {
   std::atomic<int> fail_at_step{-1};
   std::atomic<int> throw_at_step{-1};
   std::atomic<bool> desync{false};
+  std::atomic<std::uint32_t> last_prompt_end{0};
 
   bool begin_session(const SessionParams &, std::string &reason) override {
     if (refuse_begins.load() > 0) { --refuse_begins; reason = "out of memory (mock)"; return false; }
@@ -56,6 +57,7 @@ struct MockHandler final : WorkerHandler {
       throw std::runtime_error("mock dummy preflight failed: no stageable pinned DDR dummy expert");
     if (n == fail_at_step.load()) { err = "mock kernel failure"; return StepOutcome::Failed; }
     if (state_pos.load() != s.pos_base) desync = true;
+    last_prompt_end = s.prompt_end;
     state_pos += s.n_tokens;                       // dirty state, committed only if the step completes
     for (int ms = 0; ms < step_ms.load(); ++ms) {
       if (!ignore_cancel.load() && cancel.load()) return StepOutcome::Cancelled;
@@ -164,6 +166,24 @@ void test_lifecycle() {
   CHECK_ST(rig.worker_status, Status::Ok);
   CHECK(rig.h.begins == 1 && rig.h.ends == 1 && !rig.h.desync);
   CHECK(rig.position() == 12);
+}
+
+void test_step_prompt_end() {
+  // The blocking step() must forward the prompt end, as submit() does: DeepSeek prompt closure on the worker needs it
+  // for an unchunked prefill.
+  Rig rig; CHECK(rig.ok);
+  MasterSession m(*rig.master, 3, 5s);
+  std::string why; ResultPayload r;
+  CHECK_ST(m.begin(params(), why), Status::Ok);
+  std::vector<std::int32_t> tok(6, 7);
+  std::vector<float> boundary(6 * 64, 1.0f);
+  const float carry[4] = {};
+  CHECK_ST(m.step(true, tok.data(), 6, boundary.data(), boundary.size() * sizeof(float), carry, sizeof(carry), r,
+                  &why, 2406), Status::Ok);
+  CHECK(rig.h.last_prompt_end == 2406);
+  CHECK_ST(do_step(m, false, 1, 9, r), Status::Ok);
+  CHECK(rig.h.last_prompt_end == 0);
+  CHECK_ST(m.end(), Status::Ok);
 }
 
 void test_rollback() {
@@ -643,6 +663,7 @@ static void run_pipelined_suite() {
 
 static void run_suite() {
   std::printf("   %s\n", "test_lifecycle"); std::fflush(stdout); test_lifecycle();
+  std::printf("   %s\n", "test_step_prompt_end"); std::fflush(stdout); test_step_prompt_end();
   std::printf("   %s\n", "test_rollback"); std::fflush(stdout); test_rollback();
   std::printf("   %s\n", "test_begin_refused"); std::fflush(stdout); test_begin_refused();
   std::printf("   %s\n", "test_worker_enforcement"); std::fflush(stdout); test_worker_enforcement();

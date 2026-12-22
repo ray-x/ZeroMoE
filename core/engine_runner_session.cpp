@@ -61,6 +61,17 @@ std::expected<void, std::string> EngineRunner::start_workers() {
   extern void warm_mla_absorb_cache(StreamingEngine & engine);
   warm_mla_absorb_cache(engine);
 
+  // DeepSeek V4.1 graph prefill: allocate the prompt thread's chunk-sized layer scratch now, not inside the
+  // first prompt's prefill window. Prompts run on this thread (the scratch is thread-local).
+  if (engine.family_ops.family == ModelFamily::DeepSeek_V41 && config.prefill_batch_tokens > 1) {
+    extern bool prewarm_layer_scratch(StreamingEngine & engine, int S);
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = prewarm_layer_scratch(engine, config.prefill_batch_tokens);
+    LOG_STREAM_INFO() << "[SCRATCH] layer scratch for " << config.prefill_batch_tokens << "-token prefill chunks "
+                      << (ok ? "allocated" : "not allocated (first prompt allocates it)") << " in "
+                      << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() << " s\n";
+  }
+
   // The full GLM-5.3-Flash graph needs a host-side source view of the
   // routed experts, but that source is independent of prompt length.  Load
   // it now, before accepting the first prompt, so a later prompt with a

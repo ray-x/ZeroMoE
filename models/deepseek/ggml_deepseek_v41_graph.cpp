@@ -25,6 +25,7 @@
 #include "dsv41_payload_copy.h"
 #include "dsv41_prompt_skip.hpp"
 #include <algorithm>
+#include <array>
 #include <map>
 #include <omp.h>
 #include <sched.h>
@@ -269,6 +270,8 @@ struct V41TraceTensor {
   std::string label;
   ggml_tensor *tensor = nullptr;
   bool last_only = false;
+  int pos_base = 0;
+  int rows = 0;
 };
 std::vector<V41TraceTensor> g_v41_trace_tensors;
 
@@ -278,13 +281,28 @@ void v41_mark_trace(FullGraph &g, std::string label, int layer,
     return;
   const bool last_only = std::getenv("ZEROMOE_DSV41_TRACE_ROUTING_LAST") != nullptr;
   if (last_only) {
+    if (std::getenv("ZEROMOE_DSV41_TRACE_PREFILL_SEQUENCE") &&
+        (label == "hc-attn-pre" || label == "attn-out-projected" || label == "kv-projected" ||
+         label == "hc-ffn-pre" || label == "hc-ffn-gate" ||
+         label == "hc-ffn-post" || label == "hc-ffn-comb" ||
+         label == "post-ffn-streams" || label == "ffn-norm" ||
+         label == "ffn-shared" || label == "moe-out")) {
+      const bool stream = label == "hc-ffn-comb" || label == "post-ffn-streams";
+      if (tensor->type != GGML_TYPE_F32 ||
+          (stream ? tensor->ne[2] != g.S : tensor->ne[1] != g.S || tensor->ne[2] != 1) ||
+          tensor->ne[3] != 1 || !ggml_is_contiguous(tensor))
+        throw std::runtime_error("DeepSeek prefill sequence trace has an unexpected shape");
+      ggml_set_output(tensor);
+      ggml_build_forward_expand(g.graph, tensor);
+      g_v41_trace_tensors.push_back({layer, label, tensor, false, g.pos_base, g.S});
+    }
     if (dsv41_trace::selected_layer() == layer &&
         std::getenv("ZEROMOE_DSV41_TRACE_PREFILL_INDEX_STATE") &&
         (label == "comp-latent" || label == "comp-index-projection" ||
          label == "comp-index-normalized" || label == "comp-index-keys")) {
       ggml_set_output(tensor);
       ggml_build_forward_expand(g.graph, tensor);
-      g_v41_trace_tensors.push_back({layer, std::move(label), tensor, true});
+      g_v41_trace_tensors.push_back({layer, std::move(label), tensor, true, g.pos_base, g.S});
       return;
     }
     const bool mask_only = label == "attn-prefill-mask" &&
@@ -293,7 +311,7 @@ void v41_mark_trace(FullGraph &g, std::string label, int layer,
         (label == "hc-attn-pre" || label == "attn-norm" || label == "q-a" || label == "q-lora" ||
          label == "query-unrotated" || label == "query" || label == "raw-kv" || label == "prev-raw-kv" ||
          label == "attn-prefill-keys" || label == "attn-prefill-mask" ||
-         label == "attn-ctx" || label == "attn-out-projected" ||
+         label == "attn-context-pre-rope" || label == "attn-ctx" || label == "attn-out-projected" ||
          label == "hc-ffn-pre" || label == "ffn-norm" || label == "ffn-shared" ||
          label == "ffn-routed" || label == "moe-out");
     if (dsv41_trace::selected_layer() == layer && (mask_only || window_trace)) {
@@ -307,7 +325,7 @@ void v41_mark_trace(FullGraph &g, std::string label, int layer,
           std::min<int64_t>(rows, g.sliding_window > 0 ? g.sliding_window : 128);
       auto *window = ggml_cont(g.ctx, ggml_view_1d(
           g.ctx, tensor, keep * width, (rows - keep) * width * sizeof(float)));
-      g_v41_trace_tensors.push_back({layer, label + "-window", window, true});
+      g_v41_trace_tensors.push_back({layer, label + "-window", window, true, g.pos_base, g.S});
       ggml_set_output(window);
       ggml_build_forward_expand(g.graph, window);
     }
@@ -322,7 +340,7 @@ void v41_mark_trace(FullGraph &g, std::string label, int layer,
     tensor = ggml_cont(g.ctx, ggml_view_1d(
         g.ctx, tensor, tensor->ne[0], (size_t)(g.S - 1) * tensor->nb[1]));
   }
-  g_v41_trace_tensors.push_back({layer, std::move(label), tensor, last_only});
+  g_v41_trace_tensors.push_back({layer, std::move(label), tensor, last_only, g.pos_base, g.S});
   ggml_set_output(tensor);
   ggml_build_forward_expand(g.graph, tensor);
 }
@@ -503,6 +521,13 @@ ggml_tensor *v41_prefill_suffix(ggml_context *ctx, ggml_tensor *tensor, int rows
                                     tensor->nb[1], offset));
 }
 
+ggml_tensor *v41_stream_suffix(ggml_context *ctx, ggml_tensor *tensor, int rows) {
+  return ggml_cont(ctx, ggml_view_3d(
+      ctx, tensor, tensor->ne[0], tensor->ne[1], rows,
+      tensor->nb[1], tensor->nb[2],
+      (tensor->ne[2] - rows) * tensor->nb[2]));
+}
+
 ggml_tensor *v41_host_f32(FullGraph &g, ggml_context *ctx,
                           const std::vector<int64_t> &shape,
                           const char *name, float **out = nullptr) {
@@ -543,6 +568,64 @@ ggml_tensor *v41_shared_input(FullGraph &g, ggml_context *ctx, const std::string
   ggml_backend_sched_set_tensor_backend(g.sched, dev, g.cuda);
   g_v41_shared_inputs[key] = dev;
   return dev;
+}
+
+// Prefill masks written on the GPU. A host mask is [keys, rows] f32 per distinct key shape (400 MB each at 8,192 rows,
+// about 4 GB of pageable host RAM per chunk graph, more at later positions); a marker node fills the device tensor
+// instead, from parameters fixed at graph build, and nothing is built or kept on the host.
+struct V41MaskOp {
+  zeromoe::graph::CudaDeviceOpContext op;
+  bool causal = false;  // false: attention mask, true: indexer causal mask
+  int rows = 0, cols = 0, pos_base = 0, raw_prefix = 0, raw_start = 0, raw_end = 0, nraw = 0, key_count = 0;
+  int window = 0, ratio = 1;
+  long long raw_floor = 0;
+};
+std::deque<V41MaskOp> g_v41_mask_ops;  // lives with g_v41_shared_inputs: cleared when the next graph is built
+
+bool v41_mask_enqueue(const ggml_tensor *node, void *stream, void *user) {
+  const auto &m = *static_cast<const V41MaskOp *>(user);
+  auto *dst = static_cast<float *>(node->data);
+  return m.causal
+      ? dsv41_indexer_causal_launch(dst, m.cols, m.rows, m.pos_base, m.nraw, m.ratio, stream)
+      : dsv41_attention_mask_launch(dst, m.cols, m.rows, m.pos_base, m.raw_prefix, m.raw_start, m.raw_end, m.nraw,
+                                    m.key_count, m.window, m.ratio, m.raw_floor, stream);
+}
+
+ggml_tensor *v41_device_mask_rows(FullGraph &g, ggml_context *ctx, V41MaskOp params, const char *name) {
+  auto &slot = g_v41_mask_ops.emplace_back(params);
+  slot.op.enqueue = v41_mask_enqueue;
+  slot.op.user = &slot;
+  auto *shape = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, params.cols, params.rows, 1, 1);  // shape only, not a graph node
+  auto *seed = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, 1);
+  // Both sides of the marker's CPY are op outputs, so the allocator places and frees them at their own nodes: a fresh
+  // tensor as the destination would be a graph leaf, allocated up front and kept for the whole graph.
+  auto *rep = ggml_repeat(ctx, seed, shape);
+  auto *dst = ggml_repeat(ctx, seed, shape);
+  auto *m = ggml_cpy(ctx, rep, dst);
+  m->extra = &slot.op;
+  ggml_set_name(m, name);
+  for (ggml_tensor *t : {seed, rep, dst, m}) ggml_backend_sched_set_tensor_backend(g.sched, t, g.cuda);
+  return m;
+}
+
+ggml_tensor *v41_device_mask(FullGraph &g, ggml_context *ctx, const std::string &key, V41MaskOp params,
+                             const char *name) {
+  if (auto it = g_v41_shared_inputs.find(key); it != g_v41_shared_inputs.end()) return it->second;
+  auto &slot = g_v41_mask_ops.emplace_back(params);
+  slot.op.enqueue = v41_mask_enqueue;
+  slot.op.user = &slot;
+  auto *shape = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, params.cols, params.rows, 1, 1);  // shape only, not a graph node
+  // The marker's CPY source only has to match the element count: a broadcast of a one-element leaf is a transient,
+  // freed once the marker has run. The destination is an op output too (see v41_device_mask_rows).
+  auto *seed = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, 1);
+  auto *rep = ggml_repeat(ctx, seed, shape);
+  auto *dst = ggml_repeat(ctx, seed, shape);
+  auto *m = ggml_cpy(ctx, rep, dst);
+  m->extra = &slot.op;
+  ggml_set_name(m, name);
+  for (ggml_tensor *t : {seed, rep, dst, m}) ggml_backend_sched_set_tensor_backend(g.sched, t, g.cuda);
+  g_v41_shared_inputs[key] = m;
+  return m;
 }
 
 ggml_tensor *v41_rope_tail(ggml_context *ctx, ggml_tensor *x, int nope,
@@ -603,6 +686,102 @@ int nearest_source(const std::vector<int64_t> &sources, int layer,
   return -1;
 }
 
+// deepseek_prefill_graph_attn_sub / _moe_sub (tokens, 0: off), set at each graph preparation. attn_sub runs each
+// prefill layer's attention over at most that many rows at a time; with it on, the closure's shape-preserving padding
+// is dropped everywhere (it only kept rounding bitwise identical to closure off, sub-chunking changes the GEMM shapes
+// anyway, and it allocated full-chunk tensors for the cropped upper layers). moe_sub does the same for each expert
+// round's FFN (needs attn_sub): rows are independent and masked routes are skipped, so the matmul work is unchanged and
+// only the [D, topk, rows] gate/up/down temporaries shrink.
+static int g_v41_attn_sub = 0, g_v41_moe_sub = 0;
+static bool v41_closure_shape_pad() { return g_v41_attn_sub == 0; }
+
+// The shape source of a FILL. FILL never reads its source's data, so every such leaf is bound to one shared buffer
+// before allocation (v41_bind_shape_leaves): as graph leaves the allocator placed them all at the graph's start and
+// kept each until its FILL ran (256 mask sources, 2 GiB, at 16K rows).
+// Node capacity of a DeepSeek prefill graph: a 16K-row chunk with few staging slots runs 5 expert rounds per layer and
+// passes the shared 60,000.
+constexpr int kV41GraphSize = 120000;
+
+ggml_tensor *v41_shape(FullGraph &g, ggml_context *ctx, int64_t ne0, int64_t ne1, int64_t ne2 = 1,
+                       ggml_type type = GGML_TYPE_F32) {
+  auto *t = ggml_new_tensor_3d(ctx, type, ne0, ne1, ne2);
+  g.dsv41_shape_leaves.push_back(t);
+  return t;
+}
+
+bool v41_bind_shape_leaves(FullGraph &g) {
+  size_t bytes = 0;
+  for (ggml_tensor *t : g.dsv41_shape_leaves) bytes = std::max(bytes, ggml_nbytes(t));
+  if (bytes == 0) return true;
+  auto *buf = ggml_backend_buft_alloc_buffer(ggml_backend_get_default_buffer_type(g.cuda), bytes);
+  if (!buf) return false;
+  g.gpu1_buffers.push_back(buf);
+  for (ggml_tensor *t : g.dsv41_shape_leaves)
+    if (ggml_backend_tensor_alloc(buf, t, ggml_backend_buffer_get_base(buf)) != GGML_STATUS_SUCCESS) return false;
+  g.dsv41_shape_leaves.clear();
+  return true;
+}
+
+// Joins contiguous parts along their last non-unit dimension `dim` by copying each into its place in one tensor: the
+// first part padded to the full length, then an in-place SET_ROWS per further part (rows = all of dims below `dim`;
+// SET's byte offset is capped at 1 GiB). A part is free once copied, so the join peaks at one full-size tensor plus a
+// part; a concat tree keeps every part until the last concat and peaks near twice the output. Copies only.
+ggml_tensor *v41_join_parts(FullGraph &g, ggml_context *ctx, const std::vector<ggml_tensor *> &parts, int dim,
+                            ggml_backend_t backend = nullptr) {
+  if (parts.empty()) return nullptr;
+  if (parts.size() == 1) return parts[0];
+  int64_t total = 0, row = 1;
+  for (int d = 0; d < dim; ++d) row *= parts[0]->ne[d];
+  bool ok = g.dsv41_row_index != nullptr;
+  for (ggml_tensor *t : parts) {
+    total += t->ne[dim];
+    ok = ok && ggml_is_contiguous(t) && t->type == GGML_TYPE_F32;
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) ok = ok && (d == dim || t->ne[d] == (d > dim ? 1 : parts[0]->ne[d]));
+  }
+  ok = ok && total <= g.dsv41_row_index->ne[0];
+  if (!ok) {
+    LOG_ERROR("[DSV41-GPU-PREFILL] join: parts are not contiguous F32 row blocks within the graph's rows\n");
+    return nullptr;
+  }
+  int pad[4] = {0, 0, 0, 0};
+  pad[dim] = (int)(total - parts[0]->ne[dim]);
+  ggml_tensor *acc = ggml_pad_ext(ctx, parts[0], 0, pad[0], 0, pad[1], 0, pad[2], 0, pad[3]);
+  if (backend) ggml_backend_sched_set_tensor_backend(g.sched, acc, backend);
+  const auto shape = std::array<int64_t, 4>{acc->ne[0], acc->ne[1], acc->ne[2], acc->ne[3]};
+  acc = ggml_reshape_2d(ctx, acc, row, total);
+  int64_t at = parts[0]->ne[dim];
+  for (size_t i = 1; i < parts.size(); ++i) {
+    const int64_t n = parts[i]->ne[dim];
+    auto *idx = ggml_view_1d(ctx, g.dsv41_row_index, n, (size_t)at * sizeof(int32_t));
+    acc = ggml_set_rows(ctx, acc, ggml_reshape_2d(ctx, parts[i], row, n), idx);
+    if (backend) ggml_backend_sched_set_tensor_backend(g.sched, acc, backend);
+    at += n;
+  }
+  return ggml_reshape_4d(ctx, acc, shape[0], shape[1], shape[2], shape[3]);
+}
+
+// Joins F32 row blocks [cols, n_i] into one [cols, sum n_i] tensor of type `type` (F16 for 0/-inf masks: exact): a
+// FILL, then a SET_ROWS per part. Do not queue the parts first: the graph then computes each part right before its
+// copy, so one part is live at a time.
+ggml_tensor *v41_join_rows_into(FullGraph &g, ggml_context *ctx, const std::vector<ggml_tensor *> &parts, ggml_type type) {
+  if (parts.empty() || !g.dsv41_row_index) return nullptr;
+  const int64_t cols = parts[0]->ne[0];
+  int64_t total = 0;
+  for (ggml_tensor *t : parts) {
+    if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || t->ne[0] != cols || t->ne[2] != 1 || t->ne[3] != 1)
+      return nullptr;
+    total += t->ne[1];
+  }
+  if (total > g.dsv41_row_index->ne[0]) return nullptr;
+  ggml_tensor *acc = ggml_reshape_2d(ctx, ggml_fill(ctx, v41_shape(g, ctx, cols, total, 1, type), 0.0f), cols, total);
+  int64_t at = 0;
+  for (ggml_tensor *t : parts) {
+    acc = ggml_set_rows(ctx, acc, t, ggml_view_1d(ctx, g.dsv41_row_index, t->ne[1], (size_t)at * sizeof(int32_t)));
+    at += t->ne[1];
+  }
+  return acc;
+}
+
 ggml_tensor *build_v41_engram(FullGraph &g, ggml_context *ctx,
                               ggml_tensor *res, int layer,
                               ggml_tensor *embedding) {
@@ -619,35 +798,55 @@ ggml_tensor *build_v41_engram(FullGraph &g, ggml_context *ctx,
   if (!wkv || !gate_weight)
     return nullptr;
 
-  ggml_tensor *kv = v41_matmul(ctx, wkv, embedding);
-  ggml_tensor *key = ggml_cont(ctx, ggml_view_3d(
-      ctx, kv, g.D, g.HC, g.S, (size_t)g.D * sizeof(float), kv->nb[1], 0));
-  ggml_tensor *value = ggml_cont(ctx, ggml_view_3d(
-      ctx, kv, g.D, 1, g.S, (size_t)g.D * sizeof(float), kv->nb[1],
-      (size_t)g.HC * g.D * kv->nb[0]));
-  // This checkpoint pre-fuses the reference q_weight * k_weight product in
-  // engram_gate.weight. Cast that small tensor to F32 before the gate math.
-  ggml_tensor *gate_weight_f32 = ggml_reshape_3d(
-      ctx, ggml_cast(ctx, gate_weight, GGML_TYPE_F32), g.D, g.HC, 1);
-  ggml_tensor *dot = ggml_mul(ctx,
-      ggml_mul(ctx, ggml_rms_norm(ctx, res, c.eps),
-               ggml_rms_norm(ctx, key, c.eps)),
-      gate_weight_f32);
-  const float inv_sqrt_dim = 1.0f / std::sqrt(static_cast<float>(g.D));
-  ggml_tensor *score = ggml_scale(ctx, ggml_sum_rows(ctx, dot), inv_sqrt_dim);
-  ggml_tensor *sign = ggml_scale_bias(
-      ctx, ggml_step(ctx, ggml_neg(ctx, score)), -2.0f, 1.0f);
-  ggml_tensor *signed_sqrt = ggml_mul(
-      ctx, ggml_sqrt(ctx, ggml_clamp(ctx, ggml_abs(ctx, score), 1e-6f, INFINITY)),
-      sign);
-  ggml_tensor *gate = ggml_sigmoid(ctx, signed_sqrt);
-  if (std::getenv("ZEROMOE_DSV41_TRACE_ENGRAM_DETAIL")) {
-    v41_mark_trace(g, "engram-kv", layer, kv);
-    v41_mark_trace(g, "engram-dot", layer, score);
-    v41_mark_trace(g, "engram-gate", layer, gate);
+  // One run of rows: res [D, HC, rows], embedding [cols, rows].
+  auto apply = [&](ggml_tensor *res, ggml_tensor *embedding, int rows) -> ggml_tensor * {
+    ggml_tensor *kv = v41_matmul(ctx, wkv, embedding);
+    ggml_tensor *key = ggml_cont(ctx, ggml_view_3d(
+        ctx, kv, g.D, g.HC, rows, (size_t)g.D * sizeof(float), kv->nb[1], 0));
+    ggml_tensor *value = ggml_cont(ctx, ggml_view_3d(
+        ctx, kv, g.D, 1, rows, (size_t)g.D * sizeof(float), kv->nb[1],
+        (size_t)g.HC * g.D * kv->nb[0]));
+    // This checkpoint pre-fuses the reference q_weight * k_weight product in
+    // engram_gate.weight. Cast that small tensor to F32 before the gate math.
+    ggml_tensor *gate_weight_f32 = ggml_reshape_3d(
+        ctx, ggml_cast(ctx, gate_weight, GGML_TYPE_F32), g.D, g.HC, 1);
+    ggml_tensor *dot = ggml_mul(ctx,
+        ggml_mul(ctx, ggml_rms_norm(ctx, res, c.eps),
+                 ggml_rms_norm(ctx, key, c.eps)),
+        gate_weight_f32);
+    const float inv_sqrt_dim = 1.0f / std::sqrt(static_cast<float>(g.D));
+    ggml_tensor *score = ggml_scale(ctx, ggml_sum_rows(ctx, dot), inv_sqrt_dim);
+    ggml_tensor *sign = ggml_scale_bias(
+        ctx, ggml_step(ctx, ggml_neg(ctx, score)), -2.0f, 1.0f);
+    ggml_tensor *signed_sqrt = ggml_mul(
+        ctx, ggml_sqrt(ctx, ggml_clamp(ctx, ggml_abs(ctx, score), 1e-6f, INFINITY)),
+        sign);
+    ggml_tensor *gate = ggml_sigmoid(ctx, signed_sqrt);
+    if (std::getenv("ZEROMOE_DSV41_TRACE_ENGRAM_DETAIL")) {
+      v41_mark_trace(g, "engram-kv", layer, kv);
+      v41_mark_trace(g, "engram-dot", layer, score);
+      v41_mark_trace(g, "engram-gate", layer, gate);
+    }
+    ggml_tensor *value_streams = ggml_repeat_4d(ctx, value, g.D, g.HC, rows, 1);
+    return ggml_add(ctx, res, ggml_mul(ctx, value_streams, gate));
+  };
+  // A long prefill chunk's Engram runs in the attention's token sub-chunks: its [hidden, streams, rows] temporaries
+  // were the prefill graph's peak (~3.8 GiB at 8,192 tokens).
+  const int sub = g_v41_attn_sub;
+  if (g.decode_mode || sub <= 0 || g.S <= sub || std::getenv("ZEROMOE_DSV41_TRACE_ENGRAM_DETAIL"))
+    return apply(res, embedding, g.S);
+  std::vector<ggml_tensor *> parts;
+  for (int t0 = 0; t0 < g.S; t0 += sub) {
+    const int n = std::min(sub, g.S - t0);
+    ggml_tensor *r = ggml_view_3d(ctx, res, res->ne[0], res->ne[1], n, res->nb[1], res->nb[2], (size_t)t0 * res->nb[2]);
+    ggml_tensor *e = ggml_view_2d(ctx, embedding, embedding->ne[0], n, embedding->nb[1],
+                                  (size_t)t0 * embedding->nb[1]);
+    ggml_tensor *part = apply(r, e, n);
+    if (!part) return nullptr;
+    ggml_build_forward_expand(g.graph, part);
+    parts.push_back(part);
   }
-  ggml_tensor *value_streams = ggml_repeat_4d(ctx, value, g.D, g.HC, g.S, 1);
-  return ggml_add(ctx, res, ggml_mul(ctx, value_streams, gate));
+  return v41_join_parts(g, ctx, parts, 2);
 }
 
 // Chunked prefill: the first `n` compressed keys and indexer keys of KV source `source` that the earlier chunks left in
@@ -711,8 +910,27 @@ bool v41_mirror_prefill_keys(FullGraph &g, ggml_context *ctx, int source,
   return true;
 }
 
+
+// The grouped attention output projection of `rows` context rows ([qh, heads, rows]) into [hidden, rows].
+static ggml_tensor *v41_attn_output(FullGraph &g, ggml_context *ctx, const ArchitectureConfig &c, ggml_tensor *woa,
+                                    ggml_tensor *wob, int qh, ggml_tensor *context, int rows) {
+  const int groups = std::max(1, c.o_group_count);
+  const int rank = c.o_lora_rank;
+  const int group_in = qh * g.H / groups;
+  if (rank <= 0 || group_in * groups != qh * g.H ||
+      woa->ne[0] != group_in || woa->ne[1] != (int64_t)(groups * rank))
+    return nullptr;
+  ggml_tensor *woa3 = ggml_reshape_3d(ctx, woa, group_in, rank, groups);
+  ggml_tensor *grouped_input = ggml_reshape_3d(ctx, context, group_in, groups, rows);
+  grouped_input = ggml_permute(ctx, grouped_input, 0, 2, 1, 3);
+  ggml_tensor *grouped = v41_matmul(ctx, woa3, grouped_input);
+  grouped = ggml_permute(ctx, grouped, 0, 2, 1, 3);
+  grouped = ggml_cont_2d(ctx, grouped, rank * groups, rows);
+  return v41_matmul(ctx, wob, grouped);
+}
+
 ggml_tensor *build_v41_attention(
-    FullGraph &g, ggml_context *ctx, ggml_tensor *cur, int layer,
+    FullGraph &g, ggml_context *ctx, ggml_tensor *cur, int layer, int chunk_pos,
     std::unordered_map<int, ggml_tensor *> &kv_keys,
     std::unordered_map<int, ggml_tensor *> &index_keys,
     std::unordered_map<int, ggml_tensor *> &index_masks) {
@@ -752,8 +970,23 @@ ggml_tensor *build_v41_attention(
   const int n_ctx_orig = has_compression ? c.rope_n_ctx_orig : 0;
   const bool trace_query = dsv41_trace::selected_layer() == layer &&
       std::getenv("ZEROMOE_DSV41_TRACE_PREFILL_WINDOW");
+  // Prefill attention in token sub-chunks (deepseek_prefill_graph_attn_sub): the query, attention and output
+  // projection of a long chunk run `attn_sub` rows at a time, so the [qh, heads, rows] activations stay bounded while
+  // the experts still see the whole chunk. It changes GEMM batch shapes, so the closure's shape-preserving padding
+  // (kept for bitwise closure-on/off identity) is dropped in this mode.
+  const int attn_sub = g_v41_attn_sub;
+  const bool sub_mode = attn_sub > 0 && !g.decode_mode && !dsv41_trace::directory() &&
+                        !std::getenv("ZEROMOE_DSV41_REFERENCE_SHORT_ATTN") &&
+                        !std::getenv("ZEROMOE_DSV41_REFERENCE_PREFILL_COMP_LAYOUT") &&
+                        !std::getenv("ZEROMOE_DSV41_REFERENCE_PREFILL_QA");
+  const bool split_attn = sub_mode && g.S > attn_sub;
+  const int closure_prefix = g.dsv41_closure_prompt_end > 0 && v41_closure_shape_pad() ? g.pos_base - chunk_pos : 0;
+  const bool pad_query = closure_prefix > 0;
   ggml_tensor *q_lora = nullptr;
-  if (g_v41_prompt_skip_head && std::getenv("ZEROMOE_DSV41_REFERENCE_PREFILL_QA")) {
+  if (pad_query) {
+    auto *padded = ggml_pad_ext(ctx, cur, 0, 0, closure_prefix, 0, 0, 0, 0, 0);
+    q_lora = v41_matmul(ctx, wqa, padded);
+  } else if (g_v41_prompt_skip_head && std::getenv("ZEROMOE_DSV41_REFERENCE_PREFILL_QA")) {
     // Keep the unpruned GEMM shape when diagnosing tile-dependent rounding.
     const int prefix = g_v41_prompt_skip_head->S - g.S;
     auto *padded = ggml_pad_ext(ctx, cur, 0, 0, prefix, 0, 0, 0, 0, 0);
@@ -761,18 +994,43 @@ ggml_tensor *build_v41_attention(
   } else {
     q_lora = v41_matmul(ctx, wqa, cur);
   }
-  if (trace_query) v41_mark_trace(g, "q-a", layer, q_lora);
+  if (trace_query) v41_mark_trace(g, "q-a", layer,
+      pad_query ? ggml_cont(ctx, v41_prefill_suffix(ctx, q_lora, g.S)) : q_lora);
   q_lora = ggml_mul(ctx, ggml_rms_norm(ctx, q_lora, c.eps), wqan);
-  v41_mark_trace(g, "q-lora", layer, q_lora);
-  ggml_tensor *q = ggml_reshape_3d(
-      ctx, v41_matmul(ctx, wqb, q_lora), qh, g.H, g.S);
-  if (trace_query) v41_mark_trace(g, "query-unrotated", layer, q);
-  q = v41_rope_tail(ctx, q, g.qk_nope, g.qk_rope, g.positions,
-                    n_ctx_orig, theta, freq_scale, ext_factor, attn_factor);
-  v41_mark_trace(g, "query", layer, q);
+  // The rotated query of rows [t0, t0 + n) (all rows: the whole chunk).
+  auto make_query = [&](int t0, int n) {
+    ggml_tensor *rows = n == g.S ? q_lora
+        : ggml_view_2d(ctx, q_lora, q_lora->ne[0], n, q_lora->nb[1], (size_t)t0 * q_lora->nb[1]);
+    ggml_tensor *pos = n == g.S ? g.positions
+        : ggml_view_1d(ctx, g.positions, n, (size_t)t0 * ggml_element_size(g.positions));
+    ggml_tensor *qq = ggml_reshape_3d(ctx, v41_matmul(ctx, wqb, rows), qh, g.H, n);
+    return v41_rope_tail(ctx, qq, g.qk_nope, g.qk_rope, pos, n_ctx_orig, theta, freq_scale, ext_factor,
+                         attn_factor);
+  };
+  ggml_tensor *q = nullptr;
+  if (!split_attn) {
+    ggml_tensor *q_projected = v41_matmul(ctx, wqb, q_lora);
+    if (pad_query) {
+      q_lora = v41_prefill_suffix(ctx, q_lora, g.S);
+      q_projected = v41_prefill_suffix(ctx, q_projected, g.S);
+    }
+    v41_mark_trace(g, "q-lora", layer, q_lora);
+    q = ggml_reshape_3d(ctx, q_projected, qh, g.H, g.S);
+    if (trace_query) v41_mark_trace(g, "query-unrotated", layer, q);
+    q = v41_rope_tail(ctx, q, g.qk_nope, g.qk_rope, g.positions,
+                      n_ctx_orig, theta, freq_scale, ext_factor, attn_factor);
+    v41_mark_trace(g, "query", layer, q);
+  }
 
-  ggml_tensor *raw = ggml_reshape_3d(
-      ctx, v41_matmul(ctx, wkv, cur), qh, 1, g.S);
+  ggml_tensor *kv_projected = nullptr;
+  if (closure_prefix > 0) {
+    auto *padded = ggml_pad_ext(ctx, cur, 0, 0, closure_prefix, 0, 0, 0, 0, 0);
+    kv_projected = v41_prefill_suffix(ctx, v41_matmul(ctx, wkv, padded), g.S);
+  } else {
+    kv_projected = v41_matmul(ctx, wkv, cur);
+  }
+  if (trace_query) v41_mark_trace(g, "kv-projected", layer, ggml_cont(ctx, kv_projected));
+  ggml_tensor *raw = ggml_reshape_3d(ctx, kv_projected, qh, 1, g.S);
   raw = ggml_mul(ctx, ggml_rms_norm(ctx, raw, c.eps), wkvn);
   raw = v41_rope_tail(ctx, raw, g.qk_nope, g.qk_rope, g.positions,
                       n_ctx_orig, theta, freq_scale, ext_factor,
@@ -784,6 +1042,7 @@ ggml_tensor *build_v41_attention(
   lt.ratio = ratio;
   lt.kv_source = kv_source;
   lt.index_source = index_source;
+  lt.pos_base = g.pos_base;
   lt.raw_kv = raw;
 
   ggml_tensor *compressed = nullptr;
@@ -894,7 +1153,10 @@ ggml_tensor *build_v41_attention(
   const int window = g.sliding_window > 0 ? g.sliding_window : g.S;
   // Chunked prefill: the earlier chunks' raw rows that this chunk's queries still see (the last window - 1 positions,
   // from the host window ring engine.KVc) precede this chunk's own.
-  const int nprev_raw = g.pos_base > 0 ? std::min(window - 1, g.pos_base) : 0;
+  const int64_t closure_floor = g.dsv41_closure_prompt_end > 0 ? g.dsv41_closure_raw_floor : 0;
+  const int nprev_raw = g.pos_base > 0
+      ? static_cast<int>(std::min<int64_t>(window - 1, std::max<int64_t>(0, g.pos_base - closure_floor)))
+      : 0;
   ggml_tensor *sequence = raw;
   if (nprev_raw > 0) {
     float *prev = nullptr;
@@ -910,11 +1172,13 @@ ggml_tensor *build_v41_attention(
     sequence = ggml_concat(ctx, dev, raw, 2);
   }
   const int raw_start = g.pos_base - nprev_raw;
-  const int64_t raw_floor = reference_ratio1 && reference_comp && layer > kv_source ?
-      g.dsv41_reference_raw_floor : 0;
+  const int64_t raw_floor = std::max(closure_floor,
+      reference_ratio1 && reference_comp && layer > kv_source ? g.dsv41_reference_raw_floor : 0);
   const bool reference_raw = ratio == 0 && window <= 256 &&
       std::getenv("ZEROMOE_DSV41_REFERENCE_PREFILL_RAW_SWA");
-  const int raw_prefix = reference_raw || reference_comp ? raw_start : 0;
+  const int raw_prefix = reference_raw || reference_comp ? raw_start :
+      g.dsv41_closure_prompt_end > 0
+          ? dsv41_skip_raw_prefix(raw_start, chunk_pos, window) : 0;
   // Match the reference's absolute SWA columns without retaining masked historical KV.
   if (raw_prefix > 0)
     sequence = ggml_pad_ext(ctx, sequence, 0, 0, 0, 0, raw_prefix, 0, 0, 0);
@@ -941,28 +1205,28 @@ ggml_tensor *build_v41_attention(
   ggml_tensor *real = ggml_reshape_4d(ctx, sequence, qh, 1, padded, 1);
   // Positions are absolute: query qpos is prompt position pos_base + qpos, raw key kpos is position
   // pos_base - nprev_raw + kpos, compressed key i is block i of the prompt.
-  ggml_tensor *mask = v41_shared_input(
+  V41MaskOp mask_params;
+  mask_params.rows = g.S;
+  mask_params.cols = padded;
+  mask_params.pos_base = g.pos_base;
+  mask_params.raw_prefix = raw_prefix;
+  mask_params.raw_start = raw_start;
+  mask_params.raw_end = raw_end;
+  mask_params.nraw = nraw;
+  mask_params.key_count = key_count;
+  mask_params.window = window;
+  mask_params.ratio = ratio;
+  mask_params.raw_floor = raw_floor;
+  // Attention in sub-chunks builds each sub-chunk's mask rows where it uses them (transient, from the same parameters);
+  // a shared full [keys, rows] mask would stay allocated across layers: 600 MB each at 8,192 rows and a later position.
+  ggml_tensor *mask = split_attn ? nullptr : v41_device_mask(
       g, ctx, "mask:" + std::to_string(padded) + ":" + std::to_string(g.S) + ":" + std::to_string(window) + ":" +
                   std::to_string(ratio) + ":" + std::to_string(key_count) + ":" + std::to_string(raw_prefix) +
-                  ":" + std::to_string(raw_floor),
-      GGML_TYPE_F32, {padded, g.S, 1, 1}, "dsv41_graph_attention_mask", [&](void *d) {
-        auto *mask_data = static_cast<float *>(d);
-        for (int qpos = 0; qpos < g.S; ++qpos) {
-          const int aq = g.pos_base + qpos;
-          for (int kpos = 0; kpos < padded; ++kpos) {
-            bool visible = false;
-            if (kpos >= raw_prefix && kpos < raw_end) {
-              const int ak = raw_start + kpos - raw_prefix;
-              visible = ak <= aq && ak >= std::max<int64_t>(raw_floor, aq - window + 1);
-            } else if (kpos >= nraw && kpos < key_count) {
-              visible = (kpos - nraw) < (aq + 1) / std::max(1, ratio);
-            }
-            mask_data[(size_t)qpos * padded + kpos] = visible ? 0.0f : -INFINITY;
-          }
-        }
-      });
-  if (!mask)
+                  ":" + std::to_string(raw_floor) + ":" + std::to_string(raw_end) + ":" + std::to_string(nraw),
+      mask_params, "dsv41_graph_attention_mask");
+  if (!mask && !split_attn)
     return nullptr;
+  ggml_tensor *sparse_compressed_mask = nullptr;  // sub-chunked attention slices it per sub-chunk
   // Above top-k, select compressed blocks on the GPU, sharing the owner's
   // selection with later layers exactly as the native V4.1 source map does.
   if (ncompressed > c.dsv4_indexer_top_k) {
@@ -983,6 +1247,7 @@ ggml_tensor *build_v41_attention(
       auto *iw = ggml_scale(ctx, v41_matmul(ctx, ww, cur),
                            1.0f / std::sqrt(float(idim * ih)));
       auto *k = ik->second;
+      ggml_tensor *k_keys = k;  // [idim, 1, ncompressed], the layout the fused indexer takes
       if (reference_indexer) {
         if (score_rows > ncompressed)
           k = ggml_pad_ext(ctx, k, 0, 0, 0, 0, 0, score_rows - ncompressed, 0, 0);
@@ -990,29 +1255,47 @@ ggml_tensor *build_v41_attention(
       } else {
         k = ggml_permute(ctx, k, 0, 2, 1, 3);
       }
-      auto *causal = v41_shared_input(
-          g, ctx, "causal:" + std::to_string(score_rows) + ":" + std::to_string(g.S) + ":" + std::to_string(ratio),
-          GGML_TYPE_F32, {score_rows, g.S}, "dsv41_indexer_causal", [&](void *d) {
-            auto *causal_data = static_cast<float *>(d);
-            for (int t = 0; t < g.S; ++t)
-              for (int kpos = 0; kpos < score_rows; ++kpos)
-                causal_data[(size_t)t * score_rows + kpos] =
-                    kpos < std::min(ncompressed, (g.pos_base + t + 1) / ratio) ? 0.0f : -INFINITY;
-          });
-      if (!causal) return nullptr;
+      V41MaskOp causal_params;
+      causal_params.causal = true;
+      causal_params.rows = g.S;
+      causal_params.cols = score_rows;
+      causal_params.pos_base = g.pos_base;
+      causal_params.nraw = ncompressed;  // the kernel's block count
+      causal_params.ratio = ratio;
       const int topk = c.dsv4_indexer_top_k;
       // The score tensor is [ncompressed, heads, tokens]: quadratic in the
       // prompt. Build it per chunk of query tokens so long prompts fit; each
       // token's scores, top-k and mask row are computed exactly as before.
+      // The fused indexer takes the keys unpermuted, [idim, 1, ncompressed] f32, on CUDA; the CPU fallback is too
+      // slow for a prompt, so use it only where the CUDA op takes this shape.
+      const bool fused_indexer = !reference_indexer && !g.decode_mode && idim == 128 &&
+          (ih == 64 || ih == 32 || ih == 16 || ih == 4) && k_keys->type == GGML_TYPE_F32 &&
+          k_keys->ne[0] == idim && k_keys->ne[1] == 1 && k_keys->ne[2] == ncompressed && k_keys->ne[3] == 1 &&
+          k_keys->nb[1] % 16 == 0 && k_keys->nb[2] % 16 == 0 && k_keys->nb[3] % 16 == 0 &&
+          iq->nb[1] % 16 == 0 && iq->nb[2] % 16 == 0;
       const int chunk = reference_indexer ? g.S : 256;
+      // f16 keys select the CUDA op's tensor-core kernel, as llama.cpp's f16 compressed cache does; f32 keys ran its
+      // scalar kernel (1.38 s of the 3090's time on a 16K prompt). One cast per layer, shared by every query chunk.
+      ggml_tensor *fused_keys = fused_indexer ? ggml_cast(ctx, k_keys, GGML_TYPE_F16) : nullptr;
+      std::vector<ggml_tensor *> mask_parts;
       for (int t0 = 0; t0 < g.S; t0 += chunk) {
         const int n = std::min(chunk, g.S - t0);
         auto *iqc = ggml_view_3d(ctx, iq, idim, ih, n, iq->nb[1], iq->nb[2], (size_t)t0 * iq->nb[2]);
         auto *iwc = ggml_view_2d(ctx, iw, iw->ne[0], n, iw->nb[1], (size_t)t0 * iw->nb[1]);
-        auto *causal_c = ggml_view_2d(ctx, causal, score_rows, n, causal->nb[1], (size_t)t0 * causal->nb[1]);
+        // The causal rows of this query chunk, generated here: the full [score_rows, S] mask would stay allocated for
+        // every chunk of the owner layer (512 MB at 16,384 keys and 8,192 rows).
+        V41MaskOp chunk_params = causal_params;
+        chunk_params.rows = n;
+        chunk_params.pos_base = g.pos_base + t0;
+        auto *causal_c = v41_device_mask_rows(g, ctx, chunk_params, "dsv41_indexer_causal_rows");
+        if (!causal_c) return nullptr;
         ggml_tensor *score = nullptr;
-        if (reference_indexer) {
-          score = ggml_lightning_indexer(ctx, iqc, k, iwc, ggml_cast(ctx, causal_c, GGML_TYPE_F16));
+        if (reference_indexer || fused_indexer) {
+          // Fused sum_h relu(q_h . k) * w_h + mask (the CPU op's definition). The unfused form below wrote the
+          // [ncompressed, heads, tokens] f32 scores, copied them to a permuted layout and reduced them: 2.5 s of the
+          // 3090's 13.3 s kernel time on a 16K prompt.
+          score = ggml_lightning_indexer(ctx, iqc, reference_indexer ? k : fused_keys, iwc,
+                                         ggml_cast(ctx, causal_c, GGML_TYPE_F16));
         } else {
           score = v41_matmul(ctx, k, ggml_permute(ctx, iqc, 0, 2, 1, 3));
           score = ggml_cont(ctx, ggml_permute(ctx, score, 2, 1, 0, 3));
@@ -1021,29 +1304,53 @@ ggml_tensor *build_v41_attention(
           score = ggml_add(ctx, score, causal_c);
         }
         auto *ids = ggml_cont(ctx, ggml_top_k(ctx, score, topk));
-        auto *all = ggml_fill(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, score_rows, n), -INFINITY);
-        auto *zeros = ggml_fill(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, topk, n), 0.0f);
+        auto *all = ggml_fill(ctx, v41_shape(g, ctx, 1, score_rows, n), -INFINITY);
+        auto *zeros = ggml_fill(ctx, v41_shape(g, ctx, 1, topk, n), 0.0f);
         auto *mc = ggml_reshape_2d(ctx, ggml_set_rows(ctx, all, zeros, ids), score_rows, n);
         mc = ggml_add(ctx, mc, causal_c);
         if (score_rows != ncompressed)
           mc = ggml_cont(ctx, ggml_view_2d(ctx, mc, ncompressed, n, mc->nb[1], 0));
-        compressed_mask = compressed_mask ? ggml_concat(ctx, compressed_mask, mc, 1) : mc;
+        mask_parts.push_back(mc);
       }
+      // Join the chunk masks pairwise: appending each chunk to the running mask copied the whole prefix every time
+      // (32 chunks at 8,192 rows: 16x the mask's bytes on average, 0.22 s of a 16K prompt); a balanced join copies
+      // each row log2(chunks) times. The row order, and so the mask, is unchanged.
+      // Prefill: one F16 mask (0/-inf, exact) filled chunk by chunk. Later layers share it, so it stays live across
+      // layers: [S, S] for a ratio-1 source, 1 GiB at 16K rows as F32.
+      if (!g.decode_mode && g.dsv41_row_index && mask_parts.size() > 1) {
+        compressed_mask = v41_join_rows_into(g, ctx, mask_parts, GGML_TYPE_F16);
+        if (!compressed_mask) return nullptr;
+        mask_parts.clear();
+      }
+      while (mask_parts.size() > 1) {
+        std::vector<ggml_tensor *> joined;
+        for (size_t i = 0; i < mask_parts.size(); i += 2)
+          joined.push_back(i + 1 < mask_parts.size() ? ggml_concat(ctx, mask_parts[i], mask_parts[i + 1], 1)
+                                                     : mask_parts[i]);
+        mask_parts.swap(joined);
+      }
+      if (!mask_parts.empty()) compressed_mask = mask_parts[0];
       index_masks[layer] = compressed_mask;
     } else {
       auto it = index_masks.find(index_source);
       if (it == index_masks.end()) return nullptr;
       compressed_mask = it->second;
+      if (compressed_mask->ne[1] < g.S) return nullptr;
+      if (compressed_mask->ne[1] > g.S)
+        compressed_mask = v41_prefill_suffix(ctx, compressed_mask, g.S);
     }
-    auto *raw_mask = ggml_cont(ctx, ggml_view_2d(ctx, mask, nraw, g.S,
-                                                mask->nb[1], 0));
-    auto *combined = ggml_concat(ctx, raw_mask, compressed_mask, 0);
-    if (padded > key_count) {
-      auto *padding = ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32,
-                                                       padded - key_count, g.S), -INFINITY);
-      combined = ggml_concat(ctx, combined, padding, 0);
+    sparse_compressed_mask = compressed_mask;
+    if (!split_attn) {
+      auto *raw_mask = ggml_cont(ctx, ggml_view_2d(ctx, mask, nraw, g.S,
+                                                  mask->nb[1], 0));
+      auto *combined = ggml_concat(ctx, raw_mask, compressed_mask->type == GGML_TYPE_F32
+                                                      ? compressed_mask : ggml_cast(ctx, compressed_mask, GGML_TYPE_F32), 0);
+      if (padded > key_count) {
+        auto *padding = ggml_fill(ctx, v41_shape(g, ctx, padded - key_count, g.S), -INFINITY);
+        combined = ggml_concat(ctx, combined, padding, 0);
+      }
+      mask = combined;
     }
-    mask = combined;
   }
   ggml_tensor *context = nullptr;
   if (std::getenv("ZEROMOE_DSV41_REFERENCE_SHORT_ATTN") &&
@@ -1085,9 +1392,7 @@ ggml_tensor *build_v41_attention(
     ggml_prec_set_acc(attn, GGML_PREC_F32);
     context = ggml_reshape_3d(ctx, ggml_cont(ctx, attn), qh, g.H, g.S);
   } else {
-    auto *q_attn = ggml_permute(ctx, ggml_reshape_4d(ctx, q, qh, g.H, g.S, 1), 0, 2, 1, 3);
     auto *k_attn = ggml_permute(ctx, real, 0, 2, 1, 3);
-    auto *mask_f16 = ggml_cast(ctx, mask, GGML_TYPE_F16);
     auto *v_attn = k_attn;
     if (k_attn->type == GGML_TYPE_F32) k_attn = ggml_cast(ctx, k_attn, GGML_TYPE_F16);
     if (v_attn->type == GGML_TYPE_F32) v_attn = ggml_cast(ctx, v_attn, GGML_TYPE_F16);
@@ -1098,34 +1403,80 @@ ggml_tensor *build_v41_attention(
       if (trace_window || std::getenv("ZEROMOE_DSV41_TRACE_PREFILL_MASK"))
         v41_mark_trace(g, "attn-prefill-mask", layer, mask);
     }
-    auto *attn = ggml_flash_attn_ext(ctx, q_attn, k_attn, v_attn, mask_f16,
-                                    1.0f / std::sqrt(float(qh)), 0.0f, 0.0f);
-    ggml_flash_attn_ext_add_sinks(attn, sinks);
-    if (reference_ratio1 && reference_comp && ncompressed > c.dsv4_indexer_top_k)
-      ggml_flash_attn_ext_set_n_kv_max(attn, std::min(nraw, window) + c.dsv4_indexer_top_k);
-    context = ggml_cont(ctx, attn);
+    // As llama.cpp's default sparse path: with top-k selection each query sees at most the window plus top-k keys, so
+    // CUDA FA gathers only those columns instead of scanning every compressed row (same keys and mask, different
+    // key order). A raw-only layer sees at most the window.
+    auto attend = [&](ggml_tensor *query, ggml_tensor *mask_rows) {
+      auto *q_attn = ggml_permute(ctx, ggml_reshape_4d(ctx, query, qh, g.H, query->ne[2], 1), 0, 2, 1, 3);
+      auto *attn = ggml_flash_attn_ext(ctx, q_attn, k_attn, v_attn, ggml_cast(ctx, mask_rows, GGML_TYPE_F16),
+                                      1.0f / std::sqrt(float(qh)), 0.0f, 0.0f);
+      ggml_flash_attn_ext_add_sinks(attn, sinks);
+      if (ncompressed > c.dsv4_indexer_top_k)
+        ggml_flash_attn_ext_set_n_kv_max(attn, std::min(nraw, window) + c.dsv4_indexer_top_k);
+      else if (sub_mode && ncompressed == 0)
+        ggml_flash_attn_ext_set_n_kv_max(attn, std::min(nraw, window));
+      return ggml_cont(ctx, attn);
+    };
+    if (split_attn) {
+      // Each sub-chunk's attention, inverse RoPE and output projection, queued in order so the allocator reuses one
+      // sub-chunk's activations for the next.
+      std::vector<ggml_tensor *> parts;
+      for (int t0 = 0; t0 < g.S; t0 += attn_sub) {
+        const int n = std::min(attn_sub, g.S - t0);
+        auto rows_mask = [&](int width, int keys) {  // device mask rows [width, n] for query rows t0..t0+n
+          V41MaskOp rp = mask_params;
+          rp.rows = n;
+          rp.cols = width;
+          rp.pos_base = g.pos_base + t0;
+          rp.key_count = keys;
+          return v41_device_mask_rows(g, ctx, rp, "dsv41_graph_attention_mask_rows");
+        };
+        ggml_tensor *mask_rows = nullptr;
+        if (sparse_compressed_mask) {
+          auto *raw_rows = rows_mask(nraw, nraw);
+          if (!raw_rows) return nullptr;
+          auto *selected = ggml_view_2d(ctx, sparse_compressed_mask, sparse_compressed_mask->ne[0], n,
+                                        sparse_compressed_mask->nb[1], (size_t)t0 * sparse_compressed_mask->nb[1]);
+          if (selected->type != GGML_TYPE_F32) selected = ggml_cast(ctx, selected, GGML_TYPE_F32);
+          mask_rows = ggml_concat(ctx, raw_rows, selected, 0);
+          if (padded > key_count) {
+            auto *padding = ggml_fill(ctx, v41_shape(g, ctx, padded - key_count, n), -INFINITY);
+            mask_rows = ggml_concat(ctx, mask_rows, padding, 0);
+          }
+        } else {
+          mask_rows = rows_mask(padded, key_count);
+        }
+        if (!mask_rows) return nullptr;
+        ggml_tensor *pos = ggml_view_1d(ctx, g.positions, n, (size_t)t0 * ggml_element_size(g.positions));
+        ggml_tensor *part = v41_rope_tail(ctx, attend(make_query(t0, n), mask_rows), g.qk_nope, g.qk_rope, pos,
+                                          n_ctx_orig, theta, freq_scale, ext_factor, attn_factor, true);
+        part = v41_attn_output(g, ctx, c, woa, wob, qh, part, n);
+        if (!part) return nullptr;
+        ggml_build_forward_expand(g.graph, part);
+        parts.push_back(part);
+      }
+      ggml_tensor *joined = v41_join_parts(g, ctx, parts, 1);
+      if (!joined) return nullptr;
+      lt.raw_kv = raw;
+      g.dsv41_layers.push_back(std::move(lt));
+      return joined;
+    }
+    context = attend(q, mask);
   }
+  if (trace_query) v41_mark_trace(g, "attn-context-pre-rope", layer, context);
   context = v41_rope_tail(ctx, context, g.qk_nope, g.qk_rope, g.positions,
                           n_ctx_orig, theta, freq_scale, ext_factor,
                           attn_factor, true);
   v41_mark_trace(g, "attn-ctx", layer, context);
 
-  const int groups = std::max(1, c.o_group_count);
-  const int rank = c.o_lora_rank;
-  const int group_in = qh * g.H / groups;
-  if (rank <= 0 || group_in * groups != qh * g.H ||
-      woa->ne[0] != group_in || woa->ne[1] != (int64_t)(groups * rank))
-    return nullptr;
-  ggml_tensor *woa3 = ggml_reshape_3d(ctx, woa, group_in, rank, groups);
-  ggml_tensor *grouped_input =
-      ggml_reshape_3d(ctx, context, group_in, groups, g.S);
-  grouped_input = ggml_permute(ctx, grouped_input, 0, 2, 1, 3);
-  ggml_tensor *grouped = v41_matmul(ctx, woa3, grouped_input);
-  grouped = ggml_permute(ctx, grouped, 0, 2, 1, 3);
-  grouped = ggml_cont_2d(ctx, grouped, rank * groups, g.S);
+  const bool pad_output = closure_prefix > 0;
+  if (pad_output)
+    context = ggml_pad_ext(ctx, context, 0, 0, 0, 0, closure_prefix, 0, 0, 0);
+  auto *output = v41_attn_output(g, ctx, c, woa, wob, qh, context, g.S + (pad_output ? closure_prefix : 0));
+  if (!output) return nullptr;
   lt.raw_kv = raw;
   g.dsv41_layers.push_back(std::move(lt));
-  return v41_matmul(ctx, wob, grouped);
+  return pad_output ? v41_prefill_suffix(ctx, output, g.S) : output;
 }
 
 // Bind the native cache pools directly to routed GGML matmuls. Only route
@@ -1181,9 +1532,53 @@ struct V41CacheHold {
   int layer, expert;
   const uint8_t *ptr;
 };
+// Mapped pinned buffers of one size are reused across prefill graphs: each 8K chunk's graph allocated ~40 of them
+// (cudaHostAlloc 2.7 ms each) and freed them with the previous graph. Exact-size reuse; small buffers only.
+struct V41PinnedPool {
+  std::mutex mu;
+  std::multimap<size_t, void *> free_list;
+  size_t free_bytes = 0;
+  static constexpr size_t kMaxFreeBytes = (size_t)256 << 20;
+  // Payload sizes differ by a few KB between layers and chunks: allocate in 512 KiB steps so they share buffers.
+  static size_t rounded(size_t bytes) { return (bytes + ((size_t)512 << 10) - 1) & ~(((size_t)512 << 10) - 1); }
+  void *get(size_t bytes) {
+    bytes = rounded(bytes);
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      if (auto it = free_list.find(bytes); it != free_list.end()) {
+        void *p = it->second;
+        free_list.erase(it);
+        free_bytes -= bytes;
+        return p;
+      }
+    }
+    void *p = nullptr;
+    return cudaHostAlloc(&p, bytes, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess ? p : nullptr;
+  }
+  void put(void *p, size_t bytes) {
+    if (!p) return;
+    bytes = rounded(bytes);
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      if (free_bytes + bytes <= kMaxFreeBytes) {
+        free_list.emplace(bytes, p);
+        free_bytes += bytes;
+        return;
+      }
+    }
+    cudaFreeHost(p);
+  }
+};
+V41PinnedPool &v41_pinned_pool() {
+  static V41PinnedPool pool;
+  return pool;
+}
+
 struct V41CacheMoeSite {
   FullGraph *g = nullptr;
   int layer = -1;
+  int S = 0;
+  int pos_base = 0;
   // The previous layer's site of the same graph (null for the graph's first
   // layer). Several decode graphs (S=1, layer ranges, multi-token verify)
   // share one site list, so it cannot be indexed by layer.
@@ -1201,6 +1596,9 @@ struct V41CacheMoeSite {
   // no copy of the normed input.
   bool gpu_routes = false;
   bool reference_skip_inactive = false;
+  // Batched prefill: the layer's expert types take the patched MMQ MUL_MAT_ID path, which skips negative ids
+  // (patches/ggml/0006), so a first-pass branch computes only the routes it owns instead of every top-k route.
+  bool prefill_skip_masked = false;
   // Decode: the GPU router's ids (as floats) and weights arrive packed in one [2 * topk, S] tensor (src[0]), one
   // device-to-host copy per layer instead of two; an optional CPU-lane input is then src[1].
   bool routes_packed = false;
@@ -1212,7 +1610,11 @@ struct V41CacheMoeSite {
   struct Xfer {
     zeromoe::graph::CudaDeviceOpContext send, recv;
     cudaEvent_t ev = nullptr;
+    // Prefill: the copy goes in row slices, one event each, so the graph GPU reads slice i while the other GPU still
+    // writes slice i + 1 (empty: one copy, `ev`).
+    std::vector<cudaEvent_t> slice_ev;
     float *host = nullptr;
+    std::shared_ptr<float> shared_host;  // set: the graph's shared prefill buffer, not freed per site
     size_t bytes = 0;
   };
   std::vector<std::unique_ptr<Xfer>> xfers;
@@ -1240,6 +1642,14 @@ struct V41CacheMoeSite {
     cudaStream_t copy_src = nullptr, copy_dst = nullptr;
     int src_dev = 0, dst_dev = 1;
     size_t bytes = 0;
+    // Staged copy: the GPUs have no peer access, and the driver's host-staged peer copy moved 168 MB in ~38 ms
+    // (8,192 rows). Row slices go device -> pinned host on one stream and host -> device on another, overlapping.
+    float *host = nullptr;                 // the graph's shared pinned [D, S] buffer (see v41_x3_peer_copy)
+    std::shared_ptr<float> host_owner;
+    std::vector<cudaEvent_t> slice_ev;     // on src_dev: slice i is in host memory
+    // The marker only records `ev`; the layer's route node queues the staged copy after the scheduler has read the
+    // route node's inputs, whose small device-to-host copies would otherwise wait behind the slices on the copy engine.
+    bool pending = false;
   };
   std::unique_ptr<X3PeerCopy> x3_copy;
   // Deferred prefetch batch: queued by a device marker after this layer's
@@ -1295,6 +1705,24 @@ struct V41CacheMoeSite {
   // deepseek_prefill_helper_slots: staging on the second GPU (not cache slots). Each round also loads this many deferred
   // experts there and computes them; their routes are the second half of the round node's output.
   V41CachePool helper;
+  // deepseek_prefill_graph_staging_slots: a pre-staged round. The route node copies the first overflow experts into
+  // staging on the graph GPU (gstage) and the helper right after the layer's demand uploads, so the copies overlap the
+  // first expert pass; a device-op marker makes each branch wait for its copies. The routes are payload columns
+  // [graph ids, weights, helper ids, weights] from prestage_col (0: none). The DDR blocks stay pinned until the next
+  // layer's route node (prestage_pins).
+  V41CachePool gstage;
+  int prestage_col = 0;
+  bool prestage = false;
+  cudaEvent_t gstage_ev = nullptr, hstage_ev = nullptr;
+  std::vector<int> gstage_slot, hstage_slot;  // per expert, -1: not pre-staged
+  std::vector<MoEExpertBlock *> prestage_pins;
+  RAMSafetyManager *prestage_ram = nullptr;
+  struct WaitOp { zeromoe::graph::CudaDeviceOpContext op; cudaEvent_t ev = nullptr; };
+  std::unique_ptr<WaitOp> gstage_wait, hstage_wait;
+  void release_prestage() {
+    for (auto *b : prestage_pins) if (b && prestage_ram) prestage_ram->ram_unpin(*b);
+    prestage_pins.clear();
+  }
   std::vector<int> deferred;
   std::vector<MoEExpertBlock *> deferred_pins;
   size_t deferred_next = 0;
@@ -1315,15 +1743,20 @@ struct V41CacheMoeSite {
   ~V41CacheMoeSite() {
     drop_deferred();
     release();
+    release_prestage();
+    if (gstage_ev) cudaEventDestroy(gstage_ev);
+    if (hstage_ev) cudaEventDestroy(hstage_ev);
     for (auto &x : xfers) {
       if (x->ev) cudaEventDestroy(x->ev);
-      if (x->host) cudaFreeHost(x->host);
+      for (cudaEvent_t ev : x->slice_ev) if (ev) cudaEventDestroy(ev);
+      if (x->host && !x->shared_host) cudaFreeHost(x->host);
     }
     if (x3_copy && x3_copy->ev) cudaEventDestroy(x3_copy->ev);
     if (x3_copy && x3_copy->done) cudaEventDestroy(x3_copy->done);
+    if (x3_copy) for (cudaEvent_t ev : x3_copy->slice_ev) if (ev) cudaEventDestroy(ev);
     if (prefetch_gate && prefetch_gate->ev) cudaEventDestroy(prefetch_gate->ev);
     for (cudaEvent_t ev : demand_done) if (ev) cudaEventDestroy(ev);
-    if (payload_host) cudaFreeHost(payload_host);
+    v41_pinned_pool().put(payload_host, payload_floats * sizeof(float));
     if (cpu_job.valid()) cpu_job.wait();  // the lane may still be finishing after it raised the merge flag
     if (lane_out_host) cudaFreeHost(lane_out_host);
     if (lane_flag_host) cudaFreeHost(lane_flag_host);
@@ -1355,6 +1788,8 @@ std::vector<std::unique_ptr<V41CacheMoeSite>> &v41_sites_for(const FullGraph &g)
   return g.decode_mode ? g_v41_decode_cache_sites : g_v41_cache_sites;
 }
 
+bool v41_x3_issue(V41CacheMoeSite::X3PeerCopy &x, bool capturing);
+
 void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
                             int ith, int, void *ud) {
   if (ith) return;
@@ -1376,6 +1811,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
     v41_lane_signal(site.lane_flag_host, 0);  // stale after a failed pass; the GPU has consumed the last one
   }
   site.drop_deferred();
+  site.release_prestage();
   RAMSafetyManager *ram = nullptr;
   LockFreePrefetcher *prefetch = nullptr;
   LayerScratch *scratch = nullptr;
@@ -1386,7 +1822,16 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
     throw std::runtime_error("DeepSeek cache graph needs bound VRAM slot pools");
   // This node consumes the next layer's GPU HC output, which depends on
   // every preceding expert kernel. The prior layer's holds can now retire.
-  if (site.prev) site.prev->release();
+  if (site.prev) {
+    site.prev->release();
+    site.prev->release_prestage();  // its staged copies were consumed by kernels this node's inputs depend on
+  }
+  if (site.x3_copy && site.x3_copy->pending) {
+    site.x3_copy->pending = false;
+    if (!v41_x3_issue(*site.x3_copy, false))
+      throw std::runtime_error("DeepSeek prefill FFN input copy to the helper GPU failed, layer " +
+                               std::to_string(site.layer));
+  }
   auto *topo = ram->vram_cache;
   topo->prefill_current_layer = site.layer;
   // Prefill H2D uploads should drive both PCIe links. Weight the choice by
@@ -1396,7 +1841,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   std::vector<double> prefill_upload_weight(site.pools.size(), 1.0);
   std::vector<uint64_t> prefill_upload_count(site.pools.size(), 0);
   auto prefill_pool_device = [&](size_t b) { return site.pools[b].device; };
-  if (!g.decode_mode && g.S > 1) {
+  if (!g.decode_mode && site.S > 1) {
     const bool two_pools = site.pools.size() == 2;
     for (size_t b = 0; b < site.pools.size(); ++b) {
       const int device = prefill_pool_device(b);
@@ -1437,7 +1882,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   // LayerScratch was sized for this batch before graph execution. Reuse its
   // routed-output scratch for the router's zeroing step; the graph computes
   // the actual MoE output separately on the GPUs.
-  if (scratch->moe_out.size() < (size_t)g.D * g.S)
+  if (scratch->moe_out.size() < (size_t)g.D * site.S)
     throw std::runtime_error("DeepSeek cache graph MoE scratch is too small");
   if (site.gpu_routes) {
     // Same bookkeeping as MoeRouterService::route's record_pick for S == 1.
@@ -1447,7 +1892,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
     std::fill(scratch->expert_freq.begin(), scratch->expert_freq.end(), 0);
     std::fill(scratch->first_needed_by_token.begin(),
               scratch->first_needed_by_token.end(), INT_MAX);
-    for (int t = 0; t < g.S; ++t)
+    for (int t = 0; t < site.S; ++t)
       for (int k = 0; k < c.topk; ++k) {
         const size_t i = (size_t)t * c.topk + k;
         const size_t pk = (size_t)t * 2 * c.topk + k;
@@ -1460,34 +1905,34 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
         if (scratch->first_needed_by_token[(size_t)id] == INT_MAX)
           scratch->first_needed_by_token[(size_t)id] = t;
         e.bump_route_freq(site.layer, id);
-        if (!g.decode_mode && g.S > 1) e.bump_route_freq_prefill(site.layer, id);
+        if (!g.decode_mode && site.S > 1) e.bump_route_freq_prefill(site.layer, id);
       }
   } else {
     MoePipelineContext context{e, *ram, *prefetch, site.layer,
-        static_cast<const float *>(src->data), g.S, scratch->moe_out.data(), *scratch,
+        static_cast<const float *>(src->data), site.S, scratch->moe_out.data(), *scratch,
         site.tokens, e.model_file.architecture_config, g.D, c.topk, c.n_experts,
         c.moe_inter, 0.0f, 0.0f};
-    context.pos_base = site.decode_pos ? *site.decode_pos : 0;
+    context.pos_base = site.decode_pos ? *site.decode_pos : site.pos_base;
     if (MoeRouterService::route(context))
       throw std::runtime_error("Unexpected integrated router in DeepSeek cache graph");
   }
-  const int trace_pos = site.decode_pos ? *site.decode_pos : g.pos_base;
+  const int trace_pos = site.decode_pos ? *site.decode_pos : site.pos_base;
   if (dsv41_trace::enabled(site.layer, trace_pos)) {
-    const size_t count = (size_t)g.S * c.topk;
+    const size_t count = (size_t)site.S * c.topk;
     std::vector<float> ids(count);
     for (size_t i = 0; i < count; ++i)
       ids[i] = float(scratch->tok_topk_ids[i]);
-    const size_t last = (size_t)(g.S - 1) * c.topk;
+    const size_t last = (size_t)(site.S - 1) * c.topk;
     dsv41_trace::save("route-ids", site.layer, trace_pos, ids.data() + last, c.topk);
     dsv41_trace::save("route-weights", site.layer, trace_pos,
                       scratch->tok_topk_weights.data() + last, c.topk);
-    if (g.S > 1 && !std::getenv("ZEROMOE_DSV41_TRACE_ROUTING_LAST")) {
+    if (site.S > 1 && !std::getenv("ZEROMOE_DSV41_TRACE_ROUTING_LAST")) {
       dsv41_trace::save("route-ids-seq", site.layer, trace_pos, ids.data(), count);
       dsv41_trace::save("route-weights-seq", site.layer, trace_pos,
                         scratch->tok_topk_weights.data(), count);
-    } else if (!g.decode_mode && g.S > 1 && dsv41_trace::selected_layer() == site.layer &&
+    } else if (!g.decode_mode && site.S > 1 && dsv41_trace::selected_layer() == site.layer &&
                std::getenv("ZEROMOE_DSV41_TRACE_PREFILL_WINDOW")) {
-      const size_t window = (size_t)std::min(g.S, g.sliding_window > 0 ? g.sliding_window : 128) * c.topk;
+      const size_t window = (size_t)std::min(site.S, g.sliding_window > 0 ? g.sliding_window : 128) * c.topk;
       dsv41_trace::save("route-ids-window", site.layer, trace_pos, ids.data() + count - window, window);
       dsv41_trace::save("route-weights-window", site.layer, trace_pos,
                         scratch->tok_topk_weights.data() + count - window, window);
@@ -1554,26 +1999,26 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       // reuse it for the asynchronous DDR contribution instead of retaining
       // another D x prompt buffer for every layer site.
       site.cpu_output_data = scratch->moe_out.data();
-      site.cpu_output_elements = (size_t)g.D * g.S;
+      site.cpu_output_elements = (size_t)g.D * site.S;
       std::fill(site.cpu_output_data,
-                site.cpu_output_data + (size_t)g.D * g.S, 0.0f);
+                site.cpu_output_data + (size_t)g.D * site.S, 0.0f);
     } else {
       if (site.lane_out_host) {
-        if (site.lane_out_elements != (size_t)g.D * g.S)
+        if (site.lane_out_elements != (size_t)g.D * site.S)
           throw std::runtime_error("DeepSeek decode GPU merge buffer has the wrong size");
-      } else if (site.cpu_output.size() != (size_t)g.D * g.S) {
-        site.cpu_output.resize((size_t)g.D * g.S);
+      } else if (site.cpu_output.size() != (size_t)g.D * site.S) {
+        site.cpu_output.resize((size_t)g.D * site.S);
       }
       float *lane_out = site.lane_out_host ? site.lane_out_host : site.cpu_output.data();
-      std::fill(lane_out, lane_out + (size_t)g.D * g.S, 0.0f);
+      std::fill(lane_out, lane_out + (size_t)g.D * site.S, 0.0f);
       const float *normed = site.gpu_routes
           ? static_cast<const float *>(dst->src[site.routes_packed ? 1 : 2]
                                            ? dst->src[site.routes_packed ? 1 : 2]->data : nullptr)
           : scratch->normed.data();
       if (!normed) throw std::runtime_error("DeepSeek CPU decode lane has no normed input");
-      site.cpu_input.assign(normed, normed + (size_t)g.D * g.S);
+      site.cpu_input.assign(normed, normed + (size_t)g.D * site.S);
       site.cpu_output_data = lane_out;
-      site.cpu_output_elements = (size_t)g.D * g.S;
+      site.cpu_output_elements = (size_t)g.D * site.S;
     }
   }
   int misses = 0;
@@ -1710,7 +2155,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   // only the DDR-resident misses and starts their uploads without waiting for the SSD.
   std::vector<uint8_t> lane_read((size_t)c.n_experts, 0);
   std::vector<int> lane_read_ids;
-  if (g.decode_mode && g.S == 1 && site.cpu_cold_graph &&
+  if (g.decode_mode && site.S == 1 && site.cpu_cold_graph &&
       static_cast<zeromoe::deepseek_graph::DecodeMissStrategy>(
           e.dsv41_decode_moe_miss_strategy.load(std::memory_order_relaxed)) ==
           zeromoe::deepseek_graph::DecodeMissStrategy::Split) {
@@ -1771,7 +2216,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
         const int layer = site.layer;
         const int dim = g.D;
         const int inter = c.moe_inter;
-        const int token_count = g.S;
+        const int token_count = site.S;
         const int topk = c.topk;
         const int *route_ids = scratch->tok_topk_ids.data();
         const float *route_weights = scratch->tok_topk_weights.data();
@@ -2086,7 +2531,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       if (cpu_miss) {
         const int reuse = note_cpu_miss_reuse(expert);
         const bool lane = lane_read[(size_t)expert] != 0;
-        if (!lane && g.decode_mode && g.S == 1 && site.cpu_cold_graph &&
+        if (!lane && g.decode_mode && site.S == 1 && site.cpu_cold_graph &&
             e.dsv41_decode_cpu_admission &&
             reuse >= e.dsv41_decode_cpu_admission_min_misses) {
           auto &st = g_v41_decode_lane_stats;
@@ -2246,7 +2691,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
           ++misses;
           const int reuse = note_cpu_miss_reuse(expert);
           const bool lane = lane_read[(size_t)expert] != 0;
-          if (!lane && g.decode_mode && g.S == 1 && site.cpu_cold_graph &&
+          if (!lane && g.decode_mode && site.S == 1 && site.cpu_cold_graph &&
               e.dsv41_decode_cpu_admission &&
               reuse >= e.dsv41_decode_cpu_admission_min_misses) {
             auto &st = g_v41_decode_lane_stats;
@@ -2289,7 +2734,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
         // (this host's x8 5060 Ti) makes every second upload slower. A full preferred pool still falls back to any GPU below.
         const int round_robin = site.pools[(size_t)(gpu_misses++ % site.pools.size())].device;
         int preferred = g.decode_mode && e.dsv41_miss_upload_device >= 0 ? e.dsv41_miss_upload_device : round_robin;
-        if (!g.decode_mode && g.S > 1 && !site.pools.empty()) {
+        if (!g.decode_mode && site.S > 1 && !site.pools.empty()) {
           const int b = pick_prefill_pool();
           if (b >= 0) {
             preferred = site.pools[(size_t)b].device;
@@ -2337,7 +2782,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
           }
           if (loc && upload_was_already_ready) ram_pins.release((size_t)expert);
           if (loc) {
-            if (!g.decode_mode && g.S > 1) note_prefill_upload_device(loc->gpu_id);
+            if (!g.decode_mode && site.S > 1) note_prefill_upload_device(loc->gpu_id);
             if (admission_attempt) {
               ++g_v41_decode_lane_stats.cpu_admit_success;
               ++g_v41_decode_lane_stats.cpu_admit_copies;
@@ -2349,7 +2794,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
           // A size-class prefill can defer a miss to a graph round instead of
           // trying the synchronous fallback (which would log a no-victim error
           // for the expected full-pool case).
-          if (!loc && !g.decode_mode && g.S > 1 && site.rounds > 0 &&
+          if (!loc && !g.decode_mode && site.S > 1 && (site.rounds > 0 || site.prestage) &&
               topo->expert_size_class_layout) {
             site.cpu_experts.push_back(expert);
             cpu_routed[(size_t)expert] = 1;
@@ -2408,7 +2853,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       // Keep the pinned DDR source and compute this expert in a later GPU
       // round instead of retrying uploads until the host memory cap kills the
       // process. The final validation below still handles decode failures.
-      if (!loc && !g.decode_mode && g.S > 1 && site.rounds > 0) {
+      if (!loc && !g.decode_mode && site.S > 1 && (site.rounds > 0 || site.prestage)) {
         site.cpu_experts.push_back(expert);
         cpu_routed[(size_t)expert] = 1;  // excluded from initial-round VRAM validation
         cpu_spill_pins.blocks[(size_t)expert] = ram_pins.take((size_t)expert);
@@ -2524,9 +2969,9 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   // (negative-id skip, patches/ggml/0002) for every type whose MMVQ batch
   // limit covers S, else MMQ (skip from patches/ggml/0006). A masked route
   // then needs no same-layer dummy, which the shared dynamic pool lacks.
-  const bool skip_masked_routes = site.reference_skip_inactive || v41_native_f32() ||
-      (g.S == 1 && mmid_negative_skip_available()) ||
-      (g.decode_mode && g.S <= kV41MaxVerifyTokens && mmid_negative_skip_available() &&
+  const bool skip_masked_routes = site.reference_skip_inactive || v41_native_f32() || site.prefill_skip_masked ||
+      (site.S == 1 && mmid_negative_skip_available()) ||
+      (g.decode_mode && site.S <= kV41MaxVerifyTokens && mmid_negative_skip_available() &&
        mmid_negative_skip_batched_available());
   std::vector<std::vector<int>> dummy(site.pools.size());
   if (!skip_masked_routes) {
@@ -2709,7 +3154,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       // resident on every GPU. With the H2D-only prefill there is no CPU spill
       // table to borrow a dummy from, so stage one routed DDR expert into the
       // local dynamic reserve and hold the resulting VRAM slot for this layer.
-      if (dummy[b].empty() && !g.decode_mode && g.S > 1) {
+      if (dummy[b].empty() && !g.decode_mode && site.S > 1) {
         for (int expert = 0; expert < c.n_experts && dummy[b].empty(); ++expert) {
           if (!scratch->expert_freq[(size_t)expert]) continue;
           auto *block = ram->get_expert(e, site.layer, expert);
@@ -2755,7 +3200,52 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
 
   // Prefill rounds take the spill first; what exceeds their capacity stays on the CPU lane. Deferred experts keep
   // owner < 0, so this round's payload masks their routes like any other spilled expert.
-  if (!g.decode_mode && g.S > 1 && site.rounds > 0 && !site.cpu_experts.empty()) {
+  if (site.prestage) {
+    site.gstage_slot.assign((size_t)c.n_experts, -1);
+    site.hstage_slot.assign((size_t)c.n_experts, -1);
+  }
+  if (site.prestage && !site.cpu_experts.empty()) {
+    // The same split as an extra round: the helper takes up to half, at least what exceeds the graph staging, from the
+    // end of the batch (the least routed experts).
+    const size_t hslots = site.helper.base ? (size_t)site.helper.slots : 0;
+    const size_t take = std::min(site.cpu_experts.size(), (size_t)site.gstage.slots + hslots);
+    const size_t over_graph = take > (size_t)site.gstage.slots ? take - (size_t)site.gstage.slots : 0;
+    const size_t on_helper = std::min(hslots, std::max(over_graph, take / 2));
+    const size_t on_graph = take - on_helper;
+    site.prestage_ram = ram;
+    auto stage = [&](const V41CachePool &pool, size_t first, size_t count, std::vector<int> &slot_of,
+                     cudaEvent_t ev) {
+      if (!count) return;
+      cudaStream_t stream = topo->devices[(size_t)pool.device].copy_stream;
+      int previous = 0;
+      cudaGetDevice(&previous);
+      cudaSetDevice(pool.device);
+      bool ok = stream != nullptr;
+      for (size_t i = 0; ok && i < count; ++i) {
+        const int expert = site.cpu_experts[first + i];
+        auto *block = cpu_spill_pins.take((size_t)expert);
+        const size_t bytes = block && block->slab_buffer
+            ? block->gate_proj.meta.size_bytes + block->up_proj.meta.size_bytes + block->down_proj.meta.size_bytes : 0;
+        if (block) site.prestage_pins.push_back(block);
+        ok = bytes && bytes <= pool.stride &&
+             cudaMemcpyAsync(pool.base + i * pool.stride, block->slab_buffer, bytes, cudaMemcpyHostToDevice,
+                             stream) == cudaSuccess;
+        slot_of[(size_t)expert] = (int)i;
+      }
+      ok = ok && cudaEventRecord(ev, stream) == cudaSuccess;
+      cudaSetDevice(previous);
+      if (!ok)
+        throw std::runtime_error("DeepSeek prefill could not pre-stage experts on GPU " + std::to_string(pool.device) +
+                                 ", layer " + std::to_string(site.layer));
+    };
+    stage(site.gstage, 0, on_graph, site.gstage_slot, site.gstage_ev);
+    stage(site.helper, on_graph, on_helper, site.hstage_slot, site.hstage_ev);
+    site.cpu_experts.erase(site.cpu_experts.begin(), site.cpu_experts.begin() + (std::ptrdiff_t)take);
+    if (site.rounds == 0 && !site.cpu_cold_graph && !site.cpu_experts.empty())
+      throw std::runtime_error("DeepSeek H2D prefill needs more GPU rounds: layer=" + std::to_string(site.layer) +
+                               " uncomputed=" + std::to_string(site.cpu_experts.size()) + " after the pre-staged round");
+  }
+  if (!g.decode_mode && site.S > 1 && site.rounds > 0 && !site.cpu_experts.empty()) {
     int capacity = 0;
     {
       std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
@@ -2792,9 +3282,22 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   const auto uploaded = std::chrono::steady_clock::now();
   auto *data = static_cast<float *>(dst->data);
   const int x_width = site.gpu_routes ? 0 : g.D;
-  const int width = x_width + int(site.pools.size()) * 2 * c.topk;
-  for (int t = 0; t < g.S; ++t) {
+  const int width = x_width + int(site.pools.size()) * 2 * c.topk + (site.prestage_col ? 4 * c.topk : 0);
+  for (int t = 0; t < site.S; ++t) {
     float *row = data + (size_t)t * width;
+    if (site.prestage_col) {
+      float *cols = row + x_width + site.prestage_col;
+      for (int k = 0; k < c.topk; ++k) {
+        const size_t flat = (size_t)t * c.topk + k;
+        const int expert = scratch->tok_topk_ids[flat];
+        const int gs = site.prestage && expert >= 0 && expert < c.n_experts ? site.gstage_slot[(size_t)expert] : -1;
+        const int hs = site.prestage && expert >= 0 && expert < c.n_experts ? site.hstage_slot[(size_t)expert] : -1;
+        cols[k] = (float)gs;
+        cols[c.topk + k] = gs >= 0 ? scratch->tok_topk_weights[flat] : 0.0f;
+        cols[2 * c.topk + k] = (float)hs;
+        cols[3 * c.topk + k] = hs >= 0 ? scratch->tok_topk_weights[flat] : 0.0f;
+      }
+    }
     if (x_width)
       std::memcpy(row, scratch->normed.data() + (size_t)t * g.D, g.D * sizeof(float));
     for (size_t b = 0; b < site.pools.size(); ++b) {
@@ -2835,16 +3338,16 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   // flight and waits only for the rest.
   // The mapped copy carries only the route columns (ids and weights); the CPU lane's FFN input columns stay on the
   // host.
-  if (const int route_width = width - x_width; site.payload_host && (size_t)g.S * route_width <= site.payload_floats) {
+  if (const int route_width = width - x_width; site.payload_host && (size_t)site.S * route_width <= site.payload_floats) {
     if (!x_width)
-      std::memcpy(site.payload_host, data, (size_t)g.S * width * sizeof(float));
+      std::memcpy(site.payload_host, data, (size_t)site.S * width * sizeof(float));
     else
-      for (int t = 0; t < g.S; ++t)
+      for (int t = 0; t < site.S; ++t)
         std::memcpy(site.payload_host + (size_t)t * route_width, data + (size_t)t * width + x_width,
                     (size_t)route_width * sizeof(float));
   }
   int prefetched = 0;
-  if (!g.decode_mode && g.S >= 512 && async_upload && site.layer + 1 < g.dsv41_layer_hi &&
+  if (!g.decode_mode && site.S >= 512 && async_upload && site.layer + 1 < g.dsv41_layer_hi &&
       topo->expert_compact_layout) {
     const int next = site.layer + 1;
     int budget = topo->expert_compact_shared_dynamic_slots - misses - 16;
@@ -2863,7 +3366,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       const auto *pid = static_cast<const int32_t *>(dst->src[2]->data);
       const int pk = (int)dst->src[2]->ne[0];  // c.topk, or 12 with ZEROMOE_DSV41_PILOT_EVAL
       std::vector<uint32_t> v12((size_t)c.n_experts, 0);
-      for (int t = 0; t < g.S; ++t)
+      for (int t = 0; t < site.S; ++t)
         for (int r = 0; r < pk; ++r) {
           const int x = pid[(size_t)t * pk + r];
           if (x < 0 || x >= c.n_experts) continue;
@@ -2885,6 +3388,9 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
     site.gated_ram = nullptr;
     site.gated_next_layer = -1;
     const int first_budget = std::min(budget, 64);
+    // Once an immediate upload finds no evictable slot (the layer's own staged experts hold the pool), the remaining
+    // candidates wait for the gate, which releases this layer's holds after its FFN merge and then uploads them.
+    bool defer_rest = false;
     for (const auto &[f, expert] : cand) {
       if (prefetched + (int)site.gated_prefetch.size() >= budget) break;
       {
@@ -2895,7 +3401,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       if (!block || !block->slab_buffer) continue;
       const size_t bytes = block->gate_proj.meta.size_bytes + block->up_proj.meta.size_bytes +
                            block->down_proj.meta.size_bytes;
-      if (prefetched >= first_budget) {
+      if (prefetched >= first_budget || defer_rest) {
         if (site.gated_next_layer < 0) {
           site.gated_next_layer = next;
           site.gated_ram = ram;
@@ -2932,7 +3438,18 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
           break;
         }
       }
-      if (!loc) break;  // no evictable slot left
+      if (!loc) {  // no evictable slot now: this candidate and the rest go through the gate
+        defer_rest = true;
+        if (site.gated_next_layer < 0) {
+          site.gated_next_layer = next;
+          site.gated_ram = ram;
+          site.gated_prefer_bounce = prefer_bounce_upload;
+          site.gated_pool_weight = prefill_upload_weight;
+          site.gated_pool_count.assign(site.pools.size(), 0);
+        }
+        site.gated_prefetch.push_back({expert, block, bytes});
+        continue;
+      }
       ++prefetched;
     }
     prefetched += (int)site.gated_prefetch.size();
@@ -2964,7 +3481,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
              (unsigned long long)tag_submit_ns, (unsigned long long)tag_loop_done_ns,
              (unsigned long long)now_ns);
   }
-  if (e.dsv41_decode_prefetch_predict && g.decode_mode && g.S == 1) {
+  if (e.dsv41_decode_prefetch_predict && g.decode_mode && site.S == 1) {
     const auto &tl = e.dsv41_decode_prefetch_layers;
     if (std::find(tl.begin(), tl.end(), site.layer) != tl.end()) {
       for (int expert = 0; expert < c.n_experts; ++expert) {
@@ -2990,7 +3507,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
            "staged=%d cpu_spill=%zu deferred=%zu round_capacity=%d helper_slots=%d "
            "route_ms=%.3f upload_ms=%.3f payload_ms=%.3f prefetched=%d "
            "graph-owned expert bytes=0\n",
-           site.layer, g.S, site.holds.size(), misses, staged_misses,
+           site.layer, site.S, site.holds.size(), misses, staged_misses,
            site.cpu_experts.size(), site.deferred.size(), site.round_capacity, site.helper.slots,
            ms(start, routed), ms(routed, uploaded), ms(uploaded, done), prefetched);
 }
@@ -3019,10 +3536,25 @@ void v41_prefill_round_node(ggml_tensor *dst, int ith, int, void *ud) {
   std::vector<int> helper_slot((size_t)c.n_experts, -1);
   const size_t total = (size_t)(site.round_capacity + site.helper.slots);
   const size_t take = std::min(site.deferred.size() - site.deferred_next, total);
-  // The helper's share follows its slot count and comes from the end of the batch (the least routed experts).
-  const size_t on_helper = total ? take * (size_t)site.helper.slots / total : 0;
+  // The helper takes up to half of the batch (its own PCIe link loads it in parallel), at least what exceeds the
+  // graph GPU's round capacity, capped by its staging slots; from the end of the batch (the least routed experts).
+  const size_t over_graph = take > (size_t)site.round_capacity ? take - (size_t)site.round_capacity : 0;
+  const size_t on_helper = std::min<size_t>((size_t)site.helper.slots, std::max(over_graph, take / 2));
   const size_t on_graph = take - on_helper;
-  if (take) site.release();
+  // Only the graph GPU's holds are released here: the round node waits for the graph GPU's first pass alone, and the
+  // other GPU's first pass may still read its slots. Those holds retire at the prefetch gate or the next route node.
+  if (take) {
+    size_t kept = 0;
+    for (auto &h : site.holds) {
+      bool remote_slot = false;
+      int unused = -1;
+      for (const auto &p : site.pools)
+        if (p.backend != g.cuda && v41_cache_pool_slot(p, h.ptr, unused)) remote_slot = true;
+      if (remote_slot) site.holds[kept++] = h;
+      else h.topo->release_hold(h.layer, h.expert, h.ptr, false);
+    }
+    site.holds.resize(kept);
+  }
   cudaStream_t helper_stream = nullptr;
   if (on_helper) {
     for (const auto &dev : topo->devices)
@@ -3057,8 +3589,16 @@ void v41_prefill_round_node(ggml_tensor *dst, int ith, int, void *ud) {
       auto *loc = topo->find_expert(site.layer, expert);
       if (!loc || !loc->device_ptr)
         loc = topo->upload_expert(site.layer, expert, block->slab_buffer, bytes, pool->device);
-      if (!loc || !loc->device_ptr || !loc->upload_ready || loc->gpu_id != pool->device ||
-          !topo->hold_for_compute(site.layer, expert, loc->device_ptr, false))
+      else if (!v41_cache_pool_matches_location(*pool, *loc, site.layer, *topo))
+        loc = topo->upload_expert_replica(site.layer, expert, block->slab_buffer, bytes, pool->device);
+      if (!loc || !loc->device_ptr || !loc->upload_ready || loc->gpu_id != pool->device) {
+        LOG_ERROR("[DSV41-PREFILL-ROUND] layer=%d expert=%d target_gpu=%d location=%d ready=%d has_pointer=%d\n",
+                  site.layer, expert, pool->device, loc ? loc->gpu_id : -1,
+                  loc && loc->upload_ready, loc && loc->device_ptr);
+        throw std::runtime_error("DeepSeek prefill round could not stage layer " + std::to_string(site.layer) +
+                                 " expert " + std::to_string(expert));
+      }
+      if (!topo->hold_for_compute(site.layer, expert, loc->device_ptr, false))
         throw std::runtime_error("DeepSeek prefill round could not stage layer " + std::to_string(site.layer) +
                                  " expert " + std::to_string(expert));
       site.holds.push_back({topo, site.layer, expert, loc->device_ptr});
@@ -3082,7 +3622,7 @@ void v41_prefill_round_node(ggml_tensor *dst, int ith, int, void *ud) {
     throw std::runtime_error("DeepSeek prefill rounds left experts uncomputed at layer " + std::to_string(site.layer));
   float *out = static_cast<float *>(dst->data);
   const size_t width = (size_t)dst->ne[0];  // [ids, weights] for the graph pool, then for the helper if there is one
-  for (int t = 0; t < g.S; ++t)
+  for (int t = 0; t < site.S; ++t)
     for (int k = 0; k < c.topk; ++k) {
       const size_t flat = (size_t)t * c.topk + k;
       const int expert = scratch->tok_topk_ids[flat];
@@ -3197,17 +3737,67 @@ bool v41_x3_peer_copy(const ggml_tensor *node, void *stream, void *user) {
   if (cudaGetDevice(&prev) != cudaSuccess) return false;
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   cudaStreamIsCapturing(s0, &cap);
-  cudaError_t err = cudaEventRecordWithFlags(x.ev, s0, cap == cudaStreamCaptureStatusActive
-                                                          ? cudaEventRecordExternal : cudaEventRecordDefault);
-  if (err != cudaSuccess) { cudaSetDevice(prev); cudaGetLastError(); return false; }
+  const bool capturing = cap == cudaStreamCaptureStatusActive;
+  cudaError_t err = cudaEventRecordWithFlags(x.ev, s0, capturing ? cudaEventRecordExternal : cudaEventRecordDefault);
+  cudaSetDevice(prev);
+  if (err != cudaSuccess) { cudaGetLastError(); return false; }
+  if (x.host && !x.slice_ev.empty() && !capturing) {
+    x.pending = true;  // queued by this layer's route node
+    return true;
+  }
+  return v41_x3_issue(x, capturing);
+}
+bool v41_x3_issue(V41CacheMoeSite::X3PeerCopy &x, bool capturing) {
+  int prev = 0;
+  if (cudaGetDevice(&prev) != cudaSuccess) return false;
+  const cudaStreamCaptureStatus cap = capturing ? cudaStreamCaptureStatusActive : cudaStreamCaptureStatusNone;
+  cudaError_t err = cudaSuccess;
   cudaSetDevice(x.dst_dev);
   cudaStream_t s1 = zeromoe_ggml_backend_cuda_get_stream(x.dst_backend);
   if (!s1) { cudaSetDevice(prev); return false; }
   err = cudaStreamWaitEvent(s1, x.ev, cap == cudaStreamCaptureStatusActive
                                             ? cudaEventWaitExternal : cudaEventWaitDefault);
-  if (err == cudaSuccess)
+  if (err == cudaSuccess && x.host && !x.slice_ev.empty() && x.done) {
+    // One non-blocking stream per device for each direction, shared by all layers (each layer's copy is ordered
+    // after the previous layer's through the graph).
+    static cudaStream_t down[16] = {}, up[16] = {};
+    auto stream_for = [](cudaStream_t *tab, int dev) -> cudaStream_t {
+      if (dev < 0 || dev >= 16) return nullptr;
+      if (!tab[dev]) {
+        cudaSetDevice(dev);
+        if (cudaStreamCreateWithFlags(&tab[dev], cudaStreamNonBlocking) != cudaSuccess) { cudaGetLastError(); tab[dev] = nullptr; }
+      }
+      return tab[dev];
+    };
+    cudaStream_t sd = stream_for(down, x.src_dev), su = stream_for(up, x.dst_dev);
+    const unsigned rec = cap == cudaStreamCaptureStatusActive ? cudaEventRecordExternal : cudaEventRecordDefault;
+    const unsigned wait = cap == cudaStreamCaptureStatusActive ? cudaEventWaitExternal : cudaEventWaitDefault;
+    err = sd && su ? cudaSuccess : cudaErrorInvalidResourceHandle;
+    // dst (shared by all layers) may still be read by the previous layer's work on the receiving GPU's stream.
+    if (err == cudaSuccess) err = cudaEventRecordWithFlags(x.done, s1, rec);
+    if (err == cudaSuccess) err = cudaStreamWaitEvent(su, x.done, wait);
+    cudaSetDevice(x.src_dev);
+    if (err == cudaSuccess) err = cudaStreamWaitEvent(sd, x.ev, wait);
+    const size_t n = x.bytes / sizeof(float), parts = x.slice_ev.size();
+    const auto *src = static_cast<const float *>(x.src->data);
+    auto *dst = static_cast<float *>(x.dst->data);
+    for (size_t i = 0; err == cudaSuccess && i < parts; ++i) {
+      const size_t lo = n * i / parts, hi = n * (i + 1) / parts;
+      cudaSetDevice(x.src_dev);
+      err = cudaMemcpyAsync(x.host + lo, src + lo, (hi - lo) * sizeof(float), cudaMemcpyDeviceToHost, sd);
+      if (err == cudaSuccess) err = cudaEventRecordWithFlags(x.slice_ev[i], sd, rec);
+      cudaSetDevice(x.dst_dev);
+      if (err == cudaSuccess) err = cudaStreamWaitEvent(su, x.slice_ev[i], wait);
+      if (err == cudaSuccess)
+        err = cudaMemcpyAsync(dst + lo, x.host + lo, (hi - lo) * sizeof(float), cudaMemcpyHostToDevice, su);
+    }
+    cudaSetDevice(x.dst_dev);
+    if (err == cudaSuccess) err = cudaEventRecordWithFlags(x.done, su, rec);
+    if (err == cudaSuccess) err = cudaStreamWaitEvent(s1, x.done, wait);
+  } else if (err == cudaSuccess) {
     err = cudaMemcpyPeerAsync(x.dst->data, x.dst_dev, x.src->data, x.src_dev,
                               x.bytes, s1);
+  }
   if (err == cudaSuccess && x.done) {
     err = cudaEventRecordWithFlags(x.done, s1, cap == cudaStreamCaptureStatusActive
                                                  ? cudaEventRecordExternal : cudaEventRecordDefault);
@@ -3256,6 +3846,9 @@ bool v41_prefetch_gate(const ggml_tensor *node, void *stream, void *user) {
   auto *topo = ram ? ram->vram_cache : nullptr;
   const int next = site->gated_next_layer;
   if (topo && next >= 0 && !site->gated_prefetch.empty() && !site->pools.empty()) {
+    // The FFN merge of this layer is queued ahead of gate->ev, and the copy streams wait on it, so the slots this
+    // layer staged are free for the next layer's uploads from here on instead of from its route node.
+    site->release();
     if (site->gated_pool_count.size() != site->pools.size())
       site->gated_pool_count.assign(site->pools.size(), 0);
     if (site->gated_pool_weight.size() != site->pools.size())
@@ -3292,16 +3885,35 @@ bool v41_prefetch_gate(const ggml_tensor *node, void *stream, void *user) {
   cudaSetDevice(prev);
   return true;
 }
+// Device-op marker: the stream waits for an event recorded by a host node earlier in the graph (pre-staged copies).
+bool v41_wait_event(const ggml_tensor *, void *stream, void *user) {
+  auto &w = *static_cast<V41CacheMoeSite::WaitOp *>(user);
+  auto s = static_cast<cudaStream_t>(stream);
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  cudaStreamIsCapturing(s, &cap);
+  return w.ev && cudaStreamWaitEvent(s, w.ev, cap == cudaStreamCaptureStatusActive
+                                                  ? cudaEventWaitExternal : cudaEventWaitDefault) == cudaSuccess;
+}
 bool v41_xfer_send(const ggml_tensor *node, void *stream, void *user) {
   auto &x = *static_cast<V41CacheMoeSite::Xfer *>(user);
   auto s = static_cast<cudaStream_t>(stream);
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   cudaStreamIsCapturing(s, &cap);
   if (!x.host || !node->src[2] || !node->src[2]->data || x.bytes % sizeof(float) != 0) return false;
-  return dsv41_copy_device_to_mapped_launch(static_cast<const float *>(node->src[2]->data), x.host,
-                                            x.bytes / sizeof(float), s) &&
-         cudaEventRecordWithFlags(x.ev, s, cap == cudaStreamCaptureStatusActive
-                                              ? cudaEventRecordExternal : cudaEventRecordDefault) == cudaSuccess;
+  const unsigned flags = cap == cudaStreamCaptureStatusActive ? cudaEventRecordExternal : cudaEventRecordDefault;
+  const auto *src = static_cast<const float *>(node->src[2]->data);
+  const size_t n = x.bytes / sizeof(float);
+  if (x.slice_ev.empty())
+    return dsv41_copy_device_to_mapped_launch(src, x.host, n, s) &&
+           cudaEventRecordWithFlags(x.ev, s, flags) == cudaSuccess;
+  const size_t parts = x.slice_ev.size();
+  for (size_t i = 0; i < parts; ++i) {
+    const size_t lo = n * i / parts, hi = n * (i + 1) / parts;
+    if (!dsv41_copy_device_to_mapped_launch(src + lo, x.host + lo, hi - lo, s) ||
+        cudaEventRecordWithFlags(x.slice_ev[i], s, flags) != cudaSuccess)
+      return false;
+  }
+  return true;
 }
 bool v41_xfer_recv(const ggml_tensor *node, void *stream, void *user) {
   auto &x = *static_cast<V41CacheMoeSite::Xfer *>(user);
@@ -3309,9 +3921,19 @@ bool v41_xfer_recv(const ggml_tensor *node, void *stream, void *user) {
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   cudaStreamIsCapturing(s, &cap);
   if (!x.host || !node->data || x.bytes % sizeof(float) != 0) return false;
-  return cudaStreamWaitEvent(s, x.ev, cap == cudaStreamCaptureStatusActive
-                                          ? cudaEventWaitExternal : cudaEventWaitDefault) == cudaSuccess &&
-         dsv41_copy_mapped_launch(x.host, static_cast<float *>(node->data), x.bytes / sizeof(float), s);
+  const unsigned flags = cap == cudaStreamCaptureStatusActive ? cudaEventWaitExternal : cudaEventWaitDefault;
+  auto *dst = static_cast<float *>(node->data);
+  const size_t n = x.bytes / sizeof(float);
+  if (x.slice_ev.empty())
+    return cudaStreamWaitEvent(s, x.ev, flags) == cudaSuccess && dsv41_copy_mapped_launch(x.host, dst, n, s);
+  const size_t parts = x.slice_ev.size();
+  for (size_t i = 0; i < parts; ++i) {
+    const size_t lo = n * i / parts, hi = n * (i + 1) / parts;
+    if (cudaStreamWaitEvent(s, x.slice_ev[i], flags) != cudaSuccess ||
+        !dsv41_copy_mapped_launch(x.host + lo, dst + lo, hi - lo, s))
+      return false;
+  }
+  return true;
 }
 // A CUDA-backend marker (patches/ggml-host-node/0001): CPY of a dummy leaf into
 // a graph-allocated output; `dep` is a formal source that orders it.
@@ -3352,6 +3974,20 @@ bool v41_decode_gpu_router_ok(const FullGraph &g) {
          tun.pilot_cold_k.value == 0 && !v41_native_f32();
 }
 
+// Graph-GPU staging of the pre-staged round: one buffer for all layers, sized for `slots` experts of the smallest
+// layer stride; a layer with a larger stride gets fewer slots.
+static size_t v41_gstage_bytes(const GpuTopology &topo, int slots) {
+  size_t smallest = 0;
+  for (size_t b : topo.expert_layer_slab_bytes)
+    if (b && (!smallest || b < smallest)) smallest = b;
+  return (size_t)std::max(slots, 0) * smallest;
+}
+static int v41_gstage_slots(const GpuTopology &topo, int slots, int layer) {
+  if (layer < 0 || (size_t)layer >= topo.expert_layer_slab_bytes.size()) return 0;
+  const size_t stride = topo.expert_layer_slab_bytes[(size_t)layer];
+  return stride ? (int)std::min<size_t>((size_t)std::max(slots, 0), v41_gstage_bytes(topo, slots) / stride) : 0;
+}
+
 static int v41_prefill_rounds_needed(int overflow, int slots_per_round,
                                       int fallback_rounds) {
   if (overflow <= 0) return 0;
@@ -3362,7 +3998,8 @@ static int v41_prefill_rounds_needed(int overflow, int slots_per_round,
 
 ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
                                  const int *token_ids,
-                                 const int *decode_pos = nullptr) {
+                                 const int *decode_pos = nullptr,
+                                 int shared_batch_rows = 0) {
   const auto &c = g.engine->model_file.architecture_config;
   auto &topo = g.engine->gpu->topology;
   if ((!topo.expert_compact_layout && !topo.expert_slab_size) || c.topk <= 0) {
@@ -3398,6 +4035,8 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
   const size_t required_bytes = gb + ub + db;
   auto site = std::make_unique<V41CacheMoeSite>();
   site->g = &g; site->layer = layer; site->tokens = token_ids;
+  site->S = g.S;
+  site->pos_base = g.pos_base;
   site->decode_pos = decode_pos;
   const bool cpu_cold_enabled =
       zeromoe::graphsettings::active_settings().tun.cache_moe_cpu_cold.value != 0;
@@ -3430,6 +4069,11 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
       return nullptr;
     }
   }
+  // The deferred rounds already route this way (mmid_inactive_route_id below); the first pass used valid
+  // same-layer dummies with weight 0, so each pool's branch ran a full S x top-k expert pass.
+  site->prefill_skip_masked = !g.decode_mode && g.S > 1 && mmid_inactive_route_id(false, true) == -1 &&
+      v41_type_skips_masked_routes((int)gm->type) && v41_type_skips_masked_routes((int)um->type) &&
+      v41_type_skips_masked_routes((int)dm->type);
   for (int vi : topo.vault_gpus) {
     auto &dev = topo.devices[(size_t)vi];
     if (!dev.expert_cache_pool) continue;
@@ -3587,7 +4231,14 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
                             ? v41_weight(g, g.ctx, p + "exp_probs_b.bias") : nullptr;
     if (!nw || !rw) return nullptr;
     x = ggml_mul(g.ctx, ggml_rms_norm(g.ctx, cur, c.eps), nw);
-    auto *probs = ggml_sqrt(g.ctx, ggml_softplus(g.ctx, ggml_mul_mat(g.ctx, rw, x)));
+    const int router_prefix = g.dsv41_closure_prompt_end > 0 && !g.decode_mode && v41_closure_shape_pad()
+        ? std::max(0, shared_batch_rows - g.S) : 0;
+    auto *router_input = router_prefix > 0
+        ? ggml_pad_ext(g.ctx, x, 0, 0, router_prefix, 0, 0, 0, 0, 0) : x;
+    auto *router_logits = ggml_mul_mat(g.ctx, rw, router_input);
+    if (router_prefix > 0)
+      router_logits = v41_prefill_suffix(g.ctx, router_logits, g.S);
+    auto *probs = ggml_sqrt(g.ctx, ggml_softplus(g.ctx, router_logits));
     auto *sel = bias ? ggml_add(g.ctx, probs, bias) : probs;
     auto *ids = ggml_argsort_top_k(g.ctx, sel, c.topk);
     const moe_routed::RouterSpec spec{
@@ -3651,7 +4302,13 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
     return nullptr;
   }
   const int x_width = ptr->gpu_routes ? 0 : g.D;
-  const int width = x_width + int(ptr->pools.size()) * 2 * c.topk;
+  // Pre-staged round columns (deepseek_prefill_graph_staging_slots), decided before the payload node exists. The
+  // route node writes -1 there when the layer ends up without the pre-staged round.
+  const bool prestage_planned = !g.decode_mode && g.S > 1 && g.engine->dsv41_prefill_graph_staging_slots > 0 &&
+      g.engine->dsv41_prefill_expert_rounds > 0 && topo.expert_size_class_layout && topo.expert_compact_layout &&
+      ptr->gpu_routes && (size_t)layer < topo.expert_layer_slab_bytes.size();
+  ptr->prestage_col = prestage_planned ? int(ptr->pools.size()) * 2 * c.topk : 0;
+  const int width = x_width + int(ptr->pools.size()) * 2 * c.topk + (prestage_planned ? 4 * c.topk : 0);
   ggml_tensor *payload = nullptr;
   {
     payload = ggml_custom_4d(g.ctx, GGML_TYPE_F32, width, g.S, 1, 1,
@@ -3668,6 +4325,73 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
   }
   if (!x) x = ggml_cont(g.ctx, ggml_view_2d(g.ctx, payload, g.D, g.S, payload->nb[1], 0));
   auto *x3 = ggml_reshape_3d(g.ctx, x, g.D, 1, g.S);
+  const int closure_prefix = g.dsv41_closure_prompt_end > 0 && !g.decode_mode && v41_closure_shape_pad()
+      ? std::max(0, shared_batch_rows - g.S) : 0;
+  if (closure_prefix > 0 &&
+      (!mmid_negative_skip_available() || !mmid_negative_skip_batched_available() ||
+       gm->type == GGUFType::IQ1_M || um->type == GGUFType::IQ1_M || dm->type == GGUFType::IQ1_M ||
+       !v41_type_skips_masked_routes((int)gm->type) ||
+       !v41_type_skips_masked_routes((int)um->type) ||
+       !v41_type_skips_masked_routes((int)dm->type))) {
+    LOG_ERROR("[DSV41-PROMPT-CLOSURE] layer %d requires safe inactive routed expert rows\n", layer);
+    return nullptr;
+  }
+  auto expert_ffn = [&](const moe_routed::ExpertWeights &weights, ggml_tensor *input,
+                        ggml_tensor *ids, float clamp, ggml_backend_t backend) {
+    if (closure_prefix > 0) {
+      auto *inactive = v41_shared_input(
+          g, g.ctx, "closure-inactive:" + std::to_string(closure_prefix),
+          GGML_TYPE_I32, {c.topk, closure_prefix}, "dsv41_closure_inactive_ids",
+          [&](void *data) {
+            std::fill_n(static_cast<int32_t *>(data), (size_t)c.topk * closure_prefix, -1);
+          });
+      if (!inactive) {
+        LOG_ERROR("[DSV41-PROMPT-CLOSURE] layer %d inactive route allocation failed\n", layer);
+        return moe_routed::FfnNodes{};
+      }
+      ids = ggml_concat(g.ctx, inactive, ids, 1);
+      input = ggml_pad_ext(g.ctx, input, 0, 0, 0, 0, closure_prefix, 0, 0, 0);
+      ggml_backend_sched_set_tensor_backend(g.sched, ids, backend);
+      ggml_backend_sched_set_tensor_backend(g.sched, input, backend);
+    }
+    // Prefill on the graph GPU: one SWIGLU_CLAMP kernel instead of clamp, clamp, silu, mul (bitwise equal, see
+    // expert_ffn_with_projection_ids). GLU is not in-place in the graph allocator while the four-op chain reuses the
+    // gate/up buffers, so the full helper GPU (host A's 5060 Ti) keeps the chain: one more temporary there ran its
+    // CUDA pool out of memory, and halving the slices to make room cost more (725 vs 753 tok/s).
+    auto nodes = moe_routed::expert_ffn(g.ctx, weights, input, ids, clamp, swiglu_clamp_fused(), false,
+                                        !g.decode_mode && backend == g.cuda);
+    if (closure_prefix > 0 && nodes.down) {
+      for (auto *node : {nodes.gate_up, nodes.gate, nodes.up, nodes.act, nodes.down})
+        if (node) ggml_backend_sched_set_tensor_backend(g.sched, node, backend);
+      nodes.down = v41_stream_suffix(g.ctx, nodes.down, g.S);
+    }
+    return nodes;
+  };
+  // Prefill rows are independent and masked routes are skipped, so an expert FFN over a long chunk can run in token
+  // slices of at most moe_sub rows (deepseek_prefill_graph_moe_sub) without changing the matmul work; only the
+  // [D, topk, rows] temporaries shrink. The product is not in place here: a slice's temporary is small, and the
+  // MUL -> top-k ADD chain then still fuses into one weighted-reduction kernel (an in-place MUL breaks the match).
+  const int moe_sub = !reference_moe && !g.decode_mode && closure_prefix == 0 ? g_v41_moe_sub : 0;
+  auto sliced_branch = [&](const moe_routed::ExpertWeights &w, ggml_tensor *input, ggml_tensor *ids_t,
+                           ggml_tensor *weights_t, float clamp, ggml_backend_t be) -> ggml_tensor * {
+    std::vector<ggml_tensor *> outs;
+    for (int t0 = 0; t0 < g.S; t0 += moe_sub) {
+      const int n = std::min(moe_sub, g.S - t0);
+      auto *x_i = ggml_view_3d(g.ctx, input, g.D, 1, n, input->nb[1], input->nb[2], (size_t)t0 * input->nb[2]);
+      auto *ids_i = ggml_view_2d(g.ctx, ids_t, c.topk, n, ids_t->nb[1], (size_t)t0 * ids_t->nb[1]);
+      auto *w_i = ggml_view_3d(g.ctx, weights_t, 1, c.topk, n, weights_t->nb[1], weights_t->nb[2],
+                               (size_t)t0 * weights_t->nb[2]);
+      auto f = moe_routed::expert_ffn(g.ctx, w, x_i, ids_i, clamp, swiglu_clamp_fused(), false, be == g.cuda);
+      if (!f.down) return nullptr;
+      auto *weighted_i = ggml_mul(g.ctx, f.down, w_i);
+      auto *branch_i = moe_routed::sum_topk(g.ctx, weighted_i, g.D, n, c.topk);
+      for (ggml_tensor *t : {f.gate_up, f.gate, f.up, f.act, f.down, weighted_i, branch_i})
+        if (t) ggml_backend_sched_set_tensor_backend(g.sched, t, be);
+      ggml_build_forward_expand(g.graph, branch_i);
+      outs.push_back(branch_i);
+    }
+    return v41_join_parts(g, g.ctx, outs, 1, be);
+  };
   bool has_remote_pool = false;
   for (const auto &pool : ptr->pools)
     if (pool.backend != g.cuda) has_remote_pool = true;
@@ -3697,10 +4421,35 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
       cudaSetDevice(xc.dst_dev);
       done_ok = cudaEventCreateWithFlags(&xc.done, cudaEventDisableTiming) == cudaSuccess;
     }
+    if (ev_ok && done_ok && xc.bytes >= ((size_t)64 << 20)) {
+      // One plain pinned buffer shared by all layers (each layer's copy is ordered after the previous one's reads).
+      // Not the mapped return buffer: copies to mapped memory ran as peer copies and blocked the host thread.
+      static std::shared_ptr<float> x3_host;
+      static size_t x3_host_bytes = 0;
+      if (!x3_host || x3_host_bytes != xc.bytes) {
+        void *raw = nullptr;
+        x3_host.reset();
+        if (cudaHostAlloc(&raw, xc.bytes, cudaHostAllocPortable) == cudaSuccess) {
+          x3_host.reset(static_cast<float *>(raw), [](float *p) { cudaFreeHost(p); });
+          x3_host_bytes = xc.bytes;
+        } else {
+          cudaGetLastError();
+        }
+      }
+      if (x3_host) {
+        xc.host_owner = x3_host;
+        xc.host = xc.host_owner.get();
+        cudaSetDevice(xc.src_dev);
+        xc.slice_ev.assign(8, nullptr);
+        for (auto &ev : xc.slice_ev)
+          done_ok = done_ok && cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess;
+      }
+    }
     cudaSetDevice(prev);
     if (!ev_ok || !done_ok) { cudaGetLastError(); return nullptr; }
-    if (xc.src_dev >= 0 && (size_t)xc.src_dev < topo.devices.size())
-      xc.copy_src = topo.devices[(size_t)xc.src_dev].copy_stream;
+    // Only the receiving GPU's copy stream waits for the FFN input: its uploads share that GPU's link with the copy.
+    // The graph GPU's copy stream used to wait too, and its expert copies, and the graph GPU's MoE behind them,
+    // idled ~30 ms per layer behind the host-staged 160 MiB copy (8K rows).
     if (xc.dst_dev >= 0 && (size_t)xc.dst_dev < topo.devices.size())
       xc.copy_dst = topo.devices[(size_t)xc.dst_dev].copy_stream;
     auto *marker = v41_xfer_marker(g, xc.op, x3, g.cuda,
@@ -3794,8 +4543,8 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
       if (!pc && !g.decode_mode) {
         if (!ptr->payload_host) {
           ptr->payload_floats = (size_t)route_width * g.S;
-          if (cudaHostAlloc(reinterpret_cast<void **>(&ptr->payload_host), ptr->payload_floats * sizeof(float),
-                            cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) {
+          ptr->payload_host = static_cast<float *>(v41_pinned_pool().get(ptr->payload_floats * sizeof(float)));
+          if (!ptr->payload_host) {
             ptr->payload_host = nullptr;
             LOG_ERROR("[DSV41-CACHE-MOE] layer=%d mapped payload allocation failed\n", layer);
             return nullptr;
@@ -3845,13 +4594,29 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
     ggml_tensor *ffn_input = x3;
     if (pool.backend != g.cuda && g.dsv41_x3_remote && g.dsv41_x3_remote->ne[2] == x3->ne[2])
       ffn_input = g.dsv41_x3_remote;
-    auto ffn = moe_routed::expert_ffn(g.ctx, ew, ffn_input, ids, clamp, swiglu_clamp_fused());
+    if (moe_sub > 0 && g.S > moe_sub) {
+      auto *branch = sliced_branch(ew, ffn_input, ids, weights, clamp, pool.backend);
+      if (!branch) {
+        LOG_ERROR("[DSV41-CACHE-MOE] layer=%d GPU %d sliced expert FFN construction failed\n", layer, pool.device);
+        return nullptr;
+      }
+      if (pool.backend != g.cuda) {
+        remote.push_back({branch, pool});
+        continue;
+      }
+      sum = sum ? ggml_add(g.ctx, sum, branch) : branch;
+      continue;
+    }
+    auto ffn = expert_ffn(ew, ffn_input, ids, clamp, pool.backend);
     if (!ffn.down) {
       LOG_ERROR("[DSV41-CACHE-MOE] layer=%d GPU %d expert FFN node construction failed\n",
                 layer, pool.device);
       return nullptr;
     }
-    auto *weighted = ggml_mul(g.ctx, ffn.down, weights);
+    // Prefill weights the experts' rows in place: the [hidden, topk, rows] product is ~1 GiB at 8,192 tokens, and a
+    // second copy of it decides whether a long chunk's graph fits beside the expert cache. Same op and operands.
+    auto *weighted = g.decode_mode || reference_moe ? ggml_mul(g.ctx, ffn.down, weights)
+                                                    : ggml_mul_inplace(g.ctx, ffn.down, weights);
     auto *branch = reference_moe
         ? ffn.down
         : moe_routed::sum_topk(g.ctx, weighted, g.D, g.S, c.topk);
@@ -3880,15 +4645,29 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
   auto *su = v41_weight(g, g.ctx, p + "ffn_up_shexp.weight");
   auto *sd = v41_weight(g, g.ctx, p + "ffn_down_shexp.weight");
   if (!sg || !su || !sd) return nullptr;
-  const bool pad_shared = g_v41_prompt_skip_head &&
+  const bool uniform_pad_shared = g_v41_prompt_skip_head &&
       std::getenv("ZEROMOE_DSV41_REFERENCE_PREFILL_SHARED");
+  // MMQ and MMVQ differ numerically for Q5_K even with identical inputs.
+  // Preserve the shared GEMM shape while pruning the routed expert rows.
+  const int shared_prefix = uniform_pad_shared ? g_v41_prompt_skip_head->S - g.S :
+      g.dsv41_closure_prompt_end > 0 && !g.decode_mode && v41_closure_shape_pad()
+          ? std::max(0, shared_batch_rows - g.S) : 0;
+  const bool pad_shared = uniform_pad_shared || shared_prefix > 0;
   auto *shared_input = x;
   if (pad_shared) {
-    const int prefix = g_v41_prompt_skip_head->S - g.S;
-    shared_input = ggml_pad_ext(g.ctx, x, 0, 0, prefix, 0, 0, 0, 0, 0);
+    shared_input = ggml_pad_ext(g.ctx, x, 0, 0, shared_prefix, 0, 0, 0, 0, 0);
   }
   auto *gate = v41_matmul(g.ctx, sg, shared_input);
   auto *up = v41_matmul(g.ctx, su, shared_input);
+  const bool trace_shared = std::getenv("ZEROMOE_DSV41_TRACE_SHARED_FFN") &&
+      dsv41_trace::enabled(layer, g.pos_base);
+  if (trace_shared) {
+    LOG_INFO("[DSV41-FFN-SHARED] layer=%d rows=%d gate=%s up=%s down=%s input=%s\n",
+             layer, g.S, ggml_type_name(sg->type), ggml_type_name(su->type),
+             ggml_type_name(sd->type), ggml_type_name(shared_input->type));
+    v41_mark_trace(g, "shared-gate", layer, pad_shared ? v41_prefill_suffix(g.ctx, gate, g.S) : gate);
+    v41_mark_trace(g, "shared-up", layer, pad_shared ? v41_prefill_suffix(g.ctx, up, g.S) : up);
+  }
   // Shared experts carry their own limit (swiglu_clamp_shexp); the graph
   // previously applied none.
   const float shexp_clamp = layer < (int)c.swiglu_clamp_shexp.size()
@@ -3906,6 +4685,9 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
                             -shexp_clamp, shexp_clamp);
   else
     shared_act = ggml_swiglu_split(g.ctx, gate, up);
+  if (trace_shared)
+    v41_mark_trace(g, "shared-act", layer,
+                   pad_shared ? v41_prefill_suffix(g.ctx, shared_act, g.S) : shared_act);
   auto *shared = v41_matmul(g.ctx, sd, shared_act);
   if (pad_shared) shared = v41_prefill_suffix(g.ctx, shared, g.S);
   v41_mark_trace(g, "ffn-norm", layer, x);
@@ -3926,9 +4708,40 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
     int prev = 0;
     cudaGetDevice(&prev);
     cudaSetDevice(pool.device);
-    const bool ok = cudaEventCreateWithFlags(&x->ev, cudaEventDisableTiming) == cudaSuccess &&
-                    cudaHostAlloc(reinterpret_cast<void **>(&x->host), x->bytes,
-                                  cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess;
+    bool ok = cudaEventCreateWithFlags(&x->ev, cudaEventDisableTiming) == cudaSuccess;
+    if (ok && !g.decode_mode && x->bytes >= ((size_t)64 << 20)) {
+      x->slice_ev.assign(8, nullptr);
+      for (auto &ev : x->slice_ev)
+        ok = ok && cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess;
+    }
+    if (ok && !g.decode_mode && x->bytes >= ((size_t)1 << 20)) {
+      // Kept across graphs and layers, grown when a branch is larger: allocating 168 MB of mapped memory per 8K chunk
+      // cost ~60 ms, and a prompt-closure chunk, whose later layers each have fewer rows, reallocated it per layer
+      // (20 x 5.7 ms). A graph builds only after the previous one finished running.
+      static std::shared_ptr<float> xfer_host;
+      static size_t xfer_host_bytes = 0;
+      if (!g.dsv41_xfer_host || g.dsv41_xfer_host_bytes < x->bytes) {
+        if (!xfer_host || xfer_host_bytes < x->bytes) {
+          void *raw = nullptr;
+          xfer_host.reset();
+          xfer_host_bytes = 0;
+          if (cudaHostAlloc(&raw, x->bytes, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess) {
+            xfer_host.reset(static_cast<float *>(raw), [](float *p) { cudaFreeHost(p); });
+            xfer_host_bytes = x->bytes;
+          }
+        }
+        g.dsv41_xfer_host = xfer_host;
+        g.dsv41_xfer_host_bytes = xfer_host_bytes;
+        ok = xfer_host != nullptr;
+      }
+      if (ok) {
+        x->shared_host = g.dsv41_xfer_host;
+        x->host = x->shared_host.get();
+      }
+    } else if (ok) {
+      ok = cudaHostAlloc(reinterpret_cast<void **>(&x->host), x->bytes,
+                         cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess;
+    }
     cudaSetDevice(prev);
     if (!ok) { LOG_ERROR("[DSV41-CACHE-MOE] layer=%d cross-GPU transfer setup failed\n", layer); return false; }
     x->send.enqueue = v41_xfer_send; x->send.user = x.get();
@@ -3952,8 +4765,18 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
     ptr->xfers.push_back(std::move(x));
     return true;
   };
-  for (auto &[branch, pool] : remote)
-    if (!add_remote(branch, pool)) return nullptr;
+  // Prefill: keep the other GPU's first-pass partial sum there. It merges with the helper's running sum below and
+  // crosses once per layer instead of twice (each crossing is a [D, S] f32 copy through host memory, ~25 ms at 8,192
+  // rows). The round nodes do not wait for that pass; its holds stay until the layer's merge.
+  const bool defer_remote = !g.decode_mode && g.S > 1;
+  std::vector<std::pair<ggml_tensor *, V41CachePool>> deferred_remote;
+  for (auto &[branch, pool] : remote) {
+    if (defer_remote) {
+      deferred_remote.push_back({branch, pool});
+    } else if (!add_remote(branch, pool)) {
+      return nullptr;
+    }
+  }
   // Rounds are the overflow mechanism for either a CPU-cold lane or an
   // H2D-only graph. In particular, size-class pools must not silently ignore
   // them merely because cache_moe_cpu_cold is disabled.
@@ -3961,6 +4784,9 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
   const int configured_rounds = rounds;
   int prefill_round_overflow = -1;
   int prefill_round_cap = 0;
+  // Experts the pre-staged round takes off the extra rounds (graph staging + helper), and the estimate it was taken
+  // from, to recount the rounds if the staging cannot be set up.
+  int prestage_cap = 0, est_overflow = 0, est_slots_per_round = 0;
   if (rounds > 0 && topo.expert_size_class_layout) {
     // Do not pay for unused extra MoE rounds in every layer. The route node
     // can stage misses into the unpinned class slots; for CPU-cold prefill
@@ -3992,8 +4818,8 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
     const bool helper_planned = g.engine->dsv41_prefill_helper_slots > 0 &&
         g.gpu1 && topo.expert_compact_layout &&
         (size_t)layer < topo.expert_layer_slab_bytes.size();
-    int slots_per_round = capacity +
-        (helper_planned ? g.engine->dsv41_prefill_helper_slots : 0);
+    const int helper_slots_planned = helper_planned ? g.engine->dsv41_prefill_helper_slots : 0;
+    int slots_per_round = capacity + helper_slots_planned;
     if (ptr->cpu_cold_prefill) {
       const int layer_pool = topo.expert_pool_for_layer(layer);
       for (int l = 0; layer_pool >= 0 &&
@@ -4009,13 +4835,18 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
       overflow = std::max(0, c.n_experts - pinned_resident_count - route_cap);
       prefill_round_overflow = overflow;
       prefill_round_cap = round_cap;
-      slots_per_round = round_cap +
-          (helper_planned ? g.engine->dsv41_prefill_helper_slots : 0);
+      slots_per_round = round_cap + helper_slots_planned;
     } else {
       overflow = std::max(0, c.n_experts - pinned_resident_count - stage_slots);
     }
+    if (ptr->prestage_col) {
+      const int gs = v41_gstage_slots(topo, g.engine->dsv41_prefill_graph_staging_slots, layer);
+      prestage_cap = gs > 0 ? gs + helper_slots_planned : 0;
+    }
+    est_overflow = overflow;
+    est_slots_per_round = slots_per_round;
     const int needed =
-        v41_prefill_rounds_needed(overflow, slots_per_round, configured_rounds);
+        v41_prefill_rounds_needed(std::max(0, overflow - prestage_cap), slots_per_round, configured_rounds);
     if (needed > configured_rounds)
       throw std::runtime_error(
           "DeepSeek prefill layer " + std::to_string(layer) +
@@ -4028,7 +4859,7 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
                stage_slots, route_cap, round_cap, pool_layers);
     rounds = needed;
   }
-  if (rounds > 0 && has_graph_pool && mmid_inactive_route_id(false, true) == -1 &&
+  if ((rounds > 0 || prestage_cap > 0) && has_graph_pool && mmid_inactive_route_id(false, true) == -1 &&
       v41_type_skips_masked_routes((int)gm->type) && v41_type_skips_masked_routes((int)um->type) &&
       v41_type_skips_masked_routes((int)dm->type)) {
     ptr->rounds = rounds;
@@ -4059,15 +4890,18 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
         helper_weights.down = pool_tensor(ptr->helper, dm, gb + ub, c.moe_inter, g.D);
         if (!helper_weights.valid()) return nullptr;
         // One copy of the layer's FFN input on the helper, shared by all its rounds.
-        helper_x = g.dsv41_x3_remote && g.dsv41_x3_remote->ne[2] == x3->ne[2]
+        // dsv41_x3_remote is shared by all layers: it holds this layer's input only if this layer queued the copy.
+        helper_x = ptr->x3_copy && g.dsv41_x3_remote && g.dsv41_x3_remote->ne[2] == x3->ne[2]
                        ? g.dsv41_x3_remote : ggml_cont(g.ctx, x3);
+        if (helper_x != g.dsv41_x3_remote)
+          LOG_INFO("[DSV41-CACHE-MOE] layer=%d helper input copied in the graph (no early peer copy)\n", layer);
         ggml_backend_sched_set_tensor_backend(g.sched, helper_x, g.gpu1);
         break;
       }
     }
     if (prefill_round_overflow >= 0 && topo.expert_size_class_layout) {
       const int needed = v41_prefill_rounds_needed(
-          prefill_round_overflow, prefill_round_cap + ptr->helper.slots,
+          std::max(0, prefill_round_overflow - prestage_cap), prefill_round_cap + ptr->helper.slots,
           configured_rounds);
       if (needed > configured_rounds)
         throw std::runtime_error(
@@ -4083,6 +4917,95 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
         ptr->rounds = rounds;
       }
     }
+    if (ptr->prestage_col && payload_copy.count(g.cuda) && payload_copy[g.cuda]) {
+      const size_t stride = topo.expert_layer_slab_bytes[(size_t)layer];
+      const size_t bytes = v41_gstage_bytes(topo, g.engine->dsv41_prefill_graph_staging_slots);
+      uint8_t *base = topo.ensure_prefill_staging(g.device, bytes, (size_t)256 << 20);
+      auto marker = base && stride >= required_bytes ? ggml_backend_alloc_buffer(g.cuda, 256) : nullptr;
+      moe_routed::ExpertWeights gstage_weights;
+      if (marker) {
+        g.gpu1_buffers.push_back(marker);
+        ggml_backend_buffer_set_usage(marker, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ptr->gstage = {g.device, g.cuda, marker, base, stride,
+                       v41_gstage_slots(topo, g.engine->dsv41_prefill_graph_staging_slots, layer), false};
+        gstage_weights.gate = pool_tensor(ptr->gstage, gm, 0, g.D, c.moe_inter);
+        gstage_weights.up = pool_tensor(ptr->gstage, um, gb, g.D, c.moe_inter);
+        gstage_weights.down = pool_tensor(ptr->gstage, dm, gb + ub, c.moe_inter, g.D);
+      } else {
+        LOG_WARN("[DSV41-CACHE-MOE] layer=%d no graph-GPU prefill staging of %zu MiB; no pre-staged round\n",
+                 layer, bytes >> 20);
+      }
+      auto make_event = [&](int device, cudaEvent_t &ev) {
+        if (ev) return true;
+        int prev = 0;
+        cudaGetDevice(&prev);
+        cudaSetDevice(device);
+        const bool ok = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess;
+        cudaSetDevice(prev);
+        if (!ok) cudaGetLastError();
+        return ok;
+      };
+      const bool with_helper = helper_x && payload_copy.count(g.gpu1) && payload_copy[g.gpu1];
+      if (gstage_weights.valid() && make_event(g.device, ptr->gstage_ev) &&
+          (!with_helper || make_event(ptr->helper.device, ptr->hstage_ev))) {
+        // One branch per GPU: wait for its staged copies (marker first in graph order), then the experts.
+        auto staged_branch = [&](ggml_backend_t be, std::unique_ptr<V41CacheMoeSite::WaitOp> &wait, cudaEvent_t ev,
+                                 int col, const moe_routed::ExpertWeights &w, ggml_tensor *input,
+                                 const char *name) -> ggml_tensor * {
+          ggml_tensor *src = payload_copy[be];
+          const size_t offset = (size_t)((src->ne[0] == width ? x_width : 0) + col) * sizeof(float);
+          auto *ids_f = ggml_cont(g.ctx, ggml_view_2d(g.ctx, src, c.topk, g.S, src->nb[1], offset));
+          auto *ids = ggml_cast(g.ctx, ids_f, GGML_TYPE_I32);
+          auto *w2 = ggml_cont(g.ctx, ggml_view_2d(g.ctx, src, c.topk, g.S, src->nb[1],
+                                                   offset + c.topk * sizeof(float)));
+          auto *weights = ggml_reshape_3d(g.ctx, w2, 1, c.topk, g.S);
+          for (ggml_tensor *t : {ids_f, ids, w2}) ggml_backend_sched_set_tensor_backend(g.sched, t, be);
+          wait = std::make_unique<V41CacheMoeSite::WaitOp>();
+          wait->ev = ev;
+          wait->op.enqueue = v41_wait_event;
+          wait->op.user = wait.get();
+          auto *m = v41_xfer_marker(g, wait->op, ids_f, be, name, layer, false);
+          if (!m) return nullptr;
+          ggml_build_forward_expand(g.graph, m);
+          if (moe_sub > 0 && g.S > moe_sub) return sliced_branch(w, input, ids, weights, clamp, be);
+          auto f = expert_ffn(w, input, ids, clamp, be);
+          if (!f.down) return nullptr;
+          auto *weighted = ggml_mul(g.ctx, f.down, weights);
+          auto *branch = moe_routed::sum_topk(g.ctx, weighted, g.D, g.S, c.topk);
+          for (ggml_tensor *t : {f.gate_up, f.gate, f.up, f.act, f.down, weighted, branch})
+            if (t) ggml_backend_sched_set_tensor_backend(g.sched, t, be);
+          return branch;
+        };
+        auto *gs = staged_branch(g.cuda, ptr->gstage_wait, ptr->gstage_ev, ptr->prestage_col, gstage_weights, x3,
+                                 "dsv41_gstage_wait_l");
+        if (!gs) return nullptr;
+        combined = ggml_add(g.ctx, combined, gs);
+        ggml_backend_sched_set_tensor_backend(g.sched, combined, g.cuda);
+        if (with_helper) {
+          auto *hs = staged_branch(g.gpu1, ptr->hstage_wait, ptr->hstage_ev, ptr->prestage_col + 2 * c.topk,
+                                   helper_weights, helper_x, "dsv41_hstage_wait_l");
+          if (!hs) return nullptr;
+          helper_sum = hs;
+          ggml_backend_sched_set_tensor_backend(g.sched, helper_sum, g.gpu1);
+        }
+        ptr->prestage = true;
+        if (layer == 0)
+          LOG_INFO("[DSV41-CACHE-MOE] pre-staged round: %d graph-GPU staging slots (%zu MiB), %d helper slots\n",
+                   ptr->gstage.slots, bytes >> 20, with_helper ? ptr->helper.slots : 0);
+      }
+    }
+    if (prestage_cap > 0 && (!ptr->prestage ||
+                             ptr->gstage.slots + (helper_x ? ptr->helper.slots : 0) < prestage_cap)) {
+      // The rounds were counted with the pre-staged round's capacity; count them again without it.
+      const int without = v41_prefill_rounds_needed(est_overflow, est_slots_per_round, configured_rounds);
+      if (without > configured_rounds)
+        throw std::runtime_error("DeepSeek prefill layer " + std::to_string(layer) + " needs " +
+                                 std::to_string(without) + " GPU expert rounds without its pre-staged round");
+      LOG_WARN("[DSV41-CACHE-MOE] layer=%d pre-staged round unavailable; rounds %d -> %d\n", layer, rounds,
+               std::max(rounds, without));
+      rounds = std::max(rounds, without);
+      ptr->rounds = rounds;
+    }
     const int route_width = (helper_x ? 4 : 2) * c.topk;
     for (int round = 0; round < rounds; ++round) {
       auto node = std::make_unique<V41CacheMoeSite::RoundNode>();
@@ -4091,7 +5014,7 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
       // One element of the running sum: orders the round node after the previous round on both GPUs.
       auto *dep = ggml_cont(g.ctx, ggml_view_1d(g.ctx, combined, 1, 0));
       ggml_backend_sched_set_tensor_backend(g.sched, dep, g.cuda);
-      ggml_tensor *args[2] = {dep};
+      ggml_tensor *args[2 + 8] = {dep};
       int n_args = 1;
       if (helper_sum) {  // the helper's previous round must finish before its slots are overwritten
         auto *helper_dep = ggml_cont(g.ctx, ggml_view_1d(g.ctx, helper_sum, 1, 0));
@@ -4110,19 +5033,26 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
       auto *weights = ggml_reshape_3d(g.ctx, weights_2d, 1, c.topk, g.S);
       for (ggml_tensor *t : {src, ids_f, ids, weights_2d})
         ggml_backend_sched_set_tensor_backend(g.sched, t, g.cuda);
-      auto ffn = moe_routed::expert_ffn(g.ctx, graph_pool_weights, x3, ids, clamp, swiglu_clamp_fused());
-      if (!ffn.down) return nullptr;
-      auto *weighted = ggml_mul(g.ctx, ffn.down, weights);
-      auto *branch = reference_moe
-          ? ffn.down
-          : moe_routed::sum_topk(g.ctx, weighted, g.D, g.S, c.topk);
-      for (ggml_tensor *t : {ffn.gate_up, ffn.gate, ffn.up, ffn.act, ffn.down})
-        if (t) ggml_backend_sched_set_tensor_backend(g.sched, t, g.cuda);
-      ggml_backend_sched_set_tensor_backend(g.sched, weighted, g.cuda);
-      ggml_backend_sched_set_tensor_backend(g.sched, branch, g.cuda);
-      if (layer == 0 && std::getenv("ZEROMOE_DSV41_TRACE_EXPERT_DETAIL")) {
-        v41_mark_trace(g, "expert-round-" + std::to_string(round), layer, weighted);
-        v41_mark_trace(g, "expert-down-round-" + std::to_string(round), layer, ffn.down);
+      ggml_tensor *branch = nullptr;
+      if (moe_sub > 0 && g.S > moe_sub) {
+        branch = sliced_branch(graph_pool_weights, x3, ids, weights, clamp, g.cuda);
+        if (!branch) return nullptr;
+      } else {
+        auto ffn = expert_ffn(graph_pool_weights, x3, ids, clamp, g.cuda);
+        if (!ffn.down) return nullptr;
+        auto *weighted = g.decode_mode || reference_moe ? ggml_mul(g.ctx, ffn.down, weights)
+                                                        : ggml_mul_inplace(g.ctx, ffn.down, weights);
+        branch = reference_moe
+            ? ffn.down
+            : moe_routed::sum_topk(g.ctx, weighted, g.D, g.S, c.topk);
+        for (ggml_tensor *t : {ffn.gate_up, ffn.gate, ffn.up, ffn.act, ffn.down})
+          if (t) ggml_backend_sched_set_tensor_backend(g.sched, t, g.cuda);
+        ggml_backend_sched_set_tensor_backend(g.sched, weighted, g.cuda);
+        ggml_backend_sched_set_tensor_backend(g.sched, branch, g.cuda);
+        if (layer == 0 && std::getenv("ZEROMOE_DSV41_TRACE_EXPERT_DETAIL")) {
+          v41_mark_trace(g, "expert-round-" + std::to_string(round), layer, weighted);
+          v41_mark_trace(g, "expert-down-round-" + std::to_string(round), layer, ffn.down);
+        }
       }
       combined = ggml_add(g.ctx, combined, branch);
       ggml_backend_sched_set_tensor_backend(g.sched, combined, g.cuda);
@@ -4134,24 +5064,47 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
         auto *h_weights_2d = ggml_cont(g.ctx, ggml_view_2d(g.ctx, h_src, c.topk, g.S, h_src->nb[1],
                                                            (size_t)3 * c.topk * sizeof(float)));
         auto *h_weights = ggml_reshape_3d(g.ctx, h_weights_2d, 1, c.topk, g.S);
-        auto h_ffn = moe_routed::expert_ffn(g.ctx, helper_weights, helper_x, h_ids, clamp, swiglu_clamp_fused());
-        if (!h_ffn.down) return nullptr;
-        auto *h_weighted = ggml_mul(g.ctx, h_ffn.down, h_weights);
-        auto *h_branch = reference_moe
-            ? h_ffn.down
-            : moe_routed::sum_topk(g.ctx, h_weighted, g.D, g.S, c.topk);
+        moe_routed::FfnNodes h_ffn{};
+        ggml_tensor *h_weighted = nullptr, *h_branch = nullptr;
+        if (moe_sub > 0 && g.S > moe_sub) {
+          h_branch = sliced_branch(helper_weights, helper_x, h_ids, h_weights, clamp, g.gpu1);
+          if (!h_branch) return nullptr;
+        } else {
+          h_ffn = expert_ffn(helper_weights, helper_x, h_ids, clamp, g.gpu1);
+          if (!h_ffn.down) return nullptr;
+          // Prefill weights in place like the graph GPU: a second [D, topk, S] f32 tensor is ~0.75 GB at 6,144 rows.
+          // Not in place: the in-place product skips ggml-cuda's weighted-reduction fusion on this GPU, which rounds
+          // differently, flips routes downstream and moved the 8K-prompt logits to cosine 0.99 against the old binary.
+          h_weighted = ggml_mul(g.ctx, h_ffn.down, h_weights);
+          h_branch = reference_moe
+              ? h_ffn.down
+              : moe_routed::sum_topk(g.ctx, h_weighted, g.D, g.S, c.topk);
+        }
         helper_sum = helper_sum ? ggml_add(g.ctx, helper_sum, h_branch) : h_branch;
         for (ggml_tensor *t : {h_src, h_ids_f, h_ids, h_weights_2d, h_ffn.gate_up, h_ffn.gate, h_ffn.up, h_ffn.act,
                                h_ffn.down, h_weighted, h_branch, helper_sum})
           if (t) ggml_backend_sched_set_tensor_backend(g.sched, t, g.gpu1);
-        if (layer == 0 && std::getenv("ZEROMOE_DSV41_TRACE_EXPERT_DETAIL")) {
+        if (h_weighted && layer == 0 && std::getenv("ZEROMOE_DSV41_TRACE_EXPERT_DETAIL")) {
           v41_mark_trace(g, "expert-helper-" + std::to_string(round), layer, h_weighted);
           v41_mark_trace(g, "expert-down-helper-" + std::to_string(round), layer, h_ffn.down);
         }
       }
     }
-    if (helper_sum && !add_remote(helper_sum, ptr->helper)) return nullptr;
+    if (helper_sum) {
+      for (auto it = deferred_remote.begin(); it != deferred_remote.end();) {
+        if (it->second.backend == g.gpu1 && it->second.device == ptr->helper.device) {
+          helper_sum = ggml_add(g.ctx, helper_sum, it->first);
+          ggml_backend_sched_set_tensor_backend(g.sched, helper_sum, g.gpu1);
+          it = deferred_remote.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      if (!add_remote(helper_sum, ptr->helper)) return nullptr;
+    }
   }
+  for (auto &[branch, pool] : deferred_remote)
+    if (!add_remote(branch, pool)) return nullptr;
   if (reference_moe) {
     auto *weighted = ggml_mul(g.ctx, combined, reference_weights);
     auto *routed = moe_routed::sum_topk(g.ctx, weighted, g.D, g.S, c.topk);
@@ -4219,8 +5172,25 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
 
 bool build_v41_gpu_trunk(FullGraph &g, const int *token_ids) {
   const auto &c = g.engine->model_file.architecture_config;
+  struct ShapeRestore {
+    FullGraph &g;
+    int S, pos;
+    ggml_tensor *positions;
+    ~ShapeRestore() {
+      g.S = S;
+      g.pos_base = pos;
+      g.positions = positions;
+      g.dsv41_closure_raw_floor = 0;
+    }
+  } shape{g, g.S, g.pos_base, g.positions};
+  const auto topology = dsv41_skip_topology(c.n_layers, c.dsv4_compress_ratios,
+      c.dsv41_kv_source_layers, c.dsv41_engram_layer_ids, c.sliding_window);
+  const auto plan = dsv41_skip_plan(topology, c.n_layers, g.dsv41_closure_prompt_end,
+      c.sliding_window, g.engine->spec_tap_request.layers, g.engine->spec_tap_request.window);
+  const auto chunk = dsv41_skip_chunk(plan, shape.pos, shape.S, g.dsv41_layer_lo, g.dsv41_layer_hi);
   if (!init_dense_arena(g)) { LOG_ERROR("[DSV41-GPU-PREFILL] dense binding arena failed\n"); return false; }
   g_v41_shared_inputs.clear();
+  g_v41_mask_ops.clear();
   g_v41_prefill_sites.clear();
   g_v41_prefill_sites.reserve((size_t)g.n_layers);
   g_v41_trace_tensors.clear();
@@ -4285,13 +5255,31 @@ bool build_v41_gpu_trunk(FullGraph &g, const int *token_ids) {
   }
   g.dsv41_dspark_taps.clear();
   g.dsv41_dspark_rows = 0;
+  int row0 = 0;
+  uint64_t raw_rows_total = 0, ffn_rows_total = 0;
   for (int l = g.dsv41_layer_lo; l < g.dsv41_layer_hi; ++l) {
+    g.S = shape.S - row0;
+    g.pos_base = shape.pos + row0;
+    g.positions = row0 > 0
+        ? ggml_view_1d(g.ctx, shape.positions, g.S, (size_t)row0 * sizeof(int32_t))
+        : shape.positions;
+    raw_rows_total += g.S;
+    g.dsv41_closure_raw_floor = plan.active() ? plan.rows[(size_t)l].raw0 : 0;
+    const int *layer_tokens = token_ids + row0;
     const std::string p = "blk." + std::to_string(l) + ".";
     if (g.engine->spec_tap_request.active()) {
       const auto &tl = g.engine->spec_tap_request.layers;
-      if (std::find(tl.begin(), tl.end(), l) != tl.end()) {
+      const int tap_rows = plan.active()
+          ? dsv41_skip_tap_rows(plan.prompt_end, shape.pos, shape.S, g.engine->spec_tap_request.window)
+          : std::min(g.S, std::max(1, g.engine->spec_tap_request.window));
+      if (std::find(tl.begin(), tl.end(), l) != tl.end() && tap_rows > 0) {
         // The draft ring needs the last `swa` prompt positions: HC mean of this layer's input (build_hc_mean).
-        const int rows = std::min(g.S, std::max(1, g.engine->spec_tap_request.window));
+        const int rows = tap_rows;
+        if (g.S < rows) {
+          LOG_ERROR("[DSV41-PROMPT-CLOSURE] layer %d has %d input rows but needs %d tap rows\n",
+                    l, g.S, rows);
+          return false;
+        }
         const size_t off = (size_t)(g.S - rows) * res->nb[2];
         ggml_tensor *acc = ggml_view_2d(g.ctx, res, g.D, rows, res->nb[2], off);
         for (int h = 1; h < g.HC; ++h)
@@ -4303,17 +5291,18 @@ bool build_v41_gpu_trunk(FullGraph &g, const int *token_ids) {
         g.dsv41_dspark_rows = rows;
       }
     }
-    g_v41_prefill_sites.push_back({g.engine, l, g.S, g.pos_base, token_ids});
+    g_v41_prefill_sites.push_back({g.engine, l, g.S, g.pos_base, layer_tokens});
     auto *site = &g_v41_prefill_sites.back();
     if (std::find(c.dsv41_engram_layer_ids.begin(), c.dsv41_engram_layer_ids.end(), l)
           != c.dsv41_engram_layer_ids.end()) {
-      std::vector<float> rows;
-      if (!deepseek41_engram_embedding_rows(*g.engine, l, g.S, g.pos_base, token_ids, rows)) { LOG_ERROR("[DSV41-GPU-PREFILL] trunk build failed at line %d\n", __LINE__); return false; }
+      // Gather straight into the graph's host input (8K tokens x 24 rows x 256 floats = 192 MiB per layer).
+      const size_t row_floats = deepseek41_engram_row_floats(*g.engine);
       float *data = nullptr;
-      auto *emb = v41_host_f32(g, g.ctx,
-          {(int64_t)(rows.size() / g.S), g.S}, "dsv41_engram_rows", &data);
-      if (!emb) { LOG_ERROR("[DSV41-GPU-PREFILL] trunk build failed at line %d\n", __LINE__); return false; }
-      std::memcpy(data, rows.data(), rows.size() * sizeof(float));
+      auto *emb = row_floats ? v41_host_f32(g, g.ctx, {(int64_t)row_floats, g.S}, "dsv41_engram_rows", &data)
+                             : nullptr;
+      if (!emb || !data) { LOG_ERROR("[DSV41-GPU-PREFILL] trunk build failed at line %d\n", __LINE__); return false; }
+      if (!deepseek41_engram_embedding_rows_into(*g.engine, l, g.S, g.pos_base, layer_tokens, data,
+                                                 row_floats * (size_t)g.S)) { LOG_ERROR("[DSV41-GPU-PREFILL] trunk build failed at line %d\n", __LINE__); return false; }
       g.dsv41_engram_embeddings.emplace_back(l, emb);
       res = build_v41_engram(g, g.ctx, res, l, emb);
       if (!res) { LOG_ERROR("[DSV41-GPU-PREFILL] layer=%d Engram build failed\n", l); return false; }
@@ -4331,26 +5320,86 @@ bool build_v41_gpu_trunk(FullGraph &g, const int *token_ids) {
       return hc_pre(g, g.ctx, input, fn, scale, base, post, comb, pre, collapse);
     };
     ggml_tensor *post = nullptr, *comb = nullptr, *attn_pre = nullptr;
-    auto *cur = hc("hc_attn", res, carry, &post, &comb, &attn_pre);
+    ggml_tensor *cur = nullptr;
+    if (row0 > 0 && plan.active() && v41_closure_shape_pad()) {
+      auto *padded_res = ggml_pad_ext(g.ctx, res, 0, 0, 0, 0, row0, 0, 0, 0);
+      auto *padded_carry = ggml_pad_ext(g.ctx, carry, 0, 0, row0, 0, 0, 0, 0, 0);
+      const int retained_rows = g.S;
+      g.S = shape.S;
+      cur = hc("hc_attn", padded_res, padded_carry, &post, &comb, &attn_pre);
+      g.S = retained_rows;
+      if (!cur || !post || !comb || !attn_pre) {
+        LOG_ERROR("[DSV41-GPU-PREFILL] layer=%d padded attention HC build failed\n", l);
+        return false;
+      }
+      cur = v41_prefill_suffix(g.ctx, cur, retained_rows);
+      post = v41_prefill_suffix(g.ctx, post, retained_rows);
+      comb = v41_stream_suffix(g.ctx, comb, retained_rows);
+      attn_pre = v41_prefill_suffix(g.ctx, attn_pre, retained_rows);
+    } else {
+      cur = hc("hc_attn", res, carry, &post, &comb, &attn_pre);
+    }
     v41_mark_trace(g, "hc-attn-pre", l, cur);
     auto *norm = v41_weight(g, g.ctx, p + "attn_norm.weight");
     if (!cur || !norm) { LOG_ERROR("[DSV41-GPU-PREFILL] layer=%d HC/attention norm build failed\n", l); return false; }
     cur = ggml_mul(g.ctx, ggml_rms_norm(g.ctx, cur, c.eps), norm);
-    auto *attn = build_v41_attention(g, g.ctx, cur, l, kv_keys, index_keys, index_masks);
+    auto *attn = build_v41_attention(g, g.ctx, cur, l, shape.pos, kv_keys, index_keys, index_masks);
     if (!attn) { LOG_ERROR("[DSV41-GPU-PREFILL] layer=%d attention build failed\n", l); return false; }
     v41_mark_trace(g, "attn-out-projected", l, attn);
     res = hc_post(g, g.ctx, attn, res, post, comb);
     v41_mark_trace(g, "post-attn-streams", l, res);
-    cur = hc("hc_ffn", res, attn_pre, &post, &comb, &carry);
+    if (plan.active()) {
+      // Keep two rows for the existing cluster's per-chunk output contract.
+      // Only the final chunk's output is consumed by generation.
+      const int full0 = std::max(row0,
+          std::min(chunk.layers[(size_t)(l - g.dsv41_layer_lo)].full0, shape.S - 2));
+      const int rows = shape.S - full0;
+      if (full0 > row0) {
+        res = v41_stream_suffix(g.ctx, res, rows);
+        attn_pre = v41_prefill_suffix(g.ctx, attn_pre, rows);
+        row0 = full0;
+        g.S = rows;
+        g.pos_base = shape.pos + row0;
+      }
+    }
+    if (plan.active() && row0 > 0 && g.HC > 1 && v41_closure_shape_pad()) {
+      // HC's mix projection also changes rounding when its batch is cropped.
+      auto *padded_res = ggml_pad_ext(g.ctx, res, 0, 0, 0, 0, row0, 0, 0, 0);
+      auto *padded_pre = ggml_pad_ext(g.ctx, attn_pre, 0, 0, row0, 0, 0, 0, 0, 0);
+      const int retained_rows = g.S;
+      g.S = shape.S;
+      cur = hc("hc_ffn", padded_res, padded_pre, &post, &comb, &carry);
+      g.S = retained_rows;
+      if (!cur || !post || !comb || !carry) {
+        LOG_ERROR("[DSV41-GPU-PREFILL] layer=%d padded HC build failed\n", l);
+        return false;
+      }
+      cur = v41_prefill_suffix(g.ctx, cur, retained_rows);
+      post = v41_prefill_suffix(g.ctx, post, retained_rows);
+      comb = v41_stream_suffix(g.ctx, comb, retained_rows);
+      carry = v41_prefill_suffix(g.ctx, carry, retained_rows);
+    } else {
+      cur = hc("hc_ffn", res, attn_pre, &post, &comb, &carry);
+    }
     if (!cur) { LOG_ERROR("[DSV41-GPU-PREFILL] trunk build failed at line %d\n", __LINE__); return false; }
     if (std::getenv("ZEROMOE_DSV41_TRACE_HC_DETAIL")) {
       v41_mark_trace(g, "hc-attn-gate", l, ggml_cont(g.ctx, attn_pre));
       v41_mark_trace(g, "hc-ffn-gate", l, ggml_cont(g.ctx, carry));
+      v41_mark_trace(g, "hc-ffn-post", l, ggml_cont(g.ctx, post));
+      v41_mark_trace(g, "hc-ffn-comb", l, ggml_cont(g.ctx, comb));
     }
     v41_mark_trace(g, "hc-ffn-pre", l, cur);
+    ffn_rows_total += g.S;
+    if (plan.active())
+      LOG_DEBUG("[DSV41-PROMPT-CLOSURE] layer=%d raw_pos=%d raw_rows=%lld ffn_pos=%d ffn_rows=%d\n",
+                l, g.dsv41_layers.back().pos_base, (long long)g.dsv41_layers.back().raw_kv->ne[2],
+                g.pos_base, g.S);
+    site->S = g.S;
+    site->pos_base = g.pos_base;
+    site->token_ids = token_ids + row0;
     ggml_tensor *ffn = nullptr;
     if (zeromoe::graphsettings::active_settings().tun.cache_moe_graph.value != 0) {
-      ffn = build_v41_cache_moe(g, cur, l, token_ids);
+      ffn = build_v41_cache_moe(g, cur, l, token_ids + row0, nullptr, shape.S);
     } else {
       ffn = ggml_map_custom1(g.ctx, cur, v41_moe_node, 1, site);
       if (ffn) ggml_backend_sched_set_tensor_backend(g.sched, ffn, g.cpu);
@@ -4360,14 +5409,24 @@ bool build_v41_gpu_trunk(FullGraph &g, const int *token_ids) {
     res = hc_post(g, g.ctx, ffn, res, post, comb);
     v41_mark_trace(g, "post-ffn-streams", l, res);
   }
+  g.output = g.dsv41_layer_hi == g.n_layers ? hc_pre_reference(g.ctx, res, carry) : nullptr;
+  // Keep the engine and cluster boundary ABI unchanged. Pruned prefix rows are
+  // deliberately not valid hidden states and never participate in later layers.
+  if (row0 > 0) {
+    res = ggml_pad_ext(g.ctx, res, 0, 0, 0, 0, row0, 0, 0, 0);
+    carry = ggml_pad_ext(g.ctx, carry, 0, 0, row0, 0, 0, 0, 0, 0);
+    if (g.output) g.output = ggml_pad_ext(g.ctx, g.output, 0, 0, row0, 0, 0, 0, 0, 0);
+  }
   g.final_streams = res;
   g.dsv41_final_pre_mix = carry;
   g.dsv41_kv_keys = std::move(kv_keys);
   g.dsv41_index_keys = std::move(index_keys);
   g.dsv41_index_masks = std::move(index_masks);
-  g.output = g.dsv41_layer_hi == g.n_layers
-      ? hc_pre_reference(g.ctx, res, carry)
-      : nullptr;
+  if (plan.active())
+    LOG_INFO("[DSV41-PROMPT-CLOSURE] prompt_end=%lld pos=%d tokens=%d layers=[%d,%d) "
+             "raw_rows=%llu ffn_rows=%llu output_row0=%d\n",
+             (long long)plan.prompt_end, shape.pos, shape.S, g.dsv41_layer_lo, g.dsv41_layer_hi,
+             (unsigned long long)raw_rows_total, (unsigned long long)ffn_rows_total, row0);
   return g.dsv41_layer_hi != g.n_layers || g.output != nullptr;
 }
 
@@ -4386,15 +5445,41 @@ bool build_v41_graph(FullGraph &g, const int *token_ids) {
   g.ctx = ggml_init(ip);
   if (!g.ctx)
     return false;
-  g.graph = ggml_new_graph_custom(g.ctx, kGraphSize, false);
+  g.graph = ggml_new_graph_custom(g.ctx, kV41GraphSize, false);
   if (!g.graph)
     return false;
 
-  g.input = host_input(g, g.ctx, GGML_TYPE_F32, {g.D, g.HC, g.S},
-                       (size_t)g.D * g.HC * g.S * sizeof(float),
-                       "dsv41_full_input");
+  // GPU prefill: the HC input streams are a graph-GPU input of the graph allocator (live until layer 0 has read them)
+  // and the run uploads them straight from the engine's stream buffer. As a host input the scheduler copied them into
+  // the graph workspace twice, once per view (2 x 640 MiB at 8K rows, 2 x 1.25 GiB at 16K).
+  // Every HC stream starts as a copy of the token embedding (hc_expand_embedding): upload the [D, S] embeddings and
+  // repeat them on the device, a quarter of the bytes (168 instead of 671 MB per 8K chunk).
+  g.input_embedding = nullptr;
+  if (!g.decode_mode && g.dsv41_layer_lo == 0 && g.S >= 1024 && v41_gpu_prefill_enabled() && g.cuda) {
+    g.input_embedding = ggml_new_tensor_3d(g.ctx, GGML_TYPE_F32, g.D, 1, g.S);
+    if (!g.input_embedding) return false;
+    ggml_set_input(g.input_embedding);
+    ggml_set_name(g.input_embedding, "dsv41_full_input_embedding");
+    ggml_backend_sched_set_tensor_backend(g.sched, g.input_embedding, g.cuda);
+    g.input = ggml_repeat_4d(g.ctx, g.input_embedding, g.D, g.HC, g.S, 1);
+    if (!g.input) return false;
+    ggml_set_name(g.input, "dsv41_full_input");
+    ggml_backend_sched_set_tensor_backend(g.sched, g.input, g.cuda);
+  } else {
+    g.input = host_input(g, g.ctx, GGML_TYPE_F32, {g.D, g.HC, g.S},
+                         (size_t)g.D * g.HC * g.S * sizeof(float),
+                         "dsv41_full_input");
+  }
   if (!g.input)
     return false;
+  g.dsv41_shape_leaves.clear();
+  g.dsv41_row_index = nullptr;  // after the input: the host-input path reads host_inputs[0]
+  if (!g.decode_mode && g.S > 1) {
+    g.dsv41_row_index = host_input(g, g.ctx, GGML_TYPE_I32, {g.S}, (size_t)g.S * sizeof(int32_t), "dsv41_row_index");
+    if (!g.dsv41_row_index) return false;
+    auto *rows = static_cast<int32_t *>(g.dsv41_row_index->data);
+    for (int i = 0; i < g.S; ++i) rows[i] = i;
+  }
   int32_t *pos_data = nullptr;
   g.positions = v41_host_i32(g, g.ctx, g.S, "dsv41_full_positions", &pos_data);
   if (!g.positions)
@@ -4503,15 +5588,35 @@ bool build_v41_graph(FullGraph &g, const int *token_ids) {
     ggml_set_output(g.dsv41_final_pre_mix);
     ggml_build_forward_expand(g.graph, g.dsv41_final_pre_mix);
   }
-  for (const auto &lt : g.dsv41_layers) {
-    ggml_set_output(lt.raw_kv);
-    ggml_build_forward_expand(g.graph, lt.raw_kv);
+  // The run reads back only raw_kv's last window rows and the compressor outputs' last S % ratio rows: those go to small
+  // outputs, so the [qh, S] tensors free like any temporary (as outputs, 40 layers x 2-3 x 32 MiB stayed allocated to
+  // the end of a 16K-row graph).
+  const int kv_window = g.engine->sliding_window > 0 ? g.engine->sliding_window : g.engine->max_t;
+  auto tail_rows = [&](ggml_tensor *t, int64_t rows, int64_t first) -> ggml_tensor * {
+    if (first <= 0) return t;
+    const int64_t row_floats = ggml_nelements(t) / rows;
+    return ggml_cont(g.ctx, ggml_view_1d(g.ctx, t, (rows - first) * row_floats, (size_t)first * row_floats * sizeof(float)));
+  };
+  for (auto &lt : g.dsv41_layers) {
+    const int64_t raw_rows = lt.raw_kv->ne[2];
+    lt.raw_first = ggml_is_contiguous(lt.raw_kv) ? (int)std::max<int64_t>(0, raw_rows - kv_window) : 0;
+    lt.raw_out = tail_rows(lt.raw_kv, raw_rows, lt.raw_first);
+    ggml_set_output(lt.raw_out);
+    ggml_build_forward_expand(g.graph, lt.raw_out);
     if (lt.comp_kv) {
-      ggml_set_output(lt.comp_kv);
-      ggml_build_forward_expand(g.graph, lt.comp_kv);
-      if (lt.comp_score) {
-        ggml_set_output(lt.comp_score);
-        ggml_build_forward_expand(g.graph, lt.comp_score);
+      const int64_t rows = g.S, tail = g.S % lt.ratio;
+      const bool cut = ggml_is_contiguous(lt.comp_kv) && ggml_nelements(lt.comp_kv) % rows == 0 &&
+                       (!lt.comp_score || (ggml_is_contiguous(lt.comp_score) && ggml_nelements(lt.comp_score) % rows == 0));
+      lt.comp_kv_tail = lt.comp_score_tail = nullptr;
+      if (tail > 0) {
+        lt.comp_kv_tail = cut ? tail_rows(lt.comp_kv, rows, rows - tail) : lt.comp_kv;
+        ggml_set_output(lt.comp_kv_tail);
+        ggml_build_forward_expand(g.graph, lt.comp_kv_tail);
+        if (lt.comp_score) {
+          lt.comp_score_tail = cut ? tail_rows(lt.comp_score, rows, rows - tail) : lt.comp_score;
+          ggml_set_output(lt.comp_score_tail);
+          ggml_build_forward_expand(g.graph, lt.comp_score_tail);
+        }
       }
       ggml_set_output(lt.keys);
       ggml_build_forward_expand(g.graph, lt.keys);
@@ -4550,7 +5655,12 @@ bool build_v41_graph(FullGraph &g, const int *token_ids) {
     LOG_ERROR("[GGML-DSV41-FULL] VRAM headroom check refused the graph (nodes=%d)\n", ggml_graph_n_nodes(g.graph));
     return false;
   }
-  if (!ggml_backend_sched_alloc_graph(g.sched, g.graph)) {
+  if (!v41_bind_shape_leaves(g)) {
+    LOG_ERROR("[GGML-DSV41-FULL] cannot bind the FILL shape sources\n");
+    return false;
+  }
+  const bool v41_alloc_ok = ggml_backend_sched_alloc_graph(g.sched, g.graph);
+  if (!v41_alloc_ok) {
     LOG_ERROR("[GGML-DSV41-FULL] scheduler graph allocation failed (nodes=%d)\n", ggml_graph_n_nodes(g.graph));
     return false;
   }
@@ -4577,6 +5687,7 @@ bool build_v41_graph(FullGraph &g, const int *token_ids) {
            std::count_if(c.dsv41_engram_layer_ids.begin(),
                          c.dsv41_engram_layer_ids.end(),
                          [&](int64_t l) { return l >= 0 && l < g.n_layers; }));
+  if (!g.dsv41_engram_embeddings.empty()) g.dsv41_engram_filled_tokens.assign(token_ids, token_ids + g.S);
   g.ready = true;
   return true;
 }
@@ -4793,7 +5904,7 @@ bool deepseek_v41_full_graph_prepare(StreamingEngine &engine, int S,
   int lo = engine.cluster_layer_hi > 0 ? engine.cluster_layer_lo : 0;
   int hi = engine.cluster_layer_hi > 0 ? engine.cluster_layer_hi : c.n_layers;
   int cut = 0;
-  if (engine.dsv41_prompt_skip && engine.cluster_layer_hi > 0 &&
+  if (engine.dsv41_prompt_skip && !engine.dsv41_prompt_skip_closure && engine.cluster_layer_hi > 0 &&
       engine.dsv41_prefill_prompt_end > 0) {
     const int skip = dsv41_prompt_skip_layer(c.n_layers, c.dsv4_compress_ratios,
                                              c.dsv41_engram_layer_ids);
@@ -4822,6 +5933,8 @@ bool v41_full_graph_prepare_range(StreamingEngine &engine, int S,
                                   int pos_base, const int *token_ids,
                                   int range_lo, int range_hi,
                                   bool check_continuation, int prompt_skip_cut) {
+  g_v41_attn_sub = std::max(0, engine.dsv41_prefill_graph_attn_sub);
+  g_v41_moe_sub = g_v41_attn_sub > 0 ? std::max(0, engine.dsv41_prefill_graph_moe_sub) : 0;
   if (!v41_full_graph_enabled() || S <= 1 || pos_base < 0 || !token_ids ||
       engine.family_ops.family != ModelFamily::DeepSeek_V41)
     return false;
@@ -4830,6 +5943,28 @@ bool v41_full_graph_prepare_range(StreamingEngine &engine, int S,
       c.dsv4_compress_ratios.size() < (size_t)c.n_layers)
     return false;
   if (check_continuation && pos_base > 0 && !deepseek_v41_prefill_continues_at(engine, pos_base)) return false;
+  int64_t closure_end = 0;
+  if (engine.dsv41_prompt_skip_closure &&
+      engine.dsv41_prefill_prompt_end >= (int64_t)pos_base + S) {
+    if (!v41_gpu_prefill_enabled()) {
+      LOG_ERROR("[DSV41-PROMPT-CLOSURE] requires GPU prefill\n");
+      engine.qwen4exp_full_graph_failure = "DeepSeek prompt closure requires GPU prefill";
+      return false;
+    }
+    if (zeromoe::graphsettings::active_settings().tun.cache_moe_graph.value == 0) {
+      LOG_ERROR("[DSV41-PROMPT-CLOSURE] requires graph cache MoE\n");
+      engine.qwen4exp_full_graph_failure = "DeepSeek prompt closure requires graph cache MoE";
+      return false;
+    }
+    const auto topology = dsv41_skip_topology(c.n_layers, c.dsv4_compress_ratios,
+        c.dsv41_kv_source_layers, c.dsv41_engram_layer_ids, c.sliding_window);
+    if (topology.layer < 0) {
+      LOG_ERROR("[DSV41-PROMPT-CLOSURE] unsupported topology: %s\n", topology.error.c_str());
+      engine.qwen4exp_full_graph_failure = "DeepSeek prompt closure topology is unsupported";
+      return false;
+    }
+    closure_end = engine.dsv41_prefill_prompt_end;
+  }
   int64_t reference_raw_floor = 0;
   const int window = c.sliding_window > 0 ? c.sliding_window : 128;
   if (engine.dsv41_prompt_skip && engine.cluster_layer_hi == c.n_layers &&
@@ -4844,11 +5979,26 @@ bool v41_full_graph_prepare_range(StreamingEngine &engine, int S,
       g_dsv41_graph->engine == &engine && g_dsv41_graph->S == S && g_dsv41_graph->pos_base == pos_base &&
       g_dsv41_graph->dsv41_layer_lo == range_lo && g_dsv41_graph->dsv41_layer_hi == range_hi &&
       g_dsv41_graph->dsv41_prompt_skip_cut == prompt_skip_cut &&
+      g_dsv41_graph->dsv41_closure_prompt_end == closure_end &&
+      (closure_end == 0 ||
+       (g_dsv41_graph->dsv41_closure_tap_layers == engine.spec_tap_request.layers &&
+        g_dsv41_graph->dsv41_closure_tap_window == engine.spec_tap_request.window)) &&
       g_dsv41_graph->dsv41_reference_raw_floor == reference_raw_floor) {
     g_dsv41_graph->dsv41_tokens = token_ids;
     for (auto &site : g_v41_prefill_sites)
-      site.token_ids = token_ids;
+      site.token_ids = token_ids + (site.pos_base - pos_base);
+    for (const auto &site : g_v41_cache_sites)
+      if (site->g == g_dsv41_graph.get())
+        site->tokens = token_ids + (site->pos_base - pos_base);
+    // A graph prepared for these exact tokens already holds their Engram rows: the bench and the prefill driver
+    // prepare the same chunk twice, and refilling read every row from storage again (0.6 s per 8K chunk, the row
+    // cache is smaller than one chunk). Skipping it leaves the hash state as the second call would: position 0
+    // recomputes the same history, and a later chunk returns the batch hashed at its build.
+    auto &filled = g_dsv41_graph->dsv41_engram_filled_tokens;
+    const bool engram_fresh = filled.size() == (size_t)S && std::equal(filled.begin(), filled.end(), token_ids);
+    if (!engram_fresh) filled.clear();
     for (const auto &[layer, tensor] : g_dsv41_graph->dsv41_engram_embeddings) {
+      if (engram_fresh) break;
       std::vector<float> rows;
       if (!deepseek41_engram_embedding_rows(engine, layer, S, pos_base,
                                             token_ids, rows) ||
@@ -4856,6 +6006,7 @@ bool v41_full_graph_prepare_range(StreamingEngine &engine, int S,
         return false;
       std::memcpy(tensor->data, rows.data(), rows.size() * sizeof(float));
     }
+    if (!engram_fresh && !g_dsv41_graph->dsv41_engram_embeddings.empty()) filled.assign(token_ids, token_ids + S);
     return true;
   }
   g_dsv41_graph.reset();
@@ -4866,6 +6017,9 @@ bool v41_full_graph_prepare_range(StreamingEngine &engine, int S,
   g->device = engine.gpu_device_id >= 0 ? engine.gpu_device_id : 0;
   g->S = S;
   g->pos_base = pos_base;
+  g->dsv41_closure_prompt_end = closure_end;
+  g->dsv41_closure_tap_layers = engine.spec_tap_request.layers;
+  g->dsv41_closure_tap_window = engine.spec_tap_request.window;
   g->dsv41_tokens = token_ids;
   g->D = c.hidden;
   g->HC = std::max(1, c.hc_mult);
@@ -4905,7 +6059,7 @@ bool v41_full_graph_prepare_range(StreamingEngine &engine, int S,
   }
   backends.push_back(g->cpu);
   g->sched = ggml_backend_sched_new(backends.data(), nullptr, (int)backends.size(),
-                                    kGraphSize, false, true);
+                                    kV41GraphSize, false, true);
   if (!g->sched)
     return false;
 
@@ -5039,11 +6193,35 @@ bool deepseek_v41_full_graph_run(StreamingEngine &engine, float *hidden_states,
     LOG_ERROR("[GGML-DSV41-FULL] refusing run: graph-owned MoE storage found\n");
     return false;
   }
+  const bool device_input = g.input_embedding && g.input_embedding->buffer &&
+                            !ggml_backend_buffer_is_host(g.input_embedding->buffer);
   if (engine.hc_stream_elems() < (size_t)g.D * g.HC * S ||
-      g.host_inputs.empty())
+      (!device_input && g.host_inputs.empty()))
     return false;
-  std::memcpy(g.host_inputs[0], engine.hc_stream_data(),
-              (size_t)g.D * g.HC * S * sizeof(float));
+  if (device_input) {
+    // The graph repeats the embeddings into the HC streams; they must be what the engine expanded.
+    const float *streams = engine.hc_stream_data();
+    for (const int row : {0, S - 1})
+      for (int h = 0; h < g.HC; ++h)
+        if (std::memcmp(streams + ((size_t)row * g.HC + h) * g.D, hidden_states + (size_t)row * g.D,
+                        (size_t)g.D * sizeof(float)) != 0) {
+          LOG_ERROR("[GGML-DSV41-FULL] prefill HC streams are not the expanded embeddings (row %d stream %d)\n", row, h);
+          return false;
+        }
+    ggml_backend_tensor_set(g.input_embedding, hidden_states, 0, (size_t)g.D * S * sizeof(float));
+  } else {
+    // 671 MB at 8K rows: one thread copies it in 0.25 s, so split it across the CPU pool.
+    const size_t total = (size_t)g.D * g.HC * S * sizeof(float);
+    auto *dst = static_cast<char *>(g.host_inputs[0]);
+    const auto *src = reinterpret_cast<const char *>(engine.hc_stream_data());
+    constexpr size_t kPart = 8u << 20;
+    const long long parts = (long long)((total + kPart - 1) / kPart);
+#pragma omp parallel for schedule(static)
+    for (long long i = 0; i < parts; ++i) {
+      const size_t off = (size_t)i * kPart;
+      std::memcpy(dst + off, src + off, std::min(kPart, total - off));
+    }
+  }
   // Use the same live physical-memory floor as host allocations. The former
   // graph-only 8 GiB check admitted compute after the host had lost most of
   // the headroom required to survive large pinned DDR pools.
@@ -5068,18 +6246,27 @@ bool deepseek_v41_full_graph_run(StreamingEngine &engine, float *hidden_states,
     std::vector<float> values((size_t)ggml_nelements(trace.tensor));
     ggml_backend_tensor_get(trace.tensor, values.data(), 0, values.size() * sizeof(float));
     if (trace.last_only) {
-      dsv41_trace::save(trace.label.c_str(), trace.layer, pos_base, values.data(), values.size());
+      dsv41_trace::save(trace.label.c_str(), trace.layer, trace.pos_base, values.data(), values.size());
       continue;
     }
-    const size_t row = values.size() / (size_t)S;
-    dsv41_trace::save(trace.label.c_str(), trace.layer, pos_base, values.data() + (S - 1) * row, row);
+    const size_t row = values.size() / (size_t)trace.rows;
+    dsv41_trace::save(trace.label.c_str(), trace.layer, trace.pos_base, values.data() + (trace.rows - 1) * row, row);
     const std::string seq_label = trace.label + "-seq";
-    dsv41_trace::save(seq_label.c_str(), trace.layer, pos_base, values.data(), values.size());
+    dsv41_trace::save(seq_label.c_str(), trace.layer, trace.pos_base, values.data(), values.size());
   }
 
-  ggml_backend_tensor_get(g.final_streams, engine.hc_stream_data(), 0,
-                          (size_t)g.D * g.HC * S * sizeof(float));
+  // A whole-model prefill reads its output from g.output; the next chunk or decode step expands new embeddings into
+  // the stream buffer. Only a layer range (the cluster's next range), the prompt-skip tail and the HC-mean fallback
+  // below read the final streams (671 MB per 8K chunk).
+  const bool streams_unused = g.input_embedding && g.dsv41_final_pre_mix && g.dsv41_layer_hi == g.n_layers &&
+                              g.dsv41_prompt_skip_cut <= 0;
+  if (!streams_unused)
+    ggml_backend_tensor_get(g.final_streams, engine.hc_stream_data(), 0,
+                            (size_t)g.D * g.HC * S * sizeof(float));
   if (g.dsv41_final_pre_mix) {
+    if (pos_base == 0) engine.dsv41_prefill_resume_floor = 0;
+    if (g.dsv41_closure_prompt_end > 0)
+      engine.dsv41_prefill_resume_floor = std::min<int64_t>(g.dsv41_closure_prompt_end, pos_base + S);
     const int qh = g.qk_nope + g.qk_rope;
     const int window = engine.sliding_window > 0 ? engine.sliding_window : engine.max_t;
     // A prompt's first chunk starts a new state; a later chunk appends its rows at pos_base.
@@ -5090,11 +6277,18 @@ bool deepseek_v41_full_graph_run(StreamingEngine &engine, float *hidden_states,
     if (engine.gpu) engine.gpu->dsv41_head_attention_invalidate();
     deepseek_v41_decode_forget_attention_state();
     for (const auto &lt : g.dsv41_layers) {
-      std::vector<float> raw((size_t)S * qh);
-      ggml_backend_tensor_get(lt.raw_kv, raw.data(), 0, raw.size() * sizeof(float));
-      for (int t = std::max(0, S - window); t < S; ++t)
-        std::memcpy(engine.KVc[(size_t)lt.layer] + (size_t)((pos_base + t) % window) * qh,
-                    raw.data() + (size_t)t * qh, (size_t)qh * sizeof(float));
+      const int raw_rows = static_cast<int>(lt.raw_kv->ne[2]);
+      // Only the last window rows reach the sliding cache: read just those (8K rows x 40 layers was 640 MiB).
+      const int first_raw = std::max(0, raw_rows - window);
+      std::vector<float> raw((size_t)(raw_rows - first_raw) * qh);
+      // raw_out holds raw_kv's rows from raw_first on.
+      if (!lt.raw_out || first_raw < lt.raw_first ||
+          ggml_nbytes(lt.raw_out) < (size_t)(raw_rows - lt.raw_first) * qh * sizeof(float)) return false;
+      ggml_backend_tensor_get(lt.raw_out, raw.data(), (size_t)(first_raw - lt.raw_first) * qh * sizeof(float),
+                              raw.size() * sizeof(float));
+      for (int t = first_raw; t < raw_rows; ++t)
+        std::memcpy(engine.KVc[(size_t)lt.layer] + (size_t)((lt.pos_base + t) % window) * qh,
+                    raw.data() + (size_t)(t - first_raw) * qh, (size_t)qh * sizeof(float));
       if (!lt.keys) continue;
       auto &state = engine.dsv41_compressed[(size_t)lt.layer];
       const int blocks = S / lt.ratio, first = pos_base / lt.ratio;
@@ -5108,12 +6302,14 @@ bool deepseek_v41_full_graph_run(StreamingEngine &engine, float *hidden_states,
       const int tail = S % lt.ratio;
       state.pending_count = tail;
       if (tail) {
-        const size_t offset = (size_t)(S - tail) * qh * sizeof(float);
-        ggml_backend_tensor_get(lt.comp_kv, state.pending_kv.data(), offset,
-                                (size_t)tail * qh * sizeof(float));
+        // The tails hold the last tail rows, or are the full tensors when those could not be cut.
+        const size_t bytes = (size_t)tail * qh * sizeof(float);
+        if (!lt.comp_kv_tail || (lt.comp_score && !lt.comp_score_tail) || ggml_nbytes(lt.comp_kv_tail) < bytes) return false;
+        const size_t offset = lt.comp_kv_tail == lt.comp_kv ? (size_t)(S - tail) * qh * sizeof(float) : 0;
+        ggml_backend_tensor_get(lt.comp_kv_tail, state.pending_kv.data(), offset, bytes);
         if (lt.comp_score)
-          ggml_backend_tensor_get(lt.comp_score, state.pending_score.data(), offset,
-                                  (size_t)tail * qh * sizeof(float));
+          ggml_backend_tensor_get(lt.comp_score_tail, state.pending_score.data(),
+                                  lt.comp_score_tail == lt.comp_score ? (size_t)(S - tail) * qh * sizeof(float) : 0, bytes);
       }
     }
     if (const int src = engine.dsv41_mirror_kv_source; src >= 0) {
@@ -5136,6 +6332,10 @@ bool deepseek_v41_full_graph_run(StreamingEngine &engine, float *hidden_states,
     engine.hc_final_pre_mix.resize((size_t)S * g.HC);
     ggml_backend_tensor_get(g.dsv41_final_pre_mix, engine.hc_final_pre_mix.data(), 0,
                             engine.hc_final_pre_mix.size() * sizeof(float));
+    if (g.dsv41_closure_prompt_end > 0) {
+      engine.spec_taps.prefill.clear();
+      engine.spec_taps.prefill_rows = 0;
+    }
     if (!g.dsv41_dspark_taps.empty()) {
       const size_t ntap = g.dsv41_dspark_taps.size(), rows = (size_t)g.dsv41_dspark_rows;
       std::vector<float> col(rows * g.D);

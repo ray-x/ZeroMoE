@@ -27,7 +27,9 @@ namespace zeromoe::dense_host {
 // With mla_host_paths (the GLM family) also:
 //   attn_kv_a: the GLM-DSA host path reads it and silently skips its work when the copy is missing.
 //   attn_k_b / attn_v_b: the layer-by-layer MLA path builds its WUK/WUV caches from them.
-// DeepSeek-V4.1 host attention and layered/shared-expert paths read attention and FFN weights.
+// DeepSeek-V4.1 host attention and layered/shared-expert paths read attention and FFN weights; when the full graph is
+// required for prefill and decode (cuda_moe_full_graph_decode_required) no layered path can run and the graph reads
+// the GPU copies, so those are released too.
 
 // Frees the host copy of every resident dense weight for which on_device(name, tensor) is true and that no host path
 // needs. Returns the bytes freed and logs freed and kept totals under `tag`.
@@ -43,7 +45,8 @@ size_t release_dense_host_copies(StreamingEngine &engine, OnDevice &&on_device, 
       continue;
     }
     if (dense_host_copy_needed(name, bytes, mla_host_paths,
-                               engine.family_ops.family == ModelFamily::DeepSeek_V41)) {
+                               engine.family_ops.family == ModelFamily::DeepSeek_V41 &&
+                                   !engine.cuda_moe_full_graph_decode_required)) {
       kept += bytes;
       ++kept_n;
       continue;

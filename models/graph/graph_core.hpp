@@ -104,6 +104,8 @@ struct GraphCore {
 
   // ---- tensors every family has ----------------------------------------------
   ggml_tensor *input = nullptr;          // [D, HC, S], host input
+  // DeepSeek V4.1 GPU prefill: [D, 1, S] token embeddings; input is their HC-fold repeat on the device.
+  ggml_tensor *input_embedding = nullptr;
   ggml_tensor *logits = nullptr;         // decode only: LM-head output
   ggml_tensor *output = nullptr;         // [D, S], after the HC mean
   ggml_tensor *final_streams = nullptr;

@@ -993,6 +993,16 @@ public:
     double kv_b =
         (double)(c.n_layers + 1) * max_ctx * (c.kv_lora + c.qk_rope) * 4.0;
     double kvb_b = (double)max_ctx * c.n_heads * (c.qk_nope + c.v_head) * 4.0;
+    if (engine.family_ops.family == ModelFamily::DeepSeek_V41) {
+      // DeepSeek V4.1 keeps no MLA latent cache on the host: a raw sliding window per layer, and each KV/index
+      // source's compressed rows (key + indexer key per position at most), F32.
+      const double qh = (double)(c.qk_nope + c.qk_rope);
+      const double window = c.sliding_window > 0 ? (double)c.sliding_window : (double)max_ctx;
+      const double sources = (double)(c.dsv41_kv_source_layers.size() + c.dsv41_index_source_layers.size());
+      kv_b = (double)c.n_layers * window * qh * 4.0 +
+             sources * (double)max_ctx * (qh + (double)c.dsv4_indexer_key_length) * 4.0;
+      kvb_b = 0.0;
+    }
 
     double slack = 1.2e9 + pc_b + ws_b + kv_b + kvb_b;
     double available_for_experts = (ram_gb * 1e9) - resident_bytes - slack;

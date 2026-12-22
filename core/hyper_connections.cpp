@@ -79,6 +79,8 @@ static void dump_hc_compare_vector(const char *base, const char *label,
 static bool check_finite_hc(const char* label, int layer_idx, const float* data, size_t n,
                             int row_width = 0) {
     int nan_count = 0, inf_count = 0;
+    // A prefill chunk checks 33M values per pass: serial, that held the GPUs idle for 25 ms between chunks.
+#pragma omp parallel for schedule(static) reduction(+ : nan_count, inf_count) if (n >= (size_t)1 << 20)
     for (size_t i = 0; i < n; ++i) {
         if (std::isnan(data[i])) ++nan_count;
         else if (std::isinf(data[i])) ++inf_count;
@@ -1089,15 +1091,23 @@ void hc_expand_embedding(StreamingEngine &engine, const float *hidden_states,
   // Structural repeat, no weights -- every one of the HC streams starts as
   // an identical copy of the token embedding (ggml_repeat_4d in
   // deepseek4.cpp's model-input handling).
+  // A prefill chunk writes S * HC * D floats (671 MB at 8K DeepSeek rows): 86 ms on one thread.
+  float *streams = engine.hc_stream_data();
+#pragma omp parallel for if (S >= 256) schedule(static)
   for (int s = 0; s < S; ++s) {
     const float *emb = hidden_states + (size_t)s * D;
     for (int h = 0; h < HC; ++h) {
-      std::memcpy(engine.hc_stream_data() + ((size_t)s * HC + h) * D,
+      std::memcpy(streams + ((size_t)s * HC + h) * D,
                   emb, (size_t)D * sizeof(float));
     }
   }
-  check_finite_hc("hc_stream_buf (post hc_expand_embedding)", -1,
-                  engine.hc_stream_data(), (size_t)S * HC * D, HC * D);
+  // The streams are copies of the embeddings: check those (a quarter of the floats) unless HC tracing wants the rows.
+  if (trace_gate("HC"))
+    check_finite_hc("hc_stream_buf (post hc_expand_embedding)", -1,
+                    streams, (size_t)S * HC * D, HC * D);
+  else
+    check_finite_hc("hc_stream_buf (post hc_expand_embedding)", -1,
+                    hidden_states, (size_t)S * D);
 
   // Hand the freshly expanded streams to the GPU and make the device copy
   // authoritative for the rest of this forward pass. This is the ONLY upload:

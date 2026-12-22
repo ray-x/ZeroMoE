@@ -402,6 +402,8 @@ public:
     std::vector<int> dsv41_decode_prefetch_layers;
     int dsv41_prefill_expert_rounds = 0;  // extra GPU rounds per layer for prefill experts without a VRAM slot
     int dsv41_prefill_helper_slots = 0;  // those rounds also on the second GPU, with this many staging slots there
+    int dsv41_prefill_graph_staging_slots = 0;  // graph-GPU staging the route node fills during the first pass
+    int dsv41_prefill_graph_attn_sub = 0, dsv41_prefill_graph_moe_sub = 0;  // rows per prefill sub-chunk (0: off)
     // Threads of the DeepSeek decode CPU lane; 0 = physical cores minus one, which stays free for the main thread
     // (graph submission, HTTP, monitoring).
     int dsv41_cpu_lane_threads = 0;
@@ -492,7 +494,9 @@ public:
     // Opt-in Basalt-style prompt skip. The cluster master sends the
     // absolute prompt end with each prefill chunk; zero disables pruning.
     bool dsv41_prompt_skip = false;
+    bool dsv41_prompt_skip_closure = false;
     int64_t dsv41_prefill_prompt_end = 0;
+    int64_t dsv41_prefill_resume_floor = 0;
     int cluster_layer_hi = 0;
     // EngineConfig::expert_repin / _swaps / _min_hits (decode-time re-pinning; DeepSeek V4.1 graph decode).
     bool expert_repin = false;

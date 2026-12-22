@@ -13,6 +13,7 @@ StepOutcome WorkerHandler::step_in_place(MsgType kind, const StepRef &ref, const
   for (std::uint32_t i = 0; i < ref.n_tokens; ++i) view.token_ids[i] = ref.token(i);
   view.boundary = ref.boundary; view.boundary_bytes = ref.boundary_bytes;
   view.carry = ref.carry; view.carry_bytes = ref.carry_bytes;
+  view.prompt_end = ref.prompt_end;
   ResultPayload r;
   const StepOutcome oc = step(kind, view, cancel, r, error);
   if (oc != StepOutcome::Ok) return oc;
@@ -374,8 +375,8 @@ Status MasterSession::collect(ResultPayload &out, std::string *reason) {
 
 Status MasterSession::step(bool prefill, const std::int32_t *tokens, std::uint32_t n_tokens, const void *boundary,
                            std::size_t boundary_bytes, const void *carry, std::size_t carry_bytes,
-                           ResultPayload &out, std::string *reason) {
-  Status st = submit(prefill, tokens, n_tokens, boundary, boundary_bytes, carry, carry_bytes, reason);
+                           ResultPayload &out, std::string *reason, std::uint32_t prompt_end) {
+  Status st = submit(prefill, tokens, n_tokens, boundary, boundary_bytes, carry, carry_bytes, reason, prompt_end);
   if (st != Status::Ok) return st;
   return collect(out, reason);
 }

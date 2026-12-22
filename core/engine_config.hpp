@@ -1396,6 +1396,11 @@ struct EngineConfig {
   // DDR so a graph upload cannot evict the only resident copy.
   int full_moe_vram_dynamic_slots = 0;
   bool full_moe_vram_dynamic_slots_explicit = false;
+  // Two vault GPUs, size-class pools: how much more of the dynamic reserve GPU 0 takes than its share of the slots
+  // (1 = proportional). Prefill stages a layer's misses in these slots on both cards; the 3090 uploads and computes
+  // them faster than the x8 5060 Ti, so the balance matters (DeepSeek V4.1 IQ1_M, host A, 16K prefill: 1 -> 487.6,
+  // 2 -> 534.8, 4 -> 571.4, 6 -> 563.1, 16 -> 546.4 tok/s).
+  double full_moe_vram_dynamic_primary_weight = 1.0;
   // DeepSeek compact cache: evictable slots wanted during decode (0: same as full_moe_vram_dynamic_slots). Above the
   // prefill count, the first decode step unpins each layer's coldest startup pins; the next prefill re-pins those
   // still resident. Prefill keeps its pins (fewer uploads), decode gets more reusable slots (fewer misses).
@@ -2296,6 +2301,7 @@ bool deepseek_shared_dynamic_split = false;  // DeepSeek size-class cache: sprea
   // worker to receive the absolute prompt end with each chunk; zero keeps
   // the legacy protocol and full-row graph.
   bool deepseek_prompt_skip = false;
+  bool deepseek_prompt_skip_closure = false;
 int deepseek_pin_device = -1;  // DeepSeek startup pins fill this CUDA device's slots first (-1: no preference); when it equals
                                // deepseek_miss_upload_device, each layer's hottest pins go there but its evictable slots stay
                                // there too, and the cooler pins fill the other GPU
@@ -2306,6 +2312,15 @@ std::string inkling_expert_placement;  // Inkling static resident-expert map (TS
 int deepseek_prefill_read_ahead = 0;  // DeepSeek prefill: read next-layer experts the router pilot names this often (0: off)
 // DeepSeek prefill rounds also on the second GPU: staging slots there, loaded over its own PCIe link (0: off).
 int deepseek_prefill_helper_slots = 18;
+// DeepSeek prefill: staging slots on the graph GPU (outside the cache) that the route node fills with the first
+// overflow experts right after the layer's demand uploads, so those copies overlap the first expert pass instead of
+// blocking the host in a round node (0: off).
+int deepseek_prefill_graph_staging_slots = 0;
+// DeepSeek V4.1 graph prefill of long chunks: attention, and each expert round's FFN, over at most this many rows at a
+// time (0: off; the FFN size needs the attention one). Bounds the graph workspace: an 8K chunk on an RTX 5060 Ti needs
+// 2048 / 2048.
+int deepseek_prefill_graph_attn_sub = 0;
+int deepseek_prefill_graph_moe_sub = 0;
 // DeepSeek size-class VRAM pools: classes shared by fewer than this many
 // layers merge into a larger class whose stride is row-aligned for every
 // member (1 disables merging; default 2 merges single-layer classes while
@@ -2564,15 +2579,22 @@ inline bool EngineConfig::load(const std::string &path) {
   inkling_draft_checkpoint = doc.root.get_str("inkling_draft_checkpoint");
   inkling_expert_placement = doc.root.get_str("inkling_expert_placement");
   deepseek_pin_device = (int)doc.root.get_int("deepseek_pin_device", -1);
-  deepseek_prefill_expert_rounds = (int)std::clamp<long long>(doc.root.get_int("deepseek_prefill_expert_rounds", 7), 0, 16);
+  deepseek_prefill_expert_rounds = (int)std::clamp<long long>(doc.root.get_int("deepseek_prefill_expert_rounds", 7), 0, 32);
   deepseek_cpu_lane_threads = (int)std::clamp<long long>(doc.root.get_int("deepseek_cpu_lane_threads", 0), 0, 64);
   deepseek_prefill_read_ahead = (int)std::max<long long>(doc.root.get_int("deepseek_prefill_read_ahead", 0), 0);
   deepseek_prefill_helper_slots = (int)std::clamp<long long>(doc.root.get_int("deepseek_prefill_helper_slots", 18), 0, 256);
+  deepseek_prefill_graph_staging_slots = (int)std::clamp<long long>(
+      doc.root.get_int("deepseek_prefill_graph_staging_slots", 0), 0, 512);
+  deepseek_prefill_graph_attn_sub = (int)std::clamp<long long>(
+      doc.root.get_int("deepseek_prefill_graph_attn_sub", 0), 0, 65536);
+  deepseek_prefill_graph_moe_sub = (int)std::clamp<long long>(
+      doc.root.get_int("deepseek_prefill_graph_moe_sub", 0), 0, 65536);
   deepseek_size_class_merge_min_layers = (int)std::clamp<long long>(
       doc.root.get_int("deepseek_size_class_merge_min_layers", 2), 1, 64);
   deepseek_miss_upload_device = (int)doc.root.get_int("deepseek_miss_upload_device", -1);
   deepseek_shared_dynamic_split = doc.root.get_bool("deepseek_shared_dynamic_split", false);
   deepseek_prompt_skip = doc.root.get_bool("deepseek_prompt_skip", false);
+  deepseek_prompt_skip_closure = doc.root.get_bool("deepseek_prompt_skip_closure", false);
   free_dense_host_copies = doc.root.get_bool("free_dense_host_copies", true);
   dspark_model_path = doc.root.get_str("dspark_model_path");
   dspark_draft_vocab = doc.root.get_str("dspark_draft_vocab");
@@ -3057,6 +3079,12 @@ inline bool EngineConfig::load(const std::string &path) {
   full_moe_vram_dynamic_slots =
       (int)doc.root.get_int("full_moe_vram_dynamic_slots", full_moe_vram_dynamic_slots);
   full_moe_vram_dynamic_slots_explicit = doc.root.has("full_moe_vram_dynamic_slots");
+  full_moe_vram_dynamic_primary_weight =
+      doc.root.get_double("full_moe_vram_dynamic_primary_weight", full_moe_vram_dynamic_primary_weight);
+  if (!(full_moe_vram_dynamic_primary_weight > 0.0) || full_moe_vram_dynamic_primary_weight > 1000.0) {
+    std::cerr << "[CONFIG] full_moe_vram_dynamic_primary_weight must be in (0, 1000]\n";
+    return false;
+  }
   full_moe_vram_decode_dynamic_slots = std::max(
       0, (int)doc.root.get_int("full_moe_vram_decode_dynamic_slots", full_moe_vram_decode_dynamic_slots));
   full_moe_host_headroom_gb =

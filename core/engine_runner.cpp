@@ -277,7 +277,8 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
   engine.prefill_batch_tokens = config.prefill_batch_tokens;
   engine.cluster_split_layer = config.cluster_split_layer;
   engine.cluster_layer_lo = config.cluster_layer_lo;
-  engine.dsv41_prompt_skip = config.deepseek_prompt_skip;
+  engine.dsv41_prompt_skip = config.deepseek_prompt_skip || config.deepseek_prompt_skip_closure;
+  engine.dsv41_prompt_skip_closure = config.deepseek_prompt_skip_closure;
   engine.cluster_layer_hi = config.cluster_layer_hi;
   engine.expert_repin = config.expert_repin;
   engine.expert_repin_swaps = config.expert_repin_swaps;
@@ -358,6 +359,9 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
   engine.dsv41_decode_prefetch_layers = config.deepseek_decode_prefetch_layers;
   engine.dsv41_prefill_expert_rounds = config.deepseek_prefill_expert_rounds;
   engine.dsv41_prefill_helper_slots = config.deepseek_prefill_helper_slots;
+  engine.dsv41_prefill_graph_staging_slots = config.deepseek_prefill_graph_staging_slots;
+  engine.dsv41_prefill_graph_attn_sub = config.deepseek_prefill_graph_attn_sub;
+  engine.dsv41_prefill_graph_moe_sub = config.deepseek_prefill_graph_moe_sub;
   engine.dsv41_prefill_read_ahead = config.deepseek_prefill_read_ahead;
   engine.dsv41_cpu_lane_threads = config.deepseek_cpu_lane_threads;
   engine.inkling_draft_checkpoint = config.inkling_draft_checkpoint;

@@ -22,6 +22,7 @@
 #include "drafter_factory.hpp"
 #include "ggml.h"
 #include "ggml_deepseek_v41_graph.hpp"
+#include "dsv41_engram.hpp"
 #include "ggml_glm5next_graph.hpp"
 #include "pipeline.hpp"
 #include "graph_settings_global.hpp"
@@ -269,6 +270,14 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
   HelloInfo mine;
   mine.role = NodeRole::Worker;
   mine.build_id = "range-net-2:" ZEROMOE_GIT_COMMIT;
+  if (dsv41 && engine.dsv41_prompt_skip_closure) {
+    // The worker's range must hold the skip layer (20). Below 20 every layer runs every row; DSpark tap rows are only
+    // synchronized at split 20.
+    if (lo > 20 || (lo != 20 && engine.spec_tap_request.active()))
+      return std::unexpected("net worker: DeepSeek prompt closure requires a split at or below layer 20 "
+                             "(exactly 20 with DSpark taps)");
+    mine.build_id += ":dsv41-closure";
+  }
   mine.model_id = model_inventory_id(engine);
   mine.architecture = arch_name(engine);
   mine.n_layers = static_cast<std::uint32_t>(NL);
@@ -451,6 +460,9 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
     const int S = static_cast<int>(sv.n_tokens);
     const bool is_prefill = kind == MsgType::PrefillChunk;
     engine.dsv41_prefill_prompt_end = is_prefill ? sv.prompt_end : 0;
+    if (dsv41 && is_prefill && engine.dsv41_prompt_skip_closure && sv.prompt_end == 0)
+      LOG_WARN("[NET-WORKER] prompt closure is enabled but prefill pos=%u arrived without a prompt end; "
+               "running the full graph\n", sv.pos_base);
     // No ROLLBACK since the last verify pass: the master kept all of it.
     if (pending_S && !commit_pending(pending_S, e)) return StepOutcome::Failed;
     if (dsv41 && !is_prefill && S > 1) return verify_step(sv, r, e);
@@ -662,6 +674,9 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
   const int HC = plain ? 1 : c.hc_mult;
   if (HC <= 1 && !plain) return std::unexpected("net master: needs a hyper-connection model (qwen4exp) or glm-dsa");
   if (lo != 0 || hi >= NL) return std::unexpected("net master: the master owns the head range [0, K) with K < N");
+  if (dsv41 && engine.dsv41_prompt_skip_closure && (hi > 20 || (hi != 20 && engine.spec_tap_request.active())))
+    return std::unexpected("net master: DeepSeek prompt closure requires a split at or below layer 20 "
+                           "(exactly 20 with DSpark taps)");
   if (live <= 0) return std::unexpected("net master: --cluster-live-steps N is required");
   std::vector<int> prompt;
   std::string err;
@@ -700,6 +715,8 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
   HelloInfo mine;
   mine.role = NodeRole::Master;
   mine.build_id = "range-net-2:" ZEROMOE_GIT_COMMIT;
+  if (dsv41 && engine.dsv41_prompt_skip_closure)
+    mine.build_id += ":dsv41-closure";
   mine.model_id = model_inventory_id(engine);
   mine.architecture = arch_name(engine);
   mine.n_layers = static_cast<std::uint32_t>(NL);
@@ -777,8 +794,10 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
         carry_bytes = step_carry.size() * sizeof(float);
       }
     }
+    const std::uint32_t prompt_end =
+        is_prefill && engine.dsv41_prompt_skip ? static_cast<std::uint32_t>(prompt.size()) : 0;
     const Status st = ms.step(is_prefill, tok.data(), static_cast<std::uint32_t>(S),
-                              boundary, bytes, carry, carry_bytes, out, &why);
+                              boundary, bytes, carry, carry_bytes, out, &why, prompt_end);
     const double rtt_ms = ms_since(t_rtt);
     if (st != Status::Ok) return std::unexpected(std::string("step: ") + status_name(st) + " " + why);
     if (out.ids.empty()) return std::unexpected("empty result");
@@ -810,6 +829,14 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
   // GLM (plain residual): the prompt goes in chunks of at most prefill_chunk_tokens(), so the prefill graph's VRAM
   // workspace is bounded no matter how long the prompt is (each range continues its prefill at the chunk's position).
   const int chunk = plain ? glm_cluster_prefill_chunk(engine) : dsv41_cluster_prefill_chunk(n);
+  // Read this range's Engram rows for the whole prompt in the background, so a chunk's graph build finds them cached.
+  struct JoinOnExit {
+    std::thread t;
+    ~JoinOnExit() { if (t.joinable()) t.join(); }
+  } engram_prefetch;
+  if (dsv41)
+    deepseek41_engram_prefetch_prompt(engine, engine.cluster_layer_lo, engine.cluster_layer_hi, prompt,
+                                      engram_prefetch.t);
   std::expected<int, std::string> first = std::unexpected(std::string("empty prompt"));
   if (dsv41 && chunk < n) {
     // Pipelined chunks: this range computes chunk k + 1 while the worker computes chunk k (one step in flight).

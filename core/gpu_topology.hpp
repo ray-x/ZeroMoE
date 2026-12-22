@@ -533,6 +533,8 @@ public:
     // hot set byte-efficient.
     int expert_compact_shared_dynamic_slots = 0;
     int expert_compact_shared_dynamic_gpu_id = -1;
+    // Weight of the primary (decode upload) GPU in dividing the dynamic reserve; 1 = proportional to physical slots.
+    double expert_compact_dynamic_primary_weight = 1.0;
     // One region per aligned expert stride. A single-stride model therefore
     // has one pool shared by every layer; mixed-quant models have a few.
     bool expert_size_class_layout = false;
@@ -1764,6 +1766,8 @@ public:
         expert_compact_shared_dynamic_gpu_id = expert_compact_layout
             ? compact_shared_dynamic_gpu_id : -1;
         expert_size_class_layout = expert_compact_layout && compact_size_class_layout;
+        expert_compact_dynamic_primary_weight = config && config->full_moe_vram_dynamic_primary_weight > 0.0
+            ? config->full_moe_vram_dynamic_primary_weight : 1.0;
         expert_size_class_min_layers = config
             ? std::max(1, config->deepseek_size_class_merge_min_layers)
             : kCompactSizeClassMinLayers;
@@ -1988,8 +1992,12 @@ public:
                         long double best_fraction = 0;
                         for (size_t i = 0; i < vault_gpus.size(); ++i) {
                             if (dynamic_requests[i] >= physical_totals[i]) continue;
+                            const int primary_id = expert_compact_shared_dynamic_gpu_id >= 0
+                                ? expert_compact_shared_dynamic_gpu_id : 0;
+                            const long double wi = devices[(size_t)vault_gpus[i]].id == primary_id
+                                ? (long double)expert_compact_dynamic_primary_weight : 1.0L;
                             const long double fraction = physical_totals[i]
-                                ? (long double)dynamic_requests[i] / (long double)physical_totals[i]
+                                ? (long double)dynamic_requests[i] / ((long double)physical_totals[i] * wi)
                                 : 1.0L;
                             if (best < 0 || fraction < best_fraction) {
                                 best = (int)i;

@@ -2305,8 +2305,16 @@ DecodeGraph *find_verify_graph(const StreamingEngine *e, int lo, int hi, int S) 
   return nullptr;
 }
 
+bool v41_prefill_position_valid(const StreamingEngine &e, int pos) {
+  if (pos >= e.dsv41_prefill_resume_floor) return true;
+  LOG_ERROR("[DSV41-PROMPT-CLOSURE] position %d is below completed prefill boundary %lld\n",
+            pos, (long long)e.dsv41_prefill_resume_floor);
+  return false;
+}
+
 bool decode_prepare_range(StreamingEngine &e, int lo, int hi, int pos,
                           const int *token_ids, int S = 1) {
+  if (!v41_prefill_position_valid(e, pos)) return false;
   if (!deepseek_v41_full_graph_decode_enabled() || !token_ids ||
       e.mtp_enabled || e.family_ops.family != ModelFamily::DeepSeek_V41 ||
       pos < 0 || pos >= e.max_t) return false;
@@ -2426,6 +2434,7 @@ void v41_repin_after_pass();
 bool deepseek_v41_full_graph_decode_run(StreamingEngine &e, float *hidden,
                                         int pos, const int *ids,
                                         float *logits, int vocab) {
+  if (!v41_prefill_position_valid(e, pos)) return false;
   if (!decode || !decode->ready || decode->engine != &e || !hidden || !ids ||
       runtime_engine != &e || !runtime_ram || !runtime_prefetch ||
       !runtime_scratch || pos < 0 || pos >= e.max_t) return false;
@@ -2538,6 +2547,8 @@ bool deepseek_v41_full_graph_decode_run(StreamingEngine &e, float *hidden,
              "router_pilot=%.3f ms logits_head=%.3f ms\n",
              static_cast<unsigned long long>(g.runs), node_ms[0], node_ms[1],
              node_ms[2], node_ms[3], node_ms[4], node_ms[5]);
+  if (e.dsv41_prompt_skip_closure && pos + 1 == e.dsv41_prefill_prompt_end)
+    e.dsv41_prefill_resume_floor = e.dsv41_prefill_prompt_end;
   return true;
 }
 
@@ -2557,6 +2568,7 @@ int read_dspark_taps(const DecodeGraph &g, float *dst, int S) {
 
 bool deepseek_v41_decode_range_run(StreamingEngine &e, int lo, int hi, int pos, const int *ids,
                                    const DsvRangeIO &io) {
+  if (!v41_prefill_position_valid(e, pos)) return false;
   DecodeGraph *gp = find_range_graph(&e, lo, hi);
   if (!gp || !gp->ready || !ids || !io.streams_in || !io.carry_in || !gp->hc_carry_in ||
       runtime_engine != &e || !runtime_ram || !runtime_prefetch || !runtime_scratch ||
@@ -2617,6 +2629,8 @@ bool deepseek_v41_decode_range_run(StreamingEngine &e, int lo, int hi, int pos, 
   if (++g.runs <= 2)
     LOG_INFO("[GGML-DSV41-DECODE] range [%d,%d) run=%llu pos=%d compute=%.3f ms\n", g.layer_lo, g.layer_hi,
              static_cast<unsigned long long>(g.runs), pos, ms);
+  if (e.dsv41_prompt_skip_closure && g.layer_hi == g.n_layers && pos + 1 == e.dsv41_prefill_prompt_end)
+    e.dsv41_prefill_resume_floor = e.dsv41_prefill_prompt_end;
   return true;
 }
 
@@ -2646,6 +2660,7 @@ bool deepseek_v41_verify_prepare(StreamingEngine &e, int lo, int hi, int S) {
 
 bool deepseek_v41_verify_run(StreamingEngine &e, int lo, int hi, int pos, int S, const int *ids,
                              const DsvRangeIO &io, double *compute_ms) {
+  if (!v41_prefill_position_valid(e, pos)) return false;
   if (hi < 0) hi = e.model_file.architecture_config.n_layers;
   DecodeGraph *gp = find_verify_graph(&e, lo, hi, S);
   if (!gp || !gp->ready || !ids || !io.streams_in || !io.carry_in || !gp->hc_carry_in ||
@@ -2742,6 +2757,7 @@ void v41_repin_after_pass() {
   g_v41_repin_calls.fetch_add(1, std::memory_order_relaxed);
 }
 bool deepseek_v41_decode_rewind(StreamingEngine &e, int pos) {
+  if (!v41_prefill_position_valid(e, pos)) return false;
   bool any = false;
   auto rewind = [&](DecodeGraph *g) {
     if (g && g->engine == &e && g->S == 1 && g->raw_last_pos >= pos) { g->raw_last_pos = pos - 1; any = true; }
