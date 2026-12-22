@@ -2721,3 +2721,217 @@ sweep on UD plain gave: `expert_evict_freq_bonus` 4096 = 26.3 decode / 100.8 pre
 100.7 (governors `performance`). The opt-in decode-demand ranking policy was then implemented on unmerged branch commit
 `ca5f4e81` (`deepseek_decode_evict_policy` = `current` default / `bounded` / `lru`); candidate timing is pending because
 a host reboot reset both CPU governors to `powersave`. The merged master does not include `ca5f4e81`.
+
+## DeepSeek V4.1 UD-IQ1_M single-host prefill at 16K tokens, RTX 3090 + RTX 5060 Ti (2026-12-19)
+
+Model `DeepSeek-V4.1-Flash-1017-UD-IQ1_M-00001-of-00005.gguf` (UD-IQ1_M), host A (RTX 3090 24 GB + RTX 5060 Ti 16 GB, PCIe gen 3 x16/x8,
+Xeon W-2235, ~125 GiB RAM), prompt-skip closure on, Basalt's 16,384-token community fixture, `--bench-ngen 8`, branch
+`perf/dsv41-prefill-closure` at `a1547c7e`. Goal was 1,000 tok/s; **not reached**. Prefill is the engine's `[PREFILL]` line; every row is the full
+16K prompt. Config: `single-host-a-res-v3.toml` (3090 `moe_cache_gb = 12.5`, 5060 Ti 14.5), `ZEROMOE_DSV41_PREFILL_ATTN_SUB=2048`,
+`ZEROMOE_DSV41_PREFILL_MOE_SUB=2048` (temporary env toggles) for the 8,192-row rows.
+
+| change | 16K prefill | note |
+|---|---|---|
+| 3,072-row chunks (starting point) | 306.6 tok/s | |
+| 6,144-row chunks | 381.2 tok/s | |
+| 8,192-row chunks | 442.7 tok/s | |
+| + `full_moe_vram_dynamic_slots = 500` | 487.9 tok/s | |
+| + `full_moe_vram_dynamic_slots = 700` | **524.3, 524.7 tok/s** | decode 18.5 tok/s; `check_full_graph_moe_run.py --full-fit` PASS; min MemAvailable 6.0 GB |
+| 850 / 770 (+ larger VRAM caches) dynamic slots | host OOM kill | 700 is the ceiling at this host RAM |
+| ping-pong rounds, helper slots 8 / 60, one 16,384-row chunk | lost / OOM / does not fit | see `build_mtp_results/2026-12-18-dsv41-iq1m-hosta/STATUS.md` |
+
+Parity against the previous binary (`c6deb28e`, 8K prompt, 8 decode steps; llama.cpp cannot load this model on host A): defaults at 3,072 rows are bit-exact
+(cosine 1) since `a1547c7e`; 8,192 rows, attention sub-slicing and dynamic slots reorder rounding (cosine 0.98-0.997, top-1 8/8), the same spread the old binary
+shows between 2,048 and 3,072 rows. No teacher-forced llama.cpp comparison for this model on host A.
+
+### Dynamic-slot split between the two cards (2026-12-20, `full_moe_vram_dynamic_primary_weight`)
+
+The 16K profile showed the route node stages a layer's misses in the dynamic slots on both cards (layer 10: 87 on the 3090, 100 on the
+5060 Ti), and the 5060 Ti chain (upload ~7 GB/s, then expert matmul ~1.9x slower) was the critical path of every heavy layer. The new root key
+`full_moe_vram_dynamic_primary_weight` (default 1 = proportional to physical slots, unchanged behaviour) gives the decode/graph GPU a larger share
+of the dynamic reserve. Same config as the table above (500 dynamic slots, 8,192-row chunks, `host_ram_gb = 124.5`), 16K prompt:
+
+| weight | 3090 / 5060 Ti dynamic slots | 16K prefill |
+|---|---|---|
+| 1 | 232 / 268 | 487.6-487.9 tok/s |
+| 2 | 316 / 184 | 534.8 |
+| **4** | 387 / 113 | **571.4** (562.1 via the config key, `check_full_graph_moe_run.py --full-fit` PASS) |
+| 6 | 419 / 81 | 563.1 |
+| 16 | 466 / 34 | 546.4 |
+
+Parity vs the previous binary (`c6deb28e`, 8K prompt, 8 decode steps): cosine 0.989-0.997, top-1 8/8, the same rounding-order band as the other variants.
+A 700-slot run at weight 4 was killed by the host (exit 137, the known host-RAM edge); use 500 slots with this setting. Goal of 1,000 tok/s still not reached.
+
+
+### Next-layer prefetch through the post-merge gate (2026-12-20)
+
+The route node's lookahead issued uploads for the next layer only while the current layer's staged experts left dynamic slots free; on 36 of 40
+layer-chunks they did not (`prefetched=0`), and the loop stopped at the first failed upload. Now the remaining pilot candidates wait for the
+prefetch gate, which runs after the layer's FFN merge, releases that layer's slot holds (the copy streams already wait on the gate event) and then
+issues the uploads, so they overlap the next layer's attention. Same config as above (weight 4, 500 dynamic slots, 8,192-row chunks), 16K prompt:
+**605.7 tok/s** (was 562-571), demand misses 9,612 -> 4,740, layer-chunks with prefetch 5/40 -> 40/40, `check_full_graph_moe_run.py --full-fit` PASS, decode 18.7 tok/s.
+Parity vs `c6deb28e` (8K prompt, 8 steps): cosine 0.984-0.996, top-1 8/8. Goal of 1,000 tok/s still not reached.
+
+### One cross-GPU return per layer in prefill (2026-12-20)
+
+The 16K profile (`p8`) showed each heavy layer returning two [D, S] f32 partial sums from the 5060 Ti to the 3090 through host memory (~25 ms each at
+8,192 rows): the first-pass pool branch, then the helper's running sum. The first-pass branch now stays on the 5060 Ti and is added to the helper sum
+before the single return; the round nodes still wait for it. 16K prefill **628.9 tok/s** (was 605.7; weight 4, 500 slots, 8,192-row chunks),
+`check_full_graph_moe_run.py --full-fit` PASS, decode 18.3 tok/s.
+Parity vs `c6deb28e` (8K prompt, 8 steps): 0.968-0.996, top-1 8/8. At 3,072 rows with defaults, where the previous commit was bit-exact (cosine 1), this change gives
+0.969-0.996: the difference is only the fp32 summation order of the partial sums (the old binary's own 2,048 vs 3,072 rows spread is 0.990-0.997).
+Goal of 1,000 tok/s still not reached.
+
+### 1214 model: host-side gaps, masked-route skip, fused indexer and activation (2026-12-20)
+
+Model `DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf` (local copy of the 1214 UD-IQ1_M upload) with the **1017** Engram sidecar
+`DeepSeek-V4.1-Flash-1017-engram-IQ4_NL.gguf` (test only; the 1214 Engram file was not copied before host B went down). Host A (RTX 3090 +
+RTX 5060 Ti, PCIe gen 3), same 16K fixture and env toggles as above, `single-host-a-1214.toml` + `full_moe_vram_dynamic_slots = 500`,
+`full_moe_vram_dynamic_primary_weight = 4.0`, `prefill_batch_tokens = 8192`, `graph_engram_cache_mb = 400`. Single runs unless noted;
+branch `perf/dsv41-prefill-closure` (temporary timing probes in two WIP commits, to be reverted before merge).
+
+| change (commit) | 16K prefill | note |
+|---|---|---|
+| baseline `322ae8e4` on the 1214 model | 623.1 tok/s | |
+| skip the duplicate Engram row refill, parallel graph-input copy (`cd1ffc61`) | 665.5 | the cached path refilled rows the build had just filled (0.6 s per chunk) |
+| read later chunks' Engram rows during chunk 1 (`0707bd2c`) | 670.5 | noise on this fixture (its second half repeats the first); kept for non-repeating prompts |
+| skip masked routes in the first expert pass (`9d7ecb6f`) | 697.1 | 8K prompt 603.5 -> 632.1 |
+| fused lightning indexer (`GGML_OP_LIGHTNING_INDEXER`) for the block scores (`9c07d905`) | 723.7 | removes the permute copies (`cpy_scalar` 1.47 s); chunk-2 workspace 4.65 -> 4.27 GiB |
+| pairwise join of the indexer's chunk masks (`fea64eda`) | 725.1 | exact |
+| read only the sliding window's raw KV rows; allocate the layer scratch before the first prompt (`c8f1ef6f`) | 740.4, 740.3, 742.7 | KV state 0.17 -> 0.01 s per chunk; first-prompt scratch 0.25 s out of the request |
+| batch the Engram row-cache lookups, gather straight into the graph input (`efc407ec`) | 752.9 | chunk-2 Engram fill 463 -> 151 ms |
+| one `SWIGLU_CLAMP` node for the routed clamped activation, 3090 only (`afb3b6fe`) | 760.6 | TTFT 23.1 s, decode 16.3 tok/s, `check_full_graph_moe_run.py --full-fit` PASS, provenance PASS |
+| prefill workspace cuts: planned graph-allocator placement (ggml patch 0050), in-place row joins, shared FILL shapes, KV tail outputs (`79c71aa6`..`88829ae1`) | 763.6, 764.4 | speed-neutral; 3090 graph buffer 3.23 -> 2.44 GiB at 8K, 8.67 -> 5.00 GiB at 16K |
+| the 3090's copy stream no longer waits for the FFN-input copy to the 5060 Ti (`daf2d968`) | 787.7, 791.6 | 54 route gaps 1.46 -> 0.19 s (the 3090's MoE waited behind the host-staged 160 MiB copy); full-fit PASS, provenance PASS; parity below |
+
+| extra rounds wait only for the 3090's first pass, not the 5060 Ti's (`dd34de32`) | 799.5, 797.6 | the CPU round node no longer synchronizes the helper stream (9-51 ms per layer) |
+| the 5060 Ti takes up to half of an extra round (`8a7a7734`, `3be7269a`); helper input only from this layer's copy (`d61f2e5c`) | 801.0, 807.5; clean `1ea05e17`: **802.2, 799.1** | full-fit PASS, provenance PASS; 12/24 helper slots and ping-pong (722.4) re-tested on this basis: no gain |
+
+Prefill numerics on host A (2026-12-20): moving experts between rounds or GPUs changes the fp32 summation order (~1e-5 in a few rows),
+and near-tied top-6 routes then flip (layer 1: 7 of 4,096 rows with a different expert set, 6th-place weights within 0.005). The flips
+grow through the layers, so decode logits after a placement change differ by cosine 0.97-0.999 (step 2 down to 0.78), top-1 8/8. Shown by
+same-input traces: layer 0 bitwise-close in every row, every routed expert computed exactly once, every slot's bytes equal to the GGUF,
+both GPUs' IQ1_M MUL_MAT_ID exact at prefill shapes (test-backend-ops), each placement deterministic with and without
+CUDA_LAUNCH_BLOCKING. Without the helper (`deepseek_prefill_helper_slots = 0`) the logits differ from the helper runs by the same amount.
+Compare placements with per-layer route sets, not logit cosine alone.
+
+Parity at `daf2d968` (8K prompt, 8 greedy steps): vs `par15-head` cosine 0.99898-0.999996, top-1 8/8; two runs of this binary against each other
+0.99831-0.999997, top-1 8/8, so within run-to-run noise. Ungating the 5060 Ti's copy stream as well: 784.4, 792.5 (no difference, gate kept).
+
+One 16,384-row chunk after the workspace cuts (2026-12-20): fits with caches 11.5/13.5 GB, `full_moe_vram_dynamic_slots = 260`,
+`graph_engram_cache_mb = 128`, `full_moe_host_headroom_gb = 6`: 696.5 tok/s vs 649.6 for 8K chunks at the same settings (+7.2%, rounds 366 -> 183),
+but below 764.4 for 8K chunks with 500 dynamic slots. Host RAM (each VRAM dynamic slot pushes one expert to DDR under full residency) is the limit;
+8K chunks stay the default on host A.
+
+Parity at `afb3b6fe` vs the fused-indexer run (8K prompt, 8 greedy decode steps): cosine 0.99902-0.99999, top-1 8/8 (not bitwise; run-to-run expert
+placement already changes the fp32 summation order). The masked-route skip alone: 0.99912-0.999996 vs its parent; the fused indexer: 0.99240-0.99997.
+
+Tried and rejected (do not retest on this basis):
+- Prefill borrowing of idle larger size-class dynamic slots for layers 0-4: 703.2 vs 725.1 (only class 1 is row-aligned for IQ1_M; the extra
+  MUL_MAT_ID branch and eviction of the next layer's prefetch cost more than the saved rounds).
+- `SWIGLU_CLAMP` on the 5060 Ti too: CUDA pool out of memory (GLU is not in-place in the graph allocator, the four-op chain reuses the gate/up
+  buffers); with `MOE_SUB=1024` to make room 725.4.
+- Helper slots 30 / 9: 721.1 / 707.3 (18 stays). Dynamic primary weight 6 / 3: 753.8 / 748.5 (4 stays).
+- One 16,384-row chunk: the 3090 needs an 8.67 GiB graph buffer (live-set estimate 3.85 GiB); `moe_cache_gb` 9.5 exceeds the DDR budget, 10.5 still
+  fails the graph allocation and the 16K scratch then gets the process OOM-killed.
+
+Profile at `efc407ec` (nsys, 16K): window 21.4 s, 3090 kernels 12.1 s (`mul_mat_q` 4.85, flash attention 1.79, lightning indexer 1.38, mapped return
+copy 0.59), 5060 Ti kernels 6.5 s (`mul_mat_q` 2.38, return copy to host 1.10, ids helper 0.68, clamp/silu/mul 1.31). 3090 idle: waiting on the
+5060 Ti 2.3 s, uploads only 3.0 s, peer copies 1.0 s, nothing on the GPUs 2.9 s. H2D 65.7 GB to the 3090 + 32.8 GB to the 5060 Ti per 16K prompt
+(each 8K chunk restreams most non-resident experts). Goal of 1,000 tok/s still not reached.
+
+### 1214 model: 1,000 tok/s reached (2026-12-21)
+
+Same model files, host, fixture and env toggles (`ZEROMOE_DSV41_PREFILL_ATTN_SUB=2048 ZEROMOE_DSV41_PREFILL_MOE_SUB=2048`; without them the 8K
+graph does not fit the 5060 Ti and prefill falls back to 4K chunks). Config `best-1214.toml` (= `m1214-clean1`: 8K chunks, 32 rounds, 500
+dynamic slots, primary weight 4.0, Engram cache 400 MB, 18 helper slots, `moe_cache_gb` 12.5 / 14.5) plus, from `b5d1a6b7` on,
+`deepseek_prefill_graph_staging_slots = 288`. CPU governor `performance`. Raw logs: `build_mtp_results/2026-12-18-dsv41-iq1m-hosta/`.
+
+| change (commit) | 16K prefill | note |
+|---|---|---|
+| start of the day: `1ea05e17` | 802.2, 799.1 | |
+| 5060 Ti return in 8 slices; host-staged FFN-input copy to the 5060 Ti issued from the route node (`74ab7557`) | 822.9 | |
+| pre-staged expert round: the route node copies the first overflow experts into a graph-GPU staging buffer and the helper's staging while the first pass runs; it replaces an extra round (`b5d1a6b7`, `deepseek_prefill_graph_staging_slots`) | 160 slots 882.5, 224 899.3, **288 928.2 / 926.1** | 64 slots built as an extra round instead: 810.8; 320+ slots do not fit the 8K graph workspace (352: CUDA error, 416: 4K-chunk fallback). 3090 cache 12.0 GB + 352 slots: 928.9 (no gain) |
+| f16 keys for the fused lightning indexer (tensor-core kernel instead of the scalar one, as llama.cpp's f16 cache) (`d259df1a`) | 988.1, 1002.5 | indexer 1.38 -> 0.30 s of 3090 kernel time |
+| upload the [D, S] embeddings and repeat them in the graph; skip the unused final-stream readback (`f585a977`) | 999.0, 997.8 | input copy 65 -> 17 ms, readback 60 -> 0 ms per chunk |
+| parallel HC expansion; Engram lookup before fetch (`963bdaab`) | 1027.2, 1011.1 | expansion 86 -> 31 ms, chunk-2 Engram gather 155 -> 91 ms |
+| reuse mapped host buffers across chunk graphs (`1020ef80`) | 1018.6, 1027.5; clean `1020ef80`: **1017.7, 1015.5, 1016.0** | build 294 -> 250 ms; full-fit PASS, provenance PASS (clean); TTFT 18.0 s (the first graph build, with ~1.3 s of cold Engram reads, is outside the prefill timer); RSS 110.8 GB |
+
+Parity (8K prompt, 8 greedy decode steps, `tools/compare_logits.py`): top-1 8/8 for every commit. The host-side changes stay within
+run-to-run noise (cosine 0.9915-0.99999). The pre-staged round does **not**: see "Logits depend on where experts run" below (an earlier
+version of this line said it did; those parity runs had not enabled the staging slots). The f16 indexer keys move the logits further from the old f32-key runs (step 2
+cosine down to 0.68-0.87, top-1 8/8): they change the indexer's top-k for near-tied blocks. Two f16 runs agree to 0.991-0.99999. The opt-in
+reference indexer (`ZEROMOE_DSV41_REFERENCE_PREFILL_INDEXER`, matched to llama.cpp a48159cd) already casts the keys to f16, and llama.cpp's
+fused call reads its f16 compressed cache, so f16 is the reference numerics. A teacher-forced comparison with llama.cpp on this model has not
+been run (llama.cpp cannot load it on host A).
+
+Rejected on this basis: helper slots 12 / 24 (808.9 / 822.6 vs 822.9); capping demand uploads so misses go to the pre-staged round (cap 0 /
+60: 902.0 / 917.5 vs 928: fewer experts stay cached and misses rise).
+
+Profile at `d259df1a` (nsys, 16K, 975.7 under nsys): window 16.6 s; 3090 kernels 10.1 s, 5060 Ti 5.5 s. 3090 idle 6.5 s: route nodes waiting
+for demand uploads 1.44 s (55 layers, the first layer of a chunk 153 ms), the chunk boundary 0.96 s (now ~0.6 s), extra rounds in layers 0-4
+and 38-39 ~1.5 s (layers 38/39 have 9.5 MB expert slabs). H2D per 16K prompt: 46 GB to the 3090, 21 GB to the 5060 Ti.
+
+### Chunk boundary: host work (2026-12-22)
+
+Same model files, host, fixture, config (`best-1214-v2.toml`), env toggles and governor. ggml rebuilt with the changed patch 0050
+(`build_ggml_plan2`, a48159cd). Clean `c40cf8ee`: **1060.8, 1048.5, 1057.1 tok/s** (was 1017.7 / 1015.5 / 1016.0 at `1020ef80`), TTFT
+17.0-17.2 s (was 18.0), provenance PASS, full-fit PASS. Parity: top-1 8/8, within run-to-run noise. The GPU gap between the two 8K chunks
+went from ~610 to ~285 ms:
+
+| part | before -> after (ms) | cause |
+|---|---|---|
+| graph allocation | 254 -> 49 | patch 0050 planner gathered and sorted all overlapping blocks per block; now a segment tree of merged ranges, same offsets (401 random cases), 40,000 blocks 2.7 s -> 93 ms (`9b8c1c11`) |
+| MoE node build | 133 -> 15 | the shared helper return buffer was reallocated for each of the 20 layers whose rows the prompt closure shrinks (`c40cf8ee`) |
+| Engram | 110 -> 54 | row-cache lookups shared over threads |
+| payload buffers, finite check | - | pinned sizes rounded to 512 KiB steps so the second chunk allocates none; parallel check |
+
+Not built, on the profile of this build: prefetching layers 0-1 during the boundary (chunk 2's first slices upload 3.9 GB and keep the 3090
+as busy, 320 of 455 ms, as later slices with no upload, 315-362 ms). Extra rounds are now only in layers 25-26, 30-35 (one) and 38-39
+(three); those layers are PCIe-bound (the 3090 also pulls experts from the 5060 Ti's cache peer-to-peer at 12.3 GB/s there), and staging
+is at the most the 8K graph leaves room for.
+
+### Cleaned recipe: current baseline (2026-12-22)
+
+`e952c931`: the slice sizes are config keys (`deepseek_prefill_graph_attn_sub` / `_moe_sub` = 2048), the probes and A/B switches are
+removed, and no environment toggle is needed. Config [`deepseek_v41_ud_iq1m_prefill_hosta.toml`](deepseek_v41_ud_iq1m_prefill_hosta.toml),
+RTX 3090 + RTX 5060 Ti, PCIe gen3, UD-IQ1_M + 1017 Engram sidecar (speed test only), Basalt 16K fixture, governor `performance`:
+**16K prefill 1051.8, 1045.0, 1046.1 tok/s**. Full-fit PASS, provenance PASS (clean source, ggml a48159cd).
+
+### Logits depend on where experts run (2026-12-22)
+
+A token's MoE output is the sum of six weighted experts, added in groups by where each one is computed (cached on either GPU, pre-staged,
+extra round). Float addition is not associative, so a different placement changes the last bits, and later layers amplify that (quantized
+matmuls and top-k routing). Measured on the 8K prompt, 8 greedy decode steps; top-1 matched 8/8 in every row:
+
+| comparison | lowest logits cosine |
+|---|---|
+| same settings, run twice | 0.992-0.9998 |
+| pre-staged round off, 3090 `moe_cache_gb` 12.5 vs 12.0 | 0.952-0.956 |
+| pre-staged round on vs off | 0.915-0.928 |
+
+The round itself computes the same result: at layer 0, where both runs have identical input, the MoE output of all 8,192 rows agrees to
+about 1e-7 although 246 experts went a different way. A prototype that added the six results in route order made the prefill output logits
+bit-identical with the round on and off (2,048-token chunks), so addition order was the whole prefill difference and the two GPUs' kernels
+agree. It was not adopted: keeping results per route needs much more VRAM, the chunk falls back to 2,048 tokens and 16K prefill drops to
+515 tok/s (round on 1056, round off 905). Decode was not covered by the prototype. The round stays on.
+
+Consequence for validation: compare placements only with this spread in mind, and keep placement fixed when a change must reproduce logits.
+No teacher-forced llama.cpp comparison exists for this model on host A.
+
+### Two-host prefill, split 20, 1214 UD-IQ1_M (2026-12-22)
+
+Host A RTX 3090 + RTX 5060 Ti (layers 0-19, CPU `performance`), host B RTX 3090 + RTX 2080 Ti (layers 20-39, CPU `powersave`), 10 GbE,
+PCIe gen3. DeepSeek-V4.1-Flash-1214 UD-IQ1_M + 1017 Engram IQ4_NL (speed test only). `long2-prompt-tokens.txt` (2,406 tokens, one prefill
+step), 16 forced decode tokens. `master` `5ee3d1f7` against branch `a4e193f4`, same day, same configs (the UD-IQ2_XXS split-20 longprompt
+closure configs with the model paths replaced; not tuned for this model).
+
+| prompt closure | `master` | branch |
+|---|---|---|
+| off | 134.5, 136.6 tok/s | 152.6, 156.5 tok/s |
+| on | 136.6, 138.0 tok/s | 176.8, 176.1 tok/s |
+
+Both hosts passed the full-fit gate in all eight runs; provenance PASS. All eight runs predicted the same 17 token ids (logits and hidden
+states were not compared). `master` logs 4 `dummy preflight failed` errors per run (the run completes), the branch none. One further
+`master` run did not start (host A had not yet released the previous run's RAM) and was repeated. The single-host slice and staging keys
+are not set in these configs. Raw logs and configs: `build_mtp_results/2026-12-22-dsv41-two-host-prefill/` (`iq1m-*`).

@@ -1,10 +1,97 @@
 # DeepSeek V4.1 Flash (DeepSeek_V41)
 
+## Experimental per-layer prefill closure
+
+`deepseek_prompt_skip_closure = true` is a root-level TOML setting, off by
+default. It implies `deepseek_prompt_skip` for prompt-end transmission but
+uses a single graph instead of the uniform head/tail split. It requires
+GPU prefill, graph cache MoE, a known prompt end, a ratio-1 final KV owner shared by all
+later layers, and no Engram layers at or above that owner.
+
+This first stage crops each upper layer's FFN input to the rows required by
+subsequent raw attention windows and DSpark taps. Attention still runs over
+the layer's incoming rows. Shared-expert projections keep the original batch
+shape with zero-padded unused rows: switching Q5_K projections from MMQ to
+MMVQ changed retained values in a same-input local trace. Routed projections
+preserve the original batch shape with inactive `-1` route IDs for unused
+rows, requiring the GGML inactive-route patches. Only retained rows are routed,
+staged and combined. Source compressed KV and index keys are retained
+for every prompt position. Two output rows per chunk are kept for the
+existing cluster protocol; pruned prefix rows are zero-padded only at the
+output boundary, not supplied to subsequent layer computation.
+
+The closure covers single-host generation and the layer-20 cluster split
+without changing the wire format. Both cluster nodes must enable the setting;
+their handshake rejects mixed settings. Other splits are rejected because
+tap requirements have not been synchronized between hosts. It records a conservative resume
+floor at the prompt end; decoding, verification, or rewind inside the
+pruned prompt is rejected. DeepSeek prompt-cache reuse remains unsupported.
+Graph reuse includes the prompt end and requested tap layers/window.
+
+**Not accepted or performance-validated.** Causal dependency tests cover
+1,338, 2,048, 4,096, 8,192 and 16,384 positions with 1,024/3,072-token
+chunks. With diagnostic reference-order MoE settings and synthetic tokens,
+local closure-on/off logits were bitwise identical for eight forced decode
+frames at prompt lengths 129, 2,048, 4,096 and 8,192. Earlier controls without
+those settings were nondeterministic.
+
+A 129-token llama.cpp comparison (64/65-token prefill chunks, eight forced
+frames, closure off) was traced against two llama.cpp builds. CPU llama.cpp and
+CUDA llama.cpp (dense on one RTX 3090, routed experts on CPU) disagree on the
+top-1 token in four of eight frames; ZeroMoE differs from each in three or
+four. Contested frames have top-two margins of 0.03-0.27. Against CUDA
+llama.cpp, layer 0's attention stages and shared expert are bitwise identical,
+and all 40 layers select the same expert set for the last prompt row. Layer 0's
+routed-expert output differs by relative RMS 0.0109; against float64, ZeroMoE's
+GPU expert path is 0.0096 and CUDA llama.cpp's CPU expert path is 0.0137. The
+measured drift is therefore attributed to activation rounding by backend and
+expert placement, not to a ZeroMoE operation mismatch. This covers one 129-token
+synthetic prompt. Artifacts are under
+`build_mtp_results/2026-12-18-dsv41-closure-local/`, including
+`llama-reference-cuda/`, `llama-reference-cuda-ffn/` and
+`chunk129-reference-attn0/`.
+
+Two-host split 20 (commit `34b4f4ef`, UD-IQ2_XXS longprompt configs,
+2,406-token prompt, single prefill step, 16 forced decode tokens): prefill
+123.0 tok/s closure off, 139.0 tok/s closure on, one run each. Closure computes
+24,143 of 48,120 FFN rows on layers 20-39. The worker's argmax after prefill is
+the same; per-frame two-host logits were not compared. Before that commit the
+master never sent the prompt end for an unchunked prefill, so the worker
+silently ran the full graph. Results:
+`build_mtp_results/2026-12-18-dsv41-closure-cluster/fix-closure-{off,on}/`.
+
+Before reporting a gain, compare compressed/index state, final logits, and
+teacher-forced hidden states and routes against closure-off and llama.cpp,
+then measure repeated end-to-end prefill with binary/GGML provenance. The
+1,000 tok/s objective also requires addressing host A's repeated expert
+transfers; this change alone does not establish that target (the single-host recipe in the next section reaches it without the closure).
+
 - **Arch / family:** `deepseek41` -> `DeepSeek_V41`. 40 layers, 384 experts, top-6, ratio-1/2
   compressed MLA, hyper-connections, conditional-memory Engram layers.
 - **Status: performance baseline only, NOT accepted as supported.** Four rounding-changing
   optimizations below have not been compared with llama.cpp (teacher-forced), and the 90%-of-llama.cpp
   and `check_full_graph_moe_perf.py` gates have not been run. See "Open acceptance gaps".
+
+## Update 2026-12-22: single host, UD-IQ1_M 16K prefill about 1,050 tok/s
+
+RTX 3090 + RTX 5060 Ti, PCIe gen3, 125 GiB host. **1045-1052 tok/s** on the 16,384-token Basalt fixture (`e952c931`, three clean runs),
+up from 802 at the start of 2026-12-21. Full measurements: [`perf-baselines.md`](../../configs/bench/perf-baselines.md). This is a prefill
+result only; the decode and support status of this file are unchanged.
+
+```
+build_dsv41/zeromoe bench --config configs/bench/deepseek_v41_ud_iq1m_prefill_hosta.toml --bench-prompt <prompt.txt> ...
+```
+
+Needs ggml rebuilt with the current `patches/ggml` (patch 0050 planner, [`build-ggml.md`](../build-ggml.md)). Keys specific to this path:
+
+- `deepseek_prefill_graph_attn_sub`, `deepseek_prefill_graph_moe_sub` (2048; 0 = off): attention and expert FFN slice sizes. Without them
+  the 8K graph does not fit the 5060 Ti and prefill falls back to 4K chunks.
+- `deepseek_prefill_graph_staging_slots` (288): overflow experts copied to the 3090 while the first pass runs. 320 or more do not fit.
+
+**Logits depend on where experts run.** Experts are summed in groups by placement, so the staging slots, the cache size or anything else
+that moves an expert changes the last bits, and later layers amplify it (lowest decode-step cosine 0.915 with the staging slots on vs off,
+0.952 when only `moe_cache_gb` changes by 0.5 GB; top-1 8/8). Keep placement fixed to reproduce logits. Details and the rejected
+fixed-order prototype are in `perf-baselines.md`.
 
 ## Update 2026-12-13: single host, GSQ-RCO on unseen prompts 12.9 -> 18.0 tok/s (now the defaults)
 
