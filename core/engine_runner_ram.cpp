@@ -313,8 +313,8 @@ std::expected<void, std::string> EngineRunner::init_ram_tier() {
           ram_mgr.demote_vram_to_ddr_async(engine, info);
         };
     ram_mgr.vram_cache->on_vram_promote =
-        [this](const VramPromoteNotification &info) {
-          ram_mgr.finish_vram_promotion(engine, info);
+        [this](const VramPromoteNotification &info) -> bool {
+          return ram_mgr.finish_vram_promotion(engine, info);
         };
   } else if (config.vram_evict_demote_to_ram && ram_mgr.vram_cache) {
     ram_mgr.vram_cache->on_vram_evict =

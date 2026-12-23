@@ -1087,19 +1087,18 @@ public:
   }
 
   // Called by GpuTopology after the incoming H2D has been enqueued and its
-  // ordering event recorded on info.stream. Frees the promoted expert's DDR
-  // slot and recycles its buffer (ordered after the in-flight H2D read via
-  // buffer_read_event) for the next demotion.
-  void finish_vram_promotion(StreamingEngine &engine,
+  // ordering event recorded on info.stream. Retain the source DDR copy
+  // (COPY semantics): the new VRAM slot is then DDR-backed, so evicting it
+  // later needs no D2H write-back and the resident host tier keeps all
+  // experts covered without extra copies. Only a VRAM-only victim (e.g. a
+  // boot-preloaded survey slot with no host copy) needs D2H on eviction.
+  bool finish_vram_promotion(StreamingEngine &engine,
                              const VramPromoteNotification &info) {
     if (!full_residency_swap_ready_.load(std::memory_order_acquire))
-      return;
+      return false;
     if (info.layer < 0 || info.expert < 0 ||
         info.layer >= (int)engine.layers_experts.size())
-      return;
-    int prev_dev = -1;
-    cudaGetDevice(&prev_dev);
-    if (info.gpu_id >= 0) cudaSetDevice(info.gpu_id);
+      return false;
     RAM_TIMED_LOCK(lock);
     auto &layer_slots = engine.layers_experts[(size_t)info.layer];
     const size_t cap = std::min(
@@ -1107,60 +1106,12 @@ public:
         (size_t)std::max(1, cap_for_layer(info.layer)));
     const ssize_t idx =
         find_ram_slot(layer_slots, cap, info.layer, info.expert);
-    if (idx < 0) {
-      if (prev_dev >= 0) cudaSetDevice(prev_dev);
-      return;
-    }
+    if (idx < 0) return false;
     MoEExpertBlock &slot = layer_slots[(size_t)idx];
-    if (slot.slab_from_shared_arena) {
-      if (prev_dev >= 0) cudaSetDevice(prev_dev);
-      return;
-    }
-    // Do not host-wait if this slot's own previous D2H write is still in
-    // flight: the incoming H2D stream was ordered after that event, and the
-    // buffer_read_event recorded below is ordered after the H2D, so the
-    // recycled buffer stays correctly ordered through the event chain.
-    ram_expert_index.erase(swap_key(info.layer, info.expert));
-    SwapHostBuffer buf;
-    extract_host_buffer(slot, buf);
-    slot.expert_id = -1;
-    slot.last_used_clock = 0;
-    slot.hit_count = 0;
-    slot.also_in_vram = false;
-    slot.loaded_by_prefetch = false;
-    slot.consumed_by_vram_upload = false;
-    slot.prefill_demand = 0;
-    slot.ram_loading = false;
-    slot.from_padding = false;
-    slot.vram_shadow = false;
-    slot.pending_copy_event = nullptr;
-    slot.write_pending_inflight = false;
-    // Keep ram_temp_pin_count / pending_write_event handle on the empty
-    // slot: callers holding a pin release it later via ram_unpin(*block),
-    // and the slot is excluded from reuse until that pin drops.
-    if (buf.read_event && buf.read_event_gpu != info.gpu_id) {
-      if (buf.read_event_gpu >= 0) cudaSetDevice(buf.read_event_gpu);
-      cudaEventDestroy(buf.read_event);
-      cudaGetLastError();
-      buf.read_event = nullptr;
-      buf.read_event_gpu = -1;
-      if (info.gpu_id >= 0) cudaSetDevice(info.gpu_id);
-    }
-    cudaEvent_t ev = ensure_swap_event(buf.read_event);
-    if (ev) {
-      buf.read_event_gpu = info.gpu_id;
-      cudaError_t rerr = cudaEventRecord(
-          ev, info.stream ? info.stream : (cudaStream_t)0);
-      if (rerr != cudaSuccess) {
-        cudaGetLastError();
-        LOG_WARN("[FULL-RESIDENCY-SWAP] cudaEventRecord failed after promotion layer=%d expert=%d: %s\n",
-                 info.layer, info.expert, cudaGetErrorString(rerr));
-      }
-    }
-    swap_free_buffers_[buf.capacity].push_back(buf);
-    ram_swap_stats[swap_key(info.layer, info.expert)].swap_out++;
-    perf().n_move_on_promotion.fetch_add(1, std::memory_order_relaxed);
-    if (prev_dev >= 0) cudaSetDevice(prev_dev);
+    slot.also_in_vram = true;
+    slot.consumed_by_vram_upload = true;
+    perf().n_copy_on_promotion.fetch_add(1, std::memory_order_relaxed);
+    return true;
   }
 
   // Locked increment/decrement of MoEExpertBlock::ram_temp_pin_count --

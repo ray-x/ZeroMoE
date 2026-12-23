@@ -222,6 +222,9 @@ struct ExpertLocation {
     // rotated with the victim slot on each demand upload.
     bool swap_spare = false;
     bool swap_spare_event_valid = false;
+    // True when this VRAM expert also keeps a live DDR copy (COPY on
+    // promotion). Evicting such a slot needs no D2H write-back.
+    bool ddr_backed = false;
     uint64_t last_used_clock = 0;
     uint32_t hit_count = 0;    // frequency signal for eviction scoring (power-law routing)
     int layer_idx = -1;
@@ -826,7 +829,9 @@ public:
     // promotion evictions (a real, documented, accepted gap -- see
     // ram_manager.hpp's demote_from_vram).
     std::function<void(const VramEvictNotification&)> on_vram_evict = nullptr;
-    std::function<void(const VramPromoteNotification&)> on_vram_promote = nullptr;
+    // Returns true when the source DDR slot was retained (COPY), making the
+    // newly uploaded VRAM slot DDR-backed.
+    std::function<bool(const VramPromoteNotification&)> on_vram_promote = nullptr;
 
     // O(1) identity -> slot-index lookup, replacing find_expert's linear
     // scan over expert_vram_cache (up to expert_vram_cache_cap entries,
@@ -3786,16 +3791,27 @@ public:
                 const bool victim_completed =
                     in_prefill && prefill_current_layer >= 0 &&
                     victim->layer_idx < prefill_current_layer;
-                const auto loc_score = eviction_score(loc);
-                const auto victim_score = eviction_score(*victim);
-                const bool tie_better =
-                    decode_policy != 0 && loc_score == victim_score &&
-                    _idx < victim_index;
-                if (loc_completed != victim_completed ||
-                    (loc_completed == victim_completed &&
-                     (loc_score < victim_score || tie_better))) {
-                    victim = &loc;
-                    victim_index = _idx;
+                // Prefer evicting a DDR-backed slot: it remains resident in
+                // the host tier, so no D2H write-back is needed. This keeps
+                // the host swap path out of the decode critical path when
+                // COPY-on-promotion has populated backups.
+                if (loc.ddr_backed != victim->ddr_backed) {
+                    if (loc.ddr_backed) {
+                        victim = &loc;
+                        victim_index = _idx;
+                    }
+                } else {
+                    const auto loc_score = eviction_score(loc);
+                    const auto victim_score = eviction_score(*victim);
+                    const bool tie_better =
+                        decode_policy != 0 && loc_score == victim_score &&
+                        _idx < victim_index;
+                    if (loc_completed != victim_completed ||
+                        (loc_completed == victim_completed &&
+                         (loc_score < victim_score || tie_better))) {
+                        victim = &loc;
+                        victim_index = _idx;
+                    }
                 }
             }
         };
@@ -3859,6 +3875,7 @@ public:
             victim->upload_ready = true;
             victim->pinned = false;       // defensive: a freed slot must never carry a stale pin
             victim->temp_pin_count = 0;   // defensive: same for the temporary hold count
+            victim->ddr_backed = false;
         }
         return victim;
     }
@@ -4060,7 +4077,9 @@ public:
             pn.host_data = host_data;
             pn.gpu_id = slot->gpu_id;
             pn.stream = upload_stream;
-            on_vram_promote(pn);
+            slot->ddr_backed = on_vram_promote(pn);
+        } else {
+            slot->ddr_backed = false;
         }
         return slot;
     }
@@ -4177,12 +4196,14 @@ public:
                 victim->temp_pin_count = 0;
                 victim->swap_spare = true;
                 victim->swap_spare_event_valid = victim->upload_event != nullptr;
+                victim->ddr_backed = false;
                 park_swap_spare_locked(victim_idx);
                 remove_unpinned_index_locked(victim_idx);
 
                 slot = &expert_vram_cache[spare_idx];
                 slot->upload_ready = false;
                 slot->swap_spare = false;
+                slot->ddr_backed = false;
                 spare_event_wait = slot->swap_spare_event_valid &&
                     slot->upload_event != nullptr;
                 slot->swap_spare_event_valid = false;
@@ -4389,7 +4410,9 @@ public:
             pn.host_data = host_data;
             pn.gpu_id = slot->gpu_id;
             pn.stream = upload_stream;
-            on_vram_promote(pn);
+            slot->ddr_backed = on_vram_promote(pn);
+        } else {
+            slot->ddr_backed = false;
         }
         if (upload_tag_log_) {
             const uint64_t now_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -4524,12 +4547,14 @@ public:
                 victim->temp_pin_count = 0;
                 victim->swap_spare = true;
                 victim->swap_spare_event_valid = victim->upload_event != nullptr;
+                victim->ddr_backed = false;
                 park_swap_spare_locked(victim_idx);
                 remove_unpinned_index_locked(victim_idx);
 
                 slot = &expert_vram_cache[spare_idx];
                 slot->upload_ready = false;
                 slot->swap_spare = false;
+                slot->ddr_backed = false;
                 spare_event_wait = slot->swap_spare_event_valid &&
                     slot->upload_event != nullptr;
                 slot->swap_spare_event_valid = false;
@@ -4702,7 +4727,9 @@ public:
             pn.host_data = host_data;
             pn.gpu_id = slot->gpu_id;
             pn.stream = dev.copy_stream;
-            on_vram_promote(pn);
+            slot->ddr_backed = on_vram_promote(pn);
+        } else {
+            slot->ddr_backed = false;
         }
         if (upload_tag_log_) {
             const uint64_t now_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
