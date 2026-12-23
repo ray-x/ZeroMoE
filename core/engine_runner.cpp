@@ -516,6 +516,7 @@ std::expected<void, std::string> EngineRunner::init_host_and_gpu() {
       std::max(1, config.active_layer_promote_hit_threshold);
 
   gpu.topology.speculative_active_layer_fill = config.speculative_promote_to_active_layer;
+  gpu.topology.reserve_vram_swap_spares = config.require_full_moe_residency;
   // The CUDA runtime reports all physical adapters, but the TOML's
   // [[gpus]] list is an explicit allocation allow-list. Without passing it
   // into the topology, a GPU omitted from a single-GPU profile was still

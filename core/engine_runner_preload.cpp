@@ -224,6 +224,7 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
   std::unordered_map<int, int> compact_pool_remaining;
   if (gpu.topology.expert_compact_layout) {
     for (const auto &slot : gpu.topology.expert_vram_cache) {
+      if (slot.swap_spare) continue;
       if (slot.pool_layer >= 0) {
         ++compact_layer_capacity[slot.pool_layer];
         ++compact_region_slots[slot.pool_layer][slot.gpu_id];
@@ -1716,7 +1717,10 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
         if (config.require_full_moe_residency) {
           const long cache_capacity = (long)std::min<size_t>(
               ram_mgr.vram_cache->expert_vram_cache_cap, (size_t)std::numeric_limits<long>::max());
-          const long after_pins = std::max(0L, cache_capacity - planned_pin_slots);
+          const long spare_slots = (long)std::min<size_t>(
+              ram_mgr.vram_cache->swap_spare_count(), (size_t)std::numeric_limits<long>::max());
+          const long after_pins =
+              std::max(0L, cache_capacity - planned_pin_slots - spare_slots);
           if (config.expert_pin_release_prewarm)
             lru_budget = std::min(lru_budget, after_pins);
           else
@@ -1735,6 +1739,7 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
           std::vector<int> ram_caps(engine.layers_experts.size(), 0);
           size_t required_ram_slots = 0;
           size_t required_ram_bytes = 0;
+          std::vector<size_t> swap_token_sizes;
           int planned_vram_slots = 0;
           for (const auto& [layer, pins] : layer_pin_count) planned_vram_slots += pins;
           for (int layer : layers) {
@@ -1757,7 +1762,23 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
             ram_caps[(size_t)layer] = ddr_count;
             required_ram_slots += (size_t)ddr_count;
             required_ram_bytes += (size_t)ddr_count * slab_bytes;
+            if (slab_bytes > 0 &&
+                std::find(swap_token_sizes.begin(), swap_token_sizes.end(),
+                          slab_bytes) == swap_token_sizes.end())
+              swap_token_sizes.push_back(slab_bytes);
           }
+          // One swap token buffer per expert slab size class, used to break
+          // the in-place VRAM<->DDR rotation cycle without host waits.
+          size_t swap_token_bytes = 0;
+          for (size_t sz : swap_token_sizes) {
+            if (sz > std::numeric_limits<size_t>::max() - swap_token_bytes)
+              return std::unexpected("full-residency swap token byte estimate overflowed");
+            swap_token_bytes += sz;
+          }
+          if (swap_token_bytes >
+              std::numeric_limits<size_t>::max() - required_ram_bytes)
+            return std::unexpected("full-residency DDR+swap byte estimate overflowed");
+          required_ram_bytes += swap_token_bytes;
           if (ram_mgr.configured_total_experts > 0 &&
               required_ram_slots > (size_t)ram_mgr.configured_total_experts)
             return std::unexpected("full-residency DDR complement needs " +
@@ -1791,8 +1812,10 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
                                    " GB; increase compact VRAM placement or host budget");
           ram_mgr.full_residency_cap_by_layer = std::move(ram_caps);
           LOG_STREAM_INFO() << "[FULL-RESIDENCY-PLAN] DDR=" << required_ram_slots << " slots/"
-                            << (double)required_ram_bytes / 1.0e9
-                            << " GB, VRAM=" << planned_vram_slots + (int)lru_taken
+                            << (double)(required_ram_bytes - swap_token_bytes) / 1.0e9
+                            << " GB (+ " << swap_token_sizes.size() << " swap token(s)/"
+                            << (double)swap_token_bytes / 1.0e9
+                            << " GB), VRAM=" << planned_vram_slots + (int)lru_taken
                             << " resident slots, dynamic VRAM reserve=" << dynamic_vram_slots
                             << " empty/evictable slots, host request headroom="
                             << config.full_moe_host_headroom_gb
@@ -2357,6 +2380,13 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
     if (missing_experts != 0)
       return std::unexpected("full-residency verification found " +
                              std::to_string(missing_experts) + " cold experts: " + missing_sample);
+    // Preload is complete and every expert is resident in VRAM+DDR. Enable
+    // the async swap path now so startup uploads above were never treated as
+    // runtime promotions/evictions.
+    std::string swap_error;
+    if (!ram_mgr.init_full_residency_swap(engine, &swap_error))
+      return std::unexpected(swap_error);
+    gpu.topology.vram_swap_active = true;
   }
 
   if (config.deepseek_v41_strategy_test_isolation &&

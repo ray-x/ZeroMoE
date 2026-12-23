@@ -198,6 +198,22 @@ struct MoEExpertBlock {
     // strictly necessary, never the reverse.
     cudaEvent_t pending_copy_event = nullptr;
 
+    // Async VRAM->DDR swap support (full-residency swap mode):
+    // pending_write_event guards an in-flight D2H copy INTO this slot's
+    // slab_buffer (from an evicted VRAM expert). Until the event completes
+    // the slot must not be evicted/reused, and a reader must wait for the
+    // copy before consuming slab_buffer. buffer_read_event marks the last
+    // H2D copy that READ this slot's buffer; it travels with the buffer when
+    // the buffer is moved to the per-size-class swap free pool, so a later
+    // D2H destination waits for that read before overwriting the buffer.
+    // write_pending_inflight distinguishes "event recorded, copy in flight"
+    // from "event handle exists but idle" without re-querying forever.
+    cudaEvent_t pending_write_event = nullptr;
+    int pending_write_event_gpu = -1;
+    bool write_pending_inflight = false;
+    cudaEvent_t buffer_read_event = nullptr;
+    int buffer_read_event_gpu = -1;
+
     // TEMPORARY protection for a RAM-tier slot referenced by a raw
     // MoEExpertBlock* held across moe_forward_gguf's Pass A -> Pass B gap
     // (execution_layer.cpp's PendingGpuExpert::exp) -- reference-counted,
@@ -339,13 +355,41 @@ struct MoEExpertBlock {
     // pattern find_expert/evict_lru already use for the VRAM side's
     // upload_ready -- clears the flag the first time it's confirmed done,
     // so this never re-queries a completed event twice.
-    bool copy_still_pending() {
-        if (!pending_copy_event) return false;
-        if (cudaEventQuery(pending_copy_event) == cudaSuccess) {
-            pending_copy_event = nullptr;
+    bool write_still_pending() {
+        if (!write_pending_inflight) return false;
+        if (pending_write_event &&
+            cudaEventQuery(pending_write_event) == cudaSuccess) {
+            write_pending_inflight = false;
             return false;
         }
         return true;
+    }
+
+    // Block only when this slot is being read before its async D2H copy has
+    // actually landed. In steady state the copy completes long before the
+    // expert is routed again, so the query succeeds and this returns without
+    // entering a driver wait.
+    void wait_pending_write() {
+        if (!write_pending_inflight) return;
+        if (pending_write_event &&
+            cudaEventQuery(pending_write_event) == cudaSuccess) {
+            write_pending_inflight = false;
+            return;
+        }
+        if (pending_write_event) {
+            cudaEventSynchronize(pending_write_event);
+            cudaGetLastError();
+        }
+        write_pending_inflight = false;
+    }
+
+    bool copy_still_pending() {
+        if (pending_copy_event &&
+            cudaEventQuery(pending_copy_event) == cudaSuccess) {
+            pending_copy_event = nullptr;
+        }
+        if (pending_copy_event) return true;
+        return write_still_pending();
     }
 };
 

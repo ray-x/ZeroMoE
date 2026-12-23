@@ -1611,7 +1611,16 @@ ExpertLocation* GpuTopology::promote_active_to_main(int layer, int expert_id,
     // Same VRAM->RAM salvage as upload_expert() -- must run before the
     // device-to-device copy below overwrites this slot's outgoing data.
     if (on_vram_evict && old_layer != -1 && old_expert >= 0) {
-        on_vram_evict(old_layer, old_expert, slot->device_ptr, slot->size, slot->gpu_id);
+        VramEvictNotification ev;
+        ev.old_layer = old_layer;
+        ev.old_expert = old_expert;
+        ev.device_ptr = slot->device_ptr;
+        ev.bytes = slot->size;
+        ev.gpu_id = slot->gpu_id;
+        ev.new_layer = layer;
+        ev.new_expert = expert_id;
+        ev.stream = devices[slot->gpu_id].copy_stream;
+        on_vram_evict(ev);
     }
 
     // Previously completely untimed -- see t_active_layer_promote_copy's own

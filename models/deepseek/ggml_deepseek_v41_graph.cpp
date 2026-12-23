@@ -2056,6 +2056,9 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   // are consumed by the CPU lane and merged into the graph output separately.
   std::vector<uint8_t> cpu_routed((size_t)c.n_experts, 0);
   std::vector<MoEExpertBlock *> batch_blocks((size_t)c.n_experts, nullptr);
+  auto write_event_for = [](const MoEExpertBlock *b) -> cudaEvent_t {
+    return (b && b->write_pending_inflight) ? b->pending_write_event : nullptr;
+  };
   auto serve_cpu_miss = [&](int expert, bool lane_read_only) {
     site.cpu_experts.push_back(expert);
     cpu_routed[(size_t)expert] = 1;
@@ -2098,6 +2101,21 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       if (!scratch->expert_freq[(size_t)expert]) continue;
       std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
       auto *loc = topo->find_expert(site.layer, expert);
+      if (!loc || !loc->device_ptr || !loc->upload_ready) {
+        auto *inflight =
+            topo->lookup_expert_slot_any_state(site.layer, expert);
+        if (inflight && inflight->device_ptr && !inflight->upload_ready &&
+            inflight->upload_event) {
+          if (!topo->hold_for_compute(site.layer, expert,
+                                      inflight->device_ptr, false))
+            throw std::runtime_error(
+                "DeepSeek prefill could not hold in-flight prefetched expert");
+          site.holds.push_back({topo, site.layer, expert,
+                                inflight->device_ptr});
+          held_locations[(size_t)expert] = inflight;
+          continue;
+        }
+      }
       if (loc && loc->device_ptr && loc->upload_ready) {
         if (!topo->hold_for_compute(site.layer, expert, loc->device_ptr, false))
           throw std::runtime_error("DeepSeek prefill could not hold resident expert");
@@ -2140,6 +2158,19 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       if (!scratch->expert_freq[(size_t)expert]) continue;
       auto *loc = topo->find_expert(site.layer, expert);
       if (!loc || !loc->device_ptr || !loc->upload_ready) {
+        auto *inflight =
+            topo->lookup_expert_slot_any_state(site.layer, expert);
+        if (inflight && inflight->device_ptr && !inflight->upload_ready &&
+            inflight->upload_event) {
+          if (!topo->hold_for_compute(site.layer, expert,
+                                      inflight->device_ptr, false))
+            throw std::runtime_error(
+                "DeepSeek decode could not hold an in-flight prefetched expert");
+          site.holds.push_back({topo, site.layer, expert,
+                                inflight->device_ptr});
+          held_locations[(size_t)expert] = inflight;
+          continue;
+        }
         load_ids.push_back(expert);
         continue;
       }
@@ -2169,7 +2200,8 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   if (!load_ids.empty()) {
     std::vector<MoEExpertBlock *> loaded(load_ids.size(), nullptr);
     ram->get_experts_batch(e, site.layer, load_ids.data(),
-                           (int)load_ids.size(), loaded.data());
+                           (int)load_ids.size(), loaded.data(), nullptr,
+                           /*defer_pending_write=*/true);
     for (size_t i = 0; i < load_ids.size(); ++i) {
       auto *block = loaded[i];
       if (!block || !block->slab_buffer)
@@ -2192,10 +2224,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
     std::vector<std::pair<int, int>> cand;
     for (int expert = 0; expert < c.n_experts; ++expert) {
       if (votes[(size_t)expert] < min_votes || ram->is_ram_resident(next, expert)) continue;
-      {
-        std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
-        if (topo->find_expert(next, expert)) continue;
-      }
+      if (topo->lookup_expert_slot_any_state(next, expert)) continue;
       cand.push_back({votes[(size_t)expert], expert});
     }
     std::stable_sort(cand.begin(), cand.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
@@ -2379,6 +2408,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
           const size_t count = worker_expert_ids.size();
           for (size_t i = 0; i < count; ++i) {
             auto *block = blocks[i];
+            if (block) block->wait_pending_write();
             if (!block || !block->gate_proj.host_ptr || !block->up_proj.host_ptr ||
                 !block->down_proj.host_ptr)
               throw std::runtime_error("DeepSeek CPU cold lane could not resolve DDR expert");
@@ -2593,15 +2623,16 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
         std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
         loc = topo->find_expert(site.layer, expert);
         if (!loc || !loc->device_ptr) {
-          int target = preferred;
-          auto *victim = topo->evict_lru(bytes, nullptr, nullptr, target, site.layer);
-          if (!victim) {
-            target = -1;
-            victim = topo->evict_lru(bytes, nullptr, nullptr, target, site.layer);
-          }
-          if (victim)
+          const cudaEvent_t src_ev = write_event_for(block);
+          loc = topo->upload_expert(site.layer, expert, block->slab_buffer,
+                                    bytes, preferred, false, false,
+                                    UINT32_MAX, ExpertUploadSource::Other, -1,
+                                    false, false, src_ev);
+          if (!loc)
             loc = topo->upload_expert(site.layer, expert, block->slab_buffer,
-                                      bytes, target);
+                                      bytes, -1, false, false, UINT32_MAX,
+                                      ExpertUploadSource::Other, -1, false,
+                                      false, src_ev);
         }
         if (loc && loc->device_ptr && loc->upload_ready) {
           if (!topo->hold_for_compute(site.layer, expert, loc->device_ptr, false))
@@ -2669,6 +2700,14 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       }
       if (loc && loc->device_ptr && loc->upload_ready && ram_pins.blocks[(size_t)expert])
         ram_pins.release((size_t)expert);
+      if (async_upload && loc && loc->device_ptr && !loc->upload_ready &&
+          loc->upload_event) {
+        // A prefetched upload for this exact expert is already in flight;
+        // its DDR source was moved/released when the promotion was issued.
+        // Order the graph stream after it like any pending demand upload.
+        pending_locations[(size_t)expert] = loc;
+        continue;
+      }
       if (!loc || !loc->device_ptr || !loc->upload_ready) {
         bool admission_attempt = false;
         uint32_t admission_max_victim_hits = UINT32_MAX;
@@ -2722,7 +2761,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
         }
         auto* block = batch_blocks[(size_t)expert];
         if (!block) {
-          block = ram->get_expert(e, site.layer, expert);
+          block = ram->get_expert(e, site.layer, expert, false, true);
           if (!block || !block->slab_buffer)
             throw std::runtime_error("DeepSeek cache graph missing DDR expert");
           ram->ram_pin(*block);
@@ -2734,6 +2773,19 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
         // (this host's x8 5060 Ti) makes every second upload slower. A full preferred pool still falls back to any GPU below.
         const int round_robin = site.pools[(size_t)(gpu_misses++ % site.pools.size())].device;
         int preferred = g.decode_mode && e.dsv41_miss_upload_device >= 0 ? e.dsv41_miss_upload_device : round_robin;
+        if (g.decode_mode && topo->vram_swap_active) {
+          // Keep most decode uploads on the fast link while periodically
+          // rotating the other GPU's size-class dynamic slots too, so both
+          // sides of the LRFU pool keep participating instead of leaving one
+          // GPU's evictable slots frozen on stale preload entries.
+          const int fast = preferred;
+          int other = -1;
+          for (const auto &pool : site.pools)
+            if (pool.device != fast) { other = pool.device; break; }
+          static uint64_t swap_other_counter = 0;
+          if (other >= 0 && (++swap_other_counter % 5) == 0)
+            preferred = other;
+        }
         if (!g.decode_mode && site.S > 1 && !site.pools.empty()) {
           const int b = pick_prefill_pool();
           if (b >= 0) {
@@ -2747,12 +2799,14 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
           bool upload_was_already_ready = false;
           {
             std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
+            const cudaEvent_t src_ev = write_event_for(block);
             loc = topo->upload_expert_async(site.layer, expert, block->slab_buffer,
                                             bytes, preferred, block->slab_pinned,
                                             prefer_bounce_upload,
                                             decode_demand_evict,
                                             admission_max_victim_hits,
-                                            ExpertUploadSource::Demand, tag_pos);
+                                            ExpertUploadSource::Demand, tag_pos,
+                                            src_ev);
             // The preferred GPU often has no free slot for this layer. Try any
             // GPU asynchronously before the synchronous fallback below, which
             // copies on the copy stream and blocks the host until everything
@@ -2766,7 +2820,8 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
                                               prefer_bounce_upload,
                                               decode_demand_evict,
                                               admission_max_victim_hits,
-                                              ExpertUploadSource::Demand, tag_pos);
+                                              ExpertUploadSource::Demand, tag_pos,
+                                              src_ev);
             if (loc) {
               // Protect the slot before another cache worker can observe its
               // completed event and evict it. The graph will not read the data
@@ -2808,15 +2863,18 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
           // race a background promotion worker.
           {
             std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
+            const cudaEvent_t src_ev = write_event_for(block);
             loc = topo->upload_expert(site.layer, expert, block->slab_buffer, bytes,
                                       preferred, false, decode_demand_evict,
                                       admission_max_victim_hits,
-                                      ExpertUploadSource::Demand, tag_pos);
+                                      ExpertUploadSource::Demand, tag_pos,
+                                      false, false, src_ev);
             if (!loc)
               loc = topo->upload_expert(site.layer, expert, block->slab_buffer, bytes,
                                         -1, false, decode_demand_evict,
                                         admission_max_victim_hits,
-                                        ExpertUploadSource::Demand, tag_pos);
+                                        ExpertUploadSource::Demand, tag_pos,
+                                        false, false, src_ev);
             if (loc && loc->device_ptr && loc->upload_ready) {
               if (!topo->hold_for_compute(site.layer, expert, loc->device_ptr, false))
                 throw std::runtime_error(
@@ -2827,15 +2885,18 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
           }
           if (loc) ram_pins.release((size_t)expert);
         } else {
+          const cudaEvent_t src_ev = write_event_for(block);
           loc = topo->upload_expert(site.layer, expert, block->slab_buffer, bytes,
                                     preferred, false, decode_demand_evict,
                                     admission_max_victim_hits,
-                                    ExpertUploadSource::Demand, tag_pos);
+                                    ExpertUploadSource::Demand, tag_pos,
+                                    false, false, src_ev);
           if (!loc)
             loc = topo->upload_expert(site.layer, expert, block->slab_buffer, bytes,
                                       -1, false, decode_demand_evict,
                                       admission_max_victim_hits,
-                                      ExpertUploadSource::Demand, tag_pos);
+                                      ExpertUploadSource::Demand, tag_pos,
+                                      false, false, src_ev);
           if (loc) ram_pins.release((size_t)expert);
         }
         if (admission_attempt) {
@@ -3117,12 +3178,11 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
                            *topo)) {
               // Use the existing cache allocation. The DDR source remains
               // pinned by cpu_spill_pins while the CPU worker uses it.
-              auto *victim = topo->evict_lru(
-                  bytes, nullptr, nullptr, pool.device, site.layer);
-              if (victim)
-                loc = topo->upload_expert(site.layer, expert,
-                                          block->slab_buffer, bytes,
-                                          pool.device);
+              loc = topo->upload_expert(site.layer, expert,
+                                        block->slab_buffer, bytes,
+                                        pool.device, false, false, UINT32_MAX,
+                                        ExpertUploadSource::Other, -1, false,
+                                        false, write_event_for(block));
               held = loc && loc->gpu_id == pool.device && loc->device_ptr &&
                   loc->upload_ready &&
                   v41_cache_pool_matches_location(
@@ -3157,7 +3217,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       if (dummy[b].empty() && !g.decode_mode && site.S > 1) {
         for (int expert = 0; expert < c.n_experts && dummy[b].empty(); ++expert) {
           if (!scratch->expert_freq[(size_t)expert]) continue;
-          auto *block = ram->get_expert(e, site.layer, expert);
+          auto *block = ram->get_expert(e, site.layer, expert, false, true);
           if (!block || !block->slab_buffer) continue;
           ram->ram_pin(*block);
           const size_t bytes = block->gate_proj.meta.size_bytes +
@@ -3168,7 +3228,8 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
             loc = topo->find_expert(site.layer, expert);
             if (!loc || !v41_cache_pool_matches_location(pool, *loc, site.layer, *topo))
               loc = topo->upload_expert_replica(site.layer, expert, block->slab_buffer,
-                                                bytes, pool.device);
+                                                bytes, pool.device,
+                                                write_event_for(block));
             if (loc && loc->device_ptr && loc->upload_ready &&
                 v41_cache_pool_matches_location(pool, *loc, site.layer, *topo) &&
                 topo->hold_for_compute(site.layer, expert, loc->device_ptr, false)) {
@@ -3227,6 +3288,12 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
         const size_t bytes = block && block->slab_buffer
             ? block->gate_proj.meta.size_bytes + block->up_proj.meta.size_bytes + block->down_proj.meta.size_bytes : 0;
         if (block) site.prestage_pins.push_back(block);
+        if (block && block->write_pending_inflight &&
+            cudaStreamWaitEvent(stream, block->pending_write_event, 0) != cudaSuccess) {
+          cudaGetLastError();
+          ok = false;
+          break;
+        }
         ok = bytes && bytes <= pool.stride &&
              cudaMemcpyAsync(pool.base + i * pool.stride, block->slab_buffer, bytes, cudaMemcpyHostToDevice,
                              stream) == cudaSuccess;
@@ -3250,7 +3317,8 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
     {
       std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
       for (const auto &slot : topo->expert_vram_cache)
-        if (slot.gpu_id == g.device && !slot.pinned && !slot.memcpy_broken &&
+        if (!slot.swap_spare && slot.gpu_id == g.device && !slot.pinned &&
+            !slot.memcpy_broken &&
             topo->expert_slot_matches_layer(slot, site.layer))
           ++capacity;
     }
@@ -3354,7 +3422,8 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
     if (topo->expert_size_class_layout) {
       budget = 0;
       for (const auto &slot : topo->expert_vram_cache)
-        if (slot.dynamic_reserved && topo->expert_slot_matches_layer(slot, next))
+        if (!slot.swap_spare && slot.dynamic_reserved &&
+            topo->expert_slot_matches_layer(slot, next))
           ++budget;
       budget = std::max(0, budget - 16);
     }
@@ -3393,11 +3462,8 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
     bool defer_rest = false;
     for (const auto &[f, expert] : cand) {
       if (prefetched + (int)site.gated_prefetch.size() >= budget) break;
-      {
-        std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
-        if (topo->find_expert(next, expert)) continue;
-      }
-      MoEExpertBlock *block = ram->get_expert(e, next, expert);
+      if (topo->lookup_expert_slot_any_state(next, expert)) continue;
+      MoEExpertBlock *block = ram->get_expert(e, next, expert, false, true);
       if (!block || !block->slab_buffer) continue;
       const size_t bytes = block->gate_proj.meta.size_bytes + block->up_proj.meta.size_bytes +
                            block->down_proj.meta.size_bytes;
@@ -3431,7 +3497,8 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
                                           prefill_pool_device((size_t)b),
                                           block->slab_pinned, prefer_bounce_upload,
                                           false, UINT32_MAX,
-                                          ExpertUploadSource::PrefillPrefetch, -1);
+                                          ExpertUploadSource::PrefillPrefetch, -1,
+                                          write_event_for(block));
         }
         if (loc) {
           ++prefill_upload_count[(size_t)b];
@@ -3568,6 +3635,12 @@ void v41_prefill_round_node(ggml_tensor *dst, int ith, int, void *ud) {
       auto *block = site.deferred_pins[at];
       const size_t bytes = block && block->slab_buffer
           ? block->gate_proj.meta.size_bytes + block->up_proj.meta.size_bytes + block->down_proj.meta.size_bytes : 0;
+      if (block && block->write_pending_inflight &&
+          cudaStreamWaitEvent(helper_stream, block->pending_write_event, 0) != cudaSuccess) {
+        cudaGetLastError();
+        ok = false;
+        break;
+      }
       ok = bytes && bytes <= site.helper.stride &&
            cudaMemcpyAsync(site.helper.base + i * site.helper.stride, block->slab_buffer, bytes,
                            cudaMemcpyHostToDevice, helper_stream) == cudaSuccess;
@@ -3586,11 +3659,17 @@ void v41_prefill_round_node(ggml_tensor *dst, int ith, int, void *ud) {
                          block->down_proj.meta.size_bytes;
     {
       std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
+      const cudaEvent_t src_ev =
+          block->write_pending_inflight ? block->pending_write_event : nullptr;
       auto *loc = topo->find_expert(site.layer, expert);
       if (!loc || !loc->device_ptr)
-        loc = topo->upload_expert(site.layer, expert, block->slab_buffer, bytes, pool->device);
+        loc = topo->upload_expert(site.layer, expert, block->slab_buffer, bytes,
+                                  pool->device, false, false, UINT32_MAX,
+                                  ExpertUploadSource::Other, -1, false, false,
+                                  src_ev);
       else if (!v41_cache_pool_matches_location(*pool, *loc, site.layer, *topo))
-        loc = topo->upload_expert_replica(site.layer, expert, block->slab_buffer, bytes, pool->device);
+        loc = topo->upload_expert_replica(site.layer, expert, block->slab_buffer, bytes,
+                                          pool->device, src_ev);
       if (!loc || !loc->device_ptr || !loc->upload_ready || loc->gpu_id != pool->device) {
         LOG_ERROR("[DSV41-PREFILL-ROUND] layer=%d expert=%d target_gpu=%d location=%d ready=%d has_pointer=%d\n",
                   site.layer, expert, pool->device, loc ? loc->gpu_id : -1,
@@ -3868,12 +3947,15 @@ bool v41_prefetch_gate(const ggml_tensor *node, void *stream, void *user) {
       for (int b : order) {
         {
           std::lock_guard<std::recursive_mutex> cache_lock(topo->cache_mutex);
-          if (topo->find_expert(next, item.expert)) { loc = nullptr; break; }
+          if (topo->lookup_expert_slot_any_state(next, item.expert)) { loc = nullptr; break; }
           loc = topo->upload_expert_async(next, item.expert, item.block->slab_buffer, item.bytes,
                                           site->pools[(size_t)b].device,
                                           item.block->slab_pinned, site->gated_prefer_bounce,
                                           false, UINT32_MAX,
-                                          ExpertUploadSource::PrefillPrefetch, -1);
+                                          ExpertUploadSource::PrefillPrefetch, -1,
+                                          (item.block->write_pending_inflight
+                                               ? item.block->pending_write_event
+                                               : nullptr));
         }
         if (loc) { ++site->gated_pool_count[(size_t)b]; break; }
       }
@@ -4798,6 +4880,7 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
     std::vector<uint8_t> pinned_resident((size_t)c.n_experts, 0);
     int pinned_resident_count = 0;
     for (const auto &slot : topo.expert_vram_cache) {
+      if (slot.swap_spare) continue;
       if (!slot.memcpy_broken && !slot.pinned &&
           topo.expert_slot_matches_layer(slot, layer)) {
         ++stage_slots;
@@ -5848,7 +5931,8 @@ bool deepseek_v41_rebalance_prefill_dynamic_cache(
   size_t uploaded_bytes = 0;
   for (const Candidate &candidate : selected) {
     if (topo.main_layer_has(candidate.layer, candidate.expert)) continue;
-    auto *block = ram.get_expert(engine, candidate.layer, candidate.expert);
+    auto *block = ram.get_expert(engine, candidate.layer, candidate.expert,
+                                 false, true);
     if (!block || !block->slab_buffer) {
       ++source_misses;
       continue;
@@ -5856,8 +5940,12 @@ bool deepseek_v41_rebalance_prefill_dynamic_cache(
     ram.ram_pin(*block);
     const size_t bytes = block->gate_proj.meta.size_bytes +
         block->up_proj.meta.size_bytes + block->down_proj.meta.size_bytes;
+    const cudaEvent_t src_ev =
+        block->write_pending_inflight ? block->pending_write_event : nullptr;
     auto *loc = topo.upload_expert(candidate.layer, candidate.expert,
-                                   block->slab_buffer, bytes);
+                                   block->slab_buffer, bytes, -1, false, false,
+                                   UINT32_MAX, ExpertUploadSource::Other, -1,
+                                   false, false, src_ev);
     const bool ready = loc && loc->device_ptr && loc->upload_ready &&
         (!topo.expert_compact_layout || loc->pool_layer == -1);
     ram.ram_unpin(*block);
