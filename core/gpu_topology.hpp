@@ -3251,9 +3251,19 @@ public:
 
     void seed_lrfu_usage(int layer, int expert_id, uint64_t count) {
         if (layer < 0 || expert_id < 0 || count == 0) return;
+        // LRFU prior from the cross-run survey: scale the raw count down
+        // hard and cap it so a stale survey score cannot dominate
+        // last_used_clock + hit_count*4096 during a new request. The raw
+        // (unscaled) counts are still used by the pin planner, so the
+        // hottest survey experts remain pinned; the LRFU portion should
+        // learn the current decode workload instead of freezing on survey.
+        constexpr uint64_t kSurveySeedDivisor = 16;
+        constexpr uint32_t kSurveySeedCap = 8;
+        const uint64_t scaled = std::min<uint64_t>(
+            kSurveySeedCap, (count + kSurveySeedDivisor - 1) / kSurveySeedDivisor);
+        if (scaled == 0) return;
         GPU_TOPO_TIMED_LOCK(lock);
-        lrfu_usage_seed_[swap_key(layer, expert_id)] =
-            (uint32_t)std::min<uint64_t>(count, UINT32_MAX);
+        lrfu_usage_seed_[swap_key(layer, expert_id)] = (uint32_t)scaled;
     }
     uint32_t lrfu_seed_hits_locked(int layer, int expert_id) const {
         const auto it = lrfu_usage_seed_.find(swap_key(layer, expert_id));

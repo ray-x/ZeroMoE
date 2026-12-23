@@ -329,7 +329,8 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
       for (const auto &entry : entries)
         gpu.topology.seed_lrfu_usage(entry.layer, entry.expert, entry.count);
       LOG_STREAM_INFO() << "[PIN] LRFU pre-warm seeded " << entries.size()
-                        << " usage entries from " << config.pin_file << "\n";
+                        << " usage entries from " << config.pin_file
+                        << " (survey seed scaled /16, capped at 8 hits)\n";
     }
     maxc = 0;
     for (const auto &entry : entries)
