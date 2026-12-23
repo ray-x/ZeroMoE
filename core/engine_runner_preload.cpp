@@ -1771,9 +1771,12 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
           // the in-place VRAM<->DDR rotation cycle without host waits.
           size_t swap_token_bytes = 0;
           for (size_t sz : swap_token_sizes) {
-            if (sz > std::numeric_limits<size_t>::max() - swap_token_bytes)
+            const size_t per_token = sz * (size_t)kFullResidencySwapTokensPerClass;
+            if (sz > std::numeric_limits<size_t>::max() /
+                          (size_t)kFullResidencySwapTokensPerClass ||
+                per_token > std::numeric_limits<size_t>::max() - swap_token_bytes)
               return std::unexpected("full-residency swap token byte estimate overflowed");
-            swap_token_bytes += sz;
+            swap_token_bytes += per_token;
           }
           if (swap_token_bytes >
               std::numeric_limits<size_t>::max() - required_ram_bytes)

@@ -873,18 +873,20 @@ public:
     std::sort(sizes.begin(), sizes.end());
     size_t token_bytes = 0;
     for (size_t sz : sizes) {
-      MoEExpertBlock tmp;
-      engine.ensure_slab_capacity(tmp, sz);
-      if (!tmp.slab_buffer) {
-        if (error)
-          *error = "full-residency swap could not allocate a " +
-                   std::to_string(sz) + "-byte token buffer";
-        return false;
+      for (int token = 0; token < kFullResidencySwapTokensPerClass; ++token) {
+        MoEExpertBlock tmp;
+        engine.ensure_slab_capacity(tmp, sz);
+        if (!tmp.slab_buffer) {
+          if (error)
+            *error = "full-residency swap could not allocate a " +
+                     std::to_string(sz) + "-byte token buffer";
+          return false;
+        }
+        SwapHostBuffer buf;
+        extract_host_buffer(tmp, buf);
+        token_bytes += buf.capacity;
+        swap_free_buffers_[buf.capacity].push_back(buf);
       }
-      SwapHostBuffer buf;
-      extract_host_buffer(tmp, buf);
-      token_bytes += buf.capacity;
-      swap_free_buffers_[buf.capacity].push_back(buf);
     }
     full_residency_runtime_cap_.assign(engine.layers_experts.size(), 0);
     for (size_t layer = 0; layer < engine.layers_experts.size(); ++layer)
@@ -892,8 +894,11 @@ public:
           (int)engine.layers_experts[layer].size();
     disable_reactive_promotion_ = true;
     full_residency_swap_ready_.store(true, std::memory_order_release);
-    LOG_STREAM_INFO() << "[FULL-RESIDENCY-SWAP] initialized " << sizes.size()
-                      << " size-class token buffer(s), " << token_bytes
+    LOG_STREAM_INFO() << "[FULL-RESIDENCY-SWAP] initialized "
+                      << (sizes.size() * (size_t)kFullResidencySwapTokensPerClass)
+                      << " size-class token buffer(s) (" << sizes.size()
+                      << " classes x " << kFullResidencySwapTokensPerClass
+                      << "), " << token_bytes
                       << " bytes; VRAM evictions demote asynchronously to DDR "
                          "and promotions recycle source buffers\n";
     return true;
@@ -1009,11 +1014,19 @@ public:
 
     MoEExpertBlock &slot = layer_slots[slot_idx];
     if (buf.read_event) {
-      cudaError_t werr = cudaStreamWaitEvent(info.stream, buf.read_event, 0);
-      if (werr != cudaSuccess) {
+      int prev_qdev = -1;
+      cudaGetDevice(&prev_qdev);
+      if (buf.read_event_gpu >= 0) cudaSetDevice(buf.read_event_gpu);
+      const cudaError_t query = cudaEventQuery(buf.read_event);
+      if (prev_qdev >= 0) cudaSetDevice(prev_qdev);
+      if (query != cudaSuccess) {
         cudaGetLastError();
-        LOG_WARN("[FULL-RESIDENCY-SWAP] cudaStreamWaitEvent failed before D2H layer=%d expert=%d: %s\n",
-                 layer, expert, cudaGetErrorString(werr));
+        cudaError_t werr = cudaStreamWaitEvent(info.stream, buf.read_event, 0);
+        if (werr != cudaSuccess) {
+          cudaGetLastError();
+          LOG_WARN("[FULL-RESIDENCY-SWAP] cudaStreamWaitEvent failed before D2H layer=%d expert=%d: %s\n",
+                   layer, expert, cudaGetErrorString(werr));
+        }
       }
     }
     slot.also_in_vram = false;

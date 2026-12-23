@@ -483,6 +483,13 @@ inline const char *expert_upload_source_name(ExpertUploadSource source) {
     return "unknown";
 }
 
+// Swap buffering depth: independent VRAM spare slots per (GPU, size-class)
+// let incoming H2Ds avoid waiting behind recent D2H reads, and independent
+// host token buffers per size class let D2H issue without waiting behind
+// recent H2D reads.
+inline constexpr int kFullResidencySwapSparesPerPool = 8;
+inline constexpr int kFullResidencySwapTokensPerClass = 8;
+
 // Notifications for the full-residency VRAM<->DDR swap path.  The eviction
 // notification is delivered after evict_lru() has selected a victim and
 // BEFORE the incoming H2D overwrites the victim's device bytes, so the RAM
@@ -890,6 +897,12 @@ public:
     // flips true. Never needs to grow back, since pinning is permanent --
     // no unpin() exists in this codebase.
     std::vector<size_t> unpinned_slot_indices;
+    // Per-(GPU, size-class) buckets + reverse positions for O(1) add/remove
+    // and pool-scoped evict_lru scans instead of scanning every unpinned
+    // slot in the model on each miss.
+    std::unordered_map<uint64_t, std::vector<size_t>> unpinned_buckets;
+    std::vector<size_t> unpinned_flat_pos;
+    std::vector<size_t> unpinned_bucket_pos;
 
     // Prefill ring time-shares the main GPU's expert cache.  The cache is
     // copied to host and its CUDA pool is freed before the prompt-shaped
@@ -1855,7 +1868,7 @@ public:
         size_t swap_spare_extra_bytes = 0;
         if (reserve_vram_swap_spares && expert_size_class_layout) {
             for (size_t stride : expert_pool_strides)
-                swap_spare_extra_bytes += 2 * stride;
+                swap_spare_extra_bytes += kFullResidencySwapSparesPerPool * stride;
         }
         // Bounce buffers copy bytes and never back a cross-layer graph view.
         const size_t bounce_bytes = expert_compact_layout
@@ -2002,7 +2015,7 @@ public:
                     LOG_STREAM_ERROR() << "[GPU] DeepSeek size-class pools do not support full-layer prefix regions\n";
                     expert_vram_cache_cap = 0;
                     expert_vram_cache.clear();
-                    unpinned_slot_indices.clear();
+                    clear_unpinned_indices_locked();
                     return;
                 }
                 const size_t pools = expert_pool_strides.size();
@@ -2035,10 +2048,10 @@ public:
                     if (extra_bytes > 0) {
                         size_t used = 0;
                         for (size_t pool = 0; pool < physical[i].size(); ++pool) {
-                            if (base_physical[i][pool] > 4 &&
-                                used + 2 * expert_pool_strides[pool] <= extra_bytes) {
-                                physical[i][pool] += 2;
-                                used += 2 * expert_pool_strides[pool];
+                            if (base_physical[i][pool] > (int)kFullResidencySwapSparesPerPool &&
+                                used + kFullResidencySwapSparesPerPool * expert_pool_strides[pool] <= extra_bytes) {
+                                physical[i][pool] += kFullResidencySwapSparesPerPool;
+                                used += kFullResidencySwapSparesPerPool * expert_pool_strides[pool];
                             }
                         }
                     }
@@ -2069,7 +2082,7 @@ public:
                         << " is below the per-GPU/per-class floor " << assigned << "\n";
                     expert_vram_cache_cap = 0;
                     expert_vram_cache.clear();
-                    unpinned_slot_indices.clear();
+                    clear_unpinned_indices_locked();
                     return;
                 }
                 if (preferred >= 0 && base_totals[(size_t)preferred] -
@@ -2123,7 +2136,7 @@ public:
                         << requested << " slot(s), but only " << assigned_dynamic << " fit\n";
                     expert_vram_cache_cap = 0;
                     expert_vram_cache.clear();
-                    unpinned_slot_indices.clear();
+                    clear_unpinned_indices_locked();
                     return;
                 }
 
@@ -2174,11 +2187,7 @@ public:
                                 << " dynamic=" << dynamic[i][pool] << "\n";
                     }
                 }
-                unpinned_slot_indices.clear();
-                unpinned_slot_indices.reserve(expert_vram_cache_cap);
-                for (size_t i = 0; i < expert_vram_cache_cap; ++i)
-                    if (!expert_vram_cache[i].swap_spare)
-                        unpinned_slot_indices.push_back(i);
+                rebuild_unpinned_indices_locked();
                 if (swap_spare_count_total > 0)
                     LOG_STREAM_INFO() << "[GPU] Reserved " << swap_spare_count_total
                                       << " swap spare slot(s) across size-class pools\n";
@@ -2258,7 +2267,7 @@ public:
                         << " expert cache allocation\n";
                     expert_vram_cache_cap = 0;
                     expert_vram_cache.clear();
-                    unpinned_slot_indices.clear();
+                    clear_unpinned_indices_locked();
                     return;
                 }
             }
@@ -2336,10 +2345,7 @@ public:
                                       << dynamic_bytes / 1e9 << " GB) for cross-layer prefill/decode reuse\n";
             }
 
-            unpinned_slot_indices.clear();
-            unpinned_slot_indices.reserve(expert_vram_cache_cap);
-            for (size_t i = 0; i < expert_vram_cache_cap; ++i)
-                unpinned_slot_indices.push_back(i);
+            rebuild_unpinned_indices_locked();
 
             size_t total_cache_bytes = 0;
             for (int vi : vault_gpus) total_cache_bytes += devices[vi].expert_cache_size;
@@ -2440,10 +2446,7 @@ public:
         // here (never anything pinned yet at this point in startup, see
         // this vector's own comment), and correctly re-covers any newly
         // appended tail on a second (dual-role) call too.
-        unpinned_slot_indices.clear();
-        unpinned_slot_indices.reserve(expert_vram_cache_cap);
-        for (size_t i = 0; i < expert_vram_cache_cap; ++i)
-            if (!expert_vram_cache[i].swap_spare) unpinned_slot_indices.push_back(i);
+        rebuild_unpinned_indices_locked();
 
         // Raw total for display only -- NOT used for capacity math anymore
         // (see this function's header comment for why the aggregate-then-
@@ -2463,14 +2466,15 @@ public:
     // their original slot indices and identities.
     void rebuild_cache_indices() {
         expert_index.clear();
-        unpinned_slot_indices.clear();
-        unpinned_slot_indices.reserve(expert_vram_cache.size());
+        clear_unpinned_indices_locked();
+        ensure_unpinned_pos_locked();
         for (size_t i = 0; i < expert_vram_cache.size(); ++i) {
             ExpertLocation &loc = expert_vram_cache[i];
             if (!loc.device_ptr) continue;
             if (loc.layer_idx >= 0 && loc.expert_id >= 0)
                 expert_index[swap_key(loc.layer_idx, loc.expert_id)] = i;
-            if (!loc.pinned) unpinned_slot_indices.push_back(i);
+            if (!loc.pinned && !loc.swap_spare)
+                add_unpinned_index_locked(i);
         }
     }
 
@@ -2680,7 +2684,7 @@ public:
         size_t spare_extra = 0;
         if (reserve_vram_swap_spares && expert_size_class_layout) {
             for (size_t stride : expert_pool_strides)
-                spare_extra += 2 * stride;
+                spare_extra += kFullResidencySwapSparesPerPool * stride;
         }
         size_t allocated_bytes = cap_bytes;
         cudaError_t err = cudaErrorInvalidValue;
@@ -3066,21 +3070,6 @@ public:
                 }
             }
             int swaps = 0;
-            std::vector<int> unpinned_pos(expert_vram_cache.size(), -1);
-            for (size_t i = 0; i < unpinned_slot_indices.size(); ++i)
-                if (unpinned_slot_indices[i] < unpinned_pos.size())
-                    unpinned_pos[unpinned_slot_indices[i]] = (int)i;
-            auto remove_unpinned = [&](size_t index) {
-                const int at = index < unpinned_pos.size() ? unpinned_pos[index] : -1;
-                if (at < 0 || (size_t)at >= unpinned_slot_indices.size() ||
-                    unpinned_slot_indices[(size_t)at] != index)
-                    return;
-                const size_t last = unpinned_slot_indices.back();
-                unpinned_slot_indices[(size_t)at] = last;
-                unpinned_pos[last] = at;
-                unpinned_slot_indices.pop_back();
-                unpinned_pos[index] = -1;
-            };
             for (size_t xi : hot) {
                 if (swaps >= max_swaps) break;
                 auto &x = expert_vram_cache[xi];
@@ -3091,10 +3080,9 @@ public:
                 const int layer = x.layer_idx;
                 auto &y = expert_vram_cache[yi];
                 y.pinned = false;
-                unpinned_slot_indices.push_back(yi);
-                unpinned_pos[yi] = (int)(unpinned_slot_indices.size() - 1);
+                add_unpinned_index_locked(yi);
                 x.pinned = true;
-                remove_unpinned(xi);
+                remove_unpinned_index_locked(xi);
                 ++repin_swaps_total;
                 repin_cross_gpu_total += x.gpu_id != y.gpu_id ? 1 : 0;
                 ++swaps;
@@ -3213,12 +3201,7 @@ public:
             return it == where.end() ? nullptr : &expert_vram_cache[it->second];
         };
         auto drop_unpinned_index = [&](size_t idx) {
-            for (size_t i = 0; i < unpinned_slot_indices.size(); ++i)
-                if (unpinned_slot_indices[i] == idx) {
-                    unpinned_slot_indices[i] = unpinned_slot_indices.back();
-                    unpinned_slot_indices.pop_back();
-                    return;
-                }
+            remove_unpinned_index_locked(idx);
         };
         decode_released.resize(startup_pin_order.size());
         int changed = 0;
@@ -3232,7 +3215,7 @@ public:
                         ExpertLocation *x = slot_of(layer, order[k]);
                         if (!x || !x->pinned || ((x->gpu_id == decode_release_gpu) != (pass == 0))) continue;
                         x->pinned = false;
-                        unpinned_slot_indices.push_back((size_t)(x - expert_vram_cache.data()));
+                        add_unpinned_index_locked((size_t)(x - expert_vram_cache.data()));
                         perf().n_pinned_resident.fetch_sub(1, std::memory_order_relaxed);
                         released.push_back(order[k]);
                         ++changed;
@@ -3291,13 +3274,7 @@ public:
                     // unpinned_slot_indices's size, not the whole cache;
                     // pin_expert itself is low-frequency, unlike evict_lru).
                     size_t idx = (size_t)(&loc - expert_vram_cache.data());
-                    for (size_t i = 0; i < unpinned_slot_indices.size(); ++i) {
-                        if (unpinned_slot_indices[i] == idx) {
-                            unpinned_slot_indices[i] = unpinned_slot_indices.back();
-                            unpinned_slot_indices.pop_back();
-                            break;
-                        }
-                    }
+                    remove_unpinned_index_locked(idx);
                 }
                 return true;
             }
@@ -3589,18 +3566,73 @@ public:
         loc.swap_spare = true;
         swap_spare_indices[swap_spare_key(loc.gpu_id, loc.pool_id)].push_back(idx);
     }
-    void remove_unpinned_index_locked(size_t idx) {
-        for (size_t i = 0; i < unpinned_slot_indices.size(); ++i) {
-            if (unpinned_slot_indices[i] != idx) continue;
-            unpinned_slot_indices[i] = unpinned_slot_indices.back();
-            unpinned_slot_indices.pop_back();
-            return;
-        }
+    uint64_t unpinned_bucket_key_locked(size_t idx) const {
+        const ExpertLocation &loc = expert_vram_cache[idx];
+        const int bucket = expert_size_class_layout ? loc.pool_id : loc.pool_layer;
+        return swap_spare_key(loc.gpu_id, bucket);
+    }
+    void clear_unpinned_indices_locked() {
+        unpinned_slot_indices.clear();
+        unpinned_buckets.clear();
+        unpinned_flat_pos.clear();
+        unpinned_bucket_pos.clear();
+    }
+    void ensure_unpinned_pos_locked() {
+        const size_t n = expert_vram_cache.size();
+        if (unpinned_flat_pos.size() != n)
+            unpinned_flat_pos.assign(n, SIZE_MAX);
+        if (unpinned_bucket_pos.size() != n)
+            unpinned_bucket_pos.assign(n, SIZE_MAX);
     }
     void add_unpinned_index_locked(size_t idx) {
-        for (size_t present : unpinned_slot_indices)
-            if (present == idx) return;
+        if (idx >= expert_vram_cache.size()) return;
+        ensure_unpinned_pos_locked();
+        if (unpinned_flat_pos[idx] != SIZE_MAX) return;
+        unpinned_flat_pos[idx] = unpinned_slot_indices.size();
         unpinned_slot_indices.push_back(idx);
+        if (expert_size_class_layout) {
+            auto &bucket = unpinned_buckets[unpinned_bucket_key_locked(idx)];
+            unpinned_bucket_pos[idx] = bucket.size();
+            bucket.push_back(idx);
+        }
+    }
+    void remove_unpinned_index_locked(size_t idx) {
+        if (idx >= unpinned_flat_pos.size() ||
+            unpinned_flat_pos[idx] == SIZE_MAX)
+            return;
+        const size_t pos = unpinned_flat_pos[idx];
+        const size_t last = unpinned_slot_indices.back();
+        unpinned_slot_indices[pos] = last;
+        unpinned_flat_pos[last] = pos;
+        unpinned_slot_indices.pop_back();
+        unpinned_flat_pos[idx] = SIZE_MAX;
+        if (expert_size_class_layout) {
+            const uint64_t key = unpinned_bucket_key_locked(idx);
+            auto it = unpinned_buckets.find(key);
+            if (it != unpinned_buckets.end() &&
+                idx < unpinned_bucket_pos.size() &&
+                unpinned_bucket_pos[idx] != SIZE_MAX) {
+                auto &bucket = it->second;
+                const size_t bpos = unpinned_bucket_pos[idx];
+                if (bpos < bucket.size() && bucket[bpos] == idx) {
+                    const size_t blast = bucket.back();
+                    bucket[bpos] = blast;
+                    unpinned_bucket_pos[blast] = bpos;
+                    bucket.pop_back();
+                    unpinned_bucket_pos[idx] = SIZE_MAX;
+                }
+                if (bucket.empty()) unpinned_buckets.erase(it);
+            }
+        }
+    }
+    void rebuild_unpinned_indices_locked() {
+        clear_unpinned_indices_locked();
+        unpinned_flat_pos.assign(expert_vram_cache.size(), SIZE_MAX);
+        unpinned_bucket_pos.assign(expert_vram_cache.size(), SIZE_MAX);
+        unpinned_slot_indices.reserve(expert_vram_cache.size());
+        for (size_t i = 0; i < expert_vram_cache.size(); ++i)
+            if (!expert_vram_cache[i].swap_spare)
+                add_unpinned_index_locked(i);
     }
 
     ExpertLocation* evict_lru(size_t needed_bytes, int* out_old_layer = nullptr,
@@ -3629,37 +3661,38 @@ public:
                 loc, decode_policy, decode_evict_freq_cap_,
                 decode_evict_freq_bonus_);
         };
-        // Iterates unpinned_slot_indices, NOT expert_vram_cache directly --
-        // see that vector's own comment. Permanently pinned slots are
-        // excluded from this set at the source (pin_expert removes them),
-        // so this loop never spends a single iteration on one of the 600+
-        // pinned slots a real run can have, unlike before.
-        for (size_t _idx : unpinned_slot_indices) {
+        // Iterates unpinned slots only (never pinned slots). For the
+        // DeepSeek size-class layout, scope the scan to the required layer's
+        // (GPU, pool) bucket(s) instead of scanning every unpinned slot in
+        // the model on every miss.
+        bool scan_stop = false;
+        auto consider = [&](size_t _idx) {
+            if (scan_stop) return;
             auto& loc = expert_vram_cache[_idx];
-            if (loc.memcpy_broken) continue;  // permanently excluded -- see its own comment
+            if (loc.memcpy_broken) return;  // permanently excluded -- see its own comment
             // Startup pins must never consume a request-time dynamic reserve.
             if (skip_dynamic_reserve &&
                 (loc.dynamic_reserved ||
                  (!expert_size_class_layout && expert_compact_shared_dynamic_slots > 0 &&
-                  loc.pool_layer == -1))) continue;
-            if (only_dynamic_reserve && !loc.dynamic_reserved) continue;
+                  loc.pool_layer == -1))) return;
+            if (only_dynamic_reserve && !loc.dynamic_reserved) return;
             if (restrict_gpu_id >= 0 && loc.gpu_id != restrict_gpu_id) {
-                continue;  // targeted scan: this device ONLY -- restrict_gpu_id=-1 (default) never filters at all
+                return;  // targeted scan: this device ONLY -- restrict_gpu_id=-1 (default) never filters at all
             }
             if (expert_compact_layout && required_layer >= 0) {
                 if (expert_size_class_layout) {
-                    if (loc.pool_id != expert_pool_for_layer(required_layer)) continue;
+                    if (loc.pool_id != expert_pool_for_layer(required_layer)) return;
                 } else if (loc.pool_layer != required_layer && loc.pool_layer != -1) {
-                    continue;  // legacy compact layer slots stay local; shared slots are global
+                    return;  // legacy compact layer slots stay local; shared slots are global
                 }
             }
             if (needed_bytes > loc.size) {
-                continue;  // never truncate an expert into a smaller compact slot
+                return;  // never truncate an expert into a smaller compact slot
             }
-            if (loc.layer_idx == -1) { victim = &loc; break; } // empty slot preferred
+            if (loc.layer_idx == -1) { victim = &loc; victim_index = _idx; scan_stop = true; return; } // empty slot preferred
             if (max_victim_hits != UINT32_MAX &&
                 loc.hit_count > max_victim_hits) {
-                continue;  // admission policy: do not displace a hotter resident
+                return;  // admission policy: do not displace a hotter resident
             }
             // Defensive only, should be unreachable by construction: if a
             // slot in unpinned_slot_indices is somehow ALSO pinned (a
@@ -3703,7 +3736,7 @@ public:
             if (loc.pinned || loc.temp_pin_count > 0) {
                 if (loc.pinned) perf().n_pinned_eviction_skips.fetch_add(1, std::memory_order_relaxed);
                 if (loc.temp_pin_count > 0) perf().n_temp_pin_eviction_skips.fetch_add(1, std::memory_order_relaxed);
-                continue;
+                return;
             }
             // 2026-08-17: exclude a candidate the pilot's most recent
             // skip-fetch decision JUST confirmed resident -- see
@@ -3717,7 +3750,7 @@ public:
             // first with the right counter.
             if (loc.layer_idx != -1 && was_pilot_confirmed_resident(loc.layer_idx, loc.expert_id)) {
                 perf().n_pilot_protected_eviction_skips_vram.fetch_add(1, std::memory_order_relaxed);
-                continue;
+                return;
             }
             if (!loc.upload_ready) {
                 cudaSetDevice(loc.gpu_id);
@@ -3726,7 +3759,7 @@ public:
                     perf().n_stale_upload_ready_reclaimed.fetch_add(1, std::memory_order_relaxed);
                 } else {
                     perf().n_upload_pending_eviction_skips.fetch_add(1, std::memory_order_relaxed);
-                    continue;  // genuinely still copying -- must not evict
+                    return;  // genuinely still copying -- must not evict
                 }
             }
             // Prefill advances strictly by layer. Once a layer is complete,
@@ -3755,6 +3788,28 @@ public:
                     victim_index = _idx;
                 }
             }
+        };
+        if (expert_size_class_layout && required_layer >= 0) {
+            const int pool = expert_pool_for_layer(required_layer);
+            if (pool >= 0) {
+                if (restrict_gpu_id >= 0) {
+                    auto it = unpinned_buckets.find(swap_spare_key(restrict_gpu_id, pool));
+                    if (it != unpinned_buckets.end())
+                        for (size_t _idx : it->second) { consider(_idx); if (scan_stop) break; }
+                } else {
+                    for (int vi : vault_gpus) {
+                        const int gpu_id = devices[(size_t)vi].id;
+                        auto it = unpinned_buckets.find(swap_spare_key(gpu_id, pool));
+                        if (it == unpinned_buckets.end()) continue;
+                        for (size_t _idx : it->second) { consider(_idx); if (scan_stop) break; }
+                        if (scan_stop) break;
+                    }
+                }
+            } else {
+                for (size_t _idx : unpinned_slot_indices) { consider(_idx); if (scan_stop) break; }
+            }
+        } else {
+            for (size_t _idx : unpinned_slot_indices) { consider(_idx); if (scan_stop) break; }
         }
         if (victim) {
             // Record the swap-out BEFORE clearing identity below -- an empty
@@ -3862,19 +3917,17 @@ public:
         std::vector<size_t> temporarily_pinned;
         temporarily_pinned.reserve(expected_dynamic_slots);
         auto remove_unpinned_index = [&](size_t index) {
-            for (size_t i = 0; i < unpinned_slot_indices.size(); ++i) {
-                if (unpinned_slot_indices[i] != index) continue;
-                unpinned_slot_indices[i] = unpinned_slot_indices.back();
-                unpinned_slot_indices.pop_back();
-                return true;
-            }
-            return false;
+            if (index >= unpinned_flat_pos.size() ||
+                unpinned_flat_pos[index] == SIZE_MAX)
+                return false;
+            remove_unpinned_index_locked(index);
+            return true;
         };
         auto restore_temporary_pins = [&] {
             for (size_t index : temporarily_pinned) {
                 auto &slot = expert_vram_cache[index];
                 slot.pinned = false;
-                unpinned_slot_indices.push_back(index);
+                add_unpinned_index_locked(index);
             }
             temporarily_pinned.clear();
         };
@@ -4218,8 +4271,11 @@ public:
             }
         }
         if (spare_event_wait && upload_stream) {
-            cudaError_t werr = cudaStreamWaitEvent(upload_stream, slot->upload_event, 0);
-            if (werr != cudaSuccess) cudaGetLastError();
+            if (cudaEventQuery(slot->upload_event) != cudaSuccess) {
+                cudaGetLastError();
+                cudaError_t werr = cudaStreamWaitEvent(upload_stream, slot->upload_event, 0);
+                if (werr != cudaSuccess) cudaGetLastError();
+            }
         }
         if (startup_plain_copy) {
             // Startup preload runs before inference and has no compute to
@@ -4486,9 +4542,12 @@ public:
         cudaSetDevice(dev.id);
         slot->upload_ready = false;
         if (spare_event_wait) {
-            cudaError_t werr =
-                cudaStreamWaitEvent(dev.copy_stream, slot->upload_event, 0);
-            if (werr != cudaSuccess) cudaGetLastError();
+            if (cudaEventQuery(slot->upload_event) != cudaSuccess) {
+                cudaGetLastError();
+                cudaError_t werr =
+                    cudaStreamWaitEvent(dev.copy_stream, slot->upload_event, 0);
+                if (werr != cudaSuccess) cudaGetLastError();
+            }
         }
 
         // Opportunistic cleanup of earlier calls' deferred unregisters --
