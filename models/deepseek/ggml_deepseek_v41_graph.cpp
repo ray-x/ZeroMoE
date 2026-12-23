@@ -34,6 +34,7 @@
 #include <chrono>
 #include <climits>
 #include <cstring>
+#include <cstdio>
 #include <atomic>
 #include <future>
 #include <condition_variable>
@@ -1916,7 +1917,59 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
     if (MoeRouterService::route(context))
       throw std::runtime_error("Unexpected integrated router in DeepSeek cache graph");
   }
+  // Opt-in cache-policy simulation taps: the route sequence feeds
+  // tools/dsv41_cache_policy_sim.py, and the first decode call dumps the
+  // post-prefill VRAM cache state. Both are inactive unless their environment
+  // variables are set.
+  if (g.decode_mode) {
+    static const char *snapshot_path =
+        std::getenv("ZEROMOE_DSV41_CACHE_SNAPSHOT");
+    static bool snapshot_done = false;
+    if (snapshot_path && *snapshot_path && !snapshot_done) {
+      snapshot_done = true;
+      if (FILE *f = std::fopen(snapshot_path, "w")) {
+        std::fprintf(f, "# layer expert gpu pinned dynamic swap_spare "
+                        "upload_ready last_used hits ddr_backed\n");
+        for (const auto &slot : topo->expert_vram_cache) {
+          if (!slot.upload_ready || slot.expert_id < 0 || slot.layer_idx < 0)
+            continue;
+          std::fprintf(f, "%d %d %d %d %d %d %d %llu %u %d\n",
+                       slot.layer_idx, slot.expert_id, slot.gpu_id,
+                       (int)slot.pinned, (int)slot.dynamic_reserved,
+                       (int)slot.swap_spare, (int)slot.upload_ready,
+                       (unsigned long long)slot.last_used_clock,
+                       slot.hit_count, (int)slot.ddr_backed);
+        }
+        std::fclose(f);
+      }
+    }
+  }
   const int trace_pos = site.decode_pos ? *site.decode_pos : site.pos_base;
+  {
+    static const char *seq_path =
+        std::getenv("ZEROMOE_DSV41_ROUTE_SEQ_LOG");
+    if (seq_path && *seq_path) {
+      static std::mutex seq_mu;
+      static FILE *seq_f = nullptr;
+      static uint64_t seq_lines = 0;
+      std::lock_guard<std::mutex> lk(seq_mu);
+      if (!seq_f) {
+        seq_f = std::fopen(seq_path, "w");
+        if (seq_f) setvbuf(seq_f, nullptr, _IOFBF, 1u << 20);
+      }
+      if (seq_f) {
+        if (g.decode_mode && site.S == 1)
+          std::fprintf(seq_f, "D %d %d", trace_pos, site.layer);
+        else
+          std::fprintf(seq_f, "P %d %d", site.layer, site.S);
+        const size_t count = (size_t)site.S * c.topk;
+        for (size_t i = 0; i < count; ++i)
+          std::fprintf(seq_f, " %d", scratch->tok_topk_ids[i]);
+        std::fputc('\n', seq_f);
+        if ((++seq_lines & 255u) == 0) std::fflush(seq_f);
+      }
+    }
+  }
   if (dsv41_trace::enabled(site.layer, trace_pos)) {
     const size_t count = (size_t)site.S * c.topk;
     std::vector<float> ids(count);
