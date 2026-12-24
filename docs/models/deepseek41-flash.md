@@ -72,6 +72,24 @@ transfers; this change alone does not establish that target (the single-host rec
   optimizations below have not been compared with llama.cpp (teacher-forced), and the 90%-of-llama.cpp
   and `check_full_graph_moe_perf.py` gates have not been run. See "Open acceptance gaps".
 
+## Update 2026-12-24: single host UD-IQ1_M session decode 18.68 tok/s (bounded hybrid + EFT)
+
+RTX 3090 + RTX 5060 Ti, PCIe gen3, 124.5 GiB host RAM, `DeepSeek-V4.1-Flash-1214-UD-IQ1_M`
+with the 1017 Engram IQ4_NL sidecar. Eight-turn session (prompts 1,680-2,287 tokens,
+640 generated tokens per turn, 4,766 total): **decode 18.68 tok/s, prefill 200.9 tok/s**,
+46.78 decode misses/token and 11.04 decode D2H/token. Settings:
+`full_moe_vram_dynamic_slots = 1662`, `full_moe_ddr_backup_slots = 735`,
+`expert_hit_decay_interval = 8192`, `expert_evict_freq_bonus = 4096`, and
+`deepseek_decode_upload_eft = true` (default off; each decode miss uploads to the GPU
+whose H2D queue finishes first). The broad9 pins are surveyed from the same session
+document, so the workload is partly in-sample. For comparison on the same session:
+740-slot all-COPY 16.63 tok/s decode, hybrid with 1-in-5 placement 17.50 tok/s.
+Full-fit gate PASS and `ZEROMOE_DSV41_VERIFY_EXPERTS=1` PASS (all DDR/VRAM experts
+byte-identical to the model file). This is a performance baseline only: no
+teacher-forced llama.cpp logit parity has been measured for this configuration.
+Details in `configs/bench/perf-baselines.md`, "Single-host decode session,
+UD-IQ1_M 1214, bounded hybrid + EFT (2026-12-24)".
+
 ## Update 2026-12-22: single host, UD-IQ1_M 16K prefill about 1,050 tok/s
 
 RTX 3090 + RTX 5060 Ti, PCIe gen3, 125 GiB host. **1045-1052 tok/s** on the 16,384-token Basalt fixture (`e952c931`, three clean runs),

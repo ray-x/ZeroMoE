@@ -2935,3 +2935,34 @@ Both hosts passed the full-fit gate in all eight runs; provenance PASS. All eigh
 states were not compared). `master` logs 4 `dummy preflight failed` errors per run (the run completes), the branch none. One further
 `master` run did not start (host A had not yet released the previous run's RAM) and was repeated. The single-host slice and staging keys
 are not set in these configs. Raw logs and configs: `build_mtp_results/2026-12-22-dsv41-two-host-prefill/` (`iq1m-*`).
+
+### Single-host decode session, UD-IQ1_M 1214, bounded hybrid + EFT (2026-12-24)
+
+Host A RTX 3090 + RTX 5060 Ti (PCIe gen3 x16/x8), 124.5 GiB host RAM. Model
+`DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf` with the 1017 Engram IQ4_NL
+sidecar. Settings: `full_moe_vram_dynamic_slots = 1662`,
+`full_moe_ddr_backup_slots = 735`, `expert_hit_decay_interval = 8192`,
+`expert_evict_freq_bonus = 4096`, `deepseek_decode_upload_eft = true` (upload each
+decode miss to the GPU whose H2D queue finishes first), `freeze_usage_stats = true`.
+Pins are the broad9 set surveyed from the same session document, so this workload is
+partly in-sample. Workload: the 8-turn session, prompts 1,680-2,287 tokens, up to 640
+generated tokens per turn (4,766 total, EOS stops), binary `e210bd31` on branch
+`perf/dsv41-iq1m-decode`.
+
+| run | decode tok/s | prefill tok/s | decode misses/token | decode D2H/token |
+|---|---:|---:|---:|---:|
+| 740-slot all-COPY baseline | 16.63 | 204.3 | 54.77 | 0 |
+| hybrid bounded COPY/MOVE, 1-in-5 placement | 17.50 | 196.8 | 46.88 | ~10 |
+| hybrid bounded COPY/MOVE + EFT | **18.68** | 200.9 | 46.78 | 11.04 |
+
+EFT per-turn decode: 19.25, 18.01, 17.99, 18.21, 18.92, 18.45, 19.46, 19.15 tok/s.
+Full-fit gate PASS, 0 fallback swap buffers, 0 decode MOVEs. A teacher-forced A/B
+(8 turns x 160 forced tokens, same binary family settings) gave EFT 18.36 tok/s
+against 17.20 tok/s for 1-in-5 placement, faster in 8/8 turns; repeat EFT runs gave
+18.34 / 18.32 tok/s. Deferring decode D2H to quiet layers was implemented and removed
+after measuring -4.8% decode. `ZEROMOE_DSV41_VERIFY_EXPERTS=1` PASS on these runs
+(every DDR and VRAM expert byte-identical to the model file); this is not a
+teacher-forced llama.cpp logit comparison, and repeated same-setting runs are not
+route-bitwise stable. Artifacts:
+`build_mtp_results/2026-12-22-dsv41-iq1m-hosta-decode/hybrid-eft-640/` (config
+`session-hybrid-2000-b735-eft.toml`).
