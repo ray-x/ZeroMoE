@@ -972,7 +972,8 @@ bool prepare_partial_hot1(FullGraph &g, ggml_context *ctx, int layer) {
         g, ctx, layer, "ffn_down_exps.weight", gpu1_id);
     return p->hot1_gate && p->hot1_up && p->hot1_down;
   }
-  if (!g.decode_mode || !g.gpu1)
+  // Same condition as partial_map: with GPU1 in the graph, prefill or decode, the cold branch does not own these experts.
+  if (!g.gpu1)
     return true;
   p->hot1_gate = hot1_weight(g, ctx, layer, "ffn_gate_exps.weight", 0);
   p->hot1_up = hot1_weight(g, ctx, layer, "ffn_up_exps.weight", 1);

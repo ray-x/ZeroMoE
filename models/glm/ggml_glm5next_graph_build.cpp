@@ -315,7 +315,9 @@ ggml_tensor *build_ffn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
         split_at = 0;
     }
   }
-  const auto cold_split_applicable = [&](FullGraph &, int) { return true; };
+  // A ring layer's miss node has rewritten the ids to compact ring slots (and the ring does its own two-GPU split): read as
+  // expert ids here they would select the wrong experts. Evaluated after the miss node, which builds the ring.
+  const auto cold_split_applicable = [&](FullGraph &, int l) { return !prefetch_layer_active(l); };
 
   const auto run_branch = [&](ggml_tensor *branch_gate_up,
                               ggml_tensor *branch_gate, ggml_tensor *branch_up,
@@ -600,6 +602,12 @@ ggml_tensor *build_ffn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
       // With a lane, every GPU branch reads the fork's activation snapshot.
       if (adopted)
         input3 = ggml_reshape_3d(ctx, adopted->gpu_input, g.D, 1, g.S);
+      if (g.gpu1 && !partial->hot1.empty() && !partial->hot1_down) {
+        // The cold map leaves these experts to GPU1: without the branch their output would silently be zero.
+        LOG_ERROR("[GGML-GLM5NEXT-FULL] layer %d: %zu experts are assigned to GPU1 but it has no branch for them\n", layer,
+                  partial->hot1.size());
+        return nullptr;
+      }
       if (partial->hot1_down) {
         ggml_tensor *m1 = partial_map_hot1(g, ctx, layer, false);
         ggml_tensor *k1 = partial_map_hot1(g, ctx, layer, true);

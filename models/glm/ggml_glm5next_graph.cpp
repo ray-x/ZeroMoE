@@ -242,6 +242,12 @@ static bool glm5next_full_graph_prepare_once(StreamingEngine &engine, int S, int
   // The latent cache (engine.Lc) holds max_t rows; a chunk that would write past it is left to the caller.
   if ((int64_t)pos_base + S > (int64_t)engine.max_t)
     return false;
+  // The caller builds a chunk's graph and the forward asks for it again. This must come before the continuation check:
+  // the first build has already taken the continuation, so a later chunk would be declined here and run layered.
+  if (g_graph && g_graph->ready && g_graph->engine == &engine &&
+      g_graph->S == S && g_graph->pos_base == pos_base && !g_graph->decode_mode &&
+      (!g_phase_cache || g_graph->placement_generation == g_phase_cache->generation()))
+    return true;
   // A chunk after the first (pos_base > 0) continues the previous chunk's graph state: its KDA state and conv history, the
   // latent rows and the indexer seeds, all of which the previous run left in the engine / the old graph. Prefill attention
   // is dense, which equals the model's top-k selection only while the context fits in top_k.
@@ -255,10 +261,6 @@ static bool glm5next_full_graph_prepare_once(StreamingEngine &engine, int S, int
     // decode graph (sparse_prefill below); dense prefill beyond top_k is not
     // the model's exact attention semantics.
   }
-  if (g_graph && g_graph->ready && g_graph->engine == &engine &&
-      g_graph->S == S && g_graph->pos_base == pos_base && !g_graph->decode_mode &&
-      (!g_phase_cache || g_graph->placement_generation == g_phase_cache->generation()))
-    return true;
   std::vector<Glm5nextIndexerSeed> prev_seeds;
   if (pos_base > 0)
     prev_seeds = g_continuation.seeds;
