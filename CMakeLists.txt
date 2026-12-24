@@ -718,6 +718,14 @@ include_directories(${ZEROMOE_INCLUDE_DIRS})
 # net/: two-node pipeline cluster transport (docs/design/cluster-pipeline.md).
 # Host-only (POSIX sockets, no CUDA/ggml), so it builds and tests on any Linux host.
 # ---------------------------------------------------------------------------
+# epoll/eventfd/io_uring make this Linux-only; other platforms build without cluster mode.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(ZEROMOE_CLUSTER ON)
+else()
+    set(ZEROMOE_CLUSTER OFF)
+    message(STATUS "ZeroMoE: two-node cluster mode is Linux-only; building without it")
+endif()
+if(ZEROMOE_CLUSTER)
 add_library(zeromoe_net STATIC
     net/cluster_protocol.cpp
     net/tcp_socket.cpp
@@ -730,8 +738,10 @@ add_library(zeromoe_net STATIC
     net/uring.cpp)
 target_include_directories(zeromoe_net PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/net)
 target_link_libraries(zeromoe_net PUBLIC Threads::Threads)
+if(GGML_CUDA)
 add_executable(expert_worker tools/expert_worker.cpp)
 target_link_libraries(expert_worker PRIVATE ggml ggml-cuda zeromoe_net)
+endif()
 add_executable(cluster_link_test tools/cluster_link_test.cpp)
 target_link_libraries(cluster_link_test PRIVATE zeromoe_net)
 add_executable(cluster_net_test tests/test_cluster_net.cpp)
@@ -763,6 +773,7 @@ add_executable(cluster_session_test tests/test_cluster_session.cpp)
 target_link_libraries(cluster_session_test PRIVATE zeromoe_net)
 add_test(NAME cluster_session COMMAND cluster_session_test)
 set_tests_properties(cluster_session PROPERTIES TIMEOUT 180 LABELS "cluster loopback")
+endif()
 
 # ---------------------------------------------------------------------------
 # Full engine build (Linux + CUDA Toolkit)
