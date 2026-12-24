@@ -264,7 +264,8 @@ static bool glm5next_full_graph_prepare_once(StreamingEngine &engine, int S, int
   std::vector<Glm5nextIndexerSeed> prev_seeds;
   if (pos_base > 0)
     prev_seeds = g_continuation.seeds;
-  g_continuation = PrefillContinuation{};
+  else
+    g_continuation = PrefillContinuation{};
   g_glm5next_decode_disabled_engine = nullptr;
 
   // Keep the large source arena alive while releasing only the old
@@ -313,8 +314,9 @@ static bool glm5next_full_graph_prepare_once(StreamingEngine &engine, int S, int
   g->indexer_key_length = c.glm5next_indexer_key_length;
   g->indexer_top_k = c.glm5next_indexer_top_k;
   g->indexer_kpool = c.glm5next_indexer_kpool;
+  // llama.cpp's default when the GGUF has no such key: the tokens after the last complete pool are always attended.
   g->indexer_select_tail =
-      engine.model_file.get_config_int("attention.indexer.kpool_select_tail", 0) != 0;
+      engine.model_file.get_config_int("attention.indexer.kpool_select_tail", 1) != 0;
   g->v_head = c.v_head;
   g->qk_rope = c.qk_rope;
   g->dsa_plain = engine.family_ops.family == ModelFamily::GLM_DSA;
@@ -418,6 +420,7 @@ static bool glm5next_full_graph_prepare_once(StreamingEngine &engine, int S, int
 g->sched = ggml_backend_sched_new(backends, nullptr, g->gpu1 ? 3 : 2, kGraphSize, false, prefill_offload);
   if (!g->sched)
     return false;
+  g->prefill_op_offload = prefill_offload;
   if (g->engine->family_ops.family != ModelFamily::BailingMoE3 &&
       g->expert_copy.attach(g->sched))
     LOG_INFO("[GGML-GLM5NEXT-FULL] selective expert weight-copy callback installed\n");
@@ -427,6 +430,8 @@ g->sched = ggml_backend_sched_new(backends, nullptr, g->gpu1 ? 3 : 2, kGraphSize
     return false;
   }
   g_graph = std::move(g);
+  // Taken only now: a declined build leaves it for the retry without the ring and for a smaller chunk.
+  g_continuation = PrefillContinuation{};
   {
     // Free memory per device once the workspace is allocated (calibrates the pre-check above).
     int ndev = 0;
