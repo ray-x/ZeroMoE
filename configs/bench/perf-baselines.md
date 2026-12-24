@@ -3122,22 +3122,23 @@ That is 0.8 ms per plain token, close to the difference in read time: the 16 row
 At the end of the same session, engram on USB, 10 GiB plan: MTP 25.6, 26.6, plain 20.3; then plain 16.2 and MTP 14.9 with
 unchanged misses after 7 minutes of nonstop runs. Heat (no fan) is the likely cause but was not checked.
 For comparison, UD-IQ1_S with both files on the same USB drive, same commit and prompts: 43.3 tok/s with MTP (one run).
-## GLM 5.3 Flash and DeepSeek V4.1 Flash batched prefill (2026-12-25, RTX 3090 + RTX 5060 Ti, `perf/shared-prefill`)
 
-One run per GLM row. Runs are under `build_mtp_results/2026-12-24-shared-prefill/`.
+## Shared batched prefill: GLM 5.3 Flash, Ling 3.1 Flash, and DeepSeek V4.1 Flash (2026-12-25, RTX 3090 + RTX 5060 Ti, `perf/shared-prefill`)
 
-| Model, prompt | Chunk | Prefill |
-|---|---|---|
-| GLM AJ-IQ2_XXS, 4,096 tokens | 1,024 | 218 tok/s |
-| GLM AJ-IQ2_XXS, 4,096 tokens | 2,048 | 302 tok/s |
-| GLM AJ-IQ2_XXS, 4,096 tokens | 4,096 | 180 tok/s (the prefetch ring does not fit) |
-| GLM AJ-IQ2_XXS, 8,192 tokens | 2,048 | 301 tok/s |
-| GLM AJ-IQ2_XXS, 8,192 tokens | 4,096 | 165 tok/s |
-| DeepSeek UD-IQ1_M, 16,384 tokens | 8,192 | 1,053-1,054 tok/s (two runs) |
+One run per GLM row; two runs for DeepSeek 16K and Ling 2K. Runs are under `build_mtp_results/2026-12-24-shared-prefill/`.
 
-Use 2,048-token chunks for GLM. GLM prefill figures from before `f64775bd` came from wrong expert output and are not comparable.
-GLM has no llama.cpp comparison yet, and its full-fit gate fails because the plan reports `memory_plan=unknown`.
+| Model, prompt | Chunk | Prefill | Notes |
+|---|---|---|---|
+| GLM 5.3 Flash AJ-IQ2_XXS, 4,096 tokens | 1,024 | 218 tok/s | |
+| GLM 5.3 Flash AJ-IQ2_XXS, 4,096 tokens | 2,048 | **302 tok/s** | recommended chunk size |
+| GLM 5.3 Flash AJ-IQ2_XXS, 4,096 tokens | 4,096 | 180 tok/s | prefetch ring does not fit |
+| GLM 5.3 Flash AJ-IQ2_XXS, 8,192 tokens | 2,048 | **301 tok/s** | |
+| GLM 5.3 Flash AJ-IQ2_XXS, 8,192 tokens | 4,096 | 165 tok/s | |
+| Ling 3.1 Flash AD-IQ1_S, 2,048 tokens | 512 | 24.6 / 24.7 tok/s | op-offload off / on (does not engage at 512) |
+| Ling 3.1 Flash AD-IQ1_S, 2,048 tokens | 1,024 | 39.7 tok/s | `--graph-prefill-op-offload true` (64 GiB DDR pool) |
+| Ling 3.1 Flash AD-IQ1_S, 2,048 tokens | 2,048 | **74.3-74.4 tok/s** | `--graph-prefill-op-offload true` (off by default); two runs, identical logits |
+| DeepSeek V4.1 Flash UD-IQ1_M, 16,384 tokens | 8,192 | **1,053-1,054 tok/s** | two runs; 8K logits within run-to-run spread |
 
-Ling AD-IQ1_S, 2,048-token prompt, 64 GiB DDR pool, `--graph-prefill-op-offload true` (off by default): 74.3-74.4 tok/s in one chunk (two runs, identical
-logits), 39.7 tok/s in 1,024-token chunks. With 512-token chunks the offload does not engage: 24.7 tok/s against 24.6 with it off. The CPU path was killed at the
-95 GiB cap with a 2,048-token chunk. First-step logits, 2,048 chunk against the CPU path at 512: cosine 0.9945, same top token. Kernel check passes.
+Use 2,048-token chunks for GLM. GLM prefill figures from before `f64775bd` (including the 2026-10-16 rows above) came from wrong expert output and are not comparable.
+For Ling, the CPU path was killed at the 95 GiB cap with a 2,048-token chunk; first-step logits of the 2,048-token GPU-offload run match the 512-token CPU run at cosine 0.9945 with the same top token, and `scripts/check_kernel_numerics.sh` passes.
+Neither GLM nor Ling has a llama.cpp comparison yet, and both fail `check_full_graph_moe_run.py --full-fit` because their memory plan reports `memory_plan=unknown`.
