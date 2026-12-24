@@ -1835,6 +1835,8 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   }
   auto *topo = ram->vram_cache;
   topo->prefill_current_layer = site.layer;
+  topo->prefill_evict_backed_first = !g.decode_mode;
+  g_bounded_swap_stats.current.store(g.decode_mode ? 1 : 0, std::memory_order_relaxed);
   // Prefill H2D uploads should drive both PCIe links. Weight the choice by
   // each GPU's VRAM share, which tracks the link capacity of the mixed cards
   // used by the split-20 profile; decode keeps its existing round-robin or
@@ -2826,7 +2828,26 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
         // (this host's x8 5060 Ti) makes every second upload slower. A full preferred pool still falls back to any GPU below.
         const int round_robin = site.pools[(size_t)(gpu_misses++ % site.pools.size())].device;
         int preferred = g.decode_mode && e.dsv41_miss_upload_device >= 0 ? e.dsv41_miss_upload_device : round_robin;
-        if (g.decode_mode && topo->vram_swap_active) {
+        static double decode_eft_drain_ns[8] = {};
+        double decode_eft_now_ns = 0.0;
+        auto decode_eft_bw = [&](size_t b) -> double {
+          return (site.pools[b].backend == g.cuda) ? 12.2 : 6.8;  // bytes/ns (Gen3 x16 / x8)
+        };
+        if (g.decode_mode && e.dsv41_decode_upload_eft && site.pools.size() > 1) {
+          decode_eft_now_ns = (double)std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now().time_since_epoch()).count();
+          size_t best_b = 0;
+          double best_finish = 1e30;
+          for (size_t b = 0; b < site.pools.size() && b < 8; ++b) {
+            const double finish = std::max(decode_eft_drain_ns[b], decode_eft_now_ns) +
+                                  (double)bytes / decode_eft_bw(b);
+            if (finish < best_finish) {
+              best_finish = finish;
+              best_b = b;
+            }
+          }
+          preferred = site.pools[best_b].device;
+        } else if (g.decode_mode && topo->vram_swap_active) {
           // Keep most decode uploads on the fast link while periodically
           // rotating the other GPU's size-class dynamic slots too, so both
           // sides of the LRFU pool keep participating instead of leaving one
@@ -2889,6 +2910,16 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
             }
           }
           if (loc && upload_was_already_ready) ram_pins.release((size_t)expert);
+          if (loc && g.decode_mode && e.dsv41_decode_upload_eft && !upload_was_already_ready) {
+            for (size_t b = 0; b < site.pools.size() && b < 8; ++b) {
+              if (site.pools[b].device == loc->gpu_id) {
+                decode_eft_drain_ns[b] =
+                    std::max(decode_eft_drain_ns[b], decode_eft_now_ns) +
+                    (double)bytes / decode_eft_bw(b);
+                break;
+              }
+            }
+          }
           if (loc) {
             if (!g.decode_mode && site.S > 1) note_prefill_upload_device(loc->gpu_id);
             if (admission_attempt) {
@@ -5879,6 +5910,7 @@ void v41_decode_lane_stats_log_and_reset(uint64_t tokens) {
              (unsigned long long)s.cpu_admit_success,
              (unsigned long long)s.cpu_admit_no_victim,
              (unsigned long long)s.cpu_admit_budget_skips);
+    if (g_bounded_swap_stats.enabled) g_bounded_swap_stats.log_and_reset();
   }
   s = V41DecodeLaneStats{};
 }

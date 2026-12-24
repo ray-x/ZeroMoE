@@ -120,6 +120,24 @@ void test_infeasible_dynamic_reserve_fails_closed() {
         "fully pinned GPU cannot satisfy its dynamic reserve");
 }
 
+void test_bounded_backup_boot_split() {
+  using zeromoe::memory::boot_vram_only_slots;
+  check(boot_vram_only_slots(2000, 2000, 735) == 1265,
+        "a single class boot-loads every slot without a backup");
+  int total = 0;
+  for (int pool : {250, 750, 500, 400, 100}) {
+    const int boot = boot_vram_only_slots(pool, 2000, 735);
+    check(boot > 0 && boot < pool, "each class keeps some backed slots");
+    total += boot;
+  }
+  check(total <= 1265 && total > 1265 - 5,
+        "classes together stay within the VRAM-only budget");
+  check(boot_vram_only_slots(500, 2000, 0) == 0, "0 backups means the mode is off");
+  check(boot_vram_only_slots(500, 700, 700) == 0,
+        "backups covering every dynamic slot leave nothing VRAM-only");
+  check(boot_vram_only_slots(0, 2000, 735) == 0, "an empty class boot-loads nothing");
+}
+
 void test_dummy_candidate_requires_pinned_matching_ddr_source() {
   check(is_pinned_ddr_dummy_candidate(7, 7, true, true, true),
         "matching pinned DDR expert with a slab is usable");
@@ -206,6 +224,7 @@ test_dynamic_64_slot_candidate_preserves_full_placement_capacity();
   test_bounce_pool_events_are_device_scoped_and_bounded();
   test_existing_core_pins_reduce_available_pool();
   test_infeasible_dynamic_reserve_fails_closed();
+  test_bounded_backup_boot_split();
   test_dummy_candidate_requires_pinned_matching_ddr_source();
   test_prefill_dummy_stage_uses_gpu_local_reserve();
   test_prefill_dummy_stage_rejects_missing_fallback_inputs();

@@ -436,6 +436,7 @@ public:
     // strategy A/B tests without rebuilding the model or cache pools.
     std::atomic<int> dsv41_decode_moe_miss_strategy{0};
     int dsv41_miss_upload_device = -1;  // preferred CUDA device for decode-miss uploads (-1: round robin)
+    bool dsv41_decode_upload_eft = false;  // pick the GPU whose copy_stream finishes the H2D earliest
     int dsv41_decode_cpu_reuse_window = 64;  // decode-token window for CPU-miss reuse logging
     bool dsv41_decode_cpu_admission = false;
     int dsv41_decode_cpu_admission_min_misses = 2;

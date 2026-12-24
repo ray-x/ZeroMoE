@@ -129,6 +129,17 @@ inline int choose_static_vram_upload_gpu(
   return -1;
 }
 
+// Bounded COPY/MOVE: how many of one size class's dynamic slots to boot-load
+// VRAM-only so that about `backups` of all `dynamic_total` slots keep a DDR
+// copy. Rounds down, so the classes together never exceed dynamic_total - backups.
+inline int boot_vram_only_slots(int pool_dynamic, int dynamic_total, int backups) {
+  if (pool_dynamic <= 0 || dynamic_total <= 0 || backups <= 0 ||
+      backups >= dynamic_total)
+    return 0;
+  return static_cast<int>(static_cast<long long>(pool_dynamic) *
+                          (dynamic_total - backups) / dynamic_total);
+}
+
 inline bool is_pinned_ddr_dummy_candidate(int expected_expert,
                                           int block_expert,
                                           bool ownerless,

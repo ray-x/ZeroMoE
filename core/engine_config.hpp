@@ -1402,6 +1402,11 @@ struct EngineConfig {
   // DDR so a graph upload cannot evict the only resident copy.
   int full_moe_vram_dynamic_slots = 0;
   bool full_moe_vram_dynamic_slots_explicit = false;
+  // Bounded COPY/MOVE for strict residency (0 = off: every dynamic slot keeps its DDR copy). N > 0 boot-loads
+  // (dynamic - N) dynamic slots VRAM-only, so DDR holds only N copies of dynamic experts. Evicting a VRAM-only
+  // expert writes it back to DDR asynchronously and drops the DDR copy of the hottest backed expert of that size
+  // class to recover the host buffer, so DDR use does not grow with full_moe_vram_dynamic_slots.
+  int full_moe_ddr_backup_slots = 0;
   // Two vault GPUs, size-class pools: how much more of the dynamic reserve GPU 0 takes than its share of the slots
   // (1 = proportional). Prefill stages a layer's misses in these slots on both cards; the 3090 uploads and computes
   // them faster than the x8 5060 Ti, so the balance matters (DeepSeek V4.1 IQ1_M, host A, 16K prefill: 1 -> 487.6,
@@ -2302,6 +2307,7 @@ std::string log_prompts_dir;
 std::string deepseek_trace_dir;
 bool free_dense_host_copies = true;  // keep one copy of each dense weight: free the host copy once a GPU holds it (except tensors host paths read); see core/dense_host_copies.hpp
 int deepseek_miss_upload_device = -1;  // DeepSeek decode: preferred CUDA device for expert uploads on a VRAM miss (-1: round robin over the GPUs)
+bool deepseek_decode_upload_eft = false;  // DeepSeek decode: pick the GPU whose copy_stream finishes the H2D earliest (overrides 1-in-5 / preferred device)
 bool deepseek_shared_dynamic_split = false;  // DeepSeek size-class cache: spread the shared evictable reserve across GPUs instead of putting it all on the core GPU
   // Opt-in long-prefill row pruning (Basalt prompt skip). Requires the
   // worker to receive the absolute prompt end with each chunk; zero keeps
@@ -2598,6 +2604,7 @@ inline bool EngineConfig::load(const std::string &path) {
   deepseek_size_class_merge_min_layers = (int)std::clamp<long long>(
       doc.root.get_int("deepseek_size_class_merge_min_layers", 2), 1, 64);
   deepseek_miss_upload_device = (int)doc.root.get_int("deepseek_miss_upload_device", -1);
+  deepseek_decode_upload_eft = doc.root.get_bool("deepseek_decode_upload_eft", false);
   deepseek_shared_dynamic_split = doc.root.get_bool("deepseek_shared_dynamic_split", false);
   deepseek_prompt_skip = doc.root.get_bool("deepseek_prompt_skip", false);
   deepseek_prompt_skip_closure = doc.root.get_bool("deepseek_prompt_skip_closure", false);
@@ -3090,6 +3097,8 @@ inline bool EngineConfig::load(const std::string &path) {
   full_moe_vram_dynamic_slots =
       (int)doc.root.get_int("full_moe_vram_dynamic_slots", full_moe_vram_dynamic_slots);
   full_moe_vram_dynamic_slots_explicit = doc.root.has("full_moe_vram_dynamic_slots");
+  full_moe_ddr_backup_slots =
+      (int)doc.root.get_int("full_moe_ddr_backup_slots", full_moe_ddr_backup_slots);
   full_moe_vram_dynamic_primary_weight =
       doc.root.get_double("full_moe_vram_dynamic_primary_weight", full_moe_vram_dynamic_primary_weight);
   if (!(full_moe_vram_dynamic_primary_weight > 0.0) || full_moe_vram_dynamic_primary_weight > 1000.0) {
@@ -3346,6 +3355,15 @@ inline bool EngineConfig::validate() {
        !full_moe_host_headroom_gb_explicit || full_moe_host_headroom_gb <= 0.0)) {
     std::cerr << "[CONFIG] strict full residency requires explicit positive "
                  "full_moe_vram_dynamic_slots and full_moe_host_headroom_gb\n";
+    return false;
+  }
+  if (full_moe_ddr_backup_slots != 0 &&
+      (full_moe_ddr_backup_slots < 0 || full_moe_ddr_backup_slots >= full_moe_vram_dynamic_slots ||
+       !require_full_moe_residency || expert_repin || expert_pin_release_prewarm ||
+       full_moe_vram_decode_dynamic_slots > 0)) {
+    std::cerr << "[CONFIG] full_moe_ddr_backup_slots must be in [1, full_moe_vram_dynamic_slots) and needs "
+                 "require_full_moe_residency=true, expert_repin=false, expert_pin_release_prewarm=false and "
+                 "full_moe_vram_decode_dynamic_slots=0\n";
     return false;
   }
   if (!std::isfinite(repeat_penalty) || repeat_penalty <= 0.0f) {

@@ -493,6 +493,36 @@ inline const char *expert_upload_source_name(ExpertUploadSource source) {
 inline constexpr int kFullResidencySwapSparesPerPool = 8;
 inline constexpr int kFullResidencySwapTokensPerClass = 8;
 
+// Bounded COPY/MOVE accounting, per phase (0 = prefill, 1 = decode), reset when
+// the DeepSeek graph logs it at the end of a request's decode. d2h: evictions
+// written back; clean: evictions of DDR-backed slots; move/copy: promotions;
+// release: DDR duplicates dropped by replenish. The rest say why a duplicate
+// could not be dropped, and short_: replenish calls that ended below target.
+struct BoundedSwapStats {
+    struct Phase {
+        std::atomic<uint64_t> d2h{0}, clean{0}, move{0}, copy{0}, release{0}, short_{0},
+            no_candidate{0}, not_ready{0}, no_copy{0}, pinned{0}, busy{0};
+    } phase[2];
+    std::atomic<int> current{0};
+    bool enabled = false;  // full_moe_ddr_backup_slots > 0
+    Phase &now() { return phase[current.load(std::memory_order_relaxed)]; }
+    void log_and_reset() {
+        for (int i = 0; i < 2; ++i) {
+            Phase &p = phase[i];
+            const auto take = [](std::atomic<uint64_t> &v) { return (unsigned long long)v.exchange(0); };
+            const auto d2h = take(p.d2h), clean = take(p.clean), move = take(p.move), copy = take(p.copy),
+                       release = take(p.release), below = take(p.short_), none = take(p.no_candidate),
+                       not_ready = take(p.not_ready), no_copy = take(p.no_copy), pinned = take(p.pinned),
+                       busy = take(p.busy);
+            LOG_INFO("[BOUNDED-SWAP] %s d2h=%llu clean=%llu move=%llu copy=%llu release=%llu short=%llu "
+                     "no_candidate=%llu not_ready=%llu no_copy=%llu pinned=%llu busy=%llu\n",
+                     i ? "decode" : "prefill", d2h, clean, move, copy, release, below, none, not_ready,
+                     no_copy, pinned, busy);
+        }
+    }
+};
+inline BoundedSwapStats g_bounded_swap_stats;
+
 // Notifications for the full-residency VRAM<->DDR swap path.  The eviction
 // notification is delivered after evict_lru() has selected a victim and
 // BEFORE the incoming H2D overwrites the victim's device bytes, so the RAM
@@ -690,6 +720,10 @@ public:
     // evict_lru prefers unpinned experts from completed layers before it
     // considers current/future-layer residents.
     int prefill_current_layer = -1;
+    // Bounded COPY/MOVE, set per layer by the DeepSeek graph: during prefill,
+    // evict DDR-backed slots first (see evict_lru). Separate from in_prefill,
+    // which also changes promotion.
+    bool prefill_evict_backed_first = false;
     // Suppresses hit accounting while the startup manifest itself is being
     // replayed. The preload loop calls upload_expert again for duplicates;
     // those cache lookups are setup work, not routed prompt usage.
@@ -832,6 +866,10 @@ public:
     // Returns true when the source DDR slot was retained (COPY), making the
     // newly uploaded VRAM slot DDR-backed.
     std::function<bool(const VramPromoteNotification&)> on_vram_promote = nullptr;
+    // Bounded COPY/MOVE (full_moe_ddr_backup_slots > 0), set only then: how many
+    // swap buffers a layer's size class is short of, and drop one DDR copy.
+    std::function<int(int layer)> swap_buffer_deficit = nullptr;
+    std::function<bool(int layer, int expert)> release_ddr_backup = nullptr;
 
     // O(1) identity -> slot-index lookup, replacing find_expert's linear
     // scan over expert_vram_cache (up to expert_vram_cache_cap entries,
@@ -3650,6 +3688,61 @@ public:
                 add_unpinned_index_locked(i);
     }
 
+    // Bounded COPY/MOVE: after an eviction's D2H took a swap buffer, drop the
+    // DDR copy of the hottest backed experts of the same size class (the least
+    // likely to be evicted, so the least likely to need a D2H later). Skips the
+    // uploading layer, whose host pointers the caller may still be using, and
+    // slots whose H2D has not finished reading the host buffer.
+    void replenish_swap_buffers_locked(int layer) {
+        if (!swap_buffer_deficit || !release_ddr_backup || !expert_size_class_layout) return;
+        int deficit = swap_buffer_deficit(layer);
+        if (deficit <= 0) return;
+        const int pool = expert_pool_for_layer(layer);
+        if (pool < 0) return;
+        std::vector<ExpertLocation*> candidates;
+        for (int vi : vault_gpus) {
+            const auto it = unpinned_buckets.find(swap_spare_key(devices[(size_t)vi].id, pool));
+            if (it == unpinned_buckets.end()) continue;
+            for (size_t idx : it->second) {
+                ExpertLocation& loc = expert_vram_cache[idx];
+                if (!loc.ddr_backed || loc.layer_idx < 0 || loc.layer_idx == layer ||
+                    expert_layer_slab_bytes[(size_t)loc.layer_idx] !=
+                        expert_layer_slab_bytes[(size_t)layer])
+                    continue;
+                candidates.push_back(&loc);
+            }
+        }
+        // Usually only one or two are taken, so a heap avoids a full sort.
+        const auto colder = [](const ExpertLocation* a, const ExpertLocation* b) {
+            return a->eviction_score() < b->eviction_score();
+        };
+        std::make_heap(candidates.begin(), candidates.end(), colder);
+        auto &stats = g_bounded_swap_stats.now();
+        if (candidates.empty()) stats.no_candidate.fetch_add(1, std::memory_order_relaxed);
+        int prev_dev = -1;
+        cudaGetDevice(&prev_dev);
+        while (deficit > 0 && !candidates.empty()) {
+            std::pop_heap(candidates.begin(), candidates.end(), colder);
+            ExpertLocation* cand = candidates.back();
+            candidates.pop_back();
+            if (!cand->upload_ready && cand->upload_event) {
+                cudaSetDevice(cand->gpu_id);
+                const cudaError_t status = cudaEventQuery(cand->upload_event);
+                if (status == cudaSuccess) cand->upload_ready = true;
+                else if (status != cudaErrorNotReady) cudaGetLastError();
+            }
+            if (!cand->upload_ready) {
+                stats.not_ready.fetch_add(1, std::memory_order_relaxed);
+            } else if (release_ddr_backup(cand->layer_idx, cand->expert_id)) {
+                cand->ddr_backed = false;
+                stats.release.fetch_add(1, std::memory_order_relaxed);
+                --deficit;
+            }
+        }
+        if (deficit > 0) stats.short_.fetch_add(1, std::memory_order_relaxed);
+        if (prev_dev >= 0) cudaSetDevice(prev_dev);
+    }
+
     ExpertLocation* evict_lru(size_t needed_bytes, int* out_old_layer = nullptr,
                               int* out_old_expert = nullptr, int restrict_gpu_id = -1,
                               int required_layer = -1,
@@ -3767,6 +3860,42 @@ public:
                 perf().n_pilot_protected_eviction_skips_vram.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
+            // Prefill advances strictly by layer. Once a layer is complete,
+            // its unpinned runtime experts are the safest first victims: they
+            // cannot be needed by this forward pass again. Within the same
+            // age class, retain the existing recency+frequency policy.
+            bool better = !victim;
+            if (victim) {
+                const bool loc_completed =
+                    in_prefill && prefill_current_layer >= 0 &&
+                    loc.layer_idx < prefill_current_layer;
+                const bool victim_completed =
+                    in_prefill && prefill_current_layer >= 0 &&
+                    victim->layer_idx < prefill_current_layer;
+                // Prefer evicting a DDR-backed slot: it remains resident in
+                // the host tier, so no D2H write-back is needed. This keeps
+                // the host swap path out of the decode critical path when
+                // COPY-on-promotion has populated backups. In bounded
+                // COPY/MOVE mode only during prefill: in decode it would
+                // freeze the VRAM-only slots and churn only the backed ones,
+                // but a prefill layer's experts are mostly used once, so
+                // reusing their backed slots saves the D2H.
+                if ((!release_ddr_backup || prefill_evict_backed_first) &&
+                    loc.ddr_backed != victim->ddr_backed) {
+                    better = loc.ddr_backed;
+                } else {
+                    const auto loc_score = eviction_score(loc);
+                    const auto victim_score = eviction_score(*victim);
+                    const bool tie_better =
+                        decode_policy != 0 && loc_score == victim_score &&
+                        _idx < victim_index;
+                    better = loc_completed != victim_completed ||
+                             loc_score < victim_score || tie_better;
+                }
+            }
+            if (!better) return;
+            // Poll last: cudaEventQuery is a driver call, and its answer only
+            // matters for a slot that would otherwise become the victim.
             if (!loc.upload_ready) {
                 cudaSetDevice(loc.gpu_id);
                 if (loc.upload_event && cudaEventQuery(loc.upload_event) == cudaSuccess) {
@@ -3777,43 +3906,8 @@ public:
                     return;  // genuinely still copying -- must not evict
                 }
             }
-            // Prefill advances strictly by layer. Once a layer is complete,
-            // its unpinned runtime experts are the safest first victims: they
-            // cannot be needed by this forward pass again. Within the same
-            // age class, retain the existing recency+frequency policy.
-            if (!victim) {
-                victim = &loc;
-                victim_index = _idx;
-            } else {
-                const bool loc_completed =
-                    in_prefill && prefill_current_layer >= 0 &&
-                    loc.layer_idx < prefill_current_layer;
-                const bool victim_completed =
-                    in_prefill && prefill_current_layer >= 0 &&
-                    victim->layer_idx < prefill_current_layer;
-                // Prefer evicting a DDR-backed slot: it remains resident in
-                // the host tier, so no D2H write-back is needed. This keeps
-                // the host swap path out of the decode critical path when
-                // COPY-on-promotion has populated backups.
-                if (loc.ddr_backed != victim->ddr_backed) {
-                    if (loc.ddr_backed) {
-                        victim = &loc;
-                        victim_index = _idx;
-                    }
-                } else {
-                    const auto loc_score = eviction_score(loc);
-                    const auto victim_score = eviction_score(*victim);
-                    const bool tie_better =
-                        decode_policy != 0 && loc_score == victim_score &&
-                        _idx < victim_index;
-                    if (loc_completed != victim_completed ||
-                        (loc_completed == victim_completed &&
-                         (loc_score < victim_score || tie_better))) {
-                        victim = &loc;
-                        victim_index = _idx;
-                    }
-                }
-            }
+            victim = &loc;
+            victim_index = _idx;
         };
         if (expert_size_class_layout && required_layer >= 0) {
             const int pool = expert_pool_for_layer(required_layer);
@@ -3879,8 +3973,6 @@ public:
         }
         return victim;
     }
-
-    // Clear the preallocated unpinned cache slots at a synchronized phase or
     // request boundary. Shared compact dynamic slots may be repopulated from
     // already-resident DDR experts after prefill; pinned VRAM slots and the
     // underlying device allocations remain untouched.
@@ -4077,6 +4169,9 @@ public:
             pn.host_data = host_data;
             pn.gpu_id = slot->gpu_id;
             pn.stream = upload_stream;
+            // Replenish first: the callback MOVEs instead of COPYing if the
+            // swap pool is still low afterwards.
+            replenish_swap_buffers_locked(layer);
             slot->ddr_backed = on_vram_promote(pn);
         } else {
             slot->ddr_backed = false;
@@ -4410,6 +4505,9 @@ public:
             pn.host_data = host_data;
             pn.gpu_id = slot->gpu_id;
             pn.stream = upload_stream;
+            // Replenish first: the callback MOVEs instead of COPYing if the
+            // swap pool is still low afterwards.
+            replenish_swap_buffers_locked(layer);
             slot->ddr_backed = on_vram_promote(pn);
         } else {
             slot->ddr_backed = false;
@@ -4727,6 +4825,9 @@ public:
             pn.host_data = host_data;
             pn.gpu_id = slot->gpu_id;
             pn.stream = dev.copy_stream;
+            // Replenish first: the callback MOVEs instead of COPYing if the
+            // swap pool is still low afterwards.
+            replenish_swap_buffers_locked(layer);
             slot->ddr_backed = on_vram_promote(pn);
         } else {
             slot->ddr_backed = false;

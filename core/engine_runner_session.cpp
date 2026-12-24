@@ -6,6 +6,57 @@
 #include "engine_runner.hpp"
 #include "generation_loop.hpp"
 #include "bench_mode.hpp"
+#include <cstring>
+
+// ZEROMOE_DSV41_VERIFY_EXPERTS=1: compare every DDR and VRAM copy of every expert
+// with the model file, to catch a swap that lost or overwrote one.
+static void verify_resident_experts(StreamingEngine &engine, GpuTopology &topo) {
+  for (auto &dev : topo.devices) {
+    cudaSetDevice(dev.id);
+    cudaDeviceSynchronize();
+  }
+  size_t ddr = 0, vram = 0, bad_ddr = 0, bad_vram = 0, missing = 0, unreadable = 0;
+  MoEExpertBlock ref;
+  std::vector<uint8_t> copy;
+  const int n_experts = engine.model_file.architecture_config.n_experts;
+  for (int layer = 0; layer < (int)engine.layers_experts.size(); ++layer) {
+    if (engine.compute_expert_slab_bytes(layer) == 0) continue;
+    for (int expert = 0; expert < n_experts; ++expert) {
+      size_t gb = 0, ub = 0, db = 0;
+      const GGUFTensor *gM = nullptr, *uM = nullptr, *dM = nullptr;
+      engine.load_expert_slab(layer, expert, ref);
+      if (!ref.slab_buffer || !engine.expert_geometry_for(layer, expert, gb, ub, db, gM, uM, dM)) {
+        ++unreadable;
+        continue;
+      }
+      const size_t bytes = gb + ub + db;
+      bool found = false;
+      for (const auto &slot : engine.layers_experts[(size_t)layer]) {
+        if (slot.expert_id != expert || !slot.slab_buffer) continue;
+        found = true;
+        ++ddr;
+        if (std::memcmp(slot.slab_buffer, ref.slab_buffer, bytes) != 0) {
+          if (++bad_ddr <= 8) LOG_ERROR("[EXPERT-VERIFY] DDR mismatch layer=%d expert=%d\n", layer, expert);
+        }
+      }
+      if (const auto *loc = topo.lookup_expert_slot_any_state(layer, expert)) {
+        found = true;
+        ++vram;
+        copy.resize(bytes);
+        cudaSetDevice(loc->gpu_id);
+        if (cudaMemcpy(copy.data(), loc->device_ptr, bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            std::memcmp(copy.data(), ref.slab_buffer, bytes) != 0) {
+          if (++bad_vram <= 8) LOG_ERROR("[EXPERT-VERIFY] VRAM mismatch layer=%d expert=%d\n", layer, expert);
+        }
+      }
+      if (!found && ++missing <= 8) LOG_ERROR("[EXPERT-VERIFY] missing layer=%d expert=%d\n", layer, expert);
+    }
+  }
+  engine.release_slab(ref);
+  const bool ok = !bad_ddr && !bad_vram && !missing && !unreadable && ddr + vram > 0;
+  LOG_INFO("[EXPERT-VERIFY] %s ddr=%zu vram=%zu bad_ddr=%zu bad_vram=%zu missing=%zu unreadable=%zu\n",
+           ok ? "PASS" : "FAIL", ddr, vram, bad_ddr, bad_vram, missing, unreadable);
+}
 
 std::expected<void, std::string> EngineRunner::start_workers() {
   const FullGraphModel *graph_model = engine.family_ops.graph_model;
@@ -569,6 +620,9 @@ std::expected<void, std::string> EngineRunner::shutdown_and_report() {
                               : (", " + config.prefill_pin_file))
                       << " left untouched).\n";
   }
+
+  if (const char *verify = std::getenv("ZEROMOE_DSV41_VERIFY_EXPERTS"); verify && verify[0] == '1')
+    verify_resident_experts(engine, gpu.topology);
 
   // Cache-churn summary for both tiers: which experts were swapped in/out
   // the most, and (VRAM only, since that's the only tier with a pinning

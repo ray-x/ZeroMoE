@@ -347,6 +347,7 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
   engine.decode_async_prewarm_max_batch = config.decode_async_prewarm_max_batch;
   engine.decode_async_prewarm_nonblocking = mode == "async";
   engine.dsv41_miss_upload_device = config.deepseek_miss_upload_device;
+  engine.dsv41_decode_upload_eft = config.deepseek_decode_upload_eft;
   engine.dsv41_decode_cpu_reuse_window = config.deepseek_decode_cpu_reuse_window;
   engine.dsv41_decode_cpu_admission = config.deepseek_decode_cpu_admission;
   engine.dsv41_decode_cpu_admission_min_misses =

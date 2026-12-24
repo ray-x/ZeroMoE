@@ -316,6 +316,16 @@ std::expected<void, std::string> EngineRunner::init_ram_tier() {
         [this](const VramPromoteNotification &info) -> bool {
           return ram_mgr.finish_vram_promotion(engine, info);
         };
+    if (config.full_moe_ddr_backup_slots > 0) {
+      ram_mgr.bounded_ddr_backups = true;
+      g_bounded_swap_stats.enabled = true;
+      ram_mgr.vram_cache->swap_buffer_deficit = [this](int layer) {
+        return ram_mgr.swap_buffer_deficit(engine, layer);
+      };
+      ram_mgr.vram_cache->release_ddr_backup = [this](int layer, int expert) {
+        return ram_mgr.release_ddr_backup(engine, layer, expert);
+      };
+    }
   } else if (config.vram_evict_demote_to_ram && ram_mgr.vram_cache) {
     ram_mgr.vram_cache->on_vram_evict =
         [this](const VramEvictNotification &info) {
