@@ -329,7 +329,18 @@ void qwen4exp_scan_captured_graph_writes(FullGraph &g,
           continue;
         }
         size_t param_count = 0;
-        if (cudaFuncGetParamCount(params.func, &param_count) != cudaSuccess ||
+        cudaError_t param_count_status = cudaSuccess;
+#if CUDART_VERSION >= 13000
+        param_count_status = cudaFuncGetParamCount(params.func, &param_count);
+#else
+        // cudaFuncGetParamCount is newer than CUDA 12: probe until the index
+        // is out of range.
+        for (size_t offset = 0, size = 0;
+             cudaFuncGetParamInfo(params.func, param_count, &offset, &size) ==
+             cudaSuccess;)
+          ++param_count;
+#endif
+        if (param_count_status != cudaSuccess ||
             (param_count != 0 && !params.kernelParams)) {
           ++kernel_param_scan_failures;
           continue;
