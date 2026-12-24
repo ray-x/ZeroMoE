@@ -274,6 +274,10 @@ ggml_tensor *build_ffn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
   }
   ggml_tensor *weights = moe_routed::route_weights(ctx, rspec, probs, ids);
   ggml_build_forward_expand(g.graph, weights);
+  // The top-k ids can be a strided view of the full argsort: the probe gets a packed copy.
+  if (zeromoe::graph::full_graph_boundary_probe_enabled_for_layer(layer))
+    capture_full_graph_boundary(g, layer, "routed_ids", ggml_cont(ctx, ids));
+  capture_full_graph_boundary(g, layer, "routed_weights", weights);
 
   float clamp = 0.0f;
   if (layer >= 0 && layer < (int)c.swiglu_clamp_exp.size())
@@ -319,6 +323,11 @@ ggml_tensor *build_ffn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
   // expert ids here they would select the wrong experts. Evaluated after the miss node, which builds the ring.
   const auto cold_split_applicable = [&](FullGraph &, int l) { return !prefetch_layer_active(l); };
 
+  const auto set_slicing = [&](zeromoe::graph::MoEBlockGraph &bg) {
+    bg.slice_rows = g.prefill_slice_rows;
+    bg.row_index = g.prefill_row_index;
+    bg.expert_copy = g.prefill_op_offload ? &g.expert_copy : nullptr;
+  };
   const auto run_branch = [&](ggml_tensor *branch_gate_up,
                               ggml_tensor *branch_gate, ggml_tensor *branch_up,
                               ggml_tensor *branch_down, ggml_tensor *branch_ids,
@@ -334,6 +343,16 @@ ggml_tensor *build_ffn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
     ew.gate = branch_gate;
     ew.up = branch_up;
     ew.down = branch_down;
+    if (g.prefill_slice_rows > 0) {
+      zeromoe::graph::MoEBlockGraph bg;
+      bg.ctx = ctx; bg.graph = g.graph; bg.sched = g.sched; bg.cuda = g.cuda; bg.cpu = g.cpu;
+      bg.decode = g.decode_mode; bg.n_tokens = g.S; bg.pin_prefill_branch_sums = true;
+      set_slicing(bg);
+      zeromoe::graph::MoEBlockLayer bl;
+      bl.layer = layer; bl.swiglu_clamp = clamp; bl.swiglu_clamp_fused = swiglu_clamp_fused();
+      return zeromoe::graph::build_routed_branch(zeromoe::graph::moe_block_spec(c), bg, bl, input3, ew, branch_ids,
+                                                 branch_weights, pin_be);
+    }
     const moe_routed::FfnNodes ffn = moe_routed::expert_ffn(
         ctx, ew, input3, branch_ids, clamp, swiglu_clamp_fused());
     ggml_tensor *experts = ggml_mul(ctx, ffn.down, branch_weights);
@@ -453,6 +472,7 @@ ggml_tensor *build_ffn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
     bg.lane_multi_token = true;
     bg.name_prefix = "glm5next";
     bg.pin_prefill_branch_sums = true;
+    set_slicing(bg);
     zeromoe::graph::MoEBlockLayer &bl = plan.layer;
     bl.layer = layer;
     bl.input = cur;
@@ -535,6 +555,7 @@ ggml_tensor *build_ffn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
                 ew.up = views[id_mode][1];
                 ew.down = views[id_mode][2];
                 ggml_tensor *pid = split_ids[id_mode];
+                if (g.prefill_slice_rows > 0) return run(ew, pid, weights_of(id_mode + 2), be);
                 const moe_routed::FfnNodes ffn =
                     moe_routed::expert_ffn(ctx, ew, input3, pid, clamp, swiglu_clamp_fused());
                 if (be && g.sched) {
@@ -1071,6 +1092,14 @@ bool build_graph(FullGraph &g) {
                                   "glm5next_full_decode_kv_index");
   if (!g.input || !g.attn_mask || (g.decode_mode && !g.decode_indices))
     return false;
+  if (const int slice = (int)zeromoe::graphsettings::active_settings().tun.prefill_moe_sub.value;
+      !g.decode_mode && slice > 0 && g.S > slice) {
+    g.prefill_row_index = host_input(g, g.ctx, GGML_TYPE_I32, {g.S}, (size_t)g.S * sizeof(int32_t), "glm_prefill_row_index");
+    if (!g.prefill_row_index) return false;
+    for (int i = 0; i < g.S; ++i) static_cast<int32_t *>(g.prefill_row_index->data)[i] = i;
+    g.prefill_slice_rows = slice;
+    LOG_INFO("[GGML-GLM5NEXT-FULL] S=%d prefill: GPU expert branches in slices of %d tokens\n", g.S, slice);
+  }
   if (g.dsa_plain) {
     g.positions = host_input(g, g.ctx, GGML_TYPE_I32, {g.S}, (size_t)g.S * sizeof(int32_t), "glm_dsa_positions");
     if (!g.positions)

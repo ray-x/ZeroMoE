@@ -108,6 +108,7 @@ prefill_chunk=0
 prefill_device_state=1
 prefill_gpu1=1
 prefill_min_batch=64
+prefill_moe_sub=2048
 prefill_offload_min_tokens=256
 prefill_op_offload=-1
 prefill_prefetch=-1

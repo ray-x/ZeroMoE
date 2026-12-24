@@ -227,7 +227,10 @@ struct DenseArenaOwner {
 
 struct FullGraph : zeromoe::graph::GraphCore {
   zeromoe::ggmlcopy::ExpertCopy expert_copy;
+  // Prefill chunks longer than this run their GPU expert branches in slices of this many tokens (0: off).
+  int prefill_slice_rows = 0;
   bool prefill_op_offload = false;  // host experts run on the GPU through expert_copy
+  ggml_tensor *prefill_row_index = nullptr;  // I32 [S] = 0..S-1, for joining the slices
   ggml_backend_buffer_t expert1_buffer = nullptr; // 1 MiB descriptor only
   FullGraph() { mem_tag = "GGML-GLM5NEXT-FULL-MEM"; }
 

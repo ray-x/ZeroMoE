@@ -1784,7 +1784,7 @@ class MiMo2GraphModel final : public FullGraphModelBase<MiMo2GraphModel> {
     // Compatibility env > canonical graph key > engine chunk > family default.
     const auto &chunk = settings().tun.prefill_chunk;
     const long v = zeromoe::graphsettings::prefill_chunk_value(chunk, e.prefill_batch_tokens, 512);
-    return int(std::clamp<long>(v, 1, 512));
+    return int(std::clamp<long>(v, 1, zeromoe::graphsettings::kMimoMaxPrefillChunk));
   }
   bool supports_prefill_continuation(const StreamingEngine &) const override { return true; }
   bool prefill_prepare(StreamingEngine &e, const ModelGraphRequest &r) const {

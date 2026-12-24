@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <unordered_map>
 #include <vector>
 
 // New ggml moved selective MoE transfers out of its scheduler and into this
@@ -27,6 +28,14 @@ struct ExpertCopy {
   uint64_t plane_copies = 0;
   uint64_t bytes = 0;
   bool attached = false;
+  // Weights whose branch runs in row slices: several MUL_MAT_IDs read one copy, each with its own part of the ids, and
+  // only the first slice's ids have arrived when the weights are copied. The copy then takes the experts from the
+  // branch's complete ids, a host tensor computed before the split starts.
+  std::unordered_map<const ggml_tensor *, const ggml_tensor *> full_routes;
+
+  void set_full_routes(const ggml_tensor *weight, const ggml_tensor *ids) {
+    if (weight && ids) full_routes[weight] = ids;
+  }
 
   void reset() {
     last_ids = nullptr;
@@ -37,8 +46,11 @@ struct ExpertCopy {
                    ggml_tensor *dst, ggml_cgraph *graph, void *opaque) {
     auto &state = *static_cast<ExpertCopy *>(opaque);
     const ggml_tensor *routes = nullptr;
+    const auto full = state.full_routes.find(src);
+    const bool host_routes = full != state.full_routes.end();
+    if (host_routes) routes = full->second;
     // A cold branch can start with masking operations, not MUL_MAT_ID.
-    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+    for (int i = 0; !routes && i < ggml_graph_n_nodes(graph); ++i) {
       const ggml_tensor *node = ggml_graph_node(graph, i);
       if (node->op == GGML_OP_MUL_MAT_ID && node->src[0] == dst) {
         routes = node->src[2];
@@ -63,8 +75,13 @@ struct ExpertCopy {
     GGML_ASSERT(route_bytes <= 1024 * 1024 && route_bytes % sizeof(int32_t) == 0);
     if (state.last_ids != routes || state.used.size() != (size_t)src->ne[2]) {
       state.ids.resize(route_bytes / sizeof(int32_t));
-      ggml_backend_tensor_get_async(backend, routes, state.ids.data(), 0, route_bytes);
-      ggml_backend_synchronize(backend);
+      if (host_routes) {
+        GGML_ASSERT(routes->data && routes->buffer && ggml_backend_buffer_is_host(routes->buffer));
+        std::memcpy(state.ids.data(), routes->data, route_bytes);
+      } else {
+        ggml_backend_tensor_get_async(backend, routes, state.ids.data(), 0, route_bytes);
+        ggml_backend_synchronize(backend);
+      }
       state.used.assign((size_t)src->ne[2], 0);
       for (int64_t t = 0; t < routes->ne[1]; ++t) {
         for (int64_t k = 0; k < routes->ne[0]; ++k) {

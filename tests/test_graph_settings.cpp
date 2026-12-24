@@ -39,11 +39,11 @@ int main(int argc, char **argv) {
     CHECK(reference.find("qwen4exp=2") != std::string::npos);
     std::string error;
     error.clear();
-    resolve_settings(Family::MiMo2, env_of({}), &error, {{"prefill_chunk", "513"}});
+    resolve_settings(Family::MiMo2, env_of({}), &error, {{"prefill_chunk", "4097"}});
     CHECK(!error.empty());
     error.clear();
     error.clear();
-    CHECK(!validate_config({{"prefill_chunk", "513"}}, {Family::Other, Family::MiMo2}, error));
+    CHECK(!validate_config({{"prefill_chunk", "4097"}}, {Family::Other, Family::MiMo2}, error));
     auto chunk = resolve_settings(Family::MiMo2, env_of({}));
     CHECK(prefill_chunk_value(chunk.tun.prefill_chunk, 128, 512) == 128);
     CHECK(prefill_chunk_value(chunk.tun.prefill_chunk, 0, 512) == 512);
@@ -180,6 +180,7 @@ int main(int argc, char **argv) {
     CHECK(m.tun.prefill_min_batch.value == 8);
     CHECK(m.tun.prefill_op_offload.value == -1);
     CHECK(m.tun.prefill_offload_min_tokens.value == 256);
+    CHECK(m.tun.prefill_moe_sub.value == 1024);
     CHECK(m.tun.offload_pinned_pct.value == 50);
     CHECK(m.tun.offload_pin.value == 1);
     CHECK(m.tun.use_gpu1.value == 1);

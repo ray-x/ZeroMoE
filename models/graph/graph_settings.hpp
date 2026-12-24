@@ -82,6 +82,8 @@ template <class T> struct Resolved {
   std::string reason; // family overrides only
 };
 
+inline constexpr long kMimoMaxPrefillChunk = 4096;
+
 // Tunables: may change performance or numerics. Only these feed the drift hash.
 struct GraphSettings {
   Resolved<long> device_expert_layers;
@@ -92,6 +94,7 @@ struct GraphSettings {
   Resolved<long> prefill_min_batch;
   Resolved<long> prefill_op_offload;       // -1 auto, 0 off, 1 on
   Resolved<long> prefill_offload_min_tokens;
+  Resolved<long> prefill_moe_sub;          // rows per GPU expert slice in long prefill chunks, 0 = off
   Resolved<long> offload_pinned_pct;
   Resolved<long> offload_pin;              // bool
   Resolved<long> offload_async;            // bool
@@ -314,6 +317,8 @@ inline const std::vector<Field<long>> &long_fields() {
        {}, false},
       {"prefill_offload_min_tokens", ZEROMOE_SETTINGS_REF(tun.prefill_offload_min_tokens), 256, Parse::IntStrict,
        claims_for(F::MiMo2, F::NemoChonk), {}, false},
+      {"prefill_moe_sub", ZEROMOE_SETTINGS_REF(tun.prefill_moe_sub), 2048, Parse::IntStrict,
+       claims_for(F::MiMo2, F::Glm, F::Ling), {}, false},
       {"offload_pinned_pct", ZEROMOE_SETTINGS_REF(tun.offload_pinned_pct), 50, Parse::IntStrict,
        claims_for(F::MiMo2, F::NemoChonk), {}, false},
       {"offload_pin", ZEROMOE_SETTINGS_REF(tun.offload_pin), 1, Parse::FlagUnlessOff,
@@ -693,10 +698,11 @@ inline const char *meaning(const std::string &name) {
       {"device_expert_trailing", "Place the whole GPU-resident expert block at the end (llama.cpp -ncmoe style) rather than the start; only used when device_expert_layers is nonzero."},
       {"phase_cache_mib", "Optional decode-hot VRAM extension, in MiB; 0 disables it. Additional to the main expert cache."},
       {"phase_cache_reserve_mib", "Free VRAM retained for decode workspace when sizing the phase cache, in MiB."},
-      {"prefill_chunk", "Prompt tokens per graph chunk (MiMo maximum: 512; GLM cluster default 63; DeepSeek two-host: chunks pipelined across the hosts, multiple of 8); 0 lets the family/engine decide. Not a context limit."},
+      {"prefill_chunk", "Prompt tokens per graph chunk (MiMo maximum: 4096; GLM cluster default 63; DeepSeek two-host: chunks pipelined across the hosts, multiple of 8); 0 lets the family/engine decide. Not a context limit."},
       {"prefill_min_batch", "Smallest multi-token prefill graph batch; smaller batches use single-token steps."},
       {"prefill_op_offload", "Copy host experts to GPU for prefill: true, false or \"auto\". Requires family support and workspace."},
       {"prefill_offload_min_tokens", "Minimum prompt batch in tokens for MiMo GPU expert op-offload."},
+      {"prefill_moe_sub", "Prefill chunks longer than this many tokens run their GPU expert branches in slices of this size, which bounds the workspace; 0 disables slicing."},
       {"offload_pinned_pct", "MiMo host arena percentage backed by pinned RAM (0..100); raises nonpageable memory usage."},
       {"offload_pin", "Allow MiMo expert-arena pinning for DMA; false can reduce host-to-GPU bandwidth."},
       {"offload_async", "Overlap GLM/Ling offload reads rather than performing them synchronously."},
@@ -743,6 +749,7 @@ inline const char *meaning(const std::string &name) {
       {"prefill_gpu1", "Use second GPU during GLM prefill (on unless set to 0)."},
       {"gpu1_min_layer", "GLM second GPU only holds hot experts of layers >= L."},
       {"dsa_cpu_lane", "GLM DSA CPU lane (default off)."},
+      {"decode_topk", "Qwen4Exp device top-k width for decode logits; 0 disables it."},
       {"sparse_decode_reserve", "GLM sparse decode reserve in tokens; 0 always uses sparse selection."},
       {"prefill_prefetch", "GLM prefill prefetch: -1 auto (on with second GPU), 0 off, 1 on."},
       {"prefill_split", "GLM prefill prefetch ring: the core GPU's share (0..1) of each layer's cold experts, the rest goes to the second GPU. \"auto\" balances the two GPUs' PCIe links (link speed x lanes); an explicit value far from that share logs a warning."},
@@ -903,6 +910,8 @@ inline const std::vector<Override> &family_overrides() {
        "Ling uses the shared expert cache unless a whole-layer GPU block is explicitly configured"},
       {Family::MiMo2, "prefill_chunk", 512,
        "chunks >= 256 tokens let op-offload beat the CPU cold-expert path (docs/models/mimo26-flash.md)"},
+      {Family::MiMo2, "prefill_moe_sub", 1024,
+       "the 3090 has little free memory beside the expert cache"},
       {Family::MiMo2, "prefill_min_batch", 8,
        "the default (64) made every chunk after the first run as one-token steps (docs/design/model-family-framework.md s1)"},
       {Family::Qwen, "prefill_op_offload", 1,
@@ -1048,9 +1057,9 @@ inline ResolvedSettings resolve_settings(Family fam, const EnvView &env, std::st
     }
   });
   if (fam == Family::MiMo2 && config.contains("prefill_chunk") &&
-      r.tun.prefill_chunk.value > 512) {
-    if (!err) throw std::invalid_argument("graph_prefill_chunk must be between 0 and 512 for MiMo");
-    note("graph_prefill_chunk must be between 0 and 512 for MiMo");
+      r.tun.prefill_chunk.value > kMimoMaxPrefillChunk) {
+    if (!err) throw std::invalid_argument("graph_prefill_chunk must be between 0 and 4096 for MiMo");
+    note("graph_prefill_chunk must be between 0 and 4096 for MiMo");
   }
   for (const auto &entry : config) {
     const std::string &name = entry.first;

@@ -34,7 +34,7 @@
 #if defined(ZEROMOE_USE_GGML_CUDA)
 namespace {
 using namespace zeromoe::graph;
-constexpr int kNodes = 16384;
+constexpr int kNodes = 32768; // long prefill chunks add about 20 nodes per slice, branch and layer
 constexpr size_t kContextBytes = 48ull << 20;
 
 struct ModelState {
@@ -82,6 +82,8 @@ struct Graph : GraphCore {
   std::string callback_failure;
   zeromoe::ggmlcopy::ExpertCopy expert_copy; // selective host->GPU copies for op-offloaded prefill
   bool op_offload = false;
+  int slice_rows = 0;                // GPU expert branches run in slices of this many tokens (0: off)
+  ggml_tensor *row_index = nullptr;  // I32 [S] = 0..S-1, for joining the slices
   int position = 0;
   bool owns_cpu = false;
   ~Graph() {
@@ -220,10 +222,10 @@ bool configure_ingraph_moe(StreamingEngine &e, ModelState &m) {
   return true;
 }
 
-// A small constant graph input resident on the GPU (route maps / masks).
+// A small constant graph input resident on the GPU (route maps / masks), one row shared by all tokens.
 ggml_tensor *device_const(Graph &g, ggml_type type, int64_t n_experts,
                           const void *data, size_t bytes, const std::string &name) {
-  ggml_tensor *t = ggml_new_tensor_3d(g.ctx, type, 1, n_experts, g.S);
+  ggml_tensor *t = ggml_new_tensor_3d(g.ctx, type, 1, n_experts, 1);
   if (!t || ggml_nbytes(t) != bytes) throw std::runtime_error("route map tensor shape mismatch");
   ggml_backend_buffer_t b = ggml_backend_alloc_buffer(g.cuda, bytes);
   if (!b) throw std::runtime_error("route map buffer allocation failed");
@@ -241,9 +243,9 @@ void branch_maps(Graph &g, const moe_partial::ExpertBranchMap &bm, int layer,
   const int64_t n = g.engine->model_file.architecture_config.n_experts;
   const std::string base = std::string("mimo_") + tag + "_";
   out.route_map = device_const(g, GGML_TYPE_I32, n, bm.route_ids().data(),
-                               bm.route_ids().size() * sizeof(int32_t), base + "map_" + std::to_string(layer));
+                               size_t(n) * sizeof(int32_t), base + "map_" + std::to_string(layer));
   out.route_mask = device_const(g, GGML_TYPE_F32, n, bm.route_mask().data(),
-                                bm.route_mask().size() * sizeof(float), base + "mask_" + std::to_string(layer));
+                                size_t(n) * sizeof(float), base + "mask_" + std::to_string(layer));
 }
 
 ggml_tensor *moe_ingraph(Graph &g, ggml_tensor *cur, int l);
@@ -466,6 +468,8 @@ ggml_tensor *moe_ingraph(Graph &g, ggml_tensor *cur, int l) {
   bg.ctx = g.ctx; bg.graph = g.graph; bg.sched = g.sched; bg.cuda = g.cuda; bg.cpu = g.cpu;
   bg.device = device; bg.decode = decode; bg.n_tokens = g.S; bg.name_prefix = "mimo2";
   bg.pin_prefill_branch_sums = true;
+  bg.slice_rows = g.slice_rows; bg.row_index = g.row_index;
+  bg.expert_copy = g.op_offload ? &g.expert_copy : nullptr;
   MoEBlockLayer &bl = plan.layer;
   bl.layer = l; bl.input = x; bl.route_ids = ids; bl.route_weights = weights;
   MoEBlockHooks &hooks = plan.hooks;
@@ -601,6 +605,14 @@ std::unique_ptr<Graph> create_graph(StreamingEngine &e, int tokens) {
   declare_positions(*g, "mimo_positions");
   MimoAttention attention_block(*g);
   if (!g->input || !g->positions || !attention_block.declare_inputs()) return nullptr;
+  const int slice = int(st.tun.prefill_moe_sub.value);
+  if (g_model->ingraph_moe && slice > 0 && tokens > slice) {
+    g->row_index = host_input(*g, g->ctx, GGML_TYPE_I32, {tokens}, size_t(tokens) * sizeof(int32_t), "mimo_row_index");
+    if (!g->row_index) return nullptr;
+    for (int s = 0; s < tokens; ++s) static_cast<int32_t *>(g->row_index->data)[s] = s;
+    g->slice_rows = slice;
+    LOG_INFO("[MIMO2-GRAPH] S=%d prefill: GPU expert branches in slices of %d tokens\n", tokens, slice);
+  }
   g->sites.reserve(c.n_layers);
   MimoDenseFfn dense_ffn(*g);
   MimoMoeFfn moe_ffn(*g);

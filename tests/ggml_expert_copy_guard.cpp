@@ -59,6 +59,17 @@ int main() {
   copy.reset();
   assert(copy.copy(cpu, src, dst, graph, &copy));
   assert(copy.plane_copies == 1 && copy.bytes == payload);
+  // A sliced branch: the first consumer sees only experts {0}, the complete routes name {0, 2}.
+  std::array<int32_t, 4> full_values{0, -1, 2, 2};
+  auto *full = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, 2);
+  full->data = full_values.data();
+  full->buffer = ggml_backend_cpu_buffer_from_ptr(full_values.data(), sizeof(full_values));
+  route_values.fill(0);
+  copy.reset();
+  copy.set_full_routes(src, full);
+  assert(copy.copy(cpu, src, dst, graph, &copy));
+  assert(copy.plane_copies == 2 && copy.bytes == 2 * payload);
+  ggml_backend_buffer_free(full->buffer);
   ggml_backend_free(cpu);
   ggml_backend_buffer_free(ids->buffer);
   ggml_backend_buffer_free(dst->buffer);

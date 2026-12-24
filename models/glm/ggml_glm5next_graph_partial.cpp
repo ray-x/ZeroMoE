@@ -822,6 +822,10 @@ bool prepare_partial_hot(FullGraph &g, ggml_context *ctx, int layer) {
 
 static bool layer_experts_take_mmq(FullGraph &g, int layer);
 
+// Decode graphs repeat the route map per token of the window. Prefill stores it once per layer: the rows are equal, and
+// make_branch_inputs looks all tokens up in the one row.
+static int64_t route_map_rows(const FullGraph &g) { return g.decode_mode ? g.S : 1; }
+
 ggml_tensor *partial_map_hot1(FullGraph &g, ggml_context *ctx, int layer,
                               bool mask) {
   PartialExpertLayer *p = partial_layer(g, layer);
@@ -832,7 +836,7 @@ ggml_tensor *partial_map_hot1(FullGraph &g, ggml_context *ctx, int layer,
     return slot;
   const size_t n = (size_t)std::max(0, g.engine->model_file.architecture_config.n_experts);
   ggml_tensor *t = ggml_new_tensor_3d(ctx, mask ? GGML_TYPE_F32 : GGML_TYPE_I32, 1,
-                                      (int64_t)n, g.S);
+                                      (int64_t)n, route_map_rows(g));
   if (!t)
     return nullptr;
   std::vector<int32_t> index_of_expert(n, -1);
@@ -1152,9 +1156,7 @@ ggml_tensor *partial_map(FullGraph &g, ggml_context *ctx, int layer, bool hot,
   const auto &c = g.engine->model_file.architecture_config;
   const size_t n = (size_t)std::max(0, c.n_experts);
   const ggml_type type = mask ? GGML_TYPE_F32 : GGML_TYPE_I32;
-  // GET_ROWS requires src0->ne[2] == ids->ne[1].  Repeat the small map for
-  // every prompt token so the map is a regular GGML input to the CUDA graph.
-  ggml_tensor *t = ggml_new_tensor_3d(ctx, type, 1, (int64_t)n, g.S);
+  ggml_tensor *t = ggml_new_tensor_3d(ctx, type, 1, (int64_t)n, route_map_rows(g));
   if (!t)
     return nullptr;
   std::vector<uint8_t> is_hot(n, 0);
@@ -1249,7 +1251,7 @@ bool upload_partial_maps(FullGraph &g, PartialExpertLayer &p) {
       !p.cold_map || !p.cold_mask)
     return false;
   const size_t n = (size_t)c.n_experts;
-  const size_t count = n * (size_t)g.S;
+  const size_t count = n * (size_t)p.hot_map->ne[2];  // one shared row in prefill graphs
   std::vector<int32_t> hot_slots(n, -1), cold_slots(n, -1);
   for (size_t slot = 0; slot < p.hot.size(); ++slot) {
     const int expert = p.hot[slot];

@@ -11,9 +11,11 @@
 
 #include "early_ready_graph_builder.hpp"
 #include "execution_policy.hpp"
+#include "ggml_expert_copy.hpp"
 #include "moe_execution_strategy.hpp"
 #include "moe_partial_route_ggml.hpp"
 #include "moe_routed_ggml.hpp"
+#include "prefill_stream.hpp"
 
 #include <functional>
 #include <memory>
@@ -46,7 +48,25 @@ struct MoEBlockGraph {
   // Prefill only: keep the weighted per-branch sum on this backend so the
   // [D, topk, S] tensor never crosses GPUs through the host.
   bool pin_prefill_branch_sums = false;
+  // Prefill chunks longer than slice_rows run every GPU branch in slices of that many tokens (0: off), which bounds the
+  // [D, topk, rows] temporaries. Needs row_index, and expert_copy when host experts are copied to the GPU.
+  int slice_rows = 0;
+  ggml_tensor *row_index = nullptr;               // I32 [S] = 0..S-1
+  zeromoe::ggmlcopy::ExpertCopy *expert_copy = nullptr;  // attached: host experts run on the GPU (op-offload)
 };
+
+inline bool host_weight(const ggml_tensor *w) {
+  const ggml_tensor *base = w && w->view_src ? w->view_src : w;
+  return base && base->buffer && ggml_backend_buffer_is_host(base->buffer);
+}
+
+// The GPU a branch's slices are pinned to, or null when the branch runs unsliced (short chunk, decode, CPU experts).
+inline ggml_backend_t branch_slice_backend(const MoEBlockGraph &bg, const moe_routed::ExpertWeights &w,
+                                           ggml_backend_t pin_backend) {
+  if (bg.decode || bg.slice_rows <= 0 || bg.n_tokens <= bg.slice_rows || !bg.row_index || !bg.sched) return nullptr;
+  if (host_weight(w.down) && !(bg.expert_copy && bg.expert_copy->attached)) return nullptr;
+  return pin_backend ? pin_backend : bg.cuda;
+}
 
 struct MoEBlockLayer {
   int layer = -1;
@@ -93,6 +113,15 @@ inline ggml_tensor *build_routed_branch(const MoEBlockSpec &spec,
                                         ggml_backend_t pin_backend = nullptr) {
   if (!w.valid() || !ids || !weights)
     return nullptr;
+  if (ggml_backend_t be = branch_slice_backend(bg, w, pin_backend)) {
+    if (host_weight(w.down))
+      for (const ggml_tensor *t : {w.gate_up, w.gate, w.up, w.down}) bg.expert_copy->set_full_routes(t, ids);
+    return prefill::sliced_expert_ffn(
+        {bg.ctx, bg.graph, bg.sched, (int)spec.d_model, bg.n_tokens, bg.row_index},
+        {.rows = bg.slice_rows, .topk = (int)spec.topk, .clamp = bl.swiglu_clamp,
+         .clamp_fused = bl.swiglu_clamp_fused},
+        w, input3, ids, weights, be);
+  }
   const moe_routed::FfnNodes ffn = moe_routed::expert_ffn(
       bg.ctx, w, input3, ids, bl.swiglu_clamp, bl.swiglu_clamp_fused);
   ggml_tensor *experts = ggml_mul(bg.ctx, ffn.down, weights);
