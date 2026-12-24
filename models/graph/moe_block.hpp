@@ -116,8 +116,6 @@ inline ggml_tensor *build_routed_branch(const MoEBlockSpec &spec,
   if (!w.valid() || !ids || !weights)
     return nullptr;
   if (ggml_backend_t be = branch_slice_backend(bg, w, pin_backend)) {
-    if (host_weight(w.down))
-      for (const ggml_tensor *t : {w.gate_up, w.gate, w.up, w.down}) bg.expert_copy->set_full_routes(t, ids);
     return prefill::sliced_expert_ffn(
         {bg.ctx, bg.graph, bg.sched, (int)spec.d_model, bg.n_tokens, bg.row_index},
         {.rows = bg.slice_rows, .topk = (int)spec.topk, .clamp = bl.swiglu_clamp,
