@@ -3138,7 +3138,12 @@ One run per GLM row; two runs for DeepSeek 16K and Ling 2K. Runs are under `buil
 | Ling 3.1 Flash AD-IQ1_S, 2,048 tokens | 1,024 | 39.7 tok/s | `--graph-prefill-op-offload true` (64 GiB DDR pool) |
 | Ling 3.1 Flash AD-IQ1_S, 2,048 tokens | 2,048 | **74.3-74.4 tok/s** | `--graph-prefill-op-offload true` (off by default); two runs, identical logits |
 | DeepSeek V4.1 Flash UD-IQ1_M, 16,384 tokens | 8,192 | **1,053-1,054 tok/s** | two runs; 8K logits within run-to-run spread |
+| MiMo V2.6 Flash GSQ-RCO 3-bit, 4,096 tokens (host B, 3090 only) | 512 | 58.1 tok/s | 8 chunks; decode 10.23 tok/s |
+| MiMo V2.6 Flash GSQ-RCO 3-bit, 4,096 tokens (host B, 3090 only) | 1,024 | **103.9 tok/s** | 4 chunks (+79% vs 512); decode 10.62 tok/s |
+| MiMo V2.6 Flash GSQ-RCO 3-bit, 4,096 tokens (host B, 3090 only) | 2,048 | 101.8 tok/s | 2 chunks (`prefill_moe_sub=1024`); decode 10.54 tok/s |
+| MiMo V2.6 Flash GSQ-RCO 3-bit, 4,096 tokens (host B, 3090 only) | 4,096 | 101.8 tok/s | 1 chunk (`prefill_moe_sub=1024`); decode 11.00 tok/s |
 
 Use 2,048-token chunks for GLM. GLM prefill figures from before `f64775bd` (including the 2026-10-16 rows above) came from wrong expert output and are not comparable.
 For Ling, the CPU path was killed at the 95 GiB cap with a 2,048-token chunk; first-step logits of the 2,048-token GPU-offload run match the 512-token CPU run at cosine 0.9945 with the same top token, and `scripts/check_kernel_numerics.sh` passes.
-Neither GLM nor Ling has a llama.cpp comparison yet, and both fail `check_full_graph_moe_run.py --full-fit` because their memory plan reports `memory_plan=unknown`.
+For MiMo (host B, RTX 3090 only, `CUDA_VISIBLE_DEVICES=0`, `moe_cache_gb=12.0`, 90 GiB DDR pool; artifacts in `~/ZeroMoE/worktrees/shared-prefill/build_mtp_results/2026-12-25-mimo-hostb-3090/`), first-step logits of 1K/2K/4K chunks match 512 at cosine 0.9911–0.9955 with the same top token (steps 0–1 match across all four; 1K/2K/4K match through step 2).
+GLM, Ling, and MiMo do not have a llama.cpp comparison yet, and all three fail `check_full_graph_moe_run.py --full-fit` because their memory plan reports `memory_plan=unknown`.
