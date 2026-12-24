@@ -3139,9 +3139,9 @@ One run per GLM row; two runs for DeepSeek 16K and Ling 2K. Runs are under `buil
 | Ling 3.1 Flash AD-IQ1_S, 2,048 tokens | 2,048 | **74.3-74.4 tok/s** | `--graph-prefill-op-offload true` (off by default); two runs, identical logits |
 | DeepSeek V4.1 Flash UD-IQ1_M, 16,384 tokens | 8,192 | **1,053-1,054 tok/s** | two runs; 8K logits within run-to-run spread |
 | MiMo V2.6 Flash GSQ-RCO 3-bit, 4,096 tokens (host B, 3090 only) | 512 | 58.1 tok/s | 8 chunks; decode 10.23 tok/s |
-| MiMo V2.6 Flash GSQ-RCO 3-bit, 4,096 tokens (host B, 3090 only) | 1,024 | **103.9 tok/s** | 4 chunks (+79% vs 512); decode 10.62 tok/s |
-| MiMo V2.6 Flash GSQ-RCO 3-bit, 4,096 tokens (host B, 3090 only) | 2,048 | 101.8 tok/s | 2 chunks (`prefill_moe_sub=1024`); decode 10.54 tok/s |
-| MiMo V2.6 Flash GSQ-RCO 3-bit, 4,096 tokens (host B, 3090 only) | 4,096 | 101.8 tok/s | 1 chunk (`prefill_moe_sub=1024`); decode 11.00 tok/s |
+| MiMo V2.6 Flash GSQ-RCO 3-bit, 4,096 tokens (host B, 3090 only) | 1,024 | 103.9 tok/s | 4 chunks (+79% vs 512); decode 10.62 tok/s |
+| MiMo V2.6 Flash GSQ-RCO 3-bit, 4,096 tokens (host B, 3090 only) | 4,096 (`sub=2048`) | 186.0 tok/s | 1 chunk, 2 slices (2x PCIe copies); decode 10.76 tok/s |
+| MiMo V2.6 Flash GSQ-RCO 3-bit, 4,096 tokens (host B, 3090 only) | 4,096 (unsliced) | **314.5 tok/s** | 1 chunk, 1 PCIe copy/layer (`339f960a` fix); decode 10.43 tok/s |
 
 Use 2,048-token chunks for GLM. GLM prefill figures from before `f64775bd` (including the 2026-10-16 rows above) came from wrong expert output and are not comparable.
 For Ling, the CPU path was killed at the 95 GiB cap with a 2,048-token chunk; first-step logits of the 2,048-token GPU-offload run match the 512-token CPU run at cosine 0.9945 with the same top token, and `scripts/check_kernel_numerics.sh` passes.
