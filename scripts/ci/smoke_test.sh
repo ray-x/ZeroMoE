@@ -37,7 +37,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 unpack() {
     case "$1" in
-        *.zip) (cd "$2" && unzip -q "$1") ;;
+        *.zip) python3 -m zipfile -e "$1" "$2" ;;
         *) tar -C "$2" -xzf "$1" ;;
     esac
 }

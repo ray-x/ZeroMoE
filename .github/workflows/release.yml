@@ -25,7 +25,8 @@ on:
         default: build-only
 
 concurrency:
-  group: release-${{ github.event_name }}-${{ github.ref }}
+  # Publishing runs of one kind wait for each other; build-only runs are independent.
+  group: release-${{ inputs.publish == 'build-only' && github.run_id || (inputs.publish || github.event_name) }}-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:

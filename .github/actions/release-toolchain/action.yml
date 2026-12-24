@@ -17,10 +17,12 @@ runs:
         case "$PLATFORM" in
           macos)
             command -v ninja >/dev/null || brew install ninja
+            # The ggml patch series needs GNU patch; Apple ships a different one.
+            brew install gpatch
+            echo "$(brew --prefix gpatch)/libexec/gnubin" >> "$GITHUB_PATH"
             ;;
           arch-cuda)
-            pacman -S --noconfirm --needed cmake ninja gcc15 ccache patch
-            printf 'CC=gcc-15\nCXX=g++-15\n' >> "$GITHUB_ENV"
+            pacman -S --noconfirm --needed cmake ninja ccache patch
             ;;
           *)
             sudo apt-get update
@@ -66,8 +68,9 @@ runs:
       if: endsWith(inputs.platform, '-cuda')
       shell: bash
       env:
-        # CUDA 12.9 is the last toolkit that compiles for Pascal and Volta. Arch packages CUDA 13.
-        CUDA_VERSION: ${{ inputs.platform == 'arch-cuda' && '13.4.1' || '12.9.1' }}
+        # CUDA 12.9 is the last toolkit that compiles for Pascal and Volta. Arch packages CUDA 13;
+        # 13.5 accepts Arch's GCC 16.
+        CUDA_VERSION: ${{ inputs.platform == 'arch-cuda' && '13.5.1' || '12.9.1' }}
       run: |
         set -euo pipefail
         base="$RUNNER_TEMP"

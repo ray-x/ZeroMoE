@@ -21,9 +21,10 @@ from pathlib import Path
 
 BASE = "https://developer.download.nvidia.com/compute/cuda/redist/"
 # cuda_crt and libnvvm are separate archives since CUDA 13; before that cuda_nvcc contains them.
-COMPONENTS = ["cuda_nvcc", "cuda_cudart", "cuda_nvtx", "cuda_cccl", "cuda_profiler_api", "cuda_cuobjdump",
+COMPONENTS = ["cuda_nvcc", "cuda_cudart", "cuda_nvtx", "cuda_profiler_api", "cuda_cuobjdump",
               "cuda_nvml_dev", "libcublas"]
-SINCE_13 = ["cuda_crt", "libnvvm"]
+# CCCL (Thrust, CUB) is called cuda_cccl in CUDA 12 and cccl in CUDA 13.
+OPTIONAL = ["cuda_crt", "libnvvm", "cuda_cccl", "cccl"]
 
 
 def fetch(url: str, dest: Path) -> None:
@@ -51,7 +52,7 @@ def main() -> int:
         tmp = Path(tmp)
         fetch(f"{BASE}redistrib_{a.version}.json", tmp / "manifest.json")
         manifest = json.loads((tmp / "manifest.json").read_text())
-        names = COMPONENTS + [c for c in SINCE_13 if c in manifest]
+        names = COMPONENTS + [c for c in OPTIONAL if c in manifest]
         for name in names:
             entry = manifest[name][a.platform]
             archive = tmp / Path(entry["relative_path"]).name
@@ -76,6 +77,9 @@ def main() -> int:
             shutil.copytree(root, a.dest, symlinks=True, dirs_exist_ok=True,
                             ignore=shutil.ignore_patterns("LICENSE") if name != "libcublas" else None)
             shutil.rmtree(out)
+    # nvcc's own search path uses lib64, which the archives do not have.
+    if a.platform.startswith("linux") and not (a.dest / "lib64").exists():
+        (a.dest / "lib64").symlink_to("lib")
     # CMake's FindCUDAToolkit reads the version from this file.
     (a.dest / "version.json").write_text(json.dumps({"cuda": {"name": "CUDA SDK", "version": a.version}}))
     print(f"CUDA {a.version} installed in {a.dest}")
