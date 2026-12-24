@@ -414,7 +414,6 @@ static bool glm5next_full_graph_prepare_once(StreamingEngine &engine, int S, int
   // Batched prefill: let the scheduler run the host-resident (cold) expert matmuls on the GPU by copying the weights
   // across, instead of on the CPU The canonical graph setting is `prefill_op_offload`.
   const bool prefill_offload =
-      g->engine->family_ops.family != ModelFamily::BailingMoE3 &&
       zeromoe::graphsettings::active_settings().tun.prefill_op_offload.value == 1;
   // Parallel mode multiplies graph inputs and needs roughly 56 GiB of extra
 // workspace. Keep it disabled for the measured prefill path.
@@ -422,7 +421,7 @@ g->sched = ggml_backend_sched_new(backends, nullptr, g->gpu1 ? 3 : 2, kGraphSize
   if (!g->sched)
     return false;
   g->prefill_op_offload = prefill_offload;
-  if (g->engine->family_ops.family != ModelFamily::BailingMoE3 &&
+  if ((prefill_offload || g->engine->family_ops.family != ModelFamily::BailingMoE3) &&
       g->expert_copy.attach(g->sched))
     LOG_INFO("[GGML-GLM5NEXT-FULL] selective expert weight-copy callback installed\n");
   if (!build_graph(*g)) {

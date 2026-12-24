@@ -30,6 +30,7 @@ config=$(mktemp /tmp/ling-reference-config.XXXXXX.toml)
 python3 - "$worktree/configs/bench/ling/reference-audit/config.toml" "$config" "$profile" "$prefill_profile" "$freeze_usage_stats" "$model" <<'CONFIG'
 from pathlib import Path
 import json, os, re, sys
+cpu_threads=int(os.environ.get('LING_CPU_THREADS','10'))
 pool=int(os.environ.get('LING_DDR_GIB','64')); cap=int(os.environ.get('LING_CAP_GIB','95'))
 stop=float(os.environ.get('LING_STOP_GIB','20'))
 offload_pinned=float(os.environ.get('LING_OFFLOAD_PINNED','0.5'))
