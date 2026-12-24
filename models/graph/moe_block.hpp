@@ -60,11 +60,13 @@ inline bool host_weight(const ggml_tensor *w) {
   return base && base->buffer && ggml_backend_buffer_is_host(base->buffer);
 }
 
-// The GPU a branch's slices are pinned to, or null when the branch runs unsliced (short chunk, decode, CPU experts).
+// The GPU a branch's slices are pinned to, or null when the branch runs unsliced (short chunk, decode, CPU experts,
+// or host-resident op-offload weights: GGML op-offload copies host weights per MUL_MAT_ID node, so slicing them
+// multiplies PCIe H2D traffic by the slice count).
 inline ggml_backend_t branch_slice_backend(const MoEBlockGraph &bg, const moe_routed::ExpertWeights &w,
                                            ggml_backend_t pin_backend) {
   if (bg.decode || bg.slice_rows <= 0 || bg.n_tokens <= bg.slice_rows || !bg.row_index || !bg.sched) return nullptr;
-  if (host_weight(w.down) && !(bg.expert_copy && bg.expert_copy->attached)) return nullptr;
+  if (host_weight(w.down)) return nullptr;
   return pin_backend ? pin_backend : bg.cuda;
 }
 
