@@ -1095,6 +1095,7 @@ if(GGML_CUDA)
         models/base/nemochonk_mtp_graph.cpp
         models/base/inkling2_dspark.cpp
         models/graph/full_graph_models.cpp
+        models/graph/prefill_stream.cpp
         ${ZEROMOE_CUDA_SRCS}
     )
     target_include_directories(zeromoe PRIVATE
@@ -1246,6 +1247,7 @@ if(GGML_CUDA)
         models/base/inkling2_dspark.cpp
         models/base/safetensors_adapter.cpp
         models/graph/full_graph_models.cpp
+        models/graph/prefill_stream.cpp
         ${ZEROMOE_CUDA_SRCS}
     )
     target_include_directories(zeromoe_tests PRIVATE
