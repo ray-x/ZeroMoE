@@ -79,11 +79,15 @@ std::expected<void, std::string> EngineRunner::load_model() {
     std::string vocab_path = config.dspark_draft_vocab;
     if (vocab_path.empty()) {
       std::error_code ec;
+#if defined(_WIN32)
+      const std::filesystem::path exe = _pgmptr ? _pgmptr : "";
+#else
       const auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+#endif
       const auto shipped = exe.parent_path().parent_path() / "configs/spec/inkling2_draft_vocab.txt";
       if (!ec && std::filesystem::exists(shipped, ec)) vocab_path = shipped.string();
       else LOG_INFO("[INKLING2-DSPARK] no draft vocabulary (shipped list not found at %s); the draft scores every token\n",
-                    shipped.c_str());
+                    shipped.string().c_str());
     }
     if (!vocab_path.empty() && vocab_path != "none") {
       // The architecture config is not read yet; the head's rows are the vocabulary.

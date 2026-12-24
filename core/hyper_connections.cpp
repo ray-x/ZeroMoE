@@ -18,6 +18,7 @@
 // buffers regardless of family -- only the two per-layer hooks here
 // (hc_pre_collapse/hc_post_combine) and the two model-level functions
 // below ever touch hc_stream_buf.
+#include "aligned_free.hpp"
 #include "engine.hpp"
 #include "graph_config.hpp"
 #include "graph_settings_global.hpp"
@@ -1079,7 +1080,7 @@ void hc_expand_embedding(StreamingEngine &engine, const float *hidden_states,
     if (engine.hc_stream_aligned_bytes < need) {
       void *p = nullptr;
       if (posix_memalign(&p, 64, need) == 0 && p) {
-        free(engine.hc_stream_aligned);
+        zm_aligned_free(engine.hc_stream_aligned);
         engine.hc_stream_aligned = p;
         engine.hc_stream_aligned_bytes = need;
       }

@@ -295,7 +295,12 @@ struct StageSite {
   int set = 0;
 };
 
-struct StageMissSite;
+struct OffloadSite;
+struct StageMissSite {
+  OffloadSite *off = nullptr; // this layer's offload state/site
+  int layer = 0, set = 0;
+  int next_layer = -1, next_set = 0; // layer whose experts the pilot input predicts (-1: last layer)
+};
 
 struct StageResult {
   std::atomic<int> state{0}; // 0 none, 1 pending, 2 ready
@@ -425,12 +430,6 @@ struct StageRuntime {
     if (stream)
       cudaStreamDestroy(stream);
   }
-};
-
-struct StageMissSite {
-  OffloadSite *off = nullptr; // this layer's offload state/site
-  int layer = 0, set = 0;
-  int next_layer = -1, next_set = 0; // layer whose experts the pilot input predicts (-1: last layer)
 };
 
 struct PackedGateUpMeta {

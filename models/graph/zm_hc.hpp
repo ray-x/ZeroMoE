@@ -3,11 +3,12 @@
 // node tagged op_params[7] == ZM_HC_MAGIC as one CUDA kernel that reproduces, bit for bit, the node chain it replaces
 // (hc_combine: SCALE, SIGMOID, SCALE, REPEAT, MUL, ADD; hc_mix tail: SIGMOID, MUL, CONT, ADD..., SCALE).
 // Against a ggml without the patch the weak symbol below is null and the graph builders emit the plain chain.
+#include "weak_symbol.hpp"
 #include "ggml.h"
 
 #include <cstring>
 
-extern "C" int zeromoe_ggml_cuda_hc_fused_version(void) __attribute__((weak));
+extern "C" int zeromoe_ggml_cuda_hc_fused_version(void) ZM_WEAK;
 
 namespace zeromoe::graph {
 

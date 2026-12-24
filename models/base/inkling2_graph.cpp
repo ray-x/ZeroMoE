@@ -1,3 +1,4 @@
+#include "weak_symbol.hpp"
 #include "inkling2_residency.hpp"
 #include "mmid_route_skip.hpp"
 #include "inkling2_graph.hpp"
@@ -32,7 +33,7 @@
 #include <unordered_map>
 
 #if defined(ZEROMOE_USE_GGML_CUDA)
-extern "C" int zeromoe_cuda_reference_q8k_available() __attribute__((weak));
+extern "C" int zeromoe_cuda_reference_q8k_available() ZM_WEAK;
 
 namespace {
 using namespace zeromoe::graph;

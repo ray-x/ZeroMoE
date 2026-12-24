@@ -13,6 +13,7 @@
 // The owner of the ExpertStore is the caller (the family runtime keeps one per
 // process); this header only builds and fills it.
 
+#include "host_meminfo.hpp"
 #include "early_ready_lane.hpp"
 #include "engine.hpp"
 #include "expert_cache.hpp"
@@ -72,16 +73,10 @@ struct OffloadProfile {
 inline double auto_ddr_gib(double reserve_gib = 36.0, double floor_gib = 16.0,
                            double fallback_gib = 40.0) {
   double avail_gib = 0.0;
-  if (FILE *f = std::fopen("/proc/meminfo", "r")) {
-    char line[256];
-    while (std::fgets(line, sizeof line, f)) {
-      unsigned long long kb = 0;
-      if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
-        avail_gib = (double)kb / (1024.0 * 1024.0);
-        break;
-      }
-    }
-    std::fclose(f);
+  const std::string info = host_meminfo_text();
+  if (const char *line = std::strstr(info.c_str(), "MemAvailable:")) {
+    unsigned long long kb = 0;
+    if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) avail_gib = (double)kb / (1024.0 * 1024.0);
   }
   if (FILE *f = std::fopen("/sys/fs/cgroup/memory.max", "r")) {
     unsigned long long bytes = 0;

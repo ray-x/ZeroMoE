@@ -24,6 +24,7 @@
 // handed out without swapping.
 
 #pragma once
+#include "host_meminfo.hpp"
 #include "graph_config.hpp"
 #include "graph_settings_global.hpp"
 
@@ -158,18 +159,10 @@ public:
     // Reads /proc/meminfo MemAvailable in MB. Returns -1 if unreadable (in
     // which case the guard disables itself rather than guessing).
     static long read_available_mb() {
-        FILE* f = std::fopen("/proc/meminfo", "r");
-        if (!f) return -1;
-        char line[256];
-        long kb = -1;
-        while (std::fgets(line, sizeof(line), f)) {
-            if (std::strncmp(line, "MemAvailable:", 13) == 0) {
-                kb = std::strtol(line + 13, nullptr, 10);
-                break;
-            }
-        }
-        std::fclose(f);
-        return kb < 0 ? -1 : kb / 1024;
+        const std::string info = host_meminfo_text();
+        const char* line = std::strstr(info.c_str(), "MemAvailable:");
+        const long long kb = line ? std::strtoll(line + 13, nullptr, 10) : -1;
+        return kb < 0 ? -1 : static_cast<long>(kb / 1024);
     }
 
     void start(long warn_mb, long stop_mb, int poll_ms,
@@ -415,7 +408,7 @@ previous_pressure = pressure;
     double swapout_limit_mib_per_sec_ = 64.0;
     static inline std::atomic<bool> blocked_{false};
     static inline std::atomic<long> last_mb_{-1};
-    static inline std::atomic<long> min_mb_{1L << 40};
+    static inline std::atomic<long> min_mb_{std::numeric_limits<long>::max()};
     static inline std::atomic<uint64_t> n_block_{0};
     static inline std::atomic<long> stop_limit_mb_{10240};
     static inline std::atomic<size_t> reserved_bytes_{0};

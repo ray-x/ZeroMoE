@@ -4,6 +4,7 @@
 // Split out of the former single-file ggml_glm5next_graph.cpp; shared
 // declarations live in ggml_glm5next_graph_impl.hpp.
 
+#include "aligned_free.hpp"
 #include <cstdio>
 #include <chrono>
 #include <cstring>
@@ -1391,7 +1392,7 @@ bool ensure_dynamic_upload_worker(FullGraph &g) {
     const cudaError_t err = cudaGetLastError();
     LOG_WARN("[GGML-GLM5NEXT-CACHE] pinned upload staging unavailable: %s\n",
              cudaGetErrorString(err));
-    std::free(state->staging);
+    zm_aligned_free(state->staging);
     MemoryGuard::release_host_bytes(state->host_reservation_bytes);
     return false;
   }
@@ -1401,7 +1402,7 @@ bool ensure_dynamic_upload_worker(FullGraph &g) {
     LOG_WARN("[GGML-GLM5NEXT-CACHE] upload stream creation failed: %s\n",
              cudaGetErrorString(err));
     cudaHostUnregister(state->staging);
-    std::free(state->staging);
+    zm_aligned_free(state->staging);
     MemoryGuard::release_host_bytes(state->host_reservation_bytes);
     return false;
   }
@@ -1480,7 +1481,7 @@ bool ensure_dynamic_upload_worker(FullGraph &g) {
   } catch (...) {
     cudaStreamDestroy(state->stream);
     cudaHostUnregister(state->staging);
-    std::free(state->staging);
+    zm_aligned_free(state->staging);
     MemoryGuard::release_host_bytes(state->host_reservation_bytes);
     return false;
   }

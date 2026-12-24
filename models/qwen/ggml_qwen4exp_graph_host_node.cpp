@@ -4,6 +4,7 @@
 // Split out of the former single-file ggml_qwen4exp_graph.cpp; shared
 // declarations live in ggml_qwen4exp_graph_internal.hpp.
 
+#include "host_meminfo.hpp"
 #include "cuda_device_op.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -25,8 +26,15 @@ bool qwen4exp_memory_trace_enabled() {
   return Logger::instance().would_log(LogLevel::VERBOSE);
 }
 
+static std::string read_text_file(const char *path) {
+  std::ifstream f(path);
+  std::ostringstream text;
+  if (f) text << f.rdbuf();
+  return text.str();
+}
+
 long qwen4exp_proc_kb(const char *path, const char *key) {
-  std::ifstream input(path);
+  std::istringstream input(std::strcmp(path, "/proc/meminfo") == 0 ? host_meminfo_text() : read_text_file(path));
   std::string line;
   while (std::getline(input, line)) {
     if (line.rfind(key, 0) != 0)

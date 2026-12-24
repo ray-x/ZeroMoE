@@ -3,14 +3,21 @@
 // Split out of the former single-file ggml_qwen4exp_graph.cpp; shared
 // declarations live in ggml_qwen4exp_graph_internal.hpp.
 
+#include "weak_symbol.hpp"
 #include "ggml_qwen4exp_graph_internal.hpp"
-#if defined(__GNUC__) && !defined(_WIN32)
-extern "C" void zeromoe_ggml_cuda_set_graphs_disabled(int) __attribute__((weak));
-extern "C" void zeromoe_ggml_sched_set_ring_copies(int) __attribute__((weak));
+#if defined(__GNUC__) || defined(__clang__)
+extern "C" void zeromoe_ggml_cuda_set_graphs_disabled(int) ZM_WEAK;
+extern "C" void zeromoe_ggml_sched_set_ring_copies(int) ZM_WEAK;
+#if defined(_WIN32)
+// Hooks are strong references there, and the patch series does not define this one.
+static void (*const zeromoe_ggml_sched_set_ring_copy_override)(
+    bool (*)(ggml_backend_t, const ggml_tensor *, ggml_tensor *, void *), void *) = nullptr;
+#else
 extern "C" void zeromoe_ggml_sched_set_ring_copy_override(
     bool (*)(ggml_backend_t, const ggml_tensor *, ggml_tensor *, void *),
-    void *) __attribute__((weak));
-extern "C" void ggml_backend_sched_ring_release(void) __attribute__((weak));
+    void *) ZM_WEAK;
+#endif
+extern "C" void ggml_backend_sched_ring_release(void) ZM_WEAK;
 #endif
 #include "full_graph_boundary_probe.hpp"
 #include "tensor_trace.hpp"
@@ -895,7 +902,7 @@ bool qwen4exp_full_graph_run(StreamingEngine &engine, float *hidden_states,
     }
   }
 
-#if defined(__GNUC__) && !defined(_WIN32)
+#if defined(__GNUC__) || defined(__clang__)
   // Prefill host expert copies go through the scheduler's device ring (patch
   // host-node/0004; bit-exact). The ring rewrites the prefill graph's copies on
   // every execution, so that graph is not captured; a one-shot prefill graph
@@ -914,7 +921,7 @@ bool qwen4exp_full_graph_run(StreamingEngine &engine, float *hidden_states,
 #endif
   const auto t_compute_start = std::chrono::steady_clock::now();
   ggml_status st = ggml_backend_sched_graph_compute_async(g.sched, g.graph);
-#if defined(__GNUC__) && !defined(_WIN32)
+#if defined(__GNUC__) || defined(__clang__)
   if (!g.prefill_resident_planes.empty())
     zeromoe_ggml_sched_set_ring_copy_override(nullptr, nullptr);
 #endif
@@ -942,7 +949,7 @@ bool qwen4exp_full_graph_run(StreamingEngine &engine, float *hidden_states,
   if (!dump_full_graph_boundary_taps(g))
     return fail("boundary probe dump failed");
   const auto t_sync_end = std::chrono::steady_clock::now();
-#if defined(__GNUC__) && !defined(_WIN32)
+#if defined(__GNUC__) || defined(__clang__)
   // Prefill-only: drop the host->device ring so the decode admission keeps its
   // full expert budget.
   if (!g.decode_mode && ggml_backend_sched_ring_release)
