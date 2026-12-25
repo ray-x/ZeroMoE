@@ -882,6 +882,7 @@ bool nemochonk_graph_prepare(StreamingEngine &engine, int tokens, int position) 
     const int active_kv = nemochonk_active_kv(int64_t(position) + tokens, model->capacity);
     if (!graph || graph->S != tokens || graph->active_kv != active_kv) {
       graph.reset();
+      if (tokens == 1) prefill.reset();  // its workspace is GiBs of VRAM and decode does not use it
       graph = create_graph(engine, tokens, active_kv);
     }
     return true;
