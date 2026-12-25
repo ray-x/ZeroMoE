@@ -3005,4 +3005,8 @@ in the survey, greedy; tok/s over all three prompts.
 
 Peak footprint at 11 GiB: 10.93-10.95 GiB. Spotlight indexing on the Mac can halve these rates; runs it or other programs
 disturbed (17.4 plain and 17.7 MTP at 11 GiB) are listed in `docs/design/mlx-mac-backend.md#qwen4`.
+**Engram on the internal SSD instead: no measurable gain** (same day, `0c8ac5ba`, 11 GiB plan, alternating runs). Plain: internal
+24.5, 24.8, 25.1; USB 18.9, 21.9, 23.9 in this session, but 24.7, 24.2, 25.3 before it. MTP: internal 28.4, 30.2, 29.0; USB
+28.8, 30.2, 30.1. The 16 rows of a token take 1.4 ms from the USB drive and 0.4 ms from the internal one (median, uncached), so
+at most about 1 of 40 ms per token can be saved.
 For comparison, UD-IQ1_S with both files on the same USB drive, same commit and prompts: 43.3 tok/s with MTP (one run).
