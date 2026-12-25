@@ -161,7 +161,13 @@ ROUTE_TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/zeromoe-route-test.XXXXXX")"
 trap 'rm -rf "$ROUTE_TEST_DIR"' EXIT
 ROUTE_TEST_BIN="$ROUTE_TEST_DIR/test_moe_partial_route"
 echo "[run_components] compiling allocation-free route classification tests"
-"$CXX" -std=c++20 -O2 -Icore -Ibackends/ggml -o "$ROUTE_TEST_BIN" tests/test_moe_partial_route.cpp
+# The CUDA capability hook is an optional weak reference. ELF linkers leave it
+# null; Apple's needs to be told that it may stay undefined.
+ROUTE_LDFLAGS=""
+if [ "$(uname -s)" = "Darwin" ]; then
+    ROUTE_LDFLAGS="-Wl,-U,_ggml_cuda_mul_mat_id_negative_skip_batched"
+fi
+"$CXX" -std=c++20 -O2 -Icore -Ibackends/ggml -o "$ROUTE_TEST_BIN" tests/test_moe_partial_route.cpp $ROUTE_LDFLAGS
 for MODE in capable stock; do
     echo "[run_components] route classification mode: $MODE"
     "$ROUTE_TEST_BIN" "$MODE"
