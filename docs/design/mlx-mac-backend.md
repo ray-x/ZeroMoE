@@ -541,7 +541,8 @@ A 2,688-token prompt takes 15.2 s resident (177 tok/s) and 21.3 s at 6 GiB.
 
 ### UD-IQ2_XXS (2026-12-25)
 
-`Qwen4-35B-A3B-UD-IQ2_XXS` (file 1: 11.06 GiB on the internal SSD; the n-gram file is identical to UD-IQ1_S's), commit
+`Qwen4-35B-A3B-UD-IQ2_XXS` (file 1: 11.06 GiB on the internal SSD; the n-gram file, identical to UD-IQ1_S's, on an
+external USB drive, a Samsung T7), commit
 `0c8ac5ba`, same machine. The experts take 8.67 GiB, so they are always paged on 16 GiB. Three prompts that are not in the
 survey, 100 greedy tokens each, context 2048; tok/s over all three:
 
@@ -549,7 +550,7 @@ survey, 100 greedy tokens each, context 2048; tok/s over all three:
 |---|---|---:|---:|---:|---:|
 | 10 GiB | none | 20.0, 19.5 | 2,402 | 20.2 | 4,150 |
 | 10 GiB | `bench/profiles/qwen4_35b_a3b.usage` | 22.2, 22.2, 22.3 | 801 | 27.4, 22.0 | 2,236-2,358 |
-| 11 GiB | the same | 24.7 | 84 | 31.5 | 945 |
+| 11 GiB | the same | 24.7, 24.2, 25.3 | 84 | 31.5, 30.2 | 886-945 |
 
 - Spotlight indexing and other programs slowed many runs; these started with Spotlight idle. Left out as disturbed: draft
   runs of 14.7-15.1 (no survey), 17.0 and 18.7 (survey), 17.7 (11 GiB), and a plain run of 17.4 at 11 GiB with 84 misses.

@@ -2989,7 +2989,20 @@ peak footprint 9.2-10.0 GiB. With a 6 GiB plan: 17.6 plain, 21.4 with the draft.
 
 ### Qwen4-35B-A3B UD-IQ2_XXS on a MacBook Air M3, MLX backend (2026-12-25)
 
-Commit `0c8ac5ba`, MLX 0.32.5, 16 GiB, file 1 (11.06 GiB) on the internal SSD, n-gram table on a T7, context 2048, 3 held-out
-prompts of 100 greedy tokens, survey `bench/profiles/qwen4_35b_a3b.usage`. 10 GiB plan (experts paged): decode 22.2-22.3 tok/s
-plain, 22.0-27.4 with `--draft mtp`; without the survey 19.5-20.0 and 20.2. 11 GiB plan: 24.7 and 31.5 (one run each).
-Disturbed runs are listed in `docs/design/mlx-mac-backend.md#qwen4`. UD-IQ1_S on the T7, same commit and prompts: 43.3 with the draft.
+**Baseline: 25 tok/s plain, 31 tok/s with `--draft mtp`** (decode, 11 GiB plan, survey file).
+
+**Hardware:** MacBook Air 13" M3 (`Mac15,12`), 16 GiB, macOS 26.7.3, MLX 0.32.5. **Code:** `0c8ac5ba`.
+**Model:** `Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf` (11.06 GiB) on the internal SSD. **The engram (n-gram table, file 2,
+10.73 GiB) is on an external USB drive (Samsung T7)** and is read row by row for every token.
+**Run:** `--memory-gib 11 --usage-file bench/profiles/qwen4_35b_a3b.usage --ctx-size 2048 --predict 100`, 3 prompts that are not
+in the survey, greedy; tok/s over all three prompts.
+
+| Memory plan | Survey | Experts in memory (plain / MTP) | Plain tok/s | MTP tok/s |
+|---|---|---:|---:|---:|
+| **11 GiB** | yes | 96% / 85% | **24.7, 24.2, 25.3** | **31.5, 30.2** |
+| 10 GiB (default) | yes | 84% / 73% | 22.2, 22.2, 22.3 | 27.4, 22.0 |
+| 10 GiB | no | 84% / 73% | 20.0, 19.5 | 20.2 |
+
+Peak footprint at 11 GiB: 10.93-10.95 GiB. Spotlight indexing on the Mac can halve these rates; runs it or other programs
+disturbed (17.4 plain and 17.7 MTP at 11 GiB) are listed in `docs/design/mlx-mac-backend.md#qwen4`.
+For comparison, UD-IQ1_S with both files on the same USB drive, same commit and prompts: 43.3 tok/s with MTP (one run).
