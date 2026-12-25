@@ -1,0 +1,128 @@
+#pragma once
+
+#include "mlx_tokenizer.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace zeromoe::mlx {
+
+struct MlxSessionOptions {
+  int context_size = 2048;
+  // 0 selects a cache sized from the live MLX device budget.
+  size_t expert_cache_bytes = 0;
+  int preload_experts_per_layer = 0;
+  std::string expert_store;
+  // Usage file in the project's "layer expert count" format. When set, the
+  // top experts are preloaded into the unified-memory expert cache at load.
+  std::string usage_file;
+  // Tier 2 prewarm, as a fraction of the cache. Mirrors
+  // pin_vram_lru_fraction; these entries stay evictable.
+  double usage_preload_fraction = 0.0;
+  // LFRU: one cache hit is worth this many accesses of recency. 64 is the
+  // project default; long mixed sessions can use a larger value.
+  uint64_t expert_evict_freq_bonus = 64;
+  // CUDA-compatible VRAM residency policy. Tier 1 pins the usage-ranked hot
+  // set; pinned entries are excluded from LFRU eviction.
+  int pinned_experts = 1024;
+  int pin_topk_per_layer = 0;
+  std::string pin_strategy = "per_layer_topk";
+  int pin_global_floor_per_layer = 1;
+  int pin_threshold = 8;
+  bool expert_repin = false;
+  int expert_repin_swaps = 4;
+  int expert_repin_min_hits = 2;
+  // Overlap the next layers' predicted expert reads (previous decode token's
+  // routes) with GPU work. Window = visits to stay ahead by.
+  bool expert_prefetch = true;
+  int expert_prefetch_window = 4;
+  int flash_prefill_min_tokens = 128;
+  // Fraction of the device's recommended working set the runtime may plan
+  // for.  The rest is left to macOS and the page cache.
+  float memory_fraction = 0.92f;
+  bool verbose = true;
+  // Directory for per-forward boundary tensors (parity checks); MiniCPM5 only.
+  std::string trace_dir;
+};
+
+struct MlxMemoryPlan {
+  size_t device_total = 0;
+  size_t recommended_working_set = 0;
+  size_t budget = 0;
+  size_t dense_bytes = 0;
+  size_t state_bytes = 0;
+  size_t workspace_bytes = 0;
+  size_t expert_cache_bytes = 0;
+  int preload_experts_per_layer = 0;
+  std::string expert_store;
+  size_t expert_bytes_on_disk = 0;
+};
+
+struct MlxSamplingOptions {
+  float temperature = 0.0f;
+  float top_p = 1.0f;
+  uint64_t seed = 0;
+};
+
+struct MlxPromptOptions {
+  bool chat = false;
+  // Inkling 2 only.
+  float reasoning_effort = 0.9f;
+  // MiniCPM5 only.
+  std::string system;
+  bool thinking = true;
+};
+
+// One loaded model family behind the zeromoe_mlx entry point.
+class MlxModel {
+public:
+  struct Stats {
+    uint64_t expert_hits = 0;
+    uint64_t expert_misses = 0;
+    uint64_t expert_evictions = 0;
+    size_t resident_expert_bytes = 0;
+    size_t resident_experts = 0;
+    size_t pinned_experts = 0;
+    uint64_t pin_evictions = 0;
+    uint64_t prefetch_added = 0;
+    uint64_t prefetch_used = 0;
+    uint64_t prefetch_dropped = 0;
+    uint64_t prefetch_jobs = 0;
+    double prefetch_seconds = 0.0;
+    double expert_load_seconds = 0.0;
+    double expert_raw_seconds = 0.0;
+    double expert_copy_seconds = 0.0;
+    double route_wait_seconds = 0.0;
+    double host_dispatch_seconds = 0.0;
+  };
+
+  virtual ~MlxModel() = default;
+  virtual bool load(const std::string &model_dir,
+                    const MlxSessionOptions &options, std::string &error) = 0;
+  // Runs one contiguous batch and returns the last token's logits.
+  virtual bool forward(const std::vector<int> &tokens,
+                       std::vector<float> &logits, std::string &error) = 0;
+  virtual void reset() = 0;
+  virtual const MlxTokenizer &tokenizer() const = 0;
+  virtual std::vector<int> prompt_tokens(const std::string &text,
+                                         const MlxPromptOptions &options) const = 0;
+  virtual bool is_eos(int id) const = 0;
+  virtual Stats stats() const { return {}; }
+  virtual bool dump_usage(const std::string &, std::string &error) const {
+    error = "this model keeps every expert resident and records no usage";
+    return false;
+  }
+
+  int sample(const std::vector<float> &logits,
+             const MlxSamplingOptions &options) const;
+};
+
+// Selects the family from config.json's model_type; null with `error` set when
+// the directory is unreadable or the type is not supported.
+std::unique_ptr<MlxModel> create_mlx_model(const std::string &model_dir,
+                                           std::string &error);
+
+} // namespace zeromoe::mlx

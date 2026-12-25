@@ -92,8 +92,16 @@ std::string pair_key(const std::string &a, const std::string &b) {
 
 } // namespace
 
-bool MlxTokenizer::load(const std::string &model_dir, std::string &error) {
+bool MlxTokenizer::load(const std::string &model_dir, std::string &error,
+                        MlxPretokenizer pretokenizer) {
   loaded_ = false;
+  pretokenizer_ = pretokenizer;
+#if !defined(ZEROMOE_USE_PCRE2)
+  if (pretokenizer == MlxPretokenizer::MiniCPM5) {
+    error = "the MiniCPM5 tokenizer needs a build with libpcre2-8";
+    return false;
+  }
+#endif
   vocab_.clear();
   id_to_token_.clear();
   merge_rank_.clear();
@@ -240,6 +248,8 @@ std::vector<std::string>
 MlxTokenizer::byte_level_split(const std::string &text) const {
   std::vector<std::string> out;
 #if defined(ZEROMOE_USE_PCRE2)
+  if (pretokenizer_ == MlxPretokenizer::MiniCPM5)
+    return minicpm5_pretokenize(text);
   try {
     out = inkling2_pretokenize(text);
     if (!out.empty())

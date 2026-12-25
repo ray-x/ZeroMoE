@@ -1,12 +1,14 @@
 // zeromoe_mlx: macOS MLX backend entry point.
 //
-// First supported family: Inkling 2 Mini / Inkling 2 Loop MLX checkpoints
-// (model_type "inkling2_loop").  The backend keeps dense weights resident in
+// Supported families: Inkling 2 Mini / Inkling 2 Loop (model_type
+// "inkling2_loop") and MiniCPM5 MoE ("minicpm5_moe", every tensor resident).
+// For Inkling 2 the backend keeps dense weights resident in
 // unified memory and pages routed experts from the safetensors shards with an
 // LFRU (recency + frequency) cache, so the device's single memory pool is
 // treated as the old "VRAM+DDR" tier and the remainder of the expert tables
 // lives on NVMe.
-#include "mlx_inkling2.hpp"
+#include "mlx_model.hpp"
+#include "mlx_ops.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -55,6 +57,11 @@ struct Args {
   bool verbose = false;
   bool no_warmup = false;
   std::string dump_logits;
+  std::string system;
+  bool thinking = true;
+  std::string prompt_ids;
+  std::string force_ids;
+  std::string trace_dir;
   std::string accelerator = "auto";
 };
 
@@ -63,7 +70,9 @@ void usage(const char *argv0) {
       << "Usage: " << argv0 << " --model <mlx-model-dir> [options]\n"
       << "  --prompt TEXT          Prompt (default: Hello, my name is)\n"
       << "  --prompt-file PATH     Run each non-empty line as a prompt\n"
-      << "  --chat                 Wrap the prompt in Inkling's text chat template\n"
+      << "  --chat                 Wrap the prompt in the model's text chat template\n"
+      << "  --system TEXT          System message for --chat (MiniCPM5)\n"
+      << "  --no-think             Chat without the thinking block (MiniCPM5)\n"
       << "  --reasoning-effort F   Chat thinking effort in [0,0.99] (default 0.9)\n"
       << "  --ctx-size N           KV/context capacity (default 2048)\n"
       << "  --predict N            Maximum generated tokens (default 64)\n"
@@ -91,6 +100,9 @@ void usage(const char *argv0) {
       << "  --memory-fraction F    Fraction of the MLX recommended working set\n"
       << "  --accelerator MODE     auto|gpu|ane (ANE is scaffolded, not enabled)\n"
       << "  --dump-logits PATH     Write the final prefill top-k logits\n"
+      << "  --prompt-ids PATH      Token ids to run instead of a text prompt\n"
+      << "  --force-ids PATH       Decode these token ids instead of sampling\n"
+      << "  --trace-dir PATH       Write boundary tensors per forward (MiniCPM5)\n"
       << "  --verbose              Log memory plan and cache statistics\n";
 }
 
@@ -177,6 +189,16 @@ bool parse(int argc, char **argv, Args &out) {
       out.chat = true;
     else if (flag == "--verbose")
       out.verbose = true;
+    else if (flag == "--system")
+      out.system = value(i);
+    else if (flag == "--no-think")
+      out.thinking = false;
+    else if (flag == "--prompt-ids")
+      out.prompt_ids = value(i);
+    else if (flag == "--force-ids")
+      out.force_ids = value(i);
+    else if (flag == "--trace-dir")
+      out.trace_dir = value(i);
     else if (flag == "--no-warmup")
       out.no_warmup = true;
     else {
@@ -199,6 +221,14 @@ bool parse(int argc, char **argv, Args &out) {
     return false;
   }
   return true;
+}
+
+bool read_ids(const std::string &path, std::vector<int> &ids) {
+  std::ifstream in(path);
+  int id = 0;
+  while (in >> id)
+    ids.push_back(id);
+  return in.eof() && !ids.empty();
 }
 
 const char *dtype_name(mx::Dtype dtype) {
@@ -257,9 +287,15 @@ int main(int argc, char **argv) {
   options.expert_evict_freq_bonus = args.evict_freq_bonus;
   options.memory_fraction = args.memory_fraction;
   options.verbose = true;
+  options.trace_dir = args.trace_dir;
 
-  zeromoe::mlx::MlxInkling2 model;
   std::string error;
+  const auto model_ptr = zeromoe::mlx::create_mlx_model(args.model, error);
+  if (!model_ptr) {
+    std::cerr << "[MLX] load failed: " << error << "\n";
+    return 1;
+  }
+  zeromoe::mlx::MlxModel &model = *model_ptr;
   const auto load_start = std::chrono::steady_clock::now();
   if (!model.load(args.model, options, error)) {
     std::cerr << "[MLX] load failed: " << error << "\n";
@@ -317,9 +353,9 @@ int main(int argc, char **argv) {
       out << order[i] << " " << values[static_cast<size_t>(order[i])] << "\n";
   };
 
-  auto stats_delta = [](const zeromoe::mlx::MlxInkling2::Stats &a,
-                        const zeromoe::mlx::MlxInkling2::Stats &b) {
-    zeromoe::mlx::MlxInkling2::Stats d;
+  auto stats_delta = [](const zeromoe::mlx::MlxModel::Stats &a,
+                        const zeromoe::mlx::MlxModel::Stats &b) {
+    zeromoe::mlx::MlxModel::Stats d;
     d.expert_hits = b.expert_hits - a.expert_hits;
     d.expert_misses = b.expert_misses - a.expert_misses;
     d.expert_evictions = b.expert_evictions - a.expert_evictions;
@@ -345,16 +381,25 @@ int main(int argc, char **argv) {
   uint64_t total_generated = 0;
   double total_prefill_s = 0.0;
   double total_decode_s = 0.0;
-  zeromoe::mlx::MlxInkling2::Stats total;
-  const int eos = model.config().eos_token_id;
+  zeromoe::mlx::MlxModel::Stats total;
+  zeromoe::mlx::MlxPromptOptions prompt_options;
+  prompt_options.chat = args.chat;
+  prompt_options.reasoning_effort = args.reasoning_effort;
+  prompt_options.system = args.system;
+  prompt_options.thinking = args.thinking;
+  std::vector<int> fixed_ids, forced;
+  if ((!args.prompt_ids.empty() && !read_ids(args.prompt_ids, fixed_ids)) ||
+      (!args.force_ids.empty() && !read_ids(args.force_ids, forced))) {
+    std::cerr << "[MLX] cannot read token ids\n";
+    return 1;
+  }
 
   for (size_t pi = 0; pi < prompts.size(); ++pi) {
     if (pi > 0)
       model.reset();
-    std::string prompt = prompts[pi];
-    if (args.chat)
-      prompt = model.tokenizer().chat_prompt(prompt, args.reasoning_effort);
-    const std::vector<int> prompt_ids = model.tokenizer().encode(prompt);
+    const std::vector<int> prompt_ids =
+        fixed_ids.empty() ? model.prompt_tokens(prompts[pi], prompt_options)
+                          : fixed_ids;
     if (prompt_ids.empty()) {
       std::cerr << "[MLX] tokenizer produced an empty prompt\n";
       return 1;
@@ -399,9 +444,16 @@ int main(int argc, char **argv) {
     std::vector<int> generated;
     std::string emitted;
     const auto decode_start = std::chrono::steady_clock::now();
-    int next = model.sample(logits, sampling);
-    for (int step = 0; step < args.predict; ++step) {
-      if (next == eos)
+    const int steps =
+        forced.empty() ? args.predict
+                       : std::min(args.predict, static_cast<int>(forced.size()));
+    auto pick = [&](int step) {
+      return forced.empty() ? model.sample(logits, sampling)
+                            : forced[static_cast<size_t>(step)];
+    };
+    int next = steps > 0 ? pick(0) : 0;
+    for (int step = 0; step < steps; ++step) {
+      if (forced.empty() && model.is_eos(next))
         break;
       generated.push_back(next);
       const std::string text =
@@ -412,13 +464,14 @@ int main(int argc, char **argv) {
         std::cout.flush();
         emitted = text;
       }
-      if (step + 1 >= args.predict)
+      if (step + 1 >= steps && forced.empty())
         break;
       if (!model.forward({next}, logits, error)) {
         std::cerr << "\n[MLX] decode failed: " << error << "\n";
         return 1;
       }
-      next = model.sample(logits, sampling);
+      if (step + 1 < steps)
+        next = pick(step + 1);
     }
     const auto decode_end = std::chrono::steady_clock::now();
     const double decode_s =
@@ -449,21 +502,23 @@ int main(int argc, char **argv) {
               << decode_s << " s ("
               << (decode_s > 0 ? generated.size() / decode_s : 0)
               << " tok/s)\n";
-    std::cerr << "[MLX] expert cache: " << d.expert_hits << " hits, "
-              << d.expert_misses << " misses, " << d.expert_evictions
-              << " evictions, " << d.resident_experts << " resident ("
-              << d.resident_expert_bytes / 1073741824.0 << " GiB, "
-              << d.expert_load_seconds << " s loading), "
-              << d.pinned_experts << " pinned\n";
-    std::cerr << "[MLX] expert load split: raw=" << d.expert_raw_seconds
-              << " s copy=" << d.expert_copy_seconds << " s\n";
-    std::cerr << "[MLX] dispatch: route wait=" << d.route_wait_seconds
-              << " s host dispatch=" << d.host_dispatch_seconds
-              << " s (incl. loading)\n";
-    std::cerr << "[MLX] prefetch: " << d.prefetch_added << " staged, "
-              << d.prefetch_dropped << " dropped, " << d.prefetch_used
-              << " consumed, " << d.prefetch_jobs << " jobs in "
-              << d.prefetch_seconds << " s\n";
+    if (d.expert_hits + d.expert_misses > 0) {
+      std::cerr << "[MLX] expert cache: " << d.expert_hits << " hits, "
+                << d.expert_misses << " misses, " << d.expert_evictions
+                << " evictions, " << d.resident_experts << " resident ("
+                << d.resident_expert_bytes / 1073741824.0 << " GiB, "
+                << d.expert_load_seconds << " s loading), "
+                << d.pinned_experts << " pinned\n";
+      std::cerr << "[MLX] expert load split: raw=" << d.expert_raw_seconds
+                << " s copy=" << d.expert_copy_seconds << " s\n";
+      std::cerr << "[MLX] dispatch: route wait=" << d.route_wait_seconds
+                << " s host dispatch=" << d.host_dispatch_seconds
+                << " s (incl. loading)\n";
+      std::cerr << "[MLX] prefetch: " << d.prefetch_added << " staged, "
+                << d.prefetch_dropped << " dropped, " << d.prefetch_used
+                << " consumed, " << d.prefetch_jobs << " jobs in "
+                << d.prefetch_seconds << " s\n";
+    }
     if (generated.empty())
       std::cerr << "[MLX] warning: no tokens generated (first token was EOS)\n";
   }

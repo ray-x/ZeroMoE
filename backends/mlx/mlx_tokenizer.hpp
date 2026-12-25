@@ -12,9 +12,12 @@ namespace zeromoe::mlx {
 // Inkling 2 pattern already used by the GGUF tokenizer
 // (models/base/inkling2_tokenizer.hpp), so text and special-token handling
 // stay aligned between the GGUF and MLX paths.
+enum class MlxPretokenizer { Inkling2, MiniCPM5 };
+
 class MlxTokenizer {
 public:
-  bool load(const std::string &model_dir, std::string &error);
+  bool load(const std::string &model_dir, std::string &error,
+            MlxPretokenizer pretokenizer = MlxPretokenizer::Inkling2);
   bool loaded() const { return loaded_; }
 
   std::vector<int> encode(const std::string &text) const;
@@ -45,6 +48,7 @@ private:
   std::string decode_token_string(const std::string &token) const;
 
   bool loaded_ = false;
+  MlxPretokenizer pretokenizer_ = MlxPretokenizer::Inkling2;
   int eos_id_ = 200006;
   int image_token_id_ = 200054;
 

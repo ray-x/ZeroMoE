@@ -10,7 +10,9 @@ the layer output; full-model teacher-forced parity has not been accepted yet.
 
 - Platform: Apple Silicon, macOS.
 - Format: MLX safetensors directories with `config.json` and `tokenizer.json`.
-- First family: `inkling2_loop` (Inkling 2 Mini / Inkling 2 Small).
+- Families: `inkling2_loop` (Inkling 2 Mini / Inkling 2 Small) and `minicpm5_moe` (MiniCPM5-15B-A2.5B, see
+  [MiniCPM5](#minicpm5)). `create_mlx_model()` selects one from `model_type`; both implement `MlxModel`
+  (`backends/mlx/mlx_model.hpp`). Sections before "MiniCPM5" describe Inkling 2.
 - Entry point: `zeromoe_mlx` (`ZEROMOE_MLX_ONLY=ON` builds it without the GGML
   CPU engine).
 
@@ -335,3 +337,40 @@ cmake --build build-mlx -j
 
 The full build also adds `zeromoe_mlx` on Apple Silicon when `ZEROMOE_MLX=ON`
 and MLX is found.
+
+## MiniCPM5
+
+Checkpoint: [`anerjy/MiniCPM5-15B-A2.5B-oQ3h-mlx`](https://huggingface.co/anerjy/MiniCPM5-15B-A2.5B-oQ3h-mlx),
+revision `b661c974`, 7.14 GB. Code: `backends/mlx/mlx_minicpm5.cpp`.
+
+```
+python3 tools/mlx_minicpm5_router_bias.py ~/models/MiniCPM5-15B-A2.5B-oQ3h-mlx   # once
+./build-mlx/zeromoe_mlx --model ~/models/MiniCPM5-15B-A2.5B-oQ3h-mlx --chat --prompt "Hello" --ctx-size 4096 --predict 512
+```
+
+`--no-think` drops the thinking block and `--system TEXT` adds a system message.
+
+- **Router biases.** The checkpoint stores `e_score_correction_bias` as bfloat16. The values sit near 170-260 and differ
+  by about 0.02 within a layer, so the 160 values of a layer collapse to one or two (checked on layers 1, 5, 14 and 27,
+  maximum error 0.36-0.65) and the router picks wrong experts. The tool above fetches the float32 values from OpenBMB's
+  MLX checkpoint (about 0.1 MB) into `zeromoe_router_bias.safetensors`; the engine refuses to run without them.
+- **Experts.** oQh format version 1: 3- and 4-bit codes with one scale per output row, in a basis rotated by signs and a
+  256-wide Walsh-Hadamard transform. The engine rotates the activation, runs `gather_qmm` with shared unit scales, and
+  multiplies by the row scale. Other oQh versions, group-scaled experts and plain affine experts are rejected.
+- **Memory.** Every tensor stays resident and each forward is one MLX graph; there is no paging. Weights 6.64 GiB, KV
+  0.11 GiB at context 4096, workspace estimate 0.50 GiB, against a 10.89 GiB budget on a 16 GiB M3.
+- **Parity check.** Run the engine with `--prompt-ids`, `--force-ids` and `--trace-dir`, then
+  `tools/mlx_minicpm5_reference.py`, which runs mlx-vlm's own model with the experts expanded to float32 matrices.
+
+### Status (2026-12-25): checked on MLX's Linux CPU build only
+
+The Metal build, its numerics, memory use and speed on a Mac are **not tested yet**, and neither is a prompt longer than 17
+tokens. Reference: mlx-vlm 0.8.6 with MLX 0.33.0, with the same corrected router biases.
+
+- 6 prompt tokens in two batches plus 5 forced tokens: the top token agrees in 7 of 7 frames, logit cosine at least
+  0.9981 against mlx-vlm in bfloat16. Layer 0 is bitwise equal.
+- Expert sets differ in some rows, by about as much as bfloat16 itself causes. On the two prefill batches, against mlx-vlm
+  in float32: 37 of 162 rows for this engine (logit cosine at least 0.9996) and 42 of 162 for mlx-vlm's own bfloat16 run
+  (at least 0.9983).
+- Tokenizer: 8,617 of 8,617 ids equal to Hugging Face `tokenizers` on a mixed-script text. The single-turn chat prompt
+  text equals the checkpoint's template with thinking on and off, with and without a system message.
