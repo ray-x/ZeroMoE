@@ -931,7 +931,7 @@ bool nemochonk_graph_run(StreamingEngine &engine, float *hidden, int tokens, int
     }
     g.expert_copy.reset();
     const auto start = std::chrono::steady_clock::now();
-    if (tokens == 1) model->profile.begin(g.sched);
+    if (tokens == 1 && g.early_ready.empty()) model->profile.begin(g.sched);  // the lane allows no node callback
     const auto status = ggml_backend_sched_graph_compute(g.sched, g.graph);
     ggml_backend_sched_synchronize(g.sched);
     if (tokens == 1) model->profile.end(g.sched, "[NEMOCHONK-OP-PROFILE]");

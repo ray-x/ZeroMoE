@@ -1,6 +1,7 @@
 #pragma once
 // Per-operation time of a decode graph, printed once after `kSteps` steps at log level DEBUG. Every node is synchronized,
 // so the totals are larger than in a normal run: use them to rank operations, never as a performance result.
+// The early CPU lane allows no node callback: profile with graph_early_ready = false.
 #include "ggml-backend.h"
 #include "logger.hpp"
 
