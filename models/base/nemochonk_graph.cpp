@@ -662,7 +662,10 @@ struct Builder {
       const size_t row = ggml_row_size(result->type, d);
       next = ggml_view_4d(ctx, result, d, d, h, 1, row, row * d, row * d * h, row * h * steps);
       ggml_tensor *to = t + per_pass == S ? model->live.delta[l] : model->after[size_t(t)].delta[l];
-      expand(ggml_cpy(ctx, next, ggml_view_2d(ctx, to, d * d * h, 1, ggml_nbytes(to), 0)));
+      ggml_tensor *stored = ggml_cpy(ctx, next, ggml_view_2d(ctx, to, d * d * h, 1, ggml_nbytes(to), 0));
+      expand(stored);
+      // CUDA fuses this copy into the kernel, which then leaves the state part of `result` unwritten: go on from the copy.
+      if (t + per_pass < S) next = ggml_reshape_4d(ctx, stored, d, d, h, 1);
       ggml_tensor *part_out = ggml_view_3d(ctx, result, v, h, per_pass, row, r * row * h, (r - 1) * row * h);
       part_out = ggml_cont_2d(ctx, part_out, v * h, per_pass);
       out = out ? ggml_concat(ctx, out, part_out, 1) : part_out;
