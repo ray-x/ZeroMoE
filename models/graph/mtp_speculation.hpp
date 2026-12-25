@@ -177,6 +177,7 @@ struct SpecConfig {
   // (SpecDraft::skip_to) or, without skip_to, catches up every paused position. Null: always draft max_draft.
   zeromoe::spec::WindowPolicy *policy = nullptr;
   int resume_window = 16;
+  bool batch_prompt = false;  // the draft reads the prompt SpecDraft::max_rows() tokens at a time
 };
 
 struct SpecPrompt {
@@ -473,7 +474,19 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
     const int start = n - cfg.draft_prompt_window;
     if (draft.skip_to(start, skip_error)) first_prompt_row = start;
   }
-  for (int p = first_prompt_row; p < n; ++p) {
+  int prompt_row = first_prompt_row;
+  if (cfg.batch_prompt && draft.max_rows() > 1) {
+    const int rows = draft.max_rows();
+    std::vector<float> rows_h(size_t(rows) * W), rows_l(size_t(rows) * V);
+    prompt_row = std::max(prompt_row, 1);  // row 0 has no previous hidden state: the loop below handles a short prompt
+    if (first_prompt_row == 0 && !draft_step(prompt.tokens[0], 0, zeros, scratch_h, scratch_l)) return false;
+    for (; prompt_row + rows <= n; prompt_row += rows)
+      if (!draft.step_rows(std::span<const int>(prompt.tokens).subspan(size_t(prompt_row), size_t(rows)), prompt_row,
+                           std::span<const float>(prompt.wide).subspan(size_t(prompt_row - 1) * W, size_t(rows) * W),
+                           rows_h, rows_l, error))
+        return false;
+  }
+  for (int p = prompt_row; p < n; ++p) {
     const std::span<const float> hidden =
         p == 0 ? std::span<const float>(zeros)
                : std::span<const float>(prompt.wide.data() + size_t(p - 1) * W, W);

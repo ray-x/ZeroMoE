@@ -133,6 +133,15 @@ class TimedDraft final : public SpecDraft {
     ++steps;
     return ok;
   }
+  bool step_rows(std::span<const int> tokens, int position, std::span<const float> hidden, std::span<float> next_hidden,
+                 std::span<float> logits, std::string &error) override {
+    const auto started = Clock::now();
+    const bool ok = draft_.step_rows(tokens, position, hidden, next_hidden, logits, error);
+    ms += ms_since(started);
+    ++steps;
+    return ok;
+  }
+  int max_rows() const override { return draft_.max_rows(); }
   bool rewind(int position, std::string &error) override { return draft_.rewind(position, error); }
   int next_position() const override { return draft_.next_position(); }
   bool skip_to(int position, std::string &error) override { return draft_.skip_to(position, error); }
@@ -185,11 +194,13 @@ bool nemochonk_graph_mtp_run(StreamingEngine &engine, const std::vector<int> &pr
     options.block = window;
     options.sizes = {window};
     options.measure_rounds = 2;
+    options.gain_keep = 0.98;  // a round with one draft wins or loses outright, so judge many of them
     policy = std::make_unique<zeromoe::spec::WindowPolicy>(options);
     policy_window = window;
   }
   policy->expect_change();
   config.policy = policy.get();
+  config.batch_prompt = true;
   bool ok = spec_load_follow(engine.spec_follow_tokens, max_new_tokens, config.follow, error);
   SpecStats stats;
   const auto started = Clock::now();

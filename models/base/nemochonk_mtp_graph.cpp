@@ -20,6 +20,8 @@
 #include <map>
 
 namespace nemochonk_mtp {
+// Tokens one draft pass appends: after an accepted token, that token and the next proposal go together.
+constexpr int kRows = 2;
 namespace {
 using namespace zeromoe::graph;
 constexpr const char *kTag = "[NEMOCHONK-MTP]";
@@ -93,8 +95,8 @@ std::shared_ptr<MtpGraphState> build(StreamingEngine &engine, const Options &opt
   g->engine = &engine;
   g->device = opts.device;
   g->D = c.hidden;
-  g->S = 1;
-  g->kv_capacity = kv_rows(opts.capacity);
+  g->S = kRows;
+  g->kv_capacity = kv_rows(opts.capacity + kRows - 1);  // room for the unused rows of the last pass
   g->decode_mode = true;
   g->mem_tag = "NEMOCHONK-MTP-MEM";
   g->allocate_to_measure = true;
@@ -152,10 +154,10 @@ std::shared_ptr<MtpGraphState> build(StreamingEngine &engine, const Options &opt
   for (const auto &[t, data] : uploads) ggml_backend_tensor_set(t, data, 0, ggml_nbytes(t));
 
   ggml_context *ctx = g->ctx;
-  g->embedding = g->host_input(ctx, GGML_TYPE_F32, {D, 1}, 0, "nemochonk_mtp_embedding");
-  g->hidden = g->host_input(ctx, GGML_TYPE_F32, {D, 1}, 0, "nemochonk_mtp_hidden");
-  g->decode_indices = g->host_input(ctx, GGML_TYPE_I32, {1}, 0, "nemochonk_mtp_kv_row");
-  g->attn_mask = g->host_input(ctx, GGML_TYPE_F16, {cap, 1}, 0, "nemochonk_mtp_mask");
+  g->embedding = g->host_input(ctx, GGML_TYPE_F32, {D, kRows}, 0, "nemochonk_mtp_embedding");
+  g->hidden = g->host_input(ctx, GGML_TYPE_F32, {D, kRows}, 0, "nemochonk_mtp_hidden");
+  g->decode_indices = g->host_input(ctx, GGML_TYPE_I32, {kRows}, 0, "nemochonk_mtp_kv_row");
+  g->attn_mask = g->host_input(ctx, GGML_TYPE_F16, {cap, kRows}, 0, "nemochonk_mtp_mask");
   if (!g->embedding || !g->hidden || !g->decode_indices || !g->attn_mask) return fail("no host memory for the graph inputs");
   const auto mul = [&](const char *w, ggml_tensor *x) { return ggml_mul_mat(ctx, weights.at(w), x); };
   const auto norm = [&](ggml_tensor *x, const char *w) { return ggml_mul(ctx, ggml_rms_norm(ctx, x, c.eps), weights.at(w)); };
@@ -164,17 +166,17 @@ std::shared_ptr<MtpGraphState> build(StreamingEngine &engine, const Options &opt
   ggml_tensor *h = norm(g->hidden, "nextn.hnorm.weight");
   ggml_tensor *x = mul("nextn.eh_proj.weight", ggml_concat(ctx, e, h, 0));
   ggml_tensor *cur = norm(x, "attn_norm.weight");
-  ggml_tensor *q = ggml_reshape_3d(ctx, mul("attn_q.weight", cur), hd, heads, 1);
+  ggml_tensor *q = ggml_reshape_3d(ctx, mul("attn_q.weight", cur), hd, heads, kRows);
   ggml_tensor *k = ggml_set_rows(ctx, cache_k, mul("attn_k.weight", cur), g->decode_indices);
   ggml_tensor *v = ggml_set_rows(ctx, cache_v, mul("attn_v.weight", cur), g->decode_indices);
   const auto cells = [&](ggml_tensor *t) { return ggml_permute(ctx, ggml_reshape_3d(ctx, t, hd, 1, cap), 0, 2, 1, 3); };
   cur = ggml_flash_attn_ext(ctx, ggml_permute(ctx, q, 0, 2, 1, 3), cells(k), cells(v), g->attn_mask,
                             1.0f / std::sqrt(float(hd)), 0.0f, 0.0f);
   ggml_prec_set_acc(cur, GGML_PREC_F32);
-  ggml_tensor *residual = ggml_add(ctx, x, mul("attn_output.weight", ggml_reshape_2d(ctx, cur, hd * heads, 1)));
+  ggml_tensor *residual = ggml_add(ctx, x, mul("attn_output.weight", ggml_reshape_2d(ctx, cur, hd * heads, kRows)));
 
   cur = norm(residual, "ffn_norm.weight");
-  const moe_routed::RouterSpec router = moe_routed::router_spec(c, 1);
+  const moe_routed::RouterSpec router = moe_routed::router_spec(c, kRows);
   ggml_tensor *logits = mul("ffn_gate_inp.weight", cur);
   ggml_tensor *latent = mul("ffn_latent_down.weight", cur);
   ggml_tensor *probs = ggml_sigmoid(ctx, logits);
@@ -185,8 +187,8 @@ std::shared_ptr<MtpGraphState> build(StreamingEngine &engine, const Options &opt
   experts.down = weights.at("ffn_down_exps.weight");
   experts.relu2_clamp = d.s.relu_clamp;
   experts.cpu_graph = opts.cpu_experts;
-  const auto ffn = moe_routed::expert_ffn(ctx, experts, ggml_reshape_3d(ctx, latent, d.s.latent, 1, 1), ids);
-  ggml_tensor *routed = moe_routed::sum_topk(ctx, ggml_mul(ctx, ffn.down, route), d.s.latent, 1, c.topk);
+  const auto ffn = moe_routed::expert_ffn(ctx, experts, ggml_reshape_3d(ctx, latent, d.s.latent, 1, kRows), ids);
+  ggml_tensor *routed = moe_routed::sum_topk(ctx, ggml_mul(ctx, ffn.down, route), d.s.latent, kRows, c.topk);
   routed = mul("ffn_latent_up.weight", norm(routed, "ffn_routed_norm.weight"));
   ggml_tensor *shared = mul("ffn_down_shexp.weight", moe_routed::relu_clamp_sqr(ctx, mul("ffn_up_shexp.weight", cur), d.s.relu_clamp));
   cur = ggml_add(ctx, residual, ggml_add(ctx, shared, routed));
@@ -214,12 +216,16 @@ std::shared_ptr<MtpGraphState> build(StreamingEngine &engine, const Options &opt
   g->bindings_valid = [] { return true; };  // every weight belongs to this graph or to the model that owns it
   const int reach = d.s.indexer_top_k;
   g->prepare_position = [raw, reach](int position, int n_tokens) -> std::string {
-    if (n_tokens != 1) return "the NemoChonk draft graph appends one position per replay";
-    *static_cast<int32_t *>(raw->decode_indices->data) = position;
+    if (n_tokens < 1 || n_tokens > kRows) return "the NemoChonk draft graph cannot append this many positions at once";
     auto *mask = static_cast<ggml_fp16_t *>(raw->attn_mask->data);
-    std::fill(mask, mask + raw->kv_capacity, ggml_fp32_to_fp16(-INFINITY));
-    const int first = std::max(raw->window_start, position - reach + 1);
-    std::fill(mask + first, mask + position + 1, ggml_fp32_to_fp16(0.0f));
+    std::fill(mask, mask + size_t(raw->kv_capacity) * kRows, ggml_fp32_to_fp16(-INFINITY));
+    // A row beyond `n_tokens` holds a copy of the last token; the next pass overwrites its K/V before anything reads it.
+    for (int r = 0; r < kRows; ++r) {
+      static_cast<int32_t *>(raw->decode_indices->data)[r] = position + r;
+      const int first = std::max(raw->window_start, position + r - reach + 1);
+      std::fill(mask + first, mask + position + r + 1, ggml_fp32_to_fp16(0.0f));
+      mask += raw->kv_capacity;
+    }
     return {};
   };
   LOG_INFO("%s draft layer on GPU %d: %.2f GiB weights, experts %s, output head %s (%s), %d positions; build_ms=%.0f\n", kTag,
@@ -243,11 +249,11 @@ std::unique_ptr<MtpGraphRuntime> create(StreamingEngine &engine, const Options &
     return nullptr;
   }
   // Admission bound for the shared runtime: weights, K/V, and a cushion for alignment and the graph's workspace.
-  size_t budget = (128ull << 20) + size_t(kv_rows(options.capacity)) * d.c.head_dim * 2 * sizeof(ggml_fp16_t);
+  size_t budget = (128ull << 20) + size_t(kv_rows(options.capacity + kRows - 1)) * d.c.head_dim * 2 * sizeof(ggml_fp16_t);
   for (const auto &want : tensors(d))
     if (!options.cpu_experts || !is_routed(want.name)) budget += engine.mtp_model_file.tensors.at(d.prefix + want.name).size_bytes;
   if (!options.trunk_head) budget += engine.model_file.tensors.at("output.weight").size_bytes;
-  const MtpGraphShape shape{size_t(d.c.hidden), size_t(d.c.hidden), size_t(d.c.vocab), options.capacity};
+  const MtpGraphShape shape{size_t(d.c.hidden), size_t(d.c.hidden), size_t(d.c.vocab), options.capacity, kRows};
   int current = 0;
   cudaGetDevice(&current);
   auto draft = MtpGraphRuntime::create(

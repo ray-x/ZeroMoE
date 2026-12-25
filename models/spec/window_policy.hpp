@@ -39,6 +39,7 @@ class WindowPolicy {
     // Cheap switching: one slow round says nothing about the draft (the first one after a prompt often is), and a probe
     // whose drafts were all right resumes drafting if it paid off, whatever the confidence predicted. Measured with the MLX backend only.
     bool patient = false;
+    double gain_keep = 0.7;      // weight of the past in the running gain that decides whether to keep drafting
     int measure_rounds = 1;      // full-width rounds before their cost is believed (2: the first also builds the graph)
   };
 
@@ -47,7 +48,7 @@ class WindowPolicy {
 
   explicit WindowPolicy(const Options &o)
       : block_(o.block), plain_(o.plain), switch_ms_(o.switch_ms), probe_max_(o.probe_max),
-        patient_(o.patient), measure_rounds_(o.measure_rounds) {
+        patient_(o.patient), measure_rounds_(o.measure_rounds), gain_keep_(o.gain_keep) {
     if (o.sizes.empty()) {
       for (int r : {2, 3, 4, 6})
         if (r < block_) sizes_.push_back(r);
@@ -203,7 +204,7 @@ class WindowPolicy {
     const double measured = drafted && cost_[1] > 0 && ms > 0
                                 ? double(hits + 1) * cost_[1] / ms
                                 : last_gain_;
-    if (!warm_up) gain_ = 0.7 * gain_ + 0.3 * measured;
+    if (!warm_up) gain_ = gain_keep_ * gain_ + (1.0 - gain_keep_) * measured;
     if (gain_ < kStop) {
       skipping_ = true;
       since_probe_ = 0;
@@ -338,6 +339,7 @@ class WindowPolicy {
   int probe_max_;
   bool patient_;
   int measure_rounds_;
+  double gain_keep_;
   std::vector<int> sizes_;
   std::vector<double> cost_;  // ms per verify-and-update round by rows, -1 until measured
   std::vector<int> seen_;     // rounds observed per row count, capped at 2

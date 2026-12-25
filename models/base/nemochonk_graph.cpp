@@ -1014,6 +1014,7 @@ bool nemochonk_graph_prepare(StreamingEngine &engine, int tokens, int position) 
         graph->placement_generation != model->phase_cache.generation()) {
       graph.reset();
       if (decode_step(tokens)) prefill.reset();  // its workspace is GiBs of VRAM and decode does not use it
+      else window.reset();                       // next to both step graphs there is no VRAM left for a prompt batch
       graph = create_graph(engine, tokens, active_kv);
     }
     return true;
