@@ -239,6 +239,10 @@ struct MlxMiniCpm5::Impl {
   std::unique_ptr<spec::WindowPolicy> window;
   bool draft_next = true; // the policy's decision for the coming step
   DraftStats spec_stats;
+  // Taps the draft has not read yet. Single tokens wait here until the draft
+  // runs again, so plain steps pay nothing for it.
+  std::vector<mx::array> waiting;
+  int waiting_at = 0;
   std::vector<std::vector<uint64_t>> usage; // [layer][expert] routed tokens
   double read_seconds = 0;
   int position = 0;
@@ -678,6 +682,7 @@ struct MlxMiniCpm5::Impl {
   void reset() {
     pending.reset();
     position = 0;
+    waiting.clear();
     if (draft)
       draft->reset();
     const mx::Shape shape =
@@ -979,16 +984,67 @@ struct MlxMiniCpm5::Impl {
     pending = std::move(next);
   }
 
-  // Hands the first `count` tokens of a chunk to the draft; lazy.
+  // Queues the first `count` tokens of a chunk for the draft; lazy.
   void feed_draft(const Chunk &k, int count) {
     if (!draft)
       return;
+    if (waiting.empty())
+      waiting_at = k.position;
     const mx::array taps = mx::concatenate(k.taps, -1);
-    draft->inject(count == k.count
-                      ? taps
-                      : mx::slice(taps, shape_of({0, 0, 0}),
-                                  shape_of({1, count, taps.shape(2)})),
-                  k.position);
+    waiting.push_back(count == k.count
+                          ? taps
+                          : mx::slice(taps, shape_of({0, 0, 0}),
+                                      shape_of({1, count, taps.shape(2)})));
+  }
+
+  void flush_draft() {
+    if (waiting.empty())
+      return;
+    draft->inject(waiting.size() == 1 ? waiting.front()
+                                      : mx::concatenate(waiting, 1),
+                  waiting_at);
+    waiting.clear();
+  }
+
+  // Gives the policy the real cost of every pass size. The first use of a size
+  // compiles Metal pipelines, which would otherwise count against the draft and
+  // could switch it off for good. Paged passes depend on disk reads instead, so
+  // there the policy learns while running.
+  void calibrate() {
+    if (paged)
+      return;
+    std::vector<int> sizes = window->sizes();
+    sizes.insert(sizes.begin(), 1);
+    std::vector<float> none;
+    for (int round = 0; round < 3; ++round) {
+      for (const int rows : sizes) {
+        std::vector<int> tokens;
+        for (int i = 0; i < rows; ++i)
+          tokens.push_back((1000 + 7919 * (i + rows * round)) % c.vocab);
+        const auto begin = std::chrono::steady_clock::now();
+        Chunk k = embed_tokens(
+            mx::array(tokens.begin(), shape_of({1, rows}), mx::int32), 16);
+        for (int i = 0; i < c.layers; ++i)
+          layer_step(i, k);
+        std::vector<mx::array> work = results(k);
+        work.push_back(mx::argmax(
+            mx::reshape(output(k, true), shape_of({rows, c.vocab})), 1));
+        mx::eval(work);
+        const double ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - begin)
+                              .count();
+        if (round > 0)
+          window->observe(rows, 0, ms, 0.0, false, none);
+      }
+      const auto p = draft->propose(1000, 16, embed, head);
+      mx::eval(p.tokens, p.confidence);
+    }
+    if (options.verbose) {
+      std::fprintf(stderr, "[MLX] draft: block of %d; target pass", draft->block());
+      for (const int rows : sizes)
+        std::fprintf(stderr, " %d:%.0f", rows, window->cost(rows));
+      std::fprintf(stderr, " (tokens:ms)\n");
+    }
   }
 
   // One step with a draft: propose a block, let the target process the last
@@ -1006,6 +1062,7 @@ struct MlxMiniCpm5::Impl {
     std::vector<float> confidence;
     int rows = 1;
     if (drafted) {
+      flush_draft();
       const auto p = draft->propose(token, position, embed, head);
       std::vector<mx::array> work = draft->state();
       work.push_back(p.tokens);
@@ -1046,8 +1103,7 @@ struct MlxMiniCpm5::Impl {
     if (!drafted && greedy) {
       // Drafting does not pay here: overlap plain steps as run() does.
       feed_draft(k, 1);
-      for (const mx::array &a : draft->state())
-        work.push_back(a);
+      work.push_back(waiting.back());
       mx::async_eval(work);
       draft_next = window->should_draft();
       if (!draft_next)
@@ -1127,6 +1183,8 @@ struct MlxMiniCpm5::Impl {
       }
       for (const Chunk &k : chunks)
         feed_draft(k, k.count);
+      if (draft && n > 1)
+        flush_draft();
       result = output(chunks.back());
       if (!options.trace_dir.empty())
         chunks.back().trace.insert_or_assign("logits", result);
@@ -1181,6 +1239,10 @@ bool MlxMiniCpm5::load(const std::string &model_dir,
       impl_->draft = std::move(draft);
     }
     impl_->reset();
+    if (impl_->draft) {
+      impl_->calibrate();
+      impl_->reset();
+    }
     return true;
   } catch (const std::exception &e) {
     error = e.what();
