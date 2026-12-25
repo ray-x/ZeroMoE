@@ -426,8 +426,12 @@ commits changed only paged prompts, buffer sizes and the plan.
 | 6 GiB | general | 15.2 | 14.7 | 1.0 |
 | 5 GiB | math | 10.2 | - | |
 
-- Use the draft for math and code. On other text it costs 3-15%, because the policy still probes and single steps with a
-  draft are slower.
+- The draft is off unless `--draft` is given. Use it for math and code. On text it cannot predict it costs about 14% over 120
+  tokens (first trial drafts) and about 5% over 450 tokens (Chinese; 38.2 against 40.2 tok/s, one run each). The policy
+  now waits up to 96 tokens between trials instead of 24; with 24 the 450-token run gave 34.3 tok/s. A new prompt is
+  tried again within a few tokens.
+- **Fully loaded with a draft needs 7.7 GiB** (7.66 at context 2048, 7.72 at 4096): use `--memory-gib 8`. The table's 7.6 GiB
+  draft runs predate the draft's workspace being counted; that setting now reads some experts from disk.
 - A 1,436-token prompt takes 4.0 s resident and 7.0 s at 6 GiB from a cold cache (10.2 s before `f9621eb0`).
 - Peak memory footprint at 6 GiB: 5.79 GiB (short prompt), 5.96 (1,436 tokens), 5.97 (1,436 tokens and draft). At 7 GiB:
   6.78 with a draft. Resident without a draft: 6.97-7.45.

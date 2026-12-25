@@ -35,12 +35,14 @@ class WindowPolicy {
     std::vector<int> sizes;      // verify sizes > 1, ascending; empty = {2, 3, 4, 6} below block, then block
     bool plain = true;           // a one-row plain step is available
     double switch_ms = 0.0;      // > 0: moving between the plain graph and a verify graph rebuilds (initial estimate)
+    int probe_max = 24;          // cheap switching: the most plain rounds between two probes
   };
 
   // Inkling's DSpark: every size resident, cheap switching.
   explicit WindowPolicy(int block) : WindowPolicy(Options{block, {}, true, 0.0}) {}
 
-  explicit WindowPolicy(const Options &o) : block_(o.block), plain_(o.plain), switch_ms_(o.switch_ms) {
+  explicit WindowPolicy(const Options &o)
+      : block_(o.block), plain_(o.plain), switch_ms_(o.switch_ms), probe_max_(o.probe_max) {
     if (o.sizes.empty()) {
       for (int r : {2, 3, 4, 6})
         if (r < block_) sizes_.push_back(r);
@@ -179,7 +181,7 @@ class WindowPolicy {
         gain_ = last_gain_;
         probe_every_ = kProbeEvery;
       } else {
-        probe_every_ = std::min(probe_every_ * 2, kProbeMax);
+        probe_every_ = std::min(probe_every_ * 2, probe_max_);
       }
       return;
     }
@@ -195,6 +197,9 @@ class WindowPolicy {
       since_probe_ = 0;
     }
   }
+
+  // New text may suit the draft better than the last: probe soon, whatever earlier probes found.
+  void expect_change() { probe_every_ = kProbeEvery; }
 
   bool skipping() const { return skipping_; }
   double gain() const { return gain_; }
@@ -217,7 +222,7 @@ class WindowPolicy {
 
  private:
   static constexpr int kBuckets = 8;
-  static constexpr int kProbeEvery = 6, kProbeMax = 24;
+  static constexpr int kProbeEvery = 6;
   static constexpr int kNarrowRows = 4, kNarrowStreak = 16, kRecheck = 24, kPlainRefresh = 24, kProbeRows = 3;
   static constexpr double kStop = 0.95, kResume = 1.05;  // hysteresis on the drafted-to-plain rate ratio
   // Expensive switching: drafted rounds before the one-off plain measurement, its length, a probe's length, the
@@ -317,6 +322,7 @@ class WindowPolicy {
   int block_;
   bool plain_;
   double switch_ms_;
+  int probe_max_;
   std::vector<int> sizes_;
   std::vector<double> cost_;  // ms per verify-and-update round by rows, -1 until measured
   std::vector<int> seen_;     // rounds observed per row count, capped at 2

@@ -34,6 +34,10 @@ namespace {
 
 constexpr int kBos = 0;
 constexpr size_t kWorkspaceBytes = 512ull << 20;
+// A probe costs more than a plain step here, so text the draft cannot predict
+// would keep paying for it at the policy's default of 24.
+constexpr int kProbeMax = 96;
+constexpr int kMaxWaiting = 256; // tokens queued for the draft
 constexpr size_t kDraftWorkspaceBytes = 224ull << 20; // context and buffers
 // Route sets larger than this are sorted by expert before the gathered
 // products, as mlx-vlm's SwitchGLU does.
@@ -711,6 +715,9 @@ struct MlxMiniCpm5::Impl {
     pending.reset();
     position = 0;
     waiting.clear();
+    previous_step.reset();
+    if (window)
+      window->expect_change();
     if (draft)
       draft->reset();
     const mx::Shape shape =
@@ -983,10 +990,10 @@ struct MlxMiniCpm5::Impl {
     }
   }
 
-  // Bookkeeping for an evaluated chunk whose tokens are final.
-  void finish(const Chunk &k) {
+  // Bookkeeping for an evaluated chunk, of which the first `count` tokens stay.
+  void finish(const Chunk &k, int count) {
     for (size_t r = 0; r < k.routes.size(); ++r)
-      for (size_t j = 0; j < k.routes[r].size(); ++j)
+      for (size_t j = 0; j < size_t(count) * size_t(c.topk); ++j)
         ++usage[size_t(c.first_dense) + r][k.routes[r].data<uint32_t>()[j]];
     if (!options.trace_dir.empty())
       mx::save_safetensors(options.trace_dir + "/pos-" +
@@ -1047,7 +1054,8 @@ struct MlxMiniCpm5::Impl {
   // could switch it off for good. Paged passes depend on disk reads instead, so
   // there the policy learns while running.
   void calibrate() {
-    if (paged)
+    constexpr int kAt = 16; // position of the trial passes
+    if (paged || kAt + draft->block() + 1 > options.context_size)
       return;
     std::vector<int> sizes = window->sizes();
     sizes.insert(sizes.begin(), 1);
@@ -1059,7 +1067,7 @@ struct MlxMiniCpm5::Impl {
           tokens.push_back((1000 + 7919 * (i + rows * round)) % c.vocab);
         const auto begin = std::chrono::steady_clock::now();
         Chunk k = embed_tokens(
-            mx::array(tokens.begin(), shape_of({1, rows}), mx::int32), 16);
+            mx::array(tokens.begin(), shape_of({1, rows}), mx::int32), kAt);
         for (int i = 0; i < c.layers; ++i)
           layer_step(i, k);
         std::vector<mx::array> work = results(k);
@@ -1072,7 +1080,7 @@ struct MlxMiniCpm5::Impl {
         if (round > 0)
           window->observe(rows, 0, ms, 0.0, false, none);
       }
-      const auto p = draft->propose(1000, 16, embed, head);
+      const auto p = draft->propose(1000, kAt, embed, head);
       mx::eval(p.tokens, p.confidence);
     }
     if (options.verbose) {
@@ -1139,7 +1147,13 @@ struct MlxMiniCpm5::Impl {
     if (!drafted && greedy) {
       // Drafting does not pay here: overlap plain steps as run() does.
       feed_draft(k, 1);
-      work.push_back(waiting.back());
+      if (waiting.size() < size_t(kMaxWaiting)) {
+        work.push_back(waiting.back());
+      } else {
+        flush_draft();
+        for (const mx::array &a : draft->state())
+          work.push_back(a);
+      }
       mx::async_eval(work);
       draft_next = window->should_draft();
       if (!draft_next)
@@ -1155,7 +1169,7 @@ struct MlxMiniCpm5::Impl {
         break;
       ++hits;
     }
-    finish(k);
+    finish(k, hits + 1);
     position += hits + 1 - rows;
     if (drafted || !greedy)
       feed_draft(k, hits + 1);
@@ -1188,7 +1202,7 @@ struct MlxMiniCpm5::Impl {
       result = run_guessed(chunks.back());
       feed_draft(chunks.back(), 1);
       position += 1;
-      finish(chunks.back());
+      finish(chunks.back(), 1);
       logits.assign(result.data<float>(), result.data<float>() + c.vocab);
       return;
     }
@@ -1245,7 +1259,7 @@ struct MlxMiniCpm5::Impl {
       look_ahead(result);
     result.eval();
     for (const Chunk &k : chunks)
-      finish(k);
+      finish(k, k.count);
     logits.assign(result.data<float>(), result.data<float>() + c.vocab);
   }
 };
@@ -1274,7 +1288,10 @@ bool MlxMiniCpm5::load(const std::string &model_dir,
       auto draft = std::make_unique<MlxDSpark>();
       draft->load(options.draft_path, options.context_size, impl_->c.hidden,
                   impl_->c.vocab, impl_->c.layers);
-      impl_->window = std::make_unique<spec::WindowPolicy>(draft->block() + 1);
+      spec::WindowPolicy::Options policy;
+      policy.block = draft->block() + 1;
+      policy.probe_max = kProbeMax;
+      impl_->window = std::make_unique<spec::WindowPolicy>(policy);
       impl_->draft = std::move(draft);
     }
     impl_->reset();
