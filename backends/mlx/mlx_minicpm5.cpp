@@ -1238,6 +1238,7 @@ bool MlxMiniCpm5::load(const std::string &model_dir,
       spec::WindowPolicy::Options policy;
       policy.block = draft->block() + 1;
       policy.probe_max = kProbeMax;
+      policy.patient = true;
       impl_->window = std::make_unique<spec::WindowPolicy>(policy);
       impl_->draft = std::move(draft);
     }

@@ -1259,6 +1259,7 @@ bool MlxQwen4::load(const std::string &path, const MlxSessionOptions &options,
       m.predictor.emplace();
       spec::WindowPolicy::Options policy;
       policy.block = kDrafts + 1;
+      policy.patient = true;
       m.predictor->window = std::make_unique<spec::WindowPolicy>(policy);
     }
     m.ops = {m.c.streams, m.c.hidden, m.c.key_heads, m.c.state, m.c.topk, m.c.eps};
