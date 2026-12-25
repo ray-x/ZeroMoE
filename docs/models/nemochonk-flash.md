@@ -7,6 +7,12 @@ GGUF architecture `nemochonk`, family `NemoChonk`. File under test:
 tensors, text only (no MTP or vision tensors). Test host: host B (RTX 3090 24 GiB + RTX 2080 Ti 11 GiB, Xeon W-2255
 10C/20T, 125 GiB RAM, no swap).
 
+SHA-256 of the shards:
+
+- 1: `2367ca05c749c17d72673e72abb5c37df8ae685a569f7c28a8c2e60f87e0544c`
+- 2: `476bb5cbc9beeb87e6ee4d53e8baf6581e34b4a9ecc8edf412c6c50a4b2a4d10`
+- 3: `71a9c63f6d85d43093cd5d13d8f1c1758968eb75c02492ef8816d02f036786db`
+
 ## Topology
 
 - 52 layers, width 5632, three residual streams (hyper-connections with static read/write/mix weights), vocabulary 262144.
@@ -60,9 +66,10 @@ layers with this model, so only runtime mechanisms transfer.
 | Expert storage | graph-owned hot sets + DDR store | same runtime | Transfer |
 | Expert source | model file, no separate store | same | Transfer |
 | Early CPU lane | on | on | Transfer; numerics above |
-| Prefill batch, op-offload threshold | 512, 256 tokens | 512, 256 tokens | Unverified (PCIe 3.0 on host B; IQ2 experts) |
-| GPU assist slots | off | off | Unverified |
-| CPU threads | 6 (host A) | 9 (host B: 10 cores, one left free) | Model/host-specific, unverified |
+| Prefill batch, op-offload threshold | 512, 256 tokens | 2048, 256 tokens | Batch model-specific, measured below; threshold transferred, unverified |
+| Phase cache | optional | 12,288 MiB | Model-specific, measured below |
+| GPU assist slots | off | 2 (3090) + 1 (2080 Ti), fixed cost split "280,500,1000" us | Model/host-specific, measured below |
+| CPU threads | 6 (host A) | 9 (host B: 10 cores, one left free) | Host-specific; 7 threads are slower, 10 are 5% faster but leave no core free |
 | Usage survey | MiMo prompts | own survey required | Model-specific |
 | KV window | 128-token sliding window | full, rebuilt every 256 cells | Model-specific |
 
@@ -92,8 +99,47 @@ Long prompt (2,663 tokens + 10 forced, indexer active), same placement:
 In frame 1 the two leading tokens are 0.43 logits apart in the reference. The first difference is one pick in layer 7; it grows
 through the later layers. The CPU-indexer run shows that the rest of the graph is exact on this path.
 
+### Shipping placement (hot experts on both GPUs, early lane and GPU assist on)
+
+263-token prompt + 118 forced tokens, 119 logits frames:
+
+| Comparison | Relative RMS, median / max | Frames with another top token |
+|---|---|---|
+| ZeroMoE without phase cache, against llama.cpp | 0.032 / 0.452 | 1, 107 |
+| ZeroMoE with phase cache, against llama.cpp | 0.033 / 0.503 | 107 |
+| llama.cpp with the experts of layers 3-5 on the GPU, against itself | max 0.384 | 1 of 119 |
+| ZeroMoE with the shipped config, two launches | 0.013 / 0.447 (first 48 frames bitwise equal) | 107 |
+
+The two launches differed because the DDR pool follows the free RAM at startup: 8,714 against 8,711 pinned experts. An
+unpinned expert is never sent to a GPU assist, so three experts were computed on another device. The pinned budget is now
+rounded down to whole GiB (`memory/expert_store.hpp`); the repeat with that change is still open.
+
 Reproduce: `tools/inkling2_reference_trace.cpp` (llama.cpp side), `ZEROMOE_FULL_GRAPH_PROBE_DIR` (ZeroMoE side),
 `tools/compare_minicpm5_trace.py --layers 52 --graph-only attn_out ffn_out pre_moe`.
+
+## Performance (2026-12-25, host B, governor `performance`)
+
+Matched against llama.cpp: RTX 3090 only, 1 + 255 tokens, context 256, 10 threads, same GGUF.
+
+| Engine | Decode tok/s |
+|---|---|
+| llama.cpp, `-ngl 99 -ncmoe 46` (its best placement that fits), 3 repetitions | 9.87 |
+| ZeroMoE | **15.60** |
+
+`tools/check_full_graph_moe_perf.py` passes with ratio 1.58 (0.90 required).
+
+RTX 3090 + RTX 2080 Ti, 9 threads, 263-token prompt, 118 forced tokens:
+
+| Setup | Prefill tok/s | Decode tok/s |
+|---|---|---|
+| Fastest decode: no prefill op-offload, no phase cache | 35 | 17.28 |
+| Shipped config (`configs/nemochonk-flash.toml`), context 8192, 2 launches | 43.1, 44.0 | 16.40, 16.39 |
+
+Prefill of 2,663 tokens with op-offload: 72 / 111 / 145 tok/s with chunks of 512 / 1024 / 2048 tokens. The phase cache puts
+1,368 more experts (7.85 GiB) on the 3090 after prefill, which takes 0.72 s.
+
+Decode steps measured with the same prompt: usage ranking from a 10-prompt survey 11.5 -> 12.8; assist 2 + 1 slots 15.8
+(2+0: 15.45, 3+1: 14.45, 4+2: 12.45, 6+3: 11.4); fixed cost split 16.1; threaded expert activation in the CPU lane 17.28.
 
 ## MTP
 
@@ -109,6 +155,5 @@ for example through a directory of symlinks.
 ## Open gates
 
 - Owner decision: accept the GPU indexer and early lane although they are not bitwise equal to llama.cpp.
-- Parity in the shipping placement (hot experts in VRAM, early lane on).
-- Matched performance against llama.cpp (at least 90%).
-- GGUF hash and run artifacts.
+- Repeated request bitwise equal in the shipping placement, and `scripts/check_kernel_numerics.sh`.
+- MTP.
