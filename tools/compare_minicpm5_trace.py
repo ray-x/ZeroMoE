@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare teacher-forced MiniCPM5 boundary taps and logits: ZeroMoE against llama.cpp.
+"""Compare teacher-forced boundary taps (MiniCPM5, NemoChonk): ZeroMoE against llama.cpp.
 
 REFERENCE  output directory of tools/inkling2_reference_trace.cpp (frame 0 = prompt, frame n = nth forced token)
 GRAPH      ZEROMOE_FULL_GRAPH_PROBE_DIR of the ZeroMoE run (pos-<position>/L<layer>.<stage>)
@@ -15,7 +15,7 @@ STAGES = (
     ("attn_norm", "attn_norm"), ("attn_out", "attn_out"), ("ffn_inp", "ffn_inp"), ("ffn_norm", "pre_moe"),
     ("ffn_moe_logits", "router_logits"), ("ffn_moe_probs", "router_probs"), ("ffn_moe_topk", "router_ids"),
     ("ffn_moe_weights_scaled", "router_weights"), ("ffn_moe_out", "moe_out"), ("ffn_out", "ffn_out"),
-    ("l_out", "layer_out"),
+    ("indexer_top_k", "indexer_top_k"), ("l_out", "layer_out"),
 )
 
 
@@ -56,7 +56,7 @@ def main():
     parser.add_argument("--max-relative-rms", type=float, default=1e-3)
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()
-    worst, first, ids_total, ids_bad, exact, compared = {}, None, 0, 0, 0, 0
+    worst, first, ids_total, ids_bad, picks_total, picks_bad, exact, compared = {}, None, 0, 0, 0, 0, 0, 0
     for frame in range(args.frames):
         position = 0 if frame == 0 else args.prompt_tokens + frame - 1
         for layer in range(args.layers):
@@ -70,8 +70,18 @@ def main():
                 if (kind, [n for n in shape if n > 1]) != (kind2, [n for n in shape2 if n > 1]):
                     raise ValueError(f"frame {frame} layer {layer} {name}: {kind}{shape} vs {kind2}{shape2}")
                 if kind == "i32":
-                    bias = load(args.reference / f"frame-{frame}-ffn_moe_probs_biased-{layer}-0", " ")
-                    k, experts = shape[0], bias[1][0]
+                    k = shape[0]
+                    if name != "router_ids":  # attention index picks: the same set per token and head
+                        bad = sum(sorted(a[i:i + k]) != sorted(b[i:i + k]) for i in range(0, len(a), k))
+                        picks_total, picks_bad = picks_total + len(a) // k, picks_bad + bad
+                        if bad:
+                            print(f"INDEX frame={frame} layer={layer} rows_differ={bad}/{len(a) // k}")
+                            first = first or (frame, layer, name)
+                        continue
+                    # The bias is added to the probabilities or, with router_bias_space = logit, to the logits.
+                    biased = [args.reference / f"frame-{frame}-ffn_moe_{space}_biased-{layer}-0" for space in ("probs", "logits")]
+                    bias = load(next(p for p in biased if Path(f"{p}.meta").exists()), " ")
+                    experts = bias[1][0]
                     for row in range(len(a) // k):
                         ids_total += 1
                         x, y = a[row * k:(row + 1) * k], b[row * k:(row + 1) * k]
@@ -94,7 +104,8 @@ def main():
                     first = (frame, layer, name)
     for name, (rel, peak, cosine, frame, layer) in worst.items():
         print(f"worst {name:14s} rel_rms={rel:.3g} max_abs={peak:.3g} cos={cosine:.9f} (frame {frame}, layer {layer})")
-    print(f"tensors bitwise equal: {exact}/{compared}; route rows with a different expert set: {ids_bad}/{ids_total}")
+    print(f"tensors bitwise equal: {exact}/{compared}; route rows with a different expert set: {ids_bad}/{ids_total}"
+          + (f"; index rows that differ: {picks_bad}/{picks_total}" if picks_total else ""))
     if first:
         print(f"FAIL: first boundary beyond the limit: frame={first[0]} layer={first[1]} stage={first[2]}")
         return 1

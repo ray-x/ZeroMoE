@@ -50,7 +50,7 @@ bool wanted(const std::string &name) {
     if (name == tag) return true;
   for (const char *tag : {"embd", "norm_w", "Qcur", "Kcur", "Vcur", "Rcur", "kq_b",
                           "attn_out", "ffn_inp", "ffn_moe_logits",
-                          "ffn_moe_probs", "ffn_moe_probs_biased", "ffn_moe_topk",
+                          "ffn_moe_probs", "ffn_moe_probs_biased", "ffn_moe_logits_biased", "ffn_moe_topk",
                           "ffn_moe_weights_scaled", "ffn_out", "attn_norm", "ffn_norm",
                           "ffn_moe_out", "l_out", "indexer_top_k",
                           "result_norm", "result_output"}) {
