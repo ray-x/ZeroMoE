@@ -69,7 +69,7 @@ class OffloadExpertRuntime {
     n_layers_ = c.n_layers - first_;
     n_experts_ = c.n_experts;
     tag_ = profile.log_tag;
-    if (!usage_file.empty())
+    if (!usage_file.empty() || profile.seed_unranked)
       seed_store(*store_, usage_file, first_, n_layers_, n_experts_, exclusions,
                  tag_);
     LOG_INFO("%s layers %d..%d, capacity %zu experts (%.1f GiB), pinned %.2f\n",

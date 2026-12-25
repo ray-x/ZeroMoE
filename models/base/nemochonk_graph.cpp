@@ -256,6 +256,7 @@ void create_offload(StreamingEngine &engine, ModelState &m) {
   prof.pinned_fraction = double(tun.offload_pinned_pct.value) / 100.0;
   prof.byte_capacity = true;
   prof.async_loads = true;
+  prof.seed_unranked = true;
   const int assist_slots = int(tun.gpu_assist_slots.value);
   if (assist_slots > 0 || tun.offload_pin.value) {  // page-locked slots: GPU assist and op-offloaded prefill copies
     prof.pin_for_dma = true;
@@ -354,7 +355,10 @@ void create_model(StreamingEngine &engine) {
   const auto &tun = settings().tun;
   const auto ranked = zeromoe::offload::rank_hottest_first(tun.offload_usage_file.value, c.first_dense,
                                                            c.n_layers - c.first_dense, c.n_experts);
-  report_finding(usage_file_finding(tun.offload_usage_file.value));
+  if (tun.offload_usage_file.value.empty())
+    LOG_WARN("%s graph_offload_usage_file is not set: experts are placed in file order, not hottest first\n", kTag);
+  else
+    report_finding(usage_file_finding(tun.offload_usage_file.value));
   size_t layer_bytes = 0, assist_bytes = 0;
   for (int l = 0; l < c.n_layers; ++l)
     if (s.moe(l)) layer_bytes = std::max(layer_bytes, expert_bytes(engine, l) * size_t(c.n_experts));
@@ -632,9 +636,9 @@ struct Builder {
     plan.spec.d_model = s.latent;
     plan.placement = classify_expert_placement(plan.hot.present, plan.cold.present, ExpertPlacementClass::StorageBacked,
                                                ExpertPlacementClass::AllVram);
-    plan.caps.early_ready = one && ggml_backend_sched_early_cpu_supported && ggml_backend_sched_early_cpu_supported() == 1;
+    plan.caps.early_ready = one && settings().tun.early_ready.value != 0 && ggml_backend_sched_early_cpu_supported && ggml_backend_sched_early_cpu_supported() == 1;
     plan.caps.gpu_assist = model->assist.slots > 0;
-    plan.lane_wanted = plan.cold.present && one;
+    plan.lane_wanted = plan.cold.present && one && settings().tun.early_ready.value != 0;
     plan.tag = kTag;
     MoEBlockGraph &bg = plan.graph;
     bg.engine = g.engine; bg.ctx = ctx; bg.graph = g.graph; bg.sched = g.sched; bg.cuda = g.cuda; bg.cpu = g.cpu;

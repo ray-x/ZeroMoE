@@ -69,6 +69,8 @@ struct OffloadProfile {
   bool gateless_experts = false;
   // Set when expert layers are not one contiguous tail; unset = every layer from first_layer has experts.
   std::function<bool(int)> layer_has_experts;
+  // Without a usage file, fill DDR in file order at startup instead of starting empty.
+  bool seed_unranked = false;
 };
 
 // Pool size from the memory this process may use: MemAvailable (or the cgroup

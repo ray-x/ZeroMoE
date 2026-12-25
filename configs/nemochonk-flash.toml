@@ -7,6 +7,7 @@ temperature = 0.0
 enable_thinking = true
 reasoning_effort = "high"
 host_ram_gb = 16.0
+host_ram_reserve = "20GiB"     # DDR left free; the expert pool gets the rest (host B, 125 GiB: all experts fit in DDR + VRAM)
 ram_preload_all_experts = false
 direct_io = false
 drop_pages = false
