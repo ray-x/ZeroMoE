@@ -3035,6 +3035,10 @@ public:
             return gE->second.size_bytes / n_exp + uE->second.size_bytes / n_exp
                  + dE->second.size_bytes / n_exp;
         }
+        // Experts without a gate matrix (NemoChonk).
+        if (n_exp > 0 && gE == model_file.tensors.end() &&
+            uE != model_file.tensors.end() && dE != model_file.tensors.end())
+            return uE->second.size_bytes / n_exp + dE->second.size_bytes / n_exp;
 
         if (n_exp > 0) {
             size_t max_total = 0;

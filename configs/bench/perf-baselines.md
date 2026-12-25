@@ -40,6 +40,40 @@ record is not reproduced on the current code with these prompts (it used one pro
 prompt). The AJ run used the offload pool too (pool 88 holds all of AJ's experts), not the whole-layer placement of the old record. The files are also different models (teacher-forced top-1
 agreement 77%, mean KL 0.35). The GSQ-RCO file reads 34.5% more expert bytes per token; its CPU kernel is a different, less optimised one.
 
+## NemoChonk-Flash-422B-A24B Preview, host B (RTX 3090 + RTX 2080 Ti) (2026-12-25) -- first baseline
+
+**Model file:** `NemoChonk-Flash-422B-A24B-Preview-GSQ-RCO-IQ2_XXS-0000{1,2,3}-of-00003.gguf`, 124.71 GB (116.1 GiB), experts mostly
+IQ2_XXS (104.9 GiB); shard hashes in `docs/models/nemochonk-flash.md`. **Host:** Xeon W-2255 (10 cores), 125 GiB RAM, PCIe 3.0, governor
+`performance`. **ggml:** `a48159cd9` + patches up to 0050. All experts are in DDR or VRAM, no disk reads during decode.
+
+| Workload | Code | Prefill tok/s | Decode tok/s |
+|---|---|---:|---:|
+| 3090 only, 1 + 255 tokens, context 256, 10 threads | `ea737389` | - | **15.60** (llama.cpp `-ncmoe 46`: 9.87) |
+| Both GPUs, `configs/nemochonk-flash.toml`, 263 + 118 forced tokens, context 8192, 9 threads, 2 launches | `99cca131` | 43.1, 44.0 | **16.40, 16.39** |
+| Same without prefill op-offload and phase cache | `ea737389` | 35 | 17.28 |
+| Same config, 3090 alone | `c22866e0` | 43.3 | **16.30** |
+| Same config, both GPUs, 2,663-token prompt + 64 free-running tokens | `c22866e0` | **145.5** | 18.62 |
+
+## Shared-code regression check for the NemoChonk branch (2026-12-25/26)
+
+Clean master `8e7d15e2` against `feat/nemochonk`, same ggml, one run per build, `--verbosity 3`, `[REQUEST-DECODE-WALL]` unless noted.
+Generated text or tokens are identical in every pair.
+
+| Model | GPUs | Master | Branch |
+|---|---|---:|---:|
+| Qwen 3.8 Flash UD-Q2_0, hybrid K 11,923, 28 + 200 tokens | 3090 | 58.5 | 57.5 |
+| GLM-5.3 Flash AJ-IQ2_XXS, whole-layer | 3090 | 9.02 | 8.97 |
+| GLM-5.3 Flash AJ-IQ2_XXS, offload pool, no MTP | 3090 + 5060 Ti | 16.63 | 16.67 |
+| Ling 3.1 Flash AD-IQ1_S, 32-token check (`[REQUEST-DECODE-OUTPUT]`) | 3090 + 5060 Ti | 6.52 | 6.68 |
+| DeepSeek V4.1 Flash UD-IQ1_M, prefill config | 3090 + 5060 Ti | 13.60 | 13.64 |
+| GLM-5.3 UD-IQ2_M, SSD offload | 3090 + 5060 Ti | 1.59 | 1.60 |
+| MiMo V2.6 Flash 3-bit, 90 GiB DDR (`[REQUEST-DECODE-OUTPUT]`) | host B | 15.23 | 15.02 |
+
+- **Ling is below its 10.07 tok/s baseline of 2026-10-23 on master too** (676 expert loads from the model file in 32 tokens; cause not
+  investigated).
+- **Never measure speed with `--verbosity 5`.** DEBUG attaches a per-node timer to the graph: Qwen drops from 58 to 19 tok/s, GLM-5.3 Flash
+  by about 5%, and Ling aborted until the timer was disabled for graphs with the early CPU lane.
+
 ## GLM-5.3-Flash (AJ IQ2_XXS), graph-native MTP, 3090 + 5060 Ti (2026-11-01)
 **Model files:** target `GLM-5.3-Flash-AJ-IQ2_XXS-0000{1,2}-of-00002.gguf` (87.35 GB, 2.230 bpw), draft `GLM-5.3-Flash-MTP-Q4_K.gguf` (4.27 GiB, one NextN layer, 288 routed experts). **Code:** branch `codex/glm-draft-support` merged with master `4aab666`; ggml `8baabd53b` + patches 0001-0017 + host-node 0001-0003; see `git log -- configs/bench/perf-baselines.md` for the commit that records this row.
 

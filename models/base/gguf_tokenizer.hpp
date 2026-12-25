@@ -26,7 +26,7 @@
 // multi-byte UTF-8 runs are grouped as one opaque "word" rather than split by
 // Unicode category. Correct for plain ASCII/Latin input; produces valid
 // (in-vocab) tokens for anything else via BPE merging, just not necessarily
-// split identically to the reference tokenizer. Inkling and MiniCPM5 use PCRE2.
+// split identically to the reference tokenizer. Inkling, MiniCPM5 and NemoChonk use PCRE2.
 class GGUFTokenizer {
 public:
   std::vector<std::string> id_to_token;
@@ -229,7 +229,7 @@ public:
                       << "\" merges=" << merge_rank.size() << "\n";
 
 #if !defined(ZEROMOE_USE_PCRE2)
-    if (pre_type == "inkling2" || pre_type == "minicpm5") {
+    if (pre_type == "inkling2" || pre_type == "minicpm5" || pre_type == "tekken-num3") {
       LOG_ERROR("[Tokenizer] this model requires PCRE2 Unicode support; install libpcre2-8 development files and rebuild.\n");
       return false;
     }
@@ -253,6 +253,9 @@ public:
       LOG_STREAM_INFO() << "[Tokenizer] Chat template detected: <|im_start|>="
                         << im_start_id << " <|im_end|>=" << im_end_id
                         << " -- will wrap prompts ChatML-style.\n";
+    } else if (has_nemochonk_template()) {
+      LOG_STREAM_INFO() << "[Tokenizer] Chat template detected: [INST]=" << token_to_id.at("[INST]")
+                        << " -- will wrap prompts NemoChonk-style.\n";
     } else {
       LOG_STREAM_WARN() << "[Tokenizer] No <|user|>/<|assistant|> or "
                            "<｜User｜>/<｜Assistant｜> chat tokens "
@@ -391,21 +394,48 @@ public:
     return ids;
   }
 
+  bool has_nemochonk_template() const {
+    return pre_type == "tekken-num3" && token_to_id.count("[INST]") && token_to_id.count("[/INST]") &&
+           token_to_id.count("[MODEL_SETTINGS]") && token_to_id.count("[/MODEL_SETTINGS]");
+  }
+
+  // One user turn as in llama.cpp's models/templates/mistralai-NemoChonk.jinja: optional system prompt, the reasoning
+  // effort, then the user message. The model writes its reasoning as [THINK]...[/THINK]. The template knows the efforts
+  // low, high (its default) and max; other names map to the nearest one.
+  std::vector<int> nemochonk_chat_prompt(const std::string &system, const std::string &user, bool thinking,
+                                         const std::string &effort) {
+    std::vector<int> ids{bos_token_id};
+    auto block = [&](const char *open, const std::string &body, const char *close) {
+      ids.push_back(token_to_id.at(open));
+      const std::vector<int> encoded = encode(body);
+      ids.insert(ids.end(), encoded.begin(), encoded.end());
+      ids.push_back(token_to_id.at(close));
+    };
+    const bool low = !thinking || effort == "none" || effort == "minimal" || effort == "low";
+    const char *level = low ? "low" : effort == "max" || effort == "xhigh" ? "max" : "high";
+    if (!system.empty() && token_to_id.count("[SYSTEM_PROMPT]") && token_to_id.count("[/SYSTEM_PROMPT]"))
+      block("[SYSTEM_PROMPT]", system, "[/SYSTEM_PROMPT]");
+    block("[MODEL_SETTINGS]", std::string("{\"reasoning_effort\": \"") + level + "\"}", "[/MODEL_SETTINGS]");
+    block("[INST]", user, "[/INST]");
+    return ids;
+  }
+
   // Encodes raw text into token ids via byte-level BPE (see class comment
   // for the pretokenizer's known limitations).
   std::vector<int> encode(const std::string &text) {
 #if !defined(ZEROMOE_USE_PCRE2)
-    if (pre_type == "inkling2" || pre_type == "minicpm5")
+    if (pre_type == "inkling2" || pre_type == "minicpm5" || pre_type == "tekken-num3")
       throw std::runtime_error("this tokenizer requires PCRE2 Unicode support");
 #endif
     std::vector<int> out;
-    // Qwen3.5 and Qwen4 split like llama.cpp's QWEN35 pre type: the GLM4 shape with single digits. Qwen4 and MiniCPM5 keep a
+    // Qwen3.5 and Qwen4 split like llama.cpp's QWEN35 pre type: the GLM4 shape with single digits. Qwen4, MiniCPM5 and NemoChonk keep a
     // chunk that is itself a vocabulary entry whole (llama.cpp's ignore_merges).
     const bool qwen35_split = pre_type == "qwen35" || pre_type == "qwen4";
     for (const auto &chunk :
 #if defined(ZEROMOE_USE_PCRE2)
          (pre_type == "inkling2" ? inkling2_pretokenize(text) :
           pre_type == "minicpm5" ? minicpm5_pretokenize(text) :
+          pre_type == "tekken-num3" ? tekken_num3_pretokenize(text) :
 #endif
          ((pre_type == "glm4" || pre_type == "bailingmoe2" || qwen35_split)
               ? pretokenize_glm4(text, pre_type == "glm4" ? 3 : 1)
@@ -417,7 +447,7 @@ public:
       if (chunk.empty())
         continue;
       std::vector<std::string> symbols = to_unicode_symbols(chunk);
-      if (pre_type == "qwen4" || pre_type == "minicpm5") {
+      if (pre_type == "qwen4" || pre_type == "minicpm5" || pre_type == "tekken-num3") {
         std::string whole;
         for (const auto &sym : symbols)
           whole += sym;

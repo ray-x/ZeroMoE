@@ -7,6 +7,7 @@
 #include "logger.hpp"
 #include "inkling2_spec.hpp"
 #include "minicpm5_spec.hpp"
+#include "nemochonk_spec.hpp"
 #include "mimo2_spec.hpp"
 #include <algorithm>
 #include <cstring>
@@ -623,6 +624,16 @@ bool GGUFGraphInitializer::build_model_graph(StreamingEngine &engine,
     }
   }
 
+  if (fam == ModelFamily::NemoChonk) {
+    std::string reason;
+    NemoChonkSpec spec;
+    if (!configure_nemochonk(file, c, spec, reason)) {
+      LOG_ERROR("[NEMOCHONK] invalid model: %s\n", reason.c_str());
+      return false;
+    }
+    first_dense = c.first_dense;
+  }
+
   if (fam == ModelFamily::Inkling2Loop) {
     std::string reason;
     if (!configure_inkling2(file, c, reason)) {
@@ -680,6 +691,8 @@ bool GGUFGraphInitializer::build_model_graph(StreamingEngine &engine,
   // not yet re-verified on hardware after this fix.
   {
     c.hc_mult = file.get_config_int("hyper_connection.count", 1);
+    // NemoChonk's residual streams exist only inside its full graph; the engine passes plain [S, D] rows.
+    if (fam == ModelFamily::NemoChonk) c.hc_mult = 1;
     c.hc_sinkhorn_iters =
         file.get_config_int("hyper_connection.sinkhorn_iterations", 0);
     c.hc_eps = file.get_config_float("hyper_connection.epsilon", 1e-6f);
@@ -2001,6 +2014,7 @@ if (fam == ModelFamily::Qwen4Exp) {
 
   for (int l = 0; l < c.n_layers; ++l) {
     if (engine.cluster_layer_outside_range(l)) continue;
+    if (fam == ModelFamily::NemoChonk) continue;  // the graph uploads its weights from the mapped GGUF itself
     std::string p = "blk." + std::to_string(l) + ".";
 
     // Norms (always present -- EXCEPT qwen4exp, whose low-rank
@@ -2533,9 +2547,10 @@ if (fam == ModelFamily::Qwen4Exp) {
   }
   // qwen4exp has NO output_norm -- the final low-rank HC mixer
   // (output_hc_norm/down/up) replaces it (qwen4exp.cpp's graph tail).
-  if (fam != ModelFamily::Qwen4Exp)
+  if (fam != ModelFamily::Qwen4Exp && fam != ModelFamily::NemoChonk)
     dense_preload_manifest.push_back("output_norm.weight");
-  dense_preload_manifest.push_back("output.weight");
+  if (fam != ModelFamily::NemoChonk)
+    dense_preload_manifest.push_back("output.weight");
   // Hyper-Connections (DeepSeek-V4): the top-level "collapse hc_mult
   // streams back to one" weights, used once at model output (hc_collapse_
   // output, hyper_connections.cpp) -- distinct from the per-layer

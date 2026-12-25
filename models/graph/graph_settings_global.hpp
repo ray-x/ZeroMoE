@@ -48,7 +48,7 @@ inline const ResolvedSettings &settings_for(Family fam) {
         b.config, b.cli);
     if (!err.empty()) throw std::invalid_argument("invalid graph settings:\n" + err);
     done[i] = true;
-    static const char *const names[] = {"other", "mimo2", "ling", "glm", "qwen"};
+    static const char *const names[] = {"other", "mimo2", "ling", "glm", "qwen", "nemochonk"};
     LOG_INFO("[SETTINGS] family=%s defaults_hash=%016llx\n%s", names[i],
              static_cast<unsigned long long>(defaults_hash()),
              format_settings(cache[i]).c_str());

@@ -197,7 +197,7 @@ class PhaseExpertCache {
 
   ggml_tensor *build_extra(const StreamingEngine &e, const MoEBlockSpec &spec,
                            const MoEBlockGraph &bg, const MoEBlockLayer &bl,
-                           ggml_tensor *input, ggml_tensor *out) const {
+                           ggml_tensor *input, ggml_tensor *out, float relu2_clamp = 0.0f) const {
     const auto *p = layer(bl.layer);
     if (!p) return out;
     const auto map = [&](ggml_type type, void *data, ggml_backend_buffer_t buffer) {
@@ -208,6 +208,7 @@ class PhaseExpertCache {
     auto *mask = map(GGML_TYPE_F32, ggml_backend_buffer_get_base(p->mask_buffer), p->mask_buffer);
     auto in = moe_partial::make_branch_inputs(bg.ctx, ids, mask, bl.route_ids, bl.route_weights, spec.topk, 1);
     moe_routed::ExpertWeights w;
+    w.relu2_clamp = relu2_clamp;  // set for experts without a gate matrix
     w.gate = make_alias_weight(e, bg.ctx, bl.layer, "ffn_gate_exps.weight", p->hot, descriptor_, bg.device, false);
     w.up = make_alias_weight(e, bg.ctx, bl.layer, "ffn_up_exps.weight", p->hot, descriptor_, bg.device, false);
     w.down = make_alias_weight(e, bg.ctx, bl.layer, "ffn_down_exps.weight", p->hot, descriptor_, bg.device, false);

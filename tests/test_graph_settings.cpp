@@ -26,7 +26,7 @@ int main(int argc, char **argv) {
     const auto reference = settings_reference();
     each_field([&](const auto &field) {
       CHECK(reference.find("\ngraph_" + std::string(field.name) + " [") != std::string::npos);
-      for (Family family : {Family::Other, Family::MiMo2, Family::Ling, Family::Glm, Family::Qwen}) {
+      for (Family family : kFamilies) {
         if (!applies(field, family)) continue;
         auto defaults = resolve_settings(family, env_of({}));
         auto value = setting_value(field, field.ref(defaults).value);
@@ -370,7 +370,7 @@ int main(int argc, char **argv) {
   {
     each_field([&](const auto &field) {
       CHECK(field.claims != 0);
-      for (Family fam : {Family::Other, Family::MiMo2, Family::Ling, Family::Glm, Family::Qwen}) {
+      for (Family fam : kFamilies) {
         if (applies(field, fam)) CHECK(detail::reads(field, fam));  // capability implies visibility
       }
       for (const Alias &a : field.aliases) {
@@ -380,7 +380,7 @@ int main(int argc, char **argv) {
         CHECK(a.only == Family::Ling && applies(field, Family::Glm));
       }
     });
-    for (Family fam : {Family::MiMo2, Family::Ling, Family::Glm, Family::Qwen}) {
+    for (Family fam : {Family::MiMo2, Family::Ling, Family::Glm, Family::Qwen, Family::NemoChonk}) {
       auto defaults = resolve_settings(fam, env_of({}));
       each_field([&](const auto &field) {
         if (applies(field, fam)) CHECK(field.ref(defaults).src != Source::Env);

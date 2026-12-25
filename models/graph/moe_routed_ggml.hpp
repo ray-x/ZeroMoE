@@ -11,6 +11,7 @@
 
 #include "ggml.h"
 
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -145,14 +146,48 @@ inline ggml_tensor *route_weights(ggml_context *ctx, const RouterSpec &spec,
 }
 
 // One routed branch's expert tensors. Either gate_up (gate rows then up rows
-// per expert) or both gate and up must be set.
+// per expert) or both gate and up must be set. A model whose experts have no
+// gate matrix sets `relu2_clamp` > 0 and leaves gate null: its activation is
+// relu_clamp_sqr() of the up projection.
 struct ExpertWeights {
   ggml_tensor *gate_up = nullptr;
   ggml_tensor *gate = nullptr;
   ggml_tensor *up = nullptr;
   ggml_tensor *down = nullptr;
-  bool valid() const { return down && (gate_up || (gate && up)); }
+  float relu2_clamp = 0.0f;
+  bool cpu_graph = false;  // the graph runs on the CPU backend only: activations may use CPU-only operations
+  bool gateless() const { return relu2_clamp > 0.0f && !gate_up && !gate; }
+  bool valid() const { return down && (gate_up || (up && (gate || gateless()))); }
 };
+
+// relu(c * tanh(x / c))^2, in llama.cpp's operation order (src/models/nemochonk.cpp).
+inline ggml_tensor *relu_clamp_sqr(ggml_context *ctx, ggml_tensor *x, float c) {
+  ggml_tensor *t = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, x, 1.0f / c)), c);
+  return ggml_sqr(ctx, ggml_relu(ctx, t));
+}
+
+// The same function for a CPU graph, bitwise equal to the operations above. ggml runs tanh on one thread, which costs as
+// much as a third of the experts' matrix products; this runs on all threads and skips tanh where relu returns 0.
+inline void relu_clamp_sqr_kernel(ggml_tensor *dst, const ggml_tensor *src, int ith, int nth, void *userdata) {
+  const float c = std::bit_cast<float>(uint32_t(reinterpret_cast<uintptr_t>(userdata)));
+  const float inverse = 1.0f / c;
+  const int64_t n = src->ne[0], first = n * ith / nth, last = n * (ith + 1) / nth;
+  for (int64_t row = 0; row < ggml_nrows(src); ++row) {
+    const int64_t i1 = row % src->ne[1], i2 = row / src->ne[1] % src->ne[2], i3 = row / src->ne[1] / src->ne[2];
+    const auto *x = reinterpret_cast<const float *>(static_cast<const char *>(src->data) + i1 * src->nb[1] + i2 * src->nb[2] + i3 * src->nb[3]);
+    auto *y = reinterpret_cast<float *>(static_cast<char *>(dst->data) + i1 * dst->nb[1] + i2 * dst->nb[2] + i3 * dst->nb[3]);
+    for (int64_t i = first; i < last; ++i) {
+      const float v = x[i] * inverse;
+      const float r = v > 0.0f ? std::tanh(v) * c : 0.0f;
+      y[i] = r * r;
+    }
+  }
+}
+
+inline ggml_tensor *relu_clamp_sqr_cpu(ggml_context *ctx, ggml_tensor *x, float c) {
+  return ggml_map_custom1(ctx, x, relu_clamp_sqr_kernel, GGML_N_TASKS_MAX,
+                          reinterpret_cast<void *>(uintptr_t(std::bit_cast<uint32_t>(c))));
+}
 
 struct FfnNodes {
   ggml_tensor *gate_up = nullptr;  // only on the merged path
@@ -235,6 +270,12 @@ inline FfnNodes expert_ffn_with_projection_ids(
     float clamp = 0.0f, bool clamp_fused = false,
     bool fuse_gate_up_pair = false, bool clamp_single_op = false) {
   FfnNodes n;
+  if (w.gateless()) {
+    n.up = mul_mat_id_any(ctx, w.up, input3, up_ids ? up_ids : gate_ids);
+    n.act = w.cpu_graph ? relu_clamp_sqr_cpu(ctx, n.up, w.relu2_clamp) : relu_clamp_sqr(ctx, n.up, w.relu2_clamp);
+    n.down = mul_mat_id_any(ctx, w.down, n.act, down_ids ? down_ids : gate_ids);
+    return n;
+  }
   if (fuse_gate_up_pair && !w.gate_up) {
     n.gate_up = ggml_mul_mat_id_pair(ctx, w.gate, w.up, input3, gate_ids);
     const int64_t tokens = input3->ne[2];

@@ -52,7 +52,6 @@ assert n_model == 1, 'Expected one model_path entry'
 s=re.sub(r'^pin_file = .*$', 'pin_file = '+json.dumps(str(Path(sys.argv[3]).resolve())), s, flags=re.M)
 s=re.sub(r'^prefill_pin_file = .*$', 'prefill_pin_file = '+json.dumps(str(Path(sys.argv[4]).resolve()) if sys.argv[4] else ''), s, flags=re.M)
 s=re.sub(r'^freeze_usage_stats = .*$', 'freeze_usage_stats = '+('true' if sys.argv[5].lower() not in ('0','false','no') else 'false'), s, flags=re.M)
-s=re.sub(r'^omp_max_threads = .*$', 'omp_max_threads = '+str(cpu_threads), s, flags=re.M)
 cache_values=iter((gpu0_cache, gpu1_cache))
 s,n_cache=re.subn(r'^moe_cache_gb = .*$', lambda _: 'moe_cache_gb = '+str(next(cache_values)), s, flags=re.M)
 assert n_cache == 2, f'Expected two GPU moe_cache_gb entries, got {n_cache}'
@@ -133,10 +132,10 @@ graph_args=(
   --graph-offload-byte-cap true
   --graph-offload-pin-dma true
   --graph-offload-async true
-  --graph-dynamic-cache 0
+  --graph-dynamic-cache false
   --graph-gpu-assist-slots "${LING_GPU_ASSIST:-3}"
   --graph-gpu-assist2-slots "${LING_ASSIST2_SLOTS:-1}"
-  --graph-early-ready "${LING_EARLY_READY:-1}"
+  --graph-early-ready "$([[ "${LING_EARLY_READY:-1}" == 1 ]] && echo true || echo false)"
 )
 unset ZEROMOE_GLM5NEXT_GPU1_HOT_GIB ZEROMOE_FULL_GRAPH_RESIDENT_GB ZEROMOE_FULL_GRAPH_USE_RAM_CACHE
 prompt_sha256=$(sha256sum -- "$prompt_file" | awk '{print $1}')

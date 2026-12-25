@@ -19,6 +19,7 @@ decode throughput, peak memory, and the selected strategy**.
 | GLM 5.3 | `GLM_DSA` (`glm-dsa`) | UD-IQ2_M | 1.8 – 2.4 | [`glm53-dsa.toml`](../../configs/glm53-dsa.toml) | [`glm53.md`](glm53.md) |
 | MiMo V2.6 Flash RL | `mimo2` (`mimo2`) | GSQ-RCO 3-bit | Not frozen | [`mimo26-flash.toml`](../../configs/mimo26-flash.toml) (experimental) | [`mimo26-flash.md`](mimo26-flash.md) |
 | MiniCPM5 15B-A2.5B | `MiniCPM5` (`minicpm5_moe`) | IQ2_M | 202 – 203 (3090) | [`minicpm5-15b.toml`](../../configs/minicpm5-15b.toml) | [`minicpm5-15b.md`](minicpm5-15b.md) |
+| NemoChonk Flash 422B-A24B (Mistral 5 Flash Preview) | `NemoChonk` (`nemochonk`) | GSQ-RCO IQ2_XXS | 16.3 – 16.4 (3090, + 2080 Ti) | [`nemochonk-flash.toml`](../../configs/nemochonk-flash.toml) | [`nemochonk-flash.md`](nemochonk-flash.md) |
 
 New to the project? [`configs/starter.toml`](../../configs/starter.toml) sets only
 `model_path` and lets the engine size VRAM and host RAM automatically. Use the

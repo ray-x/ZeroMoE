@@ -569,6 +569,7 @@ FamilyOps resolve_family_ops(ModelFamily fam, const ArchitectureConfig &c) {
     ops.alloc_cache_fn = &graph_owned_cache;
     break;
   case ModelFamily::MiniCPM5:
+  case ModelFamily::NemoChonk:
   case ModelFamily::MiMo2:
     ops.attn_type = AttentionType::DenseQKV;
     ops.cache_shape = CacheShape::GraphOwnedKV;

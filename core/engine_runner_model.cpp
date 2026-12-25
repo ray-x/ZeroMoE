@@ -158,6 +158,7 @@ std::expected<void, std::string> EngineRunner::load_model() {
       active = Family::Qwen;
       break;
     case ModelFamily::MiMo2: families.push_back(Family::MiMo2); active = Family::MiMo2; break;
+    case ModelFamily::NemoChonk: families.push_back(Family::NemoChonk); active = Family::NemoChonk; break;
     case ModelFamily::BailingMoE3:
       families.push_back(Family::Ling);
       active = Family::Ling;

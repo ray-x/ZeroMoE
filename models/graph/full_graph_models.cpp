@@ -18,6 +18,7 @@
 #include "inkling2_spec.hpp"
 #include "minicpm5_graph.hpp"
 #include "minicpm5_spec.hpp"
+#include "nemochonk_graph.hpp"
 #include "graph_config.hpp"
 #include "graph_settings_global.hpp"
 #include "option_b_global_hot.hpp"
@@ -1648,6 +1649,47 @@ class MiniCpm5GraphModel final : public FullGraphModelBase<MiniCpm5GraphModel> {
   }
 };
 
+class NemoChonkGraphModel final : public FullGraphModelBase<NemoChonkGraphModel> {
+ public:
+  ModelFamily family() const override { return ModelFamily::NemoChonk; }
+  const char *name() const override { return "nemochonk"; }
+  bool enabled(const StreamingEngine &e, ModelGraphPhase) const override {
+    const auto it = e.model_file.kv_string.find("general.architecture");
+    return it != e.model_file.kv_string.end() && it->second == "nemochonk";
+  }
+  GraphMemoryPlan plan_decode_memory(const StreamingEngine &e) const override { return nemochonk_plan_decode_memory(e); }
+  GraphRuntimeTuning runtime_tuning(const StreamingEngine &) const override { return {}; }
+  // Hot experts are in graph-owned VRAM and the rest in the graph's offload tier: no engine expert cache.
+  GraphEngineCaps engine_caps(const StreamingEngine &) const override {
+    GraphEngineCaps caps; caps.owns_expert_storage = true; return caps;
+  }
+  bool graph_only() const override { return true; }
+  bool supports_cpu_lane() const override { return true; }
+  bool supports_prefill_continuation(const StreamingEngine &) const override { return true; }
+  bool requires_full_graph_prefill(const StreamingEngine &) const override { return true; }
+  int max_prefill_tokens(const StreamingEngine &e) const override { return nemochonk_prefill_batch(e); }
+  int min_prefill_batch() const override { return 1; }
+  int device_expert_layers() const override { return 0; }
+  bool device_expert_trailing() const override { return false; }
+  bool supports_device_argmax(const StreamingEngine &) const override { return true; }
+  void shutdown() const override { nemochonk_graph_shutdown(); }
+  bool prefill_prepare(StreamingEngine &e, const ModelGraphRequest &r) const {
+    return nemochonk_graph_prepare(e, r.n_tokens, r.pos_base);
+  }
+  bool decode_prepare(StreamingEngine &e, const ModelGraphRequest &r) const {
+    return r.n_tokens == 1 && nemochonk_graph_prepare(e, 1, r.pos_base);
+  }
+  bool prefill_run(StreamingEngine &e, const ModelGraphRequest &r) const { return execute(e, r); }
+  bool decode_run(StreamingEngine &e, const ModelGraphRequest &r) const { return execute(e, r); }
+
+ private:
+  static bool execute(StreamingEngine &e, const ModelGraphRequest &r) {
+    return nemochonk_graph_run(e, r.hidden_states, r.n_tokens, r.pos_base,
+                               r.logits ? r.logits : e.qwen4exp_full_graph_logits_target,
+                               r.vocab > 0 ? r.vocab : e.qwen4exp_full_graph_logits_target_size);
+  }
+};
+
 class Inkling2GraphModel final : public FullGraphModelBase<Inkling2GraphModel> {
  public:
   ModelFamily family() const override { return ModelFamily::Inkling2Loop; }
@@ -1821,11 +1863,14 @@ static const Qwen35MoEGraphModel qwen35moe;
   static const MiMo2GraphModel mimo;
   static const Inkling2GraphModel inkling;
   static const MiniCpm5GraphModel minicpm5;
+  static const NemoChonkGraphModel nemochonk;
   switch (family) {
   case ModelFamily::Inkling2Loop:
     return &inkling;
   case ModelFamily::MiniCPM5:
     return &minicpm5;
+  case ModelFamily::NemoChonk:
+    return &nemochonk;
 case ModelFamily::Qwen:
 return &qwen35moe;
   case ModelFamily::MiMo2:
