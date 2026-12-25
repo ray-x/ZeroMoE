@@ -3005,8 +3005,16 @@ in the survey, greedy; tok/s over all three prompts.
 
 Peak footprint at 11 GiB: 10.93-10.95 GiB. Spotlight indexing on the Mac can halve these rates; runs it or other programs
 disturbed (17.4 plain and 17.7 MTP at 11 GiB) are listed in `docs/design/mlx-mac-backend.md#qwen4`.
-**Engram on the internal SSD instead: no measurable gain** (same day, `0c8ac5ba`, 11 GiB plan, alternating runs). Plain: internal
-24.5, 24.8, 25.1; USB 18.9, 21.9, 23.9 in this session, but 24.7, 24.2, 25.3 before it. MTP: internal 28.4, 30.2, 29.0; USB
-28.8, 30.2, 30.1. The 16 rows of a token take 1.4 ms from the USB drive and 0.4 ms from the internal one (median, uncached), so
-at most about 1 of 40 ms per token can be saved.
+**Engram on the internal SSD instead: about +2% plain, nothing measurable with MTP** (same day, `0c8ac5ba`, 11 GiB plan,
+alternating runs on a quiet machine after a warm-up run):
+
+| Engram on | Plain tok/s | MTP tok/s |
+|---|---:|---:|
+| USB drive (T7) | 25.1, 24.8, 25.2 | 31.7, 30.5, 28.7 |
+| internal SSD | 25.7, 25.7, 25.4 | 26.0, 31.7, 30.6 |
+
+That is 0.8 ms per plain token, close to the difference in read time: the 16 rows of a token take 1.4 ms from the USB drive and
+0.4 ms from the internal one (median, uncached). An earlier session with other programs active could not resolve it.
+At the end of the same session, engram on USB, 10 GiB plan: MTP 25.6, 26.6, plain 20.3; then plain 16.2 and MTP 14.9 with
+unchanged misses after 7 minutes of nonstop runs. Heat (no fan) is the likely cause but was not checked.
 For comparison, UD-IQ1_S with both files on the same USB drive, same commit and prompts: 43.3 tok/s with MTP (one run).
