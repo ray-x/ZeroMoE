@@ -10,8 +10,9 @@ namespace zeromoe::mlx {
 
 // MiniCPM5 MoE (model_type "minicpm5_moe") from oMLX oQh checkpoints: affine
 // dense layers and Walsh-Hadamard-rotated routed experts with one scale per
-// output row (oQh format version 1). Every tensor stays resident and each
-// forward is one lazy MLX graph; there is no expert paging path.
+// output row (oQh format version 1). When everything fits, each forward is one
+// lazy MLX graph. Under a smaller memory plan the experts live in slot pools and
+// the graph is evaluated once per MoE layer to read the missing ones.
 class MlxMiniCpm5 : public MlxModel {
 public:
   MlxMiniCpm5();
@@ -26,6 +27,8 @@ public:
   std::vector<int> prompt_tokens(const std::string &text,
                                  const MlxPromptOptions &options) const override;
   bool is_eos(int id) const override;
+  Stats stats() const override;
+  bool dump_usage(const std::string &path, std::string &error) const override;
 
 private:
   struct Impl;

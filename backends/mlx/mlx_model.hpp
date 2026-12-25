@@ -43,6 +43,9 @@ struct MlxSessionOptions {
   // Fraction of the device's recommended working set the runtime may plan
   // for.  The rest is left to macOS and the page cache.
   float memory_fraction = 0.92f;
+  // Total memory plan in bytes; 0 uses memory_fraction. MiniCPM5 only: a model
+  // that does not fit keeps part of its experts and reads the rest on demand.
+  size_t memory_bytes = 0;
   bool verbose = true;
   // Directory for per-forward boundary tensors (parity checks); MiniCPM5 only.
   std::string trace_dir;
@@ -112,7 +115,7 @@ public:
   virtual bool is_eos(int id) const = 0;
   virtual Stats stats() const { return {}; }
   virtual bool dump_usage(const std::string &, std::string &error) const {
-    error = "this model keeps every expert resident and records no usage";
+    error = "this model records no expert usage";
     return false;
   }
 

@@ -53,6 +53,12 @@ public:
                       int64_t row_end) const;
   mx::array load(const std::string &name) const;
 
+  // Reads `bytes` at `offset` within one tensor into caller-owned memory. Safe
+  // to call from several threads. Goes through the file cache, so macOS keeps
+  // recently read experts in otherwise unused RAM.
+  void read_into(const SafetensorsTensorInfo &info, uint64_t offset,
+                 size_t bytes, void *dst) const;
+
   // Read rows into an aligned host buffer without creating an MLX array yet.
   RawTensor read_rows_raw(const SafetensorsTensorInfo &info, int64_t row_begin,
                           int64_t row_end) const;

@@ -62,6 +62,7 @@ struct Args {
   std::string prompt_ids;
   std::string force_ids;
   std::string trace_dir;
+  double memory_gib = 0.0;
   std::string accelerator = "auto";
 };
 
@@ -98,6 +99,7 @@ void usage(const char *argv0) {
       << "  --dump-usage PATH      Write the per-(layer,expert) route histogram\n"
       << "  --evict-freq-bonus N   LFRU hit bonus in access-clock ticks (default 64)\n"
       << "  --memory-fraction F    Fraction of the MLX recommended working set\n"
+      << "  --memory-gib F         Total memory plan; experts that do not fit are read on demand (MiniCPM5)\n"
       << "  --accelerator MODE     auto|gpu|ane (ANE is scaffolded, not enabled)\n"
       << "  --dump-logits PATH     Write the final prefill top-k logits\n"
       << "  --prompt-ids PATH      Token ids to run instead of a text prompt\n"
@@ -189,6 +191,8 @@ bool parse(int argc, char **argv, Args &out) {
       out.chat = true;
     else if (flag == "--verbose")
       out.verbose = true;
+    else if (flag == "--memory-gib")
+      out.memory_gib = std::atof(value(i).c_str());
     else if (flag == "--system")
       out.system = value(i);
     else if (flag == "--no-think")
@@ -208,6 +212,10 @@ bool parse(int argc, char **argv, Args &out) {
   }
   if (out.model.empty()) {
     std::cerr << "--model is required\n";
+    return false;
+  }
+  if (out.memory_gib < 0) {
+    std::cerr << "invalid --memory-gib\n";
     return false;
   }
   if (out.context <= 0 || out.predict < 0 || out.prefill_chunk <= 0) {
@@ -288,6 +296,7 @@ int main(int argc, char **argv) {
   options.memory_fraction = args.memory_fraction;
   options.verbose = true;
   options.trace_dir = args.trace_dir;
+  options.memory_bytes = static_cast<size_t>(args.memory_gib * 1073741824.0);
 
   std::string error;
   const auto model_ptr = zeromoe::mlx::create_mlx_model(args.model, error);

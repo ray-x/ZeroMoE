@@ -2,15 +2,22 @@
 
 #include "mlx_json.hpp"
 #include "mlx_ops.hpp"
+#include "mlx_slot_cache.hpp"
 #include "mlx_weights.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
+#include <map>
 #include <stdexcept>
+#include <tuple>
+#include <tuple>
 #include <unordered_map>
 
 // Reference for the operation order: mlx-vlm 0.8.6
@@ -25,6 +32,9 @@ constexpr size_t kWorkspaceBytes = 512ull << 20;
 // Route sets larger than this are sorted by expert before the gathered
 // products, as mlx-vlm's SwitchGLU does.
 constexpr int kSortRoutes = 64;
+// Concurrent expert reads; NVMe needs several outstanding requests to reach
+// its sequential rate with slices of about 0.4 MiB.
+constexpr int kReaders = 6;
 
 struct Config {
   int hidden = 0, layers = 0, heads = 0, kv_heads = 0, head_dim = 0;
@@ -118,20 +128,22 @@ struct Rotation {
 
 // Routed experts: weight = rscale * (code - center) in the rotated basis.
 struct ExpertLinear {
-  mx::array weight = empty_array();
+  mx::array weight = empty_array(); // [experts or slots, outputs, words]
+  const SafetensorsTensorInfo *source = nullptr;
   mx::array rscale = empty_array(); // [experts, outputs]
   mx::array ones = empty_array();
   mx::array center = empty_array();
   Rotation rotation;
   int bits = 0, group = 0;
 
-  // x: rotated [..., 1, 1 or k, inputs]; idx: [..., k] or [pairs].
-  mx::array apply(const mx::array &x, const mx::array &idx,
-                  bool sorted) const {
+  // x: rotated [..., 1, 1 or k, inputs]. rows index `weight`, ids are expert
+  // numbers; both [..., k] or [pairs], and equal when all experts are resident.
+  mx::array apply(const mx::array &x, const mx::array &rows,
+                  const mx::array &ids, bool sorted) const {
     const mx::array y =
-        mx::gather_qmm(x, weight, ones, center, std::nullopt, idx, true, group,
+        mx::gather_qmm(x, weight, ones, center, std::nullopt, rows, true, group,
                        bits, "affine", std::nullopt, sorted);
-    return mx::multiply(y, mx::expand_dims(mx::take(rscale, idx, 0), -2));
+    return mx::multiply(y, mx::expand_dims(mx::take(rscale, ids, 0), -2));
   }
 };
 
@@ -145,7 +157,18 @@ struct Mlp {
   }
 };
 
+// Slots shared by all layers whose three expert matrices have the same widths.
+// The arrays are written in place: a layer's reads finish before its graph is
+// built, and every earlier graph that used the pool has been evaluated.
+struct Pool {
+  std::vector<int> layers;
+  size_t slot_bytes = 0;
+  mx::array weight[3] = {empty_array(), empty_array(), empty_array()};
+  std::unique_ptr<SlotCache> cache;
+};
+
 struct Layer {
+  Pool *pool = nullptr;
   mx::array attn_norm = empty_array(), ffn_norm = empty_array();
   MlxQuantizedWeight q, k, v, o;
   Mlp mlp; // dense FFN, or the shared expert of a MoE layer
@@ -181,7 +204,12 @@ struct MlxMiniCpm5::Impl {
   std::unordered_map<int, mx::array> bases;
   std::unordered_map<std::string, std::pair<mx::array, mx::array>> units;
   size_t expected_tensors = 0;
+  std::map<std::vector<int>, Pool> pools; // by gate, up and down bits
+  bool paged = false;
+  std::vector<std::vector<uint64_t>> usage; // [layer][expert] routed tokens
+  double read_seconds = 0;
   int position = 0;
+  std::vector<mx::array> routes; // this forward's expert ids, one per MoE layer
 
   const std::string root = "language_model.";
 
@@ -252,7 +280,9 @@ struct MlxMiniCpm5::Impl {
         (block & (block - 1)) || in % block)
       throw std::runtime_error("unsupported oQh width or block: " + base);
     info(base + ".weight", {c.experts, out, w->shape[2]}, "U32");
-    e.weight = store.load(base + ".weight");
+    e.source = w;
+    if (!paged)
+      e.weight = store.load(base + ".weight");
     e.rscale = dense(base + ".rscale", {c.experts, out});
     e.rotation.block = block;
     e.rotation.signs =
@@ -262,11 +292,19 @@ struct MlxMiniCpm5::Impl {
     // width: the row scale multiplies the product instead of being expanded
     // into group scales, which would add about 0.4 GiB.
     e.group = in % 128 == 0 ? 128 : 64;
+    if (!paged)
+      unit_scales(e, c.experts);
+    return e;
+  }
+
+  void unit_scales(ExpertLinear &e, int count) {
+    const int out = e.rscale.shape(1), in = e.rotation.signs.shape(0);
     const std::string key = std::to_string(out) + "/" + std::to_string(in) +
-                            "/" + std::to_string(e.bits);
+                            "/" + std::to_string(e.bits) + "/" +
+                            std::to_string(count);
     auto it = units.find(key);
     if (it == units.end()) {
-      const mx::Shape shape = shape_of({c.experts, out, in / e.group});
+      const mx::Shape shape = shape_of({count, out, in / e.group});
       mx::array one = mx::ones(shape, mx::bfloat16);
       mx::array center = mx::full(
           shape, mx::array(-float((1 << e.bits) - 1) / 2.0f, mx::bfloat16));
@@ -275,7 +313,6 @@ struct MlxMiniCpm5::Impl {
     }
     e.ones = it->second.first;
     e.center = it->second.second;
-    return e;
   }
 
   // The checkpoint's bfloat16 router corrections are unusable: they sit near
@@ -316,11 +353,14 @@ struct MlxMiniCpm5::Impl {
     plan.recommended_working_set = grab("max_recommended_working_set_size");
     if (plan.recommended_working_set == 0)
       plan.recommended_working_set = plan.device_total / 10 * 8;
-    plan.budget = static_cast<size_t>(
-        double(plan.recommended_working_set) *
-        std::min(1.0, double(options.memory_fraction)));
+    plan.budget =
+        options.memory_bytes != 0
+            ? options.memory_bytes
+            : static_cast<size_t>(double(plan.recommended_working_set) *
+                                  std::min(1.0, double(options.memory_fraction)));
     for (const auto &kv : store.model().tensors)
-      (kv.first.find(".switch_mlp.") != std::string::npos
+      (kv.first.find(".switch_mlp.") != std::string::npos &&
+               kv.second.dtype == "U32"
            ? plan.expert_bytes_on_disk
            : plan.dense_bytes) += size_t(kv.second.length);
     plan.state_bytes = 2ull * size_t(c.layers) * size_t(c.kv_heads) *
@@ -328,20 +368,171 @@ struct MlxMiniCpm5::Impl {
     plan.workspace_bytes = kWorkspaceBytes;
     const size_t need = plan.dense_bytes + plan.expert_bytes_on_disk +
                         plan.state_bytes + plan.workspace_bytes;
+    // MLX's CPU build reports no budget (0).
+    paged = plan.budget != 0 && need > plan.budget;
+    const size_t fixed = need - plan.expert_bytes_on_disk;
+    plan.expert_cache_bytes = !paged                ? plan.expert_bytes_on_disk
+                              : plan.budget > fixed ? plan.budget - fixed
+                                                    : 0;
     const double gib = 1073741824.0;
     if (options.verbose)
       std::fprintf(stderr,
-                   "[MLX] plan: dense %.2f GiB, experts %.2f GiB (all "
-                   "resident), KV %.2f GiB, workspace %.2f GiB; need %.2f of "
-                   "%.2f GiB\n",
-                   plan.dense_bytes / gib, plan.expert_bytes_on_disk / gib,
-                   plan.state_bytes / gib, plan.workspace_bytes / gib,
-                   need / gib, plan.budget / gib);
-    // An unknown budget (0) is reported by MLX's CPU build.
-    if (plan.budget != 0 && need > plan.budget)
-      throw std::runtime_error(
-          "the model does not fit the memory budget and has no paging path; "
-          "lower --ctx-size or raise --memory-fraction");
+                   "[MLX] plan: dense %.2f GiB, KV %.2f GiB, workspace %.2f "
+                   "GiB, experts %.2f of %.2f GiB (%s); budget %.2f GiB\n",
+                   plan.dense_bytes / gib, plan.state_bytes / gib,
+                   plan.workspace_bytes / gib, plan.expert_cache_bytes / gib,
+                   plan.expert_bytes_on_disk / gib,
+                   paged ? "read on demand" : "all resident",
+                   plan.budget / gib);
+  }
+
+  // Splits the expert budget over the pools in proportion to their data.
+  void build_pools() {
+    for (int i = c.first_dense; i < c.layers; ++i) {
+      const Layer &l = layers[size_t(i)];
+      Pool &p = pools[{l.gate.bits, l.up.bits, l.down.bits}];
+      p.layers.push_back(i);
+      p.slot_bytes = (l.gate.source->length + l.up.source->length +
+                      l.down.source->length) /
+                     size_t(c.experts);
+    }
+    for (auto &[bits, p] : pools) {
+      const Layer &first = layers[size_t(p.layers.front())];
+      const ExpertLinear *parts[3] = {&first.gate, &first.up, &first.down};
+      // Unit scales and centers add a few percent per slot.
+      size_t unit = 0;
+      for (const ExpertLinear *e : parts)
+        unit += 2 * size_t(e->rscale.shape(1)) *
+                size_t(e->rotation.signs.shape(0) / e->group) * 2;
+      const double share = double(p.slot_bytes) * double(p.layers.size()) *
+                           c.experts / double(plan.expert_bytes_on_disk);
+      const int all = int(p.layers.size()) * c.experts;
+      const int slots = int(std::min<double>(
+          all, double(plan.expert_cache_bytes) * share /
+                   double(p.slot_bytes + unit)));
+      if (slots < c.experts)
+        throw std::runtime_error(
+            "the memory budget leaves " + std::to_string(slots) +
+            " expert slots for a group of layers, but one prefill batch can "
+            "need " + std::to_string(c.experts) +
+            "; raise --memory-gib or lower --ctx-size");
+      p.cache = std::make_unique<SlotCache>(slots, options.expert_evict_freq_bonus);
+      std::vector<mx::array> made;
+      for (int k = 0; k < 3; ++k) {
+        const auto &shape = parts[k]->source->shape;
+        p.weight[k] =
+            mx::zeros(shape_of({slots, shape[1], shape[2]}), mx::uint32);
+        made.push_back(p.weight[k]);
+      }
+      mx::eval(made);
+      for (const int i : p.layers) {
+        Layer &l = layers[size_t(i)];
+        l.pool = &p;
+        ExpertLinear *own[3] = {&l.gate, &l.up, &l.down};
+        for (int k = 0; k < 3; ++k) {
+          own[k]->weight = p.weight[k];
+          unit_scales(*own[k], slots);
+        }
+      }
+      if (options.verbose)
+        std::fprintf(stderr,
+                     "[MLX] expert pool %d/%d/%d bit: %d of %d experts (%zu "
+                     "layers), %.2f MiB each\n",
+                     bits[0], bits[1], bits[2], slots, all, p.layers.size(),
+                     p.slot_bytes / 1048576.0);
+    }
+  }
+
+  struct Read {
+    int layer, expert, slot;
+  };
+
+  void read_experts(const std::vector<Read> &reads) {
+    if (reads.empty())
+      return;
+    const auto start = std::chrono::steady_clock::now();
+    std::atomic<size_t> next{0};
+    auto work = [&] {
+      for (size_t i; (i = next++) < reads.size() * 3;) {
+        const Read &r = reads[i / 3];
+        Layer &l = layers[size_t(r.layer)];
+        const ExpertLinear &e = *(&l.gate + i % 3);
+        const size_t bytes = size_t(e.source->length) / size_t(c.experts);
+        store.read_into(*e.source, uint64_t(r.expert) * bytes, bytes,
+                        l.pool->weight[i % 3].data<uint8_t>() +
+                            size_t(r.slot) * bytes);
+      }
+    };
+    std::vector<std::future<void>> workers;
+    for (size_t t = 1; t < std::min<size_t>(kReaders, reads.size() * 3); ++t)
+      workers.push_back(std::async(std::launch::async, work));
+    // Every worker must have stopped before an error leaves this frame.
+    std::exception_ptr failed;
+    try {
+      work();
+    } catch (...) {
+      failed = std::current_exception();
+    }
+    for (auto &w : workers)
+      try {
+        w.get();
+      } catch (...) {
+        failed = std::current_exception();
+      }
+    if (failed)
+      std::rethrow_exception(failed);
+    read_seconds += std::chrono::duration<double>(
+                        std::chrono::steady_clock::now() - start)
+                        .count();
+  }
+
+  // Fills the pools with the experts a survey used most ("layer expert count"
+  // lines, as --dump-usage writes them).
+  void warm_pools(const std::string &path) {
+    std::ifstream in(path);
+    if (!in)
+      throw std::runtime_error("cannot read usage file " + path);
+    std::vector<std::tuple<uint64_t, int, int>> ranked;
+    int layer = 0, expert = 0;
+    uint64_t count = 0;
+    while (in >> layer >> expert >> count) {
+      if (layer < c.first_dense || layer >= c.layers || expert < 0 ||
+          expert >= c.experts)
+        throw std::runtime_error("usage file does not match this model: " + path);
+      ranked.emplace_back(count, layer, expert);
+    }
+    if (!in.eof() || ranked.empty())
+      throw std::runtime_error("malformed usage file " + path);
+    std::sort(ranked.rbegin(), ranked.rend());
+    std::vector<Read> reads;
+    for (const auto &[n, l, e] : ranked)
+      if (const int slot = layers[size_t(l)].pool->cache->warm(l, e); slot >= 0)
+        reads.push_back({l, e, slot});
+    read_experts(reads);
+    if (options.verbose)
+      std::fprintf(stderr, "[MLX] warmed %zu experts from %s in %.2f s\n",
+                   reads.size(), path.c_str(), read_seconds);
+    read_seconds = 0;
+  }
+
+  // Makes one batch's experts resident and returns the slot of each route.
+  mx::array page_in(int layer, const Layer &l, const mx::array &ids) {
+    const uint32_t *id = ids.data<uint32_t>();
+    std::vector<int> counts(size_t(c.experts), 0);
+    for (size_t i = 0; i < ids.size(); ++i)
+      ++counts[id[i]];
+    std::vector<SlotCache::Use> uses;
+    for (int e = 0; e < c.experts; ++e)
+      if (counts[size_t(e)] != 0)
+        uses.push_back({e, counts[size_t(e)]});
+    std::vector<Read> reads;
+    for (const auto &[expert, slot] : l.pool->cache->acquire(layer, uses))
+      reads.push_back({layer, expert, slot});
+    read_experts(reads);
+    std::vector<uint32_t> rows(ids.size());
+    for (size_t i = 0; i < rows.size(); ++i)
+      rows[i] = uint32_t(l.pool->cache->find(layer, int(id[i])));
+    return mx::array(rows.begin(), ids.shape(), mx::uint32);
   }
 
   void load_weights() {
@@ -383,6 +574,11 @@ struct MlxMiniCpm5::Impl {
     }
     if (expected_tensors != store.model().tensors.size())
       throw std::runtime_error("checkpoint holds tensors this model does not use");
+    usage.assign(size_t(c.layers), std::vector<uint64_t>(size_t(c.experts), 0));
+    if (paged)
+      build_pools();
+    if (paged && !options.usage_file.empty())
+      warm_pools(options.usage_file);
   }
 
   void reset() {
@@ -432,15 +628,15 @@ struct MlxMiniCpm5::Impl {
                    l.o);
   }
 
-  mx::array moe(const Layer &l, const mx::array &x, Trace *trace,
+  mx::array moe(int layer, const Layer &l, const mx::array &x, Trace *trace,
                 const std::string &tag) {
     const mx::array scores =
         mx::sigmoid(mx::matmul(mx::astype(x, mx::float32), l.router));
     const mx::array order = mx::argpartition(
         mx::negative(mx::add(scores, l.router_bias)), c.topk - 1, -1);
     const int n = x.shape(1);
-    const mx::array ids =
-        mx::slice(order, shape_of({0, 0, 0}), shape_of({1, n, c.topk}));
+    const mx::array ids = mx::contiguous(
+        mx::slice(order, shape_of({0, 0, 0}), shape_of({1, n, c.topk})));
     const mx::array selected = mx::take_along_axis(scores, ids, -1);
     const mx::array weights = mx::divide(
         selected, mx::add(mx::sum(selected, -1, true),
@@ -452,16 +648,24 @@ struct MlxMiniCpm5::Impl {
 
     // One row per token, or one row per (token, route) pair sorted by expert.
     const bool sorted = n * c.topk > kSortRoutes;
-    mx::array idx = ids;
+    mx::array experts = ids;
+    mx::array rows = ids;
+    if (paged) {
+      // Also completes every earlier layer, so no pending graph reads a slot
+      // that is about to be overwritten.
+      mx::eval(ids);
+      rows = page_in(layer, l, ids);
+    }
+    routes.push_back(ids);
     mx::array inverse = empty_array();
     mx::array token = empty_array();
     if (sorted) {
-      const mx::array flat = mx::flatten(ids);
-      const mx::array by_expert = mx::argsort(flat);
-      inverse = mx::argsort(by_expert);
-      idx = mx::take(flat, by_expert, 0);
-      token = mx::floor_divide(by_expert,
-                               mx::array(c.topk, by_expert.dtype()));
+      const mx::array flat = mx::flatten(rows);
+      const mx::array by_row = mx::argsort(flat);
+      inverse = mx::argsort(by_row);
+      rows = mx::take(flat, by_row, 0);
+      experts = paged ? mx::take(mx::flatten(ids), by_row, 0) : rows;
+      token = mx::floor_divide(by_row, mx::array(c.topk, by_row.dtype()));
     }
     auto input = [&](const Rotation &r) {
       const mx::array rotated = r.apply(x);
@@ -474,9 +678,9 @@ struct MlxMiniCpm5::Impl {
     const mx::array gate_in = input(l.gate.rotation);
     const mx::array up_in = l.shared_rotation ? gate_in : input(l.up.rotation);
     const mx::array act =
-        mx::multiply(Mlp::silu(l.gate.apply(gate_in, idx, sorted)),
-                     l.up.apply(up_in, idx, sorted));
-    mx::array out = l.down.apply(l.down.rotation.apply(act), idx, sorted);
+        mx::multiply(Mlp::silu(l.gate.apply(gate_in, rows, experts, sorted)),
+                     l.up.apply(up_in, rows, experts, sorted));
+    mx::array out = l.down.apply(l.down.rotation.apply(act), rows, experts, sorted);
     if (sorted)
       out = mx::take(out, inverse, 0);
     out = mx::reshape(out, shape_of({1, n, c.topk, c.hidden}));
@@ -501,6 +705,7 @@ struct MlxMiniCpm5::Impl {
         mx::take(embed.weight, ids, 0), mx::take(embed.scales, ids, 0),
         mx::take(embed.biases, ids, 0), embed.group_size, embed.bits);
     std::vector<mx::array> outputs;
+    routes.clear();
     for (size_t i = 0; i < layers.size(); ++i) {
       Layer &l = layers[i];
       const std::string tag = "layer." + std::to_string(i) + ".";
@@ -510,7 +715,7 @@ struct MlxMiniCpm5::Impl {
         t->emplace(tag + "ffn_in", h);
         t->emplace(tag + "ffn_norm", f);
       }
-      h = mx::add(h, l.moe ? moe(l, f, t, tag) : l.mlp.apply(f));
+      h = mx::add(h, l.moe ? moe(static_cast<int>(i), l, f, t, tag) : l.mlp.apply(f));
       if (t)
         t->emplace(tag + "out", h);
       outputs.push_back(l.keys);
@@ -531,7 +736,11 @@ struct MlxMiniCpm5::Impl {
         outputs.push_back(kv.second);
       }
     }
+    outputs.insert(outputs.end(), routes.begin(), routes.end());
     mx::eval(outputs);
+    for (size_t k = 0; k < routes.size(); ++k)
+      for (size_t j = 0; j < routes[k].size(); ++j)
+        ++usage[size_t(c.first_dense) + k][routes[k].data<uint32_t>()[j]];
     if (t)
       mx::save_safetensors(options.trace_dir + "/pos-" +
                                std::to_string(position) + ".safetensors",
@@ -581,6 +790,33 @@ bool MlxMiniCpm5::forward(const std::vector<int> &tokens,
 }
 
 void MlxMiniCpm5::reset() { impl_->reset(); }
+
+MlxModel::Stats MlxMiniCpm5::stats() const {
+  Stats s;
+  for (const auto &[bits, p] : impl_->pools) {
+    (void)bits;
+    s.expert_hits += p.cache->hits;
+    s.expert_misses += p.cache->misses;
+    s.expert_evictions += p.cache->evictions;
+    s.resident_experts += p.cache->resident();
+    s.resident_expert_bytes += p.cache->resident() * p.slot_bytes;
+  }
+  s.expert_load_seconds = s.expert_raw_seconds = impl_->read_seconds;
+  return s;
+}
+
+bool MlxMiniCpm5::dump_usage(const std::string &path, std::string &error) const {
+  std::ofstream out(path);
+  for (size_t l = 0; l < impl_->usage.size(); ++l)
+    for (size_t e = 0; e < impl_->usage[l].size(); ++e)
+      if (const uint64_t n = impl_->usage[l][e]; n != 0)
+        out << l << ' ' << e << ' ' << n << '\n';
+  if (!out.flush()) {
+    error = "cannot write usage file " + path;
+    return false;
+  }
+  return true;
+}
 
 bool MlxMiniCpm5::is_eos(int id) const {
   return std::find(impl_->c.eos.begin(), impl_->c.eos.end(), id) !=

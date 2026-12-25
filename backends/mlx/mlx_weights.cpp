@@ -134,6 +134,23 @@ const MlxTensorStore::MappedFile &MlxTensorStore::map_for(const std::string &pat
   return pos->second;
 }
 
+void MlxTensorStore::read_into(const SafetensorsTensorInfo &info,
+                               uint64_t offset, size_t bytes, void *dst) const {
+  if (offset > info.length || bytes > info.length - offset)
+    throw std::runtime_error("read outside tensor " + info.name);
+  const int fd = maps_.at(info.file_path).fd;
+  size_t done = 0;
+  while (done < bytes) {
+    const ssize_t n =
+        ::pread(fd, static_cast<uint8_t *>(dst) + done, bytes - done,
+                static_cast<off_t>(info.offset + offset + done));
+    if (n > 0)
+      done += static_cast<size_t>(n);
+    else if (n == 0 || errno != EINTR)
+      throw std::runtime_error("pread failed for " + info.name);
+  }
+}
+
 RawTensor MlxTensorStore::read_rows_raw(const SafetensorsTensorInfo &info,
                                          int64_t row_begin,
                                          int64_t row_end) const {
