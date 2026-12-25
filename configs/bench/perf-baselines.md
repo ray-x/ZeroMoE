@@ -3006,3 +3006,42 @@ context 1024, graph time. Prefill: random tokens, 512-token batches. Reference: 
 
 Teacher-forced logits are bitwise equal to llama.cpp on both GPUs. Scope and method: `docs/models/minicpm5-15b.md`; logs:
 `build_mtp_results/20261225-minicpm5-049b1407-pp512-tg512/`.
+
+### Qwen4-35B-A3B UD-IQ1_S on a MacBook Air M3, MLX backend (2026-12-25)
+
+Commit `350a91cc`, MLX 0.32.5, 16 GiB, n-gram table on an external T7, context 2048, 150 greedy tokens, two runs, machine in
+normal use. All experts resident: decode 28.3-29.5 tok/s plain, 35.0-43.6 with `--draft mtp`; 2,688-token prompt 177 tok/s;
+peak footprint 9.2-10.0 GiB. With a 6 GiB plan: 17.6 plain, 21.4 with the draft. Tables and method:
+`docs/design/mlx-mac-backend.md#qwen4`.
+
+### Qwen4-35B-A3B UD-IQ2_XXS on a MacBook Air M3, MLX backend (2026-12-25)
+
+**Baseline: 25 tok/s plain, 31 tok/s with `--draft mtp`** (decode, 11 GiB plan, survey file).
+
+**Hardware:** MacBook Air 13" M3 (`Mac15,12`), 16 GiB, macOS 26.7.3, MLX 0.32.5. **Code:** `0c8ac5ba`.
+**Model:** `Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf` (11.06 GiB) on the internal SSD. **The engram (n-gram table, file 2,
+10.73 GiB) is on an external USB drive (Samsung T7)** and is read row by row for every token.
+**Run:** `--memory-gib 11 --usage-file bench/profiles/qwen4_35b_a3b.usage --ctx-size 2048 --predict 100`, 3 prompts that are not
+in the survey, greedy; tok/s over all three prompts.
+
+| Memory plan | Survey | Experts in memory (plain / MTP) | Plain tok/s | MTP tok/s |
+|---|---|---:|---:|---:|
+| **11 GiB** | yes | 96% / 85% | **24.7, 24.2, 25.3, 25.1, 24.8, 25.2** | **31.5, 30.2, 31.7, 30.5, 28.7** |
+| 10 GiB (default) | yes | 84% / 73% | 22.2, 22.2, 22.3, 20.3 | 27.4, 22.0, 25.6, 26.6 |
+| 10 GiB | no | 84% / 73% | 20.0, 19.5 | 20.2 |
+
+Peak footprint at 11 GiB: 10.93-10.95 GiB. Spotlight indexing on the Mac can halve these rates; runs it or other programs
+disturbed (17.4 plain and 17.7 MTP at 11 GiB) are listed in `docs/design/mlx-mac-backend.md#qwen4`.
+**Engram on the internal SSD instead: about +2% plain, nothing measurable with MTP** (same day, `0c8ac5ba`, 11 GiB plan,
+alternating runs on a quiet machine after a warm-up run):
+
+| Engram on | Plain tok/s | MTP tok/s |
+|---|---:|---:|
+| USB drive (T7) | 25.1, 24.8, 25.2 | 31.7, 30.5, 28.7 |
+| internal SSD | 25.7, 25.7, 25.4 | 26.0, 31.7, 30.6 |
+
+That is 0.8 ms per plain token, close to the difference in read time: the 16 rows of a token take 1.4 ms from the USB drive and
+0.4 ms from the internal one (median, uncached). An earlier session with other programs active could not resolve it.
+At the end of the same session, engram on USB, 10 GiB plan: MTP 25.6, 26.6, plain 20.3; then plain 16.2 and MTP 14.9 with
+unchanged misses after 7 minutes of nonstop runs. Heat (no fan) is the likely cause but was not checked.
+For comparison, UD-IQ1_S with both files on the same USB drive, same commit and prompts: 43.3 tok/s with MTP (one run).

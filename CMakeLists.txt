@@ -255,6 +255,14 @@ if(ZEROMOE_MLX_ONLY AND ZEROMOE_MLX)
         backends/mlx/mlx_config.cpp
         backends/mlx/mlx_weights.cpp
         backends/mlx/mlx_inkling2.cpp
+        backends/mlx/mlx_gguf.cpp
+        backends/mlx/mlx_iq.cpp
+        backends/mlx/mlx_delta_net.cpp
+        backends/mlx/mlx_qwen4.cpp
+        backends/mlx/mlx_qwen4_ops.cpp
+        backends/mlx/mlx_dspark.cpp
+        backends/mlx/mlx_minicpm5.cpp
+        backends/mlx/mlx_model.cpp
         backends/mlx/ane_bridge.mm
         models/base/safetensors_adapter.cpp)
     target_include_directories(zeromoe_mlx_runtime PUBLIC
@@ -284,7 +292,28 @@ if(ZEROMOE_MLX_ONLY AND ZEROMOE_MLX)
         add_executable(mlx_tokenizer_test tests/test_mlx_tokenizer.cpp)
         target_link_libraries(mlx_tokenizer_test PRIVATE zeromoe_mlx_runtime)
         add_test(NAME mlx_tokenizer COMMAND mlx_tokenizer_test)
+        add_executable(mlx_gguf_test tests/test_mlx_gguf.cpp)
+        target_link_libraries(mlx_gguf_test PRIVATE zeromoe_mlx_runtime)
+        add_test(NAME mlx_gguf COMMAND mlx_gguf_test)
+        add_executable(mlx_sampler_test tests/test_mlx_sampler.cpp)
+        target_link_libraries(mlx_sampler_test PRIVATE zeromoe_mlx_runtime)
+        add_test(NAME mlx_sampler COMMAND mlx_sampler_test)
+        add_executable(mlx_minicpm5_tokenizer_test tests/test_mlx_minicpm5_tokenizer.cpp)
+        target_link_libraries(mlx_minicpm5_tokenizer_test PRIVATE zeromoe_mlx_runtime)
+        add_test(NAME mlx_minicpm5_tokenizer COMMAND mlx_minicpm5_tokenizer_test)
     endif()
+    add_executable(mlx_delta_net_test tests/test_mlx_delta_net.cpp)
+    target_link_libraries(mlx_delta_net_test PRIVATE zeromoe_mlx_runtime)
+    add_test(NAME mlx_delta_net COMMAND mlx_delta_net_test)
+    add_executable(mlx_qwen4_ops_test tests/test_mlx_qwen4_ops.cpp)
+    target_link_libraries(mlx_qwen4_ops_test PRIVATE zeromoe_mlx_runtime)
+    add_test(NAME mlx_qwen4_ops COMMAND mlx_qwen4_ops_test)
+    add_executable(mlx_iq_test tests/test_mlx_iq.cpp)
+    target_link_libraries(mlx_iq_test PRIVATE zeromoe_mlx_runtime)
+    add_test(NAME mlx_iq COMMAND mlx_iq_test)
+    add_executable(mlx_slot_cache_test tests/test_mlx_slot_cache.cpp)
+    target_include_directories(mlx_slot_cache_test PRIVATE backends/mlx)
+    add_test(NAME mlx_slot_cache COMMAND mlx_slot_cache_test)
     add_executable(mlx_safetensors_test tests/test_mlx_safetensors.cpp)
     target_link_libraries(mlx_safetensors_test PRIVATE zeromoe_mlx_runtime)
     add_test(NAME mlx_safetensors COMMAND mlx_safetensors_test)
@@ -1627,6 +1656,14 @@ else()
             backends/mlx/mlx_config.cpp
             backends/mlx/mlx_weights.cpp
             backends/mlx/mlx_inkling2.cpp
+            backends/mlx/mlx_gguf.cpp
+            backends/mlx/mlx_iq.cpp
+            backends/mlx/mlx_delta_net.cpp
+            backends/mlx/mlx_qwen4.cpp
+            backends/mlx/mlx_qwen4_ops.cpp
+            backends/mlx/mlx_dspark.cpp
+            backends/mlx/mlx_minicpm5.cpp
+            backends/mlx/mlx_model.cpp
             backends/mlx/ane_bridge.mm
             models/base/safetensors_adapter.cpp)
         target_include_directories(zeromoe_mlx_runtime PUBLIC
@@ -1662,7 +1699,28 @@ else()
             add_executable(mlx_tokenizer_test tests/test_mlx_tokenizer.cpp)
             target_link_libraries(mlx_tokenizer_test PRIVATE zeromoe_mlx_runtime)
             add_test(NAME mlx_tokenizer COMMAND mlx_tokenizer_test)
+            add_executable(mlx_gguf_test tests/test_mlx_gguf.cpp)
+            target_link_libraries(mlx_gguf_test PRIVATE zeromoe_mlx_runtime)
+            add_test(NAME mlx_gguf COMMAND mlx_gguf_test)
+            add_executable(mlx_sampler_test tests/test_mlx_sampler.cpp)
+            target_link_libraries(mlx_sampler_test PRIVATE zeromoe_mlx_runtime)
+            add_test(NAME mlx_sampler COMMAND mlx_sampler_test)
+            add_executable(mlx_minicpm5_tokenizer_test tests/test_mlx_minicpm5_tokenizer.cpp)
+            target_link_libraries(mlx_minicpm5_tokenizer_test PRIVATE zeromoe_mlx_runtime)
+            add_test(NAME mlx_minicpm5_tokenizer COMMAND mlx_minicpm5_tokenizer_test)
         endif()
+        add_executable(mlx_delta_net_test tests/test_mlx_delta_net.cpp)
+        target_link_libraries(mlx_delta_net_test PRIVATE zeromoe_mlx_runtime)
+        add_test(NAME mlx_delta_net COMMAND mlx_delta_net_test)
+        add_executable(mlx_qwen4_ops_test tests/test_mlx_qwen4_ops.cpp)
+        target_link_libraries(mlx_qwen4_ops_test PRIVATE zeromoe_mlx_runtime)
+        add_test(NAME mlx_qwen4_ops COMMAND mlx_qwen4_ops_test)
+        add_executable(mlx_iq_test tests/test_mlx_iq.cpp)
+        target_link_libraries(mlx_iq_test PRIVATE zeromoe_mlx_runtime)
+        add_test(NAME mlx_iq COMMAND mlx_iq_test)
+        add_executable(mlx_slot_cache_test tests/test_mlx_slot_cache.cpp)
+        target_include_directories(mlx_slot_cache_test PRIVATE backends/mlx)
+        add_test(NAME mlx_slot_cache COMMAND mlx_slot_cache_test)
         add_executable(mlx_safetensors_test tests/test_mlx_safetensors.cpp)
         target_link_libraries(mlx_safetensors_test PRIVATE zeromoe_mlx_runtime)
         add_test(NAME mlx_safetensors COMMAND mlx_safetensors_test)
