@@ -186,6 +186,7 @@ void glm5next_full_graph_shutdown() {
   zeromoe::graphcfg::log_consulted("glm5next-full-graph");
   glm5next_nextn_release();
   g_graph.reset();
+  g_stage.reset();  // holds CUDA buffers: left to static destruction, ggml aborts because the driver is already gone
   g_phase_cache.reset();
   if (g_offload && g_offload->store) g_offload->store->report("shutdown");
   for (auto &kv : g_hot1_buffers)
