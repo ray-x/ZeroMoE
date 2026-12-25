@@ -44,8 +44,8 @@ class OutputNorm {
   std::vector<float> gain_;
 };
 
-// The full graph in windows of a fixed number of tokens. A shorter request is padded and only its own tokens are kept, so
-// one graph serves the whole reply.
+// The full graph: one-token steps, and windows of a fixed number of tokens (a shorter one is padded and only its own
+// tokens are kept).
 class WindowTarget final : public SpecTarget {
  public:
   WindowTarget(StreamingEngine &engine, const OutputNorm &norm)
@@ -53,7 +53,22 @@ class WindowTarget final : public SpecTarget {
   bool supports_batch() const override { return true; }
   bool supports_prefix_commit() const override { return true; }
   bool step(int token, int position, std::span<float> wide, std::span<float> logits, std::string &error) override {
-    return step_batch(std::span<const int>(&token, 1), position, wide, logits, error) && commit_prefix(1, error);
+    const auto started = Clock::now();
+    const auto &c = engine_.model_file.architecture_config;
+    hidden_.resize(window_ * size_t(c.hidden));
+    if (wide.size() != size_t(c.hidden) || logits.size() != size_t(c.vocab) || !spec_embed_token(engine_, token, hidden_.data())) {
+      error = "invalid step buffers or token";
+      return false;
+    }
+    if (!nemochonk_graph_run(engine_, hidden_.data(), 1, position, logits.data(), c.vocab)) {
+      error = "decode step failed: " + engine_.qwen4exp_full_graph_failure;
+      return false;
+    }
+    engine_.full_graph_output_ready = engine_.qwen4exp_full_graph_logits_ready = false;  // consumed here
+    norm_.apply(hidden_.data(), wide.data());
+    plain_ms += ms_since(started);
+    ++plain_steps;
+    return true;
   }
   bool step_batch(std::span<const int> tokens, int position, std::span<float> wide, std::span<float> logits,
                   std::string &error) override {
@@ -95,8 +110,8 @@ class WindowTarget final : public SpecTarget {
   bool save(int &, std::string &error) override { error = "windows keep no checkpoints"; return false; }
   bool restore(int, std::string &error) override { error = "windows keep no checkpoints"; return false; }
   void release(int) override {}
-  double ms = 0.0;
-  int steps = 0;
+  double ms = 0.0, plain_ms = 0.0;
+  int steps = 0, plain_steps = 0;
 
  private:
   StreamingEngine &engine_;
@@ -157,19 +172,31 @@ bool nemochonk_graph_mtp_run(StreamingEngine &engine, const std::vector<int> &pr
   WindowTarget target(engine, norm);
   GraphMtpDraft graph_draft(std::move(runtime), [&engine](int token, float *out) { return spec_embed_token(engine, token, out); }, D);
   TimedDraft draft(graph_draft);
-  // A window is always `window` tokens wide, so the last ones may be padding: keep room for them in the context.
+  // The last tokens of a window may be padding: keep room for them in the context.
   SpecConfig config{V, D, window - 1, max_new_tokens, eos_id, engine.max_t - window, /*batch_verify=*/true};
   using zeromoe::graphsettings::Family;
   config.draft_prompt_window = int(std::max(0L, zeromoe::graphsettings::settings_for(Family::NemoChonk).tun.mtp_prompt_window.value));
+  // Both graphs are resident, so each round can verify the draft or, when the draft is not confident enough, run one plain
+  // step. What the policy has learned about costs and confidence is kept between requests.
+  static std::unique_ptr<zeromoe::spec::WindowPolicy> policy;
+  static int policy_window = 0;
+  if (!policy || policy_window != window) {
+    policy = std::make_unique<zeromoe::spec::WindowPolicy>(zeromoe::spec::WindowPolicy::Options{window, {window}});
+    policy_window = window;
+  }
+  policy->expect_change();
+  config.policy = policy.get();
   bool ok = spec_load_follow(engine.spec_follow_tokens, max_new_tokens, config.follow, error);
   SpecStats stats;
   const auto started = Clock::now();
   ok = ok && speculate(target, draft, config, prompt, distribution, rng,
                        [&](int token) { return spec_emit_token(sequence, token, eos_id, emit); }, stats, error, greedy, support);
   spec_dump_tokens(engine.spec_follow_dump, std::vector<int>(sequence.begin() + long(n), sequence.end()));
-  LOG_INFO("[NEMOCHONK-MTP] %.0f ms for %llu tokens: %d windows of %d tokens at %.2f ms, %d draft steps at %.2f ms\n",
+  LOG_INFO("[NEMOCHONK-MTP] %.0f ms for %llu tokens: %d windows of %d tokens at %.2f ms, %d draft steps at %.2f ms, "
+           "%d plain steps at %.2f ms\n",
            ms_since(started), (unsigned long long)stats.emitted, target.steps, window, target.steps ? target.ms / target.steps : 0.0,
-           draft.steps, draft.steps ? draft.ms / draft.steps : 0.0);
+           draft.steps, draft.steps ? draft.ms / draft.steps : 0.0, target.plain_steps,
+           target.plain_steps ? target.plain_ms / target.plain_steps : 0.0);
   mtp_graph_report(stats);
   runtime = graph_draft.release();
   return ok;

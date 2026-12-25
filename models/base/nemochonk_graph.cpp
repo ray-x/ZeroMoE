@@ -186,7 +186,7 @@ struct NemoGraph : GraphCore {
 };
 
 std::unique_ptr<ModelState> model;
-std::unique_ptr<NemoGraph> decode, prefill;
+std::unique_ptr<NemoGraph> decode, window, prefill;  // one token, 2-4 tokens, prompt batches
 
 void report_finding(const std::string &f) {
   zeromoe::graphsettings::report_preflight("nemochonk", Family::NemoChonk, f);
@@ -194,6 +194,7 @@ void report_finding(const std::string &f) {
 
 // Up to four tokens run as one decode step (CPU lane, GPU assist, phase cache): the pass that verifies speculative drafts.
 bool decode_step(int tokens) { return tokens <= 4; }
+std::unique_ptr<NemoGraph> &graph_for(int tokens) { return tokens == 1 ? decode : decode_step(tokens) ? window : prefill; }
 
 bool is_expert(const std::string &name) { return name.find("_exps.") != std::string::npos; }
 
@@ -765,9 +766,14 @@ struct Builder {
       lane->balanced_assist = model->balanced_assist;
       lane->assist_window_ok = S > 1 && layer_experts_take_mmq(*g.engine, l);
       GpuAssistConfig assist = model->assist;
-      if (S > 1 && assist.slots > 0) {  // several tokens have several times the cold experts
-        assist.slots = std::max(assist.slots, int(settings().tun.window_assist_slots.value));
-        if (assist.slots2 > 0) assist.slots2 = std::max(assist.slots2, int(settings().tun.window_assist2_slots.value));
+      if (g.engine->mtp_enabled && assist.slots > 0) {
+        // Several tokens have several times the cold experts. The one-token and the window graph share the staging ring.
+        assist.ring_slots = std::max(assist.slots, int(settings().tun.window_assist_slots.value));
+        if (assist.slots2 > 0) assist.ring_slots2 = std::max(assist.slots2, int(settings().tun.window_assist2_slots.value));
+        if (S > 1) {
+          assist.slots = assist.ring_slots;
+          assist.slots2 = assist.ring_slots2;
+        }
       }
       return model->offload.adopt_lane(l, plan.cold.weights, std::move(lane), assist, true, g.early_ready);
     };
@@ -987,16 +993,18 @@ bool nemochonk_graph_prepare(StreamingEngine &engine, int tokens, int position) 
       nemochonk_graph_shutdown();
       create_model(engine);
     }
-    auto &graph = decode_step(tokens) ? decode : prefill;
+    auto &graph = graph_for(tokens);
     const int active_kv = nemochonk_active_kv(int64_t(position) + tokens, model->capacity);
     if (const auto phase = phase_cache_options(); phase.bytes) {
       auto &m = *model;
       if (wants_op_offload(tokens) && m.phase_cache.active()) {
         decode.reset();
+        window.reset();
         if (!m.phase_cache.release()) throw std::runtime_error("phase cache release failed");
       } else if (decode_step(tokens) && !m.phase_cache.active()) {
         prefill.reset();  // return its workspace before the cache takes the free VRAM
         decode.reset();
+        window.reset();
         m.phase_cache.prepare_decode(engine, m.offload.store(), m.cuda, engine.gpu->get_core_device(), phase.bytes,
                                      phase.reserve_bytes, settings().tun.offload_usage_file.value,
                                      [&](int l, int e) { return !m.spec.moe(l) || m.hot[0].has(l, e) || m.hot[1].has(l, e); });
@@ -1032,7 +1040,7 @@ bool run_graph(StreamingEngine &engine, float *hidden, int tokens, int position,
       throw std::runtime_error("non-contiguous graph state position");
     }
     model->last_position = -2;  // an aborted run leaves partial state; only a restart may follow it
-    auto &g = *(decode_step(tokens) ? decode : prefill);
+    auto &g = *graph_for(tokens);
     set_inputs(g, position);
     const size_t row = size_t(g.D) * sizeof(float);
     std::memcpy(g.input->data, hidden, row * tokens);
@@ -1125,6 +1133,7 @@ void nemochonk_graph_shutdown() {
 #if defined(ZEROMOE_USE_GGML_CUDA)
   GraphRouteSurvey::get().flush();
   decode.reset();
+  window.reset();
   prefill.reset();
   GraphRouteSurvey::get().release_sites();
   if (model) model->offload.store().report("shutdown");
