@@ -12,7 +12,8 @@ namespace zeromoe::mlx {
 // the IQ blocks of the file. Token embeddings and the n-gram table are read
 // from the file row by row and never loaded; the n-gram table may be on another
 // disk, as the second file of a split GGUF. Stage order follows llama.cpp's
-// src/models/qwen4exp.cpp. The multi-token prediction block is not used.
+// src/models/qwen4exp.cpp. With the draft "mtp" the file's multi-token
+// prediction block guesses ahead and the model checks the guesses.
 class MlxQwen4 : public MlxModel {
 public:
   // `path`: the first .gguf file or a directory with exactly one model.
@@ -25,6 +26,9 @@ public:
             std::string &error) override;
   bool forward(const std::vector<int> &tokens, std::vector<float> &logits,
                std::string &error) override;
+  bool step(int token, const MlxSamplingOptions &sampling, std::vector<int> &next,
+            std::string &error) override;
+  DraftStats draft_stats() const override;
   int prefill_batch(int) const override;
   void reset() override;
   const MlxTokenizer &tokenizer() const override { return tokenizer_; }

@@ -111,6 +111,7 @@ void usage(const char *argv0) {
       << "  --prompt-ids PATH      Token ids to run instead of a text prompt\n"
       << "  --force-ids PATH       Decode these token ids instead of sampling\n"
       << "  --draft PATH           DSpark draft: .gguf file or safetensors directory (MiniCPM5)\n"
+      << "  --draft mtp            guess ahead with the model's own block (Qwen4)\n"
       << "  --no-lookahead         Do not start the next greedy token early (MiniCPM5)\n"
       << "  --trace-dir PATH       Write boundary tensors per forward (MiniCPM5)\n"
       << "  --verbose              Log memory plan and cache statistics\n";
@@ -322,8 +323,8 @@ int main(int argc, char **argv) {
   }
   zeromoe::mlx::MlxModel &model = *model_ptr;
   if (!args.draft.empty() &&
-      !dynamic_cast<zeromoe::mlx::MlxMiniCpm5 *>(model_ptr.get())) {
-    std::cerr << "[MLX] --draft only works with MiniCPM5\n";
+      dynamic_cast<zeromoe::mlx::MlxInkling2 *>(model_ptr.get())) {
+    std::cerr << "[MLX] --draft does not work with Inkling 2\n";
     return 1;
   }
   if (args.memory_gib > 0 &&

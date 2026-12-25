@@ -32,6 +32,8 @@ public:
   std::vector<int> shape(const std::string &name) const;
 
   mx::array vector(const std::string &name) const; // as float32
+  // Stacked matrices, {count, outputs, inputs}, come back as one with
+  // count * outputs rows.
   MlxQuantizedWeight matrix(const std::string &name,
                             mx::Dtype scales = mx::bfloat16) const;
   uint32_t type(const std::string &name) const { return at(name).type; }

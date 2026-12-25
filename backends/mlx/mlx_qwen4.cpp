@@ -4,8 +4,10 @@
 #include "mlx_gguf.hpp"
 #include "mlx_iq.hpp"
 #include "mlx_qwen4_ops.hpp"
+#include "../../models/spec/window_policy.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -107,13 +109,20 @@ struct Mixer {
 };
 
 struct Experts {
+  // IQ blocks as stored; the prediction block has 4-bit matrices instead.
   mx::array gate = empty_array(), up = empty_array(), down = empty_array();
   IqType gate_type{}, up_type{}, down_type{};
+  std::optional<MlxQuantizedWeight> gate4, up4, down4;
 };
 
 // A block's input and the logits that scale its output per stream.
 struct Mixed {
   mx::array x, low;
+};
+
+// What it takes to redo a delta-net layer's state for fewer tokens.
+struct Undo {
+  mx::array state, history, mixed, heads, gate, beta;
 };
 
 struct Layer {
@@ -131,6 +140,7 @@ struct Layer {
   mx::array kernel = empty_array(), dt = empty_array(), a = empty_array();
   mx::array norm = empty_array();
   mx::array history = empty_array(), state = empty_array();
+  std::optional<Undo> undo;
 
   MlxQuantizedWeight out;
   mx::array router = empty_array(); // [experts + 1, hidden], the shared expert last
@@ -142,7 +152,24 @@ struct Ngram {
   mx::array key = empty_array(), value = empty_array(), kernel = empty_array();
   mx::array norm_key = empty_array(), norm_query = empty_array(), norm_conv = empty_array();
   mx::array history = empty_array();
+  std::optional<mx::array> undo; // the old history and the new rows
 };
+
+// The multi-token prediction block: one full-attention layer that guesses the
+// token after the next from the next one and the target's residual streams.
+struct Predictor {
+  mx::array embed_norm = empty_array(), stream_norm = empty_array();
+  MlxQuantizedWeight join;
+  Layer layer;
+  Mixer mixer;
+  int at = 0; // tokens in its cache
+  // Residual streams of tokens at - 1 and later, [tokens, streams, hidden].
+  mx::array waiting = empty_array();
+  std::unique_ptr<spec::WindowPolicy> window;
+  bool draft_next = true;
+};
+constexpr int kDrafts = 2;      // tokens guessed per pass
+constexpr int kMaxWaiting = 32; // rows before the predictor's cache is brought up to date
 
 // Dense products and the KV cache run in half precision, the residual streams,
 // norms and routed experts in float32. float16 is closer to an all-float32 run
@@ -201,10 +228,13 @@ struct MlxQwen4::Impl {
   Ngram ngram;
   Mixer final_mixer;
   MlxQuantizedWeight head;
+  std::optional<Predictor> predictor;
+  DraftStats spec_stats;
   MlxMemoryPlan plan;
   std::vector<int> eos;
   std::vector<int> tokens; // everything processed so far
   bool tracing = false;
+  bool undoable = false; // the next graph may have to forget its last tokens
   std::map<std::string, mx::array> trace;
 
   mx::array vec(const std::string &name, mx::Shape shape) const {
@@ -249,49 +279,19 @@ struct MlxQwen4::Impl {
     require(main.shape("token_embd.weight") == std::vector<int>{c.vocab, c.hidden},
             "unexpected embedding shape");
     final_mixer = mixer("output_hc", false);
-    const int wide = c.streams * c.hidden, inner = c.value_heads * c.state;
-    const int qkv = 2 * c.key_heads * c.state + inner;
     layers.resize(size_t(c.layers));
     for (int i = 0; i < c.layers; ++i) {
-      Layer &l = layers[size_t(i)];
-      const std::string b = "blk." + std::to_string(i) + ".";
-      l.attention_mixer = mixer(b + "hc_attn", true);
-      l.ffn_mixer = mixer(b + "hc_ffn", true);
-      l.recurrent = c.recurrent[size_t(i)] != 0;
-      if (l.recurrent) {
-        l.qkvz = mat(b + "attn_qkv_gate.weight", qkv + inner, c.hidden);
-        l.beta_alpha = mat(b + "ssm_beta_alpha.weight", 2 * c.value_heads, c.hidden);
-        l.kernel = mx::contiguous(mx::transpose(vec(b + "ssm_conv1d.weight", {qkv, c.conv})));
-        l.dt = vec(b + "ssm_dt.bias", {c.value_heads});
-        l.a = vec(b + "ssm_a", {c.value_heads});
-        l.norm = vec(b + "ssm_norm.weight", {c.state});
-        l.out = mat(b + "ssm_out.weight", c.hidden, inner);
-      } else {
-        l.q = mat(b + "attn_q.weight", 2 * c.heads * c.head_dim, c.hidden);
-        l.k = mat(b + "attn_k.weight", c.kv_heads * c.head_dim, c.hidden);
-        l.v = mat(b + "attn_v.weight", c.kv_heads * c.head_dim, c.hidden);
-        l.out = mat(b + "attn_output.weight", c.hidden, c.heads * c.head_dim);
-        l.q_norm = vec(b + "attn_q_norm.weight", {c.head_dim});
-        l.k_norm = vec(b + "attn_k_norm.weight", {c.head_dim});
-        if (options.context_size > c.index_topk) {
-          l.index_q = half_matrix(b + "indexer.q_proj.weight", c.index_heads * c.index_dim, c.hidden);
-          l.index_k = half_matrix(b + "indexer.k_proj.weight", c.index_dim, c.hidden);
-          l.index_q_norm = vec(b + "indexer.q_norm.weight", {c.index_dim});
-          l.index_k_norm = vec(b + "indexer.k_norm.weight", {c.index_dim});
-        }
-      }
-      l.router = mx::concatenate({vec(b + "ffn_gate_inp.weight", {c.experts, c.hidden}),
-                                  vec(b + "ffn_gate_inp_shexp.weight", {1, c.hidden})}, 0);
-      l.router.eval();
-      const int shared = main.shape(b + "ffn_up_shexp.weight").at(0);
-      l.shared_gate = mat(b + "ffn_gate_shexp.weight", shared, c.hidden);
-      l.shared_up = mat(b + "ffn_up_shexp.weight", shared, c.hidden);
-      l.shared_down = mat(b + "ffn_down_shexp.weight", c.hidden, shared);
-      Experts &e = l.experts;
-      e.gate = experts(b + "ffn_gate_exps.weight", c.expert_ff, c.hidden, e.gate_type);
-      e.up = experts(b + "ffn_up_exps.weight", c.expert_ff, c.hidden, e.up_type);
-      require(e.gate_type == e.up_type, "gate and up experts differ in type");
-      e.down = experts(b + "ffn_down_exps.weight", c.hidden, c.expert_ff, e.down_type);
+      layers[size_t(i)].recurrent = c.recurrent[size_t(i)] != 0;
+      load_layer(layers[size_t(i)], i);
+    }
+    const int wide = c.streams * c.hidden;
+    if (predictor) {
+      const std::string b = "blk." + std::to_string(c.layers) + ".nextn.";
+      predictor->embed_norm = vec(b + "enorm.weight", {c.hidden});
+      predictor->stream_norm = vec(b + "hnorm.weight", {wide});
+      predictor->join = mat(b + "eh_proj.weight", c.hidden, 2 * c.hidden);
+      predictor->mixer = mixer(b + "hc_head", false);
+      load_layer(predictor->layer, c.layers);
     }
     const std::string b = "blk." + std::to_string(c.ple_layer) + ".ple_";
     ngram.key = half_matrix(b + "key.weight", wide, c.hidden);
@@ -308,13 +308,69 @@ struct MlxQwen4::Impl {
                 table[0] >= c.offsets.back() + c.sizes.back(),
             "unexpected n-gram table shape");
   }
+  void load_layer(Layer &l, int i) const {
+    const int inner = c.value_heads * c.state, qkv = 2 * c.key_heads * c.state + inner;
+    const std::string b = "blk." + std::to_string(i) + ".";
+    l.attention_mixer = mixer(b + "hc_attn", true);
+    l.ffn_mixer = mixer(b + "hc_ffn", true);
+    if (l.recurrent) {
+      l.qkvz = mat(b + "attn_qkv_gate.weight", qkv + inner, c.hidden);
+      l.beta_alpha = mat(b + "ssm_beta_alpha.weight", 2 * c.value_heads, c.hidden);
+      l.kernel = mx::contiguous(mx::transpose(vec(b + "ssm_conv1d.weight", {qkv, c.conv})));
+      l.dt = vec(b + "ssm_dt.bias", {c.value_heads});
+      l.a = vec(b + "ssm_a", {c.value_heads});
+      l.norm = vec(b + "ssm_norm.weight", {c.state});
+      l.out = mat(b + "ssm_out.weight", c.hidden, inner);
+    } else {
+      l.q = mat(b + "attn_q.weight", 2 * c.heads * c.head_dim, c.hidden);
+      l.k = mat(b + "attn_k.weight", c.kv_heads * c.head_dim, c.hidden);
+      l.v = mat(b + "attn_v.weight", c.kv_heads * c.head_dim, c.hidden);
+      l.out = mat(b + "attn_output.weight", c.hidden, c.heads * c.head_dim);
+      l.q_norm = vec(b + "attn_q_norm.weight", {c.head_dim});
+      l.k_norm = vec(b + "attn_k_norm.weight", {c.head_dim});
+      if (options.context_size > c.index_topk) {
+        l.index_q = half_matrix(b + "indexer.q_proj.weight", c.index_heads * c.index_dim, c.hidden);
+        l.index_k = half_matrix(b + "indexer.k_proj.weight", c.index_dim, c.hidden);
+        l.index_q_norm = vec(b + "indexer.q_norm.weight", {c.index_dim});
+        l.index_k_norm = vec(b + "indexer.k_norm.weight", {c.index_dim});
+      }
+    }
+    l.router = mx::concatenate({vec(b + "ffn_gate_inp.weight", {c.experts, c.hidden}),
+                                vec(b + "ffn_gate_inp_shexp.weight", {1, c.hidden})}, 0);
+    l.router.eval();
+    const int shared = main.shape(b + "ffn_up_shexp.weight").at(0);
+    l.shared_gate = mat(b + "ffn_gate_shexp.weight", shared, c.hidden);
+    l.shared_up = mat(b + "ffn_up_shexp.weight", shared, c.hidden);
+    l.shared_down = mat(b + "ffn_down_shexp.weight", c.hidden, shared);
+    Experts &e = l.experts;
+    if (main.type(b + "ffn_up_exps.weight") == kQ4K) {
+      const auto stack = [&](const char *name, int out, int in) {
+        const std::string full_name = b + name;
+        require(main.shape(full_name) == std::vector<int>{c.experts, out, in},
+                "unexpected shape of " + full_name);
+        MlxQuantizedWeight w = main.matrix(full_name, kHalf);
+        for (mx::array *a : {&w.weight, &w.scales, &w.biases})
+          *a = mx::reshape(*a, {c.experts, out, -1});
+        return w;
+      };
+      e.gate4 = stack("ffn_gate_exps.weight", c.expert_ff, c.hidden);
+      e.up4 = stack("ffn_up_exps.weight", c.expert_ff, c.hidden);
+      e.down4 = stack("ffn_down_exps.weight", c.hidden, c.expert_ff);
+      return;
+    }
+    e.gate = experts(b + "ffn_gate_exps.weight", c.expert_ff, c.hidden, e.gate_type);
+    e.up = experts(b + "ffn_up_exps.weight", c.expert_ff, c.hidden, e.up_type);
+    require(e.gate_type == e.up_type, "gate and up experts differ in type");
+    e.down = experts(b + "ffn_down_exps.weight", c.hidden, c.expert_ff, e.down_type);
+  }
   void build_plan() {
     size_t available = 0;
     plan = memory_budget(options, available);
     for (const std::string &name : main.names()) {
-      const bool used = name != "token_embd.weight" && name != kNgramTable &&
-                        name.rfind("blk." + std::to_string(c.layers) + ".", 0) != 0;
-      if (used)
+      const bool predicts = name.rfind("blk." + std::to_string(c.layers) + ".", 0) == 0;
+      if (predicts)
+        plan.dense_bytes += predictor ? main.bytes(name) : 0;
+      else if (name != "token_embd.weight" && name != kNgramTable)
         (name.find("_exps.") != std::string::npos ? plan.expert_bytes_on_disk
                                                   : plan.dense_bytes) += main.bytes(name);
     }
@@ -324,6 +380,7 @@ struct MlxQwen4::Impl {
     for (int i = 0; i < c.layers; ++i)
       full_layers += !c.recurrent[size_t(i)];
     const size_t recurrent_layers = size_t(c.layers - full_layers);
+    full_layers += predictor.has_value();
     const size_t context = size_t(options.context_size);
     plan.state_bytes =
         size_t(full_layers) * context *
@@ -350,14 +407,16 @@ struct MlxQwen4::Impl {
       throw std::runtime_error(text);
     }
   }
+  static constexpr uint32_t kQ4K = 12; // GGUF type
   static constexpr const char *kNgramTable = "per_layer_token_embd.weight";
 
   void reset() {
     tokens.clear();
     const int context = options.context_size;
     std::vector<mx::array> made;
-    for (Layer &l : layers) {
+    const auto clear = [&](Layer &l) {
       if (l.recurrent) {
+        l.undo.reset();
         l.history = mx::zeros({c.conv - 1, l.kernel.shape(1)}, mx::float32);
         l.state = mx::zeros({c.value_heads, c.state, c.state}, mx::float32);
         made.insert(made.end(), {l.history, l.state});
@@ -371,6 +430,16 @@ struct MlxQwen4::Impl {
           made.insert(made.end(), {l.raw, l.pooled});
         }
       }
+    };
+    for (Layer &l : layers)
+      clear(l);
+    if (predictor) {
+      clear(predictor->layer);
+      predictor->at = 0;
+      predictor->waiting = mx::zeros({1, c.streams, c.hidden}, mx::float32);
+      made.push_back(predictor->waiting);
+      if (predictor->window)
+        predictor->window->expect_change();
     }
     ngram.history = mx::zeros({(c.ple_conv - 1) * c.ngram, c.streams * c.hidden}, mx::float32);
     made.push_back(ngram.history);
@@ -408,9 +477,10 @@ struct MlxQwen4::Impl {
 
   // Depthwise causal convolution over history + x; keeps the new history.
   static mx::array convolve(const mx::array &x, const mx::array &kernel, int dilation,
-                            mx::array &history) {
+                            mx::array &history, std::optional<mx::array> &undo) {
     const int n = x.shape(0), taps = kernel.shape(0);
     const mx::array all = mx::concatenate({history, x}, 0);
+    undo = all;
     mx::array sum = mx::multiply(rows(all, 0, n), rows(kernel, 0, 1));
     for (int i = 1; i < taps; ++i)
       sum = mx::add(sum, mx::multiply(rows(all, i * dilation, i * dilation + n),
@@ -433,7 +503,7 @@ struct MlxQwen4::Impl {
                                          mx::sigmoid(mx::multiply(mx::sign(s), size)));
     const mx::array x = mx::reshape(grouped_norm(gated, ngram.norm_conv),
                                     {n, c.streams * c.hidden});
-    const mx::array conv = silu(convolve(x, ngram.kernel, c.ngram, ngram.history));
+    const mx::array conv = silu(convolve(x, ngram.kernel, c.ngram, ngram.history, ngram.undo));
     return mx::add(h, mx::add(gated, mx::reshape(conv, split)));
   }
 
@@ -445,9 +515,11 @@ struct MlxQwen4::Impl {
                                               last(ba, c.value_heads, 2 * c.value_heads),
                                               l.dt, l.a});
     const auto [heads, history] = ops.convolve(l.history, mixed, l.kernel);
-    l.history = history;
     const auto [out, state] =
         gated_delta_net(heads, c.key_heads, rates[1], rates[0], l.state);
+    if (undoable)
+      l.undo = Undo{l.state, l.history, mixed, heads, rates[1], rates[0]};
+    l.history = history;
     l.state = state;
     const mx::array z =
         mx::reshape(last(mixed, qkv, mixed.shape(1)), {n, c.value_heads, c.state});
@@ -546,6 +618,20 @@ struct MlxQwen4::Impl {
     const Qwen4Ops::Route r =
         ops.route(mx::matmul(full(x), mx::transpose(l.router)));
     keep("ffn_moe_topk", layer, r.ids);
+    const mx::array shared = product(
+        fused(gated_silu, {product(x, l.shared_gate), product(x, l.shared_up)})[0],
+        l.shared_down);
+    if (l.experts.gate4) {
+      const auto pick = [&](const mx::array &a, const MlxQuantizedWeight &w) {
+        return mx::gather_qmm(a, w.weight, w.scales, w.biases, std::nullopt, r.ids, true,
+                              w.group_size, w.bits, w.mode);
+      };
+      const mx::array each = mx::reshape(x, {n, 1, 1, c.hidden});
+      const mx::array hidden = fused(gated_silu, {pick(each, *l.experts.gate4),
+                                                  pick(each, *l.experts.up4)})[0];
+      return ops.add_experts(h, mx::reshape(pick(hidden, *l.experts.down4), {pairs, c.hidden}),
+                             r, shared, in.low);
+    }
     const mx::array ids = mx::reshape(r.ids, {pairs});
     // Neighbours with the same expert share the decoding of its weights.
     const mx::array order =
@@ -556,9 +642,6 @@ struct MlxQwen4::Impl {
     const mx::array hidden = iq_products(e.gate_type, e.gate, e.up, x, token, which, order);
     const mx::array routed =
         iq_products(e.down_type, e.down, std::nullopt, hidden, order, which, order);
-    const mx::array shared = product(
-        fused(gated_silu, {product(x, l.shared_gate), product(x, l.shared_up)})[0],
-        l.shared_down);
     return ops.add_experts(h, routed, r, shared, in.low);
   }
 
@@ -567,32 +650,33 @@ struct MlxQwen4::Impl {
       trace.insert_or_assign(name + "-" + std::to_string(layer), a);
   }
 
-  // Embeddings and n-gram rows of a batch, read from the files.
-  struct Input {
-    mx::array embedded, ngrams;
-  };
-  Input read_input(int at, int n) const {
-    std::vector<int64_t> ids(tokens.begin() + at, tokens.begin() + at + n), hashed;
+  // Rows of tokens at .. at + n - 1, read from the files.
+  mx::array embed(int at, int n) const {
+    return read(main, "token_embd.weight",
+                std::vector<int64_t>(tokens.begin() + at, tokens.begin() + at + n), n);
+  }
+  mx::array ngrams(int at, int n) const {
+    std::vector<int64_t> hashed;
     for (int i = 0; i < n; ++i)
       ngram_rows(size_t(at + i), hashed);
-    const auto fresh = [&] {
-      return mx::array(mx::allocator::malloc(size_t(n) * size_t(c.hidden) * 4), {n, c.hidden},
-                       mx::float32);
-    };
-    Input in{fresh(), fresh()};
-    main.read_rows("token_embd.weight", ids, in.embedded.data<float>());
-    ngram_file->read_rows(kNgramTable, hashed, in.ngrams.data<float>());
-    return in;
+    return read(*ngram_file, kNgramTable, hashed, n);
+  }
+  mx::array read(const MlxGguf &file, const std::string &name,
+                 const std::vector<int64_t> &which, int n) const {
+    mx::array a(mx::allocator::malloc(size_t(n) * size_t(c.hidden) * 4), {n, c.hidden},
+                mx::float32);
+    file.read_rows(name, which, a.data<float>());
+    return a;
   }
 
-  // One batch as a lazy graph; `all` returns the logits of every token.
-  mx::array graph(const Input &in, int at, int n, bool all) {
-    mx::array h = mx::contiguous(mx::broadcast_to(mx::expand_dims(in.embedded, 1),
+  // One batch as a lazy graph: the residual streams after the last layer.
+  mx::array graph(const mx::array &embedded, const mx::array &table_rows, int at, int n) {
+    mx::array h = mx::contiguous(mx::broadcast_to(mx::expand_dims(embedded, 1),
                                                   {n, c.streams, c.hidden}));
     for (int i = 0; i < c.layers; ++i) {
       Layer &l = layers[size_t(i)];
       if (i == c.ple_layer)
-        h = add_ngrams(h, in.ngrams);
+        h = add_ngrams(h, table_rows);
       const Mixed a = mix(h, l.attention_mixer);
       const mx::array out = l.recurrent ? linear_attention(l, a.x) : attention(l, a.x, at);
       keep("hc_mixed", i, a.x);
@@ -601,9 +685,78 @@ struct MlxQwen4::Impl {
       h = moe(i, l, h, mix(h, l.ffn_mixer));
       keep("l_last", i, h);
     }
-    if (!all)
-      h = rows(h, n - 1, n);
-    return full(product(mix(h, final_mixer).x, head));
+    return h;
+  }
+  mx::array logits_of(const mx::array &h, const Mixer &m) const {
+    return full(product(mix(h, m).x, head));
+  }
+  mx::array last_row(const mx::array &a) const { return rows(a, a.shape(0) - 1, a.shape(0)); }
+
+  // Everything later batches read. Evaluated with each batch, so that no graph
+  // grows across batches.
+  std::vector<mx::array> state() const {
+    std::vector<mx::array> all{ngram.history};
+    const auto add = [&](const Layer &l) {
+      if (l.recurrent)
+        all.insert(all.end(), {l.history, l.state});
+      else
+        all.insert(all.end(), {l.keys, l.values, l.raw, l.pooled});
+    };
+    for (const Layer &l : layers)
+      add(l);
+    if (predictor) {
+      add(predictor->layer);
+      all.push_back(predictor->waiting);
+    }
+    return all;
+  }
+
+  // Forgets all but the first `kept` tokens of the last batch, which ran with
+  // `undoable`. Caches indexed by position need nothing.
+  void keep_rows(int kept) {
+    for (Layer &l : layers) {
+      if (!l.recurrent)
+        continue;
+      const Undo &u = l.undo.value();
+      l.state = gated_delta_net(rows(u.heads, 0, kept), c.key_heads, rows(u.gate, 0, kept),
+                                rows(u.beta, 0, kept), u.state)
+                    .second;
+      const mx::array added = full(last(rows(u.mixed, 0, kept), 0, l.kernel.shape(1)));
+      l.history = mx::contiguous(rows(mx::concatenate({u.history, added}, 0), kept,
+                                      kept + c.conv - 1));
+    }
+    const int past = ngram.history.shape(0);
+    ngram.history = mx::contiguous(rows(ngram.undo.value(), kept, kept + past));
+  }
+
+  // Runs the predictor on tokens at .. at + n - 1, each with the residual
+  // streams `before` of the token in front of it. Returns its own streams of
+  // the last token.
+  mx::array predict(const mx::array &embedded, const mx::array &before, int at) {
+    Predictor &p = *predictor;
+    const int n = embedded.shape(0);
+    const mx::array e = mx::broadcast_to(
+        mx::expand_dims(rms_norm(embedded, p.embed_norm, c.eps), 1), before.shape());
+    const mx::array s = mx::reshape(
+        rms_norm(mx::reshape(before, {n, c.streams * c.hidden}), p.stream_norm, c.eps),
+        before.shape());
+    mx::array h = full(product(mx::concatenate({e, s}, -1), p.join));
+    const Mixed a = mix(h, p.layer.attention_mixer);
+    h = ops.add(h, attention(p.layer, a.x, at), a.low);
+    h = last_row(h); // the others only fill the cache
+    return moe(c.layers, p.layer, h, mix(h, p.layer.ffn_mixer));
+  }
+
+  // Adds the streams of new tokens; long runs go into the predictor's cache.
+  void feed_predictor(const mx::array &h) {
+    Predictor &p = *predictor;
+    p.waiting = mx::concatenate({p.waiting, h}, 0);
+    const int n = p.waiting.shape(0) - 1;
+    if (n < kMaxWaiting)
+      return;
+    predict(embed(p.at, n), rows(p.waiting, 0, n), p.at);
+    p.at += n;
+    p.waiting = mx::contiguous(last_row(p.waiting));
   }
 
   void run(const std::vector<int> &batch, std::vector<float> &logits) {
@@ -612,28 +765,26 @@ struct MlxQwen4::Impl {
     for (const int id : batch)
       require(id >= 0 && id < c.vocab, "token id outside the vocabulary");
     tokens.insert(tokens.end(), batch.begin(), batch.end());
-    const auto read = [&](int at) {
-      return read_input(start + at, std::min(options.prefill_chunk, n - at));
+    const auto fetch = [&](int at) {
+      const int count = std::min(options.prefill_chunk, n - at);
+      return std::make_pair(embed(start + at, count), ngrams(start + at, count));
     };
-    std::future<Input> next;
+    std::future<std::pair<mx::array, mx::array>> next;
+    undoable = false;
     for (int at = 0; at < n; at += options.prefill_chunk) {
       const int count = std::min(options.prefill_chunk, n - at);
       tracing = !options.trace_dir.empty() && count <= kMaxTraced;
-      const Input in = next.valid() ? next.get() : read(at);
+      const auto in = next.valid() ? next.get() : fetch(at);
       // The disk works on the next batch while the GPU computes this one.
       if (at + count < n)
-        next = std::async(std::launch::async, read, at + count);
-      const mx::array out = graph(in, start + at, count, tracing);
-      std::vector<mx::array> work;
+        next = std::async(std::launch::async, fetch, at + count);
+      const mx::array h = graph(in.first, in.second, start + at, count);
+      const mx::array out = logits_of(tracing ? h : last_row(h), final_mixer);
+      if (predictor)
+        feed_predictor(h);
+      std::vector<mx::array> work = state();
       if (at + count == n || tracing)
         work.push_back(out);
-      for (const Layer &l : layers) {
-        if (l.recurrent)
-          work.insert(work.end(), {l.history, l.state});
-        else
-          work.insert(work.end(), {l.keys, l.values, l.raw, l.pooled});
-      }
-      work.push_back(ngram.history);
       for (const auto &kv : trace)
         work.push_back(kv.second);
       mx::eval(work);
@@ -653,6 +804,131 @@ struct MlxQwen4::Impl {
         logits.assign(row.data<float>(), row.data<float>() + c.vocab);
       }
     }
+  }
+
+  // Times passes of every size before the first prompt. The first pass of a size
+  // also compiles Metal kernels, which would otherwise count against drafting.
+  void calibrate() {
+    constexpr int kAt = 16; // position of the trial passes
+    if (kAt + kDrafts + 1 > options.context_size)
+      return;
+    using Clock = std::chrono::steady_clock;
+    std::vector<int> sizes = predictor->window->sizes();
+    sizes.insert(sizes.begin(), 1);
+    for (int round = 0; round < 3; ++round)
+      for (const int count : sizes) {
+        tokens.clear();
+        for (int i = 0; i < kAt + count; ++i)
+          tokens.push_back((1000 + 7919 * (i + count * round)) % c.vocab);
+        const auto begin = Clock::now();
+        undoable = count > 1;
+        const mx::array h = graph(embed(kAt, count), ngrams(kAt, count), kAt, count);
+        std::vector<mx::array> work = state();
+        work.push_back(mx::argmax(logits_of(h, final_mixer), -1));
+        mx::eval(work);
+        if (round > 0)
+          predictor->window->observe(
+              count, 0,
+              std::chrono::duration<double, std::milli>(Clock::now() - begin).count(), 0.0,
+              false, {});
+        if (count > 1)
+          keep_rows(1);
+        work = state();
+        work.push_back(logits_of(predict(embed(kAt, count), h, kAt), predictor->mixer));
+        mx::eval(work);
+      }
+    if (options.verbose) {
+      std::fprintf(stderr, "[MLX] draft: target pass");
+      for (const int count : sizes)
+        std::fprintf(stderr, " %d:%.0f", count, predictor->window->cost(count));
+      std::fprintf(stderr, " (tokens:ms)\n");
+    }
+  }
+
+  // One step with guesses: the target processes `token` together with what the
+  // predictor expects to follow, and keeps the guesses it would have picked.
+  template <class Pick>
+  void speculate(int token, bool greedy, const Pick &pick, std::vector<int> &next) {
+    using Clock = std::chrono::steady_clock;
+    const auto ms = [](Clock::time_point a, Clock::time_point b) {
+      return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const auto begin = Clock::now();
+    Predictor &p = *predictor;
+    const int start = int(tokens.size());
+    const bool drafted = p.draft_next;
+    tokens.push_back(token);
+    std::vector<float> confidence;
+    int count = 1;
+    // The disk looks up each token's n-gram rows while the GPU works on the next.
+    std::vector<int64_t> hashed;
+    std::vector<std::future<mx::array>> table;
+    const auto look_up = [&](int at) {
+      hashed.clear();
+      ngram_rows(size_t(at), hashed);
+      table.push_back(std::async(std::launch::async, [this, hashed] {
+        return read(*ngram_file, kNgramTable, hashed, 1);
+      }));
+    };
+    look_up(start);
+    if (drafted) {
+      mx::array h = predict(embed(p.at, start + 1 - p.at), p.waiting, p.at);
+      for (int i = 0;; ++i) {
+        const mx::array scores = logits_of(h, p.mixer);
+        const mx::array best = mx::argmax(scores, -1);
+        const mx::array sure = mx::exp(mx::subtract(mx::max(scores, -1),
+                                                    mx::logsumexp(scores, -1)));
+        const Layer &l = p.layer;
+        mx::eval({best, sure, h, l.keys, l.values, l.raw, l.pooled});
+        tokens.push_back(int(best.item<uint32_t>()));
+        confidence.push_back(sure.item<float>());
+        look_up(start + 1 + i);
+        if (i + 1 == kDrafts)
+          break;
+        // Its own guess; the next real pass overwrites this cache row.
+        h = predict(embed(start + 1 + i, 1), h, start + 1 + i);
+      }
+      p.at = start + 1;
+      p.waiting = mx::zeros({0, c.streams, c.hidden}, mx::float32);
+      count = p.window->choose(confidence);
+      tokens.resize(size_t(start + count));
+    }
+    const auto proposed = Clock::now();
+
+    std::vector<mx::array> table_rows;
+    for (auto &row : table)
+      table_rows.push_back(row.get());
+    table_rows.erase(table_rows.begin() + count, table_rows.end());
+    undoable = count > 1;
+    const mx::array h = graph(embed(start, count), mx::concatenate(table_rows, 0), start, count);
+    const mx::array scores = logits_of(h, final_mixer);
+    const mx::array best = mx::argmax(scores, -1);
+    std::vector<mx::array> work = state();
+    work.insert(work.end(), {h, greedy ? best : scores});
+    mx::eval(work);
+    int hits = 0;
+    for (int i = 0; i < count; ++i) {
+      const int t = greedy ? int(best.data<uint32_t>()[i])
+                           : pick(scores.data<float>() + size_t(i) * size_t(c.vocab));
+      next.push_back(t);
+      if (i + 1 == count || t != tokens[size_t(start + i + 1)])
+        break;
+      ++hits;
+    }
+    if (hits + 1 < count) {
+      keep_rows(hits + 1);
+      tokens.resize(size_t(start + hits + 1));
+    }
+    feed_predictor(rows(h, 0, hits + 1));
+    const auto end = Clock::now();
+    p.window->observe(count, hits, ms(proposed, end), ms(begin, proposed), drafted, confidence);
+    p.draft_next = p.window->should_draft();
+    ++spec_stats.steps;
+    spec_stats.rounds += drafted;
+    spec_stats.verified += uint64_t(count - 1);
+    spec_stats.accepted += uint64_t(hits);
+    spec_stats.draft_seconds += ms(begin, proposed) / 1000;
+    spec_stats.verify_seconds += ms(proposed, end) / 1000;
   }
 };
 
@@ -689,6 +965,15 @@ bool MlxQwen4::load(const std::string &path, const MlxSessionOptions &options,
     require(find(path, file), "no single GGUF model in " + path);
     m.main.open(file);
     m.c.load(m.main);
+    if (!options.draft_path.empty()) {
+      require(options.draft_path == "mtp", "Qwen4 drafts with its own block: --draft mtp");
+      require(m.main.has("blk." + std::to_string(m.c.layers) + ".nextn.eh_proj.weight"),
+              "the file has no multi-token prediction block");
+      m.predictor.emplace();
+      spec::WindowPolicy::Options policy;
+      policy.block = kDrafts + 1;
+      m.predictor->window = std::make_unique<spec::WindowPolicy>(policy);
+    }
     m.ops = {m.c.streams, m.c.hidden, m.c.key_heads, m.c.state, m.c.topk, m.c.eps};
     if (const auto at = file.rfind(kFirst); at != std::string::npos)
       m.second.open(std::string(file).replace(at, std::string(kFirst).size(), kSecond));
@@ -701,13 +986,19 @@ bool MlxQwen4::load(const std::string &path, const MlxSessionOptions &options,
     if (!options.trace_dir.empty())
       std::filesystem::create_directories(options.trace_dir);
     m.build_plan();
-    mx::set_cache_limit(64ull << 20);
+    // Room to reuse the buffers of one pass in the next. With guesses the old
+    // delta-net states stay alive for a pass, so their buffers alternate.
+    mx::set_cache_limit((m.predictor ? 320ull : 64ull) << 20);
     // Otherwise macOS compresses and swaps the weights between uses.
     if (m.plan.budget != 0 && mx::metal::is_available())
       mx::set_wired_limit(std::min(m.plan.budget, m.plan.recommended_working_set));
     m.main.skip_file_cache();
     m.load_weights();
     m.reset();
+    if (m.predictor) {
+      m.calibrate();
+      m.reset();
+    }
     mx::clear_cache();
     if (options.verbose)
       std::fprintf(stderr, "[MLX] Qwen4: %d layers, %.2f GiB resident, context %d\n",
@@ -730,6 +1021,27 @@ bool MlxQwen4::forward(const std::vector<int> &tokens, std::vector<float> &logit
     return false;
   }
 }
+
+bool MlxQwen4::step(int token, const MlxSamplingOptions &sampling, std::vector<int> &next,
+                    std::string &error) {
+  Impl &m = *impl_;
+  if (!m.predictor || !m.options.trace_dir.empty() || token < 0 || token >= m.c.vocab ||
+      int(m.tokens.size()) + kDrafts + 1 > m.options.context_size)
+    return MlxModel::step(token, sampling, next, error);
+  try {
+    m.speculate(token, sampling.temperature <= 0.0f,
+                [&](const float *row) {
+                  return sample(std::vector<float>(row, row + m.c.vocab), sampling);
+                },
+                next);
+    return true;
+  } catch (const std::exception &e) {
+    error = e.what();
+    return false;
+  }
+}
+
+MlxModel::DraftStats MlxQwen4::draft_stats() const { return impl_->spec_stats; }
 
 int MlxQwen4::prefill_batch(int) const { return impl_->options.context_size; }
 

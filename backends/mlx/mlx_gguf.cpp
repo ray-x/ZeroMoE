@@ -329,12 +329,12 @@ mx::array MlxGguf::vector(const std::string &name) const {
 MlxQuantizedWeight MlxGguf::matrix(const std::string &name,
                                    mx::Dtype scales_type) const {
   const Tensor &t = at(name);
-  if (t.shape.size() != 2)
+  if (t.shape.size() != 2 && t.shape.size() != 3)
     throw std::runtime_error("expected a matrix: " + name);
   if (t.type == kF32 || t.type == kF16 || t.type == kBF16)
     return quantize_matrix(vector(name), 32, 4);
   const std::vector<uint8_t> raw = read(t);
-  const int rows = t.shape[0], cols = t.shape[1];
+  const int cols = t.shape.back(), rows = t.shape[0] * (t.shape.size() == 3 ? t.shape[1] : 1);
   const size_t values_per_block = block_of(t.type).values;
   const size_t blocks = size_t(rows) * size_t(cols) / values_per_block;
 
