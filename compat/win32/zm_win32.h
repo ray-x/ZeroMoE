@@ -18,11 +18,16 @@
 #include <fcntl.h>
 #include <io.h>
 #include <process.h>
+#include <malloc.h>
 #include <stdio.h>
 #include <stdlib.h>
 #ifdef ZM_WIN32_STDC
 #undef __STDC__
 #undef ZM_WIN32_STDC
+#endif
+
+#ifndef alloca
+#define alloca _alloca
 #endif
 
 #include <cstddef>

@@ -1490,7 +1490,8 @@ else()
     # kernels_cpu) failed to link with undefined SafetensorsAdapter symbols
     # regardless of platform, unrelated to Apple Silicon vs x86 below.
     list(APPEND ZEROMOE_CPU_KERNEL_SRCS
-        models/base/safetensors_adapter.cpp)
+        models/base/safetensors_adapter.cpp
+        models/qwen/sched_early_cpu_unavailable.cpp)
     if(ZEROMOE_APPLE_SILICON)
         list(APPEND ZEROMOE_CPU_KERNEL_SRCS backends/cpu/kernels_cpu_neon.cpp)
         message(STATUS "ZeroMoE: using ARM NEON CPU kernel backend")

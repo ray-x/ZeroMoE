@@ -204,7 +204,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$CCACHE_DIR"
-          for part in ccache-parts/*.tar; do tar -C "$CCACHE_DIR" -xf "$part"; done
+          shopt -s nullglob
+          parts=(ccache-parts/*.tar)
+          if [ "${#parts[@]}" -eq 0 ]; then
+            echo "::error::No ccache artifacts for ${{ matrix.platform }}; its object shards did not succeed."
+            exit 1
+          fi
+          for part in "${parts[@]}"; do tar -C "$CCACHE_DIR" -xf "$part"; done
           rm -rf ccache-parts
           ccache -z
       - name: Configure
