@@ -292,7 +292,8 @@ class ExpertStore {
       return;
     int ok = 0;
     for (int k = 0; k < 3; ++k)
-      if (cfg_.pin_fn(arena_->ptr(layer, expert, k), (size_t)arena_->plane_bytes(layer, k)))
+      if (arena_->plane_bytes(layer, k) == 0 ||  // absent plane: nothing to register
+          cfg_.pin_fn(arena_->ptr(layer, expert, k), (size_t)arena_->plane_bytes(layer, k)))
         ++ok;
       else
         break;
@@ -302,7 +303,8 @@ class ExpertStore {
     } else {
       pin_fail_.fetch_add(1, std::memory_order_relaxed);
       for (int k = 0; k < ok; ++k)
-        cfg_.unpin_fn(arena_->ptr(layer, expert, k));  // partially registered: undo
+        if (arena_->plane_bytes(layer, k))
+          cfg_.unpin_fn(arena_->ptr(layer, expert, k));  // partially registered: undo
     }
   }
   void unpin_expert(int layer, int expert) {
@@ -310,7 +312,8 @@ class ExpertStore {
     if (!f)
       return;
     for (int k = 0; k < 3; ++k)
-      cfg_.unpin_fn(arena_->ptr(layer, expert, k));
+      if (arena_->plane_bytes(layer, k))
+        cfg_.unpin_fn(arena_->ptr(layer, expert, k));
     f = 0;
   }
 

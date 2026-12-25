@@ -22,6 +22,7 @@
 #include <charconv>
 #include <cmath>
 #include <limits>
+#include <iterator>
 #include <map>
 #include <stdexcept>
 #include <type_traits>
@@ -37,8 +38,9 @@ inline constexpr long kMinimumConfigurableMemGuardFloorMiB = 4608;
 // GLM-DSA. The GLM graph implementation is shared with Ling, but that is a
 // topology fact, not a settings family: Ling has its own row and inherits the
 // Glm one through family_inherits().
-enum class Family : uint8_t { Other, MiMo2, Ling, Glm, Qwen };
-inline constexpr size_t kFamilyCount = static_cast<size_t>(Family::Qwen) + 1;
+enum class Family : uint8_t { Other, MiMo2, Ling, Glm, Qwen, NemoChonk };
+inline constexpr Family kFamilies[] = {Family::Other, Family::MiMo2, Family::Ling, Family::Glm, Family::Qwen, Family::NemoChonk};
+inline constexpr size_t kFamilyCount = std::size(kFamilies);
 enum class Source : uint8_t { Default, Family, Toml, Env, Cli };
 
 // Which adapters consume a setting. This is declared per field instead of being
@@ -53,7 +55,7 @@ template <class... Fs> constexpr FamilyMask claims_for(Fs... fs) {
   return (FamilyMask{0} | ... | family_bit(fs));
 }
 inline constexpr FamilyMask kClaimAll =
-    claims_for(Family::Other, Family::MiMo2, Family::Ling, Family::Glm, Family::Qwen);
+    claims_for(Family::Other, Family::MiMo2, Family::Ling, Family::Glm, Family::Qwen, Family::NemoChonk);
 
 // Ling's default and hybrid graph modes run the GLM graph, so Ling starts from
 // the Glm settings row. The link is one-directional: Glm never reads Ling names
@@ -304,18 +306,18 @@ inline const std::vector<Field<long>> &long_fields() {
       {"phase_cache_reserve_mib", ZEROMOE_SETTINGS_REF(tun.phase_cache_reserve_mib), 512, Parse::IntStrict,
        kClaimAll, {}, false},
       {"prefill_chunk", ZEROMOE_SETTINGS_REF(tun.prefill_chunk), 0, Parse::IntAtoi,
-       claims_for(F::MiMo2, F::Ling, F::Glm, F::Other), {}, false},
+       claims_for(F::MiMo2, F::Ling, F::Glm, F::Other, F::NemoChonk), {}, false},
       {"prefill_min_batch", ZEROMOE_SETTINGS_REF(tun.prefill_min_batch), 64, Parse::IntStrict,
        claims_for(F::MiMo2, F::Ling), {}, false},
       {"prefill_op_offload", ZEROMOE_SETTINGS_REF(tun.prefill_op_offload), -1, Parse::TriState,
-       claims_for(F::MiMo2, F::Glm, F::Qwen),
+       claims_for(F::MiMo2, F::Glm, F::Qwen, F::NemoChonk),
        {}, false},
       {"prefill_offload_min_tokens", ZEROMOE_SETTINGS_REF(tun.prefill_offload_min_tokens), 256, Parse::IntStrict,
-       claims_for(F::MiMo2), {}, false},
+       claims_for(F::MiMo2, F::NemoChonk), {}, false},
       {"offload_pinned_pct", ZEROMOE_SETTINGS_REF(tun.offload_pinned_pct), 50, Parse::IntStrict,
-       claims_for(F::MiMo2), {}, false},
+       claims_for(F::MiMo2, F::NemoChonk), {}, false},
       {"offload_pin", ZEROMOE_SETTINGS_REF(tun.offload_pin), 1, Parse::FlagUnlessOff,
-       claims_for(F::MiMo2), {}, false},
+       claims_for(F::MiMo2, F::NemoChonk), {}, false},
       {"offload_async", ZEROMOE_SETTINGS_REF(tun.offload_async), 0, Parse::FlagOn,
        claims_for(F::Glm), {}, false},
       {"offload_retarget", ZEROMOE_SETTINGS_REF(tun.offload_retarget), 1, Parse::FlagUnlessOff,
@@ -333,7 +335,7 @@ inline const std::vector<Field<long>> &long_fields() {
       {"offload_first_layer", ZEROMOE_SETTINGS_REF(tun.offload_first_layer), -1, Parse::IntAtoi,
        claims_for(F::Glm), {}, false},
       {"gpu_assist_slots", ZEROMOE_SETTINGS_REF(tun.gpu_assist_slots), 0, Parse::IntStrict,
-       claims_for(F::MiMo2, F::Glm),
+       claims_for(F::MiMo2, F::Glm, F::NemoChonk),
        {}, false},
       {"use_gpu1", ZEROMOE_SETTINGS_REF(tun.use_gpu1), 1, Parse::FlagUnlessOff,
        claims_for(F::MiMo2), {}, false},
@@ -406,7 +408,7 @@ inline const std::vector<Field<long>> &long_fields() {
       {"cpu_lm_head", ZEROMOE_SETTINGS_REF(tun.cpu_lm_head), 0, Parse::FlagOn,
        claims_for(F::Glm), {}, false},
       {"gpu_assist2_slots", ZEROMOE_SETTINGS_REF(tun.gpu_assist2_slots), 1, Parse::IntAtoi,
-       claims_for(F::Glm, F::MiMo2),
+       claims_for(F::Glm, F::MiMo2, F::NemoChonk),
        {}, false},
       {"promo_cap", ZEROMOE_SETTINGS_REF(tun.promo_cap), 12, Parse::IntStrict,
        claims_for(Family::Qwen), {}, false},
@@ -525,7 +527,7 @@ inline const std::vector<Field<long>> &long_fields() {
 inline const std::vector<Field<double>> &real_fields() {
   static const std::vector<Field<double>> t = {
       {"offload_ddr_gib", ZEROMOE_SETTINGS_REF(tun.offload_ddr_gib), -1.0, Parse::RealOrAuto,
-       claims_for(Family::MiMo2, Family::Glm),
+       claims_for(Family::MiMo2, Family::Glm, Family::NemoChonk),
        {}, false},
       {"offload_pinned_fraction", ZEROMOE_SETTINGS_REF(tun.offload_pinned_fraction), 0.5, Parse::RealOrAuto,
        claims_for(Family::Glm), {}, false},
@@ -538,9 +540,9 @@ inline const std::vector<Field<double>> &real_fields() {
       {"soft_pin_gib", ZEROMOE_SETTINGS_REF(tun.soft_pin_gib), 6.0, Parse::RealOrAuto,
        claims_for(Family::Qwen), {}, false},
       {"gpu1_hot_gib", ZEROMOE_SETTINGS_REF(tun.gpu1_hot_gib), 0.0, Parse::RealOrAuto,
-       claims_for(Family::Glm, Family::Qwen), {}, false},
+       claims_for(Family::Glm, Family::Qwen, Family::NemoChonk), {}, false},
       {"core_hot_gib", ZEROMOE_SETTINGS_REF(tun.core_hot_gib), -1.0, Parse::RealOrAuto,
-       claims_for(Family::Glm), {}, false},
+       claims_for(Family::Glm, Family::NemoChonk), {}, false},
       {"graph_pin_gb", ZEROMOE_SETTINGS_REF(tun.graph_pin_gb), 0.0, Parse::RealOrAuto,
        claims_for(Family::Glm), {}, false},
       {"graph_resident_gb", ZEROMOE_SETTINGS_REF(tun.graph_resident_gb), 0.0, Parse::RealOrAuto,
@@ -554,7 +556,7 @@ inline const std::vector<Field<double>> &real_fields() {
 inline const std::vector<Field<std::string>> &text_fields() {
   static const std::vector<Field<std::string>> t = {
       {"offload_usage_file", ZEROMOE_SETTINGS_REF(tun.offload_usage_file), std::string(), Parse::Text,
-       claims_for(Family::MiMo2, Family::Glm),
+       claims_for(Family::MiMo2, Family::Glm, Family::NemoChonk),
        {}, false},
       {"route_tap", ZEROMOE_SETTINGS_REF(tun.route_tap), std::string(), Parse::Text,
        claims_for(Family::Glm), {}, false},
@@ -567,7 +569,7 @@ inline const std::vector<Field<std::string>> &text_fields() {
       {"gpu1_layers", ZEROMOE_SETTINGS_REF(tun.gpu1_layers), std::string(), Parse::Text,
        claims_for(Family::Glm, Family::Qwen), {}, false},
       {"usage_record_file", ZEROMOE_SETTINGS_REF(diag.usage_record_file), std::string(), Parse::Text,
-       claims_for(Family::MiMo2, Family::Glm), {}, true},
+       claims_for(Family::MiMo2, Family::Glm, Family::NemoChonk), {}, true},
       {"diag_dump_dir", ZEROMOE_SETTINGS_REF(diag.diag_dump_dir), std::string(), Parse::Text,
        claims_for(Family::Qwen), {}, true},
       {"prefill_boundary_dump", ZEROMOE_SETTINGS_REF(diag.prefill_boundary_dump), std::string(), Parse::Text,
@@ -680,6 +682,7 @@ inline const char *family_name(Family fam) {
   case Family::Ling: return "ling";
   case Family::Glm: return "glm";
   case Family::Qwen: return "qwen4exp";
+  case Family::NemoChonk: return "nemochonk";
   }
   throw std::invalid_argument("unknown graph family");
 }
@@ -744,8 +747,8 @@ inline const char *meaning(const std::string &name) {
       {"prefill_prefetch", "GLM prefill prefetch: -1 auto (on with second GPU), 0 off, 1 on."},
       {"prefill_split", "GLM prefill prefetch ring: the core GPU's share (0..1) of each layer's cold experts, the rest goes to the second GPU. \"auto\" balances the two GPUs' PCIe links (link speed x lanes); an explicit value far from that share logs a warning."},
       {"prefill_ahead", "GLM prefill read-ahead layers (0 disables)."},
-      {"gpu1_hot_gib", "Hot-expert budget on the second GPU, in GiB (0 disables). GLM: unset or auto fills the free VRAM."},
-      {"core_hot_gib", "GLM hot-expert budget on the CoreEngine GPU, in GiB (0 disables; unset or auto fills the VRAM dense weights and the graph do not need)."},
+      {"gpu1_hot_gib", "Hot-expert budget on the second GPU, in GiB (0 disables). GLM and NemoChonk: unset or auto fills the free VRAM."},
+      {"core_hot_gib", "GLM and NemoChonk hot-expert budget on the CoreEngine GPU, in GiB (0 disables; unset or auto fills the VRAM dense weights and the graph do not need)."},
       {"window_assist_slots", "GLM speculative decode windows (more than one token per pass): GPU-assist slots on the trunk GPU. A window has several times a token's cold experts, so it uses more slots than single-token decode."},
       {"window_assist2_slots", "GLM speculative decode windows: GPU-assist slots on the second GPU (its link is slower; more than 2 stalls the tail)."},
       {"promote_budget", "GLM decode: copy up to this many frequently routed cold experts per token from pinned DDR into free VRAM cache slots (0 disables)."},
@@ -1167,7 +1170,7 @@ inline std::string settings_reference() {
     out += "\ngraph_" + std::string(f.name) + (f.diagnostic ? " [diagnostic]\n  " : " [tuning]\n  ");
     out += meaning(f.name);
     out += "\n  Family defaults:";
-    for (Family fam : {Family::Other, Family::MiMo2, Family::Ling, Family::Glm, Family::Qwen}) {
+    for (Family fam : kFamilies) {
       if (!detail::reads(f, fam)) continue;
       auto defaults = resolve_settings(fam, [](const char *) -> const char * { return nullptr; });
       out += " " + std::string(family_name(fam)) + "=" + setting_value(f, f.ref(defaults).value);

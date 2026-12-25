@@ -13,6 +13,7 @@ CPUModelBackend::create(const GGUFFile &model_file) {
   switch (fam) {
   case ModelFamily::Inkling2Loop:
   case ModelFamily::MiniCPM5:
+  case ModelFamily::NemoChonk:
     return nullptr;
 
   case ModelFamily::Qwen: {

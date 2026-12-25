@@ -52,7 +52,7 @@ bool wanted(const std::string &name) {
                           "attn_out", "ffn_inp", "ffn_moe_logits",
                           "ffn_moe_probs", "ffn_moe_probs_biased", "ffn_moe_topk",
                           "ffn_moe_weights_scaled", "ffn_out", "attn_norm", "ffn_norm",
-                          "ffn_moe_out", "l_out",
+                          "ffn_moe_out", "l_out", "indexer_top_k",
                           "result_norm", "result_output"}) {
     const std::string prefix(tag);
     if (name == prefix) return true;
@@ -144,7 +144,7 @@ int main(int argc, char **argv) {
     mp.use_extra_bufts = false;
     const bool cpu_experts = std::getenv("INKLING_TRACE_CPU_EXPERTS") != nullptr;
     const llama_model_tensor_buft_override expert_overrides[] = {
-        {R"(^blk\.[0-9]+\.ffn_(gate_up|down)_exps\.weight$)", ggml_backend_cpu_buffer_type()},
+        {R"(^blk\.[0-9]+\.ffn_(gate_up|gate|up|down)_exps\.weight$)", ggml_backend_cpu_buffer_type()},
         {nullptr, nullptr},
     };
     if (cpu_experts)

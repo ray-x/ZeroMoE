@@ -71,6 +71,9 @@ add_test(NAME inkling2_spec COMMAND inkling2_spec_test)
 add_executable(minicpm5_spec_test tests/test_minicpm5_spec.cpp)
 target_include_directories(minicpm5_spec_test PRIVATE models/base memory core models/graph backends/cpu)
 add_test(NAME minicpm5_spec COMMAND minicpm5_spec_test)
+add_executable(nemochonk_spec_test tests/test_nemochonk_spec.cpp)
+target_include_directories(nemochonk_spec_test PRIVATE models/base memory core models/graph backends/cpu)
+add_test(NAME nemochonk_spec COMMAND nemochonk_spec_test)
 if(TARGET PkgConfig::PCRE2)
     add_executable(inkling2_tokenizer_test tests/test_inkling2_tokenizer.cpp)
     target_include_directories(inkling2_tokenizer_test PRIVATE models/base memory core models/graph backends/cpu)
@@ -80,8 +83,12 @@ if(TARGET PkgConfig::PCRE2)
     target_include_directories(minicpm5_tokenizer_test PRIVATE models/base memory core models/graph backends/cpu)
     zeromoe_enable_inkling_tokenizer(minicpm5_tokenizer_test PRIVATE)
     add_test(NAME minicpm5_tokenizer COMMAND minicpm5_tokenizer_test)
+    add_executable(nemochonk_tokenizer_test tests/test_nemochonk_tokenizer.cpp)
+    target_include_directories(nemochonk_tokenizer_test PRIVATE models/base memory core models/graph backends/cpu)
+    zeromoe_enable_inkling_tokenizer(nemochonk_tokenizer_test PRIVATE)
+    add_test(NAME nemochonk_tokenizer COMMAND nemochonk_tokenizer_test)
 else()
-    message(STATUS "ZeroMoE: PCRE2 not found; the Inkling and MiniCPM5 tokenizers will reject models until rebuilt with libpcre2-8")
+    message(STATUS "ZeroMoE: PCRE2 not found; the Inkling, MiniCPM5 and NemoChonk tokenizers will reject models until rebuilt with libpcre2-8")
 endif()
 
 add_executable(mtp_graph_contract_test EXCLUDE_FROM_ALL
@@ -975,6 +982,7 @@ if(GGML_CUDA)
         models/mimo/ggml_mimo2_graph.cpp
         models/base/inkling2_graph.cpp
         models/base/minicpm5_graph.cpp
+        models/base/nemochonk_graph.cpp
         models/base/inkling2_dspark.cpp
         models/graph/full_graph_models.cpp
         ${ZEROMOE_CUDA_SRCS}
@@ -1121,6 +1129,7 @@ if(GGML_CUDA)
         models/mimo/ggml_mimo2_graph.cpp
         models/base/inkling2_graph.cpp
         models/base/minicpm5_graph.cpp
+        models/base/nemochonk_graph.cpp
         models/base/inkling2_dspark.cpp
         models/base/safetensors_adapter.cpp
         models/graph/full_graph_models.cpp

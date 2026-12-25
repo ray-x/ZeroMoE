@@ -59,6 +59,7 @@ enum class ModelFamily {
   MiMo2,      // MiMo V2 family: mixed full/SWA GQA, sigmoid-routed MoE.
   Inkling2Loop, // Inkling-2 MoE ("inkling2_loop" and "inkling2").
   MiniCPM5,    // MiniCPM5 MoE ("minicpm5_moe"): gated GQA, sigmoid-routed MoE plus a shared expert.
+  NemoChonk,   // Mistral 5 Flash ("nemochonk"): recurrent GDP + sparse MQA layers, latent MoE, three residual streams.
   Llama,       // Llama-family (dense FFN, standard attention)
   Qwen, // Qwen MoE family (Qwen3.6-35B-A3B and later) — hybrid SSM + DenseQKV
         // + MoE
@@ -100,6 +101,8 @@ inline ModelFamily detect_model_family(const GGUFFile &model_file) {
     return ModelFamily::Inkling2Loop;
   if (arch == "minicpm5_moe")
     return ModelFamily::MiniCPM5;
+  if (arch == "nemochonk")
+    return ModelFamily::NemoChonk;
   if (arch == "llama")
     return ModelFamily::Llama;
   if (arch == "qwen" || arch == "qwen2" || arch == "qwen2moe" ||

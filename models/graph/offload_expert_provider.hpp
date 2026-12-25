@@ -65,6 +65,10 @@ struct OffloadProfile {
   std::function<bool(void *, size_t)> pin_fn;
   std::function<void(void *)> unpin_fn;
   const char *log_tag = "[OFFLOAD]";
+  // The experts are up/down only (no ffn_gate_exps tensor).
+  bool gateless_experts = false;
+  // Set when expert layers are not one contiguous tail; unset = every layer from first_layer has experts.
+  std::function<bool(int)> layer_has_experts;
 };
 
 // Pool size from the memory this process may use: MemAvailable (or the cgroup
@@ -145,11 +149,20 @@ inline bool make_store_config(const StreamingEngine &engine,
   sc.log_tag = profile.log_tag;
   for (int l = profile.first_layer; l < profile.first_layer + n_layers; ++l) {
     std::array<uint64_t, 3> pb{};
+    // A layer without routed experts (dense or FFN-less, in the middle of the stack) stores nothing.
+    if (profile.layer_has_experts && !profile.layer_has_experts(l)) {
+      sc.plane_bytes.push_back(pb);
+      continue;
+    }
     int k = 0;
     for (const char *stem : {"ffn_gate_exps.weight", "ffn_up_exps.weight",
                              "ffn_down_exps.weight"}) {
       const GGUFTensor *m =
           model_tensor(engine, "blk." + std::to_string(l) + "." + stem);
+      if (!m && k == 0 && profile.gateless_experts) {  // zero bytes: no gate plane
+        ++k;
+        continue;
+      }
       if (!m || m->size_bytes % (uint64_t)c.n_experts != 0)
         return fail("layer " + std::to_string(l) + " " + stem + " missing/uneven");
       pb[(size_t)k] = m->size_bytes / (uint64_t)c.n_experts;
@@ -199,6 +212,10 @@ inline size_t seed_store(zeromoe::offload::ExpertStore &store,
                          const SeedExclusions *exclusions, const char *tag) {
   auto ranked = zeromoe::offload::rank_hottest_first(usage_file, first_layer,
                                                        n_layers, n_experts);
+  // Layers without routed experts hold no planes.
+  std::erase_if(ranked, [&](const zeromoe::offload::ExpertKey &k) {
+    return store.arena().plane_bytes(k.layer, 1) == 0;
+  });
   if (exclusions) {
     const auto in_set = [](const std::vector<std::vector<uint8_t>> &m,
                            const zeromoe::offload::ExpertKey &k) {
@@ -292,6 +309,7 @@ inline std::shared_ptr<GpuAssistShared> make_assist_ring(
       if (layer_ok(l))
         s->plane_cap[p] =
             std::max<size_t>(s->plane_cap[p], (size_t)arena.plane_bytes(l, p));
+    if (s->plane_cap[p] == 0) continue;  // the experts have no such plane
     s->ring[p] =
         ggml_backend_alloc_buffer(s->be, s->plane_cap[p] * (size_t)s->slots + 4096);
     ok = s->ring[p] != nullptr;

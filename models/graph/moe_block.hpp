@@ -91,7 +91,7 @@ inline ggml_tensor *build_routed_branch(const MoEBlockSpec &spec,
                                         const moe_routed::ExpertWeights &w,
                                         ggml_tensor *ids, ggml_tensor *weights,
                                         ggml_backend_t pin_backend = nullptr) {
-  if (!w.down || !ids || !weights || (!w.gate_up && (!w.gate || !w.up)))
+  if (!w.valid() || !ids || !weights)
     return nullptr;
   const moe_routed::FfnNodes ffn = moe_routed::expert_ffn(
       bg.ctx, w, input3, ids, bl.swiglu_clamp, bl.swiglu_clamp_fused);

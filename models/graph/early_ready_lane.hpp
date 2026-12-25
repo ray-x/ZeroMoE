@@ -322,16 +322,17 @@ struct EarlyReadyLane {
     const bool fused_builder_requested = static_cast<bool>(cold_builder);
     bool fused_builder_used = false;
     n_tok = ntok < 1 ? 1 : ntok;
-    ggml_tensor *gate = w.gate_up ? w.gate_up : w.gate;
+    if (!w.valid()) return false;
+    ggml_tensor *gate = w.gate_up ? w.gate_up : w.gate;  // null when the experts have no gate matrix
     ggml_tensor *up = w.gate_up ? nullptr : w.up;
     ggml_tensor *down = w.down;
     cpu = backend; device = dev; d = dim; k = topk;
-    n_experts = gate->ne[2];
+    n_experts = down->ne[2];
     cpu_remap = static_cast<int32_t *>(remap->data);
     cpu_mask = static_cast<float *>(mask->data);
     original_remap.assign(cpu_remap, cpu_remap + n_experts);
     original_mask.assign(cpu_mask, cpu_mask + n_experts);
-    expert_bytes = ggml_row_size(gate->type, gate->ne[0]) * gate->ne[1] +
+    expert_bytes = (gate ? ggml_row_size(gate->type, gate->ne[0]) * gate->ne[1] : 0) +
                    (up ? ggml_row_size(up->type, up->ne[0]) * up->ne[1] : 0) +
                    ggml_row_size(down->type, down->ne[0]) * down->ne[1];
     {
@@ -409,8 +410,9 @@ struct EarlyReadyLane {
     if (w.gate_up) {
       private_w.gate_up = alias(ctx, w.gate_up);
     } else {
-      private_w.gate = alias(ctx, w.gate);
+      if (w.gate) private_w.gate = alias(ctx, w.gate);
       private_w.up = alias(ctx, w.up);
+      private_w.relu2_clamp = w.relu2_clamp;
     }
     private_w.down = alias(ctx, down);
     if (cold_builder) {
@@ -455,9 +457,9 @@ struct EarlyReadyLane {
     return prepared;
   }
 
-  // Builds the private GPU graph for up to shared->slots cold experts. Separate gate/up/down tensors only.
+  // Builds the private GPU graph for up to shared->slots cold experts. Separate gate/up/down tensors only (gate may be absent).
   bool prepare_gpu_assist(const moe_routed::ExpertWeights &w, std::shared_ptr<GpuAssistShared> shared, int which = 0) {
-    if (!shared || !shared->be || w.gate_up || !w.gate || !w.up || !w.down || which < 0 || which > 1) return false;
+    if (!shared || !shared->be || w.gate_up || !w.valid() || which < 0 || which > 1) return false;
     Assist &assist = assists[which];
     assist.keep = shared;
     assist.be = shared->be;
@@ -468,6 +470,7 @@ struct EarlyReadyLane {
     ggml_tensor *src[3] = {w.gate, w.up, w.down};
     moe_routed::ExpertWeights rw;
     for (int i = 0; i < 3; ++i) {
+      if (!src[i]) continue;
       assist.ring[i] = ggml_new_tensor_3d(assist.ctx, src[i]->type, src[i]->ne[0], src[i]->ne[1], assist.slots);
       if (!assist.ring[i] || assist.ring[i]->nb[2] != src[i]->nb[2] ||
           ggml_nbytes(assist.ring[i]) > shared->plane_cap[i] * static_cast<size_t>(assist.slots) ||
@@ -476,7 +479,7 @@ struct EarlyReadyLane {
         return false;
       assist.plane[i] = assist.ring[i]->nb[2];
     }
-    rw.gate = assist.ring[0]; rw.up = assist.ring[1]; rw.down = assist.ring[2];
+    rw.gate = assist.ring[0]; rw.up = assist.ring[1]; rw.down = assist.ring[2]; rw.relu2_clamp = w.relu2_clamp;
     assist.x = ggml_new_tensor_3d(assist.ctx, GGML_TYPE_F32, d, 1, n_tok);
     assist.ids = ggml_new_tensor_2d(assist.ctx, GGML_TYPE_I32, k, n_tok);
     assist.w = ggml_new_tensor_3d(assist.ctx, GGML_TYPE_F32, 1, k, n_tok);
@@ -492,7 +495,7 @@ struct EarlyReadyLane {
 
   // Ring tensors alias `bufs[plane]` at their base, `slots` experts each with this layer's own expert stride.
   bool prepare_staged(const moe_routed::ExpertWeights &w, ggml_backend_t be, ggml_backend_buffer_t bufs[3], int slots) {
-    if (!be || w.gate_up || !w.gate || !w.up || !w.down || slots <= 0) return false;
+    if (!be || w.gate_up || !w.valid() || slots <= 0) return false;
     StagedRing &S = staged;
     S.be = be;
     S.slots = slots;
@@ -500,15 +503,16 @@ struct EarlyReadyLane {
     S.ctx = ggml_init({meta, nullptr, true});
     if (!S.ctx) return false;
     ggml_tensor *src[3] = {w.gate, w.up, w.down};
-    ggml_tensor *ring[3];
+    ggml_tensor *ring[3] = {nullptr, nullptr, nullptr};
     for (int i = 0; i < 3; ++i) {
+      if (!src[i]) continue;
       ring[i] = ggml_new_tensor_3d(S.ctx, src[i]->type, src[i]->ne[0], src[i]->ne[1], slots);
       if (!ring[i] || ring[i]->nb[2] != src[i]->nb[2] || ggml_nbytes(ring[i]) > ggml_backend_buffer_get_size(bufs[i]) ||
           ggml_backend_tensor_alloc(bufs[i], ring[i], ggml_backend_buffer_get_base(bufs[i])) != GGML_STATUS_SUCCESS)
         return false;
     }
     moe_routed::ExpertWeights rw;
-    rw.gate = ring[0]; rw.up = ring[1]; rw.down = ring[2];
+    rw.gate = ring[0]; rw.up = ring[1]; rw.down = ring[2]; rw.relu2_clamp = w.relu2_clamp;
     S.x = ggml_new_tensor_3d(S.ctx, GGML_TYPE_F32, d, 1, 1);
     S.ids = ggml_new_tensor_2d(S.ctx, GGML_TYPE_I32, k, 1);
     S.w = ggml_new_tensor_3d(S.ctx, GGML_TYPE_F32, 1, k, 1);
@@ -963,7 +967,8 @@ struct EarlyReadyLane {
           if (best == 0 || !expert_planes(owned[cursor], planes)) { ++load[0]; continue; }
           Assist &A = assists[best - 1];
           for (int pl = 0; pl < 3; ++pl)
-            ggml_backend_tensor_set_async(A.be, A.ring[pl], planes[pl],
+            if (A.ring[pl])
+              ggml_backend_tensor_set_async(A.be, A.ring[pl], planes[pl],
                                           static_cast<size_t>(n_assisted[best - 1]) * A.plane[pl], A.plane[pl]);
           assisted[best - 1][n_assisted[best - 1]++] = owned[cursor];
           ++load[best];
@@ -983,7 +988,8 @@ struct EarlyReadyLane {
           const void *planes[3];
           if (!expert_planes(owned[cursor], planes)) continue;
           for (int pl = 0; pl < 3; ++pl)
-            ggml_backend_tensor_set_async(A.be, A.ring[pl], planes[pl],
+            if (A.ring[pl])
+              ggml_backend_tensor_set_async(A.be, A.ring[pl], planes[pl],
                                           static_cast<size_t>(n_assisted[a]) * A.plane[pl], A.plane[pl]);
           assisted[a][n_assisted[a]++] = owned[cursor];
           ++taken;

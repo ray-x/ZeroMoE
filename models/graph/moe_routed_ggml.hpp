@@ -145,14 +145,24 @@ inline ggml_tensor *route_weights(ggml_context *ctx, const RouterSpec &spec,
 }
 
 // One routed branch's expert tensors. Either gate_up (gate rows then up rows
-// per expert) or both gate and up must be set.
+// per expert) or both gate and up must be set. A model whose experts have no
+// gate matrix sets `relu2_clamp` > 0 and leaves gate null: its activation is
+// relu_clamp_sqr() of the up projection.
 struct ExpertWeights {
   ggml_tensor *gate_up = nullptr;
   ggml_tensor *gate = nullptr;
   ggml_tensor *up = nullptr;
   ggml_tensor *down = nullptr;
-  bool valid() const { return down && (gate_up || (gate && up)); }
+  float relu2_clamp = 0.0f;
+  bool gateless() const { return relu2_clamp > 0.0f && !gate_up && !gate; }
+  bool valid() const { return down && (gate_up || (up && (gate || gateless()))); }
 };
+
+// relu(c * tanh(x / c))^2, in llama.cpp's operation order (src/models/nemochonk.cpp).
+inline ggml_tensor *relu_clamp_sqr(ggml_context *ctx, ggml_tensor *x, float c) {
+  ggml_tensor *t = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, x, 1.0f / c)), c);
+  return ggml_sqr(ctx, ggml_relu(ctx, t));
+}
 
 struct FfnNodes {
   ggml_tensor *gate_up = nullptr;  // only on the merged path
@@ -235,6 +245,12 @@ inline FfnNodes expert_ffn_with_projection_ids(
     float clamp = 0.0f, bool clamp_fused = false,
     bool fuse_gate_up_pair = false, bool clamp_single_op = false) {
   FfnNodes n;
+  if (w.gateless()) {
+    n.up = mul_mat_id_any(ctx, w.up, input3, up_ids ? up_ids : gate_ids);
+    n.act = relu_clamp_sqr(ctx, n.up, w.relu2_clamp);
+    n.down = mul_mat_id_any(ctx, w.down, n.act, down_ids ? down_ids : gate_ids);
+    return n;
+  }
   if (fuse_gate_up_pair && !w.gate_up) {
     n.gate_up = ggml_mul_mat_id_pair(ctx, w.gate, w.up, input3, gate_ids);
     const int64_t tokens = input3->ne[2];

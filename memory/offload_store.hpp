@@ -482,7 +482,13 @@ public:
   bool contains(int layer, int expert) const override {
     auto it = layers_.find(layer);
     if (it == layers_.end()) return false;
-    for (const Proj &p : it->second.p) if (p.fd < 0 || static_cast<uint64_t>(expert) >= p.n_experts) return false;
+    // The gate plane is optional (experts with an up/down FFN only). A gated model whose gate tensor is missing still fails:
+    // its arena plane size is non-zero, so ExpertResidency::load() rejects the size mismatch.
+    for (int k = 0; k < 3; ++k) {
+      const Proj &p = it->second.p[k];
+      if (k == 0 && p.fd < 0) continue;
+      if (p.fd < 0 || static_cast<uint64_t>(expert) >= p.n_experts) return false;
+    }
     return expert >= 0;
   }
   bool plane_bytes(int layer, int expert, uint64_t out[3]) const override {
@@ -493,6 +499,7 @@ public:
   // Only the planes in `mask` (bit k = plane k), concurrently.
   ReadStatus read_planes(int layer, int expert, void *const dst[3], unsigned mask) {
     if (!contains(layer, expert)) return ReadStatus::NotFound;
+    if (layers_.at(layer).p[0].fd < 0) mask &= ~1u;
     reads.fetch_add(1, std::memory_order_relaxed);
     auto one = [&](int k) {
       const Proj &p = layers_.at(layer).p[k];
@@ -525,7 +532,7 @@ public:
     };
     auto f1 = std::async(std::launch::async, one, 1);
     auto f2 = std::async(std::launch::async, one, 2);
-    const bool ok0 = one(0);
+    const bool ok0 = layers_.at(layer).p[0].fd < 0 || one(0);
     const bool ok1 = f1.get();
     const bool ok2 = f2.get();
     if (!(ok0 && ok1 && ok2)) return ReadStatus::IoError;
@@ -591,6 +598,7 @@ public:
         m.plane = plane_bytes[static_cast<size_t>(l)][static_cast<size_t>(k)];
         m.stride = (m.plane + kPage - 1) / kPage * kPage;
         m.len = m.stride * static_cast<uint64_t>(n_experts);
+        if (m.len == 0) { maps_.push_back(m); continue; } // no such plane (gateless experts, or a layer without experts)
         void *p = ::mmap(nullptr, static_cast<size_t>(m.len), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (p == MAP_FAILED) { ok_ = false; m.base = nullptr; }
         else {
@@ -634,12 +642,14 @@ public:
 #ifdef MREMAP_DONTUNMAP
     for (int k = 0; k < 3; ++k) {
       const Map &a = map(from_layer, k), &b = map(to_layer, k);
+      if (a.plane == 0 && b.plane == 0) continue;
       if (!a.base || !b.base) return false;
     }
     if (before_evict) before_evict(from_layer, from_expert);
     zeromoe::live::ram_expert(from_layer, from_expert, false);
     for (int k = 0; k < 3; ++k) {
       const Map &a = map(from_layer, k), &b = map(to_layer, k);
+      if (a.plane == 0) continue;
       char *src = a.base + static_cast<uint64_t>(from_expert) * a.stride;
       char *dst = b.base + static_cast<uint64_t>(to_expert) * b.stride;
       const size_t len = static_cast<size_t>(std::min(a.stride, b.stride)); // planes of different layers can differ in size (mixed quants)
@@ -968,7 +978,7 @@ public:
       for (int k = 0; k < 3; ++k) {
         if (pb[k] != arena_.plane_bytes(layer, k)) return false;
         dst[k] = arena_.ptr(layer, expert, k);
-        if (!dst[k]) return false;
+        if (!dst[k] && pb[k] != 0) return false;
       }
       if (s->read_expert(layer, expert, dst) != ReadStatus::Ok) return false;
       zeromoe::live::disk_read(layer, expert, pb[0] + pb[1] + pb[2]);
