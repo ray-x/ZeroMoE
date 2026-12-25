@@ -54,6 +54,8 @@ OffloadState *get_offload(const StreamingEngine &engine,
   profile.split_reads = st.offload_split_reads.value == 1;
   profile.store_path = st.offload_store.value;
   profile.model_path = st.offload_model.value;
+  // graph_offload_model is only an override; by default the store reads the files of the loaded model.
+  if (profile.model_path.empty()) profile.model_shards = engine.model_file.shard_paths;
   {
     // graph_offload_ddr_gib=<n> fixes the pool; unset (or "auto") sizes it from the memory this
     // process may actually use: available RAM (or the cgroup limit if lower) minus 36 GiB for the rest of the

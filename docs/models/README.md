@@ -13,7 +13,7 @@ decode throughput, peak memory, and the selected strategy**.
 |---|---|---|---|---|---|
 | Qwen 3.8 Flash | `Qwen4Exp` (`qwen4exp`) | Q2_0 | 39 – 43 | [`qwen38-flash.toml`](../../configs/qwen38-flash.toml) | [`qwen38-flash.md`](qwen38-flash.md) |
 | Qwen3.6 35B-A3B | `Qwen` (`qwen35moe`) | UD-IQ2_M | 115.1 – 115.4 | [`qwen36_35b_a3b_iq2m_5060_tg400.toml`](../../configs/bench/qwen36_35b_a3b_iq2m_5060_tg400.toml) | [`qwen36-35b-a3b.md`](qwen36-35b-a3b.md) |
-| GLM 5.3 Flash | `GLM5NEXT` (`glm5next`) | AJ-IQ2_XXS | 6.5 – 8.5 | [`glm53-flash.toml`](../../configs/glm53-flash.toml) | [`glm53-flash.md`](glm53-flash.md) |
+| GLM 5.3 Flash | `GLM5NEXT` (`glm5next`) | AJ-IQ2_XXS | 14.2 (3090), 16.6 (+ 5060 Ti) | [`glm53-flash.toml`](../../configs/glm53-flash.toml) | [`glm53-flash.md`](glm53-flash.md) |
 | Ling 3.1 Flash | `BailingMoE3` (`bailingmoe3`) | AD-IQ1_S | 9.0 – 11.5 | [`ling31-flash.toml`](../../configs/ling31-flash.toml) | [`ling31-flash.md`](ling31-flash.md) |
 | DeepSeek 4.1 Flash | `DeepSeek_V41` (`deepseek41`) | Q2_K | 1.8 – 3.2 | [`deepseek41-flash.toml`](../../configs/deepseek41-flash.toml) | [`deepseek41-flash.md`](deepseek41-flash.md) |
 | GLM 5.3 | `GLM_DSA` (`glm-dsa`) | UD-IQ2_M | 1.8 – 2.4 | [`glm53-dsa.toml`](../../configs/glm53-dsa.toml) | [`glm53.md`](glm53.md) |

@@ -6,7 +6,22 @@
 - **Placement (whole-layer):** attention/HC/router/shared/head on the 3090; routed experts of
   layers 3-10 in VRAM, layers 11-44 on CPU (`cpu_affinity_layers = [11..44]`).
 
-## Canonical recipe
+## Starter config: offload mode (2026-12-26)
+
+`configs/glm53-flash.toml` keeps the most used experts of every layer in VRAM and all others in a RAM pool (about 80 GiB). Set `model_path` and
+run it from the repository root. A second visible GPU is used for more hot experts. RTX 3090 alone, AJ-IQ2_XXS, one run each:
+
+| Setup | 29-token prompt: decode | 2,947-token prompt: prefill |
+|---|---|---|
+| Whole-layer placement (the earlier starter) | 8.97 tok/s | graph declined even at 64 tokens; fell to the layered path, run stopped |
+| Offload, automatic expert cache (14.0 GiB) | 14.42 tok/s | about 27 tok/s (304-token batches) |
+| Offload, `moe_cache_gb = 13.4` | 14.03 tok/s | 57.6 tok/s (2048-token batches) |
+| **The same with `graph_prefill_op_offload = true` (shipped)** | **14.20 tok/s** | **197 tok/s** |
+
+With the RTX 5060 Ti as well: 16.62 tok/s decode on the short prompt (measured before `graph_prefill_op_offload` was set).
+`graph_offload_model` is no longer needed: the pool reads the files of the loaded model unless the key is set.
+
+## Whole-layer recipe (regression gate)
 
 ```bash
 echo "<prompt>" | CUDA_VISIBLE_DEVICES=0 \
