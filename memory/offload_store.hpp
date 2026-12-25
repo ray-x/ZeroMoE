@@ -436,9 +436,10 @@ public:
       fds_.push_back(fd);
       fds_dir_.push_back(::open(path.c_str(), O_RDONLY | O_DIRECT));
       for (const GgufTensorInfo &t : h.tensors) {
-        int L = 0;
+        int L = 0, end = 0;  // sscanf counts the fields even when the text after them differs (ffn_gate_inp, ffn_up_shexp)
         char kind[8] = {0};
-        if (std::sscanf(t.name.c_str(), "blk.%d.ffn_%7[a-z]_exps.weight", &L, kind) != 2 || t.dims.size() < 3) continue;
+        if (std::sscanf(t.name.c_str(), "blk.%d.ffn_%7[a-z]_exps.weight%n", &L, kind, &end) != 2 ||
+            end != static_cast<int>(t.name.size()) || t.dims.size() < 3) continue;
         int k = !std::strcmp(kind, "gate") ? 0 : !std::strcmp(kind, "up") ? 1 : !std::strcmp(kind, "down") ? 2 : -1;
         if (k < 0) continue;
         const uint64_t per = ggml_row_bytes(t.type, t.dims[0]) * t.dims[1];

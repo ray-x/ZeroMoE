@@ -603,17 +603,18 @@ static void write_store(const std::string &path, const std::vector<ExpertKey> &e
 }
 
 // Packed main model: blk.L.ffn_{gate,up,down}_exps.weight, dims [1024, rows, n_experts], F32, data aligned to 32.
+// gate = false: no gate experts; a ffn_gate_inp tensor with a third dimension takes their place and must not be read as one.
 static void write_model(const std::string &path, const std::vector<int> &layers, int n_experts, const std::map<int, uint64_t> &plane_of_layer, bool gate = true) {
   Wr w(path);
-  w.o.write("GGUF", 4); w.put<uint32_t>(3); w.put<uint64_t>(layers.size() * (gate ? 3 : 2)); w.put<uint64_t>(1);
+  w.o.write("GGUF", 4); w.put<uint32_t>(3); w.put<uint64_t>(layers.size() * 3); w.put<uint64_t>(1);
   w.str("general.alignment"); w.put<uint32_t>(4); w.put<uint32_t>(32);
   uint64_t off = 0;
   struct T { std::string name; uint64_t plane, off; int L, kind; };
   std::vector<T> ts;
-  for (int L : layers) for (int kind = gate ? 0 : 1; kind < 3; ++kind) {
+  for (int L : layers) for (int kind = 0; kind < 3; ++kind) {
     const char *kinds[3] = {"gate", "up", "down"};
     off = (off + 31) / 32 * 32;
-    ts.push_back({"blk." + std::to_string(L) + ".ffn_" + kinds[kind] + "_exps.weight", plane_of_layer.at(L), off, L, kind});
+    ts.push_back({"blk." + std::to_string(L) + ".ffn_" + kinds[kind] + (kind == 0 && !gate ? "_inp.weight" : "_exps.weight"), plane_of_layer.at(L), off, L, kind});
     off += plane_of_layer.at(L) * static_cast<uint64_t>(n_experts);
   }
   for (const T &t : ts) {
