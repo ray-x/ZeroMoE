@@ -424,6 +424,9 @@ ggml_tensor *device_const(NemoGraph &g, ggml_type type, int64_t n_experts, const
   return t;
 }
 
+// Up to four tokens run as one decode step (CPU lane, GPU assist, phase cache): the pass that verifies speculative drafts.
+bool decode_step(int tokens) { return tokens <= 4; }
+
 // Builds one graph. Tensors created by the methods below run on the core GPU (pin_new); only the routed-expert block
 // leaves placement to the shared MoE builder.
 struct Builder {
@@ -660,7 +663,7 @@ struct Builder {
       if (!plan.cold.weights.valid()) throw std::runtime_error("cannot map DDR experts of layer " + std::to_string(l));
       branch(plan.cold, l, "cold", identity, cold);
     }
-    const bool one = S == 1;
+    const bool one = decode_step(int(S));
     plan.spec = moe_block_spec(c);
     plan.spec.d_model = s.latent;
     plan.placement = classify_expert_placement(plan.hot.present, plan.cold.present, ExpertPlacementClass::StorageBacked,
@@ -683,6 +686,7 @@ struct Builder {
     };
     hooks.adopt_lane = [&](std::unique_ptr<EarlyReadyLane> lane) {
       lane->balanced_assist = model->balanced_assist;
+      lane->assist_window_ok = S > 1 && layer_experts_take_mmq(*g.engine, l);
       return model->offload.adopt_lane(l, plan.cold.weights, std::move(lane), model->assist, true, g.early_ready);
     };
     // The shared expert does not depend on the routed result: run it while the CPU lane computes.
@@ -756,7 +760,7 @@ std::unique_ptr<NemoGraph> create_graph(StreamingEngine &engine, int tokens, int
   g->n_layers = c.n_layers;
   g->cuda = model->cuda;
   g->kv_capacity = model->capacity;
-  g->decode_mode = tokens == 1;
+  g->decode_mode = decode_step(tokens);
   g->active_kv = active_kv;
   g->cpu = ggml_backend_cpu_init();
   if (!g->cpu || !MemoryGuard::try_reserve_host_bytes(kGraphContextBytes))
@@ -906,7 +910,7 @@ bool nemochonk_graph_prepare(StreamingEngine &engine, int tokens, int position) 
       if (wants_op_offload(tokens) && m.phase_cache.active()) {
         decode.reset();
         if (!m.phase_cache.release()) throw std::runtime_error("phase cache release failed");
-      } else if (tokens == 1 && !m.phase_cache.active()) {
+      } else if (decode_step(tokens) && !m.phase_cache.active()) {
         prefill.reset();  // return its workspace before the cache takes the free VRAM
         decode.reset();
         m.phase_cache.prepare_decode(engine, m.offload.store(), m.cuda, engine.gpu->get_core_device(), phase.bytes,
@@ -953,7 +957,7 @@ bool nemochonk_graph_run(StreamingEngine &engine, float *hidden, int tokens, int
     ggml_backend_sched_synchronize(g.sched);
     if (tokens == 1) model->profile.end(g.sched, "[NEMOCHONK-OP-PROFILE]");
     if (status != GGML_STATUS_SUCCESS) throw std::runtime_error("graph execution failed");
-    if (tokens > 1) {
+    if (!decode_step(tokens)) {
       const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
       const auto &ct = model->offload.store().counters();
       LOG_INFO("[NEMOCHONK-PREFILL] pos=%d S=%d %.1f ms (%.1f tok/s) | store misses=%llu transient_loads=%llu | expert "
@@ -961,6 +965,9 @@ bool nemochonk_graph_run(StreamingEngine &engine, float *hidden, int tokens, int
                (unsigned long long)ct.transient_loads.load(), (unsigned long long)g.expert_copy.plane_copies,
                double(g.expert_copy.bytes) / kGiB);
     } else {
+      if (tokens > 1)
+        LOG_INFO("[NEMOCHONK-WINDOW-TIME] pos=%d tokens=%d total=%.3f ms\n", position, tokens,
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
       log_lane_stats(g);
     }
     if (!g.boundary_taps.empty()) {
