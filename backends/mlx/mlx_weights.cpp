@@ -1,5 +1,6 @@
 #include "mlx_weights.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -7,6 +8,7 @@
 #include <atomic>
 #include <cstring>
 #include <fcntl.h>
+#include <future>
 #include <stdexcept>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -260,9 +262,38 @@ mx::array MlxTensorStore::load(const std::string &name) const {
   const auto *info = find(name);
   if (!info)
     throw std::runtime_error("missing tensor: " + name);
-  return load_rows(*info, 0, static_cast<int64_t>(info->shape.empty()
-                                                    ? 0
-                                                    : info->shape[0]));
+  // Allocated and filled by MLX, so the memory is its own and writable.
+  mx::array out = mx::zeros(shape_of(info->shape), dtype_of(info->dtype));
+  out.eval();
+  if (out.nbytes() != info->length)
+    throw std::runtime_error("size does not match the shape of " + name);
+  constexpr size_t kPart = 8u << 20;
+  constexpr size_t kThreads = 4;
+  const size_t parts = (out.nbytes() + kPart - 1) / kPart;
+  auto *dst = out.data<uint8_t>();
+  std::atomic<size_t> next{0};
+  auto work = [&] {
+    for (size_t i; (i = next++) < parts;)
+      read_into(*info, i * kPart, std::min(kPart, out.nbytes() - i * kPart),
+                dst + i * kPart);
+  };
+  std::vector<std::future<void>> workers;
+  for (size_t t = 1; t < std::min(kThreads, parts); ++t)
+    workers.push_back(std::async(std::launch::async, work));
+  // The futures join on destruction, so no thread outlives `out` on an error.
+  work();
+  for (auto &w : workers)
+    w.get();
+  return out;
+}
+
+void MlxTensorStore::keep_in_file_cache(bool keep) const {
+#ifdef F_NOCACHE
+  for (const auto &kv : maps_)
+    ::fcntl(kv.second.fd, F_NOCACHE, keep ? 0 : 1);
+#else
+  (void)keep;
+#endif
 }
 
 MlxQuantizedWeight MlxTensorStore::load_quantized(const std::string &base,

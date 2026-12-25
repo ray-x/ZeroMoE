@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -127,7 +128,10 @@ public:
   }
 
   int sample(const std::vector<float> &logits,
-             const MlxSamplingOptions &options) const;
+             const MlxSamplingOptions &options);
+
+private:
+  std::optional<std::mt19937_64> rng_;
 };
 
 // Selects the family from config.json's model_type; null with `error` set when

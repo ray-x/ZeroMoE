@@ -51,7 +51,13 @@ public:
                       int64_t row_end) const;
   mx::array load_rows(const std::string &name, int64_t row_begin,
                       int64_t row_end) const;
+  // Whole tensor, read by several threads straight into the array's memory.
   mx::array load(const std::string &name) const;
+
+  // With keep = false, macOS does not keep what is read afterwards in its file
+  // cache. Weights that stay resident would otherwise occupy memory twice while
+  // loading, which swaps on a 16 GiB machine. No effect elsewhere.
+  void keep_in_file_cache(bool keep) const;
 
   // Reads `bytes` at `offset` within one tensor into caller-owned memory. Safe
   // to call from several threads. Goes through the file cache, so macOS keeps
