@@ -374,7 +374,12 @@ python3 tools/mlx_minicpm5_router_bias.py ~/models/MiniCPM5-15B-A2.5B-oQ3h-mlx  
 - **Prompt.** All prompt chunks go through one layer before the next layer starts, so a layer's experts are read once.
 - **Decode.** Waiting for each layer's routes means 27 GPU round trips per token. Instead the whole token runs as if every
   expert were resident; the routes seen then name nearly all missing experts, which are read together, and the pass
-  repeats from the first layer that missed. Results are exact: logits hash-equal to the resident path.
+  repeats from the first layer that missed.
+- **Exactness.** On Metal, logits are bitwise equal between the resident plan and 6, 4 and 2.6 GiB plans at the same
+  `--prefill-chunk`, checked with every pass fixed at 8 tokens (52-token prompt, batches of 8 and 32), and at 6 and 4 GiB
+  for a 1,436-token prompt. Normal draft runs can still differ, because the policy picks pass sizes from timings.
+- **Large prompt batches** gather the layer's experts into a compact array first. MLX uses its fast sorted kernel only from
+  four rows per matrix in the weight array, which a whole pool never reaches.
 - **Eviction.** LFRU with a bonus of 4 per use (`--evict-freq-bonus`). Replaying the routes of 10 held-out prompts (IQ2_M
   routes, 26 of 27 MoE layers) gave, in MiB read per decoded token after a 256-token prompt:
 
@@ -405,26 +410,37 @@ the same on CUDA.
 
 ### Results (2026-12-25)
 
-MacBook Air 13" M3 (`Mac15,12`, 16 GiB), macOS 26.7.3, MLX 0.32.5, `MiniCPM5-15B-A2.5B-oQ3h-mlx` (7.14 GB), greedy, short
-prompts. Other programs were running throughout (Xcode builds, another MLX model, macOS photo analysis), so read these as
-ranges, not as a baseline; runs during which another model used the GPU are left out.
+MacBook Air 13" M3 (`Mac15,12`, 16 GiB), macOS 26.7.3, MLX 0.32.5, `MiniCPM5-15B-A2.5B-oQ3h-mlx` (7.14 GB), DSpark
+Q4_K_M, context 2048, greedy, up to 150 tokens, prompts of 21-52 tokens. GPU idle before each run, load average 2-6.
+Math at 6 and 7 GiB: commit `f9621eb0`, two alternating runs each. The rest: `d3474ee6`, mostly one run per cell; later
+commits changed only paged prompts, buffer sizes and the plan.
 
-| Plan | Decode |
-|---|---|
-| all resident, first version (weights copied from a mapping) | 5.0 tok/s, 25 s load, swapping |
-| all resident | 33-36 tok/s (best 41.5), 2-6 s load when memory is free |
-| all resident + DSpark, math prompt | 73-76 tok/s |
-| all resident + DSpark, code prompt | 43-74 tok/s |
-| all resident + DSpark, general and Chinese prompts | 24-28 tok/s against 26-31 plain in alternating runs |
-| 6 GiB | 12-15 tok/s |
-| 4 GiB | 8.5 tok/s |
+| Plan | Prompt | Plain tok/s | DSpark tok/s | Tokens per target pass |
+|---|---|---:|---:|---:|
+| 7.6 GiB, all resident | math | 39.3, 44.1 | 75.2 | 6.2 |
+| 7.6 GiB, all resident | code | 38.9 | 68.3 | 4.8 |
+| 7.6 GiB, all resident | general | 37.5 | 34.7 | 1.1 |
+| 7.6 GiB, all resident | Chinese (67 tokens) | 38.4 | 32.8 | 1.0 |
+| 7 GiB | math | 21.6, 21.7 | 29.8, 29.0 | 5.1 |
+| 6 GiB | math | 15.1, 15.5 | 19.2, 19.1 | 4.8 |
+| 6 GiB | general | 15.2 | 14.7 | 1.0 |
+| 5 GiB | math | 10.2 | - | |
 
-Peak memory stayed inside the plan (3.6 GiB of 4, 5.5 of 6, 7.0 resident). The paged and resident runs printed the same text.
+- Use the draft for math and code. On other text it costs 3-15%, because the policy still probes and single steps with a
+  draft are slower.
+- A 1,436-token prompt takes 4.0 s resident and 7.0 s at 6 GiB from a cold cache (10.2 s before `f9621eb0`).
+- Peak memory footprint at 6 GiB: 5.79 GiB (short prompt), 5.96 (1,436 tokens), 5.97 (1,436 tokens and draft). At 7 GiB:
+  6.78 with a draft. Resident without a draft: 6.97-7.45.
+- Throughput varies: under sustained load one 7 GiB run gave 17.1 tok/s.
+- The first version, which copied weights out of a file mapping, gave 5.0 tok/s fully resident after a 25 s load.
+- **Open:** earlier the same day, several 6 GiB runs did not finish within 24-40 s. The process was waiting for the GPU.
+  With the machine quiet the same binary ran normally with no swap growth, so another program using the GPU is likely, but
+  GPU use was not recorded during the slow runs.
 
 DSpark with llama.cpp `a48159cd9` on the RTX 3090 (IQ2_M target, Q4_K_M draft, block 7, 200 tokens): math 499, code 405,
 general 163, Chinese 94 tok/s, against 191-194 plain; 7.1, 5.7, 2.1 and 1.2 tokens per target pass.
 
-Not tested on a Mac: prompts beyond 52 tokens, sampling quality, long sessions, and Inkling 2 after the shared changes to
+Not tested on a Mac: prompts beyond 1,436 tokens, sampling quality, long sessions, and Inkling 2 after the shared changes to
 weight loading and sampling.
 
 ### Parity (2026-12-25)
