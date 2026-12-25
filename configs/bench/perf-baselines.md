@@ -2999,8 +2999,8 @@ in the survey, greedy; tok/s over all three prompts.
 
 | Memory plan | Survey | Experts in memory (plain / MTP) | Plain tok/s | MTP tok/s |
 |---|---|---:|---:|---:|
-| **11 GiB** | yes | 96% / 85% | **24.7, 24.2, 25.3** | **31.5, 30.2** |
-| 10 GiB (default) | yes | 84% / 73% | 22.2, 22.2, 22.3 | 27.4, 22.0 |
+| **11 GiB** | yes | 96% / 85% | **24.7, 24.2, 25.3, 25.1, 24.8, 25.2** | **31.5, 30.2, 31.7, 30.5, 28.7** |
+| 10 GiB (default) | yes | 84% / 73% | 22.2, 22.2, 22.3, 20.3 | 27.4, 22.0, 25.6, 26.6 |
 | 10 GiB | no | 84% / 73% | 20.0, 19.5 | 20.2 |
 
 Peak footprint at 11 GiB: 10.93-10.95 GiB. Spotlight indexing on the Mac can halve these rates; runs it or other programs

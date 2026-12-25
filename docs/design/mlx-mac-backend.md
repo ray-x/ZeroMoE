@@ -549,12 +549,18 @@ survey, 100 greedy tokens each, context 2048; tok/s over all three:
 | Plan | Survey | Plain | Misses | `--draft mtp` | Misses |
 |---|---|---:|---:|---:|---:|
 | 10 GiB | none | 20.0, 19.5 | 2,402 | 20.2 | 4,150 |
-| 10 GiB | `bench/profiles/qwen4_35b_a3b.usage` | 22.2, 22.2, 22.3 | 801 | 27.4, 22.0 | 2,236-2,358 |
-| 11 GiB | the same | 24.7, 24.2, 25.3 | 84 | 31.5, 30.2 | 886-945 |
+| 10 GiB | `bench/profiles/qwen4_35b_a3b.usage` | 22.2, 22.2, 22.3, 20.3 | 801 | 27.4, 22.0, 25.6, 26.6 | 2,197-2,358 |
+| 11 GiB | the same | 24.7, 24.2, 25.3, 25.1, 24.8, 25.2 | 84 | 31.5, 30.2, 31.7, 30.5, 28.7 | 886-945 |
 
 - Spotlight indexing and other programs slowed many runs; these started with Spotlight idle. Left out as disturbed: draft
   runs of 14.7-15.1 (no survey), 17.0 and 18.7 (survey), 17.7 (11 GiB), and a plain run of 17.4 at 11 GiB with 84 misses.
-  The draft rates are therefore much less certain than the plain ones.
+  An early pair for the n-gram comparison (18.9 and 21.9 plain from the USB drive at 11 GiB) is left out too. The draft rates
+  vary more than the plain ones.
+- **Where the n-gram file is hardly matters.** On the internal SSD plain decode was about 2% faster (25.7, 25.7, 25.4 against
+  25.1, 24.8, 25.2 tok/s at 11 GiB, alternating on a quiet machine); with the draft no difference was measurable. Reading the 16
+  rows of a token takes 0.4 ms there and 1.4 ms from the USB drive.
+- After about 7 minutes of nonstop runs, the last two at 10 GiB fell to 16.2 (plain) and 14.9 (draft) with unchanged misses.
+  Heat is the likely cause (no fan), but macOS logged no thermal warning. They are not in the table.
 - With no misses (same prompt again) decode runs at 25 tok/s plain and 28-29 with the draft: that is the limit of paging work.
 - The survey covers 48 prompts: 12 general ones and every third of `tests/moe_usage_survey/prompts` without the LRU cache one.
 - Peak footprint at the default 10 GiB plan, 1,863-token prompt: 9.77 GiB plain, 10.17 GiB with the draft.
