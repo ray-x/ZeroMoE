@@ -206,14 +206,14 @@ class PhaseExpertCache {
     };
     auto *ids = map(GGML_TYPE_I32, ggml_backend_buffer_get_base(p->ids_buffer), p->ids_buffer);
     auto *mask = map(GGML_TYPE_F32, ggml_backend_buffer_get_base(p->mask_buffer), p->mask_buffer);
-    auto in = moe_partial::make_branch_inputs(bg.ctx, ids, mask, bl.route_ids, bl.route_weights, spec.topk, 1);
+    auto in = moe_partial::make_branch_inputs(bg.ctx, ids, mask, bl.route_ids, bl.route_weights, spec.topk, bg.n_tokens);
     moe_routed::ExpertWeights w;
     w.relu2_clamp = relu2_clamp;  // set for experts without a gate matrix
     w.gate = make_alias_weight(e, bg.ctx, bl.layer, "ffn_gate_exps.weight", p->hot, descriptor_, bg.device, false);
     w.up = make_alias_weight(e, bg.ctx, bl.layer, "ffn_up_exps.weight", p->hot, descriptor_, bg.device, false);
     w.down = make_alias_weight(e, bg.ctx, bl.layer, "ffn_down_exps.weight", p->hot, descriptor_, bg.device, false);
     if (!w.valid()) throw std::runtime_error("phase cache expert layout cannot be represented");
-    auto *x = ggml_reshape_3d(bg.ctx, input, spec.d_model, 1, 1);
+    auto *x = ggml_reshape_3d(bg.ctx, input, spec.d_model, 1, bg.n_tokens);
     auto *extra = build_routed_branch(spec, bg, bl, x, w, in.ids, in.weights, bg.cuda);
     if (!extra) throw std::runtime_error("phase cache branch construction failed");
     return out ? ggml_add(bg.ctx, out, extra) : extra;

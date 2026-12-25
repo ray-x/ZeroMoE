@@ -169,17 +169,30 @@ its experts on the CPU, `bench/prompts/mtp_suite`, 6 prompts x 96 greedy tokens)
 | 1 | 229 / 282 = 81.2% | 7.16 |
 | 3 | 313 / 495 = 63.2% | 5.58 |
 
-**Not worth building with the present step cost.** One draft token yields 1.81 tokens per cycle, so a 2-token step plus the draft must
-cost less than 1.81 plain steps. ZeroMoE on both GPUs, same settings for all rows (early lane, assist, op-offload and phase cache off):
+**Step cost.** One draft token yields 1.81 tokens per cycle, so a 2-token step plus the draft must cost less than 1.81 plain steps. An earlier
+version of this note said that a 2-token step costs 2.2 plain steps. That was a measuring error: `prefill_min_batch` (64) turned all but the first
+of those steps into one-token steps. Measured on host A (RTX 3090 + RTX 5060 Ti, Xeon W-2235, 10 threads, model over NFS, shipped config), median
+over consecutive parts of one 520-token prompt, so the text differs between the rows:
 
-| Tokens per step | Step time | Against one token |
+| Tokens per step | CPU lane without GPU assist | With GPU assist (6 + 2 slots) | Against one token |
+|---|---|---|---|
+| 1 | - | 79.5 ms | 1.0 |
+| 2 | 172 ms | **125.9 ms** | 1.6 |
+| 3 | 237 ms | 170.5 ms | 2.1 |
+
+The assist was off for steps of several tokens because `layer_experts_take_mmq` required a gate matrix, which these experts do not have. With it,
+one draft token should gain about 10% (estimate; the draft and the rollback of the recurrent state are not built yet).
+
+## Expert ranking
+
+`docs/ssd-offload/data/nemochonk_survey36_usage_decode.txt`: 36 prompts (code, agents and tool calls, long documents, mathematics, five
+languages, writing), 14,600 decode tokens. Tested on six prompts that are not in it (`bench/prompts/mtp_suite`), host B, both GPUs, 300 tokens each:
+
+| Ranking | Routes covered by the 2,141 / 3,491 hottest experts | Decode tok/s, 2 runs |
 |---|---|---|
-| 1 (decode graph, 65 tokens) | 76.8 ms | 1.0 |
-| 2 (prompt in chunks of 2) | 172 ms | 2.2 |
-| 4 (prompt in chunks of 4) | 342 ms | 4.5 |
-
-The multi-token steps use the prompt graph, which is not tuned for two tokens. Each token brings its own ten experts per layer, so the CPU
-part doubles even in a tuned graph. A rejected draft (19%) also has to restore the state of the 40 recurrent layers.
+| 10 prompts, 1,590 tokens | 29.6% / 41.0% | 15.29, 15.32 |
+| 36 prompts, 14,600 tokens | 32.8% / 43.9% | **16.49, 15.96** |
+| Ranked on the test prompts themselves (upper bound) | 50.6% / 64.8% | - |
 
 ## Host B notes
 

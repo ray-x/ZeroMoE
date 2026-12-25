@@ -381,6 +381,7 @@ inline ggml_tensor *make_alias_weight(const StreamingEngine &engine,
 inline bool layer_experts_take_mmq(const StreamingEngine &engine, int layer) {
   for (const char *stem : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"}) {
     const GGUFTensor *t = model_tensor(engine, "blk." + std::to_string(layer) + "." + stem);
+    if (!t && std::string(stem) == "ffn_gate_exps.weight") continue;  // experts without a gate matrix (NemoChonk)
     if (!t) return false;
     if (!zeromoe::quant::takes_mmq(static_cast<uint32_t>(t->type))) return false;
   }

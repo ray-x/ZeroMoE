@@ -14,8 +14,8 @@ drop_pages = false
 use_active_layer_area = false
 omp_max_threads = 9
 
-# expert ranking of a ten-prompt survey (decode routes); relative to the repository root
-graph_offload_usage_file = "docs/ssd-offload/data/nemochonk_survey10_usage_decode.txt"
+# expert ranking of a 36-prompt survey (decode routes); relative to the repository root
+graph_offload_usage_file = "docs/ssd-offload/data/nemochonk_survey36_usage_decode.txt"
 
 # measured on host B (RTX 3090 + RTX 2080 Ti, PCIe 3.0, Xeon W-2255); docs/models/nemochonk-flash.md
 graph_gpu_assist_slots = 2                  # cold experts copied to the 3090 per layer; more slots are slower

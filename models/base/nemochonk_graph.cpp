@@ -411,7 +411,8 @@ void create_model(StreamingEngine &engine) {
 // A small constant graph input resident on the GPU (route maps / masks).
 ggml_tensor *device_const(NemoGraph &g, ggml_type type, int64_t n_experts, const void *data, size_t bytes,
                           const std::string &name) {
-  ggml_tensor *t = ggml_new_tensor_3d(g.ctx, type, 1, n_experts, g.S);
+  // a decode step shares one table between its tokens (the lane and the phase cache edit it); a prompt batch has one per token
+  ggml_tensor *t = ggml_new_tensor_3d(g.ctx, type, 1, n_experts, g.decode_mode ? 1 : g.S);
   if (!t || ggml_nbytes(t) != bytes) throw std::runtime_error("route map tensor shape mismatch");
   ggml_backend_buffer_t b = ggml_backend_alloc_buffer(g.cuda, bytes);
   if (!b) throw std::runtime_error("route map buffer allocation failed");
@@ -605,7 +606,7 @@ struct Builder {
     using zeromoe::quant::takes_mmq;
     const bool mmq = takes_mmq(uint32_t(b.weights.up->type)) && takes_mmq(uint32_t(b.weights.down->type));
     const auto map = moe_partial::ExpertBranchMap::build(
-        index, S, S == 1, owned,
+        index, g.decode_mode ? 1 : int(S), S == 1, owned,
         S > 1 && mmq ? moe_partial::SentinelPolicy::AutoBatched : moe_partial::SentinelPolicy::Auto);
     const std::string name = std::string("nemochonk_") + tag + "_" + std::to_string(l);
     b.route_map = device_const(g, GGML_TYPE_I32, c.n_experts, map.route_ids().data(),
@@ -675,7 +676,7 @@ struct Builder {
     MoEBlockGraph &bg = plan.graph;
     bg.engine = g.engine; bg.ctx = ctx; bg.graph = g.graph; bg.sched = g.sched; bg.cuda = g.cuda; bg.cpu = g.cpu;
     bg.phase_cache = &model->phase_cache;
-    bg.device = g.device; bg.decode = one; bg.n_tokens = int(S); bg.name_prefix = "nemochonk";
+    bg.device = g.device; bg.decode = one; bg.n_tokens = int(S); bg.lane_multi_token = one && S > 1; bg.name_prefix = "nemochonk";
     bg.pin_prefill_branch_sums = true;
     MoEBlockLayer &bl = plan.layer;
     bl.layer = l; bl.input = latent; bl.route_ids = ids; bl.route_weights = weights;
@@ -687,7 +688,12 @@ struct Builder {
     hooks.adopt_lane = [&](std::unique_ptr<EarlyReadyLane> lane) {
       lane->balanced_assist = model->balanced_assist;
       lane->assist_window_ok = S > 1 && layer_experts_take_mmq(*g.engine, l);
-      return model->offload.adopt_lane(l, plan.cold.weights, std::move(lane), model->assist, true, g.early_ready);
+      GpuAssistConfig assist = model->assist;
+      if (S > 1 && assist.slots > 0) {  // several tokens have several times the cold experts
+        assist.slots = std::max(assist.slots, int(settings().tun.window_assist_slots.value));
+        if (assist.slots2 > 0) assist.slots2 = std::max(assist.slots2, int(settings().tun.window_assist2_slots.value));
+      }
+      return model->offload.adopt_lane(l, plan.cold.weights, std::move(lane), assist, true, g.early_ready);
     };
     // The shared expert does not depend on the routed result: run it while the CPU lane computes.
     hooks.before_marker = [&](EarlyReadyLane &) { expand(shared); };
@@ -921,6 +927,7 @@ bool nemochonk_graph_prepare(StreamingEngine &engine, int tokens, int position) 
     if (!graph || graph->S != tokens || graph->active_kv != active_kv ||
         graph->placement_generation != model->phase_cache.generation()) {
       graph.reset();
+      if (tokens > 1 && decode_step(tokens)) decode.reset();  // the assist ring is shared and sized by the graph that makes it
       if (tokens == 1) prefill.reset();  // its workspace is GiBs of VRAM and decode does not use it
       graph = create_graph(engine, tokens, active_kv);
     }
