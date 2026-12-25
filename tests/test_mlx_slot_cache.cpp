@@ -1,10 +1,13 @@
 #include "mlx_slot_cache.hpp"
+#include "mlx_usage.hpp"
 
 #include <cstdio>
+#include <filesystem>
 #include <random>
 #include <set>
+#include <string>
 
-using zeromoe::mlx::SlotCache;
+using namespace zeromoe::mlx;
 
 int main() {
   int failures = 0;
@@ -56,6 +59,19 @@ int main() {
   bool threw = false;
   try { SlotCache(1, 0).acquire(0, {{1, 1}, {2, 1}}); } catch (const std::exception &) { threw = true; }
   check(threw, "oversized batch is refused");
+  {
+    const std::string path = std::filesystem::temp_directory_path() /
+                             ("zeromoe_usage_test_" + std::to_string(rng()) + ".txt");
+    std::string error;
+    check(write_usage(path, {{0, 5}, {9, 0}, {0, 7}}, error), "usage file is written");
+    check(read_usage(path, 0, 3, 2) ==
+              std::vector<std::pair<int, int>>{{1, 0}, {2, 1}, {0, 1}},
+          "usage comes back most used first");
+    bool refused = false;
+    try { read_usage(path, 0, 2, 2); } catch (const std::exception &) { refused = true; }
+    check(refused, "usage of a larger model is refused");
+    std::filesystem::remove(path);
+  }
   if (!failures) std::puts("PASS: MLX expert slot cache");
   return failures ? 1 : 0;
 }

@@ -159,7 +159,10 @@ int main(int argc, char **argv) {
   ok &= decoder(IqType::IQ2_XS, 0x2026a51ff6c457b3ull);
   ok &= decoder(IqType::IQ1_S, 0xe040c2843600ad83ull);
   ok &= decoder(IqType::IQ1_M, 0x94ae37157d04fd83ull);
-  for (const IqType type : {IqType::IQ2_XXS, IqType::IQ2_XS, IqType::IQ1_S, IqType::IQ1_M}) {
+  ok &= decoder(IqType::IQ2_S, 0x6d95e251c01f7663ull);
+  ok &= decoder(IqType::IQ3_XXS, 0x229aabf3163016c3ull);
+  for (const IqType type : {IqType::IQ2_XXS, IqType::IQ2_XS, IqType::IQ2_S, IqType::IQ3_XXS,
+                            IqType::IQ1_S, IqType::IQ1_M}) {
     ok &= product(type, 512, 2048, true);
     ok &= product(type, 2048, 512, false);
     ok &= product(type, 64, 256, false);
@@ -171,6 +174,9 @@ int main(int argc, char **argv) {
       bench(IqType::IQ2_XXS, 512, 2048, tokens, true);
       bench(IqType::IQ2_XXS, 2048, 512, tokens, false);
       bench(IqType::IQ2_XS, 2048, 512, tokens, false);
+      bench(IqType::IQ2_S, 512, 2048, tokens, true);
+      bench(IqType::IQ2_S, 2048, 512, tokens, false);
+      bench(IqType::IQ3_XXS, 2048, 512, tokens, false);
     }
   std::puts(ok ? "PASS: MLX IQ formats" : "FAIL: MLX IQ formats");
   return ok ? 0 : 1;

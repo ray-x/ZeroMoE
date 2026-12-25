@@ -30,6 +30,7 @@ public:
             std::string &error) override;
   DraftStats draft_stats() const override;
   Stats stats() const override;
+  bool dump_usage(const std::string &path, std::string &error) const override;
   int prefill_batch(int) const override;
   void reset() override;
   const MlxTokenizer &tokenizer() const override { return tokenizer_; }

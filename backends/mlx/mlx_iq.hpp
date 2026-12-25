@@ -10,7 +10,14 @@ namespace zeromoe::mlx {
 // Matrices in ggml's IQ formats, used as stored in the GGUF file. MLX has no
 // such type, and converting to its 2- or 3-bit one would lose precision or
 // enlarge the experts by half.
-enum class IqType { IQ2_XXS = 16, IQ2_XS = 17, IQ1_S = 19, IQ1_M = 29 };
+enum class IqType {
+  IQ2_XXS = 16,
+  IQ2_XS = 17,
+  IQ3_XXS = 18,
+  IQ1_S = 19,
+  IQ2_S = 22,
+  IQ1_M = 29
+};
 
 bool is_iq_type(uint32_t ggml_type);
 size_t iq_row_bytes(IqType type, int columns); // columns: a multiple of 256

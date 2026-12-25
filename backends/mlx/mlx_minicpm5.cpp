@@ -4,6 +4,7 @@
 #include "mlx_json.hpp"
 #include "mlx_ops.hpp"
 #include "mlx_slot_cache.hpp"
+#include "mlx_usage.hpp"
 #include "spec/window_policy.hpp"
 #include "mlx_weights.hpp"
 
@@ -227,7 +228,7 @@ struct MlxMiniCpm5::Impl {
   // runs again, so plain steps pay nothing for it.
   std::vector<mx::array> waiting;
   int waiting_at = 0;
-  std::vector<std::vector<uint64_t>> usage; // [layer][expert] routed tokens
+  ExpertUsage usage;
   double read_seconds = 0;
   int position = 0;
 
@@ -543,23 +544,8 @@ struct MlxMiniCpm5::Impl {
   // Fills the pools with the experts a survey used most ("layer expert count"
   // lines, as --dump-usage writes them).
   void warm_pools(const std::string &path) {
-    std::ifstream in(path);
-    if (!in)
-      throw std::runtime_error("cannot read usage file " + path);
-    std::vector<std::tuple<uint64_t, int, int>> ranked;
-    int layer = 0, expert = 0;
-    uint64_t count = 0;
-    while (in >> layer >> expert >> count) {
-      if (layer < c.first_dense || layer >= c.layers || expert < 0 ||
-          expert >= c.experts)
-        throw std::runtime_error("usage file does not match this model: " + path);
-      ranked.emplace_back(count, layer, expert);
-    }
-    if (!in.eof() || ranked.empty())
-      throw std::runtime_error("malformed usage file " + path);
-    std::sort(ranked.rbegin(), ranked.rend());
     std::vector<Read> reads;
-    for (const auto &[n, l, e] : ranked)
+    for (const auto &[l, e] : read_usage(path, c.first_dense, c.layers, c.experts))
       if (const int slot = layers[size_t(l)].pool->cache->warm(l, e); slot >= 0)
         reads.push_back({l, e, slot});
     read_experts(reads);
@@ -1310,16 +1296,7 @@ MlxModel::Stats MlxMiniCpm5::stats() const {
 }
 
 bool MlxMiniCpm5::dump_usage(const std::string &path, std::string &error) const {
-  std::ofstream out(path);
-  for (size_t l = 0; l < impl_->usage.size(); ++l)
-    for (size_t e = 0; e < impl_->usage[l].size(); ++e)
-      if (const uint64_t n = impl_->usage[l][e]; n != 0)
-        out << l << ' ' << e << ' ' << n << '\n';
-  if (!out.flush()) {
-    error = "cannot write usage file " + path;
-    return false;
-  }
-  return true;
+  return write_usage(path, impl_->usage, error);
 }
 
 bool MlxMiniCpm5::is_eos(int id) const {

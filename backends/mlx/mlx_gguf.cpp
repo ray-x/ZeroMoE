@@ -123,11 +123,11 @@ struct Cursor {
 } // namespace
 
 MlxQuantizedWeight quantize_matrix(const mx::array &weight, int group_size,
-                                   int bits) {
+                                   int bits, mx::Dtype scales) {
   std::vector<mx::array> q =
       mx::quantize(mx::astype(weight, mx::float32), group_size, bits);
-  q[1] = mx::astype(q[1], mx::bfloat16);
-  q[2] = mx::astype(q[2], mx::bfloat16);
+  q[1] = mx::astype(q[1], scales);
+  q[2] = mx::astype(q[2], scales);
   mx::eval(q);
   return MlxQuantizedWeight(q[0], q[1], q[2], weight.shape(0), weight.shape(1),
                             group_size, bits, "affine");
@@ -423,7 +423,7 @@ MlxQuantizedWeight MlxGguf::matrix(const std::string &name,
     }
   }
   return quantize_matrix(
-      mx::array(values.data(), mx::Shape{rows, cols}, mx::float32), 32, 8);
+      mx::array(values.data(), mx::Shape{rows, cols}, mx::float32), 32, 8, scales_type);
 }
 
 } // namespace zeromoe::mlx

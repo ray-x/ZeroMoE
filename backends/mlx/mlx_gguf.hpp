@@ -71,8 +71,8 @@ private:
   std::map<std::string, Tensor> tensors_;
 };
 
-// Affine quantization of a float matrix, with bf16 scales.
+// Affine quantization of a float matrix.
 MlxQuantizedWeight quantize_matrix(const mx::array &weight, int group_size,
-                                   int bits);
+                                   int bits, mx::Dtype scales = mx::bfloat16);
 
 } // namespace zeromoe::mlx

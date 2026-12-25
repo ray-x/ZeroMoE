@@ -108,7 +108,7 @@ void usage(const char *argv0) {
       << "  --evict-freq-bonus N   LFRU hit bonus in access-clock ticks (default 64; MiniCPM5 4)\n"
       << "  --memory-fraction F    Fraction of the MLX recommended working set\n"
       << "  --memory-gib F         Total memory plan; experts that do not fit are read on demand\n"
-      << "                         (MiniCPM5; default: what is available now, less 1 GiB)\n"
+      << "                         (default: what is available now, less 1 GiB; Qwen4 on 16 GiB: at most 10)\n"
       << "  --accelerator MODE     auto|gpu|ane (ANE is scaffolded, not enabled)\n"
       << "  --dump-logits PATH     Write the final prefill top-k logits\n"
       << "  --prompt-ids PATH      Token ids to run instead of a text prompt\n"

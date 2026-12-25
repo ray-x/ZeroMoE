@@ -6,6 +6,7 @@
 #include "mlx_parallel.hpp"
 #include "mlx_qwen4_ops.hpp"
 #include "mlx_slot_cache.hpp"
+#include "mlx_usage.hpp"
 #include "../../models/spec/window_policy.hpp"
 
 #include <algorithm>
@@ -26,8 +27,11 @@ namespace {
 // Longer batches are not traced: 256 tokens would take 0.6 GB.
 constexpr int kMaxTraced = 100;
 // Measured on an M3 with prompt batches of 128 tokens; larger ones take 2 MiB more
-// per token. Guessing ahead keeps a second set of delta-net states.
-constexpr size_t kWorkspaceBytes = 640ull << 20, kGuessBytes = 200ull << 20;
+// per token. Guessing ahead keeps a second set of delta-net states, and more
+// buffers when experts are read on demand.
+constexpr size_t kWorkspaceBytes = 640ull << 20, kGuessBytes = 200ull << 20,
+                 kPagedGuessBytes = 200ull << 20;
+constexpr size_t kSmallMachineBudget = 10ull << 30;
 constexpr const char *kFirst = "-00001-of-", *kSecond = "-00002-of-";
 
 void require(bool ok, const std::string &what) {
@@ -265,6 +269,7 @@ struct MlxQwen4::Impl {
   bool paged = false;    // some experts are read when needed
   bool guessing = false; // the graph assumes that every expert is resident
   std::map<std::pair<uint32_t, uint32_t>, Pool> pools; // by gate and down type
+  ExpertUsage usage; // counted only when experts are paged
   std::optional<mx::array> previous_step;
   double read_seconds = 0;
   bool tracing = false;
@@ -293,7 +298,7 @@ struct MlxQwen4::Impl {
   mx::array experts(const std::string &name, int out, int in, IqType &type) const {
     require(main.shape(name) == std::vector<int>{c.experts, out, in},
             "unexpected shape of " + name);
-    require(is_iq_type(main.type(name)), "expected an IQ1 or IQ2 matrix: " + name);
+    require(is_iq_type(main.type(name)), "expected an IQ1, IQ2 or IQ3_XXS matrix: " + name);
     type = IqType(main.type(name));
     return main.blocks(name);
   }
@@ -404,16 +409,21 @@ struct MlxQwen4::Impl {
   void build_plan() {
     size_t available = 0;
     plan = memory_budget(options, available);
+    // A 16 GiB machine keeps the rest for other programs unless told otherwise.
+    if (options.memory_bytes == 0 && plan.device_total <= 16ull << 30)
+      plan.budget = std::min(plan.budget, kSmallMachineBudget);
     for (const std::string &name : main.names()) {
       const bool predicts = name.rfind("blk." + std::to_string(c.layers) + ".", 0) == 0;
-      if (predicts)
-        plan.dense_bytes += predictor ? main.bytes(name) : 0;
-      else if (name != "token_embd.weight" && name != kNgramTable)
-        (name.find("_exps.") != std::string::npos ? plan.expert_bytes_on_disk
-                                                  : plan.dense_bytes) += main.bytes(name);
+      if (name == "token_embd.weight" || name == kNgramTable || (predicts && !predictor))
+        continue;
+      const size_t bytes = main.bytes(name);
+      if (!predicts && name.find("_exps.") != std::string::npos)
+        plan.expert_bytes_on_disk += bytes;
+      else if (main.type(name) == kQ6K)
+        plan.dense_bytes += bytes / 210 * 288; // held with 8 bits
+      else // two half floats per group of 32 take more room than GGUF's packed scales
+        plan.dense_bytes += bytes + bytes / 8;
     }
-    // Two half floats per group of 32 take more room than GGUF's packed scales.
-    plan.dense_bytes += plan.dense_bytes / 8;
     int full_layers = 0;
     for (int i = 0; i < c.layers; ++i)
       full_layers += !c.recurrent[size_t(i)];
@@ -442,7 +452,9 @@ struct MlxQwen4::Impl {
     if (plan.budget == 0 || need <= plan.budget)
       return;
     paged = true;
-    const size_t fixed = need - plan.expert_bytes_on_disk;
+    if (predictor)
+      plan.workspace_bytes += kPagedGuessBytes;
+    const size_t fixed = plan.dense_bytes + plan.state_bytes + plan.workspace_bytes;
     plan.expert_cache_bytes = plan.budget > fixed ? plan.budget - fixed : 0;
   }
 
@@ -500,8 +512,14 @@ struct MlxQwen4::Impl {
                     double(plan.budget - plan.expert_cache_bytes + least) / 1073741824.0);
       throw std::runtime_error(text);
     }
-    // Fill the room now; what stays unused is evicted first.
+    // Fill the room now, best with the experts a survey used most; what stays
+    // unused is evicted first.
+    usage.assign(size_t(c.layers), std::vector<uint64_t>(size_t(c.experts), 0));
     std::vector<Read> reads;
+    if (!options.usage_file.empty())
+      for (const auto &[i, e] : read_usage(options.usage_file, 0, c.layers, c.experts))
+        if (const int slot = layers[size_t(i)].pool->cache->warm(i, e); slot >= 0)
+          reads.push_back({i, e, slot});
     for (int e = 0; e < c.experts; ++e)
       for (int i = 0; i < c.layers; ++i)
         if (const int slot = layers[size_t(i)].pool->cache->warm(i, e); slot >= 0)
@@ -536,6 +554,10 @@ struct MlxQwen4::Impl {
     for (int e = 0; e < c.experts; ++e)
       l.slot_of.data<uint32_t>()[e] = uint32_t(std::max(0, l.pool->cache->find(i, e)));
   }
+  void count_usage(int layer, const mx::array &ids) {
+    for (size_t j = 0; j < ids.size(); ++j)
+      ++usage[size_t(layer)][ids.data<uint32_t>()[j]];
+  }
   std::vector<SlotCache::Use> uses_of(const mx::array &ids) const {
     std::vector<int> counts(size_t(c.experts), 0);
     for (size_t i = 0; i < ids.size(); ++i)
@@ -547,7 +569,7 @@ struct MlxQwen4::Impl {
     return uses;
   }
 
-  static constexpr uint32_t kQ4K = 12; // GGUF type
+  static constexpr uint32_t kQ4K = 12, kQ6K = 14; // GGUF types
   static constexpr const char *kNgramTable = "per_layer_token_embd.weight";
 
   void reset() {
@@ -790,6 +812,7 @@ struct MlxQwen4::Impl {
           reads.push_back({layer, expert, slot});
         read_experts(reads);
         refresh_slots(layer);
+        count_usage(layer, routes);
       }
       ids = mx::take(l.slot_of, routes);
     }
@@ -908,8 +931,11 @@ struct MlxQwen4::Impl {
         for (const auto &[expert, slot] :
              layers[size_t(i)].pool->cache->add(i, uses_of(k.ids[size_t(i)])))
           reads.push_back({i, expert, slot});
-      if (reads.empty())
+      if (reads.empty()) {
+        for (int i = begin; i < end; ++i)
+          count_usage(i, k.ids[size_t(i)]);
         return;
+      }
       read_experts(reads);
       from = reads.front().layer;
       for (int i = from + 1; i < end; ++i)
@@ -1344,6 +1370,14 @@ MlxModel::Stats MlxQwen4::stats() const {
 }
 
 MlxModel::DraftStats MlxQwen4::draft_stats() const { return impl_->spec_stats; }
+
+bool MlxQwen4::dump_usage(const std::string &path, std::string &error) const {
+  if (!impl_->paged) {
+    error = "expert usage is only counted when experts are read on demand";
+    return false;
+  }
+  return write_usage(path, impl_->usage, error);
+}
 
 int MlxQwen4::prefill_batch(int) const { return impl_->options.context_size; }
 

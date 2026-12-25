@@ -18,7 +18,9 @@ size_t block_bytes(IqType type) {
   switch (type) {
   case IqType::IQ2_XXS: return 66;
   case IqType::IQ2_XS: return 74;
+  case IqType::IQ3_XXS: return 98;
   case IqType::IQ1_S: return 50;
+  case IqType::IQ2_S: return 82;
   case IqType::IQ1_M: return 56;
   }
   throw std::runtime_error("unknown IQ type");
@@ -33,11 +35,14 @@ float half(uint32_t h) {
 
 uint32_t u16(const uint8_t *p) { return uint32_t(p[0]) | uint32_t(p[1]) << 8; }
 
-// Eight values of one IQ2 code; the eighth sign makes the number of minus
-// signs even.
+// Formats that store seven signs of eight: the last one makes the number of
+// minus signs even.
+uint32_t eighth_sign(uint32_t signs) {
+  return signs | uint32_t(__builtin_popcount(signs) & 1) << 7;
+}
+
 void iq2_part(uint16_t code, uint32_t signs, float scale, float *dst) {
   static constexpr float kMagnitude[3] = {8, 25, 43};
-  signs |= uint32_t(__builtin_popcount(signs) & 1) << 7;
   for (int j = 0; j < 8; ++j)
     dst[j] = scale * kMagnitude[(code >> (2 * j)) & 3] *
              ((signs >> j) & 1 ? -1.0f : 1.0f);
@@ -55,15 +60,34 @@ void decode_part(IqType type, const uint8_t *b, int s, float *dst) {
     const uint32_t tail = u16(q + 4) | u16(q + 6) << 16;
     const float scale = half(u16(b)) * (0.5f + float(tail >> 28)) * 0.25f;
     for (int g = 0; g < 4; ++g)
-      iq2_part(kIq2xxsGrid[q[g]], (tail >> (7 * g)) & 127, scale, dst + 8 * g);
+      iq2_part(kIq2xxsGrid[q[g]], eighth_sign((tail >> (7 * g)) & 127), scale,
+               dst + 8 * g);
   } else if (type == IqType::IQ2_XS) {
     const uint8_t *q = b + 2 + 8 * s;
     const uint32_t scales = b[66 + s];
     for (int g = 0; g < 4; ++g) {
       const uint32_t v = u16(q + 2 * g);
       const uint32_t n = g < 2 ? scales & 15 : scales >> 4;
-      iq2_part(kIq2xsGrid[v & 511], v >> 9,
+      iq2_part(kIq2xsGrid[v & 511], eighth_sign(v >> 9),
                half(u16(b)) * (0.5f + float(n)) * 0.25f, dst + 8 * g);
+    }
+  } else if (type == IqType::IQ2_S) {
+    const uint8_t *q = b + 2 + 4 * s, *signs = b + 34 + 4 * s;
+    const uint32_t high = b[66 + s], scales = b[74 + s];
+    for (int g = 0; g < 4; ++g) {
+      const uint32_t n = g < 2 ? scales & 15 : scales >> 4;
+      iq2_part(kIq2sGrid[q[g] | ((high >> (2 * g)) & 3) << 8], signs[g],
+               half(u16(b)) * (0.5f + float(n)) * 0.25f, dst + 8 * g);
+    }
+  } else if (type == IqType::IQ3_XXS) {
+    static constexpr float kMagnitude[8] = {4, 12, 20, 28, 36, 44, 52, 62};
+    const uint8_t *q = b + 2 + 8 * s, *t = b + 66 + 4 * s;
+    const uint32_t tail = u16(t) | u16(t + 2) << 16;
+    const float scale = half(u16(b)) * (0.5f + float(tail >> 28)) * 0.5f;
+    for (int i = 0; i < 32; ++i) {
+      const uint32_t signs = eighth_sign((tail >> (7 * (i / 8))) & 127);
+      dst[i] = scale * kMagnitude[(kIq3xxsGrid[q[i / 4]] >> (3 * (i % 4))) & 7] *
+               ((signs >> (i % 8)) & 1 ? -1.0f : 1.0f);
     }
   } else if (type == IqType::IQ1_S) {
     const uint8_t *q = b + 2 + 4 * s;
@@ -85,16 +109,31 @@ void decode_part(IqType type, const uint8_t *b, int s, float *dst) {
   }
 }
 
-// Code book as one byte per value, eight per entry.
+// Code book as one byte per value, eight per entry, four for IQ3_XXS.
 mx::array code_book(IqType type) {
   static std::map<int, mx::array> made;
   const bool one_bit = type == IqType::IQ1_S || type == IqType::IQ1_M;
-  const int key = one_bit ? 1 : type == IqType::IQ2_XS ? 2 : 3;
+  const int key = one_bit ? int(IqType::IQ1_S) : int(type);
   if (const auto it = made.find(key); it != made.end())
     return it->second;
-  const uint16_t *grid = key == 1 ? kIq1Grid : key == 2 ? kIq2xsGrid : kIq2xxsGrid;
-  const int entries = key == 1 ? 2048 : key == 2 ? 512 : 256;
   std::vector<int8_t> bytes;
+  if (type == IqType::IQ3_XXS) {
+    for (const uint16_t entry : kIq3xxsGrid)
+      for (int j = 0; j < 4; ++j) {
+        const int code = (entry >> (3 * j)) & 7;
+        bytes.push_back(int8_t(code == 7 ? 62 : 8 * code + 4));
+      }
+    return made.emplace(key, mx::array(bytes.begin(), shape_of({256, 4}), mx::int8))
+        .first->second;
+  }
+  const uint16_t *grid = one_bit                  ? kIq1Grid
+                         : type == IqType::IQ2_S  ? kIq2sGrid
+                         : type == IqType::IQ2_XS ? kIq2xsGrid
+                                                  : kIq2xxsGrid;
+  const int entries = one_bit                  ? 2048
+                      : type == IqType::IQ2_S  ? 1024
+                      : type == IqType::IQ2_XS ? 512
+                                               : 256;
   for (int i = 0; i < entries; ++i)
     for (int j = 0; j < 8; ++j) {
       const int code = (grid[i] >> (2 * j)) & 3;
@@ -110,10 +149,11 @@ mx::array code_book(IqType type) {
 const char *const kHeader = R"(
 inline uint u16(const device uchar *p) { return uint(p[0]) | uint(p[1]) << 8; }
 
-inline void iq2_values(const device char4 *e, uint signs, thread half4 *w) {
-  signs |= (popcount(signs) & 1) << 7;
+inline uint eighth_sign(uint signs) { return signs | (popcount(signs) & 1) << 7; }
+
+inline void signed_values(char4 first, char4 second, uint signs, thread half4 *w) {
   const uint4 bit = uint4(1, 2, 4, 8);
-  const half4 lo = half4(e[0]), hi = half4(e[1]);
+  const half4 lo = half4(first), hi = half4(second);
   w[0] = select(lo, -lo, (signs & bit) != 0);
   w[1] = select(hi, -hi, ((signs >> 4) & bit) != 0);
 }
@@ -129,17 +169,34 @@ inline float2 decode(const device uchar *b, uint s, const device char4 *book,
   const device uchar *q = b + 2 + 8 * s;
   const uint tail = u16(q + 4) | u16(q + 6) << 16;
   for (uint g = 0; g < 4; ++g)
-    iq2_values(book + 2 * uint(q[g]), (tail >> (7 * g)) & 127, w + 2 * g);
+    signed_values(book[2 * uint(q[g])], book[2 * uint(q[g]) + 1],
+                  eighth_sign((tail >> (7 * g)) & 127), w + 2 * g);
   return float2(float(as_type<half>(ushort(u16(b)))) * (0.5f + float(tail >> 28)) * 0.25f);
 #elif IQ_TYPE == 17
   const device uchar *q = b + 2 + 8 * s;
   const uint scales = b[66 + s];
   for (uint g = 0; g < 4; ++g) {
-    const uint v = u16(q + 2 * g);
-    iq2_values(book + 2 * (v & 511), v >> 9, w + 2 * g);
+    const uint v = u16(q + 2 * g), e = 2 * (v & 511);
+    signed_values(book[e], book[e + 1], eighth_sign(v >> 9), w + 2 * g);
   }
   return (0.5f + float2(scales & 15, scales >> 4)) *
          float(as_type<half>(ushort(u16(b)))) * 0.25f;
+#elif IQ_TYPE == 22
+  const device uchar *q = b + 2 + 4 * s, *signs = b + 34 + 4 * s;
+  const uint high = b[66 + s], scales = b[74 + s];
+  for (uint g = 0; g < 4; ++g) {
+    const uint e = 2 * (uint(q[g]) | ((high >> (2 * g)) & 3) << 8);
+    signed_values(book[e], book[e + 1], signs[g], w + 2 * g);
+  }
+  return (0.5f + float2(scales & 15, scales >> 4)) *
+         float(as_type<half>(ushort(u16(b)))) * 0.25f;
+#elif IQ_TYPE == 18
+  const device uchar *q = b + 2 + 8 * s, *t = b + 66 + 4 * s;
+  const uint tail = u16(t) | u16(t + 2) << 16;
+  for (uint g = 0; g < 4; ++g)
+    signed_values(book[q[2 * g]], book[q[2 * g + 1]],
+                  eighth_sign((tail >> (7 * g)) & 127), w + 2 * g);
+  return float2(float(as_type<half>(ushort(u16(b)))) * (0.5f + float(tail >> 28)) * 0.5f);
 #elif IQ_TYPE == 19
   const device uchar *q = b + 2 + 4 * s;
   const uint h = u16(b + 34 + 2 * s);
@@ -267,7 +324,7 @@ mx::array on_cpu(IqType type, std::vector<mx::array> matrices, const mx::array &
 
 } // namespace
 
-bool is_iq_type(uint32_t t) { return t == 16 || t == 17 || t == 19 || t == 29; }
+bool is_iq_type(uint32_t t) { return (t >= 16 && t <= 19) || t == 22 || t == 29; }
 
 size_t iq_row_bytes(IqType type, int columns) {
   if (columns <= 0 || columns % kBlock)
