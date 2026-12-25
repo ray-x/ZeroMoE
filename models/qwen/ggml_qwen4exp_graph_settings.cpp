@@ -105,13 +105,18 @@ bool env_adaptive_completion_policy_enabled() {
   return zeromoe::graphsettings::active_settings().tun.adaptive_policy.value != 0;
 }
 
-int env_decode_kv_capacity(int max_t, int required) {
+int env_decode_kv_capacity(int max_t, int required, int request_end) {
   const long requested = zeromoe::graphsettings::active_settings().tun.decode_kv_capacity.value;
   const int clamped = requested > 0 ? static_cast<int>(std::min<long>(requested, max_t)) : 2048;
   // Headroom when the prompt already exceeds the floor: sizing to exactly `required` rebuilt the whole decode graph (~2.4 s) on
   // every generated token after a long prefill (15.6K-token prompt: 0.29 tok/s).
   constexpr int kGrowthHeadroom = 1024;
-  const int capacity = std::min(max_t, std::max(required + kGrowthHeadroom, clamped));
+  // Growing means a rebuild in the middle of the reply: about 2.1 s, and the promoted experts are lost. So reserve what the
+  // request may still generate. Attention reads every reserved cell (Qwen 3.8, RTX 3090: +3% per MTP cycle for 4,096 extra,
+  // +11% for 13,000), hence the limit; the few cells on top are for a verify window past the last token.
+  constexpr int kMaxHeadroom = 4096, kWindowCells = 8;
+  const int headroom = std::clamp(request_end + kWindowCells - required, kGrowthHeadroom, kMaxHeadroom);
+  const int capacity = std::min(max_t, std::max(required + headroom, clamped));
   // Flash attention shares one K/V read across the heads of a group, and takes sparse masks, only on a KV length whose
   // F16 mask rows are 16-byte aligned; pad to its 256-cell stride, past max_t if need be (the cells are never attended).
   constexpr int kStride = 256;

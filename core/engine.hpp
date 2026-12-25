@@ -913,6 +913,8 @@ public:
     bool host_memory_allocation_failed = false;
 
     int max_t = 0;
+    // Position after the current request's last possible token (prompt + max_new_tokens); 0 outside a request.
+    int request_end = 0;
 
     // GPU dense-matmul dispatch handle (set by main.cpp after CudaManager
     // initialization). Forward-declared above (CudaManager itself, to avoid a

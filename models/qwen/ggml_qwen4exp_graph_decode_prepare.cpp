@@ -438,7 +438,7 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
     g->d_conv = c.ssm_conv_kernel;
     g->decode_mode = true;
     // (the range check runs after device_expert_layers is set, below)
-    g->kv_capacity = env_decode_kv_capacity(engine.max_t, required);
+    g->kv_capacity = env_decode_kv_capacity(engine.max_t, required, engine.request_end);
     g->decode_last_pos = pos_base - 1;
     // device_expert_layers_shrink: only ever nonzero when the caller (the
     // plain Phase2Mode::Off build_one() call below) is retrying after

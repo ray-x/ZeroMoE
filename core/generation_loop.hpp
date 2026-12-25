@@ -665,6 +665,7 @@ inline void generate_text(StreamingEngine& engine, RAMSafetyManager& ram_mgr, GG
     }
     engine.qwen4exp_full_graph_failure.clear();
     int max_ctx = prompt_ids.size() + max_new_tokens;
+    engine.request_end = max_ctx;
     ram_mgr.calculate_safe_cache_capacity(engine, max_ctx);
 
     // Benchmark-only mode: max_new_tokens is normally an upper bound because
