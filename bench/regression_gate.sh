@@ -66,6 +66,9 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
+# A run that hangs or crashes after its summary is a failure too (glm53flash, dsv41, mimo26; the others start the engine
+# through their own wrappers).
+CLEAN_EXIT=(python3 tools/check_clean_exit.py --grace 60 --timeout 1800 --)
 
 LOG_DIR="${GATE_LOG_DIR:-logs/regression_gate}"
 mkdir -p "$LOG_DIR"
@@ -296,7 +299,7 @@ run_glm53flash() {
     | env CUDA_VISIBLE_DEVICES=0 \
         ZEROMOE_GLM5NEXT_ALLOC_FLOOR_MIB=512 \
         \
-        scripts/run_capped.sh -- "$BIN" --verbosity 5 \
+        scripts/run_capped.sh -- "${CLEAN_EXIT[@]}" "$BIN" --verbosity 5 \
         --config configs/bench/glm53flash_AJ_IQ2XXS_wholelayer8_cpu.toml \
         --log-file "$eng" \
         --temp 0 --predict 150 --force-start > "$log" 2>&1 || rc=$?
@@ -348,7 +351,7 @@ Path(sys.argv[2]).write_text(text)
 PY
   echo "Explain what DNS is and how a domain name gets resolved to an IP address." \
     | env CUDA_VISIBLE_DEVICES=0,1 ZEROMOE_DISABLE_ROUTER_BF16=1 \
-        scripts/run_capped.sh --limit-gb 110 -- "$BIN" \
+        scripts/run_capped.sh --limit-gb 110 -- "${CLEAN_EXIT[@]}" "$BIN" \
         --config "$config" \
         --graph-offload-ddr-gib 100 \
         --graph-offload-usage-file "$PWD/bench/profiles/mimo26_combined.usage" \
@@ -382,7 +385,7 @@ run_dsv41() {
   echo "--- dsv41: DNS prompt, 64 tokens (dual GPU) ---"
   echo "Explain what DNS is and how a domain name gets resolved to an IP address." \
     | env CUDA_VISIBLE_DEVICES=0,1 \
-        scripts/run_capped.sh -- "$BIN" --verbosity 5 \
+        scripts/run_capped.sh -- "${CLEAN_EXIT[@]}" "$BIN" --verbosity 5 \
         --config configs/bench/deepseek_v41_100gib_ddr_17gib_vram_dual_gpu.toml \
         --log-file "$eng" \
         --temp 0 --predict 64 > "$log" 2>&1 || rc=$?
