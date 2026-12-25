@@ -524,6 +524,7 @@ static bool decode_run_impl(StreamingEngine &engine, float *hidden_states, int p
   static OpProf op;
   const bool op_prof_on = Logger::instance().would_log(LogLevel::DEBUG) &&
                           !layer_timing_on &&
+                          g.early_ready.empty() &&  // the early lane allows no node callback
                           op.tokens < 30;
   if (op_prof_on) {
     ggml_backend_sched_set_eval_callback(
