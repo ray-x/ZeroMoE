@@ -19,6 +19,7 @@
 #include "moe_ingraph.hpp"
 #include "moe_routed_config.hpp"
 #include "offload_expert_runtime.hpp"
+#include "op_profile.hpp"
 
 #include "ggml-cuda.h"
 #include <cuda_runtime.h>
@@ -109,6 +110,8 @@ struct ModelState {
   HotSet hot[2];                                // core GPU, second GPU
   OffloadExpertRuntime offload;
   GpuAssistConfig assist;
+  bool balanced_assist = false;                 // split cold experts by per-expert cost instead of by slot count
+  OpProfile profile;
   int capacity = 0;
   int last_position = -1;
   size_t host_reserved = 0;
@@ -289,6 +292,15 @@ void create_offload(StreamingEngine &engine, ModelState &m) {
   }
   LOG_INFO("[MOE-COVERAGE] nemochonk %s; DDR capacity=%zu\n", coverage_summary(total).c_str(), m.offload.store().capacity());
   report_finding(coverage_finding(total));
+  if (const std::string &costs = tun.assist_cost_us.value; !costs.empty()) {
+    double us[3] = {0, 0, 0};
+    m.balanced_assist = true;
+    if (costs != "learn") {
+      if (std::sscanf(costs.c_str(), "%lf,%lf,%lf", &us[0], &us[1], &us[2]) != 3 || us[0] <= 0 || us[1] <= 0 || us[2] <= 0)
+        throw std::runtime_error("graph_assist_cost_us needs three positive numbers or \"learn\"");
+      EarlyReadyLane::balance_set_fixed(us[0], us[1], us[2]);
+    }
+  }
   m.assist.slots = assist_slots;
   m.assist.device = engine.gpu->get_core_device();
   m.assist.layer_ok = [&m](int l) { return m.spec.moe(l); };
@@ -668,6 +680,7 @@ struct Builder {
       return in.ids != nullptr;
     };
     hooks.adopt_lane = [&](std::unique_ptr<EarlyReadyLane> lane) {
+      lane->balanced_assist = model->balanced_assist;
       return model->offload.adopt_lane(l, plan.cold.weights, std::move(lane), model->assist, true, g.early_ready);
     };
     // The shared expert does not depend on the routed result: run it while the CPU lane computes.
@@ -918,8 +931,10 @@ bool nemochonk_graph_run(StreamingEngine &engine, float *hidden, int tokens, int
     }
     g.expert_copy.reset();
     const auto start = std::chrono::steady_clock::now();
+    if (tokens == 1) model->profile.begin(g.sched);
     const auto status = ggml_backend_sched_graph_compute(g.sched, g.graph);
     ggml_backend_sched_synchronize(g.sched);
+    if (tokens == 1) model->profile.end(g.sched, "[NEMOCHONK-OP-PROFILE]");
     if (status != GGML_STATUS_SUCCESS) throw std::runtime_error("graph execution failed");
     if (tokens > 1) {
       const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
