@@ -1,5 +1,5 @@
 # GLM 5.3 Flash starter profile: offload mode. The most used experts of every layer are in VRAM (a second GPU is used when it is
-# visible), all others in a RAM pool where the CPU computes them. RTX 3090 alone: 14.5 tok/s, against 9.0 with whole layers on
+# visible), all others in a RAM pool where the CPU computes them. RTX 3090 alone: 14.2 tok/s, against 9.0 with whole layers on
 # the CPU (configs/bench/glm53flash_AJ_IQ2XXS_wholelayer8_cpu.toml). Run it from the repository root (relative usage files).
 # Benchmark-only profiles and measurements are in configs/bench/.
 model_path = "/path/to/model-or-shard-directory"
@@ -81,6 +81,7 @@ graph_offload_first_layer = 3      # first MoE layer; this key turns the RAM poo
 graph_offload_usage_file = "docs/ssd-offload/data/glm53flash_usage_base_plus_decode100.txt"
 graph_gpu1_hot_gib = "auto"        # hot experts on a second GPU, if there is one
 graph_alloc_floor_mib = 512
+graph_prefill_op_offload = true    # compute prompt experts on the GPU: 197 tok/s, against 58, on a 2,947-token prompt
 host_ram_reserve = "20GiB"         # RAM left free; the pool takes what it needs from the rest
 
 [[gpus]]
@@ -91,6 +92,6 @@ vram_gb = 24.0
 kv_cache_gb = 1.0
 # kv_bits = 4 # historical experiment note; runtime currently budgets KV through kv_cache_gb. llama.cpp uses separate K/V cache-type settings; this historical scalar is not wired.
 dense_gb = 6.5
-moe_cache_gb = 0                   # auto: the VRAM left after dense weights, KV and workspace
+moe_cache_gb = 13.4                # leaves room for 2048-token prompt batches; auto (0) is 3% faster in decode but halves long-prompt speed
 active_layer_weight = 1
 active_layer_capacity_slots = 64
