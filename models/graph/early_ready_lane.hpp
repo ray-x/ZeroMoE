@@ -413,6 +413,7 @@ struct EarlyReadyLane {
       if (w.gate) private_w.gate = alias(ctx, w.gate);
       private_w.up = alias(ctx, w.up);
       private_w.relu2_clamp = w.relu2_clamp;
+      private_w.cpu_graph = true;
     }
     private_w.down = alias(ctx, down);
     if (cold_builder) {

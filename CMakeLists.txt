@@ -680,6 +680,11 @@ target_include_directories(inkling2_moe_test PRIVATE models/graph models/base)
 target_link_libraries(inkling2_moe_test PRIVATE ggml)
 add_test(NAME inkling2_moe COMMAND inkling2_moe_test)
 
+add_executable(nemochonk_activation_test tests/test_nemochonk_activation.cpp)
+target_include_directories(nemochonk_activation_test PRIVATE models/graph models/base)
+target_link_libraries(nemochonk_activation_test PRIVATE ggml)
+add_test(NAME nemochonk_activation COMMAND nemochonk_activation_test)
+
 add_executable(inkling2_layer_test tests/test_inkling2_layer.cpp)
 target_include_directories(inkling2_layer_test PRIVATE models/base)
 target_link_libraries(inkling2_layer_test PRIVATE ggml)
