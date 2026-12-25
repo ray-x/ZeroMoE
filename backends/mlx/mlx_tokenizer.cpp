@@ -92,15 +92,16 @@ std::string pair_key(const std::string &a, const std::string &b) {
 
 } // namespace
 
-bool MlxTokenizer::load(const std::string &model_dir, std::string &error,
-                        MlxPretokenizer pretokenizer) {
+bool MlxTokenizer::start(MlxPretokenizer pretokenizer, std::string &error) {
   loaded_ = false;
   pretokenizer_ = pretokenizer;
 #if !defined(ZEROMOE_USE_PCRE2)
-  if (pretokenizer == MlxPretokenizer::MiniCPM5) {
-    error = "the MiniCPM5 tokenizer needs a build with libpcre2-8";
+  if (pretokenizer != MlxPretokenizer::Inkling2) {
+    error = "this model's tokenizer needs a build with libpcre2-8";
     return false;
   }
+#else
+  (void)error;
 #endif
   vocab_.clear();
   id_to_token_.clear();
@@ -109,6 +110,42 @@ bool MlxTokenizer::load(const std::string &model_dir, std::string &error,
   special_ids_.clear();
   byte_to_char_.clear();
   char_to_byte_.clear();
+  return true;
+}
+
+bool MlxTokenizer::load(const std::vector<std::string> &tokens,
+                        const std::vector<int> &types,
+                        const std::vector<std::string> &merges,
+                        MlxPretokenizer pretokenizer, std::string &error) {
+  if (!start(pretokenizer, error))
+    return false;
+  if (tokens.empty() || types.size() != tokens.size() || merges.empty()) {
+    error = "the GGUF file has no complete BPE vocabulary";
+    return false;
+  }
+  id_to_token_ = tokens;
+  for (size_t i = 0; i < tokens.size(); ++i) {
+    // ggml token types: 1 normal, 3 control, 4 user defined, 5 unused.
+    if (types[i] == 3 || types[i] == 4) {
+      added_.push_back({int(i), tokens[i], types[i] == 3});
+      if (types[i] == 3)
+        special_ids_[int(i)] = true;
+    } else {
+      vocab_.emplace(tokens[i], int(i));
+    }
+  }
+  int rank = 0;
+  for (const std::string &m : merges)
+    if (const auto space = m.find(' ', 1); space != std::string::npos)
+      merge_rank_.emplace(pair_key(m.substr(0, space), m.substr(space + 1)), rank++);
+  finish();
+  return true;
+}
+
+bool MlxTokenizer::load(const std::string &model_dir, std::string &error,
+                        MlxPretokenizer pretokenizer) {
+  if (!start(pretokenizer, error))
+    return false;
 
   const std::string json_path =
       model_dir + (model_dir.empty() || model_dir.back() == '/' ? "" : "/") +
@@ -197,6 +234,11 @@ bool MlxTokenizer::load(const std::string &model_dir, std::string &error,
       added_.push_back(std::move(token));
     }
   }
+  finish();
+  return true;
+}
+
+void MlxTokenizer::finish() {
   std::stable_sort(added_.begin(), added_.end(),
                    [](const AddedToken &a, const AddedToken &b) {
                      return a.content.size() > b.content.size();
@@ -241,7 +283,6 @@ bool MlxTokenizer::load(const std::string &model_dir, std::string &error,
   eos_id_ = 200006;
   image_token_id_ = 200054;
   loaded_ = true;
-  return true;
 }
 
 std::vector<std::string>
@@ -250,6 +291,8 @@ MlxTokenizer::byte_level_split(const std::string &text) const {
 #if defined(ZEROMOE_USE_PCRE2)
   if (pretokenizer_ == MlxPretokenizer::MiniCPM5)
     return minicpm5_pretokenize(text);
+  if (pretokenizer_ == MlxPretokenizer::Qwen4)
+    return qwen4_pretokenize(text);
   try {
     out = inkling2_pretokenize(text);
     if (!out.empty())
@@ -281,6 +324,14 @@ std::vector<int> MlxTokenizer::encode_chunk(const std::string &chunk) const {
     if (it == byte_to_char_.end())
       return {};
     symbols.push_back(it->second);
+  }
+  // llama.cpp's ignore_merges: a word that is a token needs no merging.
+  if (pretokenizer_ == MlxPretokenizer::Qwen4) {
+    std::string word;
+    for (const std::string &symbol : symbols)
+      word += symbol;
+    if (const auto it = vocab_.find(word); it != vocab_.end())
+      return {it->second};
   }
 
   while (symbols.size() > 1) {

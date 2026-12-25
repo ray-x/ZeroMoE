@@ -7,6 +7,7 @@
 // LFRU (recency + frequency) cache, so the device's single memory pool is
 // treated as the old "VRAM+DDR" tier and the remainder of the expert tables
 // lives on NVMe.
+#include "mlx_inkling2.hpp"
 #include "mlx_minicpm5.hpp"
 #include "mlx_model.hpp"
 #include "mlx_ops.hpp"
@@ -320,9 +321,14 @@ int main(int argc, char **argv) {
     return 1;
   }
   zeromoe::mlx::MlxModel &model = *model_ptr;
-  if ((!args.draft.empty() || args.memory_gib > 0) &&
+  if (!args.draft.empty() &&
       !dynamic_cast<zeromoe::mlx::MlxMiniCpm5 *>(model_ptr.get())) {
-    std::cerr << "[MLX] --draft and --memory-gib only work with MiniCPM5\n";
+    std::cerr << "[MLX] --draft only works with MiniCPM5\n";
+    return 1;
+  }
+  if (args.memory_gib > 0 &&
+      dynamic_cast<zeromoe::mlx::MlxInkling2 *>(model_ptr.get())) {
+    std::cerr << "[MLX] --memory-gib does not work with Inkling 2\n";
     return 1;
   }
   const auto load_start = std::chrono::steady_clock::now();

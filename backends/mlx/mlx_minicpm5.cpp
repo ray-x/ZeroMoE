@@ -21,9 +21,6 @@
 #include <stdexcept>
 #include <tuple>
 #include <unordered_map>
-#ifdef __APPLE__
-#include <sys/sysctl.h>
-#endif
 
 // Reference for the operation order: mlx-vlm 0.8.6
 // mlx_vlm/models/minicpm5_moe/language.py. Reference for the rotated expert
@@ -46,8 +43,6 @@ constexpr size_t kRowsPerExpert = 4; // MLX GatherQMM: B / E >= 4
 // Concurrent expert reads; NVMe needs several outstanding requests to reach
 // its sequential rate with slices of about 0.4 MiB.
 constexpr int kReaders = 6;
-// Left to the system and other programs when the plan is sized automatically.
-constexpr size_t kSystemReserve = 1ull << 30;
 // Best of 0-1024 in a replay of 10 held-out prompts at 1.4-4.2 GiB of experts;
 // 64 reads up to twice as much per token (docs/design/mlx-mac-backend.md).
 constexpr uint64_t kFreqBonus = 4;
@@ -142,20 +137,6 @@ struct Rotation {
   }
 };
 
-// Memory programs can still get without swapping; 0 when unknown.
-size_t available_memory(size_t total) {
-#ifdef __APPLE__
-  int percent = 0;
-  size_t size = sizeof percent;
-  if (::sysctlbyname("kern.memorystatus_level", &percent, &size, nullptr, 0) ==
-          0 &&
-      percent > 0 && percent <= 100)
-    return total / 100 * size_t(percent);
-#endif
-  (void)total;
-  return 0;
-}
-
 // Routed experts: weight = rscale * (code - center) in the rotated basis.
 struct ExpertLinear {
   mx::array weight = empty_array(); // [experts or slots, outputs, words]
@@ -217,18 +198,6 @@ struct Layer {
   bool shared_rotation = false; // gate and up read the same rotated input
   mx::array keys = empty_array(), values = empty_array();
 };
-
-// The window_size parameter was added in front of mask_mode in newer MLX.
-template <class A>
-mx::array attention(const A &q, const A &k, const A &v, float scale,
-                    const std::string &mask) {
-  if constexpr (requires {
-                  mx::fast::scaled_dot_product_attention(q, k, v, scale, mask);
-                })
-    return mx::fast::scaled_dot_product_attention(q, k, v, scale, mask);
-  else
-    return mx::fast::scaled_dot_product_attention(q, k, v, scale, -1, mask);
-}
 
 } // namespace
 
@@ -392,30 +361,8 @@ struct MlxMiniCpm5::Impl {
   }
 
   void build_plan() {
-    const auto device = mx::device_info();
-    auto grab = [&](const char *name) -> size_t {
-      const auto it = device.find(name);
-      return it != device.end() && std::holds_alternative<size_t>(it->second)
-                 ? std::get<size_t>(it->second)
-                 : 0;
-    };
-    plan = MlxMemoryPlan{};
-    plan.device_total = grab("memory_size");
-    plan.recommended_working_set = grab("max_recommended_working_set_size");
-    if (plan.recommended_working_set == 0)
-      plan.recommended_working_set = plan.device_total / 10 * 8;
-    plan.budget =
-        options.memory_bytes != 0
-            ? options.memory_bytes
-            : static_cast<size_t>(double(plan.recommended_working_set) *
-                                  std::min(1.0, double(options.memory_fraction)));
-    // Weights that only fit by swapping other programs out run many times
-    // slower than reading a few experts per token.
-    const size_t available = available_memory(plan.device_total);
-    if (options.memory_bytes == 0 && available != 0)
-      plan.budget = std::min(
-          plan.budget, available > kSystemReserve ? available - kSystemReserve
-                                                  : size_t(1));
+    size_t available = 0;
+    plan = memory_budget(options, available);
     for (const auto &kv : store.model().tensors)
       (kv.first.find(".switch_mlp.") != std::string::npos &&
                kv.second.dtype == "U32"
@@ -756,7 +703,7 @@ struct MlxMiniCpm5::Impl {
     l.keys = mx::slice_update(l.keys, k, from, to);
     l.values = mx::slice_update(l.values, v, from, to);
     const mx::Shape zero = shape_of({0, 0, 0, 0});
-    mx::array out = attention(q, mx::slice(l.keys, zero, to),
+    mx::array out = scaled_attention(q, mx::slice(l.keys, zero, to),
                               mx::slice(l.values, zero, to),
                               1.0f / std::sqrt(static_cast<float>(c.head_dim)),
                               n > 1 ? "causal" : "");

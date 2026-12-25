@@ -1,5 +1,8 @@
 #include "mlx_gguf.hpp"
 
+#include "mlx_iq.hpp"
+#include "mlx_parallel.hpp"
+
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
@@ -12,24 +15,39 @@
 namespace zeromoe::mlx {
 namespace {
 
-enum : uint32_t { kF32 = 0, kF16 = 1, kQ4K = 12, kQ6K = 14, kBF16 = 30 };
-constexpr size_t kBlock = 256, kQ4KBytes = 144, kQ6KBytes = 210;
+enum : uint32_t {
+  kF32 = 0, kF16 = 1, kQ8 = 8, kQ4K = 12, kQ5K = 13, kQ6K = 14, kIQ4NL = 20,
+  kBF16 = 30
+};
+constexpr size_t kBlock = 256, kQ4KBytes = 144, kQ5KBytes = 176, kQ6KBytes = 210;
 
-size_t tensor_bytes(uint32_t type, size_t elements) {
+struct BlockShape {
+  size_t values, bytes;
+};
+
+BlockShape block_of(uint32_t type) {
   switch (type) {
-  case kF32:
-    return elements * 4;
+  case kF32: return {1, 4};
   case kF16:
-  case kBF16:
-    return elements * 2;
-  case kQ4K:
-    return elements / kBlock * kQ4KBytes;
-  case kQ6K:
-    return elements / kBlock * kQ6KBytes;
+  case kBF16: return {1, 2};
+  case kQ8: return {32, 34};
+  case kIQ4NL: return {32, 18};
+  case kQ4K: return {kBlock, kQ4KBytes};
+  case kQ5K: return {kBlock, kQ5KBytes};
+  case kQ6K: return {kBlock, kQ6KBytes};
   default:
+    if (is_iq_type(type))
+      return {kBlock, iq_row_bytes(IqType(type), int(kBlock))};
     throw std::runtime_error("GGUF tensor type " + std::to_string(type) +
                              " is not supported here");
   }
+}
+
+size_t row_bytes(uint32_t type, int columns) {
+  const BlockShape b = block_of(type);
+  if (size_t(columns) % b.values != 0)
+    throw std::runtime_error("GGUF row is not a whole number of blocks");
+  return size_t(columns) / b.values * b.bytes;
 }
 
 float half(const uint8_t *p) {
@@ -139,12 +157,14 @@ void MlxGguf::open(const std::string &path) {
     } else if (type == 9) {
       const uint32_t of = in.get<uint32_t>();
       const uint64_t n = in.get<uint64_t>();
-      std::vector<int> &list = ints_[key];
+      if (of == 8)
+        strings_[key] = {in.at, n};
+      std::vector<int64_t> &list = ints_[key];
       for (uint64_t k = 0; k < n; ++k) {
         if (of == 8)
-          in.string(); // vocabulary and merges: not needed
-        else if (const double v = in.scalar(of); n <= 4096)
-          list.push_back(int(v));
+          in.string();
+        else
+          list.push_back(int64_t(in.scalar(of)));
       }
     } else {
       numbers_[key] = in.scalar(type);
@@ -182,8 +202,21 @@ double MlxGguf::number(const std::string &key, double fallback) const {
   return it == numbers_.end() ? fallback : it->second;
 }
 std::vector<int> MlxGguf::ints(const std::string &key) const {
+  const std::vector<int64_t> v = longs(key);
+  return std::vector<int>(v.begin(), v.end());
+}
+std::vector<int64_t> MlxGguf::longs(const std::string &key) const {
   const auto it = ints_.find(key);
-  return it == ints_.end() ? std::vector<int>{} : it->second;
+  return it == ints_.end() ? std::vector<int64_t>{} : it->second;
+}
+std::vector<std::string> MlxGguf::strings(const std::string &key) const {
+  std::vector<std::string> out;
+  if (const auto it = strings_.find(key); it != strings_.end()) {
+    Cursor in{fd_, size_, it->second.first};
+    for (uint64_t k = 0; k < it->second.second; ++k)
+      out.push_back(in.string());
+  }
+  return out;
 }
 const MlxGguf::Tensor &MlxGguf::at(const std::string &name) const {
   const auto it = tensors_.find(name);
@@ -191,28 +224,86 @@ const MlxGguf::Tensor &MlxGguf::at(const std::string &name) const {
     throw std::runtime_error("missing GGUF tensor " + name);
   return it->second;
 }
+std::vector<std::string> MlxGguf::names() const {
+  std::vector<std::string> out;
+  for (const auto &kv : tensors_)
+    out.push_back(kv.first);
+  return out;
+}
 std::vector<int> MlxGguf::shape(const std::string &name) const {
   return at(name).shape;
 }
 
-std::vector<uint8_t> MlxGguf::read(const Tensor &t) const {
-  size_t elements = 1;
-  for (const int n : t.shape)
-    elements *= size_t(n);
-  if ((t.type == kQ4K || t.type == kQ6K) && size_t(t.shape.back()) % kBlock != 0)
-    throw std::runtime_error("GGUF row is not a whole number of blocks");
-  std::vector<uint8_t> out(tensor_bytes(t.type, elements));
-  if (t.offset > size_ || out.size() > size_ - t.offset)
+size_t MlxGguf::check(const Tensor &t) const {
+  size_t bytes = row_bytes(t.type, t.shape.back());
+  for (size_t d = 0; d + 1 < t.shape.size(); ++d)
+    bytes *= size_t(t.shape[d]);
+  if (t.offset > size_ || bytes > size_ - t.offset)
     throw std::runtime_error("GGUF tensor lies outside the file");
-  for (size_t done = 0; done < out.size();) {
-    const ssize_t n = ::pread(fd_, out.data() + done, out.size() - done,
-                              off_t(t.offset + done));
+  return bytes;
+}
+
+void MlxGguf::read_at(uint64_t offset, void *dst, size_t bytes) const {
+  for (size_t done = 0; done < bytes;) {
+    const ssize_t n = ::pread(fd_, static_cast<uint8_t *>(dst) + done,
+                              bytes - done, off_t(offset + done));
     if (n > 0)
       done += size_t(n);
     else if (n == 0 || errno != EINTR)
       throw std::runtime_error("GGUF tensor read failed");
   }
+}
+
+std::vector<uint8_t> MlxGguf::read(const Tensor &t) const {
+  std::vector<uint8_t> out(check(t));
+  read_at(t.offset, out.data(), out.size());
   return out;
+}
+
+void MlxGguf::skip_file_cache() const {
+#if defined(__APPLE__)
+  ::fcntl(fd_, F_NOCACHE, 1);
+#endif
+}
+
+mx::array MlxGguf::blocks(const std::string &name) const {
+  const Tensor &t = at(name);
+  const size_t bytes = check(t);
+  mx::Shape shape(t.shape.begin(), t.shape.end());
+  shape.back() = mx::ShapeElem(row_bytes(t.type, t.shape.back()));
+  mx::array out(mx::allocator::malloc(bytes), shape, mx::uint8);
+  constexpr size_t kPart = 8u << 20;
+  parallel_for((bytes + kPart - 1) / kPart, 8, [&](size_t i) {
+    read_at(t.offset + i * kPart, out.data<uint8_t>() + i * kPart,
+            std::min(kPart, bytes - i * kPart));
+  });
+  return out;
+}
+
+void MlxGguf::read_rows(const std::string &name, const std::vector<int64_t> &rows,
+                        float *dst) const {
+  static constexpr float kValues[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                        1,    13,   25,  38,  53,  69,  89,  113};
+  const Tensor &t = at(name);
+  if (t.type != kIQ4NL || t.shape.size() != 2)
+    throw std::runtime_error("expected an IQ4_NL matrix: " + name);
+  check(t);
+  const size_t columns = size_t(t.shape[1]), bytes = row_bytes(t.type, t.shape[1]);
+  parallel_for(rows.size(), 16, [&](size_t i) {
+    if (rows[i] < 0 || rows[i] >= t.shape[0])
+      throw std::runtime_error("row outside " + name);
+    std::vector<uint8_t> raw(bytes);
+    read_at(t.offset + uint64_t(rows[i]) * bytes, raw.data(), bytes);
+    float *out = dst + i * columns;
+    for (size_t b = 0; b < columns / 32; ++b) {
+      const uint8_t *q = raw.data() + b * 18;
+      const float d = half(q);
+      for (size_t k = 0; k < 16; ++k) {
+        out[b * 32 + k] = d * kValues[q[2 + k] & 15];
+        out[b * 32 + 16 + k] = d * kValues[q[2 + k] >> 4];
+      }
+    }
+  });
 }
 
 mx::array MlxGguf::vector(const std::string &name) const {
@@ -235,50 +326,80 @@ mx::array MlxGguf::vector(const std::string &name) const {
   return out;
 }
 
-MlxQuantizedWeight MlxGguf::matrix(const std::string &name) const {
+MlxQuantizedWeight MlxGguf::matrix(const std::string &name,
+                                   mx::Dtype scales_type) const {
   const Tensor &t = at(name);
   if (t.shape.size() != 2)
     throw std::runtime_error("expected a matrix: " + name);
-  if (t.type != kQ4K && t.type != kQ6K)
+  if (t.type == kF32 || t.type == kF16 || t.type == kBF16)
     return quantize_matrix(vector(name), 32, 4);
   const std::vector<uint8_t> raw = read(t);
   const int rows = t.shape[0], cols = t.shape[1];
-  const size_t blocks = size_t(rows) * size_t(cols) / kBlock;
+  const size_t values_per_block = block_of(t.type).values;
+  const size_t blocks = size_t(rows) * size_t(cols) / values_per_block;
 
-  if (t.type == kQ4K) {
-    std::vector<uint8_t> codes(blocks * 128, 0);
-    std::vector<float> scales(blocks * 8), biases(blocks * 8);
-    for (size_t b = 0; b < blocks; ++b) {
-      const uint8_t *block = raw.data() + b * kQ4KBytes;
-      const float d = half(block), dmin = half(block + 2);
-      const uint8_t *p = block + 4, *q = block + 16;
-      for (size_t g = 0; g < 8; ++g) {
-        // Six bits each for scale and minimum, packed over 12 bytes.
-        const int scale = g < 4 ? p[g] & 63
-                                : (p[g + 4] & 15) | ((p[g - 4] & 0xC0) >> 2);
-        const int least = g < 4 ? p[g + 4] & 63
-                                : (p[g + 4] >> 4) | ((p[g] & 0xC0) >> 2);
-        scales[b * 8 + g] = d * float(scale);
-        biases[b * 8 + g] = -dmin * float(least);
+  if (t.type == kQ4K || t.type == kQ5K || t.type == kQ8) {
+    const int bits = t.type == kQ4K ? 4 : t.type == kQ5K ? 5 : 8;
+    const size_t groups = values_per_block / 32, code_bytes = 4 * size_t(bits);
+    const mx::Shape group_shape{rows, cols / 32};
+    const auto fresh = [](mx::Shape shape, mx::Dtype type) {
+      size_t n = mx::size_of(type);
+      for (const auto d : shape)
+        n *= size_t(d);
+      return mx::array(mx::allocator::malloc(n), std::move(shape), type);
+    };
+    mx::array w = fresh(mx::Shape{rows, cols / 32 * bits}, mx::uint32);
+    mx::array s = fresh(group_shape, mx::float32), o = fresh(group_shape, mx::float32);
+    uint8_t *codes = reinterpret_cast<uint8_t *>(w.data<uint32_t>());
+    float *scales = s.data<float>(), *biases = o.data<float>();
+    const size_t each = block_of(t.type).bytes;
+    constexpr size_t kAtOnce = 4096;
+    parallel_for((blocks + kAtOnce - 1) / kAtOnce, 8, [&](size_t part) {
+      const size_t end = std::min(blocks, (part + 1) * kAtOnce);
+      for (size_t b = part * kAtOnce; b < end; ++b) {
+        const uint8_t *block = raw.data() + b * each;
+        uint8_t *out = codes + b * groups * code_bytes;
+        if (t.type == kQ8) {
+          // Signed codes become unsigned ones with an offset.
+          scales[b] = half(block);
+          biases[b] = -128.0f * scales[b];
+          for (size_t i = 0; i < 32; ++i)
+            out[i] = uint8_t(block[2 + i] ^ 0x80);
+          continue;
+        }
+        const float d = half(block), dmin = half(block + 2);
+        const uint8_t *p = block + 4, *q = block + (bits == 5 ? 48 : 16);
+        const uint8_t *high = block + 16; // Q5_K: the fifth bits
+        for (size_t g = 0; g < 8; ++g) {
+          // Six bits each for scale and minimum, packed over 12 bytes.
+          const int scale = g < 4 ? p[g] & 63
+                                  : (p[g + 4] & 15) | ((p[g - 4] & 0xC0) >> 2);
+          const int least = g < 4 ? p[g + 4] & 63
+                                  : (p[g + 4] >> 4) | ((p[g] & 0xC0) >> 2);
+          scales[b * 8 + g] = d * float(scale);
+          biases[b * 8 + g] = -dmin * float(least);
+          // GGUF keeps values i and i + 32 in one byte, MLX neighbours.
+          uint64_t window = 0;
+          int held = 0;
+          for (size_t k = 0; k < 32; ++k) {
+            const uint8_t byte = q[g / 2 * 32 + k];
+            uint64_t code = g % 2 ? byte >> 4 : byte & 15;
+            if (bits == 5)
+              code |= uint64_t((high[k] >> g) & 1) << 4;
+            window |= code << held;
+            for (held += bits; held >= 8; held -= 8, window >>= 8)
+              *out++ = uint8_t(window);
+          }
+        }
       }
-      // GGUF keeps values i and i + 32 in one byte, MLX neighbours.
-      uint8_t *out = codes.data() + b * 128;
-      for (size_t i = 0; i < kBlock; ++i) {
-        const uint8_t byte = q[i / 64 * 32 + i % 32];
-        const uint8_t code = i % 64 < 32 ? byte & 15 : byte >> 4;
-        out[i / 2] |= uint8_t(code << (i % 2 * 4));
-      }
-    }
-    mx::array w(reinterpret_cast<const uint32_t *>(codes.data()),
-                mx::Shape{rows, cols / 8}, mx::uint32);
-    const mx::Shape groups{rows, cols / 32};
-    mx::array s = mx::astype(mx::array(scales.data(), groups, mx::float32),
-                             mx::bfloat16);
-    mx::array o = mx::astype(mx::array(biases.data(), groups, mx::float32),
-                             mx::bfloat16);
+    });
+    s = mx::astype(s, scales_type);
+    o = mx::astype(o, scales_type);
     mx::eval(w, s, o);
-    return MlxQuantizedWeight(w, s, o, rows, cols, 32, 4, "affine");
+    return MlxQuantizedWeight(w, s, o, rows, cols, 32, bits, "affine");
   }
+  if (t.type != kQ6K)
+    throw std::runtime_error("no MLX layout for GGUF tensor " + name);
 
   std::vector<float> values(blocks * kBlock);
   for (size_t b = 0; b < blocks; ++b) {

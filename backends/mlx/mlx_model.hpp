@@ -73,6 +73,11 @@ struct MlxMemoryPlan {
   size_t expert_bytes_on_disk = 0;
 };
 
+// Fills the device figures and the budget: what the options ask for, otherwise
+// a share of what the device recommends and other programs leave available.
+// `available` is 0 when unknown; the budget is 0 on MLX's CPU build.
+MlxMemoryPlan memory_budget(const MlxSessionOptions &options, size_t &available);
+
 struct MlxSamplingOptions {
   float temperature = 0.0f;
   float top_p = 1.0f;

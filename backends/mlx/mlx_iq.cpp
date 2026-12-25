@@ -1,6 +1,7 @@
 #include "mlx_iq.hpp"
 
 #include "mlx_iq_grids.hpp"
+#include "mlx_parallel.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -206,12 +207,16 @@ mx::array on_cpu(IqType type, const mx::array &matrices, const mx::array &x,
   mx::eval(m, in, t, w);
   const int rows = m.shape(1), columns = in.shape(1), pairs = int(t.size());
   const size_t row_bytes = size_t(m.shape(2));
-  std::vector<float> out(size_t(pairs) * size_t(rows)), v(static_cast<size_t>(columns));
+  std::vector<float> out(size_t(pairs) * size_t(rows));
   // By matrix, so that each row is decoded once.
-  std::map<uint32_t, std::vector<int>> users;
+  std::map<uint32_t, std::vector<int>> grouped;
   for (int p = 0; p < pairs; ++p)
-    users[w.data<uint32_t>()[p]].push_back(p);
-  for (const auto &[matrix, ps] : users)
+    grouped[w.data<uint32_t>()[p]].push_back(p);
+  const std::vector<std::pair<uint32_t, std::vector<int>>> users(grouped.begin(),
+                                                                 grouped.end());
+  parallel_for(users.size(), 8, [&](size_t u) {
+    const auto &[matrix, ps] = users[u];
+    std::vector<float> v(static_cast<size_t>(columns));
     for (int r = 0; r < rows; ++r) {
       iq_decode_row(type,
                     m.data<uint8_t>() +
@@ -225,6 +230,7 @@ mx::array on_cpu(IqType type, const mx::array &matrices, const mx::array &x,
         out[size_t(p) * size_t(rows) + size_t(r)] = sum;
       }
     }
+  });
   return mx::array(out.begin(), shape_of({pairs, rows}), mx::float32);
 }
 
