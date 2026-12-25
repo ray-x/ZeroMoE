@@ -17,7 +17,8 @@ STAGES = (
     ("attn_norm", "attn_norm"), ("attn_out", "attn_out"), ("ffn_inp", "ffn_inp"), ("ffn_norm", "pre_moe"),
     ("ffn_moe_logits", "router_logits"), ("ffn_moe_probs", "router_probs"), ("ffn_moe_topk", "router_ids"),
     ("ffn_moe_weights_scaled", "router_weights"), ("ffn_moe_out", "moe_out"), ("ffn_out", "ffn_out"),
-    ("indexer_top_k", "indexer_top_k"), ("l_out", "layer_out"),
+    ("indexer_top_k", "indexer_top_k"), ("conv_state", "conv_state"),
+    ("delta_state", "delta_state"), ("l_out", "layer_out"),
 )
 
 
@@ -62,7 +63,8 @@ def compare_layer(job):
             continue
         kind, shape, a = load(ref_base, " ")
         kind2, shape2, b = load(got_base, "=")
-        if (kind, [n for n in shape if n > 1]) != (kind2, [n for n in shape2 if n > 1]):
+        same = len(a) == len(b) if name.endswith("_state") else [n for n in shape if n > 1] == [n for n in shape2 if n > 1]
+        if kind != kind2 or not same:
             raise ValueError(f"frame {frame} layer {layer} {name}: {kind}{shape} vs {kind2}{shape2}")
         if kind != "i32":
             out.append(("values", name, a == b, *((0.0, 0.0, 1.0) if a == b else metrics(a, b))))

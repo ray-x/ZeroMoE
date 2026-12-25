@@ -1,0 +1,95 @@
+# NemoChonk-Flash-422B-A24B (Mistral 5 Flash Preview)
+
+**Status: in progress** (branch `feat/nemochonk`). Missing gates are listed under "Open gates". Do not call it supported yet.
+
+GGUF architecture `nemochonk`, family `NemoChonk`. File under test:
+`NemoChonk-Flash-422B-A24B-Preview-GSQ-RCO-IQ2_XXS-0000{1,2,3}-of-00003.gguf`, 124,707,234,752 bytes (116.1 GiB), 1,348
+tensors, text only (no MTP or vision tensors). Test host: host B (RTX 3090 24 GiB + RTX 2080 Ti 11 GiB, Xeon W-2255
+10C/20T, 125 GiB RAM, no swap).
+
+## Topology
+
+- 52 layers, width 5632, three residual streams (hyper-connections with static read/write/mix weights), vocabulary 262144.
+- 12 attention layers (3, 7, 11, 15, 19, 23, 27, 32, 36, 40, 44, 48): 32 query heads, one KV head of 256, no positional
+  encoding, and a lightning indexer (8 heads of 128) that keeps the best 2048 cells once the KV window is larger than that.
+- 40 recurrent layers ("GDP"): 40 groups, convolution of 4, a 128x128 delta state per group, three Householder updates per token.
+- Feed-forward: dense (22528) in layers 0, 1, 50, 51; none in 12 layers; MoE in 36 layers (3-5, 7-9, 11-13, 15-17, 19-21,
+  23-25, 27-30, 32-34, 36-38, 40-42, 44-46, 48, 49).
+- MoE: 512 experts, 10 used, one shared expert. Sigmoid router; the selection bias is added to the logits; weights are
+  normalized and scaled by 3.16. Experts work in a 1536-wide latent space and have **no gate matrix**: up (7168), then
+  `relu(16 tanh(x/16))^2`, then down. Router and experts read the state from *before* the layer's attention; the shared
+  expert reads the state after it.
+- Expert types: mostly IQ2_XXS, some IQ2_XS, IQ3_XXS and MXFP4. Experts are 104.9 GiB, the dense weights on the GPU 10.3 GiB.
+- Some tensors are stored with trailing dimensions of 1; the validator ignores them.
+
+## Block map
+
+Reference: llama.cpp `a48159cd9` (the pinned ggml base) plus upstream commit `80ca635e1`, which adds `src/models/nemochonk.cpp`.
+Adapter: `models/base/nemochonk_graph.cpp`; validation: `models/base/nemochonk_spec.hpp`.
+
+| Stage | llama.cpp | ZeroMoE | Notes |
+|---|---|---|---|
+| Stream read + norm | graph constructor | `Builder::read` | `mul_mat(read, streams)`, then RMS norm (eps 1e-5) |
+| Stream write | graph constructor | `Builder::write` | mix first, then add the update times the write weight |
+| Attention | `build_attn` | `Builder::mqa` | F16 KV padded to 256 cells, flash attention, F32 accumulation |
+| Indexer | `build_indexer_mask` | `Builder::indexer_mask` | layer norm (eps 1e-6); see "Differences" |
+| Recurrent layer | `build_gdp`, `build_conv_state`, `build_delta_net` | `Builder::gdp` | convolution and delta state are written in the same graph |
+| Router | `build_moe_ffn` | `Builder::moe` | sigmoid probabilities, bias on logits, `route_weights` |
+| Routed experts | `build_moe_ffn` (`LLM_FFN_RELU_SQR`) | `moe_routed::relu_clamp_sqr`, shared MoE block | weighted down output, summed in top-k order |
+| Shared expert, combine | `build_ffn` | `Builder::moe` | shared + latent_up(RMS norm(routed)) |
+| Head | graph constructor | `Builder::build` | collapse streams, RMS norm, output matrix |
+
+### Differences from the reference
+
+1. **Early CPU lane (decode).** The shared lane multiplies expert outputs by the router weights on the CPU and adds them on
+   the GPU. llama.cpp's CUDA backend does both in one fused multiply-add kernel. That is one extra rounding per addition
+   (5e-8 relative, measured at the first MoE layer on the same input). With `graph_early_ready = false` the result is bitwise
+   equal to llama.cpp.
+
+## Reference profile
+
+MiMo V2.6 Flash (`docs/models/mimo26-flash.md`): the closest measured ZeroMoE profile, because its graph also owns the expert
+storage (hot experts in the VRAM of two GPUs, the rest in DDR), and its file is of similar size (107.7 GiB). It shares no
+layers with this model, so only runtime mechanisms transfer.
+
+| Area | MiMo | NemoChonk | Disposition |
+|---|---|---|---|
+| Expert storage | graph-owned hot sets + DDR store | same runtime | Transfer |
+| Expert source | model file, no separate store | same | Transfer |
+| Early CPU lane | on | on | Transfer; numerics above |
+| Prefill batch, op-offload threshold | 512, 256 tokens | 512, 256 tokens | Unverified (PCIe 3.0 on host B; IQ2 experts) |
+| GPU assist slots | off | off | Unverified |
+| CPU threads | 6 (host A) | 9 (host B: 10 cores, one left free) | Model/host-specific, unverified |
+| Usage survey | MiMo prompts | own survey required | Model-specific |
+| KV window | 128-token sliding window | full, rebuilt every 256 cells | Model-specific |
+
+## Validation so far (2026-12-25, RTX 3090, all experts on the CPU, lane off, op-offload off)
+
+| Check | Result |
+|---|---|
+| Tokenizer against `llama-tokenize`, mixed-script text | 5,324 / 5,324 ids equal |
+| Taps, 263-token prompt + 10 forced tokens: layer inputs, router probabilities and weights, MoE output, all streams | 2,332 / 2,332 tensors bitwise equal |
+| Token rows with a different expert set | 0 / 9,828 |
+| Logits, 263-token prompt + 118 forced tokens | 119 / 119 frames bitwise equal |
+| `check_full_graph_moe_run.py --full-fit --require-full-graph-prefill` | pass |
+
+The logits are sensitive to where experts run. Moving the experts of layers 3-5 from the CPU to the GPU in llama.cpp itself
+changes its logits by up to 0.14 relative RMS (cosine 0.990) on these 11 frames; the top token never changed. ZeroMoE with the
+early lane on differs from llama.cpp by at most 0.098 on the same frames.
+
+Reproduce: `tools/inkling2_reference_trace.cpp` (llama.cpp side), `ZEROMOE_FULL_GRAPH_PROBE_DIR` (ZeroMoE side),
+`tools/compare_minicpm5_trace.py --layers 52 --graph-only attn_out ffn_out pre_moe`.
+
+## Host B notes
+
+`/llm` is a mergerfs (FUSE) mount. Mapping the model through it caches every page twice, which does not fit in RAM and causes
+constant disk reads during decode, for llama.cpp as well. Use the real paths (`getfattr -n user.mergerfs.fullpath <file>`),
+for example through a directory of symlinks.
+
+## Open gates
+
+- Prompts longer than 2048 tokens (the indexer path).
+- Direct comparison of the recurrent state.
+- Parity in the shipping placement (hot experts in VRAM, early lane on).
+- Matched performance against llama.cpp (at least 90%).
+- GGUF hash and run artifacts.

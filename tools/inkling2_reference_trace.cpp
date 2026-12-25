@@ -64,18 +64,29 @@ bool wanted(const std::string &name) {
   return false;
 }
 
+// The layer's recurrent-state update: a copy into llama.cpp's cache_r_l<N> (convolution) or cache_s_l<N> (delta) tensor.
+static std::string state_write_name(const ggml_tensor *tensor) {
+  const ggml_tensor *cache = tensor->view_src;
+  if (tensor->op != GGML_OP_CPY || !tensor->src[0] || !cache) return "";
+  const std::string name = cache->name;
+  if (name.starts_with("cache_r_l")) return "conv_state-" + name.substr(9);
+  if (name.starts_with("cache_s_l")) return "delta_state-" + name.substr(9);
+  return "";
+}
+
 bool trace_callback(ggml_tensor *tensor, bool ask, void *data) {
   auto &trace = *static_cast<Trace *>(data);
   const bool conv = trace.capture_conv && tensor->op == GGML_OP_CPY &&
                     tensor->src[0] && tensor->src[0]->ne[0] == 3 &&
                     tensor->src[0]->type == GGML_TYPE_F32;
-  const std::string name = tensor->name;
+  const std::string state = state_write_name(tensor);
+  const std::string name = state.empty() ? tensor->name : state;
   if (!trace.error.empty() || trace.skip_boundaries ||
-      (!conv && !wanted(name)) || (conv && !only_match("conv")) ||
+      (!conv && state.empty() && !wanted(name)) || (conv && !only_match("conv")) ||
       (!conv && !only_match(name))) return false;
   if (ask) return true;
   const std::string dump_name = conv ? "conv-write-" + std::to_string(trace.conv_writes++) : name;
-  if (conv) tensor = tensor->src[0];
+  if (conv || !state.empty()) tensor = tensor->src[0];
   if (tensor->type != GGML_TYPE_F32 && tensor->type != GGML_TYPE_F16 &&
       tensor->type != GGML_TYPE_I32 && tensor->type != GGML_TYPE_I64) {
     trace.error = "unsupported trace tensor type for " + name;

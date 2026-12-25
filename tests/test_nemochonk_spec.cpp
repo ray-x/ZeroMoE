@@ -16,7 +16,7 @@ int main() {
   for (const auto &[key, value] : std::vector<std::pair<const char *, uint64_t>>{
            {"attention.value_length", 4}, {"ssm.group_count", h}, {"ssm.time_step_rank", h}, {"ssm.conv_kernel", 4},
            {"ssm.state_size", 128}, {"ssm.inner_size", 64 * h}, {"moe_latent_size", lat},
-           {"attention.indexer.head_count", 2}, {"attention.indexer.key_length", 4}, {"attention.indexer.top_k", 16},
+           {"attention.indexer.head_count", 4}, {"attention.indexer.key_length", 128}, {"attention.indexer.top_k", 16},
            {"hyper_connection.count", 3}, {"expert_gating_func", 2}, {"expert_shared_count", 1}})
     f.kv_uint[a + key] = value;
   f.kv_float[a + "attention.layer_norm_epsilon"] = 1e-6f;
@@ -42,9 +42,9 @@ int main() {
       tensor(p + "attn_q.weight", {d, 8}); tensor(p + "attn_k.weight", {d, 4}); tensor(p + "attn_v.weight", {d, 4});
       tensor(p + "attn_output.weight", {8, d});
       tensor(p + "indexer.q_norm.weight", {d}); tensor(p + "indexer.q_norm.bias", {d});
-      tensor(p + "indexer.k_norm.weight", {4}); tensor(p + "indexer.k_norm.bias", {4});
-      tensor(p + "indexer.attn_q_b.weight", {d, 8}); tensor(p + "indexer.attn_k.weight", {d, 4});
-      tensor(p + "indexer.proj.weight", {d, 2});
+      tensor(p + "indexer.k_norm.weight", {128}); tensor(p + "indexer.k_norm.bias", {128});
+      tensor(p + "indexer.attn_q_b.weight", {d, 512}); tensor(p + "indexer.attn_k.weight", {d, 128});
+      tensor(p + "indexer.proj.weight", {d, 4});
     } else {
       tensor(p + "attn_q.weight", {d, 128 * h}); tensor(p + "attn_k.weight", {d, 384 * h});
       tensor(p + "attn_v.weight", {d, 192 * h}); tensor(p + "attn_output.weight", {64 * h, d});
@@ -99,6 +99,7 @@ int main() {
   CHECK(rejects([&](GGUFFile &g, ArchitectureConfig &) { g.kv_arr_int[a + "attention.head_count_kv"].pop_back(); }));
   CHECK(rejects([](GGUFFile &g, ArchitectureConfig &) { g.tensors.erase("blk.2.indexer.k_norm.bias"); }));
   CHECK(rejects([](GGUFFile &g, ArchitectureConfig &) { g.tensors["blk.3.ffn_up_exps.weight"].shape = {12, 4, 6}; }));
+  CHECK(rejects([&](GGUFFile &g, ArchitectureConfig &) { g.kv_uint[a + "attention.indexer.head_count"] = 6; }));
   // A gate matrix would make the experts gated, which this graph does not compute.
   CHECK(rejects([](GGUFFile &g, ArchitectureConfig &) { g.tensors["blk.3.ffn_gate_exps.weight"] = g.tensors["blk.3.ffn_up_exps.weight"]; }));
   CHECK(rejects([](GGUFFile &, ArchitectureConfig &x) { x.topk = 7; }));

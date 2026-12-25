@@ -83,6 +83,8 @@ inline bool configure_nemochonk(const GGUFFile &file, ArchitectureConfig &c, Nem
     return fail("the router must be sigmoid-gated, ungrouped, with one shared expert");
   if (s.latent <= 0 || s.indexer_heads <= 0 || s.indexer_dim <= 0 || s.indexer_top_k <= 0)
     return fail("invalid latent or indexer dimensions");
+  if (s.indexer_heads % 4 != 0 || s.indexer_dim != 128)  // the CUDA indexer kernel, run in passes of 4 heads
+    return fail("the indexer needs a multiple of 4 heads of 128");
   if (!std::isfinite(c.eps) || c.eps <= 0 || !std::isfinite(s.norm_eps) || s.norm_eps <= 0 ||
       !std::isfinite(c.expert_weights_scale) || !std::isfinite(s.decay_min) || s.decay_min > 0)
     return fail("invalid normalization epsilon, expert scale, or decay limit");

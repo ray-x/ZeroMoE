@@ -485,7 +485,16 @@ struct Builder {
     q = ggml_reshape_4d(ctx, q, dim, heads, S, 1);
     ggml_tensor *w = ggml_scale(ctx, ggml_mul_mat(ctx, weight(p + "proj.weight"), x), 1.0f / std::sqrt(float(dim * heads)));
     w = ggml_reshape_4d(ctx, w, heads, S, 1, 1);
-    ggml_tensor *scores = ggml_lightning_indexer(ctx, q, keys, w, g.attn_mask);
+    ggml_tensor *scores = nullptr;
+    // The CUDA kernel exists for 4, 16, 32 and 64 heads. A score is a sum over heads, so 8 heads are two passes of 4;
+    // each pass adds the mask (0 or -inf), which leaves the sum unchanged.
+    const int64_t pass = 4;
+    for (int64_t h = 0; h < heads; h += pass) {
+      ggml_tensor *part = ggml_lightning_indexer(
+          ctx, ggml_view_4d(ctx, q, dim, pass, S, 1, q->nb[1], q->nb[2], q->nb[3], h * q->nb[1]), keys,
+          ggml_view_4d(ctx, w, pass, S, 1, 1, w->nb[1], w->nb[2], w->nb[3], h * w->nb[0]), g.attn_mask);
+      scores = scores ? ggml_add(ctx, scores, part) : part;
+    }
     ggml_tensor *top = ggml_top_k(ctx, scores, s.indexer_top_k);
     tap(l, "indexer_top_k", top);
     return ggml_top_k_mask(ctx, g.attn_mask, ggml_reshape_4d(ctx, top, top->ne[0], g.attn_mask->ne[1],
@@ -534,6 +543,7 @@ struct Builder {
                                      ggml_row_size(conv->type, S));
     expand(ggml_cpy(ctx, last, ggml_view_2d(ctx, model->conv[l], (s.conv - 1) * channels, 1,
                                             ggml_nbytes(model->conv[l]), 0)));
+    tap(l, "conv_state", last);
     ggml_tensor *mixed = ggml_silu(ctx, ggml_ssm_conv(ctx, conv, weight(p + "ssm_conv1d.weight")));
     auto part = [&](int64_t offset, int64_t width, int64_t steps) {
       return ggml_view_4d(ctx, mixed, width, h, steps, S, width * mixed->nb[0], width * h * mixed->nb[0], mixed->nb[1],
@@ -560,6 +570,7 @@ struct Builder {
     ggml_tensor *out = ggml_view_4d(ctx, result, d, h, S * r, 1, row, row * h, row * h * S * r, 0);
     ggml_tensor *next = ggml_view_4d(ctx, result, d, d, h, 1, row, row * d, row * d * h, row * h * S * r);
     expand(ggml_cpy(ctx, next, ggml_view_2d(ctx, model->delta[l], d * d * h, 1, ggml_nbytes(model->delta[l]), 0)));
+    tap(l, "delta_state", next);
     out = ggml_view_3d(ctx, out, v, h, S, out->nb[1], r * out->nb[2], (r - 1) * out->nb[2]);
     out = ggml_cont_2d(ctx, out, v * h, S);
     out = ggml_mul(ctx, out, ggml_silu(ctx, ggml_mul_mat(ctx, weight(p + "attn_gate.weight"), x)));
