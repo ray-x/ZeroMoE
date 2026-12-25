@@ -1,8 +1,10 @@
 #include "mlx_minicpm5.hpp"
 
+#include "mlx_dspark.hpp"
 #include "mlx_json.hpp"
 #include "mlx_ops.hpp"
 #include "mlx_slot_cache.hpp"
+#include "spec/window_policy.hpp"
 #include "mlx_weights.hpp"
 
 #include <algorithm>
@@ -233,6 +235,10 @@ struct MlxMiniCpm5::Impl {
   bool guessing = false;  // inside run_guessed()
   bool can_guess = false; // every pool holds all experts one token can use
   uint64_t repeats = 0;
+  std::unique_ptr<MlxDSpark> draft;
+  std::unique_ptr<spec::WindowPolicy> window;
+  bool draft_next = true; // the policy's decision for the coming step
+  DraftStats spec_stats;
   std::vector<std::vector<uint64_t>> usage; // [layer][expert] routed tokens
   double read_seconds = 0;
   int position = 0;
@@ -399,6 +405,8 @@ struct MlxMiniCpm5::Impl {
     plan.state_bytes = 2ull * size_t(c.layers) * size_t(c.kv_heads) *
                        size_t(c.head_dim) * size_t(options.context_size) * 2ull;
     plan.workspace_bytes = kWorkspaceBytes;
+    if (!options.draft_path.empty())
+      plan.dense_bytes += MlxDSpark::planned_bytes(options.draft_path);
     const size_t need = plan.dense_bytes + plan.expert_bytes_on_disk +
                         plan.state_bytes + plan.workspace_bytes;
     // MLX's CPU build reports no budget (0).
@@ -670,6 +678,8 @@ struct MlxMiniCpm5::Impl {
   void reset() {
     pending.reset();
     position = 0;
+    if (draft)
+      draft->reset();
     const mx::Shape shape =
         shape_of({1, c.kv_heads, options.context_size, c.head_dim});
     std::vector<mx::array> state;
@@ -786,6 +796,7 @@ struct MlxMiniCpm5::Impl {
     mx::array h = empty_array();
     std::vector<mx::array> routes; // expert ids, one array per MoE layer
     std::vector<mx::array> before_ffn; // each layer's state after attention
+    std::vector<mx::array> taps;       // layer outputs the draft reads
     Trace trace;
   };
 
@@ -819,12 +830,20 @@ struct MlxMiniCpm5::Impl {
     k.h = mx::add(k.h, l.moe ? moe(i, l, f, k.routes, t, tag) : l.mlp.apply(f));
     if (t)
       t->insert_or_assign(tag + "out", k.h);
+    if (draft)
+      for (size_t j = 0; j < draft->taps().size(); ++j)
+        if (draft->taps()[j] == i) {
+          k.taps.resize(draft->taps().size(), empty_array());
+          k.taps[j] = k.h;
+        }
   }
 
-  // Logits of the chunk's last token.
-  mx::array output(const Chunk &k) const {
-    const mx::array last = mx::slice(k.h, shape_of({0, k.count - 1, 0}),
-                                     shape_of({1, k.count, c.hidden}));
+  // Logits of the chunk's last token, or of all tokens one after the other.
+  mx::array output(const Chunk &k, bool all = false) const {
+    const mx::array last =
+        all ? k.h
+            : mx::slice(k.h, shape_of({0, k.count - 1, 0}),
+                        shape_of({1, k.count, c.hidden}));
     return mx::contiguous(mx::flatten(mx::astype(
         qmatmul(rms_norm(last, norm, c.eps), head), mx::float32)));
   }
@@ -862,7 +881,8 @@ struct MlxMiniCpm5::Impl {
   // If some are not, the routes seen still predict nearly all experts of the
   // later layers: read those in one go and repeat from the first layer that
   // missed. Everything before it is exact, so the result is too.
-  mx::array run_guessed(Chunk &k) {
+  mx::array run_guessed(Chunk &k, bool all = false) {
+    const mx::array start_state = k.h;
     guessing = true;
     struct Reset {
       bool &flag;
@@ -873,7 +893,7 @@ struct MlxMiniCpm5::Impl {
       const bool first = from == 0;
       for (int i = from; i < c.layers; ++i)
         layer_step(i, k, !first && i == from);
-      mx::array result = output(k);
+      mx::array result = output(k, all);
       if (!options.trace_dir.empty())
         k.trace.insert_or_assign("logits", result);
       std::vector<mx::array> work = results(k);
@@ -882,12 +902,35 @@ struct MlxMiniCpm5::Impl {
       mx::eval(work);
 
       const int start = std::max(from, c.first_dense);
+      std::vector<std::vector<SlotCache::Use>> uses(size_t(c.layers));
+      std::map<const Pool *, size_t> wanted;
+      for (int i = start; i < c.layers; ++i) {
+        uses[size_t(i)] = uses_of(k.routes[size_t(i - c.first_dense)]);
+        wanted[layers[size_t(i)].pool] += uses[size_t(i)].size();
+      }
+      for (const auto &[pool, n] : wanted)
+        if (n > size_t(pool->slots)) {
+          // More tokens than this pool can serve at once: layer by layer.
+          guessing = false;
+          Chunk again;
+          again.position = k.position;
+          again.count = k.count;
+          again.h = start_state;
+          k = std::move(again);
+          for (int i = 0; i < c.layers; ++i)
+            layer_step(i, k);
+          result = output(k, all);
+          std::vector<mx::array> last = results(k);
+          last.push_back(result);
+          mx::eval(last);
+          return result;
+        }
       for (auto &kv : pools)
         kv.second.cache->begin_batch(first);
       std::vector<Read> reads;
       for (int i = start; i < c.layers; ++i)
-        for (const auto &[expert, slot] : layers[size_t(i)].pool->cache->add(
-                 i, uses_of(k.routes[size_t(i - c.first_dense)])))
+        for (const auto &[expert, slot] :
+             layers[size_t(i)].pool->cache->add(i, uses[size_t(i)]))
           reads.push_back({i, expert, slot});
       if (reads.empty())
         return result;
@@ -936,6 +979,107 @@ struct MlxMiniCpm5::Impl {
     pending = std::move(next);
   }
 
+  // Hands the first `count` tokens of a chunk to the draft; lazy.
+  void feed_draft(const Chunk &k, int count) {
+    if (!draft)
+      return;
+    const mx::array taps = mx::concatenate(k.taps, -1);
+    draft->inject(count == k.count
+                      ? taps
+                      : mx::slice(taps, shape_of({0, 0, 0}),
+                                  shape_of({1, count, taps.shape(2)})),
+                  k.position);
+  }
+
+  // One step with a draft: propose a block, let the target process the last
+  // token and as many proposals as the policy expects to pay off, and keep
+  // those that equal what the target itself picks.
+  template <class Pick>
+  void speculate(int token, bool greedy, const Pick &pick, std::vector<int> &next) {
+    using Clock = std::chrono::steady_clock;
+    auto ms = [](Clock::time_point a, Clock::time_point b) {
+      return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const auto begin = Clock::now();
+    const bool drafted = draft_next;
+    std::vector<int> tokens{token};
+    std::vector<float> confidence;
+    int rows = 1;
+    if (drafted) {
+      const auto p = draft->propose(token, position, embed, head);
+      std::vector<mx::array> work = draft->state();
+      work.push_back(p.tokens);
+      work.push_back(p.confidence);
+      mx::eval(work);
+      confidence.assign(p.confidence.data<float>(),
+                        p.confidence.data<float>() + p.confidence.size());
+      rows = window->choose(confidence);
+      for (int i = 0; i + 1 < rows; ++i)
+        tokens.push_back(int(p.tokens.data<uint32_t>()[i]));
+    }
+    const auto proposed = Clock::now();
+
+    Chunk k;
+    mx::array logits = empty_array();
+    mx::array best = empty_array();
+    const bool ready = pending && rows == 1 &&
+                       pending->token.item<uint32_t>() == uint32_t(token);
+    if (ready) {
+      k = std::move(pending->chunk);
+      logits = pending->logits;
+    } else {
+      k = embed_tokens(
+          mx::array(tokens.begin(), shape_of({1, rows}), mx::int32), position);
+      if (paged && can_guess) {
+        logits = run_guessed(k, true);
+      } else {
+        for (int i = 0; i < c.layers; ++i)
+          layer_step(i, k);
+        logits = output(k, true);
+      }
+    }
+    pending.reset();
+    best = mx::argmax(mx::reshape(logits, shape_of({rows, c.vocab})), 1);
+    position += rows;
+    std::vector<mx::array> work = results(k);
+    work.push_back(greedy ? best : logits);
+    if (!drafted && greedy) {
+      // Drafting does not pay here: overlap plain steps as run() does.
+      feed_draft(k, 1);
+      for (const mx::array &a : draft->state())
+        work.push_back(a);
+      mx::async_eval(work);
+      draft_next = window->should_draft();
+      if (!draft_next)
+        look_ahead(logits);
+    }
+    mx::eval(work);
+    int hits = 0;
+    for (int i = 0; i < rows; ++i) {
+      const int t = greedy ? int(best.data<uint32_t>()[i])
+                           : pick(logits.data<float>() + size_t(i) * size_t(c.vocab));
+      next.push_back(t);
+      if (i + 1 == rows || t != tokens[size_t(i) + 1])
+        break;
+      ++hits;
+    }
+    finish(k);
+    position += hits + 1 - rows;
+    if (drafted || !greedy)
+      feed_draft(k, hits + 1);
+    const auto end = Clock::now();
+    window->observe(rows, hits, ms(proposed, end), ms(begin, proposed), drafted,
+                    confidence);
+    if (drafted || !greedy)
+      draft_next = window->should_draft();
+    ++spec_stats.steps;
+    spec_stats.rounds += drafted;
+    spec_stats.verified += uint64_t(rows - 1);
+    spec_stats.accepted += uint64_t(hits);
+    spec_stats.draft_seconds += ms(begin, proposed) / 1000;
+    spec_stats.verify_seconds += ms(proposed, end) / 1000;
+  }
+
   void run(const std::vector<int> &tokens, std::vector<float> &logits) {
     const int n = static_cast<int>(tokens.size());
     if (n == 0 || position + n > options.context_size)
@@ -950,6 +1094,7 @@ struct MlxMiniCpm5::Impl {
       chunks.push_back(embed_tokens(
           mx::array(tokens.begin(), shape_of({1, 1}), mx::int32), position));
       result = run_guessed(chunks.back());
+      feed_draft(chunks.back(), 1);
       position += 1;
       finish(chunks.back());
       logits.assign(result.data<float>(), result.data<float>() + c.vocab);
@@ -980,6 +1125,8 @@ struct MlxMiniCpm5::Impl {
             mx::eval(results(k));
         }
       }
+      for (const Chunk &k : chunks)
+        feed_draft(k, k.count);
       result = output(chunks.back());
       if (!options.trace_dir.empty())
         chunks.back().trace.insert_or_assign("logits", result);
@@ -990,11 +1137,15 @@ struct MlxMiniCpm5::Impl {
       for (Chunk &k : chunks)
         for (mx::array &a : results(k))
           work.push_back(a);
+      if (draft)
+        for (const mx::array &a : draft->state())
+          work.push_back(a);
       mx::eval(work);
     } else {
       mx::async_eval(result);
     }
-    look_ahead(result);
+    if (!draft)
+      look_ahead(result);
     result.eval();
     for (const Chunk &k : chunks)
       finish(k);
@@ -1022,6 +1173,13 @@ bool MlxMiniCpm5::load(const std::string &model_dir,
     if (impl_->plan.budget != 0 && mx::metal::is_available())
       mx::set_wired_limit(impl_->plan.budget);
     impl_->load_weights();
+    if (!options.draft_path.empty()) {
+      auto draft = std::make_unique<MlxDSpark>();
+      draft->load(options.draft_path, options.context_size, impl_->c.hidden,
+                  impl_->c.vocab, impl_->c.layers);
+      impl_->window = std::make_unique<spec::WindowPolicy>(draft->block() + 1);
+      impl_->draft = std::move(draft);
+    }
     impl_->reset();
     return true;
   } catch (const std::exception &e) {
@@ -1039,6 +1197,32 @@ bool MlxMiniCpm5::forward(const std::vector<int> &tokens,
     error = e.what();
     return false;
   }
+}
+
+bool MlxMiniCpm5::step(int token, const MlxSamplingOptions &sampling,
+                       std::vector<int> &next, std::string &error) {
+  Impl &m = *impl_;
+  // Close to the end of the context a whole block no longer fits.
+  if (!m.draft || !m.options.trace_dir.empty() ||
+      m.position + m.draft->block() + 2 > m.options.context_size)
+    return MlxModel::step(token, sampling, next, error);
+  try {
+    if (token < 0 || token >= m.c.vocab)
+      throw std::runtime_error("token id outside the vocabulary");
+    m.speculate(token, sampling.temperature <= 0.0f,
+                [&](const float *row) {
+                  return sample(std::vector<float>(row, row + m.c.vocab), sampling);
+                },
+                next);
+    return true;
+  } catch (const std::exception &e) {
+    error = e.what();
+    return false;
+  }
+}
+
+MlxModel::DraftStats MlxMiniCpm5::draft_stats() const {
+  return impl_->spec_stats;
 }
 
 int MlxMiniCpm5::prefill_batch(int) const { return impl_->options.context_size; }

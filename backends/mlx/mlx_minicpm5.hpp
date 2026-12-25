@@ -22,6 +22,9 @@ public:
             std::string &error) override;
   bool forward(const std::vector<int> &tokens, std::vector<float> &logits,
                std::string &error) override;
+  bool step(int token, const MlxSamplingOptions &sampling,
+            std::vector<int> &next, std::string &error) override;
+  DraftStats draft_stats() const override;
   // forward() splits a prompt itself: how depends on where the experts are.
   int prefill_batch(int requested) const override;
   void reset() override;

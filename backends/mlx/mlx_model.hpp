@@ -52,6 +52,9 @@ struct MlxSessionOptions {
   // Start the next greedy token on the GPU before the caller asks for it.
   // MiniCPM5 only, and only while every expert is resident.
   bool lookahead = false;
+  // DSpark draft for speculative decoding (MiniCPM5): a .gguf file or a
+  // directory with config.json and model.safetensors. Empty: none.
+  std::string draft_path;
   bool verbose = true;
   // Directory for per-forward boundary tensors (parity checks); MiniCPM5 only.
   std::string trace_dir;
@@ -108,12 +111,32 @@ public:
     double host_dispatch_seconds = 0.0;
   };
 
+  struct DraftStats {
+    uint64_t steps = 0;    // target passes
+    uint64_t rounds = 0;   // passes the draft ran for
+    uint64_t verified = 0; // draft tokens the target checked
+    uint64_t accepted = 0;
+    double draft_seconds = 0.0, verify_seconds = 0.0;
+  };
+
   virtual ~MlxModel() = default;
   virtual bool load(const std::string &model_dir,
                     const MlxSessionOptions &options, std::string &error) = 0;
   // Runs one contiguous batch and returns the last token's logits.
   virtual bool forward(const std::vector<int> &tokens,
                        std::vector<float> &logits, std::string &error) = 0;
+  // Processes `token`, the last one produced, and appends at least one new
+  // token. Speculative decoding may append several; each is what sample() would
+  // have picked from the target's own logits.
+  virtual bool step(int token, const MlxSamplingOptions &sampling,
+                    std::vector<int> &next, std::string &error) {
+    std::vector<float> logits;
+    if (!forward({token}, logits, error))
+      return false;
+    next.push_back(sample(logits, sampling));
+    return true;
+  }
+  virtual DraftStats draft_stats() const { return {}; }
   // Largest batch to pass to forward(), given the requested prefill chunk.
   virtual int prefill_batch(int requested) const { return requested; }
   virtual void reset() = 0;

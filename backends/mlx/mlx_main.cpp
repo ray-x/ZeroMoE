@@ -65,6 +65,7 @@ struct Args {
   std::string force_ids;
   std::string trace_dir;
   double memory_gib = 0.0;
+  std::string draft;
   std::string accelerator = "auto";
 };
 
@@ -107,6 +108,7 @@ void usage(const char *argv0) {
       << "  --dump-logits PATH     Write the final prefill top-k logits\n"
       << "  --prompt-ids PATH      Token ids to run instead of a text prompt\n"
       << "  --force-ids PATH       Decode these token ids instead of sampling\n"
+      << "  --draft PATH           DSpark draft: .gguf file or safetensors directory (MiniCPM5)\n"
       << "  --no-lookahead         Do not start the next greedy token early (MiniCPM5)\n"
       << "  --trace-dir PATH       Write boundary tensors per forward (MiniCPM5)\n"
       << "  --verbose              Log memory plan and cache statistics\n";
@@ -199,6 +201,8 @@ bool parse(int argc, char **argv, Args &out) {
       out.memory_gib = std::atof(value(i).c_str());
     else if (flag == "--system")
       out.system = value(i);
+    else if (flag == "--draft")
+      out.draft = value(i);
     else if (flag == "--no-lookahead")
       out.lookahead = false;
     else if (flag == "--no-think")
@@ -303,6 +307,7 @@ int main(int argc, char **argv) {
   options.verbose = true;
   options.trace_dir = args.trace_dir;
   options.prefill_chunk = args.prefill_chunk;
+  options.draft_path = args.draft;
   options.lookahead =
       args.lookahead && args.temperature <= 0.0f && args.force_ids.empty();
   options.memory_bytes = static_cast<size_t>(args.memory_gib * 1073741824.0);
@@ -466,11 +471,12 @@ int main(int argc, char **argv) {
     const int steps =
         forced.empty() ? args.predict
                        : std::min(args.predict, static_cast<int>(forced.size()));
-    auto pick = [&](int step) {
-      return forced.empty() ? model.sample(logits, sampling)
-                            : forced[static_cast<size_t>(step)];
-    };
-    int next = steps > 0 ? pick(0) : 0;
+    const auto draft_before = model.draft_stats();
+    std::vector<int> queue; // tokens step() produced beyond the current one
+    size_t taken = 0;
+    int next = 0;
+    if (steps > 0)
+      next = forced.empty() ? model.sample(logits, sampling) : forced[0];
     for (int step = 0; step < steps; ++step) {
       if (forced.empty() && model.is_eos(next))
         break;
@@ -485,12 +491,24 @@ int main(int argc, char **argv) {
       }
       if (step + 1 >= steps && forced.empty())
         break;
-      if (!model.forward({next}, logits, error)) {
-        std::cerr << "\n[MLX] decode failed: " << error << "\n";
-        return 1;
+      if (!forced.empty()) {
+        if (!model.forward({next}, logits, error)) {
+          std::cerr << "\n[MLX] decode failed: " << error << "\n";
+          return 1;
+        }
+        if (step + 1 < steps)
+          next = forced[static_cast<size_t>(step + 1)];
+        continue;
       }
-      if (step + 1 < steps)
-        next = pick(step + 1);
+      if (taken == queue.size()) {
+        queue.clear();
+        taken = 0;
+        if (!model.step(next, sampling, queue, error)) {
+          std::cerr << "\n[MLX] decode failed: " << error << "\n";
+          return 1;
+        }
+      }
+      next = queue[taken++];
     }
     const auto decode_end = std::chrono::steady_clock::now();
     const double decode_s =
@@ -521,6 +539,18 @@ int main(int argc, char **argv) {
               << decode_s << " s ("
               << (decode_s > 0 ? generated.size() / decode_s : 0)
               << " tok/s)\n";
+    if (const auto s = model.draft_stats(); s.steps > draft_before.steps) {
+      const double steps_run = double(s.steps - draft_before.steps);
+      std::cerr << "[MLX] draft: " << (generated.size() - 1) / steps_run
+                << " tokens per target pass, accepted "
+                << s.accepted - draft_before.accepted << " of "
+                << s.verified - draft_before.verified << " in "
+                << s.rounds - draft_before.rounds << " drafted of "
+                << s.steps - draft_before.steps << " passes; drafting "
+                << s.draft_seconds - draft_before.draft_seconds
+                << " s, target "
+                << s.verify_seconds - draft_before.verify_seconds << " s\n";
+    }
     if (d.expert_hits + d.expert_misses > 0) {
       std::cerr << "[MLX] expert cache: " << d.expert_hits << " hits, "
                 << d.expert_misses << " misses, " << d.expert_evictions

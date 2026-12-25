@@ -219,6 +219,8 @@ if(ZEROMOE_MLX_ONLY AND ZEROMOE_MLX)
         backends/mlx/mlx_config.cpp
         backends/mlx/mlx_weights.cpp
         backends/mlx/mlx_inkling2.cpp
+        backends/mlx/mlx_gguf.cpp
+        backends/mlx/mlx_dspark.cpp
         backends/mlx/mlx_minicpm5.cpp
         backends/mlx/mlx_model.cpp
         backends/mlx/ane_bridge.mm
@@ -250,6 +252,9 @@ if(ZEROMOE_MLX_ONLY AND ZEROMOE_MLX)
         add_executable(mlx_tokenizer_test tests/test_mlx_tokenizer.cpp)
         target_link_libraries(mlx_tokenizer_test PRIVATE zeromoe_mlx_runtime)
         add_test(NAME mlx_tokenizer COMMAND mlx_tokenizer_test)
+        add_executable(mlx_gguf_test tests/test_mlx_gguf.cpp)
+        target_link_libraries(mlx_gguf_test PRIVATE zeromoe_mlx_runtime)
+        add_test(NAME mlx_gguf COMMAND mlx_gguf_test)
         add_executable(mlx_sampler_test tests/test_mlx_sampler.cpp)
         target_link_libraries(mlx_sampler_test PRIVATE zeromoe_mlx_runtime)
         add_test(NAME mlx_sampler COMMAND mlx_sampler_test)
@@ -1570,6 +1575,8 @@ else()
             backends/mlx/mlx_config.cpp
             backends/mlx/mlx_weights.cpp
             backends/mlx/mlx_inkling2.cpp
+            backends/mlx/mlx_gguf.cpp
+            backends/mlx/mlx_dspark.cpp
             backends/mlx/mlx_minicpm5.cpp
             backends/mlx/mlx_model.cpp
             backends/mlx/ane_bridge.mm
@@ -1607,6 +1614,9 @@ else()
             add_executable(mlx_tokenizer_test tests/test_mlx_tokenizer.cpp)
             target_link_libraries(mlx_tokenizer_test PRIVATE zeromoe_mlx_runtime)
             add_test(NAME mlx_tokenizer COMMAND mlx_tokenizer_test)
+            add_executable(mlx_gguf_test tests/test_mlx_gguf.cpp)
+            target_link_libraries(mlx_gguf_test PRIVATE zeromoe_mlx_runtime)
+            add_test(NAME mlx_gguf COMMAND mlx_gguf_test)
             add_executable(mlx_sampler_test tests/test_mlx_sampler.cpp)
             target_link_libraries(mlx_sampler_test PRIVATE zeromoe_mlx_runtime)
             add_test(NAME mlx_sampler COMMAND mlx_sampler_test)
