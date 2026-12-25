@@ -84,6 +84,7 @@ CUDA MoE models run through the shared full-graph runtime. Each supported GGUF a
 | **Inkling 2 Small** | IQ2_XXS (split GGUF) | 3090 + 2080 Ti (second host) | **50.5 tok/s** (1,024 tokens) | **13.0 tok/s** (2.2x llama.cpp) | See [inkling2-small.md](docs/models/inkling2-small.md). |
 | **Qwen 3.6 35B-A3B** | UD-IQ2_M (`qwen35moe`) | 5060 Ti only | - | **115 tok/s** (95.9% of llama.cpp) | Full-fit; passed the graph, parity and decode gates. See [qwen36-35b-a3b.md](docs/models/qwen36-35b-a3b.md). |
 | **Ornith 1.5 122B** | `qwen35moe` GGUF (IQ3_XXS) | 3090 only | **~103 tok/s** (1024-token batches) | **23.5-30.9 tok/s** (full-graph, usage hotset) | **Supported, untuned, unoptimized**; See [ornith-1.5-122b.md](docs/models/ornith-1.5-122b.md). |
+| **MiniCPM5 15B-A2.5B** | IQ2_M (`minicpm5_moe`) | 3090 only; 5060 Ti only | 3090: **6,662 tok/s**; 5060 Ti: **4,680 tok/s** (512 tokens) | 3090: **204 tok/s** (99% of llama.cpp); 5060 Ti: **150 tok/s** (101%) | Full-fit; logits bitwise equal to llama.cpp. CLI only, no API chat template yet. See [minicpm5-15b.md](docs/models/minicpm5-15b.md). |
 
 *Numbers are from [configs/bench/perf-baselines.md](configs/bench/perf-baselines.md) and the model docs in [docs/models/](docs/models/), on the hardware above unless a row names other GPUs. Performance varies by quantization, placement, and run conditions. See individual model docs in [docs/models/](docs/models/) for specific setup.*
 

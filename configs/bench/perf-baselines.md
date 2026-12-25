@@ -2966,3 +2966,16 @@ teacher-forced llama.cpp logit comparison, and repeated same-setting runs are no
 route-bitwise stable. Artifacts:
 `build_mtp_results/2026-12-22-dsv41-iq1m-hosta-decode/hybrid-eft-640/` (config
 `session-hybrid-2000-b735-eft.toml`).
+
+### MiniCPM5-15B-A2.5B IQ2_M, all on one GPU (2026-12-25)
+
+Commit `049b1407`, bartowski `MiniCPM5-15B-A2.5B-IQ2_M.gguf` (5.41 GiB). Decode: 512-token prompt, 512 greedy tokens,
+context 1024, graph time. Prefill: random tokens, 512-token batches. Reference: llama.cpp `a48159cd9`.
+
+| GPU | Steady decode tok/s (llama.cpp) | Prefill 512 tok/s (llama.cpp) | Prefill 2048 tok/s (llama.cpp) |
+|---|---|---|---|
+| RTX 3090 | 203.5-204.2 (205.9) | 6,662 (6,556) | 6,029 (6,377) |
+| RTX 5060 Ti | 150.0 (149.0) | 4,680 (4,627) | 4,349 (4,550) |
+
+Teacher-forced logits are bitwise equal to llama.cpp on both GPUs. Scope and method: `docs/models/minicpm5-15b.md`; logs:
+`build_mtp_results/20261225-minicpm5-049b1407-pp512-tg512/`.
