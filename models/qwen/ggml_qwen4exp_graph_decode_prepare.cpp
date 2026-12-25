@@ -589,6 +589,7 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
     }
     if (!init_device_expert_arena(*g))
       return nullptr;
+    qwen4exp_publish_placement(*g);
     arena_setup_ms = std::chrono::duration<double, std::milli>(
                          std::chrono::steady_clock::now() - setup_stage_started)
                          .count();

@@ -9,6 +9,7 @@
 #include <tuple>
 #include "graph_config.hpp"
 #include "graph_settings_global.hpp"
+#include "live_telemetry.hpp"
 #include "ggml_glm5next_graph_impl.hpp"
 #include "promotion_policy.hpp"
 
@@ -328,6 +329,13 @@ void promote_step(FullGraph &g) {
   const uint64_t clock = ++g.promo_clock;
   ++g.promo_steps;
   std::vector<uint8_t> dirty(g.partial_experts.size(), 0);
+  auto *live = zeromoe::live::channel();
+  const uint64_t published_before = g.promo_published, evictions_before = g.promo_evictions;
+  uint64_t live_hits = 0, live_misses = 0;
+  if (live && !live->direct_routes()) {
+    live->use_direct_routes();
+    live->add_flag(zeromoe::live::kGraphOverlay);
+  }
 
   // 1. Publish finished copies: the expert moves from the cold map to the hot map.
   std::vector<FullGraph::PromoDone> finished;
@@ -369,6 +377,10 @@ void promote_step(FullGraph &g) {
       if (e < 0 || e >= c.n_experts)
         continue;
       const int32_t slot = p.vram_slot_by_expert[(size_t)e];
+      if (live) {
+        live->route(layer, e);
+        ++(p.is_cold[(size_t)e] ? live_misses : live_hits);
+      }
       if (slot >= 0 && (size_t)slot < p.dyn_owner.size() && p.dyn_owner[(size_t)slot] == e) {
         p.dyn_use[(size_t)slot] = clock;
         ++g.promo_dyn_hits;
@@ -469,6 +481,21 @@ void promote_step(FullGraph &g) {
       return;
     }
 
+  if (live) {
+    live->count(live_hits, live_misses);
+    live->header()->promotions.fetch_add(g.promo_published - published_before, std::memory_order_relaxed);
+    live->header()->evictions.fetch_add(g.promo_evictions - evictions_before, std::memory_order_relaxed);
+    // Only the dynamic slots: the static ones are in the topology's own table.
+    using zeromoe::live::SlotState;
+    for (size_t l = 0; l < g.partial_experts.size(); ++l) {
+      const PartialExpertLayer &p = g.partial_experts[l];
+      for (size_t s = 0; s < p.dyn_owner.size(); ++s)
+        if (p.dyn_owner[s] >= -1)
+          live->graph_slot(g.device, (int)l, (int)s, p.dyn_owner[s],
+                           p.dyn_owner[s] < 0 ? SlotState::Free : p.dyn_busy[s] ? SlotState::Uploading : SlotState::Ready,
+                           zeromoe::live::kPromoted);
+    }
+  }
   persist_save(g);
   g.promo_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - step_started).count();
   if (g.promo_steps % 64 == 0) {

@@ -79,6 +79,7 @@ struct EngineConfig {
   // Graph settings supplied through --graph-<name>; applied after legacy env.
   zeromoe::graphsettings::CliValues graph_cli_settings;
   bool serve_api = false;
+  bool live_telemetry = false;  // --telemetry: publish live state to /dev/shm (docs/live-telemetry.md)
   std::string api_host = "127.0.0.1";
   int api_port = 8080;
   std::string api_model = "zeromoe";

@@ -1173,6 +1173,8 @@ struct ExpertSplitTables {
 } // namespace qwen4exp_graph
 
 void qwen4exp_promotion_step(qwen4exp_graph::FullGraph &g, int tokens);
+// Publishes the graph-owned expert slots to live telemetry (no-op when it is off).
+void qwen4exp_publish_placement(const qwen4exp_graph::FullGraph &g);
 
 #endif // ZEROMOE_USE_GGML_CUDA
 
