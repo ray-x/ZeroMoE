@@ -13,6 +13,7 @@
 // Requires ggml and the CUDA runtime; include it only from translation units
 // compiled with ZEROMOE_USE_GGML_CUDA.
 
+#include "aligned_free.hpp"
 #include <cmath>
 
 #include "live_telemetry.hpp"
@@ -241,7 +242,7 @@ struct GraphCore {
       if (a.pinned)
         cudaHostUnregister(a.ptr);
       if (a.ptr)
-        std::free(a.ptr);
+        zm_aligned_free(a.ptr);
       MemoryGuard::release_host_bytes(a.reservation_bytes);
       a.ptr = nullptr;
       a.pinned = false;

@@ -115,6 +115,9 @@ const V41CpuTopology &v41_cpu_topology() {
   static const V41CpuTopology topo = [] {
     V41CpuTopology t;
     CPU_ZERO(&t.all);
+#if defined(_WIN32)
+    return t;  // no sysfs topology: pinning by logical index would put lane threads on SMT siblings
+#endif
     if (sched_getaffinity(0, sizeof(t.all), &t.all) != 0) return t;
     std::map<std::pair<int, int>, cpu_set_t> by_core;
     for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {

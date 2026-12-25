@@ -603,6 +603,29 @@ std::string SafetensorsAdapter::detect_format(const SafetensorsModelInfo &model)
   return model.tensors.empty() ? "generic" : "generic";
 }
 
+std::vector<NormalizedTensor>
+SafetensorsAdapter::normalize_tensors(const SafetensorsModelInfo &model,
+                                     const std::string &format_hint) {
+  std::vector<NormalizedTensor> normalized;
+  normalized.reserve(model.tensors.size());
+  std::string hint = format_hint.empty() ? detect_format(model) : format_hint;
+
+  for (const auto &kv : model.tensors) {
+    NormalizedTensor nt;
+    nt.canonical_name = canonicalize_qwen_name(kv.first, hint);
+    nt.logical_name = nt.canonical_name;
+    nt.shape = kv.second.shape;
+    nt.dtype = kv.second.dtype;
+    normalized.push_back(nt);
+  }
+
+  std::sort(normalized.begin(), normalized.end(),
+            [](const NormalizedTensor &a, const NormalizedTensor &b) {
+              return a.logical_name < b.logical_name;
+            });
+  return normalized;
+}
+
 QwenCpuContract SafetensorsAdapter::map_qwen_cpu_contract(const SafetensorsModelInfo &model,
                                                           const std::string &format_hint) {
   QwenCpuContract contract;

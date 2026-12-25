@@ -20,6 +20,7 @@
 // (blk.<L>.ffn_*.<E>.weight): the engine requires an unpacked layer to be complete, and a partial store must never
 // be merged into the model by a directory scan. KV metadata carries the index (zeromoe.offload.layer/expert).
 // Pure byte copy, no requantization.
+#include "aligned_free.hpp"
 #include "gguf_common.hpp"
 #include <algorithm>
 #include <cerrno>
@@ -137,9 +138,9 @@ Store read_store(const std::string &path) {
     for (uint32_t d = 0; d < nd; ++d) t.dims.push_back(r.get<uint64_t>());
     t.type = r.get<uint32_t>(); t.off = r.get<uint64_t>(); s.ts.push_back(t);
   }
-  uint64_t pos = (uint64_t)ftell(r.f);
+  uint64_t pos = (uint64_t)ftello(r.f);
   s.data_start = (pos + s.align - 1) / s.align * s.align;
-  fseek(r.f, 0, SEEK_END); s.file_size = (uint64_t)ftell(r.f); fclose(r.f);
+  fseek(r.f, 0, SEEK_END); s.file_size = (uint64_t)ftello(r.f); fclose(r.f);
   return s;
 }
 
@@ -192,7 +193,7 @@ int verify_store(const std::string &store_path, const std::string &model, int sa
     uint64_t a0 = abs0 & ~(uint64_t)4095, alen = ((abs0 + slab + 4095) & ~(uint64_t)4095) - a0;
     void *buf = nullptr; if (posix_memalign(&buf, 4096, alen)) { fail("posix_memalign"); continue; }
     ssize_t g = pread(dfd, buf, alen, (off_t)a0);
-    if (g < (ssize_t)(abs0 - a0 + slab)) { fail("short store read at expert (" + std::to_string(L) + "," + std::to_string(E) + ")"); free(buf); continue; }
+    if (g < (ssize_t)(abs0 - a0 + slab)) { fail("short store read at expert (" + std::to_string(L) + "," + std::to_string(E) + ")"); zm_aligned_free(buf); continue; }
     std::vector<uint8_t> src(slab); uint64_t o = 0; bool same = true;
     for (int k = 0; k < 3 && same; ++k) {
       int fd = base.shard_fds[p[k].t->shard_idx];
@@ -201,7 +202,7 @@ int verify_store(const std::string &store_path, const std::string &model, int sa
       o += p[k].per;
     }
     if (same && memcmp(src.data(), (uint8_t *)buf + (abs0 - a0), slab) != 0) { fail("bytes differ for expert (" + std::to_string(L) + "," + std::to_string(E) + ")"); same = false; }
-    free(buf);
+    zm_aligned_free(buf);
     if (same) { ++n_ok; checked_bytes += slab; }
   }
   close(dfd);

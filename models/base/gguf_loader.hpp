@@ -1,4 +1,5 @@
 #pragma once
+#include "aligned_free.hpp"
 #include <cstdio>
 #include "quant_table.hpp"
 #include "logger.hpp"
@@ -770,7 +771,7 @@ public:
           if (posix_memalign(&tb, (size_t)direct_io_alignment,
                              (size_t)direct_io_alignment) == 0 && tb) {
             got_direct = (pread(fd, tb, (size_t)direct_io_alignment, 0) >= 0);
-            free(tb);
+            zm_aligned_free(tb);
           }
           if (!got_direct) { close(fd); fd = -1; }
         }
@@ -889,7 +890,7 @@ public:
       }
     }
     if (test_buf)
-      free(test_buf);
+      zm_aligned_free(test_buf);
     if (file_fd >= 0 && !shard_fds.empty())
       file_fd = shard_fds[0];
     LOG_STREAM_INFO() << "[DIRECT-IO] Enabled on " << n_enabled << "/"

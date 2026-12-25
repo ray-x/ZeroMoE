@@ -12,6 +12,7 @@
 // Owned by the graph builder of whichever model uses it (Qwen4Exp Option-B,
 // GLM5NEXT SSD offload). Optional extras (next-layer prediction, VRAM staging)
 // are Qwen-only and left null elsewhere.
+#include "weak_symbol.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -25,7 +26,7 @@
 extern "C" bool zeromoe_zm_lane_export(const float * x, float * x_dev, float * x_host, int n_x,
                                        const int * ids, int * ids_host, const float * w, float * w_host,
                                        int n_rows, const int * pos, int * pos_host,
-                                       void * ready_dev, const void * epoch_dev, void * stream) __attribute__((weak));
+                                       void * ready_dev, const void * epoch_dev, void * stream) ZM_WEAK;
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cuda.h"
@@ -43,7 +44,7 @@ extern "C" bool zeromoe_zm_lane_export(const float * x, float * x_dev, float * x
 #include <utility>
 #include <vector>
 
-extern "C" int ggml_backend_sched_early_cpu_supported() __attribute__((weak));
+extern "C" int ggml_backend_sched_early_cpu_supported() ZM_WEAK;
 
 // Optional learned correction for the next-layer pilot (bench/qwen_ridge_export.py):
 // scores = softmax(router x) + (x - mu) R + c. Loaded once from

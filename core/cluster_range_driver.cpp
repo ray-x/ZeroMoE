@@ -117,7 +117,7 @@ std::expected<void, std::string> EngineRunner::run_range_driver() {
   if (ec) return std::unexpected("range driver: cannot create " + out_dir.string() + ": " + ec.message());
   LOG_INFO("[RANGE-DRIVER] layers [%d,%d) of %d (%s%s): %zu prompt tokens, %zu decode tokens, in=%s out=%s\n", lo, hi, NL,
            first ? "embeds" : "reads boundary", last ? ", computes logits" : ", writes boundary", prompt.size(),
-           forced.size(), in_dir.empty() ? "-" : in_dir.c_str(), out_dir.c_str());
+           forced.size(), in_dir.empty() ? "-" : in_dir.string().c_str(), out_dir.string().c_str());
 
   std::vector<float> logits(static_cast<size_t>(V));
   int head_argmax = -1;                // head node: greedy token of the step just computed
@@ -252,9 +252,9 @@ std::expected<void, std::string> EngineRunner::run_range_driver() {
   if (live > 0 && (last || first)) {
     std::ofstream g(out_dir / "generated.txt");
     for (int t : generated) g << t << "\n";
-    LOG_INFO("[RANGE-LIVE] %zu tokens -> %s/generated.txt\n", generated.size(), out_dir.c_str());
+    LOG_INFO("[RANGE-LIVE] %zu tokens -> %s/generated.txt\n", generated.size(), out_dir.string().c_str());
   }
   LOG_INFO("[RANGE-DRIVER] done: %zu prefill chunk(s) and %zu decode step(s) written to %s\n", static_cast<size_t>(chunk_index),
-           forced.size(), out_dir.c_str());
+           forced.size(), out_dir.string().c_str());
   return {};
 }

@@ -1,0 +1,81 @@
+name: Release toolchain
+description: Install the compilers, CUDA toolkit and ccache for one release platform, and export them to later steps
+inputs:
+  platform:
+    description: A platform name of scripts/ci/configure_release.sh
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Linux and macOS packages
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        PLATFORM: ${{ inputs.platform }}
+      run: |
+        set -euo pipefail
+        case "$PLATFORM" in
+          macos)
+            command -v ninja >/dev/null || brew install ninja
+            # The ggml patch series needs GNU patch; Apple ships a different one.
+            brew install gpatch
+            echo "$(brew --prefix gpatch)/libexec/gnubin" >> "$GITHUB_PATH"
+            ;;
+          arch-cuda)
+            pacman -S --noconfirm --needed cmake ninja ccache patch
+            ;;
+          *)
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ninja-build g++-14 ccache patch
+            printf 'CC=gcc-14\nCXX=g++-14\nEXTRA_LIBS=--lib /usr/lib/x86_64-linux-gnu/libgomp.so.1\n' >> "$GITHUB_ENV"
+            # The full-size images ship SDKs this build does not use; the CUDA build needs the space.
+            if [ "$PLATFORM" = ubuntu-cuda ]; then sudo rm -rf /usr/local/lib/android /usr/share/dotnet; fi
+            ;;
+        esac
+
+    - name: Visual Studio environment
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * `
+          -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        $before = @{}
+        Get-ChildItem env: | ForEach-Object { $before[$_.Name] = $_.Value }
+        cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
+          $name, $value = $_ -split '=', 2
+          if ($name -and $before[$name] -ne $value) {
+            if ($name -ieq 'Path') { $value -split ';' | Where-Object { $_ } | ForEach-Object { $_ } | Set-Variable paths }
+            else { "$name=$value" | Out-File $env:GITHUB_ENV -Append -Encoding utf8 }
+          }
+        }
+        # GITHUB_PATH prepends line by line, so write the entries in reverse to keep their order.
+        [array]::Reverse($paths)
+        $paths | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+
+    - name: Windows tools
+      if: runner.os == 'Windows'
+      shell: bash
+      run: |
+        set -euo pipefail
+        command -v ninja >/dev/null || choco install -y --no-progress ninja
+        command -v ccache >/dev/null || choco install -y --no-progress ccache
+        clang-cl --version
+        llvm="$(dirname "$(dirname "$(command -v clang-cl)")")"
+        test -f "$llvm/bin/libomp.dll"
+        echo "EXTRA_LIBS=--lib $(cygpath -ms "$llvm/bin/libomp.dll")" >> "$GITHUB_ENV"
+
+    - name: CUDA toolkit
+      if: endsWith(inputs.platform, '-cuda')
+      shell: bash
+      env:
+        # CUDA 12.9 is the last toolkit that compiles for Pascal and Volta. Arch packages CUDA 13;
+        # 13.5 accepts Arch's GCC 16.
+        CUDA_VERSION: ${{ inputs.platform == 'arch-cuda' && '13.5.1' || '12.9.1' }}
+      run: |
+        set -euo pipefail
+        base="$RUNNER_TEMP"
+        if [ "$RUNNER_OS" = Windows ]; then base="$(cygpath -m "$RUNNER_TEMP")"; fi
+        python3 scripts/ci/install_cuda.py --version "$CUDA_VERSION" --dest "$base/cuda"
+        mkdir -p "$base/ccache"
+        printf 'CUDA_ROOT=%s\nCUDA_PATH=%s\nCCACHE_DIR=%s\n' "$base/cuda" "$base/cuda" "$base/ccache" >> "$GITHUB_ENV"
+        echo "$base/cuda/bin" >> "$GITHUB_PATH"

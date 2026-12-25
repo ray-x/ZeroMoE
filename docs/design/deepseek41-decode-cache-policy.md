@@ -34,7 +34,7 @@ instrumented pair delivered 25.1 steady decode tok/s and 97.7 prefill tok/s.
 The UD target is 30 steady decode tok/s on the agreed workload. Use the untraced baseline
 for the throughput comparison and the raw step timings for attribution.
 
-[Capture and results](../../build_mtp_results/2026-12-16-ud-cache-gap/summary.md)
+Capture and results (`../../build_mtp_results/2026-12-16-ud-cache-gap/summary.md`)
 
 ## 1. Completed ranking and admission experiments
 
@@ -172,7 +172,7 @@ five layers had 0.16–0.24 ms resident work per pending layer against
 were 3.70 ms and 27.98 ms. These amounts offer little margin for a second
 FFN path that changes batch shapes and requires reduction parity checks.
 
-[Resident overlap measurement](../../../../build_mtp_results/2026-11-23-dsv41-rdma-overlap/dec16-ud-sched-ab/overlap-opportunity.md)
+Resident overlap measurement (`../../../../build_mtp_results/2026-11-23-dsv41-rdma-overlap/dec16-ud-sched-ab/overlap-opportunity.md`)
 
 ### Prediction-only trial completed — keep top-1 prefetch disabled
 
@@ -210,15 +210,15 @@ bounded transfers only if the net opportunity exceeds run variance on
 held-out prompts. Track wasted bytes, displaced-expert re-misses and
 per-GPU queue delay if that condition is met.
 
-[Stage 1 report](../../../../build_mtp_results/2026-11-23-dsv41-rdma-overlap/dec16-ud-sched-ab/prefetch-predict-stage1.md)
+Stage 1 report (`../../../../build_mtp_results/2026-11-23-dsv41-rdma-overlap/dec16-ud-sched-ab/prefetch-predict-stage1.md`)
 · [Prediction subgraph and timer](../../models/deepseek/ggml_deepseek_v41_graph_decode.cpp)
 
 Keep CPU readiness as an independent experiment. Measure worker queue
 delay, DDR access and compute through flag publication under concurrent
 GPU load. Check device-side merge wait and token latency together.
 
-[Critical-path profile](../../../../build_mtp_results/2026-11-23-dsv41-rdma-overlap/dec16-ud-nsys-b-full/critical-path-summary.md)
-· [Upload attribution and early-submit A/B](../../../../build_mtp_results/2026-11-23-dsv41-rdma-overlap/dec16-ud-sched-ab/AB-summary.md)
+Critical-path profile (`../../../../build_mtp_results/2026-11-23-dsv41-rdma-overlap/dec16-ud-nsys-b-full/critical-path-summary.md`)
+· Upload attribution and early-submit A/B (`../../../../build_mtp_results/2026-11-23-dsv41-rdma-overlap/dec16-ud-sched-ab/AB-summary.md`)
 · [Routed callback](../../models/deepseek/ggml_deepseek_v41_graph.cpp)
 · [Mapped merge kernel](../../kernels/models/dsv41_payload_copy.cu)
 
@@ -268,7 +268,7 @@ A matched-prefix check of the first 15,360 routed MMVQ launches per device
 | 3090 all routed matvecs | 1.962 | 1.966 |
 
 [Patch 0048](../../patches/ggml/0048-ggml-cuda-mmvq-turing-four-rows.patch)
-· [Validation report](../../../../build_mtp_results/2026-11-23-dsv41-rdma-overlap/dec16-ud-turing4r-summary/REPORT.md)
+· Validation report (`../../../../build_mtp_results/2026-11-23-dsv41-rdma-overlap/dec16-ud-turing4r-summary/REPORT.md`)
 
 ### Stage 2B — lossless packed IQ2_S lookup
 
@@ -300,11 +300,11 @@ rose from 48.84 to 49.26 ms across the two-run means. Keep 0049 as the
 kernel baseline and track the tail in further paired runs.
 
 [Patch 0049](../../patches/ggml/0049-ggml-cuda-mmvq-packed-iq2s-codebook.patch)
-· [Production validation](../../../../build_mtp_results/2026-11-23-dsv41-rdma-overlap/dec16-ud-packed-summary/REPORT.md)
+· Production validation (`../../../../build_mtp_results/2026-11-23-dsv41-rdma-overlap/dec16-ud-packed-summary/REPORT.md`)
 
-[Four-row lookup sweep](../../build_mtp_results/2026-12-16-19bdff50-ud-iq2s-lookup-4row/REPORT.md)
-· [Production index distribution](../../build_mtp_results/2026-12-16-19bdff50-ud-iq2s-real-lookup/REPORT.md)
-· [Packed lookup probe](../../build_mtp_results/2026-12-16-19bdff50-ud-iq2s-packed/REPORT.md)
+Four-row lookup sweep (`../../build_mtp_results/2026-12-16-19bdff50-ud-iq2s-lookup-4row/REPORT.md`)
+· Production index distribution (`../../build_mtp_results/2026-12-16-19bdff50-ud-iq2s-real-lookup/REPORT.md`)
+· Packed lookup probe (`../../build_mtp_results/2026-12-16-19bdff50-ud-iq2s-packed/REPORT.md`)
 
 ### Stage 3 — distinguish earlier GPU arrival from later CPU readiness
 
@@ -358,10 +358,10 @@ prompt and 0.09 ms/token less with a 2,406-token prompt. The longer prompt
 had mixed results. A CUDA-only prefix trace found 1.054 ms/token of
 remaining positive merge wait, including 0.529 ms/token in layers 25–34.
 
-[Merge wait and CPU dot profile](../../build_mtp_results/2026-12-17-6455b529-ud-stage3/merge-wait/REPORT.md)
-· [Held-out ABBA](../../build_mtp_results/2026-12-17-6455b529-ud-stage3/heldout-ab/REPORT.md)
+Merge wait and CPU dot profile (`../../build_mtp_results/2026-12-17-6455b529-ud-stage3/merge-wait/REPORT.md`)
+· Held-out ABBA (`../../build_mtp_results/2026-12-17-6455b529-ud-stage3/heldout-ab/REPORT.md`)
 
-[Stage 3 report and timing method](../../build_mtp_results/2026-12-17-6455b529-ud-stage3/REPORT.md)
+Stage 3 report and timing method (`../../build_mtp_results/2026-12-17-6455b529-ud-stage3/REPORT.md`)
 · [Pair launcher](../../bench/deepseek41/cluster/run-pair.sh)
 
 [CPU worker and dispatch](../../models/deepseek/ggml_deepseek_v41_graph.cpp)
@@ -391,7 +391,7 @@ post-activation clamp path, and the existing graph for ineligible cases.
   Recheck the active-route slope after fusion. Defer dense tuning and
   standalone quantization reuse until the residual profile warrants them.
 
-[Stage 1 profile](../../../../build_mtp_results/2026-11-23-dsv41-rdma-overlap/dec16-ud-matvec-profile/REPORT.md)
+Stage 1 profile (`../../../../build_mtp_results/2026-11-23-dsv41-rdma-overlap/dec16-ud-matvec-profile/REPORT.md`)
 · [Routed FFN builder](../../models/graph/moe_routed_ggml.hpp)
 · [DeepSeek graph](../../models/deepseek/ggml_deepseek_v41_graph.cpp)
 
@@ -472,7 +472,7 @@ generated hash matched all four runs; both deviations passed provenance
 and full-fit. Host B rebooted externally between the first two runs, so
 treat the gain as provisional until repeated on one boot. Keep the
 bounded-spin setting opt-in; DSpark remains ~9-10 tok/s above plain decode.
-[Pipelined DSpark A/B](../../build_mtp_results/2026-12-17-6455b529-ud-stage3/dspark-ab/REPORT.md)
+Pipelined DSpark A/B (`../../build_mtp_results/2026-12-17-6455b529-ud-stage3/dspark-ab/REPORT.md`)
 
 Reuse the winning plain-decode policy as the DSpark A/B candidate. Capture
 every executed verify candidate, including rejected candidates, with the

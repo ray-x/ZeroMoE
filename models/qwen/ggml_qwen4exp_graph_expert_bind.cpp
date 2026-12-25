@@ -4,6 +4,7 @@
 // Split out of the former single-file ggml_qwen4exp_graph.cpp; shared
 // declarations live in ggml_qwen4exp_graph_internal.hpp.
 
+#include "aligned_free.hpp"
 #include "ggml_qwen4exp_graph_internal.hpp"
 
 #if defined(ZEROMOE_USE_GGML_CUDA)
@@ -533,7 +534,7 @@ ggml_tensor *load_full_weight(FullGraph &g, ggml_context *ctx,
       g.expert_vram_file_read_bytes += static_cast<uint64_t>(got);
     const bool uploaded = got >= 0 && static_cast<size_t>(got) == bytes &&
                           bind_device_expert(g, t, staging, bytes, name);
-    free(staging);
+    zm_aligned_free(staging);
     MemoryGuard::release_host_bytes(required);
     if (!uploaded) {
       if (got < 0 || static_cast<size_t>(got) != bytes)

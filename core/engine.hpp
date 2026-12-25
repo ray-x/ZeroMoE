@@ -1,4 +1,6 @@
 #pragma once
+#include "host_meminfo.hpp"
+#include "aligned_free.hpp"
 #include <unordered_set>
 #include <cstdio>
 #include <memory>
@@ -1215,7 +1217,7 @@ public:
         if (have_gpu) cudaSetDevice(gpu_device_id);
 
         for (auto& [name, qt] : resident_layers) {
-            if (qt.host_ptr) free(qt.host_ptr);
+            if (qt.host_ptr) zm_aligned_free(qt.host_ptr);
             // device_ptr is NEVER individually freed here -- the only real
             // assignment site in the whole codebase (CudaManager::
             // offload_tensor_to_pool) always sets it to `dense_pool +
@@ -1240,7 +1242,7 @@ public:
         for (auto& layer_slots : layers_experts) {
             for (auto& slot : layer_slots) {
                 if (slot.slab_buffer && !slot.slab_from_shared_arena)
-                    free(slot.slab_buffer);
+                    zm_aligned_free(slot.slab_buffer);
                 MemoryGuard::release_host_bytes(slot.host_reservation_bytes);
                 slot.host_reservation_bytes = 0;
             }
@@ -1262,7 +1264,7 @@ public:
                         arena.allocation_bytes ? arena.allocation_bytes
                                                : arena.bytes);
             }
-            free(arena.allocation_base ? arena.allocation_base : arena.base);
+            zm_aligned_free(arena.allocation_base ? arena.allocation_base : arena.base);
             MemoryGuard::release_host_bytes(arena.host_reservation_bytes);
             arena = {};
         }
@@ -1274,18 +1276,18 @@ public:
         {
             std::lock_guard<std::mutex> dg(deferred_slab_free_mutex);
             for (const auto& d : deferred_slab_frees) {
-                if (d.ptr) free(d.ptr);
+                if (d.ptr) zm_aligned_free(d.ptr);
                 MemoryGuard::release_host_bytes(d.reservation_bytes);
             }
             deferred_slab_frees.clear();
         }
-        for (float* p : Lc) if (p) free(p);
-        for (float* p : Rc) if (p) free(p);
-        for (float* p : Kc) if (p) free(p);
-        for (float* p : Vc) if (p) free(p);
-        for (float* p : KVc) if (p) free(p);
+        for (float* p : Lc) if (p) zm_aligned_free(p);
+        for (float* p : Rc) if (p) zm_aligned_free(p);
+        for (float* p : Kc) if (p) zm_aligned_free(p);
+        for (float* p : Vc) if (p) zm_aligned_free(p);
+        for (float* p : KVc) if (p) zm_aligned_free(p);
         if (hc_stream_aligned) {
-            free(hc_stream_aligned);
+            zm_aligned_free(hc_stream_aligned);
             hc_stream_aligned = nullptr;
             hc_stream_aligned_bytes = 0;
         }
@@ -1347,7 +1349,7 @@ public:
                          name.c_str(), t_meta.shard_idx, (unsigned long)t_meta.offset,
                          bytes_read, (unsigned long)t_meta.size_bytes);
                 // Mark as unusable — downstream code checks host_ptr != nullptr
-                free(qt.host_ptr);
+                zm_aligned_free(qt.host_ptr);
                 qt.host_ptr = nullptr;
                 release_host_memory(t_meta.size_bytes);
             } else {
@@ -1924,7 +1926,7 @@ public:
             if (still_busy) {
                 deferred_slab_frees[w++] = d;   // keep waiting
             } else {
-                free(d.ptr);
+                zm_aligned_free(d.ptr);
                 MemoryGuard::release_host_bytes(d.reservation_bytes);
                 perf().n_ram_slab_deferred_freed.fetch_add(1, std::memory_order_relaxed);
             }
@@ -1982,7 +1984,7 @@ public:
             slot.slab_capacity = 0;
         }
         if (!deferred) {
-            free(claimed);
+            zm_aligned_free(claimed);
             MemoryGuard::release_host_bytes(claimed_reservation);
         }
     }
@@ -2016,13 +2018,9 @@ public:
                 // 2 GiB of MemAvailable, and only keep the old slab when it
                 // is already large enough or the machine is genuinely out.
                 size_t avail_kb = 0;
-                if (FILE *mf = fopen("/proc/meminfo", "r")) {
-                    char line[128];
-                    while (fgets(line, sizeof line, mf))
-                        if (sscanf(line, "MemAvailable: %zu kB", &avail_kb) == 1)
-                            break;
-                    fclose(mf);
-                }
+                const std::string info = host_meminfo_text();
+                if (const char *line = std::strstr(info.c_str(), "MemAvailable:"))
+                    sscanf(line, "MemAvailable: %zu kB", &avail_kb);
                 if (avail_kb < 2ull * 1024 * 1024) {
                     LOG_ERROR("[MEM-GUARD] RAM slab growth refused: %.2f MB (reserved=%.2f GB, "
                               "budget=%.2f GB, MemAvailable=%.2f GB); slab stays too small\n",
@@ -2091,7 +2089,7 @@ public:
             }
             uint8_t* const installed = static_cast<uint8_t*>(nb);
             if (claimed && !claimed_deferred) {
-                free(claimed);
+                zm_aligned_free(claimed);
                 MemoryGuard::release_host_bytes(claimed_reservation);
             }
             double ms = std::chrono::duration<double, std::milli>(
@@ -3281,7 +3279,7 @@ public:
                     if (arena.mlocked) {
                         munlock(arena.allocation_base, arena.allocation_bytes);
                     }
-                    free(arena.allocation_base);
+                    zm_aligned_free(arena.allocation_base);
                     MemoryGuard::release_host_bytes(arena.host_reservation_bytes);
                     arena = {};
                     goto next_graph_ram_layer;

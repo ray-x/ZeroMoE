@@ -278,6 +278,7 @@ std::expected<void, std::string> run_engine(const EngineConfig &config) {
 }
 
 int main(int argc, char *argv[]) {
+#if defined(__linux__)
   // Cluster nodes run one short CPU-lane pass per layer (~38 per token) with idle gaps between them; sleeping OpenMP
   // threads pay a wake-up on every pass. Spin-waiting measured 206.4 -> 201.6 ms/token on two hosts (GLM-5.3, host B
   // 101.3 -> 96.2 ms). libgomp reads the policy before main(), so a cluster node re-executes itself once with it set,
@@ -302,6 +303,7 @@ int main(int argc, char *argv[]) {
   // and give their pages back on free.
   mallopt(M_MMAP_THRESHOLD, 1 << 20);
   mallopt(M_TRIM_THRESHOLD, 128 << 20);
+#endif
   install_shutdown_handlers(); // Ctrl-C/SIGTERM -> graceful teardown (see
                                // shutdown.hpp)
   const bool benchmark_subcommand = argc > 1 && std::string(argv[1]) == "bench";

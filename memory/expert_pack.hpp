@@ -17,6 +17,7 @@
 //       layer's gate (kind 1) or down (kind 2) tensor in its GGUF shard, checked against the model at open.
 // Record of expert e in layer l: base + e * stride.
 
+#include "aligned_free.hpp"
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
@@ -75,7 +76,7 @@ class ExpertPackFile {
         if (L.base && (L.base % kAlign || L.stride % kAlign || L.stride < L.payload || L.payload == 0))
           err = path + " has a misaligned layer record";
     }
-    std::free(buf);
+    zm_aligned_free(buf);
     if (!err.empty()) { ::close(fd); layers_.clear(); return err; }
     fd_ = fd;
     direct_ = direct;

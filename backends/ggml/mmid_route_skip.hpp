@@ -11,6 +11,7 @@
 // Every graph builder (GLM5Next, Qwen4Exp, ...) must obtain its "inactive route" id from
 // mmid_inactive_route_id() instead of hard-coding -1 or 0.
 
+#include "weak_symbol.hpp"
 #include <cstdint>
 
 #include "logger.hpp"
@@ -19,7 +20,7 @@
 // build invariant rather than a runtime option. The declaration stays weak so a
 // stock ggml still links for diagnostics; that build gets dummy routes and the
 // warning below instead of a user-facing environment switch.
-extern "C" int ggml_cpu_mul_mat_id_negative_skip(void) __attribute__((weak));
+extern "C" int ggml_cpu_mul_mat_id_negative_skip(void) ZM_WEAK;
 
 // True when the linked ggml advertises negative-id skipping.
 inline bool mmid_negative_skip_available() {
@@ -38,7 +39,7 @@ inline bool mmid_negative_skip_available() {
 // batched hot/cold prefill must use a valid dummy id, and ggml's batched id compaction then breaks:
 // it assumes a token never repeats an expert, so several inactive slots sharing dummy id 0 make the
 // per-expert row ranges longer than the rows actually written (wild MMQ output writes).
-extern "C" int ggml_cuda_mul_mat_id_negative_skip_batched(void) __attribute__((weak));
+extern "C" int ggml_cuda_mul_mat_id_negative_skip_batched(void) ZM_WEAK;
 
 inline bool mmid_negative_skip_batched_available() {
   static const bool available = [] {

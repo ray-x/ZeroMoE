@@ -1,6 +1,16 @@
 cmake_minimum_required(VERSION 3.25)
 project(ZeroMoE VERSION 0.1.0 LANGUAGES CXX)
 
+# Windows: clang-cl compiles the C++ sources (GNU builtins, C++23), nvcc + cl.exe only the .cu files. ggml is linked
+# statically because the patched scheduler calls back into the engine, which a DLL cannot resolve.
+if(WIN32)
+    if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        message(FATAL_ERROR "ZeroMoE: the Windows build needs clang-cl (-DCMAKE_C_COMPILER=clang-cl "
+                            "-DCMAKE_CXX_COMPILER=clang-cl); see docs/binary-releases.md")
+    endif()
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "Windows links ggml statically" FORCE)
+endif()
+
 # Version/provenance reported by `zeromoe --version`. Captured at configure
 # time so a rebuild in the same tree reports the source it was compiled from.
 execute_process(
@@ -21,8 +31,12 @@ execute_process(
 if(ZEROMOE_GIT_DIRTY AND NOT ZEROMOE_GIT_COMMIT STREQUAL "unknown")
     string(APPEND ZEROMOE_GIT_COMMIT "-dirty")
 endif()
+set(ZEROMOE_RELEASE_VERSION "" CACHE STRING "Version reported by --version (default: the project version)")
+if(NOT ZEROMOE_RELEASE_VERSION)
+    set(ZEROMOE_RELEASE_VERSION "${PROJECT_VERSION}")
+endif()
 set(ZEROMOE_VERSION_DEFINITIONS
-    ZEROMOE_VERSION="${PROJECT_VERSION}"
+    ZEROMOE_VERSION="${ZEROMOE_RELEASE_VERSION}"
     ZEROMOE_GIT_COMMIT="${ZEROMOE_GIT_COMMIT}")
 
 set(CMAKE_CXX_STANDARD 23)
@@ -39,7 +53,24 @@ add_executable(graph_settings_binding_test tests/test_graph_settings_binding.cpp
 target_include_directories(graph_settings_binding_test PRIVATE core models/graph)
 find_package(Threads REQUIRED)
 find_package(PkgConfig QUIET)
-if(PkgConfig_FOUND)
+option(ZEROMOE_BUNDLED_PCRE2 "Download PCRE2 and link it statically (used by the binary releases)" OFF)
+if(ZEROMOE_BUNDLED_PCRE2)
+    include(FetchContent)
+    block()
+        set(BUILD_SHARED_LIBS OFF)
+        set(PCRE2_BUILD_PCRE2GREP OFF CACHE BOOL "" FORCE)
+        set(PCRE2_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+        set(PCRE2_SUPPORT_UNICODE ON CACHE BOOL "" FORCE)
+        FetchContent_Declare(pcre2
+            URL https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.50/pcre2-10.50.tar.gz
+            URL_HASH SHA256=6b82c13aec938cc8187e31d067277160ebd2262524c3ecd2dbf392511d623e4d)
+        FetchContent_MakeAvailable(pcre2)
+    endblock()
+    add_library(zeromoe_pcre2 INTERFACE)
+    target_link_libraries(zeromoe_pcre2 INTERFACE pcre2-8-static)
+    target_compile_definitions(zeromoe_pcre2 INTERFACE PCRE2_STATIC)
+    add_library(PkgConfig::PCRE2 ALIAS zeromoe_pcre2)
+elseif(PkgConfig_FOUND)
     pkg_check_modules(PCRE2 QUIET IMPORTED_TARGET libpcre2-8)
 endif()
 function(zeromoe_enable_inkling_tokenizer target visibility)
@@ -515,6 +546,10 @@ if(NOT ZEROMOE_APPLE_SILICON)
         endif()
         list(APPEND ZEROMOE_AVX512_FLAGS -mavx512vnni)
     endif()
+    if(WIN32)
+        # cl.exe, nvcc's host compiler there, does not know these flags.
+        list(TRANSFORM ZEROMOE_AVX512_FLAGS REPLACE "(.+)" "$<$<COMPILE_LANGUAGE:CXX>:\\1>")
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------
@@ -694,6 +729,14 @@ else()
     set(GGML_BUILD_COMMIT "${_zeromoe_ggml_build_commit}")
     message(STATUS "ZeroMoE: GGML source revision=${GGML_BUILD_COMMIT}")
     add_subdirectory("${ZEROMOE_GGML_ROOT}" ggml-build)
+    if(APPLE)
+        # The patched scheduler references these optional engine hooks weakly and checks them for null. ELF linkers
+        # accept that; Apple's needs to be told that they may stay undefined. PUBLIC: with a static ggml it is the
+        # final executable that is linked against them.
+        target_link_options(ggml-base PUBLIC
+            "LINKER:-U,_zeromoe_ggml_sched_early_cpu"
+            "LINKER:-U,_zeromoe_ggml_sched_early_cpu_pregate")
+    endif()
 endif()
 message(STATUS "ZeroMoE: using ggml at ${ZEROMOE_GGML_ROOT}")
 
@@ -763,6 +806,20 @@ include_directories(${ZEROMOE_INCLUDE_DIRS})
 # net/: two-node pipeline cluster transport (docs/design/cluster-pipeline.md).
 # Host-only (POSIX sockets, no CUDA/ggml), so it builds and tests on any Linux host.
 # ---------------------------------------------------------------------------
+# epoll/eventfd/io_uring make this Linux-only; other platforms build without cluster mode.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(ZEROMOE_CLUSTER ON)
+    set(ZEROMOE_NET_LIB zeromoe_net)
+    set(ZEROMOE_CLUSTER_NET_SRC core/cluster_range_net.cpp)
+    set(ZEROMOE_REMOTE_LANE_SRC models/qwen/remote_expert_lane.cpp)
+else()
+    set(ZEROMOE_CLUSTER OFF)
+    set(ZEROMOE_NET_LIB "")
+    set(ZEROMOE_CLUSTER_NET_SRC core/cluster_unavailable.cpp)
+    set(ZEROMOE_REMOTE_LANE_SRC models/qwen/remote_expert_lane_unavailable.cpp)
+    message(STATUS "ZeroMoE: two-node cluster mode is Linux-only; building without it")
+endif()
+if(ZEROMOE_CLUSTER)
 add_library(zeromoe_net STATIC
     net/cluster_protocol.cpp
     net/tcp_socket.cpp
@@ -775,8 +832,10 @@ add_library(zeromoe_net STATIC
     net/uring.cpp)
 target_include_directories(zeromoe_net PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/net)
 target_link_libraries(zeromoe_net PUBLIC Threads::Threads)
+if(GGML_CUDA)
 add_executable(expert_worker tools/expert_worker.cpp)
 target_link_libraries(expert_worker PRIVATE ggml ggml-cuda zeromoe_net)
+endif()
 add_executable(cluster_link_test tools/cluster_link_test.cpp)
 target_link_libraries(cluster_link_test PRIVATE zeromoe_net)
 add_executable(cluster_net_test tests/test_cluster_net.cpp)
@@ -808,6 +867,7 @@ add_executable(cluster_session_test tests/test_cluster_session.cpp)
 target_link_libraries(cluster_session_test PRIVATE zeromoe_net)
 add_test(NAME cluster_session COMMAND cluster_session_test)
 set_tests_properties(cluster_session PROPERTIES TIMEOUT 180 LABELS "cluster loopback")
+endif()
 
 # ---------------------------------------------------------------------------
 # Full engine build (Linux + CUDA Toolkit)
@@ -905,7 +965,7 @@ if(GGML_CUDA)
         core/engine_runner_session.cpp
         core/cluster_range_driver.cpp
         core/dsv41_verify_driver.cpp
-        core/cluster_range_net.cpp
+        ${ZEROMOE_CLUSTER_NET_SRC}
         models/deepseek/dspark_draft.cpp
         models/qwen/dflash2_draft.cpp
         core/engine_runner_api.cpp
@@ -924,6 +984,7 @@ if(GGML_CUDA)
         backends/cuda/cuda_kernel_dispatcher.cpp
         core/gpu_expert_executor.cpp
         core/cpu_expert_executor.cpp
+        core/cpu_stage_profile.cpp
         core/moe_router.cpp
         core/moe_pipeline.cpp
         core/moe_pipeline_orchestrator.cpp
@@ -971,7 +1032,7 @@ if(GGML_CUDA)
         models/qwen/qwen4exp_qsa.cpp
         models/qwen/ggml_qwen4exp_graph_promote.cpp
         models/qwen/cold_ffn_fused.cpp
-        models/qwen/remote_expert_lane.cpp
+        ${ZEROMOE_REMOTE_LANE_SRC}
         models/qwen/ggml_qwen4exp_graph_settings.cpp
         models/glm/ggml_glm5next_graph.cpp
         models/glm/ggml_glm5next_graph_arena.cpp
@@ -1029,7 +1090,7 @@ if(GGML_CUDA)
     if(OpenMP_CXX_FOUND)
         target_link_libraries(zeromoe PRIVATE OpenMP::OpenMP_CXX)
     endif()
-    target_link_libraries(zeromoe PRIVATE ggml zeromoe_net)
+    target_link_libraries(zeromoe PRIVATE ggml ${ZEROMOE_NET_LIB})
     zeromoe_enable_inkling_tokenizer(zeromoe PRIVATE)
     if(ZEROMOE_USE_GGML_CUDA)
         target_link_libraries(zeromoe PRIVATE ggml-cuda)
@@ -1070,6 +1131,7 @@ if(GGML_CUDA)
         backends/cuda/cuda_kernel_dispatcher.cpp
         core/gpu_expert_executor.cpp
         core/cpu_expert_executor.cpp
+        core/cpu_stage_profile.cpp
         core/moe_router.cpp
         core/moe_pipeline.cpp
         core/moe_pipeline_orchestrator.cpp
@@ -1116,7 +1178,7 @@ if(GGML_CUDA)
         models/qwen/qwen4exp_qsa.cpp
         models/qwen/ggml_qwen4exp_graph_promote.cpp
         models/qwen/cold_ffn_fused.cpp
-        models/qwen/remote_expert_lane.cpp
+        ${ZEROMOE_REMOTE_LANE_SRC}
         models/qwen/ggml_qwen4exp_graph_settings.cpp
         models/glm/ggml_glm5next_graph.cpp
         models/glm/ggml_glm5next_graph_arena.cpp
@@ -1173,7 +1235,7 @@ if(GGML_CUDA)
     if(OpenMP_CXX_FOUND)
         target_link_libraries(zeromoe_tests PRIVATE OpenMP::OpenMP_CXX)
     endif()
-    target_link_libraries(zeromoe_tests PRIVATE ggml zeromoe_net)
+    target_link_libraries(zeromoe_tests PRIVATE ggml ${ZEROMOE_NET_LIB})
     zeromoe_enable_inkling_tokenizer(zeromoe_tests PRIVATE)
     if(ZEROMOE_USE_GGML_CUDA)
         target_link_libraries(zeromoe_tests PRIVATE ggml-cuda)
@@ -1541,7 +1603,8 @@ else()
 
     target_sources(kernels_cpu PRIVATE
         backends/cpu/ggml_dequant.cpp
-        backends/cpu/ggml_grids.cpp)
+        backends/cpu/ggml_grids.cpp
+        core/cpu_stage_profile.cpp)
     target_link_libraries(kernels_cpu PUBLIC ggml)
     target_include_directories(kernels_cpu PUBLIC ${ZEROMOE_GGML_SRC_DIR})
 
@@ -1707,4 +1770,29 @@ if(TARGET zeromoe)
         VERBATIM COMMAND_EXPAND_LISTS)
     set_property(TARGET zeromoe APPEND PROPERTY LINK_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/tools/build_provenance.py")
+endif()
+
+# Windows POSIX layer (compat/win32): applied to ZeroMoE's own targets only, never to ggml or third-party code.
+if(WIN32)
+    add_library(zeromoe_win32 STATIC compat/win32/zm_win32.cpp)
+    set(_zm_win32_dir "${CMAKE_CURRENT_SOURCE_DIR}/compat/win32")
+    target_include_directories(zeromoe_win32 PUBLIC "$<$<COMPILE_LANGUAGE:CXX>:${_zm_win32_dir}>")
+    target_compile_definitions(zeromoe_win32 PUBLIC NOMINMAX NOGDI WIN32_LEAN_AND_MEAN _USE_MATH_DEFINES
+        _CRT_SECURE_NO_WARNINGS)
+    target_compile_options(zeromoe_win32 INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:/FI${_zm_win32_dir}/zm_win32.h>")
+    target_link_libraries(zeromoe_win32 PUBLIC psapi)
+    if(TARGET zeromoe)
+        # nvcuda.dll comes with the display driver. Load it on first use, so --version and --help work without one.
+        target_link_options(zeromoe PRIVATE /DELAYLOAD:nvcuda.dll)
+        target_link_libraries(zeromoe PRIVATE delayimp)
+    endif()
+    foreach(_dir "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/tools")
+        get_property(_targets DIRECTORY "${_dir}" PROPERTY BUILDSYSTEM_TARGETS)
+        foreach(_target IN LISTS _targets)
+            get_target_property(_type ${_target} TYPE)
+            if(NOT _target STREQUAL "zeromoe_win32" AND _type MATCHES "^(EXECUTABLE|STATIC_LIBRARY)$")
+                target_link_libraries(${_target} PRIVATE zeromoe_win32)
+            endif()
+        endforeach()
+    endforeach()
 endif()

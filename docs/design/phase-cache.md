@@ -1,7 +1,7 @@
 # Shared prefill/decode VRAM reuse
 
 **Paused, 2026-10-23:** MiMo passed the complete decode check; Ling failed numerical parity even with GPU assist
-disabled. The feature remains opt-in. See [the handoff](../handoff-2026-10-23-phase-cache.md) before resuming.
+disabled. The feature remains opt-in. See the unpublished handoff note `handoff-2026-10-23-phase-cache.md` before resuming.
 
 The permanent expert cache remains at fixed addresses. `PhaseExpertCache` owns a second CUDA allocation for
 decode-hot experts; it is released before prefill and rebuilt afterwards from pinned, ready DDR experts.

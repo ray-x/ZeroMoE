@@ -5,7 +5,11 @@
 
 ZeroMoE is a high-performance C++/CUDA inference engine optimized for full-graph MoE execution and AVX-512 VNNI, designed to run large open-weight MoE models locally. It uses tiered storage and compute resources to fit models within local RAM and VRAM limits, supporting multiple popular open-weight MoE families.
 
-Linux with NVIDIA CUDA is the main target. The CPU engine also runs on macOS. Windows support is still in progress.
+Linux with NVIDIA CUDA is the main target. The CPU engine also runs on macOS. The Windows port is new and has not been validated with models yet.
+
+## Download
+
+Prebuilt binaries for Ubuntu, Arch Linux, Windows and macOS are on the [releases page](https://github.com/ray-x/ZeroMoE/releases), as tagged releases and a rolling nightly. [Binary releases](docs/binary-releases.md) lists the supported GPUs, the CPU requirement and the installation steps.
 
 ## Build
 
@@ -33,7 +37,7 @@ make test-components
 
 The macOS executable is `build-macos/zeromoe_cpu`. See [the configuration guide](docs/configuration.md) for more build and configuration options.
 
-Windows support is in progress. The documented build paths currently cover Linux CUDA and macOS CPU; there are no native Windows build instructions yet.
+On Windows, see [building on Windows](docs/binary-releases.md#building-on-windows).
 
 ## Run a model
 

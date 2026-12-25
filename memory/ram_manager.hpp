@@ -1,4 +1,6 @@
 #pragma once
+#include "host_meminfo.hpp"
+#include "aligned_free.hpp"
 #include "dense_dispatch.hpp" // is_cpu_affinity_layer (cpu_affinity_layers config)
 #include "engine.hpp"
 #include "gpu_topology.hpp"
@@ -1356,7 +1358,7 @@ public:
     sysctlbyname("hw.memsize", &memsize, &len, nullptr, 0);
     return memsize / 1e9 * 0.7; // assume 70% available
 #else
-    std::ifstream file("/proc/meminfo");
+    std::istringstream file(host_meminfo_text());
     std::string line;
     double kb = 0;
     while (std::getline(file, line)) {
@@ -2808,7 +2810,7 @@ public:
     ~OverflowBlocks() {
       for (auto &b : blocks) {
         if (b->slab_pinned) cudaHostUnregister(b->slab_buffer);
-        std::free(b->slab_buffer);
+        zm_aligned_free(b->slab_buffer);
         MemoryGuard::release_host_bytes(b->host_reservation_bytes);
       }
     }

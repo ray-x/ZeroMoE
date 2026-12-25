@@ -27,7 +27,7 @@ jobs:
       - name: Shell scripts parse
         run: |
           status=0
-          for script in setup.sh tests/run_components.sh scripts/*.sh; do
+          for script in setup.sh tests/run_components.sh scripts/*.sh scripts/ci/*.sh; do
             bash -n "$script" || status=1
           done
           exit $status
@@ -77,7 +77,7 @@ jobs:
         if: steps.cpu.outputs.avx512 == 'false'
         run: |
           set +e
-          cmake -S . -B build-guard -DCMAKE_BUILD_TYPE=Release -DZEROMOE_CPU_ONLY=ON > guard.log 2>&1
+          cmake -S . -B build-guard -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=OFF > guard.log 2>&1
           status=$?
           set -e
           tail -n 20 guard.log
@@ -98,12 +98,17 @@ jobs:
 
   macos-arm64:
     name: CPU engine (macOS arm64)
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+
+      - name: Install GNU patch
+        run: |
+          brew install gpatch
+          echo "$(brew --prefix gpatch)/libexec/gnubin" >> "$GITHUB_PATH"
 
       - name: Build CPU engine
         run: ./setup.sh

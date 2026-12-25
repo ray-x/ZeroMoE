@@ -36,6 +36,7 @@
 // which does not use this header).
 #pragma once
 
+#include "host_meminfo.hpp"
 #include <cuda_runtime.h>
 #include <cerrno>
 #include <cstdio>
@@ -56,9 +57,7 @@ namespace preflight {
 // own hard AVX-512/CUDA dependencies, so "non-Linux" isn't a real case
 // here, but a missing/unmounted /proc is still worth not hard-failing on).
 inline double mem_available_gb() {
-  std::ifstream f("/proc/meminfo");
-  if (!f)
-    return -1.0;
+  std::istringstream f(host_meminfo_text());
   std::string line;
   while (std::getline(f, line)) {
     if (line.rfind("MemAvailable:", 0) == 0) {
@@ -125,7 +124,12 @@ inline int host_admission_lock_fd = -1;
 
 inline bool acquire_host_admission_lock() {
   if (host_admission_lock_fd >= 0) return true;
+#if defined(_WIN32)
+  const std::string lock_path = (std::filesystem::temp_directory_path() / "zeromoe-host-admission.lock").string();
+  const char *kLockPath = lock_path.c_str();
+#else
   constexpr const char *kLockPath = "/tmp/zeromoe-host-admission.lock";
+#endif
   const int fd = open(kLockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
   if (fd < 0) {
     fprintf(stderr,

@@ -4,6 +4,7 @@
 // Split out of the former single-file ggml_qwen4exp_graph.cpp; shared
 // declarations live in ggml_qwen4exp_graph_internal.hpp.
 
+#include "aligned_free.hpp"
 #include "ggml_qwen4exp_graph_internal.hpp"
 
 #include <map>
@@ -671,7 +672,7 @@ bool prepare_ple_embedding(FullGraph &g, std::vector<float> &embedding, int S,
           !dequant_row(table->type, raw, values.data() + static_cast<size_t>(i) * row_dim, row_dim))
         ok.store(false, std::memory_order_relaxed);
     }
-    std::free(raw_mem);
+    zm_aligned_free(raw_mem);
   }
   if (!ok.load())
     return false;

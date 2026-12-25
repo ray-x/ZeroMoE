@@ -14,8 +14,8 @@
 //                  expert id, MUL_MAT_ID over the arena needs no remapping.
 //   ExpertResidency  cache policy (expert_cache.hpp) + arena + sources: ensure(layer, ids) loads what is missing.
 // Not thread-safe; call from the decode thread (or serialize).
-#if !defined(__linux__)
-#error "offload_store.hpp needs Linux (O_DIRECT, preadv, mincore)"
+#if !defined(__linux__) && !defined(_WIN32)
+#error "offload_store.hpp needs Linux or Windows (O_DIRECT, preadv, mincore)"
 #endif
 #include "quant_table.hpp"
 #include "expert_cache.hpp"
@@ -148,11 +148,11 @@ inline bool read_gguf_header(const std::string &path, GgufHeader &h, std::string
     if (!r.get(t.type) || !r.get(t.offset)) return fail("bad tensor info");
     h.tensors.push_back(std::move(t));
   }
-  const uint64_t pos = static_cast<uint64_t>(std::ftell(r.f));
+  const uint64_t pos = static_cast<uint64_t>(::ftello(r.f));
   const uint64_t a = h.alignment ? h.alignment : 32;
   h.data_start = (pos + a - 1) / a * a;
   std::fseek(r.f, 0, SEEK_END);
-  h.file_size = static_cast<uint64_t>(std::ftell(r.f));
+  h.file_size = static_cast<uint64_t>(::ftello(r.f));
   return true;
 }
 
@@ -611,6 +611,17 @@ public:
     return m.base ? m.base + static_cast<uint64_t>(expert) * m.stride : nullptr;
   }
   uint64_t plane_bytes(int layer, int plane) const { return map(layer, plane).plane; }
+  // Back one expert's slot with memory before it is written. Linux does this on first touch; Windows needs an explicit commit
+  // (a kernel-side file read into reserved pages fails instead of faulting them in).
+  bool commit(int layer, int expert) const {
+#if defined(_WIN32)
+    for (int k = 0; k < 3; ++k)
+      if (!zm_win32_commit(ptr(layer, expert, k), static_cast<size_t>(map(layer, k).stride))) return false;
+#else
+    (void)layer; (void)expert;
+#endif
+    return true;
+  }
   uint64_t stride(int layer, int plane) const { return map(layer, plane).stride; }
   // Optional integration hooks (e.g. pinning the slot for DMA): after_populate runs once an expert's planes hold valid data,
   // before_evict runs right before its pages are returned to the OS.
@@ -970,6 +981,7 @@ public:
         dst[k] = arena_.ptr(layer, expert, k);
         if (!dst[k]) return false;
       }
+      if (!arena_.commit(layer, expert)) return false;
       if (s->read_expert(layer, expert, dst) != ReadStatus::Ok) return false;
       zeromoe::live::disk_read(layer, expert, pb[0] + pb[1] + pb[2]);
       return true;
