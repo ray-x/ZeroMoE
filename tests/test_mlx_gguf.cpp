@@ -1,4 +1,4 @@
-// Decodes hand-made Q4_K and Q6_K blocks through the GGUF reader and compares
+// Decodes hand-made Q4_K, Q5_K, Q6_K, Q8_0 and IQ4_NL blocks through the GGUF reader and compares
 // them with values computed from the format's definition.
 // With two arguments (draft.gguf, model.safetensors directory) it instead
 // reports how far each GGUF draft matrix is from the original weights.
@@ -100,28 +100,64 @@ int main(int argc, char **argv) {
     want6[size_t(i)] = 0.5f * float(scale * (code - 32));
   }
 
+  // Q5_K: Q4_K's scales, then the fifth bits, then the low four.
+  std::string q5(176, '\0'), q8(8 * 34, '\0'), nl(3 * 8 * 18, '\0');
+  std::vector<float> want5(256), want8(256), want_nl(3 * 256);
+  q5.replace(0, 16, q4, 0, 16);
+  for (int g = 0; g < 8; ++g)
+    for (int i = 0; i < 32; ++i) {
+      const int code = (i * 7 + 3 * g) & 31, at = g * 32 + i;
+      q5[size_t(16 + i)] |= char((code >> 4) << g);
+      q5[size_t(48 + g / 2 * 32 + i)] |= char(g % 2 ? (code & 15) << 4 : code & 15);
+      want5[size_t(at)] = 0.5f * float((7 * g + 5) * code) - 0.25f * float(63 - 8 * g);
+    }
+  for (int b = 0; b < 8; ++b) {
+    std::memcpy(&q8[size_t(b * 34)], b % 2 ? &d : &dmin, 2);
+    for (int i = 0; i < 32; ++i) {
+      const int code = (i * 37 + b * 11) % 255 - 127;
+      q8[size_t(b * 34 + 2 + i)] = char(code);
+      want8[size_t(b * 32 + i)] = (b % 2 ? 0.5f : 0.25f) * float(code);
+    }
+  }
+  const float levels[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                            1,    13,   25,  38,  53,  69,  89,  113};
+  for (int b = 0; b < 24; ++b) {
+    std::memcpy(&nl[size_t(b * 18)], b % 2 ? &d : &dmin, 2);
+    for (int i = 0; i < 32; ++i) {
+      const int code = (i * 5 + b) & 15;
+      nl[size_t(b * 18 + 2 + i % 16)] |= char(i < 16 ? code : code << 4);
+      want_nl[size_t(b * 32 + i)] = (b % 2 ? 0.5f : 0.25f) * levels[code];
+    }
+  }
+
   std::string file = "GGUF";
   put<uint32_t>(file, 3);
-  put<uint64_t>(file, 2);
+  put<uint64_t>(file, 5);
   put<uint64_t>(file, 1);
   put_name(file, "general.architecture");
   put<uint32_t>(file, 8);
   put_name(file, "dflash");
-  const uint32_t types[] = {12, 14};
-  const char *names[] = {"a", "b"};
-  const uint64_t offsets[] = {0, 160};
-  for (int i = 0; i < 2; ++i) {
-    put_name(file, names[i]);
+  const struct {
+    const char *name;
+    uint32_t type;
+    uint64_t rows;
+    const std::string *data;
+  } tensors[] = {{"a", 12, 1, &q4}, {"b", 14, 1, &q6}, {"c", 13, 1, &q5},
+                 {"d", 8, 1, &q8},  {"e", 20, 3, &nl}};
+  uint64_t offset = 0;
+  for (const auto &x : tensors) {
+    put_name(file, x.name);
     put<uint32_t>(file, 2);
     put<uint64_t>(file, 256);
-    put<uint64_t>(file, 1);
-    put<uint32_t>(file, types[i]);
-    put<uint64_t>(file, offsets[i]);
+    put<uint64_t>(file, x.rows);
+    put<uint32_t>(file, x.type);
+    put<uint64_t>(file, offset);
+    offset += (x.data->size() + 31) / 32 * 32;
   }
-  file.resize((file.size() + 31) / 32 * 32);
-  file += q4;
-  file.resize((file.size() + 31) / 32 * 32);
-  file += q6;
+  for (const auto &x : tensors) {
+    file.resize((file.size() + 31) / 32 * 32);
+    file += *x.data;
+  }
   const auto path = std::filesystem::temp_directory_path() / "zeromoe_gguf_test.gguf";
   std::ofstream(path, std::ios::binary) << file;
   bool ok = true;
@@ -139,6 +175,24 @@ int main(int argc, char **argv) {
     // bits, so within a step of 1/255 of the widest group's range.
     std::printf("largest error: Q4_K %g, Q6_K %g\n", double(worst4), double(worst6));
     ok &= worst4 == 0.0f && worst6 <= 1.5f;
+
+    const mx::array c = dense(g.matrix("c")), e = dense(g.matrix("d"));
+    float worst5 = 0, worst8 = 0, worst_nl = 0;
+    for (size_t i = 0; i < 256; ++i) {
+      worst5 = std::max(worst5, std::fabs(c.data<float>()[i] - want5[i]));
+      worst8 = std::max(worst8, std::fabs(e.data<float>()[i] - want8[i]));
+    }
+    std::vector<float> rows(4 * 256);
+    const std::vector<int64_t> which{2, 0, 1, 2};
+    g.read_rows("e", which, rows.data());
+    for (size_t i = 0; i < rows.size(); ++i)
+      worst_nl = std::max(worst_nl, std::fabs(rows[i] - want_nl[size_t(which[i / 256]) * 256 +
+                                                                i % 256]));
+    std::string part(40, '\0');
+    g.read_part("e", 100, part.size(), part.data());
+    std::printf("largest error: Q5_K %g, Q8_0 %g, IQ4_NL %g\n", double(worst5),
+                double(worst8), double(worst_nl));
+    ok &= worst5 == 0.0f && worst8 == 0.0f && worst_nl == 0.0f && part == nl.substr(100, 40);
   }
   std::filesystem::remove(path);
   std::puts(ok ? "PASS: MLX GGUF reader" : "FAIL: MLX GGUF reader");

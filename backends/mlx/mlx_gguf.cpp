@@ -280,6 +280,14 @@ mx::array MlxGguf::blocks(const std::string &name) const {
   return out;
 }
 
+void MlxGguf::read_part(const std::string &name, size_t offset, size_t bytes,
+                        void *dst) const {
+  const Tensor &t = at(name);
+  if (offset + bytes > check(t))
+    throw std::runtime_error("read outside " + name);
+  read_at(t.offset + offset, dst, bytes);
+}
+
 void MlxGguf::read_rows(const std::string &name, const std::vector<int64_t> &rows,
                         float *dst) const {
   static constexpr float kValues[16] = {-127, -104, -83, -65, -49, -35, -22, -10,

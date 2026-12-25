@@ -29,6 +29,7 @@ public:
   bool step(int token, const MlxSamplingOptions &sampling, std::vector<int> &next,
             std::string &error) override;
   DraftStats draft_stats() const override;
+  Stats stats() const override;
   int prefill_batch(int) const override;
   void reset() override;
   const MlxTokenizer &tokenizer() const override { return tokenizer_; }

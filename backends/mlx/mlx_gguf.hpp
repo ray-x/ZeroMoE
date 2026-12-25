@@ -41,6 +41,8 @@ public:
   std::vector<std::string> names() const;
   // The stored blocks, [..., bytes per row], uint8.
   mx::array blocks(const std::string &name) const;
+  // Copies part of a tensor's stored bytes.
+  void read_part(const std::string &name, size_t offset, size_t bytes, void *dst) const;
   // Decodes single rows of an IQ4_NL matrix from the file, several at a time.
   // `dst` receives rows.size() * columns floats.
   void read_rows(const std::string &name, const std::vector<int64_t> &rows,

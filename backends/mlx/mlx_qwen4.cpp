@@ -3,10 +3,13 @@
 #include "mlx_delta_net.hpp"
 #include "mlx_gguf.hpp"
 #include "mlx_iq.hpp"
+#include "mlx_parallel.hpp"
 #include "mlx_qwen4_ops.hpp"
+#include "mlx_slot_cache.hpp"
 #include "../../models/spec/window_policy.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -15,6 +18,7 @@
 #include <map>
 #include <optional>
 #include <stdexcept>
+#include <tuple>
 
 namespace zeromoe::mlx {
 namespace {
@@ -115,6 +119,24 @@ struct Experts {
   std::optional<MlxQuantizedWeight> gate4, up4, down4;
 };
 
+// Room for some of the experts of all layers that store them the same way. The
+// layers' `experts` are then this pool's arrays, indexed by slot.
+struct Pool {
+  Experts slots;
+  std::vector<int> layers;
+  std::array<size_t, 3> bytes{}; // of one expert: gate, up, down
+  std::unique_ptr<SlotCache> cache;
+};
+constexpr const char *kExpertNames[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight",
+                                         "ffn_down_exps.weight"};
+
+// Tokens on their way through the layers.
+struct Chunk {
+  int at = 0, count = 0;
+  mx::array h, table_rows;
+  std::vector<mx::array> ids, before_ffn; // per layer, only while guessing
+};
+
 // A block's input and the logits that scale its output per stream.
 struct Mixed {
   mx::array x, low;
@@ -146,6 +168,8 @@ struct Layer {
   mx::array router = empty_array(); // [experts + 1, hidden], the shared expert last
   MlxQuantizedWeight shared_gate, shared_up, shared_down;
   Experts experts;
+  Pool *pool = nullptr;
+  mx::array slot_of = empty_array(); // [experts], written in place between passes
 };
 
 struct Ngram {
@@ -169,6 +193,9 @@ struct Predictor {
   bool draft_next = true;
 };
 constexpr int kDrafts = 2;      // tokens guessed per pass
+constexpr uint64_t kFreqBonus = 4;   // see SlotCache
+constexpr int kGuessedLayers = 5;    // see run_group
+constexpr int kPagedTokens = 1024;   // prompt tokens that go through a layer together
 constexpr int kMaxWaiting = 32; // rows before the predictor's cache is brought up to date
 
 // Dense products and the KV cache run in half precision, the residual streams,
@@ -233,6 +260,11 @@ struct MlxQwen4::Impl {
   MlxMemoryPlan plan;
   std::vector<int> eos;
   std::vector<int> tokens; // everything processed so far
+  bool paged = false;    // some experts are read when needed
+  bool guessing = false; // the graph assumes that every expert is resident
+  std::map<std::pair<uint32_t, uint32_t>, Pool> pools; // by gate and down type
+  std::optional<mx::array> previous_step;
+  double read_seconds = 0;
   bool tracing = false;
   bool undoable = false; // the next graph may have to forget its last tokens
   std::map<std::string, mx::array> trace;
@@ -285,6 +317,8 @@ struct MlxQwen4::Impl {
       load_layer(layers[size_t(i)], i);
     }
     const int wide = c.streams * c.hidden;
+    if (paged)
+      build_pools();
     if (predictor) {
       const std::string b = "blk." + std::to_string(c.layers) + ".nextn.";
       predictor->embed_norm = vec(b + "enorm.weight", {c.hidden});
@@ -342,6 +376,8 @@ struct MlxQwen4::Impl {
     l.shared_gate = mat(b + "ffn_gate_shexp.weight", shared, c.hidden);
     l.shared_up = mat(b + "ffn_up_shexp.weight", shared, c.hidden);
     l.shared_down = mat(b + "ffn_down_shexp.weight", c.hidden, shared);
+    if (paged && i < c.layers)
+      return; // see build_pools
     Experts &e = l.experts;
     if (main.type(b + "ffn_up_exps.weight") == kQ4K) {
       const auto stack = [&](const char *name, int out, int in) {
@@ -399,14 +435,115 @@ struct MlxQwen4::Impl {
                    "experts %.2f GiB; budget %.2f GiB, available %.1f GiB\n",
                    plan.dense_bytes / gib, plan.state_bytes / gib, plan.workspace_bytes / gib,
                    plan.expert_bytes_on_disk / gib, plan.budget / gib, available / gib);
-    if (plan.budget != 0 && need > plan.budget) {
+    plan.expert_cache_bytes = plan.expert_bytes_on_disk;
+    if (plan.budget == 0 || need <= plan.budget)
+      return;
+    paged = true;
+    const size_t fixed = need - plan.expert_bytes_on_disk;
+    plan.expert_cache_bytes = plan.budget > fixed ? plan.budget - fixed : 0;
+  }
+
+  // Splits the expert memory over the layouts in proportion to their size.
+  void build_pools() {
+    for (int i = 0; i < c.layers; ++i) {
+      const std::string b = "blk." + std::to_string(i) + ".";
+      Pool &p = pools[{main.type(b + kExpertNames[0]), main.type(b + kExpertNames[2])}];
+      p.layers.push_back(i);
+      layers[size_t(i)].pool = &p;
+      for (size_t k = 0; k < 3; ++k) {
+        const std::string name = b + kExpertNames[k];
+        const std::vector<int> want = k < 2 ? std::vector<int>{c.experts, c.expert_ff, c.hidden}
+                                            : std::vector<int>{c.experts, c.hidden, c.expert_ff};
+        require(main.shape(name) == want && is_iq_type(main.type(name)),
+                "unexpected expert matrix " + name);
+        p.bytes[k] = main.bytes(name) / size_t(c.experts);
+      }
+      require(p.bytes[0] == p.bytes[1] &&
+                  main.type(b + kExpertNames[0]) == main.type(b + kExpertNames[1]),
+              "gate and up experts differ in type");
+    }
+    const double share = double(plan.expert_cache_bytes) / double(plan.expert_bytes_on_disk);
+    size_t least = 0, used = 0;
+    for (auto &[types, p] : pools) {
+      const size_t each = p.bytes[0] + p.bytes[1] + p.bytes[2], n = p.layers.size();
+      // What one prompt batch can use in a layer, and one decoding pass in all.
+      const size_t floor = std::max(size_t(c.experts), n * size_t(c.topk) * (kDrafts + 1));
+      const size_t slots = std::max(floor, size_t(share * double(n * size_t(c.experts))));
+      least += floor * each;
+      used += slots * each;
+      const auto room = [&](size_t bytes, int rows) {
+        return mx::array(mx::allocator::malloc(slots * bytes),
+                         shape_of({int64_t(slots), rows, int64_t(bytes / size_t(rows))}),
+                         mx::uint8);
+      };
+      p.slots.gate = room(p.bytes[0], c.expert_ff);
+      p.slots.up = room(p.bytes[1], c.expert_ff);
+      p.slots.down = room(p.bytes[2], c.hidden);
+      p.slots.gate_type = p.slots.up_type = IqType(types.first);
+      p.slots.down_type = IqType(types.second);
+      p.cache = std::make_unique<SlotCache>(
+          int(slots), options.expert_evict_freq_bonus.value_or(kFreqBonus));
+      for (const int i : p.layers) {
+        layers[size_t(i)].experts = p.slots;
+        layers[size_t(i)].slot_of = mx::array(mx::allocator::malloc(size_t(c.experts) * 4),
+                                              {c.experts}, mx::uint32);
+      }
+    }
+    if (least > plan.expert_cache_bytes) {
       char text[160];
       std::snprintf(text, sizeof text,
-                    "the model needs %.2f GiB and the memory plan allows %.2f GiB", need / gib,
-                    plan.budget / gib);
+                    "the memory plan allows %.2f GiB; this model needs at least %.2f GiB",
+                    double(plan.budget) / 1073741824.0,
+                    double(plan.budget - plan.expert_cache_bytes + least) / 1073741824.0);
       throw std::runtime_error(text);
     }
+    // Fill the room now; what stays unused is evicted first.
+    std::vector<Read> reads;
+    for (int e = 0; e < c.experts; ++e)
+      for (int i = 0; i < c.layers; ++i)
+        if (const int slot = layers[size_t(i)].pool->cache->warm(i, e); slot >= 0)
+          reads.push_back({i, e, slot});
+    read_experts(reads);
+    read_seconds = 0;
+    if (options.verbose)
+      std::fprintf(stderr, "[MLX] room for %.0f%% of the experts, the rest is read on demand\n",
+                   100.0 * double(used) / double(plan.expert_bytes_on_disk));
   }
+
+  struct Read {
+    int layer = 0, expert = 0, slot = 0;
+  };
+  // No graph that reads the pools may be pending.
+  void read_experts(const std::vector<Read> &reads) {
+    const auto begin = std::chrono::steady_clock::now();
+    parallel_for(3 * reads.size(), 6, [&](size_t j) {
+      const Read &r = reads[j / 3];
+      Pool &p = *layers[size_t(r.layer)].pool;
+      const size_t k = j % 3, bytes = p.bytes[k];
+      mx::array &to = k == 0 ? p.slots.gate : k == 1 ? p.slots.up : p.slots.down;
+      main.read_part("blk." + std::to_string(r.layer) + "." + kExpertNames[k],
+                     size_t(r.expert) * bytes, bytes,
+                     to.data<uint8_t>() + size_t(r.slot) * bytes);
+    });
+    read_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
+  }
+  // An absent expert maps to slot 0: a wrong result that is found and redone.
+  void refresh_slots(int i) {
+    Layer &l = layers[size_t(i)];
+    for (int e = 0; e < c.experts; ++e)
+      l.slot_of.data<uint32_t>()[e] = uint32_t(std::max(0, l.pool->cache->find(i, e)));
+  }
+  std::vector<SlotCache::Use> uses_of(const mx::array &ids) const {
+    std::vector<int> counts(size_t(c.experts), 0);
+    for (size_t i = 0; i < ids.size(); ++i)
+      ++counts[ids.data<uint32_t>()[i]];
+    std::vector<SlotCache::Use> uses;
+    for (int e = 0; e < c.experts; ++e)
+      if (counts[size_t(e)] != 0)
+        uses.push_back({e, counts[size_t(e)]});
+    return uses;
+  }
+
   static constexpr uint32_t kQ4K = 12; // GGUF type
   static constexpr const char *kNgramTable = "per_layer_token_embd.weight";
 
@@ -612,7 +749,8 @@ struct MlxQwen4::Impl {
   }
 
   // The block's output, mixed into the streams `h`.
-  mx::array moe(int layer, const Layer &l, const mx::array &h, const Mixed &in) {
+  mx::array moe(int layer, const Layer &l, const mx::array &h, const Mixed &in,
+                Chunk *k = nullptr) {
     const mx::array &x = in.x;
     const int n = x.shape(0), pairs = n * c.topk;
     const Qwen4Ops::Route r =
@@ -632,7 +770,26 @@ struct MlxQwen4::Impl {
       return ops.add_experts(h, mx::reshape(pick(hidden, *l.experts.down4), {pairs, c.hidden}),
                              r, shared, in.low);
     }
-    const mx::array ids = mx::reshape(r.ids, {pairs});
+    mx::array ids = mx::reshape(r.ids, {pairs});
+    if (paged) {
+      const mx::array routes = mx::contiguous(ids);
+      if (guessing) {
+        k->ids.push_back(routes);
+      } else {
+        // Also completes the step before this one, which may belong to another
+        // chunk, so that no pending graph reads a slot about to be overwritten.
+        if (previous_step)
+          mx::eval(routes, *previous_step);
+        else
+          mx::eval(routes);
+        std::vector<Read> reads;
+        for (const auto &[expert, slot] : l.pool->cache->acquire(layer, uses_of(routes)))
+          reads.push_back({layer, expert, slot});
+        read_experts(reads);
+        refresh_slots(layer);
+      }
+      ids = mx::take(l.slot_of, routes);
+    }
     // Neighbours with the same expert share the decoding of its weights.
     const mx::array order =
         n == 1 ? mx::arange(0, pairs, mx::uint32) : mx::astype(mx::argsort(ids), mx::uint32);
@@ -669,43 +826,117 @@ struct MlxQwen4::Impl {
     return a;
   }
 
-  // One batch as a lazy graph: the residual streams after the last layer.
-  mx::array graph(const mx::array &embedded, const mx::array &table_rows, int at, int n) {
-    mx::array h = mx::contiguous(mx::broadcast_to(mx::expand_dims(embedded, 1),
-                                                  {n, c.streams, c.hidden}));
-    for (int i = 0; i < c.layers; ++i) {
-      Layer &l = layers[size_t(i)];
+  Chunk chunk(const mx::array &embedded, const mx::array &table_rows, int at) const {
+    const int n = embedded.shape(0);
+    return {at, n,
+            mx::contiguous(mx::broadcast_to(mx::expand_dims(embedded, 1),
+                                            {n, c.streams, c.hidden})),
+            table_rows, {}, {}};
+  }
+
+  // resume: attention of this layer is done, its experts have to run again.
+  void layer_step(int i, Chunk &k, bool resume = false) {
+    Layer &l = layers[size_t(i)];
+    if (resume) {
+      k.h = k.before_ffn[size_t(i)];
+    } else {
       if (i == c.ple_layer)
-        h = add_ngrams(h, table_rows);
-      const Mixed a = mix(h, l.attention_mixer);
-      const mx::array out = l.recurrent ? linear_attention(l, a.x) : attention(l, a.x, at);
+        k.h = add_ngrams(k.h, k.table_rows);
+      const Mixed a = mix(k.h, l.attention_mixer);
+      const mx::array out = l.recurrent ? linear_attention(l, a.x) : attention(l, a.x, k.at);
       keep("hc_mixed", i, a.x);
       keep(l.recurrent ? "linear_attn_out" : "attn_output", i, out);
-      h = ops.add(h, out, a.low);
-      h = moe(i, l, h, mix(h, l.ffn_mixer));
-      keep("l_last", i, h);
+      k.h = ops.add(k.h, out, a.low);
     }
-    return h;
+    if (guessing) {
+      k.before_ffn.erase(k.before_ffn.begin() + i, k.before_ffn.end());
+      k.before_ffn.push_back(k.h);
+    }
+    k.h = moe(i, l, k.h, mix(k.h, l.ffn_mixer), &k);
+    keep("l_last", i, k.h);
   }
+
+  // All layers for a few tokens. Returns the logits of every token; k.h holds
+  // the residual streams after the last layer. Lazy unless experts are paged.
+  mx::array pass(Chunk &k) {
+    if (!paged) {
+      for (int i = 0; i < c.layers; ++i)
+        layer_step(i, k);
+      return logits_of(k.h, final_mixer);
+    }
+    // Waiting for each layer's routes costs too many GPU round trips, so a group
+    // of layers runs as if every expert were resident. The routes seen then name
+    // nearly all missing experts of the group: read them together and repeat
+    // from the first layer that missed. Everything before it is exact, so the
+    // result is too.
+    struct Guess {
+      bool &flag;
+      explicit Guess(bool &f) : flag(f) { flag = true; }
+      ~Guess() { flag = false; }
+    } guess(guessing);
+    previous_step.reset();
+    for (int begin = 0; begin < c.layers; begin += kGuessedLayers)
+      run_group(begin, std::min(c.layers, begin + kGuessedLayers), k);
+    return logits_of(k.h, final_mixer);
+  }
+
+  void run_group(int begin, int end, Chunk &k) {
+    std::vector<std::pair<mx::array, mx::array>> old; // delta-net states before the pass
+    for (int i = begin; i < end; ++i)
+      old.emplace_back(layers[size_t(i)].history, layers[size_t(i)].state);
+    const mx::array old_ngrams = ngram.history;
+    int from = begin;
+    for (bool first = true;; first = false) {
+      for (int i = from; i < end; ++i)
+        refresh_slots(i);
+      for (int i = from; i < end; ++i)
+        layer_step(i, k, !first && i == from);
+      std::vector<mx::array> work{k.h, ngram.history};
+      for (int i = from; i < end; ++i) {
+        work.insert(work.end(), {k.ids[size_t(i)], k.before_ffn[size_t(i)]});
+        add_state(layers[size_t(i)], work);
+      }
+      mx::eval(work);
+
+      for (auto &kv : pools)
+        kv.second.cache->begin_batch(first);
+      std::vector<Read> reads;
+      for (int i = from; i < end; ++i)
+        for (const auto &[expert, slot] :
+             layers[size_t(i)].pool->cache->add(i, uses_of(k.ids[size_t(i)])))
+          reads.push_back({i, expert, slot});
+      if (reads.empty())
+        return;
+      read_experts(reads);
+      from = reads.front().layer;
+      for (int i = from + 1; i < end; ++i)
+        if (Layer &l = layers[size_t(i)]; l.recurrent)
+          std::tie(l.history, l.state) = old[size_t(i - begin)];
+      if (from < c.ple_layer && c.ple_layer < end)
+        ngram.history = old_ngrams;
+      k.ids.erase(k.ids.begin() + from, k.ids.end());
+    }
+  }
+
   mx::array logits_of(const mx::array &h, const Mixer &m) const {
     return full(product(mix(h, m).x, head));
   }
   mx::array last_row(const mx::array &a) const { return rows(a, a.shape(0) - 1, a.shape(0)); }
 
+  static void add_state(const Layer &l, std::vector<mx::array> &all) {
+    if (l.recurrent)
+      all.insert(all.end(), {l.history, l.state});
+    else
+      all.insert(all.end(), {l.keys, l.values, l.raw, l.pooled});
+  }
   // Everything later batches read. Evaluated with each batch, so that no graph
   // grows across batches.
   std::vector<mx::array> state() const {
     std::vector<mx::array> all{ngram.history};
-    const auto add = [&](const Layer &l) {
-      if (l.recurrent)
-        all.insert(all.end(), {l.history, l.state});
-      else
-        all.insert(all.end(), {l.keys, l.values, l.raw, l.pooled});
-    };
     for (const Layer &l : layers)
-      add(l);
+      add_state(l, all);
     if (predictor) {
-      add(predictor->layer);
+      add_state(predictor->layer, all);
       all.push_back(predictor->waiting);
     }
     return all;
@@ -765,44 +996,94 @@ struct MlxQwen4::Impl {
     for (const int id : batch)
       require(id >= 0 && id < c.vocab, "token id outside the vocabulary");
     tokens.insert(tokens.end(), batch.begin(), batch.end());
-    const auto fetch = [&](int at) {
-      const int count = std::min(options.prefill_chunk, n - at);
-      return std::make_pair(embed(start + at, count), ngrams(start + at, count));
-    };
-    std::future<std::pair<mx::array, mx::array>> next;
     undoable = false;
+    if (paged && n > kDrafts + 1)
+      run_by_layer(start, n, logits);
+    else
+      run_by_chunk(start, n, logits);
+  }
+
+  Chunk fetch(int at, int count) const {
+    return chunk(embed(at, count), ngrams(at, count), at);
+  }
+  void write_trace(int at, const mx::array &scores) {
+    std::unordered_map<std::string, mx::array> file;
+    for (const auto &[name, a] : trace)
+      file.emplace(name, mx::contiguous(a));
+    file.emplace("logits", scores);
+    mx::save_safetensors(options.trace_dir + "/" + std::to_string(at) + ".safetensors", file);
+    trace.clear();
+  }
+  void copy_last(const mx::array &scores, std::vector<float> &logits) const {
+    const mx::array row = mx::contiguous(last_row(scores));
+    mx::eval(row);
+    logits.assign(row.data<float>(), row.data<float>() + c.vocab);
+  }
+
+  void run_by_chunk(int start, int n, std::vector<float> &logits) {
+    const auto size = [&](int at) { return std::min(options.prefill_chunk, n - at); };
+    // The reader only fills host memory: MLX operations belong to this thread.
+    using Rows = std::pair<mx::array, mx::array>;
+    const auto rows_of = [this](int from, int count) {
+      return Rows(embed(from, count), ngrams(from, count));
+    };
+    std::future<Rows> next;
     for (int at = 0; at < n; at += options.prefill_chunk) {
-      const int count = std::min(options.prefill_chunk, n - at);
+      const int count = size(at);
       tracing = !options.trace_dir.empty() && count <= kMaxTraced;
-      const auto in = next.valid() ? next.get() : fetch(at);
+      const Rows in = next.valid() ? next.get() : rows_of(start + at, count);
+      Chunk k = chunk(in.first, in.second, start + at);
       // The disk works on the next batch while the GPU computes this one.
       if (at + count < n)
-        next = std::async(std::launch::async, fetch, at + count);
-      const mx::array h = graph(in.first, in.second, start + at, count);
-      const mx::array out = logits_of(tracing ? h : last_row(h), final_mixer);
+        next = std::async(std::launch::async, rows_of, start + at + count, size(at + count));
+      mx::array scores = empty_array();
+      if (tracing || paged) {
+        scores = pass(k);
+      } else {
+        for (int i = 0; i < c.layers; ++i)
+          layer_step(i, k);
+        scores = logits_of(last_row(k.h), final_mixer);
+      }
       if (predictor)
-        feed_predictor(h);
+        feed_predictor(k.h);
       std::vector<mx::array> work = state();
       if (at + count == n || tracing)
-        work.push_back(out);
+        work.push_back(scores);
       for (const auto &kv : trace)
         work.push_back(kv.second);
       mx::eval(work);
-      if (tracing) {
-        std::unordered_map<std::string, mx::array> file;
-        for (const auto &[name, a] : trace)
-          file.emplace(name, mx::contiguous(a));
-        file.emplace("logits", out);
-        mx::save_safetensors(options.trace_dir + "/" + std::to_string(start + at) +
-                                 ".safetensors",
-                             file);
-        trace.clear();
-      }
-      if (at + count == n) {
-        const mx::array row = mx::contiguous(rows(out, out.shape(0) - 1, out.shape(0)));
-        mx::eval(row);
-        logits.assign(row.data<float>(), row.data<float>() + c.vocab);
-      }
+      if (tracing)
+        write_trace(start + at, scores);
+      if (at + count == n)
+        copy_last(scores, logits);
+    }
+  }
+
+  // With paged experts, many chunks go through one layer before the next layer
+  // starts, so that a layer's experts are read once for all of them.
+  void run_by_layer(int start, int n, std::vector<float> &logits) {
+    tracing = false;
+    for (int at = 0; at < n; at += kPagedTokens) {
+      const int end = std::min(n, at + kPagedTokens);
+      std::vector<Chunk> chunks;
+      for (int from = at; from < end; from += options.prefill_chunk)
+        chunks.push_back(fetch(start + from, std::min(options.prefill_chunk, end - from)));
+      previous_step.reset();
+      for (int i = 0; i < c.layers; ++i)
+        for (Chunk &k : chunks) {
+          layer_step(i, k);
+          previous_step = k.h;
+        }
+      previous_step.reset();
+      const mx::array scores = logits_of(last_row(chunks.back().h), final_mixer);
+      if (predictor)
+        for (const Chunk &k : chunks)
+          feed_predictor(k.h);
+      std::vector<mx::array> work = state();
+      work.push_back(scores);
+      mx::eval(work);
+      if (end == n)
+        copy_last(scores, logits);
     }
   }
 
@@ -815,16 +1096,18 @@ struct MlxQwen4::Impl {
     using Clock = std::chrono::steady_clock;
     std::vector<int> sizes = predictor->window->sizes();
     sizes.insert(sizes.begin(), 1);
-    for (int round = 0; round < 3; ++round)
+    // Paged passes depend on disk reads: only compile, and learn while running.
+    for (int round = 0; round < (paged ? 1 : 3); ++round)
       for (const int count : sizes) {
         tokens.clear();
         for (int i = 0; i < kAt + count; ++i)
           tokens.push_back((1000 + 7919 * (i + count * round)) % c.vocab);
         const auto begin = Clock::now();
         undoable = count > 1;
-        const mx::array h = graph(embed(kAt, count), ngrams(kAt, count), kAt, count);
+        Chunk k = fetch(kAt, count);
+        const mx::array scores = pass(k);
         std::vector<mx::array> work = state();
-        work.push_back(mx::argmax(logits_of(h, final_mixer), -1));
+        work.push_back(mx::argmax(scores, -1));
         mx::eval(work);
         if (round > 0)
           predictor->window->observe(
@@ -834,10 +1117,10 @@ struct MlxQwen4::Impl {
         if (count > 1)
           keep_rows(1);
         work = state();
-        work.push_back(logits_of(predict(embed(kAt, count), h, kAt), predictor->mixer));
+        work.push_back(logits_of(predict(embed(kAt, count), k.h, kAt), predictor->mixer));
         mx::eval(work);
       }
-    if (options.verbose) {
+    if (options.verbose && !paged) {
       std::fprintf(stderr, "[MLX] draft: target pass");
       for (const int count : sizes)
         std::fprintf(stderr, " %d:%.0f", count, predictor->window->cost(count));
@@ -900,8 +1183,9 @@ struct MlxQwen4::Impl {
       table_rows.push_back(row.get());
     table_rows.erase(table_rows.begin() + count, table_rows.end());
     undoable = count > 1;
-    const mx::array h = graph(embed(start, count), mx::concatenate(table_rows, 0), start, count);
-    const mx::array scores = logits_of(h, final_mixer);
+    Chunk k = chunk(embed(start, count), mx::concatenate(table_rows, 0), start);
+    const mx::array scores = pass(k);
+    const mx::array &h = k.h;
     const mx::array best = mx::argmax(scores, -1);
     std::vector<mx::array> work = state();
     work.insert(work.end(), {h, greedy ? best : scores});
@@ -1039,6 +1323,20 @@ bool MlxQwen4::step(int token, const MlxSamplingOptions &sampling, std::vector<i
     error = e.what();
     return false;
   }
+}
+
+MlxModel::Stats MlxQwen4::stats() const {
+  Stats s;
+  for (const auto &kv : impl_->pools) {
+    const Pool &p = kv.second;
+    s.expert_hits += p.cache->hits;
+    s.expert_misses += p.cache->misses;
+    s.expert_evictions += p.cache->evictions;
+    s.resident_experts += p.cache->resident();
+    s.resident_expert_bytes += p.cache->resident() * (p.bytes[0] + p.bytes[1] + p.bytes[2]);
+  }
+  s.expert_load_seconds = impl_->read_seconds;
+  return s;
 }
 
 MlxModel::DraftStats MlxQwen4::draft_stats() const { return impl_->spec_stats; }
