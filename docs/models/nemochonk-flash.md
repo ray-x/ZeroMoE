@@ -74,6 +74,7 @@ layers with this model, so only runtime mechanisms transfer.
 | Taps, 263-token prompt + 10 forced tokens: layer inputs, router probabilities and weights, MoE output, all streams | 2,332 / 2,332 tensors bitwise equal |
 | Token rows with a different expert set | 0 / 9,828 |
 | Logits, 263-token prompt + 118 forced tokens | 119 / 119 frames bitwise equal |
+| Convolution and delta state after prefill and after each forced token | 880 / 880 tensors bitwise equal |
 | `check_full_graph_moe_run.py --full-fit --require-full-graph-prefill` | pass |
 
 The logits are sensitive to where experts run. Moving the experts of layers 3-5 from the CPU to the GPU in llama.cpp itself
@@ -94,6 +95,11 @@ through the later layers. The CPU-indexer run shows that the rest of the graph i
 Reproduce: `tools/inkling2_reference_trace.cpp` (llama.cpp side), `ZEROMOE_FULL_GRAPH_PROBE_DIR` (ZeroMoE side),
 `tools/compare_minicpm5_trace.py --layers 52 --graph-only attn_out ffn_out pre_moe`.
 
+## MTP
+
+This export has no MTP weights (block count 52, no `nextn` tensors), although the original checkpoint has one MTP layer.
+Published separately: `mtp-NemoChonk-Flash-422B-A24B-Preview-MXFP4.gguf` (9.44 GB, ggml-org). The adapter does not support it yet.
+
 ## Host B notes
 
 `/llm` is a mergerfs (FUSE) mount. Mapping the model through it caches every page twice, which does not fit in RAM and causes
@@ -103,7 +109,6 @@ for example through a directory of symlinks.
 ## Open gates
 
 - Owner decision: accept the GPU indexer and early lane although they are not bitwise equal to llama.cpp.
-- Direct comparison of the recurrent state.
 - Parity in the shipping placement (hot experts in VRAM, early lane on).
 - Matched performance against llama.cpp (at least 90%).
 - GGUF hash and run artifacts.
