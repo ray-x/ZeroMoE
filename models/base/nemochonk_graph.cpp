@@ -426,7 +426,12 @@ struct Builder {
       : g(graph), ctx(graph.ctx), c(config), s(model->spec), S(graph.S), D(config.hidden) {}
 
   void expand(ggml_tensor *t) { ggml_build_forward_expand(g.graph, t); }
-  void tap(int l, const char *stage, ggml_tensor *t) { capture_full_graph_boundary(g, l, stage, t); }
+  void tap(int l, const char *stage, ggml_tensor *t) {
+    const size_t taps = g.boundary_taps.size();
+    capture_full_graph_boundary(g, l, stage, t);
+    // the allocator keeps a view's data only if the tensor that owns it is an output
+    if (g.boundary_taps.size() > taps && t->view_src) t->view_src->flags |= GGML_TENSOR_FLAG_OUTPUT;
+  }
 
   // Assigns every compute node created since the last call to the core GPU.
   void pin_new() {
