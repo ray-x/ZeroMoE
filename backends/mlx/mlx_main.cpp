@@ -1,7 +1,9 @@
 // zeromoe_mlx: macOS MLX backend entry point.
 //
 // Supported families: Inkling 2 Mini / Inkling 2 Loop (model_type
-// "inkling2_loop") and MiniCPM5 MoE ("minicpm5_moe", every tensor resident).
+// "inkling2_loop"), MiniCPM5 MoE ("minicpm5_moe") and Qwen4 (a GGUF file,
+// "qwen4exp"). The last two keep every expert resident when the memory plan
+// allows it and read the others on demand.
 // For Inkling 2 the backend keeps dense weights resident in
 // unified memory and pages routed experts from the safetensors shards with an
 // LFRU (recency + frequency) cache, so the device's single memory pool is
@@ -11,6 +13,7 @@
 #include "mlx_minicpm5.hpp"
 #include "mlx_model.hpp"
 #include "mlx_ops.hpp"
+#include "mlx_qwen4.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -30,7 +33,7 @@ struct Args {
   std::string prompt = "Hello, my name is";
   int context = 2048;
   int predict = 64;
-  int prefill_chunk = 256;
+  int prefill_chunk = 0; // 0: the family's default
   int threads = 0;
   float temperature = 0.0f;
   float top_p = 1.0f;
@@ -82,7 +85,7 @@ void usage(const char *argv0) {
       << "  --reasoning-effort F   Chat thinking effort in [0,0.99] (default 0.9)\n"
       << "  --ctx-size N           KV/context capacity (default 2048)\n"
       << "  --predict N            Maximum generated tokens (default 64)\n"
-      << "  --prefill-chunk N      Tokens per prefill forward (default 256)\n"
+      << "  --prefill-chunk N      Tokens per prefill forward (default 256, Qwen4 128)\n"
       << "  --temp F               Sampling temperature (0 = greedy)\n"
       << "  --top-p F              Nucleus sampling threshold\n"
       << "  --seed N               Sampling seed\n"
@@ -231,11 +234,10 @@ bool parse(int argc, char **argv, Args &out) {
     std::cerr << "invalid --memory-gib\n";
     return false;
   }
-  if (out.context <= 0 || out.predict < 0 || out.prefill_chunk <= 0) {
+  if (out.context <= 0 || out.predict < 0 || out.prefill_chunk < 0) {
     std::cerr << "invalid context/predict/prefill-chunk\n";
     return false;
   }
-  out.prefill_chunk = std::min(out.prefill_chunk, out.context);
   if (out.pin_strategy != "per_layer_topk" &&
       out.pin_strategy != "global_topn") {
     std::cerr << "invalid --pin-strategy (per_layer_topk|global_topn)\n";
@@ -309,7 +311,6 @@ int main(int argc, char **argv) {
   options.memory_fraction = args.memory_fraction;
   options.verbose = true;
   options.trace_dir = args.trace_dir;
-  options.prefill_chunk = args.prefill_chunk;
   options.draft_path = args.draft;
   options.lookahead =
       args.lookahead && args.temperature <= 0.0f && args.force_ids.empty();
@@ -322,6 +323,11 @@ int main(int argc, char **argv) {
     return 1;
   }
   zeromoe::mlx::MlxModel &model = *model_ptr;
+  // Larger batches are no faster on Qwen4 and take more memory.
+  if (args.prefill_chunk == 0)
+    args.prefill_chunk = dynamic_cast<zeromoe::mlx::MlxQwen4 *>(model_ptr.get()) ? 128 : 256;
+  args.prefill_chunk = std::min(args.prefill_chunk, args.context);
+  options.prefill_chunk = args.prefill_chunk;
   if (!args.draft.empty() &&
       dynamic_cast<zeromoe::mlx::MlxInkling2 *>(model_ptr.get())) {
     std::cerr << "[MLX] --draft does not work with Inkling 2\n";

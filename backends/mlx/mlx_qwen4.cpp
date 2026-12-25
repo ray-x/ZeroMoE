@@ -24,8 +24,10 @@ namespace zeromoe::mlx {
 namespace {
 
 // Longer batches are not traced: 256 tokens would take 0.6 GB.
-constexpr int kMaxTraced = 128;
-constexpr size_t kWorkspaceBytes = 400ull << 20;
+constexpr int kMaxTraced = 100;
+// Measured on an M3 with prompt batches of 128 tokens; larger ones take 2 MiB more
+// per token. Guessing ahead keeps a second set of delta-net states.
+constexpr size_t kWorkspaceBytes = 640ull << 20, kGuessBytes = 200ull << 20;
 constexpr const char *kFirst = "-00001-of-", *kSecond = "-00002-of-";
 
 void require(bool ok, const std::string &what) {
@@ -425,7 +427,8 @@ struct MlxQwen4::Impl {
                   ? size_t(c.index_dim) * 4 * size_t(c.pool + 1) / size_t(c.pool)
                   : 0)) +
         recurrent_layers * size_t(c.value_heads) * size_t(c.state) * size_t(c.state) * 4;
-    plan.workspace_bytes = kWorkspaceBytes;
+    plan.workspace_bytes = kWorkspaceBytes + (predictor ? kGuessBytes : 0) +
+                           (size_t(std::max(0, options.prefill_chunk - 128)) << 21);
     const size_t need = plan.dense_bytes + plan.expert_bytes_on_disk + plan.state_bytes +
                         plan.workspace_bytes;
     const double gib = 1073741824.0;
