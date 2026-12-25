@@ -141,6 +141,7 @@ static bool preload_batch_load(
   }
   perf().bytes_disk_read.fetch_add(total_bytes, std::memory_order_relaxed);
   for (auto &g : geoms) {
+    zeromoe::live::disk_read(g.layer, g.expert_id, g.gb + g.ub + g.db);
     if (engine.graph_ram_layer_projection_compact(g.layer)) {
       if (!engine.populate_graph_ram_projection_views(g.layer, g.expert_id,
                                                       *g.slot))
@@ -218,10 +219,39 @@ std::vector<StreamingEngine::UsageEntry> EngineRunner::sanitize_usage_entries(
 
 std::expected<void, std::string> EngineRunner::preload_experts() {
   std::unordered_map<int, int> compact_layer_capacity;
+  std::unordered_map<int, std::map<int, int>> compact_region_slots;  // layer -> CUDA device -> region slots
+  std::unordered_map<int, int> compact_pool_capacity;
+  std::unordered_map<int, int> compact_pool_total;
+  std::unordered_map<int, int> compact_pool_remaining;
   if (gpu.topology.expert_compact_layout) {
-    for (const auto &slot : gpu.topology.expert_vram_cache)
-      if (slot.pool_layer >= 0)
+    for (const auto &slot : gpu.topology.expert_vram_cache) {
+      if (slot.swap_spare) continue;
+      if (slot.pool_layer >= 0) {
         ++compact_layer_capacity[slot.pool_layer];
+        ++compact_region_slots[slot.pool_layer][slot.gpu_id];
+      }
+      if (gpu.topology.expert_size_class_layout) {
+        ++compact_pool_total[slot.pool_id];
+        if (!slot.dynamic_reserved)
+          ++compact_pool_capacity[slot.pool_id];
+      }
+    }
+    compact_pool_remaining = compact_pool_capacity;
+  }
+  auto compact_pool_for_layer = [&](int layer) {
+    return gpu.topology.expert_pool_for_layer(layer);
+  };
+  // deepseek_pin_device == deepseek_miss_upload_device: the hottest pins go to that GPU, but each layer's evictable
+  // slots stay there too (decode misses upload into them); the other GPU takes the cooler pins and fills up.
+  const bool pin_hot_keep_misses = gpu.topology.expert_compact_layout && config.deepseek_pin_device >= 0 &&
+                                   config.deepseek_pin_device == config.deepseek_miss_upload_device;
+  if (gpu.topology.expert_size_class_layout) {
+    gpu.topology.prefill_reserve_per_pool.assign(
+        gpu.topology.expert_pool_strides.size(), 0);
+    for (const auto &slot : gpu.topology.expert_vram_cache)
+      if (slot.dynamic_reserved && slot.pool_id >= 0 &&
+          (size_t)slot.pool_id < gpu.topology.prefill_reserve_per_pool.size())
+        ++gpu.topology.prefill_reserve_per_pool[(size_t)slot.pool_id];
   }
   if (dsv41_layer_local_staging) {
     const int active_layers = std::count_if(
@@ -230,18 +260,48 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
     const int requested = config.full_moe_vram_dynamic_slots;
     const int reserve = std::max(engine.model_file.architecture_config.topk,
         requested / active_layers + (requested % active_layers != 0));
-    for (size_t layer = 0; layer < expert_layer_slab_bytes.size(); ++layer) {
-      if (expert_layer_slab_bytes[layer] == 0) continue;
-      int &capacity = compact_layer_capacity[(int)layer];
-      if (capacity < reserve)
-        return std::unexpected("DeepSeek layer " + std::to_string(layer) +
-            " cannot reserve " + std::to_string(reserve) +
-            " GPU staging slots in its compact cache region");
-      capacity -= reserve;
-    }
+    if (!gpu.topology.expert_size_class_layout)
+      for (size_t layer = 0; layer < expert_layer_slab_bytes.size(); ++layer) {
+        if (expert_layer_slab_bytes[layer] == 0) continue;
+        int &capacity = compact_layer_capacity[(int)layer];
+        if (capacity < reserve)
+          return std::unexpected("DeepSeek layer " + std::to_string(layer) +
+              " cannot reserve " + std::to_string(reserve) +
+              " GPU staging slots in its compact cache region");
+        capacity -= reserve;
+      }
     LOG_INFO("[DSV41-CACHE-GRAPH] reserving at least %d evictable slots "
              "per routed layer\n", reserve);
+    const int decode_requested = config.full_moe_vram_decode_dynamic_slots;
+    if (decode_requested > requested) {
+      const int decode_reserve = decode_requested / active_layers + (decode_requested % active_layers != 0);
+      gpu.topology.prefill_reserve_per_layer = reserve;
+      gpu.topology.decode_release_per_layer = std::max(0, decode_reserve - reserve);
+      gpu.topology.decode_release_gpu = config.deepseek_miss_upload_device;
+      gpu.topology.startup_pin_order.assign(expert_layer_slab_bytes.size(), {});
+      LOG_INFO("[DSV41-CACHE-GRAPH] decode releases %d startup pins per layer, the coldest on GPU %d first (%d -> %d "
+               "evictable slots per layer while decoding; prefill re-pins those still resident)\n",
+               gpu.topology.decode_release_per_layer, config.deepseek_miss_upload_device, reserve, decode_reserve);
+    }
   }
+  // DDR must hold a copy of every expert whenever a VRAM pin can be dropped
+  // after startup: either re-pinning (which targets the coldest pin and may
+  // drop one on either GPU) or decode-phase pin release (whose released
+  // experts must stay uploadable from the pinned RAM tier). Without either,
+  // the per-layer DDR complement is enough.
+  const bool ddr_keeps_all_experts =
+      config.expert_repin ||
+      (gpu.topology.decode_release_per_layer > 0 && !config.expert_pin_release_prewarm);
+  // Tier-2 experts go into evictable dynamic slots instead of being pinned.
+  const bool boot_dynamic =
+      config.expert_pin_release_prewarm || config.full_moe_ddr_backup_slots > 0;
+  // Bounded COPY/MOVE (full_moe_ddr_backup_slots > 0): per-pool count of
+  // dynamic-reserve experts boot-loaded VRAM-only (the rest also get a DDR
+  // copy), plus the per-layer assignment the full-residency plan simulates.
+  const bool bounded_backup = config.full_moe_ddr_backup_slots > 0;
+  std::unordered_map<int, int> bounded_vram_only_pool;
+  std::unordered_map<int, int> bounded_assigned, bounded_vramonly_layer,
+      bounded_pins_layer, bounded_tail_layer;
   int strict_pin_failures = 0;
   int tier1_pin_fail = 0, tier2_pin_fail = 0;
   std::vector<StreamingEngine::UsageEntry> strategy_test_manifest;
@@ -276,6 +336,13 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
     const bool usage_file_had_entries = !entries.empty();
     entries =
         sanitize_usage_entries(config.pin_file, "pin_file", std::move(entries));
+    if (config.expert_pin_release_prewarm && !entries.empty()) {
+      for (const auto &entry : entries)
+        gpu.topology.seed_lrfu_usage(entry.layer, entry.expert, entry.count);
+      LOG_STREAM_INFO() << "[PIN] LRFU pre-warm seeded " << entries.size()
+                        << " usage entries from " << config.pin_file
+                        << " (survey seed scaled /16, capped at 8 hits)\n";
+    }
     maxc = 0;
     for (const auto &entry : entries)
       maxc = std::max(maxc, entry.count);
@@ -1108,6 +1175,17 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
                   " across its compact VRAM and DDR capacities");
             f = std::min(f, vram_layer_cap);
           }
+          if (gpu.topology.expert_size_class_layout) {
+            const int pool = compact_pool_for_layer(layer);
+            const int remaining = compact_pool_remaining[pool];
+            if (selective_strategy_manifest && f > remaining)
+              return std::unexpected(
+                  "selective DeepSeek manifest cannot fit layer " +
+                  std::to_string(layer) + " in expert size pool " +
+                  std::to_string(pool) + " and its DDR capacity");
+            f = std::min(f, remaining);
+            compact_pool_remaining[pool] -= f;
+          }
           layer_pin_count[layer] = f;
           floor_total += f;
         }
@@ -1167,6 +1245,11 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
           int &assigned = layer_pin_count[candidate.layer];
           if (assigned >= layer_cap)
             continue;
+          if (gpu.topology.expert_size_class_layout) {
+            const int pool = compact_pool_for_layer(candidate.layer);
+            if (compact_pool_remaining[pool] <= 0) continue;
+            --compact_pool_remaining[pool];
+          }
           ++assigned;
           ++take;
         }
@@ -1282,7 +1365,7 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
           }
           ExpertLocation *loc = gpu.topology.upload_expert(
               flat[i].layer, flat[i].expert, s.slab_buffer, s.slab_capacity,
-              hot_gpu);
+              hot_gpu, true);
           if (loc) {
             gpu.topology.mark_startup_preloaded(flat[i].layer, flat[i].expert);
             ++pin_core_gpu_redirected;
@@ -1302,6 +1385,7 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
   std::vector<zeromoe::memory::VramDynamicSlotReserve>
       dynamic_vram_reserve_by_gpu;
   if (gpu.topology.expert_compact_layout &&
+      !gpu.topology.expert_size_class_layout &&
       gpu.topology.expert_compact_shared_dynamic_slots > 0) {
     size_t shared_dynamic_slots = 0;
     for (int vi : gpu.topology.vault_gpus) {
@@ -1339,6 +1423,28 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
         (size_t)config.full_moe_vram_dynamic_slots)
       return std::unexpected(
           "compact shared dynamic pool slot count does not match the configured VRAM reserve");
+  }
+  if (gpu.topology.expert_size_class_layout) {
+    size_t dynamic_slots = 0;
+    for (const auto &loc : gpu.topology.expert_vram_cache) {
+      if (loc.pool_id < 0 || (size_t)loc.pool_id >= gpu.topology.expert_pool_strides.size())
+        return std::unexpected("DeepSeek expert slot has an invalid size-class ID");
+      if (loc.gpu_id < 0 || (size_t)loc.gpu_id >= gpu.topology.devices.size())
+        return std::unexpected("DeepSeek expert slot has an invalid GPU ID");
+      const auto &device = gpu.topology.devices[(size_t)loc.gpu_id];
+      const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(device.expert_cache_pool);
+      const std::uintptr_t address = reinterpret_cast<std::uintptr_t>(loc.device_ptr);
+      if (!device.expert_cache_pool || !loc.device_ptr || base % 16 != 0 ||
+          loc.offset % 16 != 0 || loc.size % 16 != 0 || address % 16 != 0 ||
+          address < base || address - base != loc.offset ||
+          loc.size != gpu.topology.expert_pool_strides[(size_t)loc.pool_id] ||
+          loc.offset > device.expert_cache_size ||
+          loc.size > device.expert_cache_size - loc.offset)
+        return std::unexpected("DeepSeek size-class cache contains an out-of-bounds or misaligned slot");
+      dynamic_slots += loc.dynamic_reserved ? 1 : 0;
+    }
+    if (dynamic_slots != (size_t)config.full_moe_vram_dynamic_slots)
+      return std::unexpected("DeepSeek size-class dynamic reserve does not match the configured slot count");
   }
   const bool per_gpu_dynamic_reserve =
       (config.require_full_moe_residency ||
@@ -1561,7 +1667,8 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
         std::sort(layers.begin(), layers.end());
         auto rank_remaining = [&](const std::unordered_map<int, int>& start,
                                   const std::unordered_map<int, int>& limit, long budget,
-                                  std::unordered_map<int, int>& out) {
+                                  std::unordered_map<int, int>& out,
+                                  std::unordered_map<int, int> *pool_budget = nullptr) {
           std::vector<TierCand> cands;
           for (int layer : layers) {
             const auto &v = by_layer[layer];
@@ -1579,6 +1686,11 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
           long taken = 0;
           for (const auto &c : cands) {
             if (taken >= budget) break;
+            if (pool_budget) {
+              const int pool = compact_pool_for_layer(c.layer);
+              if ((*pool_budget)[pool] <= 0) continue;
+              --(*pool_budget)[pool];
+            }
             ++out[c.layer];
             ++taken;
           }
@@ -1605,20 +1717,83 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
         }
         const long dynamic_vram_slots =
             config.require_full_moe_residency ? std::max(0, config.full_moe_vram_dynamic_slots) : 0;
+        std::unordered_map<int, int> lrfu_pool_budget;
+        if (bounded_backup && !gpu.topology.expert_size_class_layout)
+          return std::unexpected("full_moe_ddr_backup_slots requires the size-class expert cache layout");
+        if (config.expert_pin_release_prewarm && gpu.topology.expert_size_class_layout) {
+          for (const auto &[pool, total] : compact_pool_total) {
+            const int cap = compact_pool_capacity.count(pool) ? compact_pool_capacity[pool] : 0;
+            const int rem = compact_pool_remaining.count(pool) ? compact_pool_remaining[pool] : 0;
+            const int pins_in_pool = std::max(0, cap - rem);
+            lrfu_pool_budget[pool] = std::max(0, total - pins_in_pool);
+          }
+        }
         if (config.require_full_moe_residency) {
           const long cache_capacity = (long)std::min<size_t>(
               ram_mgr.vram_cache->expert_vram_cache_cap, (size_t)std::numeric_limits<long>::max());
-          const long after_pins = std::max(0L, cache_capacity - planned_pin_slots);
-          lru_budget = std::min(lru_budget, std::max(0L, after_pins - dynamic_vram_slots));
+          const long spare_slots = (long)std::min<size_t>(
+              ram_mgr.vram_cache->swap_spare_count(), (size_t)std::numeric_limits<long>::max());
+          const long after_pins =
+              std::max(0L, cache_capacity - planned_pin_slots - spare_slots);
+          if (bounded_backup)
+            lru_budget = 0;  // boot-load pass below fills the dynamic reserve
+          else if (config.expert_pin_release_prewarm)
+            lru_budget = std::min(lru_budget, after_pins);
+          else
+            lru_budget = std::min(lru_budget, std::max(0L, after_pins - dynamic_vram_slots));
         }
-        const long lru_taken = rank_remaining(pin_start, vram_room, lru_budget, global_lru_count);
+        const long lru_taken = rank_remaining(
+            pin_start, vram_room, lru_budget, global_lru_count,
+            gpu.topology.expert_size_class_layout
+                ? (config.expert_pin_release_prewarm ? &lrfu_pool_budget
+                                                     : &compact_pool_remaining)
+                : nullptr);
         if (config.require_full_moe_residency) {
           if (!global_tiers)
             return std::unexpected("full-MoE residency requires the global three-tier planner");
           const int model_experts = engine.model_file.architecture_config.n_experts;
+          if (bounded_backup) {
+            // Simulate the boot-load pass exactly: dynamic-reserve slots per
+            // size class (from the placed topology), layers ascending, ranks
+            // right after each layer's pins. The first
+            // bounded_vram_only_pool[pool] assigned experts of a pool stay
+            // VRAM-only; the rest also get a DDR copy.
+            std::unordered_map<int, int> fit_left;
+            for (const auto &slot : gpu.topology.expert_vram_cache)
+              if (slot.dynamic_reserved && !slot.swap_spare)
+                ++fit_left[slot.pool_id];
+            long dyn_fit = 0;
+            for (const auto &[pool, fit] : fit_left) dyn_fit += fit;
+            if (config.full_moe_ddr_backup_slots >= dyn_fit)
+              return std::unexpected(
+                  "full_moe_ddr_backup_slots must be below the fitted dynamic "
+                  "VRAM reserve");
+            for (const auto &[pool, fit] : fit_left)
+              bounded_vram_only_pool[pool] = zeromoe::memory::boot_vram_only_slots(
+                  fit, (int)dyn_fit, config.full_moe_ddr_backup_slots);
+            std::unordered_map<int, int> pool_seen;
+            for (int layer : layers) {
+              if (is_cpu_affinity_layer(layer)) continue;
+              const int pool = gpu.topology.expert_pool_for_layer(layer);
+              const int pins = pin_start.count(layer) ? pin_start[layer] : 0;
+              const int n_ex = (int)by_layer[layer].size();
+              const int avail = std::max(0, n_ex - pins);
+              const int assigned = std::min(avail, fit_left[pool]);
+              fit_left[pool] -= assigned;
+              const int seen_before = pool_seen[pool];
+              const int vonly =
+                  std::clamp(bounded_vram_only_pool[pool] - seen_before, 0, assigned);
+              bounded_assigned[layer] = assigned;
+              bounded_vramonly_layer[layer] = vonly;
+              bounded_pins_layer[layer] = pins;
+              bounded_tail_layer[layer] = avail - assigned;
+              pool_seen[pool] += assigned;
+            }
+          }
           std::vector<int> ram_caps(engine.layers_experts.size(), 0);
           size_t required_ram_slots = 0;
           size_t required_ram_bytes = 0;
+          std::vector<size_t> swap_token_sizes;
           int planned_vram_slots = 0;
           for (const auto& [layer, pins] : layer_pin_count) planned_vram_slots += pins;
           for (int layer : layers) {
@@ -1630,8 +1805,11 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
             const bool aff = is_cpu_affinity_layer(layer);
             const int vram_count =
                 aff ? 0 : std::min(n, pin_start[layer] + global_lru_count[layer]);
-            // expert_repin: re-pinning drops pins, so DDR keeps every expert.
-            const int ddr_count = config.expert_repin ? n : n - vram_count;
+            // Re-pinning or decode pin release drops pins, so DDR keeps every expert.
+            const int ddr_count =
+                bounded_backup && !aff
+                    ? n - pin_start[layer] - bounded_vramonly_layer[layer]
+                    : (ddr_keeps_all_experts ? n : n - vram_count);
             const size_t slab_bytes = engine.compute_expert_slab_bytes(layer);
             if (slab_bytes == 0 ||
                 (size_t)ddr_count >
@@ -1641,7 +1819,26 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
             ram_caps[(size_t)layer] = ddr_count;
             required_ram_slots += (size_t)ddr_count;
             required_ram_bytes += (size_t)ddr_count * slab_bytes;
+            if (slab_bytes > 0 &&
+                std::find(swap_token_sizes.begin(), swap_token_sizes.end(),
+                          slab_bytes) == swap_token_sizes.end())
+              swap_token_sizes.push_back(slab_bytes);
           }
+          // One swap token buffer per expert slab size class, used to break
+          // the in-place VRAM<->DDR rotation cycle without host waits.
+          size_t swap_token_bytes = 0;
+          for (size_t sz : swap_token_sizes) {
+            const size_t per_token = sz * (size_t)kFullResidencySwapTokensPerClass;
+            if (sz > std::numeric_limits<size_t>::max() /
+                          (size_t)kFullResidencySwapTokensPerClass ||
+                per_token > std::numeric_limits<size_t>::max() - swap_token_bytes)
+              return std::unexpected("full-residency swap token byte estimate overflowed");
+            swap_token_bytes += per_token;
+          }
+          if (swap_token_bytes >
+              std::numeric_limits<size_t>::max() - required_ram_bytes)
+            return std::unexpected("full-residency DDR+swap byte estimate overflowed");
+          required_ram_bytes += swap_token_bytes;
           if (ram_mgr.configured_total_experts > 0 &&
               required_ram_slots > (size_t)ram_mgr.configured_total_experts)
             return std::unexpected("full-residency DDR complement needs " +
@@ -1675,8 +1872,10 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
                                    " GB; increase compact VRAM placement or host budget");
           ram_mgr.full_residency_cap_by_layer = std::move(ram_caps);
           LOG_STREAM_INFO() << "[FULL-RESIDENCY-PLAN] DDR=" << required_ram_slots << " slots/"
-                            << (double)required_ram_bytes / 1.0e9
-                            << " GB, VRAM=" << planned_vram_slots + (int)lru_taken
+                            << (double)(required_ram_bytes - swap_token_bytes) / 1.0e9
+                            << " GB (+ " << swap_token_sizes.size() << " swap token(s)/"
+                            << (double)swap_token_bytes / 1.0e9
+                            << " GB), VRAM=" << planned_vram_slots + (int)lru_taken
                             << " resident slots, dynamic VRAM reserve=" << dynamic_vram_slots
                             << " empty/evictable slots, host request headroom="
                             << config.full_moe_host_headroom_gb
@@ -1689,8 +1888,10 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
         for (int layer : layers) {
           const int n = (int)by_layer[layer].size();
           const bool aff = is_cpu_affinity_layer(layer);
-          const int s0 = (aff || config.expert_repin) ? 0  // expert_repin: DDR holds every expert
-                                                                   : std::min(n, pin_start[layer] + global_lru_count[layer]);
+          const int s0 = (aff || ddr_keeps_all_experts) ? 0  // DDR holds every expert
+                                                                   : bounded_backup
+              ? std::min(n, pin_start[layer] + bounded_assigned[layer])
+              : std::min(n, pin_start[layer] + global_lru_count[layer]);
           ram_start[layer] = s0;
           const int limit = config.require_full_moe_residency
                                 ? ram_mgr.full_residency_cap_by_layer[(size_t)layer]
@@ -1826,6 +2027,21 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
             (cpu_affinity || option_b_active || global_topn || prefix_vram)
                 ? layer_max
                 : topk;
+        // pin_hot_keep_misses: the hottest (layer_max - other GPUs' region slots) pins of this layer go to the pin
+        // device, the rest fill the other GPU, so the pin device keeps every evictable slot of the layer.
+        int hot_quota = -1, other_device = -1, hot_placed = 0;
+        if (pin_hot_keep_misses) {
+          auto reg = compact_region_slots.find(layer);
+          if (reg != compact_region_slots.end()) {
+            int other_slots = 0, other_max = 0;
+            for (auto [dev, slots] : reg->second)
+              if (dev != config.deepseek_pin_device) {
+                other_slots += slots;
+                if (slots > other_max) other_max = slots, other_device = dev;
+              }
+            hot_quota = std::max(0, layer_max - other_slots);
+          }
+        }
         for (int i = 0; i < n && i < layer_max;) {
           int chunk_end =
               std::min(n, std::min(layer_max, i + PRELOAD_URING_CHUNK));
@@ -1873,16 +2089,22 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
               }
               // deepseek_pin_device: pins fill that GPU's slots first (so its card can hold pins only), then any GPU.
               const bool pin_first = config.deepseek_pin_device >= 0 && target_gpu < 0;
+              int pin_target = pin_first ? config.deepseek_pin_device : target_gpu;
+              if (pin_first && hot_quota >= 0 && hot_placed >= hot_quota && other_device >= 0)
+                pin_target = other_device;
               ExpertLocation* loc = gpu.topology.upload_expert(
                   v[i + j].layer, v[i + j].expert, s.slab_buffer,
-                  s.slab_capacity, pin_first ? config.deepseek_pin_device : target_gpu, true);
+                  s.slab_capacity, pin_target, true);
               if (!loc && pin_first)
                 loc = gpu.topology.upload_expert(v[i + j].layer, v[i + j].expert,
                                                  s.slab_buffer, s.slab_capacity, -1, true);
               if (loc && gpu.topology.pin_expert(v[i + j].layer, v[i + j].expert)) {
+                if (loc->gpu_id == config.deepseek_pin_device) ++hot_placed;
                 gpu.topology.mark_startup_preloaded(v[i + j].layer, v[i + j].expert);
                 ++pinned;
                 ++total_pinned;  // Three-tier: track global pinned count
+                if ((size_t)v[i + j].layer < gpu.topology.startup_pin_order.size())
+                  gpu.topology.startup_pin_order[(size_t)v[i + j].layer].push_back(v[i + j].expert);
               } else if (!loc) {
                 ++tier1_upload_fail;
               } else {
@@ -1932,11 +2154,13 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
                           v[i + j].layer, v[i + j].expert);
               } else if (gpu.topology.upload_expert(
                              v[i + j].layer, v[i + j].expert, s.slab_buffer,
-                             s.slab_capacity, target_gpu, true)) {
+                             s.slab_capacity, target_gpu, true,
+                             false, UINT32_MAX, ExpertUploadSource::Other, -1,
+                             boot_dynamic, boot_dynamic)) {
                 gpu.topology.mark_startup_preloaded(v[i + j].layer,
                                                     v[i + j].expert);
                 ++vram_lru;
-                if (config.require_full_moe_residency) {
+                if (config.require_full_moe_residency && !boot_dynamic) {
                   if (gpu.topology.pin_expert(v[i + j].layer,
                                               v[i + j].expert)) {
                     ++strict_vram_pinned;
@@ -2035,8 +2259,8 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
         // proven-safe pattern to every layer, unconditionally,
         // instead of only the cpu_affinity case.
         int ram_start_i = 0;
-        if (global_tiers && !cpu_affinity && !config.expert_repin)  // expert_repin: DDR holds every expert
-          ram_start_i = std::min(n, layer_max + layer_vram_lru_n);
+        if (global_tiers && !cpu_affinity && !ddr_keeps_all_experts)  // DDR holds every expert when a pin can be dropped
+          ram_start_i = std::min(n, layer_max + (bounded_backup ? bounded_assigned[layer] : layer_vram_lru_n));
         int ram_count = std::min(std::max(0, n - ram_start_i), ram_cap);
         for (int off = 0; off < ram_count;) {
           int chunk_n = std::min(PRELOAD_URING_CHUNK, ram_count - off);
@@ -2104,6 +2328,93 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
           off += chunk_n;
         }
       }
+  if (bounded_backup) {
+    // Bounded COPY/MOVE boot-load: fill the fitted dynamic reserve, which
+    // planner tier 2 cannot reach (its room comes from static compact
+    // regions). Exactly the assignment the full-residency plan simulated:
+    // ranks [pins, pins+assigned) per layer, ascending; the first
+    // bounded_vramonly_layer[layer] stay VRAM-only, the rest also get a
+    // DDR copy installed in the tier-3 tail's wake (dense slots) or their
+    // arena slice (graph RAM arena). Runs before the residency
+    // verification below, which counts these experts.
+    std::vector<int> boot_layers;
+    for (const auto &[layer, assigned] : bounded_assigned)
+      if (assigned > 0) boot_layers.push_back(layer);
+    std::sort(boot_layers.begin(), boot_layers.end());
+    MoEExpertBlock scratch;
+    long boot_ok = 0, boot_fail = 0, backed_ok = 0;
+    for (int layer : boot_layers) {
+      const int assigned = bounded_assigned[layer];
+      const int pins = bounded_pins_layer[layer];
+      const int tail = bounded_tail_layer[layer];
+      const int vramonly_layer = bounded_vramonly_layer[layer];
+      const auto &v = by_layer[layer];
+      int backed_seen = 0;
+      for (int j = 0; j < assigned && pins + j < (int)v.size(); ++j) {
+        const int expert = v[pins + j].expert;
+        if (gpu.topology.find_expert(layer, expert)) continue;
+        engine.load_expert_slab(layer, expert, scratch);
+        if (!scratch.slab_buffer) {
+          ++boot_fail;
+          engine.release_slab(scratch);
+          continue;
+        }
+        ExpertLocation *loc = gpu.topology.upload_expert(
+            layer, expert, scratch.slab_buffer, scratch.slab_capacity, -1,
+            true, false, UINT32_MAX, ExpertUploadSource::Other, -1, true,
+            true);
+        if (!loc) {
+          ++boot_fail;
+          engine.release_slab(scratch);
+          continue;
+        }
+        ++boot_ok;
+        if (j >= vramonly_layer) {
+          const int slot_idx = engine.graph_ram_layer_allocated(layer)
+                                   ? expert
+                                   : tail + backed_seen;
+          if (slot_idx >= 0 &&
+              slot_idx < (int)engine.layers_experts[(size_t)layer].size()) {
+            auto &rslot =
+                engine.layers_experts[(size_t)layer][(size_t)slot_idx];
+            if (rslot.expert_id == -1 && !rslot.slab_buffer) {
+              engine.ensure_slab_capacity(rslot, scratch.slab_capacity);
+              if (rslot.slab_buffer &&
+                  rslot.slab_capacity >= scratch.slab_capacity) {
+                memcpy(rslot.slab_buffer, scratch.slab_buffer,
+                       scratch.slab_capacity);
+                // Publish projection metadata (host_ptr + meta sizes):
+                // tier-2 slots normally carry none, and the graph upload
+                // path derives its byte count from these fields.
+                size_t gb = 0, ub = 0, db = 0;
+                const GGUFTensor *gM = nullptr, *uM = nullptr, *dM = nullptr;
+                if (engine.expert_geometry_for(layer, expert, gb, ub, db, gM,
+                                               uM, dM) &&
+                    gM && uM && dM)
+                  engine.populate_packed_slab(rslot, expert, gb, ub, db, *gM,
+                                              *uM, *dM);
+                else
+                  rslot.expert_id = expert;
+                rslot.also_in_vram = true;
+                rslot.consumed_by_vram_upload = true;
+                ram_mgr.preload_ram_slot(engine, layer, expert,
+                                         (size_t)slot_idx,
+                                         (uint64_t)v[pins + j].count);
+                loc->ddr_backed = true;
+                ++backed_seen;
+                ++backed_ok;
+              }
+            }
+          }
+        }
+        engine.release_slab(scratch);
+      }
+    }
+    LOG_STREAM_INFO() << "[HYBRID-BOOT] dynamic boot-load ok=" << boot_ok
+                      << " backed=" << backed_ok << " fail=" << boot_fail
+                      << "\n";
+  }
+
       LOG_STREAM_INFO() << "[PIN] Batched io_uring preload: " << preload_uring_chunks_ok
                         << " chunk(s) batched / " << preload_uring_chunks_fallback
                         << " chunk(s) fell back to the original "
@@ -2157,6 +2468,56 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
       }
     }
     strict_pin_failures = tier1_pin_fail + tier2_pin_fail;
+
+
+  if (config.deepseek_v41_strategy_test_isolation &&
+      !config.require_full_moe_residency) {
+    if (strategy_test_manifest.empty())
+      return std::unexpected(
+          "selective DeepSeek strategy isolation has an empty usage manifest");
+    size_t resident = 0;
+    size_t missing = 0;
+    std::string missing_sample;
+    for (const auto &entry : strategy_test_manifest) {
+      const bool in_vram =
+          gpu.topology.main_layer_has(entry.layer, entry.expert);
+      bool in_ddr = false;
+      if (!in_vram && entry.layer >= 0 &&
+          entry.layer < (int)engine.layers_experts.size()) {
+        const auto &slots = engine.layers_experts[(size_t)entry.layer];
+        const size_t cap = std::min(
+            slots.size(),
+            (size_t)std::max(0, ram_mgr.cap_for_layer(entry.layer)));
+        for (size_t i = 0; i < cap; ++i) {
+          if (slots[i].expert_id == entry.expert && slots[i].slab_buffer) {
+            in_ddr = true;
+            break;
+          }
+        }
+      }
+      if (in_vram || in_ddr) {
+        ++resident;
+      } else {
+        if (missing < 8) {
+          if (!missing_sample.empty()) missing_sample += ", ";
+          missing_sample += "(" + std::to_string(entry.layer) + "," +
+                            std::to_string(entry.expert) + ")";
+        }
+        ++missing;
+      }
+    }
+    LOG_STREAM_INFO()
+        << "[DSV41-STRATEGY-RESIDENCY] frozen manifest="
+        << strategy_test_manifest.size() << " resident=" << resident
+        << " missing=" << missing << " (DDR+VRAM)\n";
+    if (missing != 0)
+      return std::unexpected(
+          "selective DeepSeek strategy manifest has " +
+          std::to_string(missing) +
+          " cold experts; refusing the test before the first request: " +
+          missing_sample);
+  }
+
     ram_mgr.vram_cache->startup_preload_phase = false;
 
     if (ram_graph_cache) {
@@ -2217,54 +2578,13 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
     if (missing_experts != 0)
       return std::unexpected("full-residency verification found " +
                              std::to_string(missing_experts) + " cold experts: " + missing_sample);
-  }
-
-  if (config.deepseek_v41_strategy_test_isolation &&
-      !config.require_full_moe_residency) {
-    if (strategy_test_manifest.empty())
-      return std::unexpected(
-          "selective DeepSeek strategy isolation has an empty usage manifest");
-    size_t resident = 0;
-    size_t missing = 0;
-    std::string missing_sample;
-    for (const auto &entry : strategy_test_manifest) {
-      const bool in_vram =
-          gpu.topology.main_layer_has(entry.layer, entry.expert);
-      bool in_ddr = false;
-      if (!in_vram && entry.layer >= 0 &&
-          entry.layer < (int)engine.layers_experts.size()) {
-        const auto &slots = engine.layers_experts[(size_t)entry.layer];
-        const size_t cap = std::min(
-            slots.size(),
-            (size_t)std::max(0, ram_mgr.cap_for_layer(entry.layer)));
-        for (size_t i = 0; i < cap; ++i) {
-          if (slots[i].expert_id == entry.expert && slots[i].slab_buffer) {
-            in_ddr = true;
-            break;
-          }
-        }
-      }
-      if (in_vram || in_ddr) {
-        ++resident;
-      } else {
-        if (missing < 8) {
-          if (!missing_sample.empty()) missing_sample += ", ";
-          missing_sample += "(" + std::to_string(entry.layer) + "," +
-                            std::to_string(entry.expert) + ")";
-        }
-        ++missing;
-      }
-    }
-    LOG_STREAM_INFO()
-        << "[DSV41-STRATEGY-RESIDENCY] frozen manifest="
-        << strategy_test_manifest.size() << " resident=" << resident
-        << " missing=" << missing << " (DDR+VRAM)\n";
-    if (missing != 0)
-      return std::unexpected(
-          "selective DeepSeek strategy manifest has " +
-          std::to_string(missing) +
-          " cold experts; refusing the test before the first request: " +
-          missing_sample);
+    // Preload is complete and every expert is resident in VRAM+DDR. Enable
+    // the async swap path now so startup uploads above were never treated as
+    // runtime promotions/evictions.
+    std::string swap_error;
+    if (!ram_mgr.init_full_residency_swap(engine, &swap_error))
+      return std::unexpected(swap_error);
+    gpu.topology.vram_swap_active = true;
   }
 
   // 2026-08-29: EngineConfig::ram_pin_eager_preregister's FIRST

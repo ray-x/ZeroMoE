@@ -133,7 +133,7 @@ bool env_qwen4exp_host_node_enabled();
 bool env_layer_timing_verbose();
 std::chrono::milliseconds env_storage_wait_timeout();
 bool env_adaptive_completion_policy_enabled();
-int env_decode_kv_capacity(int max_t, int required);
+int env_decode_kv_capacity(int max_t, int required, int request_end);
 // Decode KV cache element type: flash-attention consumes F16, so the cache is
 // stored as F16 rather than cast from F32 on every token.
 inline ggml_type qwen4exp_decode_kv_type() { return GGML_TYPE_F16; }
@@ -681,13 +681,6 @@ std::vector<std::tuple<int, ggml_tensor *>> layer_input_taps;
   // Compact [cols,rows,M1] gate/up/down tensors for those ids, bound into expert1 on gpu1 (filled by expert_weight_split).
   struct Gpu1SplitWeights { ggml_tensor *gate = nullptr, *up = nullptr, *down = nullptr; };
   std::unordered_map<int, Gpu1SplitWeights> split_gpu1_weights;
-  struct PrefillResidentPlane {
-    const ggml_tensor *weights;
-    std::vector<int> row_by_expert;
-  };
-  std::unordered_map<const ggml_tensor *, PrefillResidentPlane> prefill_resident_planes;
-  size_t prefill_resident_h2d_bytes = 0;
-  size_t prefill_resident_d2d_bytes = 0;
   // While true, bind_or_allocate_expert() binds into expert1 instead of expert (set around build_split_gpu1_tensor).
   bool expert_bind_gpu1 = false;
   // Phase 2 suffix graphs borrow the immutable VRAM expert arena from the
@@ -948,6 +941,7 @@ struct CompletionPayloadBinding {
       // qwen4exp_full_graph_run synchronizes before returning.  Avoid calling
       // into the borrowed CUDA backend during process teardown: the shared
       // backend can already be in CUDA runtime shutdown at this point.
+      zeromoe::live::release(sched);
       ggml_backend_sched_free(sched);
       sched = nullptr;
     }
@@ -1028,6 +1022,7 @@ struct CompletionPayloadBinding {
       ggml_backend_buffer_free(expert1.buffer);
     expert1.forget();
     if (dense.buffer && !dense_source_graph) {
+      zeromoe::live::release(dense.buffer);
       ggml_backend_buffer_free(dense.buffer);
     }
     dense.buffer = nullptr;
@@ -1036,14 +1031,17 @@ struct CompletionPayloadBinding {
     dense.used = 0;
     dense.tensors = 0;
     if (dense1.buffer && !dense_source_graph) {
+      zeromoe::live::release(dense1.buffer);
       ggml_backend_buffer_free(dense1.buffer);
     }
     dense1.forget();
     if (state1.buffer) {
+      zeromoe::live::release(state1.buffer);
       ggml_backend_buffer_free(state1.buffer);
     }
     state1.forget();
     if (state.buffer) {
+      zeromoe::live::release(state.buffer);
       ggml_backend_buffer_free(state.buffer);
       state.buffer = nullptr;
     }
@@ -1180,6 +1178,8 @@ struct ExpertSplitTables {
 } // namespace qwen4exp_graph
 
 void qwen4exp_promotion_step(qwen4exp_graph::FullGraph &g, int tokens);
+// Publishes the graph-owned expert slots to live telemetry (no-op when it is off).
+void qwen4exp_publish_placement(const qwen4exp_graph::FullGraph &g);
 
 #endif // ZEROMOE_USE_GGML_CUDA
 

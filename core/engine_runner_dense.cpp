@@ -631,9 +631,7 @@ std::expected<void, std::string> EngineRunner::offload_dense_tensors() {
         << "matters for your workload.\n";
   }
   if (config.free_dense_host_copies && !graph_owns_dense && engine.family_ops.family == ModelFamily::DeepSeek_V41) {
-    // The decode and prefill graphs bind a dense weight's device pointer whenever it has one, so the host copy of an
-    // uploaded tensor is dead weight (about 7 GiB for DeepSeek-V4.1 UD). Graphs that own their dense arena (GLM, Ling)
-    // release their copies once the arena holds them (glm5next_full_graph_bootstrap).
+    // Retain weights read by host attention paths; release only audited device-resident copies.
     zeromoe::dense_host::release_dense_host_copies(
         engine, [](const std::string &, const QuantizedTensor &t) { return t.device_ptr != nullptr; },
         /*mla_host_paths=*/false, "[CUDA]");

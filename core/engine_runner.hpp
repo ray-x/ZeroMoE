@@ -18,6 +18,7 @@
 #include "ggml_qwen4exp_graph.hpp"
 #include "gguf_loader.hpp"
 #include "gguf_tokenizer.hpp"
+#include "live_telemetry_sampler.hpp"
 #include "logger.hpp"
 #include "perf_timer.hpp"
 #include "ram_manager.hpp"
@@ -96,6 +97,7 @@ private:
   bool dsv41_layer_local_staging = false;
   int cache_layers = 0;
   std::vector<size_t> expert_layer_slab_bytes;
+  std::vector<size_t> expert_layer_slot_alignments;
   bool graph_mode = false;
   bool graph_ram_cache = false;
   bool graph_uses_native_moe_cache = false;
@@ -107,4 +109,7 @@ private:
   // REPL / shutdown state.
   std::chrono::high_resolution_clock::time_point session_start;
   std::string request_failure;
+
+  // Last member: destroyed (joined) before the subsystems it reads.
+  zeromoe::live::Sampler live_sampler;
 };

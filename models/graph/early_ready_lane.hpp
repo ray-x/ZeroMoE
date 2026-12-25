@@ -21,6 +21,7 @@
 #include "graph_config.hpp"
 #include "graph_settings_global.hpp"
 #include "logger.hpp"
+#include "live_telemetry.hpp"
 #include "ggml.h"
 extern "C" bool zeromoe_zm_lane_export(const float * x, float * x_dev, float * x_host, int n_x,
                                        const int * ids, int * ids_host, const float * w, float * w_host,
@@ -64,7 +65,10 @@ struct GpuAssistShared {
   size_t plane_cap[3] = {0, 0, 0};
   int slots = 0;
   ~GpuAssistShared() {
-    for (auto b : ring) if (b) ggml_backend_buffer_free(b);
+    for (auto b : ring) {
+      zeromoe::live::release(b);
+      if (b) ggml_backend_buffer_free(b);
+    }
     if (be) ggml_backend_free(be);
   }
 };

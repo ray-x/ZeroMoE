@@ -251,6 +251,33 @@ layers` log line (48 vs 36). The MTP draft head itself stays on GPU 0 in both
 arms (own 2.1 GB graph, ~267 ms build); only the target verify graph
 (6126 nodes, 1374 CUDA1) gets the block on GPU 1.
 
+## Qwen 3.8 Flash Next, Q2_0-expert artefact, host B (RTX 3090 alone), 2K prompt, 1,500-token reply, MTP (2026-12-25) -- HOST B LONG-REPLY BASELINE
+
+Model: the Q2_0-expert artefact below (62.56 GiB, 3 shards) with the Q4_K_M MTP draft, n = 2, expert promotion on, context 16,384.
+2,084-token prompt, 1,500 generated tokens, the same forced tokens in every run, one request per process, `--telemetry` on.
+
+**Environment (host B):** kernel `6.18.66-2-cachyos-lts`, NVIDIA open driver `620.85.02`, Xeon W-2255 (10 cores / 20 threads, governor
+`powersave`), 125 GiB DDR, swappiness 100, RTX 3090 alone (`CUDA_VISIBLE_DEVICES=0`). **Config:**
+`configs/bench/qwen38-flash-q2_0exps-mtp.toml` with only the three file paths changed. **Prompt:** the first 6,000 bytes of
+`docs/models/glm53.md`. **Command:** `build/zeromoe bench --config <cfg> --bench-prompt <prompt> --bench-ngen 1500 --bench-reps 1
+--bench-warmup 0 --telemetry`. The forced tokens (`spec_follow_tokens`) came from a free-running run of the old rule and were not
+kept, nor were the raw logs: record new ones for the next comparison and run both arms on them. Step times were read from the
+telemetry channel; tok/s leaves out the first four tokens.
+
+| Reserved decode KV | Commit | tok/s, tokens 5-1,500 | cycle median, tokens 0-400 | cycle median, 1,260-1,500 | longest cycle |
+|---|---|---|---|---|---|
+| 3,328, rebuilt at 4,608 in mid-reply (old rule) | `e6607ec6` | 85.6, 85.6, 85.3 | 25.2 ms | 29.3 ms | 2,131-2,151 ms |
+| 4,608 (`graph_decode_kv_capacity`) | `e6607ec6` | 96.0, 100.0 | 25.6 ms | 25.2 ms | 55-90 ms |
+| 8,192 | `e6607ec6` | 94.4 | 26.4 ms | 25.1 ms | 61 ms |
+| 16,384 | `e6607ec6` | 88.8 | 27.9 ms | 26.3 ms | 63 ms |
+| **3,840, the request's own end (new rule)** | `8bdc39ee` | **96.9, 99.6** | 25.5 ms | 24.6 ms | 55-60 ms |
+
+The old rule reserved 1,024 tokens past the prompt. A longer reply rebuilt the decode graph: 2.1 s, promotions lost (misses 7% ->
+30%), and 10,255 instead of 11,851 hot experts from then on. The new rule reserves prompt + `max_new_tokens`, at most 4,096 tokens
+ahead of the current position, because attention reads every reserved cell. Replies within 1,024 tokens of the prompt that ask for
+a much larger limit pay up to about 3% per cycle; the 16K baselines (64 and 400 tokens) reserve the same as before, so they were not re-measured. Plain decode, new rule: 64.9
+tok/s, no rebuild (no old-rule run of that case).
+
 ## Qwen 3.8 Flash Next, Q2_0-expert artefact, single RTX 3090, 16K prompt, plain and MTP (2026-11-26) -- CURRENT BASELINE (pre-gpu_unlock; gpu_unlock version: section above, within noise)
 Same model, draft, prompt, configs and command as the 2026-11-14 section below; re-baselined after the OS update of
 2026-11-15 and the decode CPU-headroom fix (`c588186`, `d121d66`). Investigation: `docs/experiments/qwen38-perf-drift-2026-11-26.md`.
@@ -1195,7 +1222,7 @@ The exact survey is a decode histogram of the benchmark request itself, so 18.1 
 
 Prefill 10.9-12.3 tok/s. Maximum DDR+VRAM coverage 12,575 (84.5%) -> 13,096 of 15,360 experts (85.3%). The 5060 Ti has 1.24 GB free at 15.29 GB.
 
-Correction (2026-12-13): the recorded 32.05 tok/s of the GSQ-RCO section above is plain decode, not DSpark. Its profile (`deepseek_v41_iq2xxs_fullres_dual_gpu.toml`) has no DSpark keys, and DeepSeek DSpark exists only in the cluster worker (`core/cluster_range_net.cpp`). It is a best case: one 959-token prompt, 64 forced tokens, pins surveyed from that same request, and before the 2026-12-04 DDR pin-leak fix. Remeasured plain on this host, same binary and request set as the UD rows (GSQ-RCO shards on the USB drive, loaded once at startup, 0 disk reads in decode/prefill; repo config with 2,539 pins and `h2d`, `free_dense_host_copies`, `host_ram_gb` 121): bench prompt (the survey's own) 20.2 tok/s, unseen btree / math / review 13.3 / 9.0 / 9.4 tok/s, prefill 98 tok/s at 958 tokens. Surveys: GSQ-RCO `configs/bench/deepseek_v41_iq2xxs_decode_pins.txt` (4,960 rows, unchanged); UD `configs/bench/deepseek_v41_ud_iq2xxs_decode_pins.txt` (3,901 rows, decode-only histogram of this request; do not use the prefill histogram as `prefill_pin_file`). Analysis: `docs/experiments/dsv41-ud-single-host-decode-2026-12-02.md`.
+Correction (2026-12-13): the recorded 32.05 tok/s of the GSQ-RCO section above is plain decode, not DSpark. Its profile (`deepseek_v41_iq2xxs_fullres_dual_gpu.toml`) has no DSpark keys, and DeepSeek DSpark exists only in the cluster worker (`core/cluster_range_net.cpp`). It is a best case: one 959-token prompt, 64 forced tokens, pins surveyed from that same request, and before the 2026-12-04 DDR pin-leak fix. Remeasured plain on this host, same binary and request set as the UD rows (GSQ-RCO shards on the USB drive, loaded once at startup, 0 disk reads in decode/prefill; repo config with 2,539 pins and `h2d`, `free_dense_host_copies`, `host_ram_gb` 121): bench prompt (the survey's own) 20.2 tok/s, unseen btree / math / review 13.3 / 9.0 / 9.4 tok/s, prefill 98 tok/s at 958 tokens. Surveys: GSQ-RCO `configs/bench/deepseek_v41_iq2xxs_decode_pins.txt` (4,960 rows, unchanged); UD `configs/bench/deepseek_v41_1017_ud_iq2xxs_decode_pins.txt` (3,901 rows, decode-only histogram of this request; do not use the prefill histogram as `prefill_pin_file`). Analysis: `docs/experiments/dsv41-ud-single-host-decode-2026-12-02.md`.
 
 Unseen prompts (2026-12-02, host A, same binary; survey = the benchmark request's, so every request below except the first is a prompt the survey has not seen; temperature 0, natural stop, context 20,480; one session per row, requests in order, decode first-to-last):
 
@@ -1361,6 +1388,227 @@ DeepSeek-V4.1 Flash UD-IQ2_XXS, two hosts (A: RTX 3090 + RTX 5060 Ti, B: RTX 309
 and `ram_pinned_budget_gb = 100`, 959-token prompt, 512 free-running tokens, one run: prefill 67.6 tok/s, plain decode 21.0 tok/s, pipelined DSpark 29.1 tok/s (74% accepted). Same experiment doc, 2026-12-03 follow-up.
 
 Same setup, 2026-12-03, `deepseek_v41_decode_moe_strategy` = `h2d` on host A and `split` on host B: plain decode with fixed tokens 22.2 / 22.0 tok/s (split on both: 20.7 / 20.7), pipelined DSpark 30.12 tok/s free-running (split on both: 28.98), one DSpark run each.
+
+**Current best, 2026-12-14** (same GPUs and model file `DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-0000{1..6}-of-00006.gguf`, both governors `performance`, one run each;
+`b71b47c2` = `ccf3a9cc` + slot-stride fix + adjustable split, which gave 100% identical predictions to `ccf3a9cc` at split 20):
+
+| setup (split 20) | plain decode, 1,338-token document, 1,536 forced tokens | prefill | DSpark, 959-token prompt, 512 free-running tokens |
+|---|---|---:|---|
+| committed UD configs before (h2d on both) | 17.5 tok/s (A 24.22 + B 32.50 ms) | 87.5 | - |
+| + layout D (`deepseek_miss_upload_device = 0`, `deepseek_pin_device = 1`) | 20.4 (A 20.46 + B 27.98) | 98.8 | - |
+| + host B split lane (now `deepseek41_ud_split20_*.toml`) | **22.4** (A 20.54 + B 23.63) | 98.2 | **33.47** (71.2% hits; redo 5.12 + spec 22.20 + wait 1.30 ms) |
+| roles swapped (B master layers 0-19, split lane on both) | 23.0 (B 20.84 + A 22.12) | 96.9 | 33.48 (72.4%; draft on the 2080 Ti) |
+
+Pipelined DSpark costs about the slower half plus the redo of missed guesses, so the two layouts tie. Adjustable split
+(`cluster_layer_hi` 24/28/32/36; the later range mirrors layer 20's compressed KV): split 24 is correct (99.48% equal
+predictions vs split 20; same-split noise floor 99.41%) but slower here, 21.3 tok/s (A 28.77 + B 17.62 ms; host A's
+cache swap-ins 2.7k -> 35.7k), so split 20 stays for this pair. It is meant for a weaker second host.
+
+Host A decode profile at split 20 (`nsys`, 2026-12-14, `b71b47c2`, committed `deepseek41_ud_split20_*` configs, 253 steady
+tokens; A 23.8 ms/token traced, 20.5 untraced):
+
+| per token | ms |
+|---|---:|
+| RTX 3090 kernels | 9.7 |
+| expert uploads to the 3090 (102 MB, ~13 misses, 12.2 GB/s from pinned DDR); zero overlap with 3090 kernels | 8.4 |
+| RTX 5060 Ti kernels (1.5 of it overlapping 3090 work) | 2.6 |
+| GPUs idle, not counting the wait for host B: many gaps of 5-60 us | 2.9 |
+
+The 3090 <-> 5060 Ti handoffs already use async copies and events (about 1 ms of idle gaps, 0.05 ms in stream syncs), so
+replacing host syncs there is not worth doing. Overlapping uploads with the same layer's resident experts is not worth
+building either: there are 8.5 upload bursts per token of about 1 ms each, but the block waiting behind one holds only about
+63 us of routed-expert and 43 us of shared-expert matmuls on the 3090 (grouped by launch dimensions), so at most about
+0.9 ms/token on host A could be hidden. The next layer's attention needs this layer's output, so it cannot move ahead.
+Splitting each layer's dense Q8_0 matmuls between a host's two GPUs is not worth building either: on host A they total
+about 230 us per layer (largest 63 us, the query projection), so moving a third to the 5060 Ti saves about 75 us, while
+each 3090 <-> 5060 Ti handoff costs about 10-40 us and a per-matmul split needs about ten per layer. One handoff per layer
+would need a tensor-parallel attention block for at most ~1 ms/token per host (estimate, not built).
+
+One host against two, same input (2026-12-14, `77f3d316`, one run each): UD-IQ2_XXS, 959-token prompt, 512 forced decode
+tokens (`bench/deepseek41/cluster/forced-tokens.txt`, which continues the long document, not this prompt: same input for every
+arm, but predictions cannot be cross-checked, and a teacher-forced generated-token file only echoes the forced ids).
+Host A CPU `performance`, host B `powersave`. Decode rate from the whole decode wall time.
+
+| setup | decode tok/s | prefill tok/s |
+|---|---:|---:|
+| host A alone (`deepseek_v41_ud_iq2xxs_generic_dual_gpu.toml`, `host_ram_gb = 118`, emptied caches), two requests | 15.4 / 15.4 | 82 / 89.6 |
+| two hosts, `deepseek41_ud_split20_*_plain.toml` | 20.0 | 87.9 |
+| two hosts, host B `deepseek_v41_decode_split_gpu_first = 1` | 22.0 | 90.2 |
+
+`deepseek_v41_decode_split_gpu_first` (host B; how many of a layer's missed experts upload to the GPU before the CPU lane
+takes every other one; default 0). Host B `powersave`, long document, 1,536 forced tokens: 0 = 32.19 ms/token on host B
+(18.5 tok/s), 1 = 28.64 (20.1), 2 = 29.21 (19.9); predictions 1537/1537, 1536, 1536 against the split-20 control. Pipelined
+DSpark, free-running 512 tokens, ABAB: 0 = 28.06 / 29.42 tok/s (71.2% hits), 1 = 32.12 / 32.72 (75.1%). Not yet measured
+with host B on `performance`, so the default is unchanged.
+
+With host B on `performance` (2026-12-14, 20:15-20:40, ABAB, same workloads) the gain is gone: plain decode 0 = 22.3 / 22.4
+tok/s (host B 23.72 / 23.60 ms), 1 = 21.0 / 21.0 (26.61 / 26.60 ms); DSpark 0 = 32.91 / 33.86, 1 = 32.79 / 33.47. The faster
+CPU computes the first miss sooner than the upload; the powersave gain came from the slow CPU. The setting was removed.
+
+Two-host UD prefill against prompt length (2026-12-14, committed `deepseek41_ud_split20_*_plain.toml`, both `performance`,
+one run each): 959 tokens A 4.61 s + B 5.79 s; 1,338 tokens A 6.07 s + B 7.15 s; 2,406 tokens stops with a CUDA
+allocation failure on host A's 3090 (`cublas_handle`, ~2 GB free after the 18.6 GB cache; as for GSQ, 2,406 tokens needs
+a longprompt config, which UD does not have yet). A straight line through the two points: A 0.9 s + 3.85 ms/token, B 2.4 s
++ 3.6 ms/token. Chunked prefill pipelined across the hosts would then save about 1.5% at 1,338 tokens (two chunks; three
+lose) and about 16% at 4,000 tokens. Not built.
+With the longprompt configs' two points (1,338 tokens A 6.16 s, B 7.26 s; 2,406 tokens A 9.21 s, B 10.46 s) the line
+is A 2.3 s + 2.86 ms/token, B 3.3 s + 3.0 ms/token: per-token cost falls as long prompts touch nearly every expert
+anyway, and each chunk pays the per-pass cost (mostly expert uploads) again. Two pipelined chunks then save about 1%
+at 2,406 tokens and about 8% at 4,000 (not 16%). Chunked prefill would also need the DeepSeek prefill graph to start
+at pos > 0 (it accepts only pos 0: ggml_deepseek_v41_graph.cpp prepare/run and the adapter's accepts()).
+
+Chunked, pipelined two-host prefill (2026-12-14, built on 56c755f0 + this change, binary 837298a7; `graph_prefill_chunk`
+on host A's config, default 0 = whole prompt; both CPUs `performance`; host A 3090 + 5060 Ti, host B 3090 + 2080 Ti; UD-IQ2_XXS):
+the prefill graph now continues a prompt at pos > 0 from the host attention state (earlier window rows, compressed and
+indexer keys as inputs), and the master computes chunk k + 1 while host B computes chunk k.
+
+| prompt, configs | whole prompt | chunked, pipelined |
+|---|---|---|
+| 1,338 tokens, regular, 512-token chunks | 13.5-13.8 s | 14.4 s (A 8.3 s + B 10.6 s compute; each chunk re-uploads experts) |
+| 2,406 tokens | regular: CUDA OOM; longprompt: 20.2 s (118.9 tok/s), decode 20.7 tok/s | regular, 2 x 1,208: **18.7 s (128.5 tok/s)**, decode **22.7 tok/s** |
+| 959 tokens + pipelined DSpark, 512-token chunks | prefill 10.8 s, DSpark 33.71 / 34.07 tok/s (71.2% hits) | prefill 10.9 s, DSpark 34.26 / 35.33 (77.5% hits) |
+
+Default (no chunking) is unchanged: 1,537/1,537 predictions equal to the split-20 control (long document, 1,536 forced
+tokens). With 512-token chunks 1,526/1,537 equal (first difference at decode step 22; the prompt's prediction is the
+same). Use chunks of about half the prompt for prompts over ~1,500 tokens on the regular configs; the longprompt
+configs are then not needed.
+
+Host A decode-miss placement (same day, forced tokens, host B unchanged): `deepseek_pin_device = 0` fills the 3090
+with the pinned experts, so every decode miss uploads to the 5060 Ti (19,955 of 21,972 uploads): host A 27.9 vs
+20.5 ms/token (+0.57 ms per miss). A 2:1 / 1:1 3090:5060 upload pattern could not be tested with this layout (no free
+3090 slots; the patterns fell back to the 5060 Ti and measured the same). `pin_threshold` 4 or 16 changes nothing: the
+2,844 pins are capped by the per-layer compact slot regions, not by the threshold.
+3090:5060 Ti split, 2026-12-15 (binary 58318962e28d = `50f528da` + temporary options since removed; both governors
+`performance`). An earlier version kept 15 slots per layer free on the 5060 Ti (300 slots, which prefill filled) and is
+superseded. Here the 5060 Ti reserves 10 shared slots per group of layers with the same expert types (4 groups, 40
+slots, 0.35 GB), filled only by decode misses and reused from layer to layer. Host A ms/token: control 20.50 (uploads
+198 GB to the 3090, 14 GB to the 5060 Ti); 40 shared slots, misses to the 3090 21.00 (186 / 22 GB); every third miss
+of a layer to the 5060 Ti 20.80 (183 / 24 GB); every second 20.60 (173 / 35 GB). Predictions 1526-1529 of 1537 equal.
+Host A averages 0.65 misses per layer, so few layers have a second miss to move, and the extra expert pool on the
+5060 Ti costs about what the second copy path saves. No gain; misses stay on the 3090.
+
+Split 24 with host A's DDR raised (2026-12-15, binary debd9e3585f3 = `f9d31627`, governors `performance`; host A
+`host_ram_gb` 108, `ram_pinned_budget_gb` 92, 3090 `moe_cache_gb` 17.4 because layers 20-23's dense weights left 0.79 GB,
+under the 1 GB prefill floor, at 18.6): all 84.7 GB of layers 0-23 stay in DDR, yet host A 28.74 + B 17.57 ms = 21.4 tok/s
+(split 20: 20.50 + 23.49 = 22.5), 1527/1537 predictions equal, host A uploads 314 GB vs 198 GB. Each layer moved costs
+host A 2.06 ms and saves host B 1.48 ms (host B's CPU lane handles its misses more cheaply), so the 29% larger expert
+bytes of layers 20-39 (88.5 vs 68.4 GB) are still best left on host B. DSpark 26.68 tok/s (74.2%) vs 33.87 at split 20.
+Splits 21-23 are not possible: layers 21-23 reuse layer 20's indexer selection (index sources 20, 24, 28, 32, 36). Sending
+that selection (512 ints per token) would allow them; by the per-layer costs above it would gain at most ~4% DSpark at
+split 21 and nothing plain, so it is not built.
+
+UD-IQ1_M on the same pair (a different quant, recorded separately; `DeepSeek-V4.1-Flash-1017-UD-IQ1_M-0000{1..4}-of-00005.gguf`,
+57.3 GB experts in layers 0-19 and 74.9 GB in 20-39; host A reads it from host B over NFS 4.2; 2026-12-15, binary debd9e3585f3,
+governors `performance`; the UD split-20 configs with only `model_path` changed; DSpark `dspark_target` = shard 2, which holds
+`output`/`token_embd`): host A's caches hold 4,468 expert slots (UD-IQ2_XXS 3,644). Plain decode, 959-token prompt, 512
+tokens: 29.1 (first read over NFS) / 30.6 tok/s (A 14.21 + B 17.97 ms); 1,338-token document with 1,536 forced tokens
+27.3 tok/s (A 15.85 + B 20.23 ms; UD-IQ2_XXS 22.5); prefill 97-103 tok/s. Pipelined DSpark (threshold 0.55, 959-token
+prompt, 512 tokens): 40.14 / 41.76 tok/s (74.4% hits; UD-IQ2_XXS 33.87, 71.2%).
+With the committed UD configs of be2f5192 (host B hot pins on its 3090, decode releasing startup pins at 2,800 / 1,600
+slots; only `model_path` changed; 2026-12-15, governors `performance`): 1,338-token document, 1,536 forced tokens,
+**32.2 tok/s** plain (A 13.27 + B 17.28 ms; 1527/1537 predictions equal to the old-config run), prefill **107.7 tok/s**.
+Larger decode pools (3,600 / 2,000) 32.5 tok/s but prefill 103.7, so not kept. Pipelined DSpark, same 959-token prompt,
+matched back-to-back: old configs 41.64 tok/s (74.4% hits, redo 3.63 + draft/spec 17.40 + wait 1.71 ms), new configs
+**47.84** tok/s (84.5% hits, 2.05 + 15.23 + 2.31 ms; 45.64 in a first run). The two outputs differ from token 7, so part of
+the gain is the text: at the old hit rate the new configs would give about 22.2 ms/token (~45 tok/s, about +8%).
+CUDA graphs off (`GGML_CUDA_DISABLE_GRAPHS=1`, UD-IQ2_XXS, same forced run): 23.5 vs 25.9 tok/s (A 19.28 vs 17.09, B 22.67
+vs 21.00 ms), so the per-segment graph launches (~41 per token on host B, ~116 us each) stay.
+Per-layer hand-off (UD-IQ2_XXS, same forced run, `[DSV41-DECODE-ROUTE-NODE]`, binary da66ad57613e): the routing node's
+own CPU time is 0.37 ms/token on host A and 0.49 on host B over 20 layers (~20-25 us per layer; nearly all of it the miss
+uploads' issue), so the idle gaps at layer boundaries are the scheduler's hand-off (sync, route D2H, payload H2D + sync,
+graph launch). From host B's trace, kernels 11.1 + uploads 5.75 ms of a 20.3 ms step leave at most ~1.8 ms for all gaps.
+Rejected: the prefill mapped payload (copy kernel from pinned memory) used in decode too, 26.4 -> 24.3 tok/s (A 17.03 ->
+19.12, B 20.31 -> 21.59 ms; 1537/1537 predictions equal; reverted, diff kept out of tree). Two guesses per DSpark step
+(top-2 in the pipe) not built: it saves at most ~2 of the ~4.5 ms/token redo cost, but host A's guess pass would route
+two tokens (~1.6x the experts) against ~1 ms of slack to host B, an estimated net -3 to -4 ms/token.
+
+GSQ-RCO-IQ2_XXS retest with the UD changes (2026-12-15, binary dfb6553778aa = 7b2cc927, host A RTX 3090 + 5060 Ti, host B
+RTX 3090 + 2080 Ti, both `performance`; long document, 1,536 forced tokens; DSpark 512 tokens, 959-token prompt).
+Old = the committed `deepseek41_split20_best_*` configs (shared pool 800 + re-pin). New = per-layer slots, hot pins,
+decode release 2,800 / 1,600 (DSpark 2,000), which also needs the prefill CPU lane, 7 expert rounds and UD's dense/cache
+budgets (scratch configs, not committed):
+
+| | plain tok/s (A + B ms) | prefill tok/s | DSpark tok/s (hits) |
+|---|---|---|---|
+| old | 31.4 (13.99 + 17.41) | 166.6 | 37.0 (74.2%) |
+| new | 32.0 (13.80 + 16.98), 1525/1537 predictions equal | **110.4** | 41.6 (78.9%) |
+
+Not adopted: decode is level and prefill loses a third. The DSpark pair is not conclusive (hit rates differ; the old
+configs gave 37.3 and 41.6 in two identical runs on 2026-12-14). With host B on `powersave` the old configs read 28.4
+plain and 124 prefill, so check both governors. Per-layer slots without the rounds (they need
+`graph_cache_moe_cpu_cold = true`; `deepseek_prefill_expert_rounds` is otherwise ignored) fail in prefill with "evict_lru
+found NO victim", and the engine then runs into the 100 GB memory cap instead of failing the request (open).
+
+UD-IQ2_XXS, decode releasing every startup pin (`full_moe_vram_decode_dynamic_slots = 100000`) against 2,800 / 1,600,
+same binary, back to back: 26.3 (17.04 + 20.50 ms) vs 25.6 (17.77 + 20.88 ms), prefill 98.6 vs 94.9, 1532/1537 equal.
+The partial setting read 25.9-26.6 in earlier runs today, so this is no measurable difference.
+`expert_repin` does nothing with per-layer slots (it only promotes experts out of shared-pool slots), yet it still keeps
+every expert in DDR.
+
+GSQ-RCO with decode release on top of its shared pool (prefill layout unchanged; needed a small preload change, reverted;
+binary a08a0f2df07b, same hosts and runs as above): long document plain 31.4 -> 31.2 tok/s (A 13.93 -> 14.13, B 17.45 ->
+17.42 ms; 1528/1537 predictions equal), prefill 166.6 both, misses/token 4.27 -> 4.28 (A) and 5.48 -> 5.88 (B); DSpark
+41.6 (74.2% hits) -> 38.4 (77.9%). No gain: not adopted. The current-config DSpark run read 37.0 and 41.6 in two
+identical runs today, so single DSpark pairs cannot show differences under ~10%.
+
+Host B decode profile at split 20 (`nsys` on host B, 2026-12-15, binary debd9e3585f3, 959-token prompt, 256 forced tokens,
+B 23.7 ms traced): 3090 kernels 11.1 ms/token (1.4 of it the lane-merge wait for CPU experts), expert uploads to the 3090
+5.75 ms (70 MB, ~4.4 misses, almost no overlap), 2080 Ti kernels 5.1 ms of which only 2.1 overlap the 3090, GPUs idle ~4.2 ms.
+Per layer the 2080 Ti's three expert matmuls took ~240 us against ~120 us for the 3090's share, because layout D pinned each
+layer's hottest experts on the 2080 Ti first. `deepseek_pin_device` = `deepseek_miss_upload_device` = 0 now puts the hottest
+pins of each layer on the 3090 while keeping that layer's evictable slots there, and the cooler pins fill the 2080 Ti
+(binary d587be045997, forced tokens on the long document): host B 23.61 -> 22.93 ms, 22.4 -> 22.8 tok/s, 1535/1537
+predictions equal; DSpark 33.87 -> 34.98 tok/s (75.3% hits; free-running). Traced again: 2080 Ti kernels 2.52 ms (35 us
+per matmul, was 79), 0.9 ms overlapping. The same on host A (pins on its 3090, 5060 Ti cooler) is slower (A 20.45 -> 20.70),
+so host A keeps layout D. Host B's uploads (5.8 ms) are now its largest serial cost.
+
+`full_moe_vram_dynamic_slots` per host (2026-12-15, binary e81c7c8f1969 = `b5099831`, governors `performance`, UD split 20 with
+host B's hot-pin config, long document with 1,536 forced tokens; one run each, host B varies ~0.9 ms between identical runs):
+
+| dynamic slots A / B | host A ms | host B ms | plain decode | prefill 1,338 tokens |
+|---|---:|---:|---:|---:|
+| 500 / 500 | 22.41 | 25.83 | 20.5 tok/s | 98.0 tok/s |
+| 800 / 800 (configs) | 20.49 | 23.17 | 22.6 | 98.9 |
+| 1,200 / 1,200 | 18.98 | 21.48 | 24.4 | 92.2 |
+| 1,600 / 1,600 | 17.89 | 20.87 | 25.5 | 86.9 |
+| 2,000 / 2,000 | 17.33 | 21.11 (dynamic slots spill onto the 2080 Ti: 23 GB uploaded there) | 25.7 | 81.5 |
+| 2,000 / 1,600 | 17.31 | 21.68 | 25.3 | 85.3 |
+| 2,800 / 1,600 | 16.92 | 20.77 | 26.2 | 79.6 |
+
+Predictions 1526-1535 of 1537 equal to the control. More evictable slots and fewer pins cut decode uploads (host B
+210 -> 155 GB) but prefill uploads more. Pipelined DSpark barely moves (host A's DSpark config, 959-token prompt, 512
+tokens): 800 slots 35.15 tok/s (75.3%), A 1,600 / B 1,600 35.66 (75.7%), A 2,000 / B 1,600 35.39 (78.3%): per token the
+master's draft + speculative pass (~20 ms) and host B's step (~21 ms) are now about equal, so both must get faster.
+
+DSpark draft precision (same day, same binary): the BF16/MXFP4 draft `dspark-DeepSeek-V4.1-Flash-1017-BF16.gguf` (8.5 GB;
+host A's 5060 Ti cache 10 -> 6.4 GB to fit it) against the Q2_K/Q4_K draft (4.9 GB). Pipelined: 75.9% vs 75.3% hits,
+30.77 vs 35.15 tok/s. Batched verify, up to 5 drafts (host B's 3090 cache 19.2 GB: at 19.6 the verify graph found 0.98 GB
+free, under the 1 GB floor): threshold 0.55 2.20 vs 2.15 tokens per pass, 25.43 vs 28.84 tok/s; threshold 0 2.73 vs 2.63,
+19.07 vs 19.92 tok/s. BF16 keeps 2-4% more tokens per pass but costs more per pass; batched verify loses to the pipeline
+with either draft on two hosts. The Q2_K draft stays.
+
+Decode-phase pin release (`full_moe_vram_decode_dynamic_slots`, 2026-12-15, binary 1f1a7c5162b3): prefill keeps the
+800-slot pin layout; the first decode step unpins each layer's coldest startup pins, those on the decode-miss GPU first,
+until the decode count is reached (nothing is copied; the experts stay resident until evicted), and the next prefill
+re-pins the released experts still resident. A 800 -> 2,800, B 800 -> 1,600, long document with 1,536 forced tokens:
+prefill 98.9 tok/s, host A 17.01 + B 20.44 ms = **26.3 tok/s** (static 800/800: 98.9 and 22.6; static 2,800/1,600: 79.6
+and 26.2), 1529/1537 predictions equal. Releasing the coldest pins regardless of GPU freed host B's 2080 Ti slots (52 GB
+of misses uploaded there; B 22.24 ms). DSpark (A 800 -> 2,000, B 800 -> 1,600) 35.12 / 34.20 tok/s (75.1% / 69.9%
+hits), unchanged. The re-pin on a second prefill in one session is not yet measured.
+
+UD longprompt configs (`deepseek41_ud_split20_longprompt_{a,b}.toml`: expert caches 1.5 GB smaller on each 3090, 1 GB on
+host A's 5060 Ti, 1.4 GB on host B's 2080 Ti; same day, one run each): 2,406 tokens prefill 20.2 s (**118.9 tok/s**, A 9.21 s
++ B 10.46 s), then 512 free-running tokens at 20.7 tok/s. On the 1,338-token document with 1,536 forced tokens: prefill
+97.4 tok/s, decode 21.5 tok/s (A 21.28 + B 24.61 ms) against 22.3-22.4 with the regular configs (-4%); predictions
+1524/1537 equal to the split-20 control. With 10.0 GB on the 2080 Ti host B's prefill graph failed to allocate (1.19 GB free).
+
+Bits per weight of the files compared (551.9 B parameters, Engram excluded; read from the GGUF headers):
+
+| file | size | whole | experts | non-expert |
+|---|---:|---:|---:|---:|
+| GSQ-RCO IQ2_XXS | 138.2 GB | 2.00 | 1.94 | 5.94 |
+| UD-IQ1_M (shards 1-4 of 5; 5 is the shared Engram) | 139.8 GB | 2.03 | 1.95 | 7.31 |
+| UD-IQ2_XXS | 165.3 GB | 2.40 | 2.31 | 8.11 |
 
 DeepSeek-V4.1 Flash UD-IQ2_XXS prefill, RTX 3090 + RTX 5060 Ti, 2026-12-04, b57d9b47 plus uncommitted changes, `generic-buf118` config, two runs per arm, three unseen prompts (1,040 / 867 / 1,060 tokens),
 forced decode tokens: `deepseek_prefill_expert_rounds = 7` + `deepseek_prefill_helper_slots = 18` (rounds also on the 5060 Ti) gives 60.3 / 77.6 / 87.5 tok/s against 54.0 / 66.9 / 75.8 with 12 rounds and
@@ -2414,3 +2662,347 @@ Time scales with physical cores (6) and not with hyperthreads, and more experts 
 bound by the IQ3_XXS/IQ2_S dot-product kernels (~3.5 GB/s per core), not by thread sync or DDR. These kernels
 already carry our AVX-512 patches (0017 IQ3_XXS, 0037 IQ2_S), so a new kernel is not a cheap lever; the remaining one
 is a CPU-faster quant (e.g. Q2_0 with the VNNI kernel, patches 0001/0016) for the CPU-resident experts (new GGUF).
+
+### DeepSeek V4.1 Flash two-host: single-host defaults A/B (2026-12-14, `ccf3a9cc`)
+
+GSQ-RCO IQ2_XXS + Engram IQ4_NL; host A RTX 3090 + RTX 5060 Ti (layers 0-19, Xeon W-2235), host B RTX 3090 + RTX 2080 Ti
+(layers 20-39, Xeon W-2255), 10 GbE; one binary built for sm_75/86/120a and copied to host B. `best_*` configs, warm runs.
+
+| run | h2d, no prefill rounds (best_* configs) | auto/split CPU lane + 7 prefill rounds + 18 helpers |
+|---|---|---|
+| plain decode, long document, 1,536 forced tokens | **29.7 tok/s** (A 14.28 + B 18.87 + link 0.54 ms) | 25.0 (A 16.75 + B 22.76 + link 0.56 ms) |
+| prefill, 1,338 tokens | **166.3 tok/s** | 123.0 |
+| pipelined DSpark, benchmark prompt, 512 tokens | **41.1 tok/s** (74.2% hits) | 33.1 (78.9% hits) |
+
+The single-host defaults lose on two hosts: each host keeps all its experts in RAM and its 800 dynamic VRAM slots cover 20
+layers, so uploaded misses are reused (host A 13,211 swap-ins vs 9,304 with the lane), while the CPU lane recomputes
+them every token on cores shared with attention and network threads. The two-host configs keep h2d (commented there).
+First runs after a cold start were lower (plain 28.4, DSpark 36.9). Host A's RTX 5060 Ti during DSpark decode: 9,780 MiB
+before the 4.93 GB draft, 15,054 of 16,311 MiB with it (~1.2 GB margin, not over-reserved); plain leaves ~6.5 GB unused.
+
+## DeepSeek V4.1 size-class VRAM cache, merged small classes, and wait clock warm-up (2026-12-16)
+
+Committed source: worktree `/home/ray/Projects/ZeroMoE/.worktrees/dsv41-two-host`, branch `perf/dsv41-two-host`,
+commit **`efdb52b644f886411fb007ce6a42d0202219bde6`** (clean; no dirty files in build paths; merged into
+`master` by `757ddfa9`, with docs-only `44c49b22` added on top and identical build-path tree).
+Measured binary: **`c1e10146079fde98777dccaa122c52dc6b2720ab715b567709b6f3a96c135b04`**
+(`build_bins/zeromoe-c1e10146`, provenance PASS both hosts, GGML base `a48159cd9903ccaaa585f393ec086a0a921d89b5`,
+patch manifest `7a12199a5152047caca91cb7ff206c34e492e35f9863bd206bc0e194d0675905`, `libggml-base` `8d2a9e7f…`).
+(The docs/design guide added after this commit is docs-only outside build paths.)
+Hosts: A RTX 3090 + RTX 5060 Ti, B RTX 3090 + RTX 2080 Ti, split 20; CPU governors `performance` on both.
+Model: DeepSeek-V4.1-Flash-1017 GSQ-RCO IQ2_XXS + Engram IQ4_NL (`best_a_plain`/`best_b` configs, 1100 dynamic
+slots, rounds 7, helper 0, `deepseek_miss_upload_device = 0`); host A reads local NVMe copy, host B its local copy.
+Long workload: 1,338 prompt tokens, 1,536 forced decode tokens. Runs are under
+`build_mtp_results/2026-11-23-dsv41-rdma-overlap/`.
+
+### Size-class layout / merge decision
+
+- `deepseek_size_class_merge_min_layers` defaults to **2**: only single-layer classes merge, with a 10% group
+  padding cap; each merged pool stride is the row-alignment LCM of all members. Per-host stride padding is logged:
+  GSQ A 0 B, B 122,757,120 B (0.176% of B's per-layer expert bytes); UD A and B 0 B.
+- Threshold trials on GSQ (all with 1100 slots):
+  - threshold 4: padding A 5.16% / B 5.63%; pins 2906 / 1899; deferrals A 0 / B 0-1; prefill 167.5-168.7, decode 31.7-31.8
+  - threshold 3: padding A 5.16% / B 1.63%; pins 2906 / 2017; deferrals A 0 / B 192; prefill 169.2, decode 32.2
+  - threshold 2 (adopted): padding A 0% / B 0.18%; pins A 3113 / B 2062; deferrals A 250 / B 417; prefill 168.8, decode 32.7
+- Deferrals were not the prefill bottleneck (threshold 2 has the most and the best prefill); single-layer class
+  capacity and the idle-GPU wake stall were. The 10% cap keeps UD's single-layer class standalone; without it UD
+  merged a 1-layer into a 10-layer class and padding jumped to 9.78% (6.9 GB, pins 2842 -> 2518, decode 25.4).
+
+### Committed-binary results (source `efdb52b6`, binary `c1e10146`)
+
+| Run | Prefill tok/s | Decode tok/s | Notes |
+|---|---:|---:|---|
+| `dec16-sizeclass-gsq-commit2` | **169.0** | **32.7** | 7918.6 ms; A 13.75 + B 16.29 + link 0.51 ms |
+| `dec16-sizeclass-gsq-commit3` | **168.8** | **32.8** | 7927.1 ms; A 13.75 + B 16.24 + link 0.50 ms |
+| `dec16-sizeclass-gsq-commit4` | **169.0** | **32.8** | 7919.4 ms; A 13.77 + B 16.28 + link 0.48 ms |
+| `dec16-sizeclass-gsq-commit1` (outlier) | 143.8 | 31.2 | Host A compute 4983 ms (normally ~3600); B normal 4014 ms |
+| old-layout baseline 3 runs (`dec15-gsq-*long`) | 166.6 median | 31.4 median | prefill 8030.4/8033.5/8031.4 ms; bin `a08a0f2d`/`dfb65537` |
+| `dec16-sizeclass-ud-commit1` | **100.9** | **26.0** | UD plain, committed `deepseek41_ud_split20_a_plain/b` configs |
+| `dec16-sizeclass-ud-rel-all` | **101.1** | **26.1** | UD full decode release (`dynamic_decode=100000`), no gain |
+| `dec16-sizeclass-gsq-dspark1` | — | **40.83** | 512 tokens, 398 hit / 113 miss; 12.73 s wall; old 41.56 (range 37.0-41.6) |
+| `dec16-sizeclass-ud-dspark1` | — | **35.15** | 512 tokens, 414 hit / 97 miss; 14.76 s wall; old 33.87 (range 34-35.7) |
+
+- Forced decode output vs old-layout baseline: **1526-1529 / 1537** tokens match (expected expert-layout delta range).
+- **Honest wait clock warm-up accounting**: the old shared-pool layout never sent a first slab H2D to the idle secondary
+  GPU and had no wake stall. Without the wait warm-up, size-class prefill is about **166 tok/s** (same as old layout);
+  the +1.7% prefill improvement above comes from keeping GPUs at working clocks during the master's first-range compute.
+  `keep_gpus_warm_while_waiting` now starts only **after `listener.accept` returns when the master connects** and stops
+  at the first `on_step`; measured wait is **5.40 s** (log `[GPU] Wait clock keep-warm: 2 GPU(s) active for 5.40 s`),
+  not while the server sits idle waiting for a connection (an earlier 217-222 s idle spin was rejected). B layer-20
+  upload loop drops from ~107 ms to ~2.2 ms with the warm-up.
+- **Cross-model 0047 check**: GLM-5.3-Flash-AJ-IQ2_XXS, single GPU, config
+  `glm53flash_AJ_IQ2XXS_wholelayer8_cpu.toml` copy with `moe_cache_gb=12.0`, 23-token prompt, 8 greedy tokens,
+  patched libs (`8d2a9e7f…`) vs unpatched `build_master_ggml12` libs (same GGML `a48159cd…`, no hint symbol):
+  identical output `DNS: Domain Name System\n\n##`.
+
+### Follow-up design
+
+The UD decode gap is tracked in `docs/design/deepseek41-decode-cache-policy.md` (committed separately): victim ranking
+at the current pin budget first, then pin release, validated on held-out prompts toward the 30 tok/s UD target.
+Existing shared-pool/layer-local deletion and re-pin/pin-release unification remain follow-up work.
+
+### Decode-cache policy follow-up status (2026-12-16, unmerged)
+
+On the cleanup binary (`44c49b22` / `cc582ae1…`, same build paths as merged `757ddfa9`), the config-only victim-ranking
+sweep on UD plain gave: `expert_evict_freq_bonus` 4096 = 26.3 decode / 100.8 prefill; 64 = 26.0 / 100.8; 0 = 26.0 /
+100.7 (governors `performance`). The opt-in decode-demand ranking policy was then implemented on unmerged branch commit
+`ca5f4e81` (`deepseek_decode_evict_policy` = `current` default / `bounded` / `lru`); candidate timing is pending because
+a host reboot reset both CPU governors to `powersave`. The merged master does not include `ca5f4e81`.
+
+## DeepSeek V4.1 UD-IQ1_M single-host prefill at 16K tokens, RTX 3090 + RTX 5060 Ti (2026-12-19)
+
+Model `DeepSeek-V4.1-Flash-1017-UD-IQ1_M-00001-of-00005.gguf` (UD-IQ1_M), host A (RTX 3090 24 GB + RTX 5060 Ti 16 GB, PCIe gen 3 x16/x8,
+Xeon W-2235, ~125 GiB RAM), prompt-skip closure on, Basalt's 16,384-token community fixture, `--bench-ngen 8`, branch
+`perf/dsv41-prefill-closure` at `a1547c7e`. Goal was 1,000 tok/s; **not reached**. Prefill is the engine's `[PREFILL]` line; every row is the full
+16K prompt. Config: `single-host-a-res-v3.toml` (3090 `moe_cache_gb = 12.5`, 5060 Ti 14.5), `ZEROMOE_DSV41_PREFILL_ATTN_SUB=2048`,
+`ZEROMOE_DSV41_PREFILL_MOE_SUB=2048` (temporary env toggles) for the 8,192-row rows.
+
+| change | 16K prefill | note |
+|---|---|---|
+| 3,072-row chunks (starting point) | 306.6 tok/s | |
+| 6,144-row chunks | 381.2 tok/s | |
+| 8,192-row chunks | 442.7 tok/s | |
+| + `full_moe_vram_dynamic_slots = 500` | 487.9 tok/s | |
+| + `full_moe_vram_dynamic_slots = 700` | **524.3, 524.7 tok/s** | decode 18.5 tok/s; `check_full_graph_moe_run.py --full-fit` PASS; min MemAvailable 6.0 GB |
+| 850 / 770 (+ larger VRAM caches) dynamic slots | host OOM kill | 700 is the ceiling at this host RAM |
+| ping-pong rounds, helper slots 8 / 60, one 16,384-row chunk | lost / OOM / does not fit | see `build_mtp_results/2026-12-18-dsv41-iq1m-hosta/STATUS.md` |
+
+Parity against the previous binary (`c6deb28e`, 8K prompt, 8 decode steps; llama.cpp cannot load this model on host A): defaults at 3,072 rows are bit-exact
+(cosine 1) since `a1547c7e`; 8,192 rows, attention sub-slicing and dynamic slots reorder rounding (cosine 0.98-0.997, top-1 8/8), the same spread the old binary
+shows between 2,048 and 3,072 rows. No teacher-forced llama.cpp comparison for this model on host A.
+
+### Dynamic-slot split between the two cards (2026-12-20, `full_moe_vram_dynamic_primary_weight`)
+
+The 16K profile showed the route node stages a layer's misses in the dynamic slots on both cards (layer 10: 87 on the 3090, 100 on the
+5060 Ti), and the 5060 Ti chain (upload ~7 GB/s, then expert matmul ~1.9x slower) was the critical path of every heavy layer. The new root key
+`full_moe_vram_dynamic_primary_weight` (default 1 = proportional to physical slots, unchanged behaviour) gives the decode/graph GPU a larger share
+of the dynamic reserve. Same config as the table above (500 dynamic slots, 8,192-row chunks, `host_ram_gb = 124.5`), 16K prompt:
+
+| weight | 3090 / 5060 Ti dynamic slots | 16K prefill |
+|---|---|---|
+| 1 | 232 / 268 | 487.6-487.9 tok/s |
+| 2 | 316 / 184 | 534.8 |
+| **4** | 387 / 113 | **571.4** (562.1 via the config key, `check_full_graph_moe_run.py --full-fit` PASS) |
+| 6 | 419 / 81 | 563.1 |
+| 16 | 466 / 34 | 546.4 |
+
+Parity vs the previous binary (`c6deb28e`, 8K prompt, 8 decode steps): cosine 0.989-0.997, top-1 8/8, the same rounding-order band as the other variants.
+A 700-slot run at weight 4 was killed by the host (exit 137, the known host-RAM edge); use 500 slots with this setting. Goal of 1,000 tok/s still not reached.
+
+
+### Next-layer prefetch through the post-merge gate (2026-12-20)
+
+The route node's lookahead issued uploads for the next layer only while the current layer's staged experts left dynamic slots free; on 36 of 40
+layer-chunks they did not (`prefetched=0`), and the loop stopped at the first failed upload. Now the remaining pilot candidates wait for the
+prefetch gate, which runs after the layer's FFN merge, releases that layer's slot holds (the copy streams already wait on the gate event) and then
+issues the uploads, so they overlap the next layer's attention. Same config as above (weight 4, 500 dynamic slots, 8,192-row chunks), 16K prompt:
+**605.7 tok/s** (was 562-571), demand misses 9,612 -> 4,740, layer-chunks with prefetch 5/40 -> 40/40, `check_full_graph_moe_run.py --full-fit` PASS, decode 18.7 tok/s.
+Parity vs `c6deb28e` (8K prompt, 8 steps): cosine 0.984-0.996, top-1 8/8. Goal of 1,000 tok/s still not reached.
+
+### One cross-GPU return per layer in prefill (2026-12-20)
+
+The 16K profile (`p8`) showed each heavy layer returning two [D, S] f32 partial sums from the 5060 Ti to the 3090 through host memory (~25 ms each at
+8,192 rows): the first-pass pool branch, then the helper's running sum. The first-pass branch now stays on the 5060 Ti and is added to the helper sum
+before the single return; the round nodes still wait for it. 16K prefill **628.9 tok/s** (was 605.7; weight 4, 500 slots, 8,192-row chunks),
+`check_full_graph_moe_run.py --full-fit` PASS, decode 18.3 tok/s.
+Parity vs `c6deb28e` (8K prompt, 8 steps): 0.968-0.996, top-1 8/8. At 3,072 rows with defaults, where the previous commit was bit-exact (cosine 1), this change gives
+0.969-0.996: the difference is only the fp32 summation order of the partial sums (the old binary's own 2,048 vs 3,072 rows spread is 0.990-0.997).
+Goal of 1,000 tok/s still not reached.
+
+### 1214 model: host-side gaps, masked-route skip, fused indexer and activation (2026-12-20)
+
+Model `DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf` (local copy of the 1214 UD-IQ1_M upload) with the **1017** Engram sidecar
+`DeepSeek-V4.1-Flash-1017-engram-IQ4_NL.gguf` (test only; the 1214 Engram file was not copied before host B went down). Host A (RTX 3090 +
+RTX 5060 Ti, PCIe gen 3), same 16K fixture and env toggles as above, `single-host-a-1214.toml` + `full_moe_vram_dynamic_slots = 500`,
+`full_moe_vram_dynamic_primary_weight = 4.0`, `prefill_batch_tokens = 8192`, `graph_engram_cache_mb = 400`. Single runs unless noted;
+branch `perf/dsv41-prefill-closure` (temporary timing probes in two WIP commits, to be reverted before merge).
+
+| change (commit) | 16K prefill | note |
+|---|---|---|
+| baseline `322ae8e4` on the 1214 model | 623.1 tok/s | |
+| skip the duplicate Engram row refill, parallel graph-input copy (`cd1ffc61`) | 665.5 | the cached path refilled rows the build had just filled (0.6 s per chunk) |
+| read later chunks' Engram rows during chunk 1 (`0707bd2c`) | 670.5 | noise on this fixture (its second half repeats the first); kept for non-repeating prompts |
+| skip masked routes in the first expert pass (`9d7ecb6f`) | 697.1 | 8K prompt 603.5 -> 632.1 |
+| fused lightning indexer (`GGML_OP_LIGHTNING_INDEXER`) for the block scores (`9c07d905`) | 723.7 | removes the permute copies (`cpy_scalar` 1.47 s); chunk-2 workspace 4.65 -> 4.27 GiB |
+| pairwise join of the indexer's chunk masks (`fea64eda`) | 725.1 | exact |
+| read only the sliding window's raw KV rows; allocate the layer scratch before the first prompt (`c8f1ef6f`) | 740.4, 740.3, 742.7 | KV state 0.17 -> 0.01 s per chunk; first-prompt scratch 0.25 s out of the request |
+| batch the Engram row-cache lookups, gather straight into the graph input (`efc407ec`) | 752.9 | chunk-2 Engram fill 463 -> 151 ms |
+| one `SWIGLU_CLAMP` node for the routed clamped activation, 3090 only (`afb3b6fe`) | 760.6 | TTFT 23.1 s, decode 16.3 tok/s, `check_full_graph_moe_run.py --full-fit` PASS, provenance PASS |
+| prefill workspace cuts: planned graph-allocator placement (ggml patch 0050), in-place row joins, shared FILL shapes, KV tail outputs (`79c71aa6`..`88829ae1`) | 763.6, 764.4 | speed-neutral; 3090 graph buffer 3.23 -> 2.44 GiB at 8K, 8.67 -> 5.00 GiB at 16K |
+| the 3090's copy stream no longer waits for the FFN-input copy to the 5060 Ti (`daf2d968`) | 787.7, 791.6 | 54 route gaps 1.46 -> 0.19 s (the 3090's MoE waited behind the host-staged 160 MiB copy); full-fit PASS, provenance PASS; parity below |
+
+| extra rounds wait only for the 3090's first pass, not the 5060 Ti's (`dd34de32`) | 799.5, 797.6 | the CPU round node no longer synchronizes the helper stream (9-51 ms per layer) |
+| the 5060 Ti takes up to half of an extra round (`8a7a7734`, `3be7269a`); helper input only from this layer's copy (`d61f2e5c`) | 801.0, 807.5; clean `1ea05e17`: **802.2, 799.1** | full-fit PASS, provenance PASS; 12/24 helper slots and ping-pong (722.4) re-tested on this basis: no gain |
+
+Prefill numerics on host A (2026-12-20): moving experts between rounds or GPUs changes the fp32 summation order (~1e-5 in a few rows),
+and near-tied top-6 routes then flip (layer 1: 7 of 4,096 rows with a different expert set, 6th-place weights within 0.005). The flips
+grow through the layers, so decode logits after a placement change differ by cosine 0.97-0.999 (step 2 down to 0.78), top-1 8/8. Shown by
+same-input traces: layer 0 bitwise-close in every row, every routed expert computed exactly once, every slot's bytes equal to the GGUF,
+both GPUs' IQ1_M MUL_MAT_ID exact at prefill shapes (test-backend-ops), each placement deterministic with and without
+CUDA_LAUNCH_BLOCKING. Without the helper (`deepseek_prefill_helper_slots = 0`) the logits differ from the helper runs by the same amount.
+Compare placements with per-layer route sets, not logit cosine alone.
+
+Parity at `daf2d968` (8K prompt, 8 greedy steps): vs `par15-head` cosine 0.99898-0.999996, top-1 8/8; two runs of this binary against each other
+0.99831-0.999997, top-1 8/8, so within run-to-run noise. Ungating the 5060 Ti's copy stream as well: 784.4, 792.5 (no difference, gate kept).
+
+One 16,384-row chunk after the workspace cuts (2026-12-20): fits with caches 11.5/13.5 GB, `full_moe_vram_dynamic_slots = 260`,
+`graph_engram_cache_mb = 128`, `full_moe_host_headroom_gb = 6`: 696.5 tok/s vs 649.6 for 8K chunks at the same settings (+7.2%, rounds 366 -> 183),
+but below 764.4 for 8K chunks with 500 dynamic slots. Host RAM (each VRAM dynamic slot pushes one expert to DDR under full residency) is the limit;
+8K chunks stay the default on host A.
+
+Parity at `afb3b6fe` vs the fused-indexer run (8K prompt, 8 greedy decode steps): cosine 0.99902-0.99999, top-1 8/8 (not bitwise; run-to-run expert
+placement already changes the fp32 summation order). The masked-route skip alone: 0.99912-0.999996 vs its parent; the fused indexer: 0.99240-0.99997.
+
+Tried and rejected (do not retest on this basis):
+- Prefill borrowing of idle larger size-class dynamic slots for layers 0-4: 703.2 vs 725.1 (only class 1 is row-aligned for IQ1_M; the extra
+  MUL_MAT_ID branch and eviction of the next layer's prefetch cost more than the saved rounds).
+- `SWIGLU_CLAMP` on the 5060 Ti too: CUDA pool out of memory (GLU is not in-place in the graph allocator, the four-op chain reuses the gate/up
+  buffers); with `MOE_SUB=1024` to make room 725.4.
+- Helper slots 30 / 9: 721.1 / 707.3 (18 stays). Dynamic primary weight 6 / 3: 753.8 / 748.5 (4 stays).
+- One 16,384-row chunk: the 3090 needs an 8.67 GiB graph buffer (live-set estimate 3.85 GiB); `moe_cache_gb` 9.5 exceeds the DDR budget, 10.5 still
+  fails the graph allocation and the 16K scratch then gets the process OOM-killed.
+
+Profile at `efc407ec` (nsys, 16K): window 21.4 s, 3090 kernels 12.1 s (`mul_mat_q` 4.85, flash attention 1.79, lightning indexer 1.38, mapped return
+copy 0.59), 5060 Ti kernels 6.5 s (`mul_mat_q` 2.38, return copy to host 1.10, ids helper 0.68, clamp/silu/mul 1.31). 3090 idle: waiting on the
+5060 Ti 2.3 s, uploads only 3.0 s, peer copies 1.0 s, nothing on the GPUs 2.9 s. H2D 65.7 GB to the 3090 + 32.8 GB to the 5060 Ti per 16K prompt
+(each 8K chunk restreams most non-resident experts). Goal of 1,000 tok/s still not reached.
+
+### 1214 model: 1,000 tok/s reached (2026-12-21)
+
+Same model files, host, fixture and env toggles (`ZEROMOE_DSV41_PREFILL_ATTN_SUB=2048 ZEROMOE_DSV41_PREFILL_MOE_SUB=2048`; without them the 8K
+graph does not fit the 5060 Ti and prefill falls back to 4K chunks). Config `best-1214.toml` (= `m1214-clean1`: 8K chunks, 32 rounds, 500
+dynamic slots, primary weight 4.0, Engram cache 400 MB, 18 helper slots, `moe_cache_gb` 12.5 / 14.5) plus, from `b5d1a6b7` on,
+`deepseek_prefill_graph_staging_slots = 288`. CPU governor `performance`. Raw logs: `build_mtp_results/2026-12-18-dsv41-iq1m-hosta/`.
+
+| change (commit) | 16K prefill | note |
+|---|---|---|
+| start of the day: `1ea05e17` | 802.2, 799.1 | |
+| 5060 Ti return in 8 slices; host-staged FFN-input copy to the 5060 Ti issued from the route node (`74ab7557`) | 822.9 | |
+| pre-staged expert round: the route node copies the first overflow experts into a graph-GPU staging buffer and the helper's staging while the first pass runs; it replaces an extra round (`b5d1a6b7`, `deepseek_prefill_graph_staging_slots`) | 160 slots 882.5, 224 899.3, **288 928.2 / 926.1** | 64 slots built as an extra round instead: 810.8; 320+ slots do not fit the 8K graph workspace (352: CUDA error, 416: 4K-chunk fallback). 3090 cache 12.0 GB + 352 slots: 928.9 (no gain) |
+| f16 keys for the fused lightning indexer (tensor-core kernel instead of the scalar one, as llama.cpp's f16 cache) (`d259df1a`) | 988.1, 1002.5 | indexer 1.38 -> 0.30 s of 3090 kernel time |
+| upload the [D, S] embeddings and repeat them in the graph; skip the unused final-stream readback (`f585a977`) | 999.0, 997.8 | input copy 65 -> 17 ms, readback 60 -> 0 ms per chunk |
+| parallel HC expansion; Engram lookup before fetch (`963bdaab`) | 1027.2, 1011.1 | expansion 86 -> 31 ms, chunk-2 Engram gather 155 -> 91 ms |
+| reuse mapped host buffers across chunk graphs (`1020ef80`) | 1018.6, 1027.5; clean `1020ef80`: **1017.7, 1015.5, 1016.0** | build 294 -> 250 ms; full-fit PASS, provenance PASS (clean); TTFT 18.0 s (the first graph build, with ~1.3 s of cold Engram reads, is outside the prefill timer); RSS 110.8 GB |
+
+Parity (8K prompt, 8 greedy decode steps, `tools/compare_logits.py`): top-1 8/8 for every commit. The host-side changes stay within
+run-to-run noise (cosine 0.9915-0.99999). The pre-staged round does **not**: see "Logits depend on where experts run" below (an earlier
+version of this line said it did; those parity runs had not enabled the staging slots). The f16 indexer keys move the logits further from the old f32-key runs (step 2
+cosine down to 0.68-0.87, top-1 8/8): they change the indexer's top-k for near-tied blocks. Two f16 runs agree to 0.991-0.99999. The opt-in
+reference indexer (`ZEROMOE_DSV41_REFERENCE_PREFILL_INDEXER`, matched to llama.cpp a48159cd) already casts the keys to f16, and llama.cpp's
+fused call reads its f16 compressed cache, so f16 is the reference numerics. A teacher-forced comparison with llama.cpp on this model has not
+been run (llama.cpp cannot load it on host A).
+
+Rejected on this basis: helper slots 12 / 24 (808.9 / 822.6 vs 822.9); capping demand uploads so misses go to the pre-staged round (cap 0 /
+60: 902.0 / 917.5 vs 928: fewer experts stay cached and misses rise).
+
+Profile at `d259df1a` (nsys, 16K, 975.7 under nsys): window 16.6 s; 3090 kernels 10.1 s, 5060 Ti 5.5 s. 3090 idle 6.5 s: route nodes waiting
+for demand uploads 1.44 s (55 layers, the first layer of a chunk 153 ms), the chunk boundary 0.96 s (now ~0.6 s), extra rounds in layers 0-4
+and 38-39 ~1.5 s (layers 38/39 have 9.5 MB expert slabs). H2D per 16K prompt: 46 GB to the 3090, 21 GB to the 5060 Ti.
+
+### Chunk boundary: host work (2026-12-22)
+
+Same model files, host, fixture, config (`best-1214-v2.toml`), env toggles and governor. ggml rebuilt with the changed patch 0050
+(`build_ggml_plan2`, a48159cd). Clean `c40cf8ee`: **1060.8, 1048.5, 1057.1 tok/s** (was 1017.7 / 1015.5 / 1016.0 at `1020ef80`), TTFT
+17.0-17.2 s (was 18.0), provenance PASS, full-fit PASS. Parity: top-1 8/8, within run-to-run noise. The GPU gap between the two 8K chunks
+went from ~610 to ~285 ms:
+
+| part | before -> after (ms) | cause |
+|---|---|---|
+| graph allocation | 254 -> 49 | patch 0050 planner gathered and sorted all overlapping blocks per block; now a segment tree of merged ranges, same offsets (401 random cases), 40,000 blocks 2.7 s -> 93 ms (`9b8c1c11`) |
+| MoE node build | 133 -> 15 | the shared helper return buffer was reallocated for each of the 20 layers whose rows the prompt closure shrinks (`c40cf8ee`) |
+| Engram | 110 -> 54 | row-cache lookups shared over threads |
+| payload buffers, finite check | - | pinned sizes rounded to 512 KiB steps so the second chunk allocates none; parallel check |
+
+Not built, on the profile of this build: prefetching layers 0-1 during the boundary (chunk 2's first slices upload 3.9 GB and keep the 3090
+as busy, 320 of 455 ms, as later slices with no upload, 315-362 ms). Extra rounds are now only in layers 25-26, 30-35 (one) and 38-39
+(three); those layers are PCIe-bound (the 3090 also pulls experts from the 5060 Ti's cache peer-to-peer at 12.3 GB/s there), and staging
+is at the most the 8K graph leaves room for.
+
+### Cleaned recipe: current baseline (2026-12-22)
+
+`e952c931`: the slice sizes are config keys (`deepseek_prefill_graph_attn_sub` / `_moe_sub` = 2048), the probes and A/B switches are
+removed, and no environment toggle is needed. Config [`deepseek_v41_ud_iq1m_prefill_hosta.toml`](deepseek_v41_ud_iq1m_prefill_hosta.toml),
+RTX 3090 + RTX 5060 Ti, PCIe gen3, UD-IQ1_M + 1017 Engram sidecar (speed test only), Basalt 16K fixture, governor `performance`:
+**16K prefill 1051.8, 1045.0, 1046.1 tok/s**. Full-fit PASS, provenance PASS (clean source, ggml a48159cd).
+
+### Logits depend on where experts run (2026-12-22)
+
+A token's MoE output is the sum of six weighted experts, added in groups by where each one is computed (cached on either GPU, pre-staged,
+extra round). Float addition is not associative, so a different placement changes the last bits, and later layers amplify that (quantized
+matmuls and top-k routing). Measured on the 8K prompt, 8 greedy decode steps; top-1 matched 8/8 in every row:
+
+| comparison | lowest logits cosine |
+|---|---|
+| same settings, run twice | 0.992-0.9998 |
+| pre-staged round off, 3090 `moe_cache_gb` 12.5 vs 12.0 | 0.952-0.956 |
+| pre-staged round on vs off | 0.915-0.928 |
+
+The round itself computes the same result: at layer 0, where both runs have identical input, the MoE output of all 8,192 rows agrees to
+about 1e-7 although 246 experts went a different way. A prototype that added the six results in route order made the prefill output logits
+bit-identical with the round on and off (2,048-token chunks), so addition order was the whole prefill difference and the two GPUs' kernels
+agree. It was not adopted: keeping results per route needs much more VRAM, the chunk falls back to 2,048 tokens and 16K prefill drops to
+515 tok/s (round on 1056, round off 905). Decode was not covered by the prototype. The round stays on.
+
+Consequence for validation: compare placements only with this spread in mind, and keep placement fixed when a change must reproduce logits.
+No teacher-forced llama.cpp comparison exists for this model on host A.
+
+### Two-host prefill, split 20, 1214 UD-IQ1_M (2026-12-22)
+
+Host A RTX 3090 + RTX 5060 Ti (layers 0-19, CPU `performance`), host B RTX 3090 + RTX 2080 Ti (layers 20-39, CPU `powersave`), 10 GbE,
+PCIe gen3. DeepSeek-V4.1-Flash-1214 UD-IQ1_M + 1017 Engram IQ4_NL (speed test only). `long2-prompt-tokens.txt` (2,406 tokens, one prefill
+step), 16 forced decode tokens. `master` `5ee3d1f7` against branch `a4e193f4`, same day, same configs (the UD-IQ2_XXS split-20 longprompt
+closure configs with the model paths replaced; not tuned for this model).
+
+| prompt closure | `master` | branch |
+|---|---|---|
+| off | 134.5, 136.6 tok/s | 152.6, 156.5 tok/s |
+| on | 136.6, 138.0 tok/s | 176.8, 176.1 tok/s |
+
+Both hosts passed the full-fit gate in all eight runs; provenance PASS. All eight runs predicted the same 17 token ids (logits and hidden
+states were not compared). `master` logs 4 `dummy preflight failed` errors per run (the run completes), the branch none. One further
+`master` run did not start (host A had not yet released the previous run's RAM) and was repeated. The single-host slice and staging keys
+are not set in these configs. Raw logs and configs: `build_mtp_results/2026-12-22-dsv41-two-host-prefill/` (`iq1m-*`).
+
+### Single-host decode session, UD-IQ1_M 1214, bounded hybrid + EFT (2026-12-24)
+
+Host A RTX 3090 + RTX 5060 Ti (PCIe gen3 x16/x8), 124.5 GiB host RAM. Model
+`DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf` with the 1017 Engram IQ4_NL
+sidecar. Settings: `full_moe_vram_dynamic_slots = 1662`,
+`full_moe_ddr_backup_slots = 735`, `expert_hit_decay_interval = 8192`,
+`expert_evict_freq_bonus = 4096`, `deepseek_decode_upload_eft = true` (upload each
+decode miss to the GPU whose H2D queue finishes first), `freeze_usage_stats = true`.
+Pins are the broad9 set surveyed from the same session document, so this workload is
+partly in-sample. Workload: the 8-turn session, prompts 1,680-2,287 tokens, up to 640
+generated tokens per turn (4,766 total, EOS stops), binary `e210bd31` on branch
+`perf/dsv41-iq1m-decode`.
+
+| run | decode tok/s | prefill tok/s | decode misses/token | decode D2H/token |
+|---|---:|---:|---:|---:|
+| 740-slot all-COPY baseline | 16.63 | 204.3 | 54.77 | 0 |
+| hybrid bounded COPY/MOVE, 1-in-5 placement | 17.50 | 196.8 | 46.88 | ~10 |
+| hybrid bounded COPY/MOVE + EFT | **18.68** | 200.9 | 46.78 | 11.04 |
+
+EFT per-turn decode: 19.25, 18.01, 17.99, 18.21, 18.92, 18.45, 19.46, 19.15 tok/s.
+Full-fit gate PASS, 0 fallback swap buffers, 0 decode MOVEs. A teacher-forced A/B
+(8 turns x 160 forced tokens, same binary family settings) gave EFT 18.36 tok/s
+against 17.20 tok/s for 1-in-5 placement, faster in 8/8 turns; repeat EFT runs gave
+18.34 / 18.32 tok/s. Deferring decode D2H to quiet layers was implemented and removed
+after measuring -4.8% decode. `ZEROMOE_DSV41_VERIFY_EXPERTS=1` PASS on these runs
+(every DDR and VRAM expert byte-identical to the model file); this is not a
+teacher-forced llama.cpp logit comparison, and repeated same-setting runs are not
+route-bitwise stable. Artifacts:
+`build_mtp_results/2026-12-22-dsv41-iq1m-hosta-decode/hybrid-eft-640/` (config
+`session-hybrid-2000-b735-eft.toml`).
+
+### MiniCPM5-15B-A2.5B IQ2_M, all on one GPU (2026-12-25)
+
+Commit `049b1407`, bartowski `MiniCPM5-15B-A2.5B-IQ2_M.gguf` (5.41 GiB). Decode: 512-token prompt, 512 greedy tokens,
+context 1024, graph time. Prefill: random tokens, 512-token batches. Reference: llama.cpp `a48159cd9`.
+
+| GPU | Steady decode tok/s (llama.cpp) | Prefill 512 tok/s (llama.cpp) | Prefill 2048 tok/s (llama.cpp) |
+|---|---|---|---|
+| RTX 3090 | 203.5-204.2 (205.9) | 6,662 (6,556) | 6,029 (6,377) |
+| RTX 5060 Ti | 150.0 (149.0) | 4,680 (4,627) | 4,349 (4,550) |
+
+Teacher-forced logits are bitwise equal to llama.cpp on both GPUs. Scope and method: `docs/models/minicpm5-15b.md`; logs:
+`build_mtp_results/20261225-minicpm5-049b1407-pp512-tg512/`.

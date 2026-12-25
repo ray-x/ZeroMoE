@@ -54,6 +54,30 @@ The wire dtype is the engine's boundary dtype (F32 today). **No lossy boundary c
 per `CLAUDE.md`, small rounding changes can flip routed experts, and the bandwidth is not the
 bottleneck (section 7). INT8 or FP16 boundary requires a same-input A/B first.
 
+### Adjustable DeepSeek split (2026-12-14)
+
+The split no longer has to be layer 20. A compressed layer reads the compressed KV cache of its
+KV source and the block selection of its index source (GGUF `kv_source_layers` [2,8,14,20],
+`index_sources` [2,8,14,20,24,28,32,36]; ratios 0 for layers 0-1, 2 for 2-19, 1 for 20-39).
+Layers 21-39 all read layer 20's cache, so a cut inside 20-39 used to be impossible.
+
+`dsv41_layer_range()` (`models/deepseek/dsv41_layer_range.hpp`) now accepts a range whose KV
+source lies in an earlier range when that source has ratio 1 (one committed row per token, no
+pending compressor state), as long as every index source is in range. Valid cuts: 8, 14, 20,
+24, 28, 32, 36. For a cut at 24-36 the earlier range sends layer 20's committed rows (compressed
+key, F32 `[qk_nope + qk_rope]` = 512, plus indexer key, F32 `[128]`; 640 floats per token)
+after the HC carry on every message: prefill, decode, pipelined DSpark and verify. The later range
+keeps a mirror of layer 20's cache (`CompSource.mirrored`) and writes the rows through the same
+`set_rows` / staging / commit path as the owner. Both hosts log `[DSV41-RANGE]` with the mirrored
+or sent source.
+
+Measured on host A (RTX 3090 + 5060 Ti) and host B (RTX 3090 + 2080 Ti), UD-IQ2_XXS: split 24 gives
+99.48% of split 20's predictions (same-split noise floor 99.41%) but is slower, because host A's
+cache does not hold 24 layers (`configs/bench/perf-baselines.md`, 2026-12-14). Use a later cut when
+the second host is weaker, for example a single smaller GPU, so that it gets fewer layers. Host A's DDR budget must
+cover the larger range (`require_full_moe_residency` with `expert_repin` keeps every expert of
+the range in DDR: about 85 GB for layers 0-23).
+
 ## 3a. Phase-2 code findings (2026-11-03, read from `models/deepseek/ggml_deepseek_v41_graph_decode.cpp`)
 
 * **The layer loop is simple to range-limit.** `build()` runs `for l in [0, n_layers)` over `DsvHcPlan::build_layer`,

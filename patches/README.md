@@ -44,6 +44,8 @@ it does not carry a modified copy of ggml.
 | `0036-ggml-cuda-batched-reference-q8k-experts` | extend the opt-in reference projection over routed rows while retaining per-token Q8_K arithmetic | `ggml-cuda/reference-q8k.cuh` |
 | `0038-ggml-cuda-inkling-fusions` | fused Inkling 2 CUDA chains (short conv, depth mix, loop controller, L2 clip, situ) backported from llama.cpp `0e4e925e8` (#33060) | `ggml-cuda/ggml-cuda.cu`, `ggml-cuda/inkling2.cu`, `ggml-cuda/inkling2.cuh`, `ggml-cuda/norm.cu`, `ggml-cuda/norm.cuh` |
 | `0039-ggml-cuda-inkling-depth-mix-vec4` | `float4` Inkling 2 depth_mix, backported from llama.cpp `994cc45e3` | `ggml-cuda/inkling2.cu` |
+| `0047-ggml-cuda-mmq-pool-share-hint` | optional per-layer slot-share hint in `op_params[5]` of a pooled `MUL_MAT_ID` weight view for MMQ `J_best` | `ggml.h`, `ggml.c`, `ggml-cuda/mmq.cu` |
+| `ggml-host-node/0005-ggml-sched-gpu-cross-device-async-splits` | skip previous-split synchronization only for no-input splits across distinct GPU backends; their allocators and tensor dependencies are independent | `ggml-backend.cpp` |
 | `0014-ggml-build-commit-provenance` | preserve the pinned GGML base revision in copied build trees without `.git` | `CMakeLists.txt` |
 | `0011-ggml-cuda-mestream-bridge-compat` | bridge-only compatibility hunk for newer upstream context | `ggml-cuda/ggml-cuda.cu` |
 | `0012-ggml-impl-export-graph-view` | export graph view from shared ggml | `ggml-impl.h` |

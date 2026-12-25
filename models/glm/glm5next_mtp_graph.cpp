@@ -277,6 +277,8 @@ std::shared_ptr<MtpGraphState> build(std::shared_ptr<StreamingEngine> owner,
   }
   g->device_weight_bytes = ggml_backend_buffer_get_size(g->dense.buffer);
   g->device_state_bytes = ggml_backend_buffer_get_size(g->state.buffer);
+  zeromoe::live::claim(g->dense.buffer, g->device, zeromoe::live::Region::Draft, ggml_backend_buffer_get_size(g->dense.buffer));
+  zeromoe::live::claim(g->state.buffer, g->device, zeromoe::live::Region::Draft, ggml_backend_buffer_get_size(g->state.buffer));
   ggml_backend_buffer_set_usage(g->dense.buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
   const auto upload_started = std::chrono::steady_clock::now();
   for (const auto &[tensor, source] : uploads)

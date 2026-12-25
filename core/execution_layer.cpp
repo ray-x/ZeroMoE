@@ -396,6 +396,16 @@ double diag_get_decode_layer_input_ms() {
 // Main layer-by-layer forward pass with pre-allocated scratch,
 // speculative pilot prefetch, and performance instrumentation.
 // ============================================================
+// Size the calling thread's layer scratch for an S-row prefill chunk before the first prompt: the first
+// prefill otherwise spends ~0.25 s inside its own timing window allocating and zeroing it (host A,
+// DeepSeek V4.1 8K chunks). The scratch only grows, so later prompts reuse it unchanged.
+bool prewarm_layer_scratch(StreamingEngine &engine, int S) {
+  if (S <= 1) return true;
+  const auto &c = engine.model_file.architecture_config;
+  return g_layer_scratch.resize(S, c.hidden, c.n_experts, c.moe_inter, c.topk, c.n_expert_shared,
+                                c.dense_inter);
+}
+
 void layers_forward_gguf(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
                          LockFreePrefetcher &async_io_queue,
                          float *hidden_states, int S, int pos_base,

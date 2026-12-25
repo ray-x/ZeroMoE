@@ -3,6 +3,7 @@
 // layout.
 #pragma once
 #include "logger.hpp"
+#include "memory_reserve.hpp"
 #include "resident_memory_policy.hpp"
 #include "graph_settings_config.hpp"
 #include "expert_promotion_mode.hpp"
@@ -78,6 +79,7 @@ struct EngineConfig {
   // Graph settings supplied through --graph-<name>; applied after legacy env.
   zeromoe::graphsettings::CliValues graph_cli_settings;
   bool serve_api = false;
+  bool live_telemetry = false;  // --telemetry: publish live state to /dev/shm (docs/live-telemetry.md)
   std::string api_host = "127.0.0.1";
   int api_port = 8080;
   std::string api_model = "zeromoe";
@@ -1331,6 +1333,14 @@ struct EngineConfig {
   // Optional per-run override for startup admission headroom, in GiB.
   // Zero preserves preflight's default max(20 GiB, 5% of budget).
   double host_ram_startup_margin_gib = 0.0;
+  // How much host RAM to leave free: GiB (`12`, "12GiB") or a share of total RAM ("10%"). The expert pool of the graph families sizes
+  // itself from available RAM minus this. Unset keeps each family's own default margin. Replaces hand-sized pool settings
+  // (graph_offload_ddr_gib); see docs/design/config-simplification.md.
+  std::string host_ram_reserve;
+  // How much VRAM to leave free on each GPU: GiB or a share of that GPU's VRAM ("10%"). When a dual-role or MoE GPU has no moe_cache_gb
+  // and no moe_cache_reserve_gb, its expert cache fills the VRAM left after the dense weights minus this. Unset keeps today's
+  // derivation. Replaces [[gpus]] dense_gb, kv_cache_gb, moe_cache_gb and moe_cache_reserve_gb (docs/design/config-simplification.md).
+  std::string vram_reserve;
 
   // Optional hard limit for the logical number of MoE expert slots in the
   // host-RAM tier, counted across all MoE layers.  0 = let the byte-aware
@@ -1362,11 +1372,60 @@ struct EngineConfig {
   // Per-hit bonus in the VRAM expert cache's eviction score (last_used_clock + hits * bonus); 64 = one hit is worth
   // 64 accesses of recency. The DeepSeek two-host long-session recipe uses 4096.
   int expert_evict_freq_bonus = 64;
+  // Number of VRAM cache hits between global hit_count halvings (0 disables decay). The historical constant is
+  // 4096; a longer interval keeps frequency signal through longer decode runs (offline decayed-LRFU study).
+  int expert_hit_decay_interval = 4096;
+  // Pre-warm LRFU hit counts from the pin-file usage counts on upload: released startup pins keep their
+  // historical frequency score instead of starting at zero, so full decode pin release remains protected.
+  bool expert_pin_release_prewarm = false;
+  // DeepSeek size-class decode-demand victim ranking (default current keeps
+  // eviction_score unchanged): "current", "bounded" (last_used_clock +
+  // min(hits, cap) * bonus), or "lru" (last_used_clock only). Scoped to
+  // decode demand uploads; re-pin and speculative/prefetch keep eviction_score.
+  std::string deepseek_decode_evict_policy = "current";
+  int deepseek_decode_evict_freq_cap = 8;
+  int deepseek_decode_evict_freq_bonus = 64;
+  // Aging window (decode tokens) for the per-(layer, expert) CPU-served
+  // decode-miss reuse counter used by the admission experiment logs.
+  int deepseek_decode_cpu_reuse_window = 64;
+  // Opt-in decode CPU-miss admission: after a CPU-served DDR expert repeats
+  // within the reuse window, try a normal demand upload when an eligible
+  // victim on the destination GPU is no hotter than the observed reuse
+  // count. Failed admission falls back to the CPU lane.
+  bool deepseek_decode_cpu_admission = false;
+  int deepseek_decode_cpu_admission_min_misses = 2;
+  int deepseek_decode_cpu_admission_copies_per_token = 1;
+  // Opt-in diagnostic tags for upload attribution and merge readiness A/Bs:
+  // logs each demand/speculative/prefill/repin copy with layer/pos/destination
+  // and per-layer CPU submit/worker/ready timestamps.
+  bool deepseek_decode_profile_tags = false;
+  // Opt-in merge-readiness A/B: classify CPU misses and submit the CPU lane
+  // job before dispatching demand uploads, instead of after the upload loop.
+  bool deepseek_decode_cpu_early_submit = false;
+  // Prediction-only next-layer prefetch trial on the active GPU-HC decode
+  // graph. Computes one predicted next-layer expert per listed target layer
+  // (default 35..39) on the GPU, reads it back and logs it without transfers.
+  bool deepseek_decode_prefetch_predict = false;
+  std::vector<int> deepseek_decode_prefetch_layers;
   // Leave this many VRAM cache slots unfilled and evictable for graph-time
   // staging. Strict residency places the corresponding source experts in
   // DDR so a graph upload cannot evict the only resident copy.
   int full_moe_vram_dynamic_slots = 0;
   bool full_moe_vram_dynamic_slots_explicit = false;
+  // Bounded COPY/MOVE for strict residency (0 = off: every dynamic slot keeps its DDR copy). N > 0 boot-loads
+  // (dynamic - N) dynamic slots VRAM-only, so DDR holds only N copies of dynamic experts. Evicting a VRAM-only
+  // expert writes it back to DDR asynchronously and drops the DDR copy of the hottest backed expert of that size
+  // class to recover the host buffer, so DDR use does not grow with full_moe_vram_dynamic_slots.
+  int full_moe_ddr_backup_slots = 0;
+  // Two vault GPUs, size-class pools: how much more of the dynamic reserve GPU 0 takes than its share of the slots
+  // (1 = proportional). Prefill stages a layer's misses in these slots on both cards; the 3090 uploads and computes
+  // them faster than the x8 5060 Ti, so the balance matters (DeepSeek V4.1 IQ1_M, host A, 16K prefill: 1 -> 487.6,
+  // 2 -> 534.8, 4 -> 571.4, 6 -> 563.1, 16 -> 546.4 tok/s).
+  double full_moe_vram_dynamic_primary_weight = 1.0;
+  // DeepSeek compact cache: evictable slots wanted during decode (0: same as full_moe_vram_dynamic_slots). Above the
+  // prefill count, the first decode step unpins each layer's coldest startup pins; the next prefill re-pins those
+  // still resident. Prefill keeps its pins (fewer uploads), decode gets more reusable slots (fewer misses).
+  int full_moe_vram_decode_dynamic_slots = 0;
   // Preserve host budget for prompt activations and request scratch after
   // the full DDR expert complement has been placed.
   double full_moe_host_headroom_gb = 0.0;
@@ -2258,14 +2317,37 @@ std::string log_prompts_dir;
 std::string deepseek_trace_dir;
 bool free_dense_host_copies = true;  // keep one copy of each dense weight: free the host copy once a GPU holds it (except tensors host paths read); see core/dense_host_copies.hpp
 int deepseek_miss_upload_device = -1;  // DeepSeek decode: preferred CUDA device for expert uploads on a VRAM miss (-1: round robin over the GPUs)
-int deepseek_pin_device = -1;  // DeepSeek startup pins fill this CUDA device's slots first (-1: no preference)
-int deepseek_prefill_expert_rounds = 7;  // DeepSeek prefill: extra GPU rounds per layer for experts without a VRAM slot (0: CPU lane)
+bool deepseek_decode_upload_eft = false;  // DeepSeek decode: pick the GPU whose copy_stream finishes the H2D earliest (overrides 1-in-5 / preferred device)
+bool deepseek_shared_dynamic_split = false;  // DeepSeek size-class cache: spread the shared evictable reserve across GPUs instead of putting it all on the core GPU
+  // Opt-in long-prefill row pruning (Basalt prompt skip). Requires the
+  // worker to receive the absolute prompt end with each chunk; zero keeps
+  // the legacy protocol and full-row graph.
+  bool deepseek_prompt_skip = false;
+  bool deepseek_prompt_skip_closure = false;
+int deepseek_pin_device = -1;  // DeepSeek startup pins fill this CUDA device's slots first (-1: no preference); when it equals
+                               // deepseek_miss_upload_device, each layer's hottest pins go there but its evictable slots stay
+                               // there too, and the cooler pins fill the other GPU
+int deepseek_prefill_expert_rounds = 7;  // DeepSeek prefill: extra GPU rounds per layer for experts without a VRAM slot (0: CPU lane); raised when the free slots need more, up to 32
 int deepseek_cpu_lane_threads = 0;  // decode CPU lane threads; 0 = physical cores - 1
 std::string inkling_draft_checkpoint;  // Inkling-2-Small DSpark draft (safetensors): exact draft-follow; empty: off
 std::string inkling_expert_placement;  // Inkling static resident-expert map (TSV); empty: experts stay on the CPU
 int deepseek_prefill_read_ahead = 0;  // DeepSeek prefill: read next-layer experts the router pilot names this often (0: off)
 // DeepSeek prefill rounds also on the second GPU: staging slots there, loaded over its own PCIe link (0: off).
 int deepseek_prefill_helper_slots = 18;
+// DeepSeek prefill: staging slots on the graph GPU (outside the cache) that the route node fills with the first
+// overflow experts right after the layer's demand uploads, so those copies overlap the first expert pass instead of
+// blocking the host in a round node (0: off).
+int deepseek_prefill_graph_staging_slots = 0;
+// DeepSeek V4.1 graph prefill of long chunks: attention, and each expert round's FFN, over at most this many rows at a
+// time (0: off; the FFN size needs the attention one). Bounds the graph workspace: an 8K chunk on an RTX 5060 Ti needs
+// 2048 / 2048.
+int deepseek_prefill_graph_attn_sub = 0;
+int deepseek_prefill_graph_moe_sub = 0;
+// DeepSeek size-class VRAM pools: classes shared by fewer than this many
+// layers merge into a larger class whose stride is row-aligned for every
+// member (1 disables merging; default 2 merges single-layer classes while
+// preserving multi-layer size classes and minimizing stride padding).
+int deepseek_size_class_merge_min_layers = 2;
 int deepseek_trace_layer = -1;
 int deepseek_trace_pos = -1;
 
@@ -2519,11 +2601,23 @@ inline bool EngineConfig::load(const std::string &path) {
   inkling_draft_checkpoint = doc.root.get_str("inkling_draft_checkpoint");
   inkling_expert_placement = doc.root.get_str("inkling_expert_placement");
   deepseek_pin_device = (int)doc.root.get_int("deepseek_pin_device", -1);
-  deepseek_prefill_expert_rounds = (int)std::clamp<long long>(doc.root.get_int("deepseek_prefill_expert_rounds", 7), 0, 16);
+  deepseek_prefill_expert_rounds = (int)std::clamp<long long>(doc.root.get_int("deepseek_prefill_expert_rounds", 7), 0, 32);
   deepseek_cpu_lane_threads = (int)std::clamp<long long>(doc.root.get_int("deepseek_cpu_lane_threads", 0), 0, 64);
   deepseek_prefill_read_ahead = (int)std::max<long long>(doc.root.get_int("deepseek_prefill_read_ahead", 0), 0);
   deepseek_prefill_helper_slots = (int)std::clamp<long long>(doc.root.get_int("deepseek_prefill_helper_slots", 18), 0, 256);
+  deepseek_prefill_graph_staging_slots = (int)std::clamp<long long>(
+      doc.root.get_int("deepseek_prefill_graph_staging_slots", 0), 0, 512);
+  deepseek_prefill_graph_attn_sub = (int)std::clamp<long long>(
+      doc.root.get_int("deepseek_prefill_graph_attn_sub", 0), 0, 65536);
+  deepseek_prefill_graph_moe_sub = (int)std::clamp<long long>(
+      doc.root.get_int("deepseek_prefill_graph_moe_sub", 0), 0, 65536);
+  deepseek_size_class_merge_min_layers = (int)std::clamp<long long>(
+      doc.root.get_int("deepseek_size_class_merge_min_layers", 2), 1, 64);
   deepseek_miss_upload_device = (int)doc.root.get_int("deepseek_miss_upload_device", -1);
+  deepseek_decode_upload_eft = doc.root.get_bool("deepseek_decode_upload_eft", false);
+  deepseek_shared_dynamic_split = doc.root.get_bool("deepseek_shared_dynamic_split", false);
+  deepseek_prompt_skip = doc.root.get_bool("deepseek_prompt_skip", false);
+  deepseek_prompt_skip_closure = doc.root.get_bool("deepseek_prompt_skip_closure", false);
   free_dense_host_copies = doc.root.get_bool("free_dense_host_copies", true);
   dspark_model_path = doc.root.get_str("dspark_model_path");
   dspark_draft_vocab = doc.root.get_str("dspark_draft_vocab");
@@ -2916,6 +3010,9 @@ inline bool EngineConfig::load(const std::string &path) {
   dense_bf16_kquant = doc.root.get_bool("dense_bf16_kquant", dense_bf16_kquant);
   expert_gpu_activation = doc.root.get_bool("expert_gpu_activation", expert_gpu_activation);
   vram_min_free_mb = (long)doc.root.get_int("vram_min_free_mb", (int64_t)vram_min_free_mb);
+  if (doc.root.has("vram_min_free_mb"))
+    LOG_WARN("[CONFIG] vram_min_free_mb is deprecated: it becomes an internal constant (256 MB, the floor for runtime allocations); "
+             "still honoured this release\n");
   mem_guard = doc.root.get_bool("mem_guard", mem_guard);
   mem_guard_warn_mb = (long)doc.root.get_int("mem_guard_warn_mb", (int64_t)mem_guard_warn_mb);
   mem_guard_stop_mb = (long)doc.root.get_int("mem_guard_stop_mb", (int64_t)mem_guard_stop_mb);
@@ -2962,6 +3059,8 @@ inline bool EngineConfig::load(const std::string &path) {
   host_ram_gb = doc.root.get_double("host_ram_gb", host_ram_gb);
   host_ram_startup_margin_gib =
       doc.root.get_double("host_ram_startup_margin_gib", host_ram_startup_margin_gib);
+  host_ram_reserve = doc.root.get_str("host_ram_reserve", host_ram_reserve);
+  vram_reserve = doc.root.get_str("vram_reserve", vram_reserve);
   ram_cache_total_experts = doc.root.get_int("ram_cache_total_experts", ram_cache_total_experts);
   ram_preload_all_experts = doc.root.get_bool("ram_preload_all_experts", ram_preload_all_experts);
   ram_preload_all_experts_explicit = doc.root.has("ram_preload_all_experts");
@@ -2971,9 +3070,58 @@ inline bool EngineConfig::load(const std::string &path) {
   expert_repin_swaps = (int)doc.root.get_int("expert_repin_swaps", expert_repin_swaps);
   expert_repin_min_hits = (int)doc.root.get_int("expert_repin_min_hits", expert_repin_min_hits);
   expert_evict_freq_bonus = (int)doc.root.get_int("expert_evict_freq_bonus", expert_evict_freq_bonus);
+  expert_hit_decay_interval = (int)std::clamp<long long>(
+      doc.root.get_int("expert_hit_decay_interval", expert_hit_decay_interval),
+      0, 1000000000);
+  expert_pin_release_prewarm = doc.root.get_bool(
+      "expert_pin_release_prewarm", expert_pin_release_prewarm);
+  deepseek_decode_evict_policy = doc.root.get_str(
+      "deepseek_decode_evict_policy", deepseek_decode_evict_policy);
+  deepseek_decode_evict_freq_cap = (int)std::clamp<long long>(
+      doc.root.get_int("deepseek_decode_evict_freq_cap", deepseek_decode_evict_freq_cap),
+      0, 1024);
+  deepseek_decode_evict_freq_bonus = (int)std::clamp<long long>(
+      doc.root.get_int("deepseek_decode_evict_freq_bonus", deepseek_decode_evict_freq_bonus),
+      0, 1000000);
+  deepseek_decode_cpu_reuse_window = (int)std::clamp<long long>(
+      doc.root.get_int("deepseek_decode_cpu_reuse_window",
+                       deepseek_decode_cpu_reuse_window),
+      0, 65535);
+  deepseek_decode_cpu_admission = doc.root.get_bool(
+      "deepseek_decode_cpu_admission", deepseek_decode_cpu_admission);
+  deepseek_decode_cpu_admission_min_misses = (int)std::clamp<long long>(
+      doc.root.get_int("deepseek_decode_cpu_admission_min_misses",
+                       deepseek_decode_cpu_admission_min_misses),
+      1, 65535);
+  deepseek_decode_cpu_admission_copies_per_token =
+      (int)std::clamp<long long>(
+          doc.root.get_int("deepseek_decode_cpu_admission_copies_per_token",
+                           deepseek_decode_cpu_admission_copies_per_token),
+          0, 1024);
+  deepseek_decode_profile_tags = doc.root.get_bool(
+      "deepseek_decode_profile_tags", deepseek_decode_profile_tags);
+  deepseek_decode_cpu_early_submit = doc.root.get_bool(
+      "deepseek_decode_cpu_early_submit", deepseek_decode_cpu_early_submit);
+  deepseek_decode_prefetch_predict = doc.root.get_bool(
+      "deepseek_decode_prefetch_predict", deepseek_decode_prefetch_predict);
+  deepseek_decode_prefetch_layers =
+      doc.root.get_int_array("deepseek_decode_prefetch_layers");
+  if (deepseek_decode_prefetch_predict &&
+      deepseek_decode_prefetch_layers.empty())
+    deepseek_decode_prefetch_layers = {35, 36, 37, 38, 39};
   full_moe_vram_dynamic_slots =
       (int)doc.root.get_int("full_moe_vram_dynamic_slots", full_moe_vram_dynamic_slots);
   full_moe_vram_dynamic_slots_explicit = doc.root.has("full_moe_vram_dynamic_slots");
+  full_moe_ddr_backup_slots =
+      (int)doc.root.get_int("full_moe_ddr_backup_slots", full_moe_ddr_backup_slots);
+  full_moe_vram_dynamic_primary_weight =
+      doc.root.get_double("full_moe_vram_dynamic_primary_weight", full_moe_vram_dynamic_primary_weight);
+  if (!(full_moe_vram_dynamic_primary_weight > 0.0) || full_moe_vram_dynamic_primary_weight > 1000.0) {
+    std::cerr << "[CONFIG] full_moe_vram_dynamic_primary_weight must be in (0, 1000]\n";
+    return false;
+  }
+  full_moe_vram_decode_dynamic_slots = std::max(
+      0, (int)doc.root.get_int("full_moe_vram_decode_dynamic_slots", full_moe_vram_decode_dynamic_slots));
   full_moe_host_headroom_gb =
       doc.root.get_double("full_moe_host_headroom_gb", full_moe_host_headroom_gb);
   full_moe_host_headroom_gb_explicit = doc.root.has("full_moe_host_headroom_gb");
@@ -3140,6 +3288,7 @@ gdn_proj_ggml = doc.root.get_bool("gdn_proj_ggml", gdn_proj_ggml);
   log_path = doc.root.get_str("log_path", log_path);
   log_level = doc.root.get_str("log_level", log_level);
 
+  unsigned warned_gpu_keys = 0;  // one warning per deprecated key, not per GPU entry
   for (auto &gt : doc.gpu_tables) {
     GpuConfig gc;
     gc.device_id = gt.get_int("device_id", -1);
@@ -3157,6 +3306,19 @@ gdn_proj_ggml = doc.root.get_bool("gdn_proj_ggml", gdn_proj_ggml);
       gc.moe_cache_auto = gc.moe_cache_gb == 0.0;
     }
     gc.moe_cache_reserve_gb = gt.get_double("moe_cache_reserve_gb");
+    {
+      static constexpr const char *kDeprecated[] = {"dense_gb", "kv_cache_gb", "moe_cache_gb", "moe_cache_reserve_gb"};
+      static constexpr const char *kWhy[] = {
+          "replaced by the root key vram_reserve (the expert cache fills the VRAM left after the dense weights)",
+          "KV memory follows context_size; this value only fed the default size of the legacy expert cache",
+          "replaced by the root key vram_reserve (the expert cache fills the VRAM left after the dense weights)",
+          "use the root key vram_reserve instead"};
+      for (size_t i = 0; i < 4; ++i)
+        if (gt.has(kDeprecated[i]) && !(warned_gpu_keys & (1u << i))) {
+          warned_gpu_keys |= 1u << i;
+          LOG_WARN("[CONFIG] [[gpus]] %s is deprecated: %s (still honoured this release)\n", kDeprecated[i], kWhy[i]);
+        }
+    }
     gc.active_layer_weight = gt.get_int("active_layer_weight", 0);
     gc.active_layer_capacity_slots =
         gt.get_int("active_layer_capacity_slots", 0);
@@ -3173,6 +3335,12 @@ gdn_proj_ggml = doc.root.get_bool("gdn_proj_ggml", gdn_proj_ggml);
 }
 
 inline bool EngineConfig::validate() {
+  if (deepseek_decode_evict_policy != "current" &&
+      deepseek_decode_evict_policy != "bounded" &&
+      deepseek_decode_evict_policy != "lru") {
+    std::cerr << "[CONFIG] deepseek_decode_evict_policy must be current, bounded, or lru\n";
+    return false;
+  }
   if (deepseek_v41_decode_moe_strategy != "auto" && deepseek_v41_decode_moe_strategy != "h2d" &&
       deepseek_v41_decode_moe_strategy != "cpu" &&
       deepseek_v41_decode_moe_strategy != "split") {
@@ -3218,9 +3386,34 @@ inline bool EngineConfig::validate() {
                  "full_moe_vram_dynamic_slots and full_moe_host_headroom_gb\n";
     return false;
   }
+  if (full_moe_ddr_backup_slots != 0 &&
+      (full_moe_ddr_backup_slots < 0 || full_moe_ddr_backup_slots >= full_moe_vram_dynamic_slots ||
+       !require_full_moe_residency || expert_repin || expert_pin_release_prewarm ||
+       full_moe_vram_decode_dynamic_slots > 0)) {
+    std::cerr << "[CONFIG] full_moe_ddr_backup_slots must be in [1, full_moe_vram_dynamic_slots) and needs "
+                 "require_full_moe_residency=true, expert_repin=false, expert_pin_release_prewarm=false and "
+                 "full_moe_vram_decode_dynamic_slots=0\n";
+    return false;
+  }
   if (!std::isfinite(repeat_penalty) || repeat_penalty <= 0.0f) {
     std::cerr << "[CONFIG] repeat_penalty must be finite and positive\n";
     return false;
+  }
+  if (!host_ram_reserve.empty()) {
+    const auto reserve = zeromoe::parse_memory_reserve(host_ram_reserve);
+    if (!reserve) {
+      std::cerr << "[CONFIG] host_ram_reserve must be a number of GiB (12, \"12GiB\") or a share below 90% (\"10%\"), got \""
+                << host_ram_reserve << "\"\n";
+      return false;
+    }
+    const double total_gib = zeromoe::system_mem_total_gib();
+    if (reserve->percent && total_gib <= 0.0) {
+      std::cerr << "[CONFIG] host_ram_reserve is a percentage but total RAM cannot be read from /proc/meminfo; give GiB\n";
+      return false;
+    }
+    const double gib = zeromoe::reserve_gib(*reserve, total_gib);
+    zeromoe::host_ram_reserve_gib_override() = gib;  // read by the families' automatic pool sizing
+    std::cerr << "[CONFIG] host_ram_reserve = " << zeromoe::describe_reserve(*reserve, total_gib) << "\n";
   }
   if (!zeromoe::memory::valid_embedding_device(embedding_device)) {
     std::cerr << "[CONFIG] embedding_device must be auto, cpu or gpu\n";
@@ -3284,8 +3477,27 @@ inline bool EngineConfig::validate() {
       gc.model_path = model_path;
   }
 
+  std::optional<zeromoe::MemoryReserve> vram_reserve_parsed;
+  if (!vram_reserve.empty()) {
+    vram_reserve_parsed = zeromoe::parse_memory_reserve(vram_reserve);
+    if (!vram_reserve_parsed) {
+      std::cerr << "[CONFIG] vram_reserve must be a number of GiB (2, \"2GiB\") or a share below 90% (\"10%\"), got \""
+                << vram_reserve << "\"\n";
+      return false;
+    }
+  }
+
   // Auto-compute memory layout if not specified
   for (auto &gc : gpus) {
+    // vram_reserve: this GPU's expert cache fills the VRAM left after the dense weights minus the reserve (the moe_cache_reserve_gb
+    // rule in gpu_topology.hpp), unless the config still sizes the cache by hand.
+    const bool fills_cache = vram_reserve_parsed && (gc.role == "moe" || gc.role == "dense+moe") &&
+                             gc.moe_cache_gb <= 0 && gc.moe_cache_reserve_gb <= 0;
+    if (fills_cache) {
+      gc.moe_cache_reserve_gb = zeromoe::reserve_gb_for_device(*vram_reserve_parsed, gc.vram_gb);
+      std::cerr << "[CONFIG] vram_reserve = " << vram_reserve << ": GPU " << gc.device_id
+                << " expert cache fills the VRAM left after the dense weights, minus " << gc.moe_cache_reserve_gb << " GB\n";
+    }
     if (gc.role == "dense" || gc.role == "dense+moe") {
       double available = gc.vram_gb - 1.0;
       if (gc.dense_gb <= 0)
@@ -3293,14 +3505,15 @@ inline bool EngineConfig::validate() {
       if (gc.kv_cache_gb <= 0)
         gc.kv_cache_gb = std::min(5.0, available * 0.3);
       if (gc.role == "dense+moe" && gc.moe_cache_gb <= 0 &&
-          !gc.moe_cache_disabled && !qwen4exp_option_b_disable_legacy_cache) {
+          !gc.moe_cache_disabled && !fills_cache &&
+          !qwen4exp_option_b_disable_legacy_cache) {
         gc.moe_cache_gb = available - gc.dense_gb - gc.kv_cache_gb;
         if (gc.moe_cache_gb < 0)
           gc.moe_cache_gb = 0;
       }
     }
     if (gc.role == "moe") {
-      if (gc.moe_cache_gb <= 0 && !gc.moe_cache_disabled &&
+      if (gc.moe_cache_gb <= 0 && !gc.moe_cache_disabled && !fills_cache &&
           !qwen4exp_option_b_disable_legacy_cache)
         gc.moe_cache_gb = gc.vram_gb - 1.0;
     }

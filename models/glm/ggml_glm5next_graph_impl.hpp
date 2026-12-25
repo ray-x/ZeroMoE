@@ -421,6 +421,7 @@ struct StageRuntime {
       for (int k = 0; k < 3; ++k) {
         if (pinned[s][k])
           cudaFreeHost(pinned[s][k]);
+        zeromoe::live::release(dev_buf[s][k]);
         if (dev_buf[s][k])
           ggml_backend_buffer_free(dev_buf[s][k]);
       }

@@ -40,6 +40,11 @@ Plain decode: `CFG_A=deepseek41_split20_best_a_plain.toml CFG_B=deepseek41_split
 Long document: add `PROMPT=long-prompt-tokens.txt LIVE=1536`.
 Prompts of ~2,400 tokens: `deepseek41_split20_longprompt_{a,b}.toml` (1.5 GB smaller 3090 caches, 1 GB smaller 5060 Ti
 cache; single-step prefill workspace grows with the prompt and the memory plan does not count it).
+UD-IQ2_XXS: `deepseek41_ud_split20_longprompt_{a,b}.toml` (also 1.4 GB smaller on host B's 2080 Ti). With the regular UD
+configs a 2,406-token prompt fails on host A's 3090; the longprompt pair prefills it at 118.9 tok/s and costs about 4% of
+decode speed (21.5 against 22.3 tok/s).
+Alternatively keep the regular UD configs and add `graph_prefill_chunk = <about half the prompt>` (multiple of 8) to
+host A's config: the prompt then goes in chunks pipelined across the hosts (2,406 tokens: 18.7 s, decode 22.7 tok/s).
 
 | run (10 GbE) | tok/s |
 |---|---:|
@@ -48,6 +53,9 @@ cache; single-step prefill workspace grows with the prompt and the memory plan d
 | plain, long document, 1,536 forced tokens (no repetition) | **28.9-29.0** (was 26.7) |
 | prefill 1,338 tokens (best_* configs) | 164.6 |
 | prefill 2,406 tokens (longprompt configs) | **218.8** |
+
+The single-host DeepSeek defaults (auto/split CPU lane, 7 prefill rounds, 18 helper slots) lose on two hosts: 2026-12-14 A/B
+plain 25.0 vs 29.7 tok/s, prefill 123 vs 166, DSpark 33.1 vs 41.1 (`configs/bench/perf-baselines.md`). Keep h2d.
 
 Details, rejected experiments and raw numbers: `build_mtp_results/2026-11-23-dsv41-rdma-overlap/summary.md` and
 `build_mtp_results/2026-11-21-dsv41-verify-cluster/dspark-summary.md`.

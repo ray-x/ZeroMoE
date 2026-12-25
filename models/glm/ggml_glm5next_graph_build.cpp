@@ -315,7 +315,9 @@ ggml_tensor *build_ffn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
         split_at = 0;
     }
   }
-  const auto cold_split_applicable = [&](FullGraph &, int) { return true; };
+  // A ring layer's miss node has rewritten the ids to compact ring slots (and the ring does its own two-GPU split): read as
+  // expert ids here they would select the wrong experts. Evaluated after the miss node, which builds the ring.
+  const auto cold_split_applicable = [&](FullGraph &, int l) { return !prefetch_layer_active(l); };
 
   const auto run_branch = [&](ggml_tensor *branch_gate_up,
                               ggml_tensor *branch_gate, ggml_tensor *branch_up,
@@ -600,6 +602,12 @@ ggml_tensor *build_ffn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
       // With a lane, every GPU branch reads the fork's activation snapshot.
       if (adopted)
         input3 = ggml_reshape_3d(ctx, adopted->gpu_input, g.D, 1, g.S);
+      if (g.gpu1 && !partial->hot1.empty() && !partial->hot1_down) {
+        // The cold map leaves these experts to GPU1: without the branch their output would silently be zero.
+        LOG_ERROR("[GGML-GLM5NEXT-FULL] layer %d: %zu experts are assigned to GPU1 but it has no branch for them\n", layer,
+                  partial->hot1.size());
+        return nullptr;
+      }
       if (partial->hot1_down) {
         ggml_tensor *m1 = partial_map_hot1(g, ctx, layer, false);
         ggml_tensor *k1 = partial_map_hot1(g, ctx, layer, true);
@@ -1269,6 +1277,8 @@ bool build_graph(FullGraph &g) {
            g.decode_mode ? "decode" : "prefill", bp_layers, bp_attn, bp_pilot, bp_ffn,
            g.dense_upload_ms, g.dense_uploads, g.dense_cache_hits, bp_ms(bp_t3));
   g.graph_workspace_bytes = ggml_backend_sched_get_buffer_size(g.sched, g.cuda);
+  zeromoe::live::claim(g.sched, g.device, g.decode_mode ? zeromoe::live::Region::Graph : zeromoe::live::Region::PrefillGraph,
+                       g.graph_workspace_bytes);
   LOG_INFO("[GLM-BUILD-PROFILE] %s S=%d: graph workspace %.1f MiB on the CoreEngine GPU%s\n",
            g.decode_mode ? "decode" : "prefill", g.S, (double)g.graph_workspace_bytes / (1024.0 * 1024.0),
            g.gpu1 ? (", " + std::to_string(ggml_backend_sched_get_buffer_size(g.sched, g.gpu1) >> 20) +

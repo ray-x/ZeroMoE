@@ -26,7 +26,7 @@
 // multi-byte UTF-8 runs are grouped as one opaque "word" rather than split by
 // Unicode category. Correct for plain ASCII/Latin input; produces valid
 // (in-vocab) tokens for anything else via BPE merging, just not necessarily
-// split identically to the reference tokenizer. Inkling uses PCRE2 when available.
+// split identically to the reference tokenizer. Inkling and MiniCPM5 use PCRE2.
 class GGUFTokenizer {
 public:
   std::vector<std::string> id_to_token;
@@ -229,8 +229,8 @@ public:
                       << "\" merges=" << merge_rank.size() << "\n";
 
 #if !defined(ZEROMOE_USE_PCRE2)
-    if (pre_type == "inkling2") {
-      LOG_ERROR("[Tokenizer] Inkling requires PCRE2 Unicode support; install libpcre2-8 development files and rebuild.\n");
+    if (pre_type == "inkling2" || pre_type == "minicpm5") {
+      LOG_ERROR("[Tokenizer] this model requires PCRE2 Unicode support; install libpcre2-8 development files and rebuild.\n");
       return false;
     }
 #endif
@@ -357,20 +357,55 @@ public:
     return ids;
   }
 
+  bool has_minicpm5_template() const { return pre_type == "minicpm5" && has_chatml_template(); }
+
+  // One user turn, rendered as the MiniCPM5 GGUF's chat template does with add_generation_prompt.
+  std::vector<int> minicpm5_chat_prompt(const std::string &system, const std::string &user, bool thinking) {
+    std::vector<int> ids{bos_token_id};
+    auto text = [&](const std::string &s) {
+      const std::vector<int> encoded = encode(s);
+      ids.insert(ids.end(), encoded.begin(), encoded.end());
+    };
+    auto special = [&](int id, const char *literal) {
+      if (id >= 0) ids.push_back(id);
+      else text(literal);
+    };
+    auto message = [&](const std::string &role, const std::string &body) {
+      ids.push_back(im_start_id);
+      text(role + "\n" + body);
+      ids.push_back(im_end_id);
+      text("\n");
+    };
+    if (!system.empty()) message("system", system);
+    message("user", user);
+    ids.push_back(im_start_id);
+    text("assistant\n");
+    special(ds_think_start_id, "<think>");
+    if (thinking) {
+      text("\n");
+    } else {
+      text("\n\n");
+      special(ds_think_end_id, "</think>");
+      text("\n\n");
+    }
+    return ids;
+  }
+
   // Encodes raw text into token ids via byte-level BPE (see class comment
   // for the pretokenizer's known limitations).
   std::vector<int> encode(const std::string &text) {
 #if !defined(ZEROMOE_USE_PCRE2)
-    if (pre_type == "inkling2")
-      throw std::runtime_error("Inkling tokenizer requires PCRE2 Unicode support");
+    if (pre_type == "inkling2" || pre_type == "minicpm5")
+      throw std::runtime_error("this tokenizer requires PCRE2 Unicode support");
 #endif
     std::vector<int> out;
-    // Qwen3.5 and Qwen4 split like llama.cpp's QWEN35 pre type: the GLM4 shape with single digits. Qwen4 also keeps a
+    // Qwen3.5 and Qwen4 split like llama.cpp's QWEN35 pre type: the GLM4 shape with single digits. Qwen4 and MiniCPM5 keep a
     // chunk that is itself a vocabulary entry whole (llama.cpp's ignore_merges).
     const bool qwen35_split = pre_type == "qwen35" || pre_type == "qwen4";
     for (const auto &chunk :
 #if defined(ZEROMOE_USE_PCRE2)
          (pre_type == "inkling2" ? inkling2_pretokenize(text) :
+          pre_type == "minicpm5" ? minicpm5_pretokenize(text) :
 #endif
          ((pre_type == "glm4" || pre_type == "bailingmoe2" || qwen35_split)
               ? pretokenize_glm4(text, pre_type == "glm4" ? 3 : 1)
@@ -382,7 +417,7 @@ public:
       if (chunk.empty())
         continue;
       std::vector<std::string> symbols = to_unicode_symbols(chunk);
-      if (pre_type == "qwen4") {
+      if (pre_type == "qwen4" || pre_type == "minicpm5") {
         std::string whole;
         for (const auto &sym : symbols)
           whole += sym;

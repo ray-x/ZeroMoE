@@ -6,6 +6,7 @@
 
 #include "ggml_qwen4exp_graph_internal.hpp"
 #include "remote_expert_lane.hpp"
+#include "graph_health.hpp"
 #include <fstream>
 #include <sstream>
 
@@ -381,8 +382,7 @@ void plan_expert_vram_split(FullGraph &g) {
   // Opt-in for measuring whether the current scheduler avoids copying the
   // resident expert rows again when it stages the cold branch.
   if (option_b_prefill_phase && prefill_op_offload &&
-      !zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_EXPERIMENT_PREFILL_SURVEY_OFFLOAD") &&
-      !zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_EXPERIMENT_PREFILL_RESIDENT_RING")) {
+      !zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_EXPERIMENT_PREFILL_SURVEY_OFFLOAD")) {
     LOG_INFO("[OPTION-B] prefill hot set skipped: op-offload already copies "
              "the routed experts to the device\n");
     return;
@@ -703,6 +703,18 @@ void plan_expert_vram_split(FullGraph &g) {
                global_sel.total_hot, global_sel.hot.size(),
                global_sel.pool_coverage * 100.0,
                option_b_prefill_phase ? "prefill" : "decode", path.c_str());
+      if (!option_b_prefill_phase) {
+        // One plan line per placement and the checks that would otherwise stay silent (an empty or missing usage file gives an
+        // empty hot pool and the run just gets slower).
+        LOG_INFO("[PLAN] qwen4exp-graph: hot pool %zu of %zu experts in VRAM (pooled history coverage %.1f%%); usage file %s\n",
+                 global_sel.total_hot, live_layers.size() * static_cast<size_t>(c.n_experts), global_sel.pool_coverage * 100.0,
+                 path.empty() ? "<none>" : path.c_str());
+        zeromoe::graphsettings::report_preflight("qwen4exp-graph", zeromoe::graphsettings::active_family(),
+                                                 zeromoe::graph::usage_file_finding(path));
+        zeromoe::graphsettings::report_preflight(
+            "qwen4exp-graph", zeromoe::graphsettings::active_family(),
+            zeromoe::graph::empty_hot_set_finding(global_sel.total_hot, live_layers.size() * static_cast<size_t>(c.n_experts)));
+      }
       // Second GPU: the hottest experts NOT already on GPU 0, by the same survey counts, until graph_gpu1_hot_gib is spent in
       // real bytes (each expert costs its own layer's slab). graph_gpu1_min_layer keeps GPU 1's experts in the later layers only,
       // which bounds the number of per-layer cross-card hops (GLM's recipe does the same).

@@ -63,6 +63,7 @@ struct ModelState {
     if (cuda) ggml_backend_synchronize(cuda);
     for (auto *b : private_weights) ggml_backend_buffer_free(b);
     if (desc1) ggml_backend_buffer_free(desc1);
+    zeromoe::live::release(kv_buffer);
     if (kv_buffer) ggml_backend_buffer_free(kv_buffer);
     if (marker) ggml_backend_buffer_free(marker);
     if (ctx) ggml_free(ctx);
@@ -84,6 +85,7 @@ struct Graph : GraphCore {
   int position = 0;
   bool owns_cpu = false;
   ~Graph() {
+    zeromoe::live::release(sched);
     if (sched) { ggml_backend_sched_synchronize(sched); ggml_backend_sched_free(sched); sched = nullptr; }
     early_ready.clear(); // lanes reference the offload store and their own CPU pools
     if (owns_cpu && cpu) ggml_backend_free(cpu);
@@ -165,6 +167,9 @@ bool configure_ingraph_moe(StreamingEngine &e, ModelState &m) {
   prof.ddr_gib = st.tun.offload_ddr_gib.src == zeromoe::graphsettings::Source::Default
                      ? auto_ddr_gib() : st.tun.offload_ddr_gib.value;
   if (prof.ddr_gib < 0) prof.ddr_gib = auto_ddr_gib();
+  if (st.tun.offload_ddr_gib.src != zeromoe::graphsettings::Source::Default && st.tun.offload_ddr_gib.value >= 0)
+    LOG_WARN("[CONFIG] graph_offload_ddr_gib = %.1f overrides the automatic DDR pool; prefer host_ram_reserve (RAM to leave free) "
+             "and let the pool size itself\n", st.tun.offload_ddr_gib.value);
   prof.pinned_fraction = double(st.tun.offload_pinned_pct.value) / 100.0;
   prof.byte_capacity = true;
   prof.async_loads = true;
@@ -311,6 +316,7 @@ bool create_state(StreamingEngine &e) {
   KvCache kv;
   if (!allocate_kv_cache(m->ctx, meta, m->cuda, kv_layers, m->capacity, &kv)) return false;
   m->keys = std::move(kv.keys); m->values = std::move(kv.values); m->kv_buffer = kv.buffer;
+  zeromoe::live::claim(m->kv_buffer, e.gpu->get_core_device(), zeromoe::live::Region::Context, ggml_backend_buffer_get_size(m->kv_buffer));
   GraphRouteSurvey::get().configure(
       zeromoe::graphsettings::settings_for(zeromoe::graphsettings::Family::MiMo2).diag.usage_record_file.value,
       c.n_layers, c.first_dense, c.n_experts);
@@ -687,6 +693,8 @@ std::unique_ptr<Graph> create_graph(StreamingEngine &e, int tokens) {
     }, nullptr);
   }
   if (!ggml_backend_sched_alloc_graph(g->sched, g->graph)) return nullptr;
+  zeromoe::live::claim(g->sched, e.gpu->get_core_device(), tokens == 1 ? zeromoe::live::Region::Graph : zeromoe::live::Region::PrefillGraph,
+                       ggml_backend_sched_get_buffer_size(g->sched, g->cuda));
   {
     // Measured, not estimated: what this graph itself holds on each device.
     const double GiB = double(1ull << 30);

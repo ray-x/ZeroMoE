@@ -3,6 +3,7 @@
 #include "graph_settings_global.hpp"
 #include "dense_dispatch.hpp"
 #include "dsv41_attention.hpp"
+#include "dsv41_rope.hpp"
 #include "dsv41_trace.hpp"
 #include "engine.hpp"
 #include "ggml_gdn_proj_backend.hpp"
@@ -3952,6 +3953,8 @@ static void dsv41_attention_impl(StreamingEngine &engine, int layer_idx,
   const float rope_theta =
       engine.model_file.get_config_float("rope.freq_base", 10000.0f);
   const float rope_theta_v41 = c.dsv4_compress_rope_freq_base;
+  const float rope_attn_factor_v41 =
+      dsv41_rope::host_attn_factor(c.rope_ext_factor, c.rope_freq_scale);
 
   if (layer_idx >= (int)engine.dsv41_kv_source_for_layer.size() ||
       layer_idx >= (int)engine.dsv41_index_source_for_layer.size()) {
@@ -4007,7 +4010,7 @@ static void dsv41_attention_impl(StreamingEngine &engine, int layer_idx,
       float sin_t[kRopeTableMaxDim / 2];
       rope_yarn_forward_table(cos_t, sin_t, rope, pos_base + s, rope_theta_v41,
                               c.rope_ext_factor, c.rope_freq_scale,
-                              c.rope_attn_factor, c.rope_yarn_log_mul,
+                              rope_attn_factor_v41, c.rope_yarn_log_mul,
                               c.rope_n_ctx_orig, true);
       for (int h = 0; h < H; ++h)
         rope_yarn_apply_table(Q.data() + ((size_t)s * H + h) * qh + nope, rope,
@@ -4018,7 +4021,7 @@ static void dsv41_attention_impl(StreamingEngine &engine, int layer_idx,
       float *qrow = Q.data() + ((size_t)s * H + h) * qh;
       rope_yarn_inplace(qrow + nope, rope, pos_base + s, rope_theta_v41,
                         c.rope_ext_factor, c.rope_freq_scale,
-                        c.rope_attn_factor, c.rope_yarn_log_mul,
+                        rope_attn_factor_v41, c.rope_yarn_log_mul,
                         c.rope_n_ctx_orig, true);
     }
   }
@@ -4043,7 +4046,7 @@ static void dsv41_attention_impl(StreamingEngine &engine, int layer_idx,
     const int pos = pos_base + s;
     rope_yarn_inplace(kv.data() + (size_t)s * qh + nope, rope, pos,
                       rope_theta_v41, c.rope_ext_factor, c.rope_freq_scale,
-                      c.rope_attn_factor, c.rope_yarn_log_mul,
+                      rope_attn_factor_v41, c.rope_yarn_log_mul,
                       c.rope_n_ctx_orig, true);
     const int slot = pos % window;
     std::memcpy(engine.KVc[(size_t)layer_idx] + (size_t)slot * qh,
@@ -4133,7 +4136,7 @@ static void dsv41_attention_impl(StreamingEngine &engine, int layer_idx,
         // otherwise the normalized projection of the unrotated latent.
         rope_yarn_inplace(ik.data() + c.dsv4_indexer_key_length - rope, rope,
                           pos + 1 - ratio, rope_theta_v41, c.rope_ext_factor,
-                          c.rope_freq_scale, c.rope_attn_factor,
+                          c.rope_freq_scale, rope_attn_factor_v41,
                           c.rope_yarn_log_mul, c.rope_n_ctx_orig, true);
         std::memcpy(state.indexer_keys.data() +
                         (size_t)block * c.dsv4_indexer_key_length,
@@ -4142,7 +4145,7 @@ static void dsv41_attention_impl(StreamingEngine &engine, int layer_idx,
       }
       rope_yarn_inplace(latent.data() + nope, rope, pos + 1 - ratio,
                         rope_theta_v41, c.rope_ext_factor, c.rope_freq_scale,
-                        c.rope_attn_factor, c.rope_yarn_log_mul,
+                        rope_attn_factor_v41, c.rope_yarn_log_mul,
                         c.rope_n_ctx_orig, true);
       std::memcpy(state.keys.data() + (size_t)block * qh, latent.data(),
                   (size_t)qh * sizeof(float));
@@ -4195,7 +4198,7 @@ static void dsv41_attention_impl(StreamingEngine &engine, int layer_idx,
                                   c.dsv4_indexer_key_length +
                               c.dsv4_indexer_key_length - rope,
                           rope, pos, rope_theta_v41, c.rope_ext_factor,
-                          c.rope_freq_scale, c.rope_attn_factor,
+                          c.rope_freq_scale, rope_attn_factor_v41,
                           c.rope_yarn_log_mul, c.rope_n_ctx_orig, true);
       }
       g_diag_dsv41_indexer_qk_ms += std::chrono::duration<double, std::milli>(
@@ -4331,7 +4334,7 @@ static void dsv41_attention_impl(StreamingEngine &engine, int layer_idx,
             float sin_t[kRopeTableMaxDim / 2];
             rope_yarn_inverse_table(cos_t, sin_t, rope, pos, rope_theta_v41,
                             c.rope_ext_factor, c.rope_freq_scale,
-                            c.rope_attn_factor, c.rope_yarn_log_mul,
+                            rope_attn_factor_v41, c.rope_yarn_log_mul,
                             c.rope_n_ctx_orig, true);
             gpu_done = engine.gpu->dsv41_head_attention_device(
                 layer_idx, Q.data(), H, qh, engine.KVc[(size_t)layer_idx],
@@ -4350,7 +4353,7 @@ static void dsv41_attention_impl(StreamingEngine &engine, int layer_idx,
               float *out = contexts.data() + ((size_t)s * H + h) * qh;
               rope_yarn_inplace_inverse(out + nope, rope, pos, rope_theta_v41,
                                         c.rope_ext_factor, c.rope_freq_scale,
-                                        c.rope_attn_factor, c.rope_yarn_log_mul,
+                                        rope_attn_factor_v41, c.rope_yarn_log_mul,
                                         c.rope_n_ctx_orig, true);
             }
           }
@@ -4391,7 +4394,7 @@ static void dsv41_attention_impl(StreamingEngine &engine, int layer_idx,
                                 key_ptrs.size(), qh);
       rope_yarn_inplace_inverse(out + nope, rope, pos, rope_theta_v41,
                                 c.rope_ext_factor, c.rope_freq_scale,
-                                c.rope_attn_factor, c.rope_yarn_log_mul,
+                                rope_attn_factor_v41, c.rope_yarn_log_mul,
                                 c.rope_n_ctx_orig, true);
     }
     }

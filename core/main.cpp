@@ -90,7 +90,8 @@ void print_bench_usage() {
       << "  --bench-random-tg <N>       Random-token decode lengths\n"
       << "  --bench-seed <N>            Random-token seed\n"
       << "  --bench-out <file>          Append benchmark JSON output\n"
-      << "  --stats-file <file>         Request stats JSONL output\n";
+      << "  --stats-file <file>         Request stats JSONL output\n"
+      << "  --telemetry                 Publish live state to /dev/shm\n";
 }
 
 void print_usage(bool all = false) {
@@ -205,6 +206,7 @@ void print_usage(bool all = false) {
          "direct answer).\n"
       << "  --log-file <file>  Redirect logging to a file instead of stderr\n"
       << "  --log-prompts-dir <path>  Log prompt token IDs for attention replay\n"
+      << "  --telemetry      Publish live slot, routing and request state to /dev/shm (docs/live-telemetry.md)\n"
       << "  --trace-dir <dir>  DeepSeek numerical trace output directory\n"
       << "  --trace-layer <n>  Limit DeepSeek traces to one layer\n"
       << "  --trace-pos <n>  Limit DeepSeek traces to one position\n"
@@ -353,6 +355,7 @@ int cluster_live_steps_cli = 0;
   bool repeat_penalty_cli_given = false;
   bool force_start_cli = false;
   bool serve_api_cli = false;
+  bool telemetry_cli = false;
   std::string api_host_cli = "127.0.0.1";
   std::string api_model_cli = "zeromoe";
   std::string api_key_cli;
@@ -380,6 +383,8 @@ int cluster_live_steps_cli = 0;
       config_path = argv[++i];
     else if (arg == "--serve")
       serve_api_cli = true;
+    else if (arg == "--telemetry")
+      telemetry_cli = true;
     else if (arg == "--host" && i + 1 < argc)
       api_host_cli = argv[++i];
     else if (arg == "--port" && i + 1 < argc) {
@@ -737,6 +742,7 @@ int cluster_live_steps_cli = 0;
 
   // --ram always overrides the config file's value, if given
   config.serve_api = serve_api_cli;
+  config.live_telemetry = telemetry_cli;
   config.api_host = api_host_cli;
   config.api_port = api_port_cli;
   config.api_model = api_model_cli;

@@ -324,6 +324,31 @@ int main(int argc, char **argv) {
     CHECK(!coverage_finding(empty_ddr).empty());
     CHECK(decode_miss_finding(5, 5, 32).empty() && !decode_miss_finding(9, 5, 32).empty());
     CHECK(idle_vram_finding(0, 3.9).empty() && !idle_vram_finding(1, 4.5).empty());
+    // Usage file and empty hot set: a missing, empty or unconfigured file is a finding, a file with content is not.
+    CHECK(!usage_file_finding("").empty());
+    const auto usage_dir = std::filesystem::temp_directory_path() / "zeromoe_usage_finding_test";
+    std::filesystem::create_directories(usage_dir);
+    const auto usage_missing = (usage_dir / "missing").string();
+    const auto usage_empty = (usage_dir / "empty").string();
+    const auto usage_ok = (usage_dir / "ok").string();
+    std::filesystem::remove(usage_missing);
+    { std::ofstream(usage_empty).close(); }
+    { std::ofstream f(usage_ok); f << "0 1 5\n"; }
+    CHECK(usage_file_finding(usage_missing).find("not found") != std::string::npos);
+    CHECK(usage_file_finding(usage_empty).find("empty") != std::string::npos);
+    CHECK(usage_file_finding(usage_ok).empty());
+    std::filesystem::remove_all(usage_dir);
+    CHECK(!empty_hot_set_finding(0, 100).empty());
+    CHECK(empty_hot_set_finding(3, 100).empty() && empty_hot_set_finding(0, 0).empty());
+    {
+      ExpertCoverage c;
+      c.total = 10; c.vram = 4; c.ddr = 8; c.duplicated = 3; c.covered = 9;
+      const std::string plan = plan_summary(c, 8, 86.5, "/p/usage");
+      CHECK(plan.find("hot set 4 of 10") != std::string::npos);
+      CHECK(plan.find("1 of 10 not resident") != std::string::npos);
+      CHECK(plan.find("/p/usage") != std::string::npos);
+      CHECK(plan_summary(c, 8, 86.5, "").find("<none>") != std::string::npos);
+    }
   }
   // 4d. The route-survey record file: canonical CLI/TOML setting, outside defaults hash.
   {

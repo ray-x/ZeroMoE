@@ -74,7 +74,7 @@ else
     # kernels_cpu.cpp also needs the IQ2/IQ3 grid tables
     # (backends/cpu/ggml_grids.cpp -- ms_grid_*) and ggml's own
     # quantize_row_q8_K_ref (used by the ggml-port AVX2 dot prototypes).
-    EXTRA_SRCS="backends/cpu/ggml_grids.cpp"
+    EXTRA_SRCS="backends/cpu/ggml_grids.cpp core/cpu_stage_profile.cpp"
     # The compiler accepting these flags does not mean the machine can execute
     # them: kernels_cpu.cpp has no runtime dispatch, so the test binary would
     # die with SIGILL on the first kernel call. CMakeLists.txt refuses to

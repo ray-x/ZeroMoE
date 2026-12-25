@@ -3,6 +3,7 @@
 //   GPU 0 (CoreEngine): Dense layers + KV cache + activations
 //   GPU 1+ (ExpertVault): MoE expert LRU cache in VRAM
 #pragma once
+#include "live_telemetry.hpp"
 #include "engine.hpp"
 #include "engine_config.hpp"
 #include "graph_config.hpp"
@@ -679,6 +680,7 @@ public:
             dense_pool_cap = 0;
             return false;
         }
+        zeromoe::live::claim(dense_pool, device_id, zeromoe::live::Region::Dense, total_bytes);
         dense_pool_cap = total_bytes;
         dense_pool_used = 0;
         return true;
@@ -2389,11 +2391,17 @@ public:
                             const std::vector<size_t>& layer_slab_bytes = {},
                             bool disable_auto_cache = false,
                             int compact_shared_dynamic_slots = 0,
-                            int compact_shared_dynamic_gpu_id = -1) {
+                            int compact_shared_dynamic_gpu_id = -1,
+                            bool compact_size_class_layout = false,
+                            int compact_dynamic_min_slots_per_pool = 0,
+                            const std::vector<size_t>& layer_slot_alignments = {}) {
         topology.allocate_expert_cache(expert_slab_bytes, n_experts, &config,
                                        layer_slab_bytes, disable_auto_cache,
                                        compact_shared_dynamic_slots,
-                                       compact_shared_dynamic_gpu_id);
+                                       compact_shared_dynamic_gpu_id,
+                                       compact_size_class_layout,
+                                       compact_dynamic_min_slots_per_pool,
+                                       layer_slot_alignments);
 
         // Three-tier caching: Allocate active layer area for temporary expert storage
         // This provides a workspace for current-layer experts without evicting LRU residents

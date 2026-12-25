@@ -13,6 +13,7 @@
 #include <string>
 
 #include "engine.hpp"
+#include "dense_host_policy.hpp"
 #include "logger.hpp"
 
 namespace zeromoe::dense_host {
@@ -27,17 +28,9 @@ namespace zeromoe::dense_host {
 // With mla_host_paths (the GLM family) also:
 //   attn_kv_a: the GLM-DSA host path reads it and silently skips its work when the copy is missing.
 //   attn_k_b / attn_v_b: the layer-by-layer MLA path builds its WUK/WUV caches from them.
-inline bool dense_host_copy_needed(const std::string &name, size_t bytes, bool mla_host_paths) {
-  if (bytes < (1u << 20)) return true;
-  static const char *const kKeep[] = {"norm",     "gate_inp", "engram",     "ple_",    "attn_q_a",
-                                      "attn_q_b", "token_embd", "indexer", "hc_"};
-  for (const char *k : kKeep)
-    if (name.find(k) != std::string::npos) return true;
-  if (mla_host_paths)
-    for (const char *k : {"attn_kv_a", "attn_k_b", "attn_v_b"})
-      if (name.find(k) != std::string::npos) return true;
-  return name.rfind("output", 0) == 0;
-}
+// DeepSeek-V4.1 host attention and layered/shared-expert paths read attention and FFN weights; when the full graph is
+// required for prefill and decode (cuda_moe_full_graph_decode_required) no layered path can run and the graph reads
+// the GPU copies, so those are released too.
 
 // Frees the host copy of every resident dense weight for which on_device(name, tensor) is true and that no host path
 // needs. Returns the bytes freed and logs freed and kept totals under `tag`.
@@ -52,7 +45,9 @@ size_t release_dense_host_copies(StreamingEngine &engine, OnDevice &&on_device, 
       host_only += bytes;
       continue;
     }
-    if (dense_host_copy_needed(name, bytes, mla_host_paths)) {
+    if (dense_host_copy_needed(name, bytes, mla_host_paths,
+                               engine.family_ops.family == ModelFamily::DeepSeek_V41 &&
+                                   !engine.cuda_moe_full_graph_decode_required)) {
       kept += bytes;
       ++kept_n;
       continue;
@@ -70,11 +65,12 @@ size_t release_dense_host_copies(StreamingEngine &engine, OnDevice &&on_device, 
 }
 
 // Families whose full graph owns its dense arena and releases the host copies once the arena holds them
-// (glm5next_full_graph_bootstrap): GLM-5.3 Flash and Ling 3.1 Flash. GLM-5.3 (GLM_DSA) also runs this graph code but
-// has host DSA and layer-by-layer paths that read dense weights; it is not released until that is audited.
+// (glm5next_full_graph_bootstrap; create_model in minicpm5_graph.cpp): GLM-5.3 Flash, Ling 3.1 Flash and MiniCPM5.
+// GLM-5.3 (GLM_DSA) also runs the GLM graph code but has host DSA and layer-by-layer paths that read dense weights; it is
+// not released until that is audited.
 inline bool graph_family_releases(const StreamingEngine &engine) {
   const ModelFamily f = engine.family_ops.family;
-  return f == ModelFamily::GLM5NEXT || f == ModelFamily::BailingMoE3;
+  return f == ModelFamily::GLM5NEXT || f == ModelFamily::BailingMoE3 || f == ModelFamily::MiniCPM5;
 }
 
 // Logs how much dense data stays in host memory and why.

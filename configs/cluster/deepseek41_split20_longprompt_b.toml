@@ -1,5 +1,6 @@
 # DeepSeek V4.1 two-host verify profile, host B (RTX 3090 only; the 2080 Ti is left free for a draft), layers [20,40).
 model_path = "/home/ray/models/DeepSeek-V4.1-Flash-1017-GSQ-RCO/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf"
+deepseek_miss_upload_device = 0
 engram_model_path = "/home/ray/models/DeepSeek-V4.1-Flash-1017-GSQ-RCO/DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf"
 graph_gpu_prefill = true
 graph_cache_moe_graph = true
@@ -7,6 +8,12 @@ graph_cache_moe_decode = true
 graph_cache_moe_async_upload = true
 graph_cache_moe_async_bounce_upload = false
 graph_cache_moe_cpu_cold = false
+# Two hosts: keep h2d decode and no prefill rounds/helpers. Measured 2026-12-14 (ccf3a9cc, GSQ-RCO IQ2_XXS, host A
+# 3090 + 5060 Ti, host B 3090 + 2080 Ti, 10 GbE): the single-host defaults (auto/split CPU lane, 7 prefill rounds,
+# 18 helper slots) on both hosts gave plain decode 25.0 vs 29.7 tok/s (long document, 1,536 forced tokens; per token
+# A 16.8/B 22.8 ms vs 14.3/18.9 ms), prefill 123 vs 166 tok/s (1,338 tokens) and pipelined DSpark 33.1 vs 41.1 tok/s.
+# With 20 layers per host every expert is in RAM and the 800 dynamic VRAM slots cover twice as much per layer as on one
+# host, so uploaded misses are reused; the CPU lane recomputes them each token and competes with attention/net threads.
 graph_cache_moe_cpu_cold_decode = false
 deepseek_v41_decode_moe_strategy = "h2d"
 deepseek_v41_strategy_test_isolation = true
@@ -33,7 +40,7 @@ mem_guard_swapout_mib_s = 128.0
 ram_cache_total_experts = 0
 ram_preload_all_experts = true
 require_full_moe_residency = true
-full_moe_vram_dynamic_slots = 800
+full_moe_vram_dynamic_slots = 1100
 full_moe_host_headroom_gb = 8.0
 ram_pinned_budget_gb = 80.0
 freeze_usage_stats = true
@@ -80,8 +87,9 @@ dspark_model_path = "/home/ray/models/Lucebox-DSpark-draft-Q2K-Q4K.dflash.sp.ggu
 cluster_layer_lo = 20
 cluster_layer_hi = 40
 
-# Kept at the values this profile was measured with (DeepSeek defaults changed 2026-12-13: auto/split, 7 rounds, 18 helper slots).
-deepseek_prefill_expert_rounds = 0
+# Size-class cache profile (2026-12-16): 1100 dynamic slots, 7 prefill rounds, 0 helper slots. Requires the
+# size-class DeepSeek cache build; older binaries with the shared 800-slot pool / 0 rounds are incompatible.
+deepseek_prefill_expert_rounds = 7
 deepseek_prefill_helper_slots = 0
 
 [[gpus]]

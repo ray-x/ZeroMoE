@@ -360,6 +360,7 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
   }
   if (prefill_arena_source && prefill_arena_source->sched &&
       !prefill_state_handoff) {
+    zeromoe::live::release(prefill_arena_source->sched);
     ggml_backend_sched_free(prefill_arena_source->sched);
     prefill_arena_source->sched = nullptr;
     LOG_INFO("[GGML-QWEN-FULL-DECODE] released completed prefill scheduler "
@@ -437,7 +438,7 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
     g->d_conv = c.ssm_conv_kernel;
     g->decode_mode = true;
     // (the range check runs after device_expert_layers is set, below)
-    g->kv_capacity = env_decode_kv_capacity(engine.max_t, required);
+    g->kv_capacity = env_decode_kv_capacity(engine.max_t, required, engine.request_end);
     g->decode_last_pos = pos_base - 1;
     // device_expert_layers_shrink: only ever nonzero when the caller (the
     // plain Phase2Mode::Off build_one() call below) is retrying after
@@ -589,6 +590,7 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
     }
     if (!init_device_expert_arena(*g))
       return nullptr;
+    qwen4exp_publish_placement(*g);
     arena_setup_ms = std::chrono::duration<double, std::milli>(
                          std::chrono::steady_clock::now() - setup_stage_started)
                          .count();

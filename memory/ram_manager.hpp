@@ -5,6 +5,7 @@
 #include "engine.hpp"
 #include "gpu_topology.hpp"
 #include "kquant_dequant.hpp" // gpu_type_supported
+#include "live_telemetry.hpp"
 #include "logger.hpp"
 #include "perf_timer.hpp"
 #include <algorithm> // std::find (get_experts_batch's claimed_this_batch guard)
@@ -301,6 +302,42 @@ public:
   // (default) means "off", identical to plain COPY behavior.
   double ram_copy_reclaim_threshold = 0.0;
 
+  // Full-residency async VRAM<->DDR swap state. When require_full_moe_residency
+  // is active, every GPU expert eviction must be demoted to DDR (async D2H,
+  // never dropped) and every DDR->VRAM promotion frees its source DDR slot.
+  // Buffers are recycled by size class (all layers in one VRAM size-class pool
+  // have the same expert slab size), so total host memory stays constant at
+  // (boot DDR experts + one swap token per slab size). The token buffer breaks
+  // the in-place swap cycle: D2H(victim -> token), H2D(source -> VRAM slot),
+  // then the promoted source's buffer becomes the next token (ordered after
+  // H2D via buffer_read_event, no host wait).
+  struct SwapHostBuffer {
+    uint8_t *ptr = nullptr;
+    size_t capacity = 0;
+    bool pinned = false;
+    bool from_shared_arena = false;
+    size_t reservation_bytes = 0;
+    cudaEvent_t read_event = nullptr;
+    int read_event_gpu = -1;
+  };
+  std::atomic<bool> full_residency_swap_ready_{false};
+  bool disable_reactive_promotion_ = false;
+  std::vector<int> full_residency_runtime_cap_;
+  std::unordered_map<size_t, std::vector<SwapHostBuffer>> swap_free_buffers_;
+
+  ~RAMSafetyManager() {
+    for (auto &entry : swap_free_buffers_) {
+      for (auto &buf : entry.second) {
+        if (!buf.ptr) continue;
+        if (buf.pinned) cudaHostUnregister(buf.ptr);
+        free(buf.ptr);
+        MemoryGuard::release_host_bytes(buf.reservation_bytes);
+        if (buf.read_event) cudaEventDestroy(buf.read_event);
+      }
+    }
+    swap_free_buffers_.clear();
+  }
+
   // Pad Phase B's real cache-miss submission with speculative reads of
   // historically-hot, not-currently-resident experts for the SAME layer
   // -- see EngineConfig::disk_batch_padding's own comment for the full
@@ -505,6 +542,7 @@ public:
     MoEExpertBlock &slot = layer_slots[(size_t)idx];
     if (slot.ram_loading || !slot.slab_buffer || !slot.slab_pinned)
       return nullptr;
+    slot.wait_pending_write();
     if (slab_out) *slab_out = slot.slab_buffer;
     if (capacity_out) *capacity_out = slot.slab_capacity;
     ++slot.ram_temp_pin_count;
@@ -527,6 +565,7 @@ public:
     MoEExpertBlock &slot = layer_slots[(size_t)idx];
     if (slot.ram_loading || !slot.slab_buffer)
       return nullptr;
+    slot.wait_pending_write();
     if (slab_out) *slab_out = slot.slab_buffer;
     if (capacity_out) *capacity_out = slot.slab_capacity;
     ++slot.ram_temp_pin_count;
@@ -727,9 +766,11 @@ public:
                      : std::min(layer_slots.size(),
                                 (size_t)std::max(1, cap_for_layer(layer)));
     ssize_t idx = find_ram_slot(layer_slots, cap, layer, expert_id);
-    if (idx >= 0)
+    if (idx >= 0) {
+      layer_slots[idx].wait_pending_write();
       finish_sync_promotion_locked(layer_slots[idx], layer, expert_id,
                                    &layer_slots);
+    }
   }
 
   // Shared MOVE-vs-COPY promotion bookkeeping for a RAM->VRAM async
@@ -774,6 +815,423 @@ public:
     } else {
       perf().n_copy_on_promotion.fetch_add(1, std::memory_order_relaxed);
     }
+  }
+
+  // ----- Full-residency async VRAM<->DDR swap -----
+  static cudaEvent_t ensure_swap_event(cudaEvent_t &ev) {
+    if (!ev) {
+      if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+        cudaGetLastError();
+        ev = nullptr;
+      }
+    }
+    return ev;
+  }
+
+  void extract_host_buffer(MoEExpertBlock &blk, SwapHostBuffer &out) {
+    out.ptr = blk.slab_buffer;
+    out.capacity = blk.slab_capacity;
+    out.pinned = blk.slab_pinned;
+    out.from_shared_arena = blk.slab_from_shared_arena;
+    out.reservation_bytes = blk.host_reservation_bytes;
+    out.read_event = blk.buffer_read_event;
+    out.read_event_gpu = blk.buffer_read_event_gpu;
+    blk.slab_buffer = nullptr;
+    blk.slab_capacity = 0;
+    blk.slab_pinned = false;
+    blk.slab_from_shared_arena = false;
+    blk.host_reservation_bytes = 0;
+    blk.slab_pin_target = nullptr;
+    blk.buffer_read_event = nullptr;
+    blk.buffer_read_event_gpu = -1;
+  }
+
+  void install_host_buffer(MoEExpertBlock &blk, const SwapHostBuffer &in) {
+    blk.slab_buffer = in.ptr;
+    blk.slab_capacity = in.capacity;
+    blk.slab_pinned = in.pinned;
+    blk.slab_from_shared_arena = in.from_shared_arena;
+    blk.host_reservation_bytes = in.reservation_bytes;
+    blk.slab_pin_target = nullptr;
+    blk.buffer_read_event = in.read_event;
+    blk.buffer_read_event_gpu = in.read_event_gpu;
+  }
+
+  bool init_full_residency_swap(StreamingEngine &engine,
+                                std::string *error = nullptr) {
+    RAM_TIMED_LOCK(lock);
+    if (full_residency_swap_ready_.load(std::memory_order_relaxed))
+      return true;
+    if (full_residency_cap_by_layer.empty()) {
+      if (error) *error = "full-residency swap requires the full-residency plan";
+      return false;
+    }
+    std::vector<size_t> sizes;
+    for (int layer = 0; layer < (int)engine.layers_experts.size(); ++layer) {
+      const size_t sz = engine.compute_expert_slab_bytes(layer);
+      if (sz == 0) continue;
+      if (std::find(sizes.begin(), sizes.end(), sz) == sizes.end())
+        sizes.push_back(sz);
+    }
+    std::sort(sizes.begin(), sizes.end());
+    size_t token_bytes = 0;
+    for (size_t sz : sizes) {
+      for (int token = 0; token < kFullResidencySwapTokensPerClass; ++token) {
+        MoEExpertBlock tmp;
+        engine.ensure_slab_capacity(tmp, sz);
+        if (!tmp.slab_buffer) {
+          if (error)
+            *error = "full-residency swap could not allocate a " +
+                     std::to_string(sz) + "-byte token buffer";
+          return false;
+        }
+        SwapHostBuffer buf;
+        extract_host_buffer(tmp, buf);
+        token_bytes += buf.capacity;
+        swap_free_buffers_[buf.capacity].push_back(buf);
+      }
+    }
+    full_residency_runtime_cap_.assign(engine.layers_experts.size(), 0);
+    for (size_t layer = 0; layer < engine.layers_experts.size(); ++layer)
+      full_residency_runtime_cap_[layer] =
+          (int)engine.layers_experts[layer].size();
+    disable_reactive_promotion_ = true;
+    full_residency_swap_ready_.store(true, std::memory_order_release);
+    LOG_STREAM_INFO() << "[FULL-RESIDENCY-SWAP] initialized "
+                      << (sizes.size() * (size_t)kFullResidencySwapTokensPerClass)
+                      << " size-class token buffer(s) (" << sizes.size()
+                      << " classes x " << kFullResidencySwapTokensPerClass
+                      << "), " << token_bytes
+                      << " bytes; VRAM evictions demote asynchronously to DDR "
+                         "and promotions recycle source buffers\n";
+    return true;
+  }
+
+  // Called by GpuTopology::upload_expert*/upload_expert_async via the
+  // on_vram_evict hook, after evict_lru selected a real victim but BEFORE
+  // the incoming H2D overwrites that VRAM slot. Enqueues the victim's D2H
+  // on the caller's copy stream (the same stream that will carry the H2D,
+  // so stream order reads the victim before overwriting it) and publishes
+  // the demoted identity asynchronously with pending_write_event.
+  void demote_vram_to_ddr_async(StreamingEngine &engine,
+                                const VramEvictNotification &info) {
+    if (!full_residency_swap_ready_.load(std::memory_order_acquire))
+      return;
+    if (info.old_layer < 0 || info.old_expert < 0 ||
+        info.old_layer >= (int)engine.layers_experts.size() ||
+        !info.device_ptr || !info.stream)
+      return;
+    const int layer = info.old_layer;
+    const int expert = info.old_expert;
+    size_t gb = 0, ub = 0, db = 0;
+    const GGUFTensor *gM = nullptr, *uM = nullptr, *dM = nullptr;
+    if (!engine.expert_geometry_for(layer, expert, gb, ub, db, gM, uM, dM) ||
+        gb + ub + db == 0) {
+      perf().n_vram_evict_demote_failed.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    const size_t total = gb + ub + db;
+    if (total > info.bytes) {
+      perf().n_vram_evict_demote_failed.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    int prev_dev = -1;
+    cudaGetDevice(&prev_dev);
+    cudaSetDevice(info.gpu_id);
+
+    RAM_TIMED_LOCK(lock);
+    auto &layer_slots = engine.layers_experts[(size_t)layer];
+    const size_t cap = std::min(
+        layer_slots.size(),
+        (size_t)std::max(1, cap_for_layer(layer)));
+    if (find_ram_slot(layer_slots, cap, layer, expert) >= 0) {
+      // Already has a DDR copy; the VRAM copy can be dropped.
+      perf().n_vram_evict_demote_skipped.fetch_add(1, std::memory_order_relaxed);
+      g_bounded_swap_stats.now().clean.fetch_add(1, std::memory_order_relaxed);
+      if (prev_dev >= 0) cudaSetDevice(prev_dev);
+      return;
+    }
+
+    // Take a recycled buffer of this layer's slab size class.
+    size_t key = engine.compute_expert_slab_bytes(layer);
+    if (key < total) key = total;
+    SwapHostBuffer buf;
+    bool have = false;
+    auto it = swap_free_buffers_.find(key);
+    if (it != swap_free_buffers_.end() && !it->second.empty()) {
+      buf = it->second.back();
+      it->second.pop_back();
+      have = true;
+    }
+    if (!have) {
+      for (auto &kv : swap_free_buffers_) {
+        if (!kv.second.empty() && kv.second.back().capacity >= total) {
+          buf = kv.second.back();
+          kv.second.pop_back();
+          have = true;
+          break;
+        }
+      }
+    }
+    if (!have) {
+      // Defensive fallback: should not happen once the per-size-class tokens
+      // are initialized and promotions recycle their source buffers.
+      MoEExpertBlock tmp;
+      engine.ensure_slab_capacity(tmp, std::max(key, total));
+      if (!tmp.slab_buffer) {
+        perf().n_vram_evict_demote_failed.fetch_add(1, std::memory_order_relaxed);
+        if (prev_dev >= 0) cudaSetDevice(prev_dev);
+        return;
+      }
+      extract_host_buffer(tmp, buf);
+      LOG_WARN("[FULL-RESIDENCY-SWAP] token pool empty for %zu bytes; allocated a fallback buffer\n",
+               total);
+    }
+    if (buf.capacity < total || !buf.ptr) {
+      perf().n_vram_evict_demote_failed.fetch_add(1, std::memory_order_relaxed);
+      if (buf.ptr) swap_free_buffers_[buf.capacity].push_back(buf);
+      if (prev_dev >= 0) cudaSetDevice(prev_dev);
+      return;
+    }
+
+    // Reuse an already-freed hole in this layer, or an as-yet-unused vector
+    // slot (runtime cap is n_experts in swap mode).
+    size_t slot_idx = layer_slots.size();
+    for (size_t i = 0; i < layer_slots.size(); ++i) {
+      MoEExpertBlock &cand = layer_slots[i];
+      if (cand.expert_id != -1 || cand.slab_buffer != nullptr) continue;
+      if (cand.ram_temp_pin_count > 0 || cand.ram_loading ||
+          cand.pending_copy_event || cand.write_pending_inflight)
+        continue;
+      if (cand.slab_from_shared_arena || cand.buffer_read_event) continue;
+      slot_idx = i;
+      break;
+    }
+    if (slot_idx >= layer_slots.size()) {
+      LOG_ERROR("[FULL-RESIDENCY-SWAP] no free DDR slot in layer %d for demoted expert %d\n",
+                layer, expert);
+      perf().n_vram_evict_demote_failed.fetch_add(1, std::memory_order_relaxed);
+      swap_free_buffers_[buf.capacity].push_back(buf);
+      if (prev_dev >= 0) cudaSetDevice(prev_dev);
+      return;
+    }
+
+    MoEExpertBlock &slot = layer_slots[slot_idx];
+    if (buf.read_event) {
+      // Device-side ordering only; a completed event makes this a no-op.
+      const cudaError_t werr = cudaStreamWaitEvent(info.stream, buf.read_event, 0);
+      if (werr != cudaSuccess) {
+        cudaGetLastError();
+        LOG_WARN("[FULL-RESIDENCY-SWAP] cudaStreamWaitEvent failed before D2H layer=%d expert=%d: %s\n",
+                 layer, expert, cudaGetErrorString(werr));
+      }
+    }
+    slot.also_in_vram = false;
+    slot.loaded_by_prefetch = false;
+    slot.consumed_by_vram_upload = false;
+    slot.prefill_demand = 0;
+    slot.ram_loading = false;
+    slot.from_padding = false;
+    slot.vram_shadow = false;
+    slot.pending_copy_event = nullptr;
+    slot.write_pending_inflight = false;
+    slot.ram_temp_pin_count = 0;
+    install_host_buffer(slot, buf);
+    engine.populate_packed_slab(slot, expert, gb, ub, db, *gM, *uM, *dM);
+
+    if (slot.pending_write_event &&
+        slot.pending_write_event_gpu != info.gpu_id) {
+      if (slot.pending_write_event_gpu >= 0)
+        cudaSetDevice(slot.pending_write_event_gpu);
+      cudaEventDestroy(slot.pending_write_event);
+      cudaGetLastError();
+      slot.pending_write_event = nullptr;
+      slot.pending_write_event_gpu = -1;
+      cudaSetDevice(info.gpu_id);
+    }
+    cudaError_t err = cudaMemcpyAsync(slot.slab_buffer, info.device_ptr,
+                                      total, cudaMemcpyDeviceToHost,
+                                      info.stream);
+    if (err == cudaSuccess) {
+      cudaEvent_t ev = ensure_swap_event(slot.pending_write_event);
+      if (ev && slot.pending_write_event_gpu != info.gpu_id) {
+        slot.pending_write_event_gpu = info.gpu_id;
+      }
+      if (ev) err = cudaEventRecord(ev, info.stream);
+      else err = cudaErrorInitializationError;
+    }
+    if (err != cudaSuccess) {
+      cudaGetLastError();
+      LOG_WARN("[FULL-RESIDENCY-SWAP] async D2H failed layer=%d expert=%d (%s)\n",
+               layer, expert, cudaGetErrorString(err));
+      perf().n_vram_evict_demote_failed.fetch_add(1, std::memory_order_relaxed);
+      SwapHostBuffer back;
+      extract_host_buffer(slot, back);
+      slot.expert_id = -1;
+      slot.last_used_clock = 0;
+      slot.hit_count = 0;
+      swap_free_buffers_[back.capacity].push_back(back);
+      if (prev_dev >= 0) cudaSetDevice(prev_dev);
+      return;
+    }
+    slot.write_pending_inflight = true;
+    slot.hit_count = 0;
+    slot.last_used_clock = ++global_clock;
+    ram_expert_index[swap_key(layer, expert)] = slot_idx;
+    ram_swap_stats[swap_key(layer, expert)].swap_in++;
+    perf().n_vram_evict_demoted.fetch_add(1, std::memory_order_relaxed);
+    g_bounded_swap_stats.now().d2h.fetch_add(1, std::memory_order_relaxed);
+    if (prev_dev >= 0) cudaSetDevice(prev_dev);
+  }
+
+  // Bounded COPY/MOVE (full_moe_ddr_backup_slots > 0). A prefill layer can
+  // promote more experts than its size class has backups, and none of that
+  // layer's own copies can be released while the graph pins them. Below this
+  // many free swap buffers a promotion therefore MOVEs: every eviction takes at
+  // most one buffer and the promotion it serves returns one, so the host tier
+  // cannot grow.
+  static constexpr int kBoundedMoveLowWater = kFullResidencySwapTokensPerClass / 2;
+  bool bounded_ddr_backups = false;
+
+  int free_swap_buffers_locked(StreamingEngine &engine, int layer) {
+    const auto it = swap_free_buffers_.find(engine.compute_expert_slab_bytes(layer));
+    return it == swap_free_buffers_.end() ? 0 : (int)it->second.size();
+  }
+
+  // Recycle the promoted expert's host buffer without waiting for its H2D: the
+  // read event recorded here orders the buffer's next D2H after that read. The
+  // emptied slot keeps its pin count and write-event handle; it is not reused
+  // until the caller unpins it. Returns false (caller keeps the copy) if the
+  // read cannot be ordered.
+  bool move_promoted_slot_locked(MoEExpertBlock &slot,
+                                 const VramPromoteNotification &info) {
+    int prev_dev = -1;
+    cudaGetDevice(&prev_dev);
+    if (info.gpu_id >= 0) cudaSetDevice(info.gpu_id);
+    // An event can only be recorded on the device that created it.
+    if (slot.buffer_read_event && slot.buffer_read_event_gpu != info.gpu_id) {
+      if (slot.buffer_read_event_gpu >= 0) cudaSetDevice(slot.buffer_read_event_gpu);
+      cudaEventDestroy(slot.buffer_read_event);
+      cudaGetLastError();
+      slot.buffer_read_event = nullptr;
+      slot.buffer_read_event_gpu = -1;
+      if (info.gpu_id >= 0) cudaSetDevice(info.gpu_id);
+    }
+    cudaEvent_t ev = ensure_swap_event(slot.buffer_read_event);
+    if (ev) slot.buffer_read_event_gpu = info.gpu_id;
+    const bool ordered =
+        ev && cudaEventRecord(ev, info.stream ? info.stream : (cudaStream_t)0) == cudaSuccess;
+    if (!ordered) cudaGetLastError();
+    if (prev_dev >= 0) cudaSetDevice(prev_dev);
+    if (!ordered) return false;
+    ram_expert_index.erase(swap_key(info.layer, info.expert));
+    SwapHostBuffer buf;
+    extract_host_buffer(slot, buf);
+    slot.expert_id = -1;
+    slot.last_used_clock = 0;
+    slot.hit_count = 0;
+    slot.also_in_vram = false;
+    slot.loaded_by_prefetch = false;
+    slot.consumed_by_vram_upload = false;
+    slot.prefill_demand = 0;
+    slot.ram_loading = false;
+    slot.from_padding = false;
+    slot.vram_shadow = false;
+    slot.pending_copy_event = nullptr;
+    slot.write_pending_inflight = false;
+    swap_free_buffers_[buf.capacity].push_back(buf);
+    ram_swap_stats[swap_key(info.layer, info.expert)].swap_out++;
+    perf().n_move_on_promotion.fetch_add(1, std::memory_order_relaxed);
+    return true;
+  }
+
+  // Called by GpuTopology after the incoming H2D has been enqueued and its
+  // ordering event recorded on info.stream. Retain the source DDR copy
+  // (COPY semantics): the new VRAM slot is then DDR-backed, so evicting it
+  // later needs no D2H write-back and the resident host tier keeps all
+  // experts covered without extra copies. Only a VRAM-only victim (e.g. a
+  // boot-preloaded survey slot with no host copy) needs D2H on eviction.
+  bool finish_vram_promotion(StreamingEngine &engine,
+                             const VramPromoteNotification &info) {
+    if (!full_residency_swap_ready_.load(std::memory_order_acquire))
+      return false;
+    if (info.layer < 0 || info.expert < 0 ||
+        info.layer >= (int)engine.layers_experts.size())
+      return false;
+    RAM_TIMED_LOCK(lock);
+    auto &layer_slots = engine.layers_experts[(size_t)info.layer];
+    const size_t cap = std::min(
+        layer_slots.size(),
+        (size_t)std::max(1, cap_for_layer(info.layer)));
+    const ssize_t idx =
+        find_ram_slot(layer_slots, cap, info.layer, info.expert);
+    if (idx < 0) return false;
+    MoEExpertBlock &slot = layer_slots[(size_t)idx];
+    if (bounded_ddr_backups && slot.slab_buffer && !slot.slab_from_shared_arena &&
+        free_swap_buffers_locked(engine, info.layer) <= kBoundedMoveLowWater &&
+        move_promoted_slot_locked(slot, info)) {
+      g_bounded_swap_stats.now().move.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
+    g_bounded_swap_stats.now().copy.fetch_add(1, std::memory_order_relaxed);
+    slot.also_in_vram = true;
+    slot.consumed_by_vram_upload = true;
+    perf().n_copy_on_promotion.fetch_add(1, std::memory_order_relaxed);
+    return true;
+  }
+
+  // Bounded COPY/MOVE: free swap buffers missing from this layer's size class
+  // since a VRAM-only eviction consumed one for its D2H.
+  int swap_buffer_deficit(StreamingEngine &engine, int layer) {
+    if (!full_residency_swap_ready_.load(std::memory_order_acquire)) return 0;
+    RAM_TIMED_LOCK(lock);
+    const int have = free_swap_buffers_locked(engine, layer);
+    return std::max(0, kFullResidencySwapTokensPerClass - have);
+  }
+
+  // Bounded COPY/MOVE: drop the DDR copy of an expert that is resident and
+  // upload-ready in VRAM, returning its buffer to the swap pool. The caller
+  // holds the cache lock and clears ddr_backed. Refuses while anything still
+  // reads or writes the host buffer.
+  bool release_ddr_backup(StreamingEngine &engine, int layer, int expert) {
+    if (!full_residency_swap_ready_.load(std::memory_order_acquire) || layer < 0 ||
+        layer >= (int)engine.layers_experts.size())
+      return false;
+    RAM_TIMED_LOCK(lock);
+    auto &layer_slots = engine.layers_experts[(size_t)layer];
+    const size_t cap = std::min(layer_slots.size(), (size_t)std::max(1, cap_for_layer(layer)));
+    const ssize_t idx = find_ram_slot(layer_slots, cap, layer, expert);
+    auto &stats = g_bounded_swap_stats.now();
+    if (idx < 0) {
+      stats.no_copy.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
+    MoEExpertBlock &slot = layer_slots[(size_t)idx];
+    if (slot.ram_temp_pin_count > 0) {
+      stats.pinned.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
+    if (!slot.slab_buffer || slot.slab_from_shared_arena || slot.ram_loading ||
+        slot.copy_still_pending()) {
+      stats.busy.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
+    ram_expert_index.erase(swap_key(layer, expert));
+    SwapHostBuffer buf;
+    extract_host_buffer(slot, buf);
+    slot.expert_id = -1;
+    slot.last_used_clock = 0;
+    slot.hit_count = 0;
+    slot.also_in_vram = false;
+    slot.loaded_by_prefetch = false;
+    slot.consumed_by_vram_upload = false;
+    slot.prefill_demand = 0;
+    slot.from_padding = false;
+    slot.vram_shadow = false;
+    swap_free_buffers_[buf.capacity].push_back(buf);
+    ram_swap_stats[swap_key(layer, expert)].swap_out++;
+    perf().n_move_on_promotion.fetch_add(1, std::memory_order_relaxed);
+    return true;
   }
 
   // Locked increment/decrement of MoEExpertBlock::ram_temp_pin_count --
@@ -995,6 +1453,16 @@ public:
     double kv_b =
         (double)(c.n_layers + 1) * max_ctx * (c.kv_lora + c.qk_rope) * 4.0;
     double kvb_b = (double)max_ctx * c.n_heads * (c.qk_nope + c.v_head) * 4.0;
+    if (engine.family_ops.family == ModelFamily::DeepSeek_V41) {
+      // DeepSeek V4.1 keeps no MLA latent cache on the host: a raw sliding window per layer, and each KV/index
+      // source's compressed rows (key + indexer key per position at most), F32.
+      const double qh = (double)(c.qk_nope + c.qk_rope);
+      const double window = c.sliding_window > 0 ? (double)c.sliding_window : (double)max_ctx;
+      const double sources = (double)(c.dsv41_kv_source_layers.size() + c.dsv41_index_source_layers.size());
+      kv_b = (double)c.n_layers * window * qh * 4.0 +
+             sources * (double)max_ctx * (qh + (double)c.dsv4_indexer_key_length) * 4.0;
+      kvb_b = 0.0;
+    }
 
     double slack = 1.2e9 + pc_b + ws_b + kv_b + kvb_b;
     double available_for_experts = (ram_gb * 1e9) - resident_bytes - slack;
@@ -1424,6 +1892,9 @@ public:
   }
 
   int base_cap_for_layer(int layer) const {
+    if (full_residency_swap_ready_.load(std::memory_order_acquire) &&
+        layer >= 0 && layer < (int)full_residency_runtime_cap_.size())
+      return full_residency_runtime_cap_[(size_t)layer];
     if (layer >= 0 && layer < (int)full_residency_cap_by_layer.size())
       return full_residency_cap_by_layer[(size_t)layer];
     int cap = slots_per_layer;
@@ -1438,6 +1909,9 @@ public:
   }
 
   int cap_for_layer(int layer) const {
+    if (full_residency_swap_ready_.load(std::memory_order_acquire) &&
+        layer >= 0 && layer < (int)full_residency_runtime_cap_.size())
+      return full_residency_runtime_cap_[(size_t)layer];
     if (layer >= 0 && layer < (int)full_residency_cap_by_layer.size())
       return full_residency_cap_by_layer[(size_t)layer];
     if (layer >= 0 && layer < (int)prefill_window_cap_by_layer.size() &&
@@ -2171,6 +2645,12 @@ public:
                                    int target_gpu_id = -1) {
     if (!vram_cache)
       return;
+    // Full-residency swap mode: the graph upload path itself performs the
+    // demand promotion and our on_vram_promote callback owns the RAM-slot
+    // release. Letting this side path also promote would duplicate uploads
+    // and race the callback's buffer handoff.
+    if (disable_reactive_promotion_)
+      return;
     // Defense-in-depth: checked HERE (not just by each caller) so a
     // future promotion caller can't forget this the way the
     // cpu_affinity_layers CLAUDE.md entry warns is easy to do -- this
@@ -2426,7 +2906,8 @@ public:
   claim_or_wait(StreamingEngine &engine, int layer, int expert_id,
                 RamClaimCaller who,
                 const std::vector<size_t> *extra_exclude = nullptr,
-                bool pin_on_hit = false) {
+                bool pin_on_hit = false,
+                bool defer_pending_write = false) {
     RAM_TIMED_LOCK(lock);
     auto &layer_slots = engine.layers_experts[layer];
     size_t cap = layer_slots.empty()
@@ -2469,6 +2950,12 @@ public:
         return {RamClaimStatus::Hit, &slot, (size_t)idx};
       }
 
+      // A slot demoted from VRAM by the async swap may still have its D2H
+      // copy in flight. Graph callers that consume the block through a GPU
+      // stream pass defer_pending_write and order that stream on
+      // pending_write_event instead of blocking the host here.
+      if (!defer_pending_write)
+        slot.wait_pending_write();
       LOG_DEBUG("[MOE-CACHE] HIT   layer=%d expert=%d hit_count=%u\n", layer,
                 expert_id, slot.hit_count);
 
@@ -2479,7 +2966,8 @@ public:
       // crossing promote_hit_threshold. See promote_ram_to_vram()
       // below for the OTHER (pilot-prediction-driven, speculative)
       // caller of the shared do_promote_ram_slot_to_vram helper.
-      if (vram_cache && slot.hit_count >= promote_hit_threshold &&
+      if (!disable_reactive_promotion_ && vram_cache &&
+          slot.hit_count >= promote_hit_threshold &&
           !is_cpu_affinity_layer(layer)) {
         // "Direction 1" GPU1 routing -- see reactive_promote_gpu1_
         // every_n's own comment above. dual_role_gpu_id() re-derived
@@ -2673,6 +3161,7 @@ public:
     MoEExpertBlock &slot = layer_slots[(size_t)idx];
     if (slot.ram_loading)
       return; // still mid-read -- nothing valid to promote yet
+    slot.wait_pending_write();
     perf().n_pilot_promote_attempted.fetch_add(1, std::memory_order_relaxed);
     // allow_move=false: always COPY here, regardless of move_on_promotion
     // -- see do_promote_ram_slot_to_vram's own comment on allow_move for
@@ -2748,6 +3237,7 @@ public:
     MoEExpertBlock &slot = layer_slots[(size_t)idx];
     if (slot.ram_loading)
       return nullptr; // still mid-read -- nothing valid to upload yet
+    slot.wait_pending_write();
     bool gpu_capable = slot.slab_buffer &&
                        gpu_type_supported(slot.gate_proj.meta.type) &&
                        gpu_type_supported(slot.up_proj.meta.type) &&
@@ -2906,6 +3396,7 @@ public:
     MoEExpertBlock &slot = layer_slots[(size_t)idx];
     if (slot.ram_loading)
       return result;
+    slot.wait_pending_write();
     bool gpu_capable = slot.slab_buffer &&
                        gpu_type_supported(slot.gate_proj.meta.type) &&
                        gpu_type_supported(slot.up_proj.meta.type) &&
@@ -2999,6 +3490,7 @@ public:
     MoEExpertBlock &slot = layer_slots[(size_t)idx];
     if (slot.ram_loading)
       return;
+    slot.wait_pending_write();
     perf().n_predict_gpu1_promote_attempted.fetch_add(
         1, std::memory_order_relaxed);
     do_promote_ram_slot_to_vram(layer, expert_id, slot, /*allow_move=*/false,
@@ -3048,6 +3540,7 @@ public:
               1, std::memory_order_relaxed);
           PerfCounters::atomic_add(perf().t_ram_wait_inflight_ms_sum, wait_ms);
           MoEExpertBlock &slot = layer_slots[(size_t)idx];
+          slot.wait_pending_write();
           // The caller may need to keep the returned slab stable after this
           // lookup. Take that hold under the same lock that observed Ready;
           // a separate ram_pin() after return would leave a real eviction
@@ -3246,7 +3739,8 @@ public:
   // for Hit/Loading results (or before publishing a newly loaded result); the
   // caller must release it with ram_unpin() after its last source read.
   MoEExpertBlock *get_expert(StreamingEngine &engine, int layer,
-                             int expert_id, bool pin_for_caller = false) {
+                             int expert_id, bool pin_for_caller = false,
+                             bool defer_pending_write = false) {
     // Whole-function cost -- see this function's own PERF_SCOPE history:
     // the RAM tier (this function and its batched sibling) is the
     // largest remaining scope in the whole decode-time hot path.
@@ -3254,7 +3748,7 @@ public:
     for (;;) {
       RamClaimResult result =
           claim_or_wait(engine, layer, expert_id, RamClaimCaller::MainThread,
-                        nullptr, pin_for_caller);
+                        nullptr, pin_for_caller, defer_pending_write);
       if (result.status == RamClaimStatus::Hit) {
         return result.slot;
       }
@@ -3346,7 +3840,8 @@ public:
   // decision in the first place, it never touched disk this call).
   void get_experts_batch(StreamingEngine &engine, int layer,
                          const int *expert_ids, int topk, MoEExpertBlock **out,
-                         bool *out_was_real_fetch = nullptr) {
+                         bool *out_was_real_fetch = nullptr,
+                         bool defer_pending_write = false) {
     // See get_expert's own comment on t_ram_get_expert -- same rationale,
     // this is get_expert's batched sibling and the higher-traffic of the
     // two on the real decode-time call path (called once per non-shadowed
@@ -3415,7 +3910,8 @@ public:
       // before this function's lock is ever released.
       RamClaimResult result =
           claim_or_wait(engine, layer, expert_id, RamClaimCaller::MainThread,
-                        &claimed_this_batch, /*pin_on_hit=*/true);
+                        &claimed_this_batch, /*pin_on_hit=*/true,
+                        defer_pending_write);
       if (out_was_real_fetch)
         out_was_real_fetch[k] = false; // default; Claimed below overrides
       if (result.status == RamClaimStatus::Hit) {
@@ -3971,6 +4467,7 @@ public:
                                               *uM, *dM);
                   publish_ram_slot(pv);
                   pad_bytes += gb + ub + db;
+                  zeromoe::live::disk_read(layer, pad_ids[p], gb + ub + db);
                   perf().n_pad_reads_ok.fetch_add(1, std::memory_order_relaxed);
                 } else {
                   revert_padding_claim(pv, layer, pad_ids[p]);
@@ -4014,6 +4511,7 @@ public:
               pending[i].load_ms = batch_ms; // shared batch time; per-expert
                                              // split isn't meaningful here
               total_bytes += gb + ub + db;
+              zeromoe::live::disk_read(layer, pending[i].expert_id, gb + ub + db);
               ram_swap_stats[swap_key(layer, pending[i].expert_id)].swap_in++;
             }
             if (geometry_ok) {

@@ -287,6 +287,14 @@ Status decode_step_ref(const std::uint8_t *p, std::size_t n, StepRef &out) {
   if (out.carry_bytes > r.remaining() || out.boundary_bytes > r.remaining() - out.carry_bytes)
     return Status::BadPayload;
   out.carry = r.bytes(static_cast<std::size_t>(out.carry_bytes));
+  out.prompt_end = 0;
+  // The optional u32 follows the carry and precedes the boundary. Its
+  // presence is unambiguous because the boundary size is already known.
+  if (r.remaining() == out.boundary_bytes + 4) {
+    out.prompt_end = r.u32();
+  } else if (r.remaining() != out.boundary_bytes) {
+    return Status::BadPayload;
+  }
   out.boundary = r.bytes(static_cast<std::size_t>(out.boundary_bytes));
   return r.ok() && r.remaining() == 0 ? Status::Ok : Status::BadPayload;
 }
@@ -297,6 +305,7 @@ Status decode_step(const std::uint8_t *p, std::size_t n, StepView &out) {
   if (st != Status::Ok) return st;
   out.pos_base = ref.pos_base;
   out.n_tokens = ref.n_tokens;
+  out.prompt_end = ref.prompt_end;
   out.token_ids.resize(ref.n_tokens);
   for (std::uint32_t i = 0; i < ref.n_tokens; ++i) out.token_ids[i] = ref.token(i);
   out.boundary = ref.boundary;
@@ -309,8 +318,8 @@ Status decode_step(const std::uint8_t *p, std::size_t n, StepView &out) {
 std::size_t encode_step_prefix_into(std::uint8_t *dst, std::size_t cap, std::uint32_t pos_base,
                                     const std::int32_t *tokens, std::uint32_t n_tokens,
                                     std::uint64_t boundary_bytes, const void *carry,
-                                    std::uint64_t carry_bytes) {
-  const std::size_t need = step_prefix_size(n_tokens, carry_bytes);
+                                    std::uint64_t carry_bytes, std::uint32_t prompt_end) {
+  const std::size_t need = step_prefix_size(n_tokens, carry_bytes, prompt_end);
   if (cap < need) return 0;
   auto put32 = [&](std::size_t off, std::uint32_t v) { for (int i = 0; i < 4; ++i) dst[off + i] = static_cast<std::uint8_t>(v >> (8 * i)); };
   auto put64 = [&](std::size_t off, std::uint64_t v) { for (int i = 0; i < 8; ++i) dst[off + i] = static_cast<std::uint8_t>(v >> (8 * i)); };
@@ -320,14 +329,17 @@ std::size_t encode_step_prefix_into(std::uint8_t *dst, std::size_t cap, std::uin
   put64(16, carry_bytes);
   for (std::uint32_t i = 0; i < n_tokens; ++i) put32(24 + 4ull * i, static_cast<std::uint32_t>(tokens[i]));
   if (carry_bytes) std::memcpy(dst + 24 + 4ull * n_tokens, carry, static_cast<std::size_t>(carry_bytes));
+  if (prompt_end) put32(need - 4, prompt_end);
   return need;
 }
 
 std::vector<std::uint8_t> encode_step_prefix(std::uint32_t pos_base, const std::int32_t *tokens,
                                              std::uint32_t n_tokens, std::uint64_t boundary_bytes,
-                                             const void *carry, std::uint64_t carry_bytes) {
-  std::vector<std::uint8_t> v(step_prefix_size(n_tokens, carry_bytes));
-  encode_step_prefix_into(v.data(), v.size(), pos_base, tokens, n_tokens, boundary_bytes, carry, carry_bytes);
+                                             const void *carry, std::uint64_t carry_bytes,
+                                             std::uint32_t prompt_end) {
+  std::vector<std::uint8_t> v(step_prefix_size(n_tokens, carry_bytes, prompt_end));
+  encode_step_prefix_into(v.data(), v.size(), pos_base, tokens, n_tokens, boundary_bytes, carry, carry_bytes,
+                          prompt_end);
   return v;
 }
 

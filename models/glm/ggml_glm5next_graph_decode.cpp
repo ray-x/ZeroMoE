@@ -82,8 +82,9 @@ static bool decode_prepare_impl(StreamingEngine &engine, int pos_base, int windo
   g->indexer_key_length = c.glm5next_indexer_key_length;
   g->indexer_top_k = c.glm5next_indexer_top_k;
   g->indexer_kpool = c.glm5next_indexer_kpool;
+  // llama.cpp's default when the GGUF has no such key: the tokens after the last complete pool are always attended.
   g->indexer_select_tail =
-      engine.model_file.get_config_int("attention.indexer.kpool_select_tail", 0) != 0;
+      engine.model_file.get_config_int("attention.indexer.kpool_select_tail", 1) != 0;
   g->v_head = c.v_head;
   g->qk_rope = c.qk_rope;
   g->dsa_plain = engine.family_ops.family == ModelFamily::GLM_DSA;

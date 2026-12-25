@@ -8,6 +8,8 @@
 #include <cstdlib>
 #include <memory>
 #include <random>
+#include <stdexcept>
+#include <string>
 #include <thread>
 
 using namespace zeromoe::net;
@@ -39,7 +41,9 @@ struct MockHandler final : WorkerHandler {
   std::atomic<int> refuse_begins{0};
   std::atomic<bool> refuse_rollback{false};
   std::atomic<int> fail_at_step{-1};
+  std::atomic<int> throw_at_step{-1};
   std::atomic<bool> desync{false};
+  std::atomic<std::uint32_t> last_prompt_end{0};
 
   bool begin_session(const SessionParams &, std::string &reason) override {
     if (refuse_begins.load() > 0) { --refuse_begins; reason = "out of memory (mock)"; return false; }
@@ -49,8 +53,11 @@ struct MockHandler final : WorkerHandler {
   }
   StepOutcome step(MsgType, const StepView &s, const std::atomic<bool> &cancel, ResultPayload &r, std::string &err) override {
     const int n = ++steps;
+    if (n == throw_at_step.load())
+      throw std::runtime_error("mock dummy preflight failed: no stageable pinned DDR dummy expert");
     if (n == fail_at_step.load()) { err = "mock kernel failure"; return StepOutcome::Failed; }
     if (state_pos.load() != s.pos_base) desync = true;
+    last_prompt_end = s.prompt_end;
     state_pos += s.n_tokens;                       // dirty state, committed only if the step completes
     for (int ms = 0; ms < step_ms.load(); ++ms) {
       if (!ignore_cancel.load() && cancel.load()) return StepOutcome::Cancelled;
@@ -159,6 +166,24 @@ void test_lifecycle() {
   CHECK_ST(rig.worker_status, Status::Ok);
   CHECK(rig.h.begins == 1 && rig.h.ends == 1 && !rig.h.desync);
   CHECK(rig.position() == 12);
+}
+
+void test_step_prompt_end() {
+  // The blocking step() must forward the prompt end, as submit() does: DeepSeek prompt closure on the worker needs it
+  // for an unchunked prefill.
+  Rig rig; CHECK(rig.ok);
+  MasterSession m(*rig.master, 3, 5s);
+  std::string why; ResultPayload r;
+  CHECK_ST(m.begin(params(), why), Status::Ok);
+  std::vector<std::int32_t> tok(6, 7);
+  std::vector<float> boundary(6 * 64, 1.0f);
+  const float carry[4] = {};
+  CHECK_ST(m.step(true, tok.data(), 6, boundary.data(), boundary.size() * sizeof(float), carry, sizeof(carry), r,
+                  &why, 2406), Status::Ok);
+  CHECK(rig.h.last_prompt_end == 2406);
+  CHECK_ST(do_step(m, false, 1, 9, r), Status::Ok);
+  CHECK(rig.h.last_prompt_end == 0);
+  CHECK_ST(m.end(), Status::Ok);
 }
 
 void test_rollback() {
@@ -355,6 +380,20 @@ void test_step_failure() {
   CHECK(why.find("mock kernel failure") != std::string::npos);
   CHECK(m.state() == SessionState::Failed);
   CHECK_ST(do_step(m, false, 1, 3, r), Status::Protocol);     // a failed session never sends again
+  rig.join();
+  CHECK_ST(rig.worker_status, Status::Failed);
+  CHECK(rig.h.ends == 1);
+}
+
+void test_step_exception() {
+  Rig rig; CHECK(rig.ok);
+  rig.h.throw_at_step = 1;
+  MasterSession m(*rig.master, 1, 5s);
+  std::string why; ResultPayload r;
+  CHECK_ST(m.begin(params(), why), Status::Ok);
+  CHECK_ST(do_step(m, false, 1, 1, r, &why), Status::PeerError);
+  CHECK(why.find("mock dummy preflight failed") != std::string::npos);
+  CHECK(m.state() == SessionState::Failed);
   rig.join();
   CHECK_ST(rig.worker_status, Status::Failed);
   CHECK(rig.h.ends == 1);
@@ -624,6 +663,7 @@ static void run_pipelined_suite() {
 
 static void run_suite() {
   std::printf("   %s\n", "test_lifecycle"); std::fflush(stdout); test_lifecycle();
+  std::printf("   %s\n", "test_step_prompt_end"); std::fflush(stdout); test_step_prompt_end();
   std::printf("   %s\n", "test_rollback"); std::fflush(stdout); test_rollback();
   std::printf("   %s\n", "test_begin_refused"); std::fflush(stdout); test_begin_refused();
   std::printf("   %s\n", "test_worker_enforcement"); std::fflush(stdout); test_worker_enforcement();
@@ -631,6 +671,7 @@ static void run_suite() {
   std::printf("   %s\n", "test_cancel_ignored_by_handler"); std::fflush(stdout); test_cancel_ignored_by_handler();
   std::printf("   %s\n", "test_cancel_race_stress"); std::fflush(stdout); test_cancel_race_stress();
   std::printf("   %s\n", "test_step_failure"); std::fflush(stdout); test_step_failure();
+  std::printf("   %s\n", "test_step_exception"); std::fflush(stdout); test_step_exception();
   std::printf("   %s\n", "test_link_failures"); std::fflush(stdout); test_link_failures();
   std::printf("   %s\n", "test_ping_during_compute"); std::fflush(stdout); test_ping_during_compute();
   std::printf("   %s\n", "test_with_simulated_link"); std::fflush(stdout); test_with_simulated_link();

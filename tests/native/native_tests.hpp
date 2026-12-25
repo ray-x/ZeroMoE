@@ -44,6 +44,7 @@ bool test_mixed_precision_layer();
 bool test_unpacked_format_relaxed_check();
 bool test_compute_expert_slab_bytes_max();
 bool test_compact_vram_slot_planner();
+bool test_mixed_quant_slot_stride();
 bool test_ram_sync_promotion_capacity();
 bool test_ram_async_source_hold();
 bool test_ram_preload_history_retention();

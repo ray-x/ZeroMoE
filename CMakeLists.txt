@@ -84,6 +84,10 @@ add_test(NAME graph_settings_binding COMMAND graph_settings_binding_test)
 set_tests_properties(graph_settings_binding PROPERTIES LABELS
     "Qwen graph placement resolved typed graph settings")
 
+add_executable(memory_reserve_test tests/test_memory_reserve.cpp)
+target_include_directories(memory_reserve_test PRIVATE core)
+add_test(NAME memory_reserve COMMAND memory_reserve_test)
+
 add_executable(link_balance_test tests/test_link_balance.cpp)
 target_include_directories(link_balance_test PRIVATE models/graph)
 add_test(NAME link_balance COMMAND link_balance_test)
@@ -95,13 +99,20 @@ add_test(NAME dsv41_layer_range COMMAND dsv41_layer_range_test)
 add_executable(inkling2_spec_test tests/test_inkling2_spec.cpp)
 target_include_directories(inkling2_spec_test PRIVATE models/base memory core models/graph backends/cpu)
 add_test(NAME inkling2_spec COMMAND inkling2_spec_test)
+add_executable(minicpm5_spec_test tests/test_minicpm5_spec.cpp)
+target_include_directories(minicpm5_spec_test PRIVATE models/base memory core models/graph backends/cpu)
+add_test(NAME minicpm5_spec COMMAND minicpm5_spec_test)
 if(TARGET PkgConfig::PCRE2)
     add_executable(inkling2_tokenizer_test tests/test_inkling2_tokenizer.cpp)
     target_include_directories(inkling2_tokenizer_test PRIVATE models/base memory core models/graph backends/cpu)
     zeromoe_enable_inkling_tokenizer(inkling2_tokenizer_test PRIVATE)
     add_test(NAME inkling2_tokenizer COMMAND inkling2_tokenizer_test)
+    add_executable(minicpm5_tokenizer_test tests/test_minicpm5_tokenizer.cpp)
+    target_include_directories(minicpm5_tokenizer_test PRIVATE models/base memory core models/graph backends/cpu)
+    zeromoe_enable_inkling_tokenizer(minicpm5_tokenizer_test PRIVATE)
+    add_test(NAME minicpm5_tokenizer COMMAND minicpm5_tokenizer_test)
 else()
-    message(STATUS "ZeroMoE: PCRE2 not found; Inkling tokenizer will reject models until rebuilt with libpcre2-8")
+    message(STATUS "ZeroMoE: PCRE2 not found; the Inkling and MiniCPM5 tokenizers will reject models until rebuilt with libpcre2-8")
 endif()
 
 add_executable(mtp_graph_contract_test EXCLUDE_FROM_ALL
@@ -140,6 +151,11 @@ add_executable(promotion_policy_test EXCLUDE_FROM_ALL
 target_include_directories(promotion_policy_test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/models/graph)
 add_test(NAME promotion_policy COMMAND promotion_policy_test)
+
+add_executable(live_telemetry_test EXCLUDE_FROM_ALL
+    tests/test_live_telemetry.cpp)
+target_include_directories(live_telemetry_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/core)
+add_test(NAME live_telemetry COMMAND live_telemetry_test)
 
 # ---------------------------------------------------------------------------
 # Build options
@@ -939,6 +955,7 @@ if(GGML_CUDA)
         backends/cuda/cuda_kernel_dispatcher.cpp
         core/gpu_expert_executor.cpp
         core/cpu_expert_executor.cpp
+        core/cpu_stage_profile.cpp
         core/moe_router.cpp
         core/moe_pipeline.cpp
         core/moe_pipeline_orchestrator.cpp
@@ -1018,6 +1035,7 @@ if(GGML_CUDA)
         models/base/family_ops.cpp
         models/mimo/ggml_mimo2_graph.cpp
         models/base/inkling2_graph.cpp
+        models/base/minicpm5_graph.cpp
         models/base/inkling2_dspark.cpp
         models/graph/full_graph_models.cpp
         ${ZEROMOE_CUDA_SRCS}
@@ -1084,6 +1102,7 @@ if(GGML_CUDA)
         backends/cuda/cuda_kernel_dispatcher.cpp
         core/gpu_expert_executor.cpp
         core/cpu_expert_executor.cpp
+        core/cpu_stage_profile.cpp
         core/moe_router.cpp
         core/moe_pipeline.cpp
         core/moe_pipeline_orchestrator.cpp
@@ -1163,6 +1182,7 @@ if(GGML_CUDA)
         models/base/family_ops.cpp
         models/mimo/ggml_mimo2_graph.cpp
         models/base/inkling2_graph.cpp
+        models/base/minicpm5_graph.cpp
         models/base/inkling2_dspark.cpp
         models/base/safetensors_adapter.cpp
         models/graph/full_graph_models.cpp
@@ -1253,6 +1273,10 @@ add_test(NAME vram_dynamic_slot_plan COMMAND vram_dynamic_slot_plan_test)
         add_executable(iq1m_mmq_numerics_test EXCLUDE_FROM_ALL tests/test_iq1m_mmq_numerics.cpp)
         target_include_directories(iq1m_mmq_numerics_test PRIVATE ${ZEROMOE_GGML_ROOT}/include ${CUDAToolkit_INCLUDE_DIRS})
         target_link_libraries(iq1m_mmq_numerics_test PRIVATE ggml ggml-cuda CUDA::cudart)
+        add_executable(dsv41_reference_reduction_test EXCLUDE_FROM_ALL tests/test_dsv41_reference_reduction.cpp)
+        target_include_directories(dsv41_reference_reduction_test PRIVATE models/graph ${ZEROMOE_GGML_ROOT}/include ${CUDAToolkit_INCLUDE_DIRS})
+        target_link_libraries(dsv41_reference_reduction_test PRIVATE ggml ggml-cuda CUDA::cudart)
+        add_test(NAME dsv41_reference_reduction COMMAND dsv41_reference_reduction_test)
     add_executable(real_tensor_numerics_test EXCLUDE_FROM_ALL tests/test_real_tensor_numerics.cpp)
     target_include_directories(real_tensor_numerics_test PRIVATE ${ZEROMOE_GGML_ROOT}/include ${CUDAToolkit_INCLUDE_DIRS})
     target_link_libraries(real_tensor_numerics_test PRIVATE ggml ggml-cuda CUDA::cudart)
@@ -1550,7 +1574,8 @@ else()
 
     target_sources(kernels_cpu PRIVATE
         backends/cpu/ggml_dequant.cpp
-        backends/cpu/ggml_grids.cpp)
+        backends/cpu/ggml_grids.cpp
+        core/cpu_stage_profile.cpp)
     target_link_libraries(kernels_cpu PUBLIC ggml)
     target_include_directories(kernels_cpu PUBLIC ${ZEROMOE_GGML_SRC_DIR})
 

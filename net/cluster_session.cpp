@@ -13,6 +13,7 @@ StepOutcome WorkerHandler::step_in_place(MsgType kind, const StepRef &ref, const
   for (std::uint32_t i = 0; i < ref.n_tokens; ++i) view.token_ids[i] = ref.token(i);
   view.boundary = ref.boundary; view.boundary_bytes = ref.boundary_bytes;
   view.carry = ref.carry; view.carry_bytes = ref.carry_bytes;
+  view.prompt_end = ref.prompt_end;
   ResultPayload r;
   const StepOutcome oc = step(kind, view, cancel, r, error);
   if (oc != StepOutcome::Ok) return oc;
@@ -182,7 +183,16 @@ Status WorkerSession::serve(std::string *reason) {
       }
       ResultPayload out;
       std::string err;
-      const StepOutcome oc = handler_.step(h.type, step, cancel_, out, err);
+      StepOutcome oc = StepOutcome::Failed;
+      try {
+        oc = handler_.step(h.type, step, cancel_, out, err);
+      } catch (const std::exception &ex) {
+        oc = StepOutcome::Failed;
+        err = std::string("worker step threw: ") + ex.what();
+      } catch (...) {
+        oc = StepOutcome::Failed;
+        err = "worker step threw an unknown exception";
+      }
       if (oc == StepOutcome::Failed) {
         result = fail(Status::Failed, h.seq, h.session, err.empty() ? "step failed" : err, &why);
         break;
@@ -269,7 +279,7 @@ Status MasterSession::begin(const SessionParams &params, std::string &reason) {
 
 Status MasterSession::submit(bool prefill, const std::int32_t *tokens, std::uint32_t n_tokens, const void *boundary,
                              std::size_t boundary_bytes, const void *carry, std::size_t carry_bytes,
-                             std::string *reason) {
+                             std::string *reason, std::uint32_t prompt_end) {
   if (state_ != SessionState::Active) { if (reason) *reason = "session not active"; return Status::Protocol; }
   std::lock_guard<std::mutex> g(mu_);
   if (count_ >= kWindow) { if (reason) *reason = "window full"; return Status::Protocol; }
@@ -278,10 +288,10 @@ Status MasterSession::submit(bool prefill, const std::int32_t *tokens, std::uint
   // A stack buffer for small prefixes keeps the decode path free of heap use.
   std::uint8_t small[512];
   std::vector<std::uint8_t> big;
-  const std::size_t need = step_prefix_size(n_tokens, carry_bytes);
+  const std::size_t need = step_prefix_size(n_tokens, carry_bytes, prompt_end);
   std::uint8_t *pre = small;
   if (need > sizeof(small)) { big.resize(need); pre = big.data(); }
-  encode_step_prefix_into(pre, need, send_pos_, tokens, n_tokens, boundary_bytes, carry, carry_bytes);
+  encode_step_prefix_into(pre, need, send_pos_, tokens, n_tokens, boundary_bytes, carry, carry_bytes, prompt_end);
   // Sent under the lock: a CANCEL from another thread can then never overtake a step it is meant to cover.
   const Status st = link_.send(prefill ? MsgType::PrefillChunk : MsgType::DecodeStep, id_, seq, 0, pre, need, boundary,
                                boundary_bytes, step_timeout_);
@@ -365,8 +375,8 @@ Status MasterSession::collect(ResultPayload &out, std::string *reason) {
 
 Status MasterSession::step(bool prefill, const std::int32_t *tokens, std::uint32_t n_tokens, const void *boundary,
                            std::size_t boundary_bytes, const void *carry, std::size_t carry_bytes,
-                           ResultPayload &out, std::string *reason) {
-  Status st = submit(prefill, tokens, n_tokens, boundary, boundary_bytes, carry, carry_bytes, reason);
+                           ResultPayload &out, std::string *reason, std::uint32_t prompt_end) {
+  Status st = submit(prefill, tokens, n_tokens, boundary, boundary_bytes, carry, carry_bytes, reason, prompt_end);
   if (st != Status::Ok) return st;
   return collect(out, reason);
 }

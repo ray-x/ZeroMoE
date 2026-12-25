@@ -18,6 +18,7 @@
 #include "inkling2_moe.hpp"
 #include "inkling2_state_layout.hpp"
 #include "layer_plan.hpp"
+#include "live_telemetry.hpp"
 
 #include "ggml-cuda.h"
 #include <cuda_runtime.h>
@@ -84,6 +85,12 @@ struct ModelState {
   };
   std::map<int, std::unique_ptr<CommitGraph>> commits;
   ~ModelState() {
+    for (const void *key : {static_cast<const void *>(&weights_buffers), static_cast<const void *>(&resident),
+                            static_cast<const void *>(&dspark)})
+      zeromoe::live::release(key);
+    zeromoe::live::release(kv.buffer);
+    zeromoe::live::release(conv.buffer);
+    zeromoe::live::release(conv_stage.buffer);
     if (cuda) ggml_backend_synchronize(cuda);
     if (secondary) ggml_backend_synchronize(secondary);
     commits.clear();
@@ -114,6 +121,7 @@ struct InklingGraph : GraphCore {
   bool owns_cpu = false;
   ~InklingGraph() {
     if (sched) {
+      zeromoe::live::release(sched);
       ggml_backend_sched_synchronize(sched);
       ggml_backend_sched_free(sched);
       sched = nullptr;
@@ -152,6 +160,51 @@ ggml_tensor *resident_tensor(ModelState &state, ggml_backend_t backend,
   if (ggml_backend_tensor_alloc(buffer, tensor, ggml_backend_buffer_get_base(buffer)) != GGML_STATUS_SUCCESS)
     throw std::runtime_error("Inkling resident tensor binding failed");
   return tensor;
+}
+
+// Weights of both GPUs, the experts among them, and the KV and convolution state. The experts are never replaced.
+void publish_placement(const ModelState &state, const inkling2::Residency &plan) {
+  auto *live = zeromoe::live::channel();
+  if (!live) return;
+  using namespace zeromoe::live;
+  const auto &c = state.engine->model_file.architecture_config;
+  const int core = state.engine->gpu->get_core_device();
+  std::array<size_t, 2> dense{}, experts{};
+  for (auto *b : state.weights_buffers)
+    if (!ggml_backend_buffer_is_host(b))
+      dense[state.secondary && ggml_backend_buffer_get_type(b) == ggml_backend_get_default_buffer_type(state.secondary)] +=
+          ggml_backend_buffer_get_size(b);
+  const auto weight_bytes = [&](int l) {
+    size_t n = 0;
+    for (const char *name : {".ffn_gate_up_exps.weight", ".ffn_down_exps.weight"}) {
+      const auto it = state.weights.find("blk." + std::to_string(l) + name);
+      if (it != state.weights.end()) n += ggml_nbytes(it->second);
+    }
+    return n / size_t(c.n_experts);
+  };
+  for (int l = 0; l < c.n_layers; ++l) {
+    const size_t bytes = weight_bytes(l);
+    if (!bytes) continue;
+    if (!state.mapped_experts) {
+      for (int e = 0; e < c.n_experts; ++e) live->graph_slot(core, l, e, e, SlotState::Ready, kPinned);
+      experts[0] += bytes * size_t(c.n_experts);
+    } else if (size_t(l) < plan.layers.size()) {
+      int slot = 0;
+      for (size_t gpu = 0; gpu < 2; ++gpu) {
+        for (int e : plan.layers[l][gpu])
+          live->graph_slot(gpu == 0 ? core : residency_secondary_device(core), l, slot++, e, SlotState::Ready, kPinned);
+        experts[gpu] += bytes * plan.layers[l][gpu].size();
+      }
+    }
+  }
+  live->claim(&state.weights_buffers, core, Region::Dense, dense[0] - std::min(dense[0], experts[0]));
+  if (state.secondary)
+    live->claim(&state.resident, residency_secondary_device(core), Region::Dense, dense[1] - std::min(dense[1], experts[1]));
+  live->claim(&state.dspark, core, Region::Draft,
+              (state.dspark ? state.dspark->allocated_bytes() : 0) +
+                  (state.draft_weights ? state.draft_weights->device_bytes() : 0));
+  for (auto *b : {state.kv.buffer, state.conv.buffer, state.conv_stage.buffer})
+    if (b) live->claim(b, core, Region::Context, ggml_backend_buffer_get_size(b));
 }
 
 void load_resident_experts(ModelState &state, const inkling2::Residency &plan) {
@@ -333,7 +386,8 @@ bool create_model(StreamingEngine &engine) {
     ggml_backend_tensor_set(t, data, 0, ggml_nbytes(t));
     state->weights.emplace(name, t);
   }
-  load_resident_experts(*state, inkling2::read_residency(engine.model_file, c, engine.inkling_expert_placement));
+  const auto residency = inkling2::read_residency(engine.model_file, c, engine.inkling_expert_placement);
+  load_resident_experts(*state, residency);
   std::vector<KvLayerSpec> kv;
   std::vector<StateSpec> conv;
   for (size_t slot = 0; slot < state->layout.physical_by_slot.size(); ++slot) {
@@ -368,6 +422,7 @@ bool create_model(StreamingEngine &engine) {
     state->draft_weights = std::make_unique<inkling2::SmallDraftWeights>(draft, state->cuda);
     ensure_draft_fold(*state);
   }
+  publish_placement(*state, residency);
   model = std::move(state);
   return true;
 }
@@ -765,6 +820,9 @@ std::unique_ptr<InklingGraph> create_graph(StreamingEngine &engine, int tokens, 
   if (!ggml_backend_sched_alloc_graph(g->sched, g->graph))
     throw std::runtime_error("graph scheduler allocation failed");
   g->ready = true;
+  zeromoe::live::claim(g->sched, engine.gpu->get_core_device(),
+                       tokens == 1 || for_verify ? zeromoe::live::Region::Graph : zeromoe::live::Region::PrefillGraph,
+                       ggml_backend_sched_get_buffer_size(g->sched, g->cuda));
   LOG_INFO("[INKLING2-GRAPH] built S=%d active_kv=%d swa_window=[%d,%d) nodes=%d "
            "workspace_bytes=%zu build_ms=%.0f\n", tokens, active_kv, swa_key_offset,
            swa_key_offset + swa_cells, ggml_graph_n_nodes(g->graph),

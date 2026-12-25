@@ -43,8 +43,11 @@ std::expected<void, std::string> EngineRunner::validate_expert_placement() {
   uint64_t vram_slots = 0;
   uint64_t vram_bytes = 0;
   for (const auto &slot : ram_mgr.vram_cache->expert_vram_cache) {
-    if (slot.pool_layer < 0 || slot.pool_layer >= cache_layers || slot.size == 0)
+    if (ram_mgr.vram_cache->expert_size_class_layout) {
+      if (slot.pool_id < 0 || slot.size == 0) continue;
+    } else if (slot.pool_layer < 0 || slot.pool_layer >= cache_layers || slot.size == 0) {
       continue;
+    }
     ++vram_slots;
     if (vram_bytes > std::numeric_limits<uint64_t>::max() - slot.size)
       vram_bytes = std::numeric_limits<uint64_t>::max();
@@ -301,12 +304,33 @@ std::expected<void, std::string> EngineRunner::init_ram_tier() {
   // unwired). Captures engine/ram_mgr by reference -- both outlive the
   // GpuTopology instance this callback is attached to (same function scope,
   // torn down together at the end of run_engine).
-  if (config.vram_evict_demote_to_ram && ram_mgr.vram_cache) {
+  if (config.require_full_moe_residency && ram_mgr.vram_cache) {
+    // Full-residency async swap: VRAM evictions are demoted to DDR through
+    // recycled host buffers and promotions release their source DDR slot.
+    // Both hooks are no-ops until preload calls init_full_residency_swap().
     ram_mgr.vram_cache->on_vram_evict =
-        [this](int layer, int expert_id, const uint8_t *device_ptr,
-                            size_t bytes, int gpu_id) {
-          ram_mgr.demote_from_vram(engine, layer, expert_id, device_ptr, bytes,
-                                   gpu_id);
+        [this](const VramEvictNotification &info) {
+          ram_mgr.demote_vram_to_ddr_async(engine, info);
+        };
+    ram_mgr.vram_cache->on_vram_promote =
+        [this](const VramPromoteNotification &info) -> bool {
+          return ram_mgr.finish_vram_promotion(engine, info);
+        };
+    if (config.full_moe_ddr_backup_slots > 0) {
+      ram_mgr.bounded_ddr_backups = true;
+      g_bounded_swap_stats.enabled = true;
+      ram_mgr.vram_cache->swap_buffer_deficit = [this](int layer) {
+        return ram_mgr.swap_buffer_deficit(engine, layer);
+      };
+      ram_mgr.vram_cache->release_ddr_backup = [this](int layer, int expert) {
+        return ram_mgr.release_ddr_backup(engine, layer, expert);
+      };
+    }
+  } else if (config.vram_evict_demote_to_ram && ram_mgr.vram_cache) {
+    ram_mgr.vram_cache->on_vram_evict =
+        [this](const VramEvictNotification &info) {
+          ram_mgr.demote_from_vram(engine, info.old_layer, info.old_expert,
+                                   info.device_ptr, info.bytes, info.gpu_id);
         };
   }
 

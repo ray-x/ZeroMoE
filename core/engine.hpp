@@ -11,9 +11,11 @@
 #include "taps.hpp"
 #include "direct_io.hpp"
 #include "expert_pack.hpp"
+#include "expert_slot_stride.hpp"  // shared-slot row-LCM padding and its size check
 #include "io_uring_backend.hpp"
 #include "posix_fadvise_compat.hpp"
 #include "perf_timer.hpp"
+#include "live_telemetry.hpp"
 #include "logger.hpp"
 #include "memory_guard.hpp"  // MemoryGuard::allocation_blocked() -- see ensure_slab_capacity
 #include "family_ops.hpp" // FamilyOps -- see StreamingEngine::family_ops below
@@ -199,6 +201,22 @@ struct MoEExpertBlock {
     // strictly necessary, never the reverse.
     cudaEvent_t pending_copy_event = nullptr;
 
+    // Async VRAM->DDR swap support (full-residency swap mode):
+    // pending_write_event guards an in-flight D2H copy INTO this slot's
+    // slab_buffer (from an evicted VRAM expert). Until the event completes
+    // the slot must not be evicted/reused, and a reader must wait for the
+    // copy before consuming slab_buffer. buffer_read_event marks the last
+    // H2D copy that READ this slot's buffer; it travels with the buffer when
+    // the buffer is moved to the per-size-class swap free pool, so a later
+    // D2H destination waits for that read before overwriting the buffer.
+    // write_pending_inflight distinguishes "event recorded, copy in flight"
+    // from "event handle exists but idle" without re-querying forever.
+    cudaEvent_t pending_write_event = nullptr;
+    int pending_write_event_gpu = -1;
+    bool write_pending_inflight = false;
+    cudaEvent_t buffer_read_event = nullptr;
+    int buffer_read_event_gpu = -1;
+
     // TEMPORARY protection for a RAM-tier slot referenced by a raw
     // MoEExpertBlock* held across moe_forward_gguf's Pass A -> Pass B gap
     // (execution_layer.cpp's PendingGpuExpert::exp) -- reference-counted,
@@ -340,13 +358,41 @@ struct MoEExpertBlock {
     // pattern find_expert/evict_lru already use for the VRAM side's
     // upload_ready -- clears the flag the first time it's confirmed done,
     // so this never re-queries a completed event twice.
-    bool copy_still_pending() {
-        if (!pending_copy_event) return false;
-        if (cudaEventQuery(pending_copy_event) == cudaSuccess) {
-            pending_copy_event = nullptr;
+    bool write_still_pending() {
+        if (!write_pending_inflight) return false;
+        if (pending_write_event &&
+            cudaEventQuery(pending_write_event) == cudaSuccess) {
+            write_pending_inflight = false;
             return false;
         }
         return true;
+    }
+
+    // Block only when this slot is being read before its async D2H copy has
+    // actually landed. In steady state the copy completes long before the
+    // expert is routed again, so the query succeeds and this returns without
+    // entering a driver wait.
+    void wait_pending_write() {
+        if (!write_pending_inflight) return;
+        if (pending_write_event &&
+            cudaEventQuery(pending_write_event) == cudaSuccess) {
+            write_pending_inflight = false;
+            return;
+        }
+        if (pending_write_event) {
+            cudaEventSynchronize(pending_write_event);
+            cudaGetLastError();
+        }
+        write_pending_inflight = false;
+    }
+
+    bool copy_still_pending() {
+        if (pending_copy_event &&
+            cudaEventQuery(pending_copy_event) == cudaSuccess) {
+            pending_copy_event = nullptr;
+        }
+        if (pending_copy_event) return true;
+        return write_still_pending();
     }
 };
 
@@ -393,8 +439,19 @@ public:
     // strategy A/B tests without rebuilding the model or cache pools.
     std::atomic<int> dsv41_decode_moe_miss_strategy{0};
     int dsv41_miss_upload_device = -1;  // preferred CUDA device for decode-miss uploads (-1: round robin)
+    bool dsv41_decode_upload_eft = false;  // pick the GPU whose copy_stream finishes the H2D earliest
+    int dsv41_decode_cpu_reuse_window = 64;  // decode-token window for CPU-miss reuse logging
+    bool dsv41_decode_cpu_admission = false;
+    int dsv41_decode_cpu_admission_min_misses = 2;
+    int dsv41_decode_cpu_admission_copies_per_token = 1;
+    bool dsv41_decode_profile_tags = false;
+    bool dsv41_decode_cpu_early_submit = false;
+    bool dsv41_decode_prefetch_predict = false;
+    std::vector<int> dsv41_decode_prefetch_layers;
     int dsv41_prefill_expert_rounds = 0;  // extra GPU rounds per layer for prefill experts without a VRAM slot
     int dsv41_prefill_helper_slots = 0;  // those rounds also on the second GPU, with this many staging slots there
+    int dsv41_prefill_graph_staging_slots = 0;  // graph-GPU staging the route node fills during the first pass
+    int dsv41_prefill_graph_attn_sub = 0, dsv41_prefill_graph_moe_sub = 0;  // rows per prefill sub-chunk (0: off)
     // Threads of the DeepSeek decode CPU lane; 0 = physical cores minus one, which stays free for the main thread
     // (graph submission, HTTP, monitoring).
     int dsv41_cpu_lane_threads = 0;
@@ -482,6 +539,12 @@ public:
     int prefill_batch_tokens = 0; // EngineConfig::prefill_batch_tokens (0 = family default)
     int cluster_split_layer = 0;  // EngineConfig::cluster_split_layer (0 = unsplit decode graph)
     int cluster_layer_lo = 0;     // EngineConfig::cluster_layer_lo / _hi (hi 0 = whole model)
+    // Opt-in Basalt-style prompt skip. The cluster master sends the
+    // absolute prompt end with each prefill chunk; zero disables pruning.
+    bool dsv41_prompt_skip = false;
+    bool dsv41_prompt_skip_closure = false;
+    int64_t dsv41_prefill_prompt_end = 0;
+    int64_t dsv41_prefill_resume_floor = 0;
     int cluster_layer_hi = 0;
     // EngineConfig::expert_repin / _swaps / _min_hits (decode-time re-pinning; DeepSeek V4.1 graph decode).
     bool expert_repin = false;
@@ -634,6 +697,21 @@ public:
     std::vector<Dsv41CompressedLayerState> dsv41_compressed;
     std::vector<int> dsv41_kv_source_for_layer;
     std::vector<int> dsv41_index_source_for_layer;
+    // Adjustable two-host split (dsv41_layer_range.hpp): a range that starts
+    // past a ratio-1 KV source keeps a read-only mirror of that source's cache,
+    // fed with the source's committed rows that arrive with each boundary.
+    // dsv41_mirror_kv_source: the mirrored source on the receiving range (-1:
+    // none). dsv41_export_kv_source: the source whose rows the sending range
+    // appends to each step (-1: none). dsv41_mirror_rows: the rows of the current
+    // step, one per token: compressed key [qk_nope + qk_rope] then indexer key
+    // [dsv4_indexer_key_length], F32.
+    int dsv41_mirror_kv_source = -1;
+    int dsv41_export_kv_source = -1;
+    std::vector<float> dsv41_mirror_rows;
+    int dsv41_mirror_row_floats() const {
+        return model_file.architecture_config.qk_nope + model_file.architecture_config.qk_rope +
+               model_file.architecture_config.dsv4_indexer_key_length;
+    }
     std::vector<std::vector<int>> dsv41_candidate_positions;
     std::vector<int32_t> dsv41_engram_tok_hist;
     int64_t dsv41_engram_next_pos = 0;
@@ -837,6 +915,8 @@ public:
     bool host_memory_allocation_failed = false;
 
     int max_t = 0;
+    // Position after the current request's last possible token (prompt + max_new_tokens); 0 outside a request.
+    int request_end = 0;
 
     // GPU dense-matmul dispatch handle (set by main.cpp after CudaManager
     // initialization). Forward-declared above (CudaManager itself, to avoid a
@@ -2607,6 +2687,7 @@ public:
                                          std::memory_order_relaxed);
         if (!ok)
             return false;
+        zeromoe::live::disk_read(layer_idx, expert_id, gb + ub + db);
 
         if (drop_expert_pages) {
             posix_fadvise(model_file.fd_for_tensor(*gM),
@@ -2688,6 +2769,7 @@ public:
                 down_read.get();
                 PERF_END(disk, t_disk_read);
                 perf().bytes_disk_read.fetch_add(total, std::memory_order_relaxed);
+                zeromoe::live::disk_read(layer_idx, expert_id, total);
                 populate_packed_slab(target_slot, expert_id, gb, ub, db, *gM, *uM, *dM);
                 return;
             }
@@ -2769,6 +2851,7 @@ public:
             }
             PERF_END(disk, t_disk_read);
             perf().bytes_disk_read.fetch_add(total, std::memory_order_relaxed);
+            zeromoe::live::disk_read(layer_idx, expert_id, total);
 
             if (drop_expert_pages) {
                 posix_fadvise(model_file.fd_for_tensor(*gM),
@@ -2888,6 +2971,7 @@ public:
         }
         PERF_END(disk, t_disk_read);
         perf().bytes_disk_read.fetch_add(total, std::memory_order_relaxed);
+        zeromoe::live::disk_read(layer_idx, expert_id, total);
 
         if (drop_expert_pages) {
             posix_fadvise(model_file.fd_for_tensor(gate), gate.offset, gb_pe, POSIX_FADV_DONTNEED);
@@ -3368,26 +3452,14 @@ public:
         return alignment;
     }
 
+    // Row-size LCM for a slot shared by every expert layer this process runs.
+    // Layers that belong to the other node of a cluster split are skipped:
+    // their quant types never enter this node's slots. On mixed-quant (UD)
+    // files this LCM can be gigabytes; callers must check it with
+    // zeromoe::shared_slot_stride_excessive() before padding a shared slot.
     size_t expert_cache_stride_alignment() const {
         size_t alignment = 1;
-        const int n_exp = model_file.architecture_config.n_experts;
-        if (n_exp <= 0) return alignment;
-
-        auto add_row_alignment = [&](const GGUFTensor& t, size_t divisor) {
-            if (divisor == 0 || t.shape.size() < 2) return;
-            const size_t rows = (size_t)t.shape[1];
-            if (rows == 0) return;
-            const size_t per_expert = t.size_bytes / divisor;
-            const size_t row_bytes = per_expert / rows;
-            if (row_bytes == 0) return;
-            const size_t g = std::gcd(alignment, row_bytes);
-            if (alignment > SIZE_MAX / (row_bytes / g)) {
-                alignment = SIZE_MAX;
-                return;
-            }
-            alignment *= row_bytes / g;
-        };
-
+        if (model_file.architecture_config.n_experts <= 0) return alignment;
         // Normally layers_experts is populated by graph_initializer and also
         // includes the optional GLM NextN/MTP routed block.  Keep the target
         // count as a fallback for narrow unit-test engines that call this
@@ -3396,27 +3468,9 @@ public:
                                      ? model_file.architecture_config.n_layers
                                      : static_cast<int>(layers_experts.size());
         for (int l = 0; l < cache_layers; ++l) {
-            const std::string base = "blk." + std::to_string(l) + ".";
-            auto add = [&](const std::string& name, size_t divisor) {
-                auto it = model_file.tensors.find(name);
-                if (it != model_file.tensors.end()) add_row_alignment(it->second, divisor);
-            };
-
-            add(base + "ffn_gate_exps.weight", (size_t)n_exp);
-            add(base + "ffn_up_exps.weight", (size_t)n_exp);
-            add(base + "ffn_down_exps.weight", (size_t)n_exp);
-
-            // Repacked per-expert GGUFs have one tensor per expert.  Their
-            // row alignment is the same constraint, but there is no expert
-            // axis to divide out.
-            if (layer_is_unpacked(l)) {
-                for (int e = 0; e < n_exp; ++e) {
-                    const std::string es = std::to_string(e);
-                    add(base + "ffn_gate." + es + ".weight", 1);
-                    add(base + "ffn_up." + es + ".weight", 1);
-                    add(base + "ffn_down." + es + ".weight", 1);
-                }
-            }
+            if (cluster_layer_outside_range(l)) continue;
+            alignment = zeromoe::lcm_saturating(
+                alignment, expert_cache_layer_stride_alignment(l));
             if (alignment == SIZE_MAX) return alignment;
         }
         return alignment;

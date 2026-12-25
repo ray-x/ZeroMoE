@@ -1,10 +1,28 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string_view>
 
 namespace zeromoe::deepseek_graph {
+
+// Record one CPU-served decode miss in an aging per-(layer, expert) reuse
+// count. A miss more than `window` tokens after the previous one starts a new
+// streak; watchdog/reuse experiment logs group the returned count without
+// changing admission. `pos` is the monotonic decode token position.
+inline int record_cpu_miss_reuse(uint16_t &count, int &last_pos, int pos,
+                                 int window) {
+  if (window > 0 && last_pos >= 0 && pos >= last_pos &&
+      pos - last_pos <= window) {
+    if (count < UINT16_MAX) ++count;
+  } else {
+    count = 1;
+  }
+  last_pos = pos;
+  return (int)count;
+}
 
 enum class DecodeMissStrategy : int {
   H2D = 0,

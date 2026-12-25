@@ -1,6 +1,7 @@
 // Native test harness: tests_expert_cache (split from tests/native/main_test.cpp).
 #include "native_tests.hpp"
 #include "deepseek_cache_policy.hpp"
+#include "expert_slot_stride.hpp"
 
 // ------------------------------------------------------------------
 // 19. sanity_check_unpacked_format()'s RELAXATION itself, exercised
@@ -284,6 +285,130 @@ bool test_compact_vram_slot_planner() {
          shared[0] > 0 && shared[1] > 0 &&
          core_shared == std::vector<size_t>({128, 0});
 
+    // Size-class pools keep the same useful capacity as per-layer regions,
+    // but allow every layer with an identical aligned stride to share it.
+    // A single-layer class merges into the next larger stride when the merge
+    // padding is small (realistic close strides here).
+    std::vector<size_t> class_layer_bytes = {100, 105, 100};
+    std::vector<size_t> class_strides;
+    const auto layer_classes = GpuTopology::compact_size_classes(
+        class_layer_bytes, class_strides);
+    const auto class_counts = GpuTopology::compact_size_class_slot_counts(
+        1000, 4, class_layer_bytes);
+    ok = ok && class_strides == std::vector<size_t>({105}) &&
+         layer_classes == std::vector<int>({0, 0, 0}) &&
+         class_counts == std::vector<int>({9});
+
+    // A small class merges into the next larger stride; a small largest
+    // stride absorbs the preceding group so no one-layer pool remains.
+    std::vector<size_t> merged_mix = {100, 100, 100, 100,
+                                      102, 102, 102, 102, 102,
+                                      104, 104};
+    std::vector<size_t> merged_strides;
+    const auto merged_classes = GpuTopology::compact_size_classes(
+        merged_mix, merged_strides, 4);
+    ok = ok && merged_strides == std::vector<size_t>({100, 104}) &&
+         merged_classes == std::vector<int>({0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1});
+
+    // The configured threshold controls merging: two-layer classes stay
+    // separate at threshold two (the code default), while a single-layer
+    // class still merges upward when the stride padding is bounded.
+    std::vector<size_t> pair_layers = {100, 100, 105, 105};
+    std::vector<size_t> pair_strides;
+    const auto pair_classes = GpuTopology::compact_size_classes(
+        pair_layers, pair_strides, 2);
+    ok = ok && pair_strides == std::vector<size_t>({100, 105}) &&
+         pair_classes == std::vector<int>({0, 0, 1, 1});
+    std::vector<size_t> single_layers = {100, 105, 105};
+    std::vector<size_t> single_strides;
+    const auto single_classes = GpuTopology::compact_size_classes(
+        single_layers, single_strides, 2);
+    ok = ok && single_strides == std::vector<size_t>({105}) &&
+         single_classes == std::vector<int>({0, 0, 0});
+    // A merge whose padding would exceed the cap is left unmerged (like the
+    // UD single-layer class whose alignment LCM would inflate its stride).
+    std::vector<size_t> expensive_layers = {10, 20};
+    std::vector<size_t> expensive_strides;
+    const auto expensive_classes = GpuTopology::compact_size_classes(
+        expensive_layers, expensive_strides, 2);
+    ok = ok && expensive_strides == std::vector<size_t>({10, 20}) &&
+         expensive_classes == std::vector<int>({0, 1});
+
+    // GSQ-like layer mix {3,6,3,3,3,1,1} across ascending strides: merging
+    // yields three shared pools with 9, 6 and 5 layers instead of two
+    // single-layer classes.
+    std::vector<size_t> gsq_strides_in;
+    const int gsq_counts[] = {3, 6, 3, 3, 3, 1, 1};
+    for (int stride = 0; stride < 7; ++stride)
+        for (int i = 0; i < gsq_counts[stride]; ++i)
+            gsq_strides_in.push_back(
+                1000000 + (size_t)stride * 30000);
+    std::vector<size_t> gsq_merged_strides;
+    const auto gsq_merged_classes = GpuTopology::compact_size_classes(
+        gsq_strides_in, gsq_merged_strides, 4);
+    std::vector<int> gsq_merged_layers(gsq_merged_strides.size(), 0);
+    for (int pool : gsq_merged_classes)
+        if (pool >= 0) ++gsq_merged_layers[(size_t)pool];
+    ok = ok && gsq_merged_strides == std::vector<size_t>(
+             {1030000, 1090000, 1180000}) &&
+         gsq_merged_layers == std::vector<int>({9, 6, 5});
+
+    std::vector<int> dynamic_physical = {6, 2};
+    const auto class_dynamic = GpuTopology::compact_size_class_dynamic_counts(
+        4, dynamic_physical, {8, 4}, 1);
+    ok = ok && class_dynamic == std::vector<int>({3, 1});
+    const auto capped_dynamic = GpuTopology::compact_size_class_dynamic_counts(
+        8, dynamic_physical, {8, 4}, 1);
+    ok = ok && capped_dynamic == std::vector<int>({6, 2});
+
+    // GSQ-like layer mix: seven classes with {3,6,3,3,3,1,1} layers. The
+    // reserve follows layer counts so the single-layer classes keep their
+    // pin capacity; an equal split would give class 6 all 111 GPU-0 slots
+    // and leave only the other GPU's 42 slots for pins.
+    const std::vector<int> gsq_physical = {333, 333, 333, 665, 333, 111, 111};
+    const std::vector<size_t> gsq_layers = {3, 6, 3, 3, 3, 1, 1};
+    const auto gsq_dynamic = GpuTopology::compact_size_class_dynamic_counts(
+        1058, gsq_physical, gsq_layers, 6);
+    size_t gsq_dynamic_total = 0;
+    for (int count : gsq_dynamic) gsq_dynamic_total += (size_t)count;
+    ok = ok && gsq_dynamic_total == 1058 &&
+         gsq_dynamic[5] > 0 && gsq_dynamic[5] <= 60 &&
+         gsq_physical[5] - gsq_dynamic[5] >= 50 &&
+         gsq_dynamic[6] > 0 && gsq_dynamic[6] <= 60 &&
+         gsq_physical[6] - gsq_dynamic[6] >= 50 &&
+         gsq_dynamic[1] > gsq_dynamic[5];
+
+    // Decode-demand eviction ranking: current keeps the exact existing score,
+    // bounded caps the frequency term, and lru is recency-only.
+    {
+        ExpertLocation loc;
+        loc.last_used_clock = 1234;
+        loc.hit_count = 100;
+        const auto current = GpuTopology::decode_demand_eviction_score(
+            loc, 0, 8, 64);
+        const auto bounded = GpuTopology::decode_demand_eviction_score(
+            loc, 1, 8, 64);
+        const auto lru = GpuTopology::decode_demand_eviction_score(
+            loc, 2, 8, 64);
+        ok = ok && current == (unsigned __int128)loc.eviction_score() &&
+             bounded == (unsigned __int128)(1234 + 8 * 64) &&
+             lru == (unsigned __int128)1234;
+    }
+    // Aging CPU-miss reuse counter: repeats within the decode-token window
+    // increment, a gap longer than the window restarts the streak, and a
+    // non-monotonic position also restarts it.
+    {
+        uint16_t count = 0;
+        int last_pos = -1;
+        using zeromoe::deepseek_graph::record_cpu_miss_reuse;
+        ok = ok && record_cpu_miss_reuse(count, last_pos, 100, 64) == 1 &&
+             record_cpu_miss_reuse(count, last_pos, 120, 64) == 2 &&
+             record_cpu_miss_reuse(count, last_pos, 184, 64) == 3 &&
+             record_cpu_miss_reuse(count, last_pos, 249, 64) == 1 &&
+             record_cpu_miss_reuse(count, last_pos, 200, 64) == 1 &&
+             record_cpu_miss_reuse(count, last_pos, 201, 0) == 1;
+    }
+
     // Match the configured decimal-byte pools from the DeepSeek run. The
     // 3090 pool ends at 8 mod 16, so reserving a 16-byte-aligned dynamic tail
     // must align its start down and leave only the final 8 bytes unused.
@@ -343,6 +468,50 @@ bool test_compact_vram_slot_planner() {
         &hold_topology.expert_vram_cache[0] &&
         hold_topology.expert_vram_cache[0].layer_idx == -1;
     ok = ok && hold_acquired && held_slot_protected && released_slot_reusable;
+
+    // Admission victim filter: a recurring CPU miss may displace only a
+    // compatible victim whose hit_count does not exceed its observed reuse
+    // count; hotter victims are skipped without mutating their slots, and an
+    // unrestricted request still picks the normal coldest victim.
+    GpuTopology hit_topology;
+    auto add_hit_slot = [&](int expert, uint64_t clock, uint32_t hits) {
+        ExpertLocation slot;
+        slot.gpu_id = 0;
+        slot.device_ptr = held_bytes.data();
+        slot.size = held_bytes.size();
+        slot.pool_layer = -1;
+        slot.layer_idx = 3;
+        slot.expert_id = expert;
+        slot.last_used_clock = clock;
+        slot.hit_count = hits;
+        slot.upload_ready = true;
+        hit_topology.expert_vram_cache.push_back(slot);
+    };
+    add_hit_slot(20, 1, 5);
+    add_hit_slot(21, 10, 1);
+    hit_topology.expert_vram_cache_cap = 2;
+    hit_topology.unpinned_slot_indices = {0, 1};
+    const uint64_t saved_bonus =
+        ExpertLocation::freq_bonus_ticks_value;
+    ExpertLocation::freq_bonus_ticks_value = 0;  // make slot 0 the coldest
+    ExpertLocation *limited = hit_topology.evict_lru(
+        1, nullptr, nullptr, -1, 3, false, false, 2);
+    const bool limited_skips_hot = limited ==
+        &hit_topology.expert_vram_cache[1] &&
+        hit_topology.expert_vram_cache[0].layer_idx == 3;
+    // Once the chosen victim is cleared, its slot is empty again; remove it
+    // from the candidate set so the repeated test exercises the hot-slot skip.
+    hit_topology.unpinned_slot_indices = {0};
+    const bool restricted_rejects_only_hot =
+        hit_topology.evict_lru(1, nullptr, nullptr, -1, 3, false, false, 1)
+            == nullptr &&
+        hit_topology.expert_vram_cache[0].layer_idx == 3;
+    const bool unrestricted_takes_hot =
+        hit_topology.evict_lru(1, nullptr, nullptr, -1, 3) ==
+        &hit_topology.expert_vram_cache[0];
+    ExpertLocation::freq_bonus_ticks_value = saved_bonus;
+    ok = ok && limited_skips_hot && restricted_rejects_only_hot &&
+         unrestricted_takes_hot;
 
     std::cout << "  counts=";
     for (int count : counts) std::cout << count << " ";
@@ -868,3 +1037,61 @@ bool test_expert_gpu_accum() {
 }
 
 
+
+// ------------------------------------------------------------------
+// 20c. Mixed-quant shared slot stride. A VRAM slot shared by all layers is
+//      padded to the LCM of every routed projection's row size. Dynamic (UD)
+//      files mix quant types across layers and that LCM explodes: DeepSeek
+//      V4.1 Flash UD-IQ2_XXS made one 12 MB expert slot 22 GB (2026-12-14),
+//      GLM-5.3 UD-IQ2_M 216 MB before it. Row sizes below are the real ones
+//      read from those GGUFs; shared_slot_stride_excessive() must flag them.
+// ------------------------------------------------------------------
+bool test_mixed_quant_slot_stride() {
+    std::cout << "[Test 20c] mixed-quant shared slot stride is bounded...\n";
+    using zeromoe::lcm_saturating;
+    using zeromoe::padded_slot_stride;
+    using zeromoe::shared_slot_stride_excessive;
+    auto lcm_of = [](std::initializer_list<size_t> rows) {
+        size_t a = 1;
+        for (size_t r : rows) a = lcm_saturating(a, r);
+        return a;
+    };
+    bool ok = true;
+    auto check = [&](bool cond, const char *what) {
+        if (!cond) std::cout << "  FAIL: " << what << "\n";
+        ok = ok && cond;
+    };
+
+    // DeepSeek V4.1 Flash UD-IQ2_XXS, all 40 layers: 22 GB slot for 12 MB.
+    const size_t ds_all = lcm_of({594, 666, 738, 756, 882, 1000, 1320, 1640});
+    check(ds_all == 22076901000ull, "DeepSeek UD all-layer row LCM");
+    check(shared_slot_stride_excessive(12072960, ds_all),
+          "DeepSeek UD all-layer shared stride flagged");
+    // Host B of the two-host split (layers 20-39) alone stays bounded.
+    const size_t ds_b = lcm_of({738, 882, 1320, 1640});
+    check(padded_slot_stride(12072960, ds_b) == 15911280,
+          "DeepSeek UD layers 20-39 padded stride");
+    check(!shared_slot_stride_excessive(12072960, ds_b),
+          "DeepSeek UD layers 20-39 not flagged");
+    // Qwen 3.8 Flash UD-IQ3_XXS: 24.6 MB shared stride for a 2.66 MB expert.
+    check(shared_slot_stride_excessive(
+              2662400, lcm_of({180, 360, 820, 980, 1360})),
+          "Qwen UD-IQ3_XXS shared stride flagged");
+    // Files that pad by little must pass: GLM-5.3 Flash, Qwen UD-Q2_0, one quant.
+    check(!shared_slot_stride_excessive(7012352, lcm_of({528, 656, 1056})),
+          "GLM-5.3 Flash not flagged");
+    check(!shared_slot_stride_excessive(1971200, lcm_of({180, 360, 660, 820})),
+          "Qwen UD-Q2_0 not flagged");
+    check(!shared_slot_stride_excessive(10066320, 1320), "single quant not flagged");
+    // Overflow and degenerate inputs.
+    check(lcm_saturating(SIZE_MAX, 7) == SIZE_MAX, "lcm saturates on SIZE_MAX");
+    check(lcm_saturating(SIZE_MAX / 2 + 1, 3) == SIZE_MAX, "lcm saturates on overflow");
+    check(padded_slot_stride(SIZE_MAX - 1, 4) == SIZE_MAX, "padding saturates");
+    check(shared_slot_stride_excessive(4096, SIZE_MAX), "overflowed alignment flagged");
+    check(padded_slot_stride(10, 1) == 10 && padded_slot_stride(10, 4) == 12,
+          "plain padding");
+    check(!shared_slot_stride_excessive(0, ds_all), "empty slot not flagged");
+
+    std::cout << (ok ? "  PASS\n" : "  FAILED\n");
+    return ok;
+}

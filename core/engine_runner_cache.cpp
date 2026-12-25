@@ -35,6 +35,8 @@ std::expected<void, std::string> EngineRunner::plan_expert_cache() {
   cache_layers = static_cast<int>(engine.layers_experts.size());
   expert_layer_slab_bytes.assign((size_t)std::max(0, cache_layers),
                                  0);
+  expert_layer_slot_alignments.assign((size_t)std::max(0, cache_layers),
+                                      1);
   if (cfg.n_experts > 0 && cfg.moe_inter > 0) {
     // Real per-expert byte size, accounting for each projection's own quant
     // type (e.g. GLM-5.2 UD ships gate/up=Q2_K, down=Q3_K — a flat "2-bit
@@ -56,6 +58,7 @@ std::expected<void, std::string> EngineRunner::plan_expert_cache() {
       // retain the smaller 4 KiB-only layout.
       constexpr size_t COMPACT_REGION_ALIGNMENT = 4096;
       size_t layer_slot_bytes = raw_layer_bytes;
+      size_t layer_slot_alignment = 1;
       if (layer_slot_bytes > 0) {
         size_t slot_alignment = COMPACT_REGION_ALIGNMENT;
         // The GLM5NEXT/Ling full graphs alias resident slots as MUL_MAT_ID
@@ -99,8 +102,10 @@ std::expected<void, std::string> EngineRunner::plan_expert_cache() {
         if (rem != 0 && layer_slot_bytes <= SIZE_MAX - (slot_alignment - rem)) {
           layer_slot_bytes += slot_alignment - rem;
         }
+        layer_slot_alignment = slot_alignment;
       }
       expert_layer_slab_bytes[(size_t)l] = layer_slot_bytes;
+      expert_layer_slot_alignments[(size_t)l] = layer_slot_alignment;
       expert_slab_bytes = std::max(expert_slab_bytes, raw_layer_bytes);
     }
     const size_t stride_alignment = engine.expert_cache_stride_alignment();
@@ -112,12 +117,43 @@ std::expected<void, std::string> EngineRunner::plan_expert_cache() {
     const bool dsv41_graph_cache =
         engine.family_ops.family == ModelFamily::DeepSeek_V41 &&
         (tuning.cache_moe_graph.value || tuning.cache_moe_decode.value);
+    // A slot shared by all layers must be padded to the row-size LCM of every
+    // layer's quant types. On mixed-quant (UD) files that LCM can be
+    // gigabytes (DeepSeek V4.1 Flash UD-IQ2_XXS: 22 GB for a 12 MB expert),
+    // so check it before any shared pool is sized.
+    const bool shared_stride_excessive =
+        zeromoe::shared_slot_stride_excessive(expert_slab_bytes,
+                                              stride_alignment);
+    if (shared_stride_excessive) {
+      LOG_STREAM_WARN()
+          << "[GPU] Mixed-quant expert rows: a slot shared by all layers would "
+             "need "
+          << (stride_alignment == SIZE_MAX
+                  ? std::string("an overflowing")
+                  : std::to_string(zeromoe::padded_slot_stride(
+                        expert_slab_bytes, stride_alignment)))
+          << " bytes (row LCM " << stride_alignment << ") for a "
+          << expert_slab_bytes
+          << "-byte expert (limit " << zeromoe::kMaxSharedSlotPaddingFactor
+          << "x). DeepSeek sizes its slots per layer; any other pool "
+             "allocated at the shared stride wastes this padding per slot\n";
+    }
     // Compact graph views use each layer's own row stride. Keep one shared
     // model-wide pool for strategy-isolation runs, which compare miss modes
-    // against a fixed shared reserve.
-    dsv41_layer_local_staging = dsv41_graph_cache &&
-                                !config.deepseek_v41_strategy_test_isolation &&
-                                max_layer_stride > 0;
+    // against a fixed shared reserve, unless the shared stride is excessive.
+    dsv41_layer_local_staging =
+        dsv41_graph_cache && max_layer_stride > 0 &&
+        (!config.deepseek_v41_strategy_test_isolation ||
+         shared_stride_excessive);
+    if (dsv41_layer_local_staging && shared_stride_excessive &&
+        config.deepseek_v41_strategy_test_isolation) {
+      LOG_STREAM_WARN()
+          << "[DSV41-CACHE-GRAPH] deepseek_v41_strategy_test_isolation: the "
+             "shared dynamic pool cannot hold this file's mixed-quant layers; "
+             "its "
+          << config.full_moe_vram_dynamic_slots
+          << " dynamic slots are reserved per layer instead\n";
+    }
     if (dsv41_layer_local_staging) {
       expert_slab_bytes = max_layer_stride;
       LOG_INFO("[DSV41-CACHE-GRAPH] layer-local staging: max stride=%zu bytes; "
@@ -364,7 +400,8 @@ std::expected<void, std::string> EngineRunner::setup_vram_expert_cache() {
   const FullGraphModel *graph_model = engine.family_ops.graph_model;
   if (!graph_mode) {
     gpu.setup_expert_cache(expert_slab_bytes, cfg.n_experts, config,
-                           expert_layer_slab_bytes);
+                           expert_layer_slab_bytes, false, 0, -1, false, 0,
+                           expert_layer_slot_alignments);
   } else {
     // 2026-09-09: two real, measured incidents, both from this same
     // decision point.
@@ -740,21 +777,44 @@ std::expected<void, std::string> EngineRunner::setup_vram_expert_cache() {
         engine.family_ops.family == ModelFamily::DeepSeek_V41 &&
         (graph_tuning.cache_moe_graph.value != 0 ||
          graph_tuning.cache_moe_decode.value != 0);
+    const bool dsv41_size_class_pools = dsv41_shared_dynamic_pool;
     const int compact_shared_dynamic_slots =
-        dsv41_shared_dynamic_pool && !dsv41_layer_local_staging
-        ? std::max(0, config.full_moe_vram_dynamic_slots)
-        : 0;
+        dsv41_size_class_pools ? std::max(0, config.full_moe_vram_dynamic_slots) : 0;
     const int compact_shared_dynamic_gpu_id =
-        dsv41_shared_dynamic_pool && gpu.topology.core_gpu >= 0
-            ? gpu.topology.devices[(size_t)gpu.topology.core_gpu].id
-            : -1;
+        dsv41_shared_dynamic_pool && config.deepseek_shared_dynamic_split
+            ? -2
+            : (dsv41_shared_dynamic_pool && gpu.topology.core_gpu >= 0
+                   ? gpu.topology.devices[(size_t)gpu.topology.core_gpu].id
+                   : -1);
     gpu.setup_expert_cache(expert_slab_bytes, cfg.n_experts, fallback_config,
                            expert_layer_slab_bytes,
                            fallback_gb <= 0.0 ||
                                option_b_disable_legacy_cache || core_cache_disabled,
                            dsv41_shared_dynamic_pool
                                ? compact_shared_dynamic_slots : 0,
-                           compact_shared_dynamic_gpu_id);
+                           compact_shared_dynamic_gpu_id,
+                           dsv41_size_class_pools,
+                           engine.model_file.architecture_config.topk,
+                           expert_layer_slot_alignments);
+  }
+  if (engine.family_ops.family == ModelFamily::DeepSeek_V41) {
+    LOG_INFO("[DSV41-CACHE-POLICY] decode_evict_policy=%s freq_cap=%d freq_bonus=%d current_freq_bonus=%d hit_decay_interval=%d cpu_reuse_window=%d cpu_admission=%d min_misses=%d copies_per_token=%d scope=%s\n",
+             config.deepseek_decode_evict_policy.c_str(),
+             config.deepseek_decode_evict_freq_cap,
+             config.deepseek_decode_evict_freq_bonus,
+             config.expert_evict_freq_bonus,
+             config.expert_hit_decay_interval,
+             config.deepseek_decode_cpu_reuse_window,
+             config.deepseek_decode_cpu_admission ? 1 : 0,
+             config.deepseek_decode_cpu_admission_min_misses,
+             config.deepseek_decode_cpu_admission_copies_per_token,
+             gpu.topology.expert_size_class_layout
+                 ? "size-class decode demand" : "non-size-class (inactive)");
+    LOG_INFO("[DSV41-CACHE-POLICY] profile_tags=%d cpu_early_submit=%d prefetch_predict=%d prefetch_layers=%zu\n",
+             config.deepseek_decode_profile_tags ? 1 : 0,
+             config.deepseek_decode_cpu_early_submit ? 1 : 0,
+             config.deepseek_decode_prefetch_predict ? 1 : 0,
+             config.deepseek_decode_prefetch_layers.size());
   }
   return {};
 }

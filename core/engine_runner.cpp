@@ -7,6 +7,7 @@
 #include "dsv41_trace.hpp"
 #include <algorithm>
 #include <cstdlib>
+#include <exception>
 #include <thread>
 #ifdef _OPENMP
 #include <omp.h>
@@ -201,6 +202,11 @@ std::expected<void, std::string> EngineRunner::run() {
     return result;
   if (auto result = init_ram_tier(); !result)
     return result;
+  if (config.live_telemetry) {
+    live_sampler.start(engine, gpu.topology, ram_mgr);
+    if (gpu.dense_pool)  // allocated before the channel existed
+      zeromoe::live::claim(gpu.dense_pool, gpu.device_id, zeromoe::live::Region::Dense, gpu.dense_pool_cap);
+  }
   if (auto result = validate_expert_placement(); !result)
     return result;
   if (const FullGraphModel *model = engine.family_ops.graph_model;
@@ -212,12 +218,21 @@ std::expected<void, std::string> EngineRunner::run() {
     return result;
   if (auto result = start_workers(); !result)
     return result;
+  live_sampler.ready();
   const bool range_driver = !config.cluster_boundary_out.empty() || !config.cluster_boundary_in.empty();
-  auto serve_result = !config.cluster_serve.empty()     ? run_net_worker()
-                      : !config.cluster_connect.empty() ? run_net_master()
-                      : range_driver                    ? run_range_driver()
-                      : config.serve_api                ? run_api()
-                                                        : run_repl();
+  std::expected<void, std::string> serve_result =
+      std::unexpected(std::string("request did not run"));
+  try {
+    serve_result = !config.cluster_serve.empty()     ? run_net_worker()
+                   : !config.cluster_connect.empty() ? run_net_master()
+                   : range_driver                    ? run_range_driver()
+                   : config.serve_api                ? run_api()
+                                                     : run_repl();
+  } catch (const std::exception &ex) {
+    serve_result = std::unexpected(std::string("request failed: ") + ex.what());
+  } catch (...) {
+    serve_result = std::unexpected(std::string("request failed: unknown exception"));
+  }
   if (!serve_result)
     request_failure = serve_result.error();
   if (auto result = shutdown_and_report(); !result)
@@ -268,6 +283,8 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
   engine.prefill_batch_tokens = config.prefill_batch_tokens;
   engine.cluster_split_layer = config.cluster_split_layer;
   engine.cluster_layer_lo = config.cluster_layer_lo;
+  engine.dsv41_prompt_skip = config.deepseek_prompt_skip || config.deepseek_prompt_skip_closure;
+  engine.dsv41_prompt_skip_closure = config.deepseek_prompt_skip_closure;
   engine.cluster_layer_hi = config.cluster_layer_hi;
   engine.expert_repin = config.expert_repin;
   engine.expert_repin_swaps = config.expert_repin_swaps;
@@ -336,8 +353,22 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
   engine.decode_async_prewarm_max_batch = config.decode_async_prewarm_max_batch;
   engine.decode_async_prewarm_nonblocking = mode == "async";
   engine.dsv41_miss_upload_device = config.deepseek_miss_upload_device;
+  engine.dsv41_decode_upload_eft = config.deepseek_decode_upload_eft;
+  engine.dsv41_decode_cpu_reuse_window = config.deepseek_decode_cpu_reuse_window;
+  engine.dsv41_decode_cpu_admission = config.deepseek_decode_cpu_admission;
+  engine.dsv41_decode_cpu_admission_min_misses =
+      config.deepseek_decode_cpu_admission_min_misses;
+  engine.dsv41_decode_cpu_admission_copies_per_token =
+      config.deepseek_decode_cpu_admission_copies_per_token;
+  engine.dsv41_decode_profile_tags = config.deepseek_decode_profile_tags;
+  engine.dsv41_decode_cpu_early_submit = config.deepseek_decode_cpu_early_submit;
+  engine.dsv41_decode_prefetch_predict = config.deepseek_decode_prefetch_predict;
+  engine.dsv41_decode_prefetch_layers = config.deepseek_decode_prefetch_layers;
   engine.dsv41_prefill_expert_rounds = config.deepseek_prefill_expert_rounds;
   engine.dsv41_prefill_helper_slots = config.deepseek_prefill_helper_slots;
+  engine.dsv41_prefill_graph_staging_slots = config.deepseek_prefill_graph_staging_slots;
+  engine.dsv41_prefill_graph_attn_sub = config.deepseek_prefill_graph_attn_sub;
+  engine.dsv41_prefill_graph_moe_sub = config.deepseek_prefill_graph_moe_sub;
   engine.dsv41_prefill_read_ahead = config.deepseek_prefill_read_ahead;
   engine.dsv41_cpu_lane_threads = config.deepseek_cpu_lane_threads;
   engine.inkling_draft_checkpoint = config.inkling_draft_checkpoint;
@@ -492,6 +523,7 @@ std::expected<void, std::string> EngineRunner::init_host_and_gpu() {
       std::max(1, config.active_layer_promote_hit_threshold);
 
   gpu.topology.speculative_active_layer_fill = config.speculative_promote_to_active_layer;
+  gpu.topology.reserve_vram_swap_spares = config.require_full_moe_residency;
   // The CUDA runtime reports all physical adapters, but the TOML's
   // [[gpus]] list is an explicit allocation allow-list. Without passing it
   // into the topology, a GPU omitted from a single-GPU profile was still

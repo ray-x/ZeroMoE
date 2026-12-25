@@ -5,6 +5,12 @@
 # Host A = this box (RTX 3090 + 5060 Ti), layers [0,20); host B (RTX 3090 + 2080 Ti), layers [20,40).
 # Control (ssh, scp) over 10.0.0.2 (1 GbE); cluster traffic over LINK_B (default 10.0.1.2, 10 GbE).
 set -euo pipefail
+# B_GOMP_SPINCOUNT=1000000 bounds idle libgomp spinning on Host B.
+# The value is interpolated into the remote shell command below.
+if [[ -n ${B_GOMP_SPINCOUNT:-} && ! $B_GOMP_SPINCOUNT =~ ^[0-9]+$ ]]; then
+  echo "B_GOMP_SPINCOUNT must be a nonnegative decimal integer" >&2
+  exit 2
+fi
 NAME="$1"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 # Configs and prompt files: a name in this directory, configs/cluster/<name>, or a path. Results go under OUT_ROOT
@@ -45,6 +51,7 @@ add_lines "$LINES_A" "$OUT/node-a.toml"; add_lines "$LINES_B" "$OUT/node-b.toml"
 $SSH "mkdir -p $OUT_B"; scp -F /dev/null -q -o BatchMode=yes "$OUT/node-b.toml" ray@10.0.0.2:"$OUT_B/node-b.toml"
 {
   date -Is; echo "VERIFY_N=${VERIFY_N:-0} VERIFY_ACCEPT=${VERIFY_ACCEPT:-greedy}"
+  echo "B_GOMP_SPINCOUNT=${B_GOMP_SPINCOUNT:-default} BOMP=${BOMP:-default}"
   echo "A binary: $BIN_A"; sha256sum "$BIN_A"; git -C "$REPO_A" rev-parse HEAD; git -C "$REPO_A" status --short | grep -v '^??' || true
   nvidia-smi --query-gpu=index,name,memory.used,utilization.gpu --format=csv,noheader
   grep MemAvailable /proc/meminfo; pgrep -af 'zeromoe|llama|ollama|vllm|bel-server' | grep -v pgrep || true
@@ -54,7 +61,7 @@ python3 "$REPO_A/tools/build_provenance.py" check --binary "$BIN_A" --repo "$REP
 $SSH "cd $REPO_B && python3 tools/build_provenance.py check --binary $BIN_B --repo ." > "$OUT/provenance-b.log" 2>&1 || true
 
 if $SSH "pgrep -x zeromoe >/dev/null"; then echo "a zeromoe process is already running on host B; not starting" | tee -a "$OUT/master-stdout.log" >&2; exit 1; fi
-$SSH "cd $REPO_B && ulimit -c 0 && CUDA_VISIBLE_DEVICES=${B_GPUS:-0} ${NOGRAPH:+GGML_CUDA_DISABLE_GRAPHS=1} ${BOMP:+OMP_WAIT_POLICY=$BOMP} ${WARM:+ZEROMOE_GPU_KEEP_WARM_US=$WARM} NVIDIA_TF32_OVERRIDE=0 OMP_NUM_THREADS=10 scripts/run_capped.sh --limit-gb ${B_LIMIT_GB:-100} -- ${NSYS_B:+$NSYS_B profile -t cuda,osrt --cuda-graph-trace=node -s none --cpuctxsw=none -o $OUT_B/worker --force-overwrite true} $BIN_B --config $OUT_B/node-b.toml --cluster-serve ${LINK_B:-10.0.1.2}:17601 --log-file $OUT_B/worker-engine.log > $OUT_B/worker-stdout.log 2>&1" &
+$SSH "cd $REPO_B && ulimit -c 0 && CUDA_VISIBLE_DEVICES=${B_GPUS:-0} ${NOGRAPH:+GGML_CUDA_DISABLE_GRAPHS=1} ${BOMP:+OMP_WAIT_POLICY=$BOMP} ${B_GOMP_SPINCOUNT:+GOMP_SPINCOUNT=$B_GOMP_SPINCOUNT} ${WARM:+ZEROMOE_GPU_KEEP_WARM_US=$WARM} NVIDIA_TF32_OVERRIDE=0 OMP_NUM_THREADS=10 scripts/run_capped.sh --limit-gb ${B_LIMIT_GB:-100} -- ${NSYS_B:+$NSYS_B profile -t cuda,osrt --cuda-graph-trace=node -s none --cpuctxsw=none -o $OUT_B/worker --force-overwrite true} $BIN_B --config $OUT_B/node-b.toml --cluster-serve ${LINK_B:-10.0.1.2}:17601 --log-file $OUT_B/worker-engine.log > $OUT_B/worker-stdout.log 2>&1" &
 worker=$!
 until $SSH 'ss -lnt 2>/dev/null | grep -q ":17601"'; do
   kill -0 $worker 2>/dev/null || { echo "worker exited before listening (see $OUT_B/worker-engine.log on host B)" | tee -a "$OUT/master-stdout.log" >&2; exit 1; }
@@ -63,14 +70,20 @@ done
 cd "$REPO_A"
 ulimit -c 0
 env ${WARM:+ZEROMOE_GPU_KEEP_WARM_US=$WARM} ${NOGRAPH:+GGML_CUDA_DISABLE_GRAPHS=1} ${VERIFY_N:+ZEROMOE_DSV41_VERIFY_N=$VERIFY_N} ${VERIFY_ACCEPT:+ZEROMOE_DSV41_VERIFY_ACCEPT=$VERIFY_ACCEPT} \
-  CUDA_VISIBLE_DEVICES=0,1 ${AOMP:+OMP_WAIT_POLICY=$AOMP} NVIDIA_TF32_OVERRIDE=0 OMP_NUM_THREADS=10 scripts/run_capped.sh --limit-gb 100 -- ${NSYS:+nsys profile -t cuda,osrt --cuda-graph-trace=${NSYS_GRAPH:-node} ${NSYS_EXTRA:--s none} --cpuctxsw=none -o "$OUT/master" --force-overwrite true} "$BIN_A" \
+  CUDA_VISIBLE_DEVICES=0,1 ${AOMP:+OMP_WAIT_POLICY=$AOMP} NVIDIA_TF32_OVERRIDE=0 OMP_NUM_THREADS=10 scripts/run_capped.sh --limit-gb ${A_LIMIT_GB:-100} -- ${NSYS:+nsys profile -t cuda,osrt --cuda-graph-trace=${NSYS_GRAPH:-node} ${NSYS_EXTRA:--s none} --cpuctxsw=none -o "$OUT/master" --force-overwrite true} "$BIN_A" \
   --config "$OUT/node-a.toml" --cluster-connect ${LINK_B:-10.0.1.2}:17601 \
   --cluster-prompt-tokens "$(resolve "${PROMPT:-prompt-tokens.txt}")" ${FORCED:+--cluster-decode-tokens "$HERE/forced-tokens.txt"} \
   --cluster-live-steps ${LIVE:-64} --cluster-boundary-out "$OUT/boundary-host-a" ${TRACE:+--trace-dir "$OUT/trace" --trace-pos $TRACE} \
   --log-file "$OUT/master-engine.log" > "$OUT/master-stdout.log" 2>&1 || echo "master exit=$?" >> "$OUT/master-stdout.log"
 for i in $(seq 1 40); do kill -0 $worker 2>/dev/null || break; sleep 3; done
-kill -0 $worker 2>/dev/null && echo "WORKER STILL RUNNING after master exit" >> "$OUT/master-stdout.log"
+if kill -0 $worker 2>/dev/null; then
+  # The master failed before it could shut the worker down (e.g. at startup). Stop this run's worker only: match its
+  # node-b.toml path, never the process name, so another session's zeromoe is left alone.
+  echo "WORKER STILL RUNNING after master exit; stopping it" >> "$OUT/master-stdout.log"
+  $SSH "pkill -TERM -f -- '[-]-config $OUT_B/node-b.toml'; sleep 15; pkill -KILL -f -- '[-]-config $OUT_B/node-b.toml'" || true  # [-] keeps pkill from matching this shell's own command line
+fi
 scp -F /dev/null -q -o BatchMode=yes ray@10.0.0.2:"$OUT_B/worker-engine.log" ray@10.0.0.2:"$OUT_B/worker-stdout.log" "$OUT/" || true
-grep -h "NET-SUMMARY\|NET-VERIFY-SUMMARY\|NET-DSPARK-SUMMARY" "$OUT/master-engine.log" | tail -2 | cut -c1-500
+# Every summary tag; `|| true` because pipefail would end the script on a run without one, before the gate checks.
+grep -h "NET-SUMMARY\|NET-VERIFY-SUMMARY\|NET-DSPARK-SUMMARY\|NET-DSPARK-PIPE-SUMMARY" "$OUT/master-engine.log" | tail -2 | cut -c1-500 || true
 python3 $REPO_A/tools/check_full_graph_moe_run.py "$OUT/master-engine.log" --full-fit | tail -1
 python3 $REPO_A/tools/check_full_graph_moe_run.py "$OUT/worker-engine.log" --full-fit | tail -1

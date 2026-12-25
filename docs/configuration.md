@@ -17,7 +17,7 @@ parallelism automatic: the process uses at least 80% of the logical CPUs allowed
 benchmark comparisons, and check load before running on a shared host.
 
 ```bash
-./build/zeromoe --config configs/starter.toml --prompt "Hello"
+echo "Hello" | ./build/zeromoe --config configs/starter.toml
 ```
 
 ## Choose the right surface
@@ -46,7 +46,8 @@ ZeroMoE/model-specific.
 
 | Intent | llama.cpp | ZeroMoE |
 | --- | --- | --- |
-| Model, prompt | `--model`, `--prompt` | same |
+| Model | `--model` | same |
+| Prompt | `--prompt` | not supported: type it at the REPL prompt or pipe it on stdin (`echo "Hello" \| zeromoe ...`) |
 | Context, output length | `-c/--ctx-size`, `-n/--predict` | same |
 | End-of-generation | `--ignore-eos` | same llama.cpp option; continue through EOS/stop tokens to the requested generation count |
 | CPU threads | `-t/--threads` | same; caps ZeroMoE's process-wide OpenMP team |

@@ -38,6 +38,7 @@ class DSparkDraft {
   // Device bytes of the draft's weights and K/V rows (memory planning).
   static size_t device_bytes(const GGUFFile &file, int capacity, size_t head_bytes = 0, size_t draft_vocab = 0);
 
+  size_t allocated_bytes() const;              // device bytes this draft holds
   int block_size() const;                      // anchor + drafted positions
   const std::vector<int> &tap_layers() const;  // target layer visits, in tap order
 

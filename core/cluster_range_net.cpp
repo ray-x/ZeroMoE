@@ -22,7 +22,9 @@
 #include "drafter_factory.hpp"
 #include "ggml.h"
 #include "ggml_deepseek_v41_graph.hpp"
+#include "dsv41_engram.hpp"
 #include "ggml_glm5next_graph.hpp"
+#include "live_telemetry.hpp"
 #include "pipeline.hpp"
 #include "graph_settings_global.hpp"
 
@@ -70,6 +72,49 @@ void keep_gpus_warm() {
     if (streams[static_cast<size_t>(d)]) dspark_keep_warm_launch(streams[static_cast<size_t>(d)], us);
   }
   cudaSetDevice(prev);
+}
+
+// Keep every GPU at working clocks while the worker waits for the master's
+// first step after the master connects (typically the master's layer-range
+// compute, a few seconds). A size-class cache may place evictable slots on the
+// secondary GPU, and the first slab H2D to a GPU that dropped to idle clocks
+// blocks the host ~100 ms. Starts only after accept, not while the server is
+// sitting idle waiting for a master to connect; stops on the first step.
+void keep_gpus_warm_while_waiting(const std::atomic<bool> &stop) {
+  const auto started = std::chrono::steady_clock::now();
+  int n = 0, prev = 0;
+  if (cudaGetDeviceCount(&n) != cudaSuccess || n <= 0) return;
+  cudaGetDevice(&prev);
+  std::vector<cudaStream_t> streams(static_cast<size_t>(n), nullptr);
+  for (int d = 0; d < n; ++d) {
+    cudaSetDevice(d);
+    if (cudaStreamCreateWithFlags(&streams[(size_t)d], cudaStreamNonBlocking) != cudaSuccess) {
+      cudaGetLastError();
+      streams[(size_t)d] = nullptr;
+    }
+  }
+  while (!stop.load(std::memory_order_relaxed)) {
+    for (int d = 0; d < n; ++d) {
+      if (!streams[(size_t)d]) continue;
+      cudaSetDevice(d);
+      dspark_keep_warm_launch(streams[(size_t)d], 100000);
+    }
+    for (int d = 0; d < n; ++d) {
+      if (!streams[(size_t)d]) continue;
+      cudaSetDevice(d);
+      cudaStreamSynchronize(streams[(size_t)d]);
+    }
+  }
+  for (int d = 0; d < n; ++d) {
+    if (!streams[(size_t)d]) continue;
+    cudaSetDevice(d);
+    cudaStreamDestroy(streams[(size_t)d]);
+  }
+  cudaSetDevice(prev);
+  const double seconds = std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - started).count();
+  LOG_INFO("[GPU] Wait clock keep-warm: %d GPU(s) active for %.2f s while waiting for the first step\n",
+           n, seconds);
 }
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
@@ -139,6 +184,14 @@ int glm_cluster_prefill_chunk(const StreamingEngine &) {
   return v > 0 ? static_cast<int>(v) : glm5next_default_prefill_chunk();
 }
 
+// DeepSeek: graph_prefill_chunk tokens per cluster prefill step (a multiple of 8, at least 64), or the whole prompt
+// when it is unset or the prompt fits in one chunk.
+int dsv41_cluster_prefill_chunk(int prompt_tokens) {
+  const long v = zeromoe::graphsettings::active_settings().tun.prefill_chunk.value;
+  if (v <= 0 || v >= prompt_tokens) return prompt_tokens;
+  return std::max(64, static_cast<int>(v / 8 * 8));
+}
+
 bool read_token_file(const std::string &path, std::vector<int> &out, std::string &err) {
   std::ifstream in(path);
   if (!in) { err = "cannot open token file: " + path; return false; }
@@ -186,9 +239,23 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
   TcpListener listener;
   if (listener.listen(host, port, &err) != Status::Ok) return std::unexpected("net worker: listen: " + err);
   LOG_INFO("[NET-WORKER] layers [%d,%d) listening on %s:%u\n", lo, hi, host.c_str(), listener.bound_port());
+  struct IdleKeeper {
+    std::atomic<bool> stop{false};
+    std::thread thread;
+    ~IdleKeeper() {
+      stop.store(true, std::memory_order_relaxed);
+      if (thread.joinable()) thread.join();
+    }
+  } idle_keeper;
   TcpSocket sock;
   if (listener.accept(sock, deadline_after(Millis(30 * 60 * 1000)), &err) != Status::Ok)
     return std::unexpected("net worker: accept: " + err);
+  const bool idle_keeper_enabled = dsv41 && engine.gpu &&
+      engine.gpu->topology.expert_size_class_layout;
+  if (idle_keeper_enabled)
+    idle_keeper.thread = std::thread([&] {
+      keep_gpus_warm_while_waiting(idle_keeper.stop);
+    });
   sock.tune(SocketOptions{});
   ClusterLink link(std::move(sock));
   {
@@ -204,6 +271,14 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
   HelloInfo mine;
   mine.role = NodeRole::Worker;
   mine.build_id = "range-net-2:" ZEROMOE_GIT_COMMIT;
+  if (dsv41 && engine.dsv41_prompt_skip_closure) {
+    // The worker's range must hold the skip layer (20). Below 20 every layer runs every row; DSpark tap rows are only
+    // synchronized at split 20.
+    if (lo > 20 || (lo != 20 && engine.spec_tap_request.active()))
+      return std::unexpected("net worker: DeepSeek prompt closure requires a split at or below layer 20 "
+                             "(exactly 20 with DSpark taps)");
+    mine.build_id += ":dsv41-closure";
+  }
   mine.model_id = model_inventory_id(engine);
   mine.architecture = arch_name(engine);
   mine.n_layers = static_cast<std::uint32_t>(NL);
@@ -305,14 +380,27 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
     ggml_fp32_to_fp16_row(feat, reinterpret_cast<ggml_fp16_t *>(r.carry.data() + at + 12), static_cast<int64_t>(n));
   };
   std::vector<float> v_streams, v_carry, v_logits, v_hidden;
+  // Adjustable split (dsv41_layer_range.hpp): the master appends the rows its KV source committed for the step's
+  // tokens after the HC carry; they feed this range's mirror of that cache.
+  const size_t mirror_floats = engine.dsv41_mirror_kv_source >= 0 ? static_cast<size_t>(engine.dsv41_mirror_row_floats()) : 0;
+  if (mirror_floats)
+    LOG_INFO("[NET-WORKER] adjustable split: layers [%d,%d) mirror layer %d's compressed KV cache (%zu floats per token)\n",
+             lo, NL, engine.dsv41_mirror_kv_source, mirror_floats);
+  auto take_mirror_rows = [&](const StepView &sv, size_t hc_bytes, int S) {
+    if (!mirror_floats) return;
+    const auto *rows = reinterpret_cast<const float *>(sv.carry + hc_bytes);
+    engine.dsv41_mirror_rows.assign(rows, rows + static_cast<size_t>(S) * mirror_floats);
+  };
   auto verify_step = [&](const StepView &sv, ResultPayload &r, std::string &e) -> StepOutcome {
     const int S = static_cast<int>(sv.n_tokens);
     const size_t floats = static_cast<size_t>(S) * HC * D;
+    const size_t hc_bytes = static_cast<size_t>(S) * HC * sizeof(float);
     if (S > 8 || sv.boundary_bytes != floats * sizeof(float) ||
-        sv.carry_bytes != static_cast<size_t>(S) * HC * sizeof(float)) {
+        sv.carry_bytes != hc_bytes + static_cast<size_t>(S) * mirror_floats * sizeof(float)) {
       e = "verify step: bad token count, boundary or carry size";
       return StepOutcome::Failed;
     }
+    take_mirror_rows(sv, hc_bytes, S);
     if (!(prepared_mask & (1 << S))) {
       if (!deepseek_v41_verify_prepare(engine, lo, NL, S)) { e = "verify graph S=" + std::to_string(S) + " build failed"; return StepOutcome::Failed; }
       prepared_mask |= 1 << S;
@@ -323,7 +411,7 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
     v_logits.resize(static_cast<size_t>(S) * V);
     v_hidden.resize(static_cast<size_t>(S) * D);
     std::memcpy(v_streams.data(), sv.boundary, sv.boundary_bytes);
-    std::memcpy(v_carry.data(), sv.carry, sv.carry_bytes);
+    std::memcpy(v_carry.data(), sv.carry, hc_bytes);
     std::vector<int> ids(sv.token_ids.begin(), sv.token_ids.end());
     DsvRangeIO io;
     io.streams_in = v_streams.data();
@@ -372,6 +460,10 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
   handler.on_step = [&](MsgType kind, const StepView &sv, ResultPayload &r, std::string &e) -> StepOutcome {
     const int S = static_cast<int>(sv.n_tokens);
     const bool is_prefill = kind == MsgType::PrefillChunk;
+    engine.dsv41_prefill_prompt_end = is_prefill ? sv.prompt_end : 0;
+    if (dsv41 && is_prefill && engine.dsv41_prompt_skip_closure && sv.prompt_end == 0)
+      LOG_WARN("[NET-WORKER] prompt closure is enabled but prefill pos=%u arrived without a prompt end; "
+               "running the full graph\n", sv.pos_base);
     // No ROLLBACK since the last verify pass: the master kept all of it.
     if (pending_S && !commit_pending(pending_S, e)) return StepOutcome::Failed;
     if (dsv41 && !is_prefill && S > 1) return verify_step(sv, r, e);
@@ -383,7 +475,7 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
     const size_t expected_carry = static_cast<size_t>(HC) * sizeof(float) *
         (dsv41 && is_prefill ? static_cast<size_t>(S) : 1);
     if ((dsv41 && ((!is_prefill && S != 1) || (is_prefill && S < 2) ||
-                   sv.carry_bytes != expected_carry)) ||
+                   sv.carry_bytes != expected_carry + static_cast<size_t>(S) * mirror_floats * sizeof(float))) ||
         (!dsv41 && sv.carry_bytes != 0)) {
       e = "unexpected token batch or HC carry size for the selected graph adapter";
       return StepOutcome::Failed;
@@ -395,7 +487,8 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
     engine.hc_stream_buf.resize(floats);
     if (dsv41) {
       engine.hc_pending_pre_mix.resize(expected_carry / sizeof(float));
-      std::memcpy(engine.hc_pending_pre_mix.data(), sv.carry, sv.carry_bytes);
+      std::memcpy(engine.hc_pending_pre_mix.data(), sv.carry, expected_carry);
+      take_mirror_rows(sv, expected_carry, S);
     }
     std::vector<int> ids(sv.token_ids.begin(), sv.token_ids.end());
     std::vector<float> hidden(static_cast<size_t>(S) * D, 0.0f);
@@ -554,8 +647,15 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
   };
   {
     auto inner = handler.on_step;
-    handler.on_step = [inner](MsgType kind, const StepView &sv, ResultPayload &r, std::string &e) {
+    auto *live = zeromoe::live::channel();
+    handler.on_step = [inner, &idle_keeper, live, progress = zeromoe::live::TailProgress{}, epoch = Clock::now()](
+                          MsgType kind, const StepView &sv, ResultPayload &r, std::string &e) mutable {
+      idle_keeper.stop.store(true, std::memory_order_relaxed);
+      const bool prefill = kind == MsgType::PrefillChunk;
+      const int pos = static_cast<int>(sv.pos_base), tokens = static_cast<int>(sv.n_tokens);
+      if (live) progress.arrive(*live, prefill, pos, tokens, static_cast<int>(sv.prompt_end), ms_since(epoch));
       const StepOutcome o = inner(kind, sv, r, e);
+      if (live && prefill) progress.prefilled(*live, pos + tokens, ms_since(epoch));
       // The next step arrives after the master's range and the link; launch off the reply path.
       if (keep_warm_us() > 0) std::thread([] { keep_gpus_warm(); }).detach();
       return o;
@@ -563,6 +663,7 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
   }
   WorkerSession ws(link, handler);
   const Status st = ws.serve(&reason);
+  if (auto *live = zeromoe::live::channel()) live->set_phase(zeromoe::live::Phase::Idle);
   if (draft && draft_calls)
     LOG_INFO("[NET-WORKER-DSPARK] %ld draft passes: draft %.3f ms/pass, inject %.3f ms/pass\n", draft_calls,
              draft_ms_sum / draft_calls, inject_ms_sum / draft_calls);
@@ -581,6 +682,9 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
   const int HC = plain ? 1 : c.hc_mult;
   if (HC <= 1 && !plain) return std::unexpected("net master: needs a hyper-connection model (qwen4exp) or glm-dsa");
   if (lo != 0 || hi >= NL) return std::unexpected("net master: the master owns the head range [0, K) with K < N");
+  if (dsv41 && engine.dsv41_prompt_skip_closure && (hi > 20 || (hi != 20 && engine.spec_tap_request.active())))
+    return std::unexpected("net master: DeepSeek prompt closure requires a split at or below layer 20 "
+                           "(exactly 20 with DSpark taps)");
   if (live <= 0) return std::unexpected("net master: --cluster-live-steps N is required");
   std::vector<int> prompt;
   std::string err;
@@ -619,6 +723,8 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
   HelloInfo mine;
   mine.role = NodeRole::Master;
   mine.build_id = "range-net-2:" ZEROMOE_GIT_COMMIT;
+  if (dsv41 && engine.dsv41_prompt_skip_closure)
+    mine.build_id += ":dsv41-closure";
   mine.model_id = model_inventory_id(engine);
   mine.architecture = arch_name(engine);
   mine.n_layers = static_cast<std::uint32_t>(NL);
@@ -639,6 +745,27 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
   LOG_INFO("[NET-MASTER] layers [0,%d) -> worker [%d,%d) at %s: %zu prompt tokens, %d decode steps\n", hi, hi, NL,
            config.cluster_connect.c_str(), prompt.size(), live);
 
+  struct LiveRequest {
+    zeromoe::live::Channel *channel = zeromoe::live::channel();
+    ~LiveRequest() { if (channel) channel->set_phase(zeromoe::live::Phase::Idle); }
+    // One pass that produced `tokens` tokens in `ms`.
+    void pass(double ms, int tokens = 1) { if (channel) for (int i = 0; i < tokens; ++i) channel->step(ms / tokens); }
+  } live_request;
+  if (live_request.channel) live_request.channel->begin_request(1, static_cast<int>(prompt.size()));
+
+  // Adjustable split (dsv41_layer_range.hpp): every step's carry ends with the rows that the worker's mirrored KV
+  // source committed for the step's positions, [token][key | indexer key].
+  std::vector<float> step_carry, mirror_tmp;
+  auto append_mirror_rows = [&](int pos, int S, std::vector<float> &carry_out) {
+    if (engine.dsv41_export_kv_source < 0) return true;
+    if (!deepseek_v41_export_mirror_rows(engine, pos, S, mirror_tmp)) return false;
+    carry_out.insert(carry_out.end(), mirror_tmp.begin(), mirror_tmp.end());
+    return true;
+  };
+  const size_t mirror_floats = engine.dsv41_export_kv_source >= 0 ? static_cast<size_t>(engine.dsv41_mirror_row_floats()) : 0;
+  if (mirror_floats)
+    LOG_INFO("[NET-MASTER] adjustable split: each step carries %zu floats per token of layer %d's KV rows\n", mirror_floats,
+             engine.dsv41_export_kv_source);
   struct T { double compute_ms, rtt_ms, worker_ms; };
   std::vector<T> times;
   std::vector<int> generated;
@@ -675,9 +802,18 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
         carry = engine.hc_pending_pre_mix.data();
         carry_bytes = static_cast<size_t>(HC) * sizeof(float);
       }
+      if (engine.dsv41_export_kv_source >= 0) {  // adjustable split: the worker's mirrored KV source rows follow
+        const auto *hc = static_cast<const float *>(carry);
+        step_carry.assign(hc, hc + carry_bytes / sizeof(float));
+        if (!append_mirror_rows(pos, S, step_carry)) return std::unexpected("cannot export the KV source rows");
+        carry = step_carry.data();
+        carry_bytes = step_carry.size() * sizeof(float);
+      }
     }
+    const std::uint32_t prompt_end =
+        is_prefill && engine.dsv41_prompt_skip ? static_cast<std::uint32_t>(prompt.size()) : 0;
     const Status st = ms.step(is_prefill, tok.data(), static_cast<std::uint32_t>(S),
-                              boundary, bytes, carry, carry_bytes, out, &why);
+                              boundary, bytes, carry, carry_bytes, out, &why, prompt_end);
     const double rtt_ms = ms_since(t_rtt);
     if (st != Status::Ok) return std::unexpected(std::string("step: ") + status_name(st) + " " + why);
     if (out.ids.empty()) return std::unexpected("empty result");
@@ -702,19 +838,100 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
   };
 
   const int n = static_cast<int>(prompt.size());
-  // DeepSeek now builds the same batched prefill graph on each layer range.
-  // One boundary transfer carries all prompt rows and per-token HC gates.
+  // DeepSeek builds the same batched prefill graph on each layer range; by default one boundary transfer carries all
+  // prompt rows and per-token HC gates. With graph_prefill_chunk set it goes in chunks of that many tokens (rounded
+  // down to a multiple of 8, so each chunk starts on a compressed block boundary); each range continues its prefill at
+  // the chunk's position, and the graph's VRAM workspace stays bounded by the chunk.
   // GLM (plain residual): the prompt goes in chunks of at most prefill_chunk_tokens(), so the prefill graph's VRAM
   // workspace is bounded no matter how long the prompt is (each range continues its prefill at the chunk's position).
-  const int chunk = plain ? glm_cluster_prefill_chunk(engine) : n;
+  const int chunk = plain ? glm_cluster_prefill_chunk(engine) : dsv41_cluster_prefill_chunk(n);
+  // Read this range's Engram rows for the whole prompt in the background, so a chunk's graph build finds them cached.
+  struct JoinOnExit {
+    std::thread t;
+    ~JoinOnExit() { if (t.joinable()) t.join(); }
+  } engram_prefetch;
+  if (dsv41)
+    deepseek41_engram_prefetch_prompt(engine, engine.cluster_layer_lo, engine.cluster_layer_hi, prompt,
+                                      engram_prefetch.t);
   std::expected<int, std::string> first = std::unexpected(std::string("empty prompt"));
-  for (int off = 0; off < n; off += chunk) {
-    const int len = std::min(chunk, n - off);
-    first = step(true, prompt.data() + off, len, off);
+  if (dsv41 && chunk < n) {
+    // Pipelined chunks: this range computes chunk k + 1 while the worker computes chunk k (one step in flight).
+    // submit() has sent the whole frame when it returns, so the next chunk may overwrite the boundary buffers.
+    const auto t_all = Clock::now();
+    int chunks = 0;
+    double a_ms = 0, wait_ms = 0, b_ms = 0;
+    auto collect_one = [&]() -> std::expected<int, std::string> {
+      ResultPayload out;
+      std::string why;
+      const auto t_wait = Clock::now();
+      if (const Status st = ms.collect(out, &why); st != Status::Ok)
+        return std::unexpected(std::string("collect: ") + status_name(st) + " " + why);
+      wait_ms += ms_since(t_wait);
+      if (out.ids.empty()) return std::unexpected(std::string("empty result"));
+      if (out.carry.size() < static_cast<size_t>(HC) * sizeof(float))
+        return std::unexpected(std::string("worker returned an invalid HC carry"));
+      engine.hc_pending_pre_mix.resize(HC);
+      std::memcpy(engine.hc_pending_pre_mix.data(), out.carry.data(), static_cast<size_t>(HC) * sizeof(float));
+      b_ms += out.us_compute / 1000.0;
+      last_out = std::move(out);
+      return last_out.ids[0];
+    };
+    bool inflight = false;
+    for (int off = 0; off < n; off += chunk) {
+      const int len = std::min(chunk, n - off);
+      const int *ids = prompt.data() + off;
+      std::vector<float> hidden(static_cast<size_t>(len) * D, 0.0f);
+      for (int s = 0; s < len; ++s) embed_token(engine, ids[s], D, hidden.data() + static_cast<size_t>(s) * D);
+      hc_expand_embedding(engine, hidden.data(), len, D);
+      const auto t_fwd = Clock::now();
+      layers_forward_gguf(engine, ram_mgr, prefetcher, hidden.data(), len, off, ids);
+      const double compute_ms = ms_since(t_fwd);
+      a_ms += compute_ms;
+      engine.full_graph_output_ready = false;
+      engine.qwen4exp_full_graph_output_ready = false;
+      if (!engine.qwen4exp_full_graph_failure.empty())
+        return std::unexpected("net master: prefill: graph failed: " + engine.qwen4exp_full_graph_failure);
+      const size_t bytes = static_cast<size_t>(len) * HC * D * sizeof(float);
+      if (engine.hc_stream_elems() * sizeof(float) < bytes ||
+          engine.hc_final_pre_mix.size() != static_cast<size_t>(len) * HC)
+        return std::unexpected(std::string("net master: prefill: the range produced no boundary for the chunk"));
+      step_carry.assign(engine.hc_final_pre_mix.begin(), engine.hc_final_pre_mix.end());
+      if (!append_mirror_rows(off, len, step_carry))
+        return std::unexpected(std::string("net master: prefill: cannot export the KV source rows"));
+      if (inflight) {
+        first = collect_one();
+        if (!first) return std::unexpected("net master: prefill: " + first.error());
+      }
+      std::vector<std::int32_t> tok(ids, ids + len);
+      std::string why;
+      keep_gpus_warm();
+      if (const Status st = ms.submit(true, tok.data(), static_cast<std::uint32_t>(len), engine.hc_stream_data(), bytes,
+                                      step_carry.data(), step_carry.size() * sizeof(float), &why,
+                                      engine.dsv41_prompt_skip ? static_cast<std::uint32_t>(n) : 0);
+          st != Status::Ok)
+        return std::unexpected(std::string("net master: prefill: submit: ") + status_name(st) + " " + why);
+      inflight = true;
+      ++chunks;
+      if (live_request.channel) live_request.channel->prompt_progress(off + len, 0);
+      LOG_INFO("[NET-TIME] prefill-chunk tokens=%d pos=%d a_compute_ms=%.3f\n", len, off, compute_ms);
+    }
+    first = collect_one();
     if (!first) return std::unexpected("net master: prefill: " + first.error());
+    prefill_total_ms = ms_since(t_all);
+    LOG_INFO("[NET-TIME] prefill tokens=%d pos=0 pipelined chunks=%d of %d: wall_ms=%.3f a_compute_ms=%.3f "
+             "b_compute_ms=%.3f a_wait_ms=%.3f\n",
+             n, chunks, chunk, prefill_total_ms, a_ms, b_ms, wait_ms);
+  } else {
+    for (int off = 0; off < n; off += chunk) {
+      const int len = std::min(chunk, n - off);
+      first = step(true, prompt.data() + off, len, off);
+      if (!first) return std::unexpected("net master: prefill: " + first.error());
+      if (live_request.channel) live_request.channel->prompt_progress(off + len, 0);
+    }
   }
   if (!first) return std::unexpected("net master: prefill: " + first.error());
   generated.push_back(*first);
+  if (live_request.channel) live_request.channel->begin_decode(prefill_total_ms);
   if (plain && last_out.carry.size() == sizeof(std::int32_t)) {
     // Pipelined GLM decode with the worker's NextN draft. While the worker computes position p, this host runs its
     // layers for the draft of the token at p + 1. When the kept token (the worker's argmax, or the forced token)
@@ -758,6 +975,7 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
     hooks.on_miss = [&](int p) { glm5next_full_graph_decode_rewind(engine, p); };
     hooks.swap_slots = [&] { std::swap(bnd_cur, bnd_spec); };
     hooks.observe_step = [&](long step, int p, bool hit, double redo, double spec_ms, double wait, double step_ms) {
+      live_request.pass(step_ms);
       LOG_INFO("[NET-NEXTN-PIPE] step=%ld pos=%d hit=%d redo_ms=%.3f spec_ms=%.3f wait_ms=%.3f b_ms=%.3f step_ms=%.3f\n",
                step, p, hit ? 1 : 0, redo, spec_ms, wait, prev.us_compute / 1000.0, step_ms);
     };
@@ -871,7 +1089,8 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
       // sees real tokens; every token is the worker's argmax, as in a plain decode.
       if (!mdraft) return std::unexpected("net master: dspark_pipe needs dspark_master_draft");
       const size_t prow = static_cast<size_t>(D) * HC;
-      std::vector<float> phid(static_cast<size_t>(D)), bnd_cur(prow), car_cur(HC), bnd_spec(prow), car_spec(HC);
+      std::vector<float> phid(static_cast<size_t>(D)), bnd_cur(prow), car_cur(HC + mirror_floats), bnd_spec(prow),
+          car_spec(HC + mirror_floats);
       auto a_pass = [&](int tok, int p, std::vector<float> &bnd, std::vector<float> &car) -> std::expected<void, std::string> {
         embed_token(engine, tok, D, phid.data());
         hc_expand_embedding(engine, phid.data(), 1, D);
@@ -883,6 +1102,11 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
           return std::unexpected("no boundary streams were produced");
         std::memcpy(bnd.data(), engine.hc_stream_data(), prow * sizeof(float));
         std::memcpy(car.data(), engine.hc_pending_pre_mix.data(), static_cast<size_t>(HC) * sizeof(float));
+        if (mirror_floats) {
+          if (!deepseek_v41_export_mirror_rows(engine, p, 1, mirror_tmp) || mirror_tmp.size() != mirror_floats)
+            return std::unexpected(std::string("cannot export the KV source rows"));
+          std::memcpy(car.data() + HC, mirror_tmp.data(), mirror_floats * sizeof(float));
+        }
         return {};
       };
       // Draft chain: walk the draft block. Its slots predict positions chain_pos0.. ; while every token so far
@@ -906,7 +1130,7 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
         const std::int32_t t32 = tok;
         keep_gpus_warm();
         if (ms.submit(false, &t32, 1, bnd_cur.data(), prow * sizeof(float), car_cur.data(),
-                      static_cast<size_t>(HC) * sizeof(float), &why) != Status::Ok)
+                      car_cur.size() * sizeof(float), &why) != Status::Ok)
           return std::unexpected(why);
         return {};
       };
@@ -953,6 +1177,7 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
         std::swap(car_cur, car_spec);
       };
       hooks.observe_step = [&](long step, int p, bool hit, double redo, double spec_ms, double wait, double step_ms) {
+      live_request.pass(step_ms);
         LOG_INFO("[NET-DSPARK-PIPE] step=%ld pos=%d hit=%d redo_ms=%.3f spec_ms=%.3f wait_ms=%.3f step_ms=%.3f\n", step,
                  p, hit ? 1 : 0, redo, spec_ms, wait, step_ms);
       };
@@ -1035,7 +1260,7 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
         for (int t = 1; t < S; ++t) toks[static_cast<size_t>(t)] = drafts[static_cast<size_t>(t) - 1];
         hidden.resize(static_cast<size_t>(S) * D);
         boundary.resize(row * S);
-        carry.resize(static_cast<size_t>(HC) * S);
+        carry.resize((static_cast<size_t>(HC) + mirror_floats) * S);  // HC carry of every token, then the mirror rows
         for (int t = 0; t < S; ++t) embed_token(engine, toks[static_cast<size_t>(t)], D, hidden.data() + static_cast<size_t>(t) * D);
         hc_expand_embedding(engine, hidden.data(), S, D);
         DsvRangeIO io;
@@ -1043,6 +1268,7 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
         io.carry_in = engine.hc_pending_pre_mix.data();
         io.streams_out = boundary.data();
         io.carry_out = carry.data();
+        if (mirror_floats) io.mirror_out = carry.data() + static_cast<size_t>(HC) * S;
         if (!deepseek_v41_verify_run(engine, 0, hi, pos, S, toks.data(), io, nullptr))
           return std::unexpected("net master: verify pass at pos " + std::to_string(pos));
         a_ms = ms_since(t_pass);
@@ -1075,6 +1301,7 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
       pos += a;
       ++acc_hist[static_cast<size_t>(std::min(a, B + 1))];
       const double wall = ms_since(t_pass);
+      live_request.pass(wall, a);
       LOG_INFO("[NET-DSPARK-PASS] pass=%d pos=%d verified=%d accepted=%d a_ms=%.3f rtt_ms=%.3f b_ms=%.3f rollback_ms=%.3f wall_ms=%.3f\n",
                passes, pos - a, k + 1, a, a_ms, rtt_ms, b_ms, rb_ms, wall);
       if (passes >= 8) {  // first passes run each graph for the first time (CUDA graph capture)
@@ -1118,7 +1345,8 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
     const char *mode_env = std::getenv("ZEROMOE_DSV41_VERIFY_ACCEPT");
     const std::string mode = mode_env && mode_env[0] ? mode_env : "greedy";
     const size_t row = static_cast<size_t>(D) * HC;
-    std::vector<float> hidden(static_cast<size_t>(vn) * D), boundary(row * vn), carry(static_cast<size_t>(HC) * vn);
+    std::vector<float> hidden(static_cast<size_t>(vn) * D), boundary(row * vn),
+        carry((static_cast<size_t>(HC) + mirror_floats) * vn);
     int i = 0, pos = n, passes = 0, disagree = 0, committed = 0;
     double w_a = 0, w_rtt = 0, w_b = 0, w_rb = 0, w_wall = 0;
     int w_passes = 0, w_committed = 0;
@@ -1132,6 +1360,7 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
       io.carry_in = engine.hc_pending_pre_mix.data();
       io.streams_out = boundary.data();
       io.carry_out = carry.data();
+      if (mirror_floats) io.mirror_out = carry.data() + static_cast<size_t>(HC) * vn;
       double a_ms = 0.0;
       if (!deepseek_v41_verify_run(engine, 0, hi, pos, vn, ids, io, &a_ms))
         return std::unexpected("net master: verify pass at pos " + std::to_string(pos) + " failed");
@@ -1199,8 +1428,10 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
   const auto t_dec = Clock::now();
   for (int i = 0; i < live; ++i) {
     int tok = forced.empty() ? generated.back() : forced[static_cast<size_t>(i)];
+    const auto t_step = Clock::now();
     auto next = step(false, &tok, 1, n + i);
     if (!next) return std::unexpected("net master: decode " + std::to_string(i) + ": " + next.error());
+    live_request.pass(ms_since(t_step));
     generated.push_back(*next);
   }
   const double dec_wall_ms = ms_since(t_dec);
