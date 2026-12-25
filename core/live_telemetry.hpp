@@ -40,7 +40,8 @@ constexpr int kRegionSlots = 8;
 enum class Phase : uint32_t { Loading = 0, Idle = 1, Prefill = 2, Decode = 3, Stopping = 4 };
 enum class SlotState : uint32_t { Absent = 0, Free = 1, Ready = 2, Uploading = 3 };
 // VRAM of the engine outside the expert slots, by purpose. What no graph reports stays in the reader's remainder.
-enum class Region : uint32_t { Dense = 0, Context = 1, Graph = 2, PrefillGraph = 3 };
+// Draft: weights, state and workspace of a draft model. Staging: fixed buffers that experts pass through.
+enum class Region : uint32_t { Dense = 0, Context = 1, Graph = 2, PrefillGraph = 3, Draft = 4, Staging = 5 };
 // kPinned: never chosen for eviction. Other slots are replaced by recency and frequency of use.
 enum SlotFlag : uint32_t { kPinned = 1, kDdrBacked = 2, kPromoted = 4, kActiveArea = 8 };
 enum HeaderFlag : uint32_t {

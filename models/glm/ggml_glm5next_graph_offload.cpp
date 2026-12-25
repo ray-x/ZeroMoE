@@ -510,6 +510,7 @@ bool prefetch_prepare(FullGraph &g, OffloadState &o) {
         }
         ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         ring->parts[part].buf[s][p] = buf;
+        zeromoe::live::claim(buf, ring->parts[part].device, zeromoe::live::Region::Staging, ggml_backend_buffer_get_size(buf));
         ring->parts[part].base[s][p] = (char *)ggml_backend_buffer_get_base(buf);
         total[part] += cap[part][s][p];
       }
@@ -518,8 +519,10 @@ bool prefetch_prepare(FullGraph &g, OffloadState &o) {
     for (int part = 0; part < 2; ++part)
       for (int s = 0; s < 4; ++s)
         for (int p = 0; p < 3; ++p)
-          if (ring->parts[part].buf[s][p])
+          if (ring->parts[part].buf[s][p]) {
+            zeromoe::live::release(ring->parts[part].buf[s][p]);
             ggml_backend_buffer_free(ring->parts[part].buf[s][p]);
+          }
     return false;
   }
   static cudaStream_t streams[2] = {nullptr, nullptr};
@@ -602,6 +605,7 @@ void prefetch_ring_join() {
   for (int part = 0; part < g_ring->n_parts; ++part) {
     for (int s = 0; s < g_ring->sets; ++s)
       for (int p = 0; p < 3; ++p) {
+        zeromoe::live::release(g_ring->parts[part].buf[s][p]);
         if (g_ring->parts[part].buf[s][p])
           ggml_backend_buffer_free(g_ring->parts[part].buf[s][p]);
         g_ring->parts[part].buf[s][p] = nullptr;

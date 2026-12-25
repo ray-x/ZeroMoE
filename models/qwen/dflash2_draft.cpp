@@ -7,6 +7,7 @@
 
 #include "dflash2_config.hpp"
 #include "gguf_loader.hpp"
+#include "live_telemetry.hpp"
 
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -149,6 +150,7 @@ struct Draft::Impl {
     if (dalloc) ggml_gallocr_free(dalloc);
     if (ictx) ggml_free(ictx);
     if (dctx) ggml_free(dctx);
+    zeromoe::live::release(this);
     if (wbuf) ggml_backend_buffer_free(wbuf);
     if (wctx) ggml_free(wctx);
     if (be) ggml_backend_free(be);
@@ -879,6 +881,9 @@ std::unique_ptr<Draft> Draft::load(const std::string &draft_path,
   if (!m->build_inject(err) || !m->build_draft(err) || !m->build_head(err))
     return nullptr;
 
+  size_t held = ggml_backend_buffer_get_size(m->wbuf) + ggml_backend_buffer_get_size(m->head->buffer);
+  if (!m->k_ring.empty()) held += ggml_backend_buffer_get_size(m->k_ring[0]->buffer);
+  zeromoe::live::claim(m.get(), m->device, zeromoe::live::Region::Draft, held);
   auto d = std::unique_ptr<Draft>(new Draft(std::move(m)));
   d->reset();
   return d;

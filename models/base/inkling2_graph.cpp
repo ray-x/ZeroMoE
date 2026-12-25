@@ -84,7 +84,8 @@ struct ModelState {
   };
   std::map<int, std::unique_ptr<CommitGraph>> commits;
   ~ModelState() {
-    for (const void *key : {static_cast<const void *>(&weights_buffers), static_cast<const void *>(&resident)})
+    for (const void *key : {static_cast<const void *>(&weights_buffers), static_cast<const void *>(&resident),
+                            static_cast<const void *>(&dspark)})
       zeromoe::live::release(key);
     zeromoe::live::release(kv.buffer);
     zeromoe::live::release(conv.buffer);
@@ -198,6 +199,9 @@ void publish_placement(const ModelState &state, const inkling2::Residency &plan)
   live->claim(&state.weights_buffers, core, Region::Dense, dense[0] - std::min(dense[0], experts[0]));
   if (state.secondary)
     live->claim(&state.resident, residency_secondary_device(core), Region::Dense, dense[1] - std::min(dense[1], experts[1]));
+  live->claim(&state.dspark, core, Region::Draft,
+              (state.dspark ? state.dspark->allocated_bytes() : 0) +
+                  (state.draft_weights ? state.draft_weights->device_bytes() : 0));
   for (auto *b : {state.kv.buffer, state.conv.buffer, state.conv_stage.buffer})
     if (b) live->claim(b, core, Region::Context, ggml_backend_buffer_get_size(b));
 }

@@ -157,6 +157,7 @@ StageRuntime *get_stage_impl(FullGraph &g) {
         return nullptr;
       }
       ggml_backend_buffer_set_usage(st->dev_buf[s][k], GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+      zeromoe::live::claim(st->dev_buf[s][k], st->device, zeromoe::live::Region::Staging, bytes + 4096);
       st->dev_base[s][k] = static_cast<char *>(ggml_backend_buffer_get_base(st->dev_buf[s][k]));
       if (cudaMallocHost(&st->pinned[s][k], bytes) != cudaSuccess) {
         LOG_WARN("[GGML-GLM5NEXT-STAGE] pinned bounce allocation failed\n");
