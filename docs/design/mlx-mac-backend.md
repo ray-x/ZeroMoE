@@ -481,7 +481,8 @@ directory; either may be a symlink, so the n-gram table can live on an external 
 
 - **Not loaded.** Token embeddings and the n-gram table are read row by row (16 table rows per token). During a prompt the
   rows of the next batch are read while the GPU computes the current one.
-- **Experts** stay in the file's IQ1_S, IQ1_M, IQ2_XXS and IQ2_XS blocks. `mlx_iq.cpp` decodes them inside the matrix product.
+- **Experts** stay in the file's IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S and IQ3_XXS blocks. `mlx_iq.cpp` decodes them inside the matrix
+  product.
   Routes are sorted by expert, and up to 8 neighbours with the same expert share the decoding. Other expert formats are
   rejected.
 - **Precision.** Dense products and the KV cache use float16; residual streams, norms, the delta net and experts float32.
@@ -501,10 +502,12 @@ differ from plain decoding at near ties.
 
 ### Paging
 
-If the model does not fit the memory plan (`--memory-gib F`, or what macOS reports as available less 1 GiB), part of the
+If the model does not fit the memory plan (`--memory-gib F`, or what macOS reports as available less 1 GiB, and at most
+10 GiB on a 16 GiB Mac), part of the
 experts is read on demand.
 
-- One slot pool per expert layout, filled at load, LFRU eviction as for MiniCPM5.
+- One slot pool per expert layout, filled at load, LFRU eviction as for MiniCPM5. `--usage-file` fills it with the experts a
+  survey used most, otherwise in index order. `--dump-usage` writes a survey (only while experts are paged).
 - **Decode** runs groups of five layers as if every expert were resident, reads what the routes show to be missing, and
   repeats from the first layer that missed, with the delta-net states of the later layers restored. Groups of 3, 5 and 8
   layers gave 16.5, 16.6 and 16.1 tok/s at 6 GiB; the whole model as one group, with pools empty at the start, 11.2.
@@ -536,9 +539,31 @@ table on an external T7 drive; the fully resident draft runs use the next commit
 
 A 2,688-token prompt takes 15.2 s resident (177 tok/s) and 21.3 s at 6 GiB.
 
+### UD-IQ2_XXS (2026-12-25)
+
+`Qwen4-35B-A3B-UD-IQ2_XXS` (file 1: 11.06 GiB on the internal SSD; the n-gram file is identical to UD-IQ1_S's), commit
+`0c8ac5ba`, same machine. The experts take 8.67 GiB, so they are always paged on 16 GiB. Three prompts that are not in the
+survey, 100 greedy tokens each, context 2048; tok/s over all three:
+
+| Plan | Survey | Plain | Misses | `--draft mtp` | Misses |
+|---|---|---:|---:|---:|---:|
+| 10 GiB | none | 20.0, 19.5 | 2,402 | 20.2 | 4,150 |
+| 10 GiB | `bench/profiles/qwen4_35b_a3b.usage` | 22.2, 22.2, 22.3 | 801 | 27.4, 22.0 | 2,236-2,358 |
+| 11 GiB | the same | 24.7 | 84 | 31.5 | 945 |
+
+- Spotlight indexing and other programs slowed many runs; these started with Spotlight idle. Left out as disturbed: draft
+  runs of 14.7-15.1 (no survey), 17.0 and 18.7 (survey), 17.7 (11 GiB), and a plain run of 17.4 at 11 GiB with 84 misses.
+  The draft rates are therefore much less certain than the plain ones.
+- With no misses (same prompt again) decode runs at 25 tok/s plain and 28-29 with the draft: that is the limit of paging work.
+- The survey covers 48 prompts: 12 general ones and every third of `tests/moe_usage_survey/prompts` without the LRU cache one.
+- Peak footprint at the default 10 GiB plan, 1,863-token prompt: 9.77 GiB plain, 10.17 GiB with the draft.
+- Did not help: other eviction weights (simulated), groups of 10 or 40 layers, smaller prompt batches (more memory, slower).
+- Logits and traced tensors are bitwise equal at 5, 6, 9 and 10 GiB, with and without the survey. Decoders match ggml on 5.1
+  million random values per new format. **Not compared with llama.cpp on this file.**
+
 ### Parity (2026-12-25)
 
-Reference: llama.cpp `a48159cd9`, same file, 69-token prompt and 12 forced tokens, all 81 positions. llama.cpp rounds
+Reference: llama.cpp `a48159cd9`, UD-IQ1_S, 69-token prompt and 12 forced tokens, all 81 positions. llama.cpp rounds
 activations to 8 bits, so its own CPU and CUDA runs differ; that difference is the yardstick.
 
 | Comparison | Same top token | Median logit cosine |

@@ -2986,3 +2986,10 @@ Commit `350a91cc`, MLX 0.32.5, 16 GiB, n-gram table on an external T7, context 2
 normal use. All experts resident: decode 28.3-29.5 tok/s plain, 35.0-43.6 with `--draft mtp`; 2,688-token prompt 177 tok/s;
 peak footprint 9.2-10.0 GiB. With a 6 GiB plan: 17.6 plain, 21.4 with the draft. Tables and method:
 `docs/design/mlx-mac-backend.md#qwen4`.
+
+### Qwen4-35B-A3B UD-IQ2_XXS on a MacBook Air M3, MLX backend (2026-12-25)
+
+Commit `0c8ac5ba`, MLX 0.32.5, 16 GiB, file 1 (11.06 GiB) on the internal SSD, n-gram table on a T7, context 2048, 3 held-out
+prompts of 100 greedy tokens, survey `bench/profiles/qwen4_35b_a3b.usage`. 10 GiB plan (experts paged): decode 22.2-22.3 tok/s
+plain, 22.0-27.4 with `--draft mtp`; without the survey 19.5-20.0 and 20.2. 11 GiB plan: 24.7 and 31.5 (one run each).
+Disturbed runs are listed in `docs/design/mlx-mac-backend.md#qwen4`. UD-IQ1_S on the T7, same commit and prompts: 43.3 with the draft.
