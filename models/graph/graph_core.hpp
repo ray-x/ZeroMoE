@@ -202,6 +202,9 @@ struct GraphCore {
                                   ggml_backend_buffer_usage usage) {
     if (!t || !ptr || bytes < ggml_nbytes(t))
       return nullptr;
+    // ggml aborts on an unaligned pointer, e.g. std::vector storage. Callers copy into an owned buffer instead.
+    if (reinterpret_cast<uintptr_t>(ptr) % ggml_backend_buft_get_alignment(ggml_backend_cpu_buffer_type()) != 0)
+      return nullptr;
     ggml_backend_buffer_t b = ggml_backend_cpu_buffer_from_ptr(ptr, bytes);
     if (!b)
       return nullptr;
