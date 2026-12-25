@@ -30,7 +30,7 @@ case "$MODE" in
     rc=0
     printf 'Tell a story.\n:q\n' | env CUDA_VISIBLE_DEVICES=0 \
       ZEROMOE_BENCH_SILENT=1 \
-      timeout 900 "$BIN" --ignore-eos --verbosity 5 --model "$ZEROMOE_MODEL_PATH" --config "$TMP/cfg.toml" > "$LOG.log" 2>&1 || rc=$?
+      timeout 900 "$BIN" --ignore-eos --verbosity 3 --model "$ZEROMOE_MODEL_PATH" --config "$TMP/cfg.toml" > "$LOG.log" 2>&1 || rc=$?
     grep -E "PREFILL-DONE\] 16|REQUEST-DECODE-WALL" "$LOG.engine.log" | cut -c1-170 || true
     # Emit teardown evidence so the gate can recognize a benign teardown crash (§3.7) rather
     # than treat any nonzero exit as benign.
@@ -48,13 +48,14 @@ case "$MODE" in
     nvidia-smi --id=0 --query-gpu=timestamp,memory.used,memory.total --format=csv,noheader,nounits -lms 250 > "$LOG.csv" &
     SP=$!
     echo "Explain briefly the key concepts of neural networks and gradient descent in plain English." | env CUDA_VISIBLE_DEVICES=0 \
-            "$BIN" --ignore-eos --verbosity 5 --model "$ZEROMOE_MODEL_PATH" --config "$TMP/cfg.toml" --predict "$NGEN" > "$LOG.log" 2>&1 || true
+            "$BIN" --ignore-eos --verbosity 3 --model "$ZEROMOE_MODEL_PATH" --config "$TMP/cfg.toml" --predict "$NGEN" > "$LOG.log" 2>&1 || true
     kill $SP 2>/dev/null || true
     python3 - "$LOG" <<'EOF'
-import re, statistics as st, sys
+import re, sys
 log = open(sys.argv[1] + ".engine.log", errors="replace").read()
-steps = [float(m.group(2)) for m in re.finditer(r"step=(\d+) iter_total=([\d.]+)ms", log) if int(m.group(1)) >= 3]
-print(f"decode: {1000/st.mean(steps):.2f} tok/s over {len(steps)} steps" if steps else "decode: NO STEPS")
+# DEBUG logging (--verbosity 5) attaches a per-node timer to the graph and cuts decode to a third: read the INFO summary.
+m = re.findall(r"graph_decode_runs=(\d+) graph_decode_run_ms=[\d.]+ steady_decode_tps=([\d.]+)", log)
+print(f"decode: {m[-1][1]} tok/s over {m[-1][0]} graph steps" if m and int(m[-1][0]) else "decode: NO STEPS")
 print("FELL BACK TO LAYERED DECODE:", "layered decode remains active" in log or "falling back to the legacy path" in log)
 EOF
     ;;
