@@ -132,10 +132,10 @@ graph_args=(
   --graph-offload-byte-cap true
   --graph-offload-pin-dma true
   --graph-offload-async true
-  --graph-dynamic-cache 0
+  --graph-dynamic-cache false
   --graph-gpu-assist-slots "${LING_GPU_ASSIST:-3}"
   --graph-gpu-assist2-slots "${LING_ASSIST2_SLOTS:-1}"
-  --graph-early-ready "${LING_EARLY_READY:-1}"
+  --graph-early-ready "$([[ "${LING_EARLY_READY:-1}" == 1 ]] && echo true || echo false)"
 )
 unset ZEROMOE_GLM5NEXT_GPU1_HOT_GIB ZEROMOE_FULL_GRAPH_RESIDENT_GB ZEROMOE_FULL_GRAPH_USE_RAM_CACHE
 prompt_sha256=$(sha256sum -- "$prompt_file" | awk '{print $1}')

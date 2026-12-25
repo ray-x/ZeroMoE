@@ -297,11 +297,9 @@ run_glm53flash() {
   echo "    metric: steady median from DEBUG token timing (steps >= 20); baseline 7.275, floor 6.98"
   echo "Explain the difference between CPU and GPU architecture in terms of parallelism, memory hierarchy and scheduling, in detail." \
     | env CUDA_VISIBLE_DEVICES=0 \
-        ZEROMOE_GLM5NEXT_ALLOC_FLOOR_MIB=512 \
-        \
         scripts/run_capped.sh -- "${CLEAN_EXIT[@]}" "$BIN" --verbosity 5 \
         --config configs/bench/glm53flash_AJ_IQ2XXS_wholelayer8_cpu.toml \
-        --log-file "$eng" \
+        --log-file "$eng" --graph-alloc-floor-mib 512 \
         --temp 0 --predict 150 --force-start > "$log" 2>&1 || rc=$?
   report glm53flash "$(grab_metric glm53flash "$eng")" "$rc" "$log" "$(grab_tokens "$eng")" 150
 }
