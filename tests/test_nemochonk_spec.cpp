@@ -77,6 +77,13 @@ int main() {
   CHECK(s.conv_channels() == int(704 * h) && s.moe_layers() == 2 && s.moe(3) && !s.moe(1) && !s.moe(4));
   CHECK(s.recurrent[0] && s.recurrent[1] && !s.recurrent[2] && s.recurrent[3]);
   CHECK(s.ffn[0] == NemoChonkFfn::Dense && s.ffn[1] == NemoChonkFfn::None);
+  {
+    GGUFFile padded = f;  // some quantized files store trailing dimensions of 1
+    for (auto &[name, t] : padded.tensors) t.shape.resize(4, 1);
+    ArchitectureConfig config = c;
+    NemoChonkSpec spec;
+    CHECK(configure_nemochonk(padded, config, spec, reason) && config.vocab == 12);
+  }
   auto rejects = [&](auto &&mutate) {
     GGUFFile bad = f;
     ArchitectureConfig config = c;

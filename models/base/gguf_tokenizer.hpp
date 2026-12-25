@@ -253,6 +253,9 @@ public:
       LOG_STREAM_INFO() << "[Tokenizer] Chat template detected: <|im_start|>="
                         << im_start_id << " <|im_end|>=" << im_end_id
                         << " -- will wrap prompts ChatML-style.\n";
+    } else if (has_nemochonk_template()) {
+      LOG_STREAM_INFO() << "[Tokenizer] Chat template detected: [INST]=" << token_to_id.at("[INST]")
+                        << " -- will wrap prompts NemoChonk-style.\n";
     } else {
       LOG_STREAM_WARN() << "[Tokenizer] No <|user|>/<|assistant|> or "
                            "<｜User｜>/<｜Assistant｜> chat tokens "

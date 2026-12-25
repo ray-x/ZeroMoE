@@ -93,9 +93,14 @@ inline bool configure_nemochonk(const GGUFFile &file, ArchitectureConfig &c, Nem
   if (kv_heads.size() != size_t(c.n_layers) || ff.size() != size_t(c.n_layers) || ff_exp.size() != size_t(c.n_layers))
     return fail("head_count_kv, feed_forward_length and expert_feed_forward_length must cover every layer");
 
+  // Quantized files may store trailing dimensions of 1; they do not count.
+  const auto dims = [](std::vector<uint64_t> shape) {
+    while (shape.size() > 1 && shape.back() == 1) shape.pop_back();
+    return shape;
+  };
   auto shape = [&](const std::string &name, const std::vector<uint64_t> &expected) {
     const auto it = file.tensors.find(name);
-    if (it == file.tensors.end() || it->second.shape != expected) {
+    if (it == file.tensors.end() || dims(it->second.shape) != dims(expected)) {
       reason = "missing or incorrectly shaped tensor: " + name;
       return false;
     }
@@ -116,7 +121,7 @@ inline bool configure_nemochonk(const GGUFFile &file, ArchitectureConfig &c, Nem
   };
 
   const auto embd = file.tensors.find("token_embd.weight");
-  if (embd == file.tensors.end() || embd->second.shape.size() != 2)
+  if (embd == file.tensors.end() || dims(embd->second.shape).size() != 2)
     return fail("missing or incorrectly shaped tensor: token_embd.weight");
   const uint64_t d = c.hidden, v = embd->second.shape[1], st = s.streams, h = s.groups, r = s.householder;
   const uint64_t qh = uint64_t(c.n_heads) * c.head_dim, hd = c.head_dim, e = c.n_experts, lat = s.latent;

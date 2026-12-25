@@ -8,7 +8,9 @@ Expert ids are compared exactly; for a mismatch the router margin between ranks 
 
 import argparse
 import math
+import os
 from array import array
+from multiprocessing import Pool
 from pathlib import Path
 
 STAGES = (
@@ -46,6 +48,49 @@ def metrics(a, b):
             ab / math.sqrt(max(aa * bb, 1e-30)))
 
 
+def compare_layer(job):
+    """All stages of one layer in one frame: ("text", line), ("ids", total, bad), ("picks", total, bad), ("values", ...)."""
+    args, frame, layer = job
+    out = []
+    position = 0 if frame == 0 else args.prompt_tokens + frame - 1
+    for ref_name, name in STAGES:
+        ref_base = args.reference / f"frame-{frame}-{ref_name}-{layer}-0"
+        got_base = args.graph / f"pos-{position}" / f"L{layer}.{name}"
+        if not Path(f"{ref_base}.meta").exists() and not Path(f"{got_base}.meta").exists():
+            continue  # a layer without this stage
+        if not Path(f"{ref_base}.meta").exists() and name in args.graph_only:
+            continue
+        kind, shape, a = load(ref_base, " ")
+        kind2, shape2, b = load(got_base, "=")
+        if (kind, [n for n in shape if n > 1]) != (kind2, [n for n in shape2 if n > 1]):
+            raise ValueError(f"frame {frame} layer {layer} {name}: {kind}{shape} vs {kind2}{shape2}")
+        if kind != "i32":
+            out.append(("values", name, a == b, *((0.0, 0.0, 1.0) if a == b else metrics(a, b))))
+            continue
+        k = shape[0]
+        rows = range(0, len(a), k)
+        if name != "router_ids":  # attention index picks: the same set per token and head
+            bad = sum(sorted(a[i:i + k]) != sorted(b[i:i + k]) for i in rows)
+            out.append(("picks", name, len(rows), bad))
+            if bad:
+                out.append(("text", f"INDEX frame={frame} layer={layer} rows_differ={bad}/{len(rows)}"))
+            continue
+        # The bias is added to the probabilities or, with router_bias_space = logit, to the logits.
+        biased = [args.reference / f"frame-{frame}-ffn_moe_{space}_biased-{layer}-0" for space in ("probs", "logits")]
+        bias = load(next(p for p in biased if Path(f"{p}.meta").exists()), " ")
+        experts, bad = bias[1][0], 0
+        for row, i in enumerate(rows):
+            x, y = a[i:i + k], b[i:i + k]
+            if sorted(x) == sorted(y):
+                continue
+            bad += 1
+            order = sorted(bias[2][row * experts:(row + 1) * experts], reverse=True)
+            out.append(("text", f"ROUTE frame={frame} layer={layer} row={row} only_ref={sorted(set(x) - set(y))} "
+                                f"only_graph={sorted(set(y) - set(x))} margin={order[k - 1] - order[k]:.3g}"))
+        out.append(("ids", name, len(rows), bad))
+    return frame, layer, out
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("reference", type=Path)
@@ -54,56 +99,39 @@ def main():
     parser.add_argument("--frames", type=int, required=True)
     parser.add_argument("--layers", type=int, default=28)
     parser.add_argument("--max-relative-rms", type=float, default=1e-3)
+    parser.add_argument("--graph-only", nargs="*", default=[], help="stages the reference does not name (skipped)")
+    parser.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) // 2))
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()
-    worst, first, ids_total, ids_bad, picks_total, picks_bad, exact, compared = {}, None, 0, 0, 0, 0, 0, 0
-    for frame in range(args.frames):
-        position = 0 if frame == 0 else args.prompt_tokens + frame - 1
-        for layer in range(args.layers):
-            for ref_name, name in STAGES:
-                ref_base = args.reference / f"frame-{frame}-{ref_name}-{layer}-0"
-                got_base = args.graph / f"pos-{position}" / f"L{layer}.{name}"
-                if not Path(f"{ref_base}.meta").exists() and not Path(f"{got_base}.meta").exists():
-                    continue  # the leading dense layer has no router
-                kind, shape, a = load(ref_base, " ")
-                kind2, shape2, b = load(got_base, "=")
-                if (kind, [n for n in shape if n > 1]) != (kind2, [n for n in shape2 if n > 1]):
-                    raise ValueError(f"frame {frame} layer {layer} {name}: {kind}{shape} vs {kind2}{shape2}")
-                if kind == "i32":
-                    k = shape[0]
-                    if name != "router_ids":  # attention index picks: the same set per token and head
-                        bad = sum(sorted(a[i:i + k]) != sorted(b[i:i + k]) for i in range(0, len(a), k))
-                        picks_total, picks_bad = picks_total + len(a) // k, picks_bad + bad
-                        if bad:
-                            print(f"INDEX frame={frame} layer={layer} rows_differ={bad}/{len(a) // k}")
-                            first = first or (frame, layer, name)
-                        continue
-                    # The bias is added to the probabilities or, with router_bias_space = logit, to the logits.
-                    biased = [args.reference / f"frame-{frame}-ffn_moe_{space}_biased-{layer}-0" for space in ("probs", "logits")]
-                    bias = load(next(p for p in biased if Path(f"{p}.meta").exists()), " ")
-                    experts = bias[1][0]
-                    for row in range(len(a) // k):
-                        ids_total += 1
-                        x, y = a[row * k:(row + 1) * k], b[row * k:(row + 1) * k]
-                        if sorted(x) == sorted(y):
-                            continue
-                        ids_bad += 1
-                        order = sorted(bias[2][row * experts:(row + 1) * experts], reverse=True)
-                        print(f"ROUTE frame={frame} layer={layer} row={row} only_ref={sorted(set(x) - set(y))} "
-                              f"only_graph={sorted(set(y) - set(x))} margin={order[k - 1] - order[k]:.3g}")
+    worst, first, exact, compared = {}, None, 0, 0
+    counts = {"ids": [0, 0], "picks": [0, 0]}
+    jobs = [(args, frame, layer) for frame in range(args.frames) for layer in range(args.layers)]
+    with Pool(args.jobs) as pool:
+        for frame, layer, results in pool.imap(compare_layer, jobs):
+            for kind, name, *rest in results:
+                if kind == "text":
+                    print(name)
+                elif kind in counts:
+                    counts[kind][0] += rest[0]
+                    counts[kind][1] += rest[1]
+                    if rest[1]:
                         first = first or (frame, layer, name)
-                    continue
-                compared += 1
-                exact += a == b
-                rel, peak, cosine = metrics(a, b)
-                if args.verbose:
-                    print(f"frame={frame} layer={layer} {name} rel_rms={rel:.3g} max_abs={peak:.3g} cos={cosine:.9f}")
-                if rel > worst.get(name, (-1,))[0]:
-                    worst[name] = (rel, peak, cosine, frame, layer)
-                if rel > args.max_relative_rms and first is None:
-                    first = (frame, layer, name)
+                else:
+                    same, rel, peak, cosine = rest
+                    compared += 1
+                    exact += same
+                    if args.verbose:
+                        print(f"frame={frame} layer={layer} {name} rel_rms={rel:.3g} max_abs={peak:.3g} cos={cosine:.9f}")
+                    if rel > worst.get(name, (-1,))[0]:
+                        worst[name] = (rel, peak, cosine, frame, layer)
+                    if rel > args.max_relative_rms and first is None:
+                        first = (frame, layer, name)
+    if compared == 0:
+        print("FAIL: nothing to compare")
+        return 1
     for name, (rel, peak, cosine, frame, layer) in worst.items():
         print(f"worst {name:14s} rel_rms={rel:.3g} max_abs={peak:.3g} cos={cosine:.9f} (frame {frame}, layer {layer})")
+    (ids_total, ids_bad), (picks_total, picks_bad) = counts["ids"], counts["picks"]
     print(f"tensors bitwise equal: {exact}/{compared}; route rows with a different expert set: {ids_bad}/{ids_total}"
           + (f"; index rows that differ: {picks_bad}/{picks_total}" if picks_total else ""))
     if first:
