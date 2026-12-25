@@ -19,6 +19,9 @@
 #include <tuple>
 #include <tuple>
 #include <unordered_map>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 
 // Reference for the operation order: mlx-vlm 0.8.6
 // mlx_vlm/models/minicpm5_moe/language.py. Reference for the rotated expert
@@ -35,6 +38,8 @@ constexpr int kSortRoutes = 64;
 // Concurrent expert reads; NVMe needs several outstanding requests to reach
 // its sequential rate with slices of about 0.4 MiB.
 constexpr int kReaders = 6;
+// Left to the system and other programs when the plan is sized automatically.
+constexpr size_t kSystemReserve = 1ull << 30;
 // Best of 0-1024 in a replay of 10 held-out prompts at 1.4-4.2 GiB of experts;
 // 64 reads up to twice as much per token (docs/design/mlx-mac-backend.md).
 constexpr uint64_t kFreqBonus = 4;
@@ -129,6 +134,20 @@ struct Rotation {
   }
 };
 
+// Memory programs can still get without swapping; 0 when unknown.
+size_t available_memory(size_t total) {
+#ifdef __APPLE__
+  int percent = 0;
+  size_t size = sizeof percent;
+  if (::sysctlbyname("kern.memorystatus_level", &percent, &size, nullptr, 0) ==
+          0 &&
+      percent > 0 && percent <= 100)
+    return total / 100 * size_t(percent);
+#endif
+  (void)total;
+  return 0;
+}
+
 // Routed experts: weight = rscale * (code - center) in the rotated basis.
 struct ExpertLinear {
   mx::array weight = empty_array(); // [experts or slots, outputs, words]
@@ -173,6 +192,7 @@ struct Pool {
 
 struct Layer {
   Pool *pool = nullptr;
+  mx::array slot_of = empty_array(); // [experts], written in place; see run_guessed
   mx::array attn_norm = empty_array(), ffn_norm = empty_array();
   MlxQuantizedWeight q, k, v, o;
   Mlp mlp; // dense FFN, or the shared expert of a MoE layer
@@ -210,6 +230,9 @@ struct MlxMiniCpm5::Impl {
   size_t expected_tensors = 0;
   std::map<std::vector<int>, Pool> pools; // by gate, up and down bits
   bool paged = false;
+  bool guessing = false;  // inside run_guessed()
+  bool can_guess = false; // every pool holds all experts one token can use
+  uint64_t repeats = 0;
   std::vector<std::vector<uint64_t>> usage; // [layer][expert] routed tokens
   double read_seconds = 0;
   int position = 0;
@@ -361,6 +384,13 @@ struct MlxMiniCpm5::Impl {
             ? options.memory_bytes
             : static_cast<size_t>(double(plan.recommended_working_set) *
                                   std::min(1.0, double(options.memory_fraction)));
+    // Weights that only fit by swapping other programs out run many times
+    // slower than reading a few experts per token.
+    const size_t available = available_memory(plan.device_total);
+    if (options.memory_bytes == 0 && available != 0)
+      plan.budget = std::min(
+          plan.budget, available > kSystemReserve ? available - kSystemReserve
+                                                  : size_t(1));
     for (const auto &kv : store.model().tensors)
       (kv.first.find(".switch_mlp.") != std::string::npos &&
                kv.second.dtype == "U32"
@@ -387,6 +417,14 @@ struct MlxMiniCpm5::Impl {
                    plan.expert_bytes_on_disk / gib,
                    paged ? "read on demand" : "all resident",
                    plan.budget / gib);
+    if (options.verbose && available != 0) {
+      const size_t use = std::min(plan.budget, need);
+      std::fprintf(stderr, "[MLX] memory: %.1f of %.1f GiB available%s\n",
+                   available / gib, plan.device_total / gib,
+                   use > available ? "; the plan needs more, so expect swapping "
+                                     "(lower --memory-gib)"
+                                   : "");
+    }
   }
 
   // Splits the expert budget over the pools in proportion to their data, but
@@ -430,6 +468,7 @@ struct MlxMiniCpm5::Impl {
     };
     std::sort(open.begin(), open.end(),
               [&](const Pool *a, const Pool *b) { return data(a) < data(b); });
+    can_guess = true;
     for (size_t k = 0; k < open.size(); ++k) {
       size_t rest = 0, reserved = 0;
       for (size_t m = k; m < open.size(); ++m) {
@@ -444,6 +483,7 @@ struct MlxMiniCpm5::Impl {
           std::min({std::max(fair / each, experts), (left - reserved) / each,
                     p.layers.size() * experts});
       p.slots = int(slots);
+      can_guess &= slots >= p.layers.size() * size_t(c.topk);
       left -= slots * each;
     }
     for (auto &[bits, p] : pools) {
@@ -463,6 +503,8 @@ struct MlxMiniCpm5::Impl {
       for (const int i : p.layers) {
         Layer &l = layers[size_t(i)];
         l.pool = &p;
+        l.slot_of = mx::zeros(shape_of({c.experts}), mx::uint32);
+        l.slot_of.eval();
         ExpertLinear *own[3] = {&l.gate, &l.up, &l.down};
         for (int k = 0; k < 3; ++k) {
           own[k]->weight = p.weight[k];
@@ -551,8 +593,7 @@ struct MlxMiniCpm5::Impl {
     read_seconds = 0;
   }
 
-  // Makes one batch's experts resident and returns the slot of each route.
-  mx::array page_in(int layer, const Layer &l, const mx::array &ids) {
+  std::vector<SlotCache::Use> uses_of(const mx::array &ids) const {
     const uint32_t *id = ids.data<uint32_t>();
     std::vector<int> counts(size_t(c.experts), 0);
     for (size_t i = 0; i < ids.size(); ++i)
@@ -561,10 +602,16 @@ struct MlxMiniCpm5::Impl {
     for (int e = 0; e < c.experts; ++e)
       if (counts[size_t(e)] != 0)
         uses.push_back({e, counts[size_t(e)]});
+    return uses;
+  }
+
+  // Makes one batch's experts resident and returns the slot of each route.
+  mx::array page_in(int layer, const Layer &l, const mx::array &ids) {
     std::vector<Read> reads;
-    for (const auto &[expert, slot] : l.pool->cache->acquire(layer, uses))
+    for (const auto &[expert, slot] : l.pool->cache->acquire(layer, uses_of(ids)))
       reads.push_back({layer, expert, slot});
     read_experts(reads);
+    const uint32_t *id = ids.data<uint32_t>();
     std::vector<uint32_t> rows(ids.size());
     for (size_t i = 0; i < rows.size(); ++i)
       rows[i] = uint32_t(l.pool->cache->find(layer, int(id[i])));
@@ -683,15 +730,17 @@ struct MlxMiniCpm5::Impl {
         selected, mx::add(mx::sum(selected, -1, true),
                           mx::array(1e-20f, mx::float32)));
     if (trace) {
-      trace->emplace(tag + "routes", ids);
-      trace->emplace(tag + "weights", weights);
+      trace->insert_or_assign(tag + "routes", ids);
+      trace->insert_or_assign(tag + "weights", weights);
     }
 
     // One row per token, or one row per (token, route) pair sorted by expert.
     const bool sorted = n * c.topk > kSortRoutes;
     mx::array experts = ids;
     mx::array rows = ids;
-    if (paged) {
+    if (guessing) {
+      rows = mx::take(l.slot_of, ids, 0);
+    } else if (paged) {
       // Also completes every earlier layer, so no pending graph reads a slot
       // that is about to be overwritten.
       mx::eval(ids);
@@ -736,6 +785,7 @@ struct MlxMiniCpm5::Impl {
     int position = 0, count = 0;
     mx::array h = empty_array();
     std::vector<mx::array> routes; // expert ids, one array per MoE layer
+    std::vector<mx::array> before_ffn; // each layer's state after attention
     Trace trace;
   };
 
@@ -750,20 +800,25 @@ struct MlxMiniCpm5::Impl {
     return k;
   }
 
-  void layer_step(int i, Chunk &k) {
+  // resume: attention of this layer is done, its FFN has to run again.
+  void layer_step(int i, Chunk &k, bool resume = false) {
     Layer &l = layers[size_t(i)];
     Trace *t = options.trace_dir.empty() ? nullptr : &k.trace;
     const std::string tag = "layer." + std::to_string(i) + ".";
-    k.h = mx::add(k.h, self_attention(l, rms_norm(k.h, l.attn_norm, c.eps),
-                                      k.position));
+    k.h = resume ? k.before_ffn[size_t(i)]
+                 : mx::add(k.h, self_attention(l, rms_norm(k.h, l.attn_norm,
+                                                           c.eps),
+                                               k.position));
+    k.before_ffn.resize(size_t(i), empty_array());
+    k.before_ffn.push_back(k.h);
     const mx::array f = rms_norm(k.h, l.ffn_norm, c.eps);
     if (t) {
-      t->emplace(tag + "ffn_in", k.h);
-      t->emplace(tag + "ffn_norm", f);
+      t->insert_or_assign(tag + "ffn_in", k.h);
+      t->insert_or_assign(tag + "ffn_norm", f);
     }
     k.h = mx::add(k.h, l.moe ? moe(i, l, f, k.routes, t, tag) : l.mlp.apply(f));
     if (t)
-      t->emplace(tag + "out", k.h);
+      t->insert_or_assign(tag + "out", k.h);
   }
 
   // Logits of the chunk's last token.
@@ -790,6 +845,58 @@ struct MlxMiniCpm5::Impl {
       out.push_back(kv.second);
     }
     return out;
+  }
+
+  // An absent expert maps to slot 0: a wrong result that is found and redone.
+  void refresh_slots() {
+    for (int i = c.first_dense; i < c.layers; ++i) {
+      Layer &l = layers[size_t(i)];
+      uint32_t *slot = l.slot_of.data<uint32_t>();
+      for (int e = 0; e < c.experts; ++e)
+        slot[e] = uint32_t(std::max(0, l.pool->cache->find(i, e)));
+    }
+  }
+
+  // One token on the paged path. Waiting for each layer's routes costs more
+  // than the layer itself, so all layers run as if every expert were resident.
+  // If some are not, the routes seen still predict nearly all experts of the
+  // later layers: read those in one go and repeat from the first layer that
+  // missed. Everything before it is exact, so the result is too.
+  mx::array run_guessed(Chunk &k) {
+    guessing = true;
+    struct Reset {
+      bool &flag;
+      ~Reset() { flag = false; }
+    } reset{guessing};
+    refresh_slots();
+    for (int from = 0;;) {
+      const bool first = from == 0;
+      for (int i = from; i < c.layers; ++i)
+        layer_step(i, k, !first && i == from);
+      mx::array result = output(k);
+      if (!options.trace_dir.empty())
+        k.trace.insert_or_assign("logits", result);
+      std::vector<mx::array> work = results(k);
+      work.push_back(result);
+      work.insert(work.end(), k.before_ffn.begin(), k.before_ffn.end());
+      mx::eval(work);
+
+      const int start = std::max(from, c.first_dense);
+      for (auto &kv : pools)
+        kv.second.cache->begin_batch(first);
+      std::vector<Read> reads;
+      for (int i = start; i < c.layers; ++i)
+        for (const auto &[expert, slot] : layers[size_t(i)].pool->cache->add(
+                 i, uses_of(k.routes[size_t(i - c.first_dense)])))
+          reads.push_back({i, expert, slot});
+      if (reads.empty())
+        return result;
+      read_experts(reads);
+      refresh_slots();
+      from = reads.front().layer;
+      k.routes.erase(k.routes.begin() + (from - c.first_dense), k.routes.end());
+      ++repeats;
+    }
   }
 
   // Bookkeeping for an evaluated chunk whose tokens are final.
@@ -839,6 +946,15 @@ struct MlxMiniCpm5::Impl {
 
     std::vector<Chunk> chunks;
     mx::array result = empty_array();
+    if (paged && can_guess && n == 1) {
+      chunks.push_back(embed_tokens(
+          mx::array(tokens.begin(), shape_of({1, 1}), mx::int32), position));
+      result = run_guessed(chunks.back());
+      position += 1;
+      finish(chunks.back());
+      logits.assign(result.data<float>(), result.data<float>() + c.vocab);
+      return;
+    }
     if (pending && n == 1 && pending->token.item<uint32_t>() == uint32_t(tokens[0])) {
       chunks.push_back(std::move(pending->chunk));
       result = pending->logits;
@@ -866,7 +982,7 @@ struct MlxMiniCpm5::Impl {
       }
       result = output(chunks.back());
       if (!options.trace_dir.empty())
-        chunks.back().trace.emplace("logits", result);
+        chunks.back().trace.insert_or_assign("logits", result);
     }
     position += n;
     if (n > 1 || !options.lookahead || paged) {

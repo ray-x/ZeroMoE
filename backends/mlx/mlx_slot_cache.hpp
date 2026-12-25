@@ -40,9 +40,20 @@ public:
   // never evict each other. `uses` must hold distinct experts.
   std::vector<std::pair<int, int>> acquire(int layer,
                                            const std::vector<Use> &uses) {
-    if (uses.size() > size_t(slots_))
-      throw std::runtime_error("expert batch exceeds the cache");
+    begin_batch(true);
+    return add(layer, uses);
+  }
+
+  // A batch may span several layers: begin_batch(), then add() per layer. A
+  // step that is evaluated again passes new_step = false for the repeats, so
+  // that each expert is counted as used once.
+  void begin_batch(bool new_step) {
     ++clock_;
+    if (new_step)
+      step_ = clock_;
+  }
+  std::vector<std::pair<int, int>> add(int layer,
+                                       const std::vector<Use> &uses) {
     std::vector<std::pair<int, int>> load;
     std::vector<Use> missing;
     for (const Use &u : uses) {
@@ -51,8 +62,11 @@ public:
         missing.push_back(u);
         continue;
       }
-      ++hits;
+      const bool counted = it->second.batch >= step_;
       it->second.batch = clock_;
+      if (counted)
+        continue;
+      ++hits;
       it->second.score =
           std::max(it->second.score, clock_) + bonus_ * uint64_t(u.count);
     }
@@ -96,6 +110,8 @@ private:
     for (const auto &[k, e] : entries_)
       if (e.batch != clock_)
         order.emplace_back(e.score, k);
+    if (order.size() < n)
+      throw std::runtime_error("expert batch exceeds the cache");
     std::nth_element(order.begin(), order.begin() + std::ptrdiff_t(n - 1),
                      order.end());
     for (size_t i = 0; i < n; ++i) {
@@ -106,7 +122,7 @@ private:
     evictions += n;
   }
 
-  uint64_t bonus_ = 0, clock_ = 0;
+  uint64_t bonus_ = 0, clock_ = 0, step_ = 1;
   int slots_ = 0;
   std::vector<int> free_;
   std::unordered_map<uint64_t, Entry> entries_;
