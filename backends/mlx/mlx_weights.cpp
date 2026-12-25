@@ -41,8 +41,6 @@ mx::Dtype dtype_of(const std::string &name) {
   throw std::runtime_error("unsupported safetensors dtype: " + name);
 }
 
-void no_delete(void *) {}
-
 } // namespace
 
 RawTensor::RawTensor(RawTensor &&o) noexcept

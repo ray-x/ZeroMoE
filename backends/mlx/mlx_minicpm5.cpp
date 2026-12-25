@@ -17,8 +17,8 @@
 #include <future>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <stdexcept>
-#include <tuple>
 #include <tuple>
 #include <unordered_map>
 #ifdef __APPLE__
@@ -233,6 +233,8 @@ struct MlxMiniCpm5::Impl {
   std::map<std::vector<int>, Pool> pools; // by gate, up and down bits
   bool paged = false;
   bool guessing = false;  // inside run_guessed()
+  // Paged prompt: what the last layer_step() produced, for any chunk.
+  std::optional<mx::array> previous_step;
   bool can_guess = false; // every pool holds all experts one token can use
   uint64_t repeats = 0;
   std::unique_ptr<MlxDSpark> draft;
@@ -756,9 +758,13 @@ struct MlxMiniCpm5::Impl {
     if (guessing) {
       rows = mx::take(l.slot_of, ids, 0);
     } else if (paged) {
-      // Also completes every earlier layer, so no pending graph reads a slot
+      // Completes this chunk's earlier layers and the step before this one,
+      // which may belong to another chunk, so no pending graph reads a slot
       // that is about to be overwritten.
-      mx::eval(ids);
+      if (previous_step)
+        mx::eval(ids, *previous_step);
+      else
+        mx::eval(ids);
       rows = page_in(layer, l, ids);
     }
     routes.push_back(ids);
@@ -1171,8 +1177,11 @@ struct MlxMiniCpm5::Impl {
         // Whole prompt through one layer at a time, so each layer's experts
         // are read once however long the prompt is.
         for (int i = 0; i < c.layers; ++i)
-          for (Chunk &k : chunks)
+          for (Chunk &k : chunks) {
             layer_step(i, k);
+            previous_step = k.h;
+          }
+        previous_step.reset();
       } else {
         for (Chunk &k : chunks) {
           for (int i = 0; i < c.layers; ++i)
