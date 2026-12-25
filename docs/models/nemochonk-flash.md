@@ -1,6 +1,16 @@
 # NemoChonk-Flash-422B-A24B (Mistral 5 Flash Preview)
 
-**Status: in progress** (branch `feat/nemochonk`). Missing gates are listed under "Open gates". Do not call it supported yet.
+**Status: supported** for the scope below (accepted by the owner on 2026-12-26).
+
+**Supported scope:** the GSQ-RCO IQ2_XXS file below; RTX 3090 + RTX 2080 Ti, or the RTX 3090 alone; every expert in RAM or VRAM (125 GiB
+host); context size 8192 with prompts up to 2,663 tokens; text through the CLI with `configs/nemochonk-flash.toml`.
+
+**Not tested or not supported:** other quantizations, longer contexts or prompts, hosts where experts must be read from disk, the API server, tool
+calls, vision, MTP (see "MTP").
+
+**Accuracy rule** (the same as for Ling 3.1 Flash): with all experts on the CPU the logits are bitwise equal to llama.cpp; the kernel check
+`scripts/check_kernel_numerics.sh` passes; a repeated launch of the shipped setup is bitwise identical. Logits in the shipped setup are
+**not** equal to llama.cpp, because CPU and CUDA round activations differently (see "Validation").
 
 GGUF architecture `nemochonk`, family `NemoChonk`. File under test:
 `NemoChonk-Flash-422B-A24B-Preview-GSQ-RCO-IQ2_XXS-0000{1,2,3}-of-00003.gguf`, 124,707,234,752 bytes (116.1 GiB), 1,348
@@ -73,7 +83,7 @@ layers with this model, so only runtime mechanisms transfer.
 | Usage survey | MiMo prompts | own survey required | Model-specific |
 | KV window | 128-token sliding window | full, rebuilt every 256 cells | Model-specific |
 
-## Validation so far (2026-12-25, RTX 3090, all experts on the CPU, lane off, op-offload off)
+## Validation (2026-12-25, RTX 3090, all experts on the CPU, lane off, op-offload off)
 
 | Check | Result |
 |---|---|
@@ -135,9 +145,11 @@ RTX 3090 + RTX 2080 Ti, 9 threads, 263-token prompt, 118 forced tokens:
 |---|---|---|
 | Fastest decode: no prefill op-offload, no phase cache | 35 | 17.28 |
 | Shipped config (`configs/nemochonk-flash.toml`), context 8192, 2 launches | 43.1, 44.0 | 16.40, 16.39 |
+| Shipped config, RTX 3090 alone | 43.3 | 16.30 |
+| Shipped config, both GPUs, 2,663-token prompt + 64 free-running tokens | 145.5 | 18.62 |
 
 Prefill of 2,663 tokens with op-offload: 72 / 111 / 145 tok/s with chunks of 512 / 1024 / 2048 tokens. The phase cache puts
-1,368 more experts (7.85 GiB) on the 3090 after prefill, which takes 0.72 s.
+1,368 more experts (7.85 GiB) on the 3090 after prefill, which takes 0.72 s. With it, the RTX 2080 Ti adds less than 1% to decode on this host.
 
 Decode steps measured with the same prompt: usage ranking from a 10-prompt survey 11.5 -> 12.8; assist 2 + 1 slots 15.8
 (2+0: 15.45, 3+1: 14.45, 4+2: 12.45, 6+3: 11.4); fixed cost split 16.1; threaded expert activation in the CPU lane 17.28.
@@ -174,8 +186,3 @@ part doubles even in a tuned graph. A rejected draft (19%) also has to restore t
 `/llm` is a mergerfs (FUSE) mount. Mapping the model through it caches every page twice, which does not fit in RAM and causes
 constant disk reads during decode, for llama.cpp as well. Use the real paths (`getfattr -n user.mergerfs.fullpath <file>`),
 for example through a directory of symlinks.
-
-## Open gates
-
-- Owner decision: accept the GPU indexer and early lane although they are not bitwise equal to llama.cpp.
-- MTP.

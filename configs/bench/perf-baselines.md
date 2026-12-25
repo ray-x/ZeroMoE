@@ -51,7 +51,8 @@ IQ2_XXS (104.9 GiB); shard hashes in `docs/models/nemochonk-flash.md`. **Host:**
 | 3090 only, 1 + 255 tokens, context 256, 10 threads | `ea737389` | - | **15.60** (llama.cpp `-ncmoe 46`: 9.87) |
 | Both GPUs, `configs/nemochonk-flash.toml`, 263 + 118 forced tokens, context 8192, 9 threads, 2 launches | `99cca131` | 43.1, 44.0 | **16.40, 16.39** |
 | Same without prefill op-offload and phase cache | `ea737389` | 35 | 17.28 |
-| Both GPUs, 2,663-token prompt, 2048-token chunks | - | 145 | - |
+| Same config, 3090 alone | `c22866e0` | 43.3 | **16.30** |
+| Same config, both GPUs, 2,663-token prompt + 64 free-running tokens | `c22866e0` | **145.5** | 18.62 |
 
 ## Shared-code regression check for the NemoChonk branch (2026-12-25/26)
 
