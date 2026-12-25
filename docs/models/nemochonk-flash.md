@@ -6,7 +6,7 @@
 host); context size 8192 with prompts up to 2,663 tokens; text through the CLI with `configs/nemochonk-flash.toml`.
 
 **Not tested or not supported:** other quantizations, longer contexts or prompts, hosts where experts must be read from disk, the API server, tool
-calls, vision, MTP (see "MTP").
+calls, vision. MTP is optional (see "MTP").
 
 **Accuracy rule** (the same as for Ling 3.1 Flash): with all experts on the CPU the logits are bitwise equal to llama.cpp; the kernel check
 `scripts/check_kernel_numerics.sh` passes; a repeated launch of the shipped setup is bitwise identical. Logits in the shipped setup are
@@ -156,9 +156,36 @@ Decode steps measured with the same prompt: usage ranking from a 10-prompt surve
 
 ## MTP
 
-This export has no MTP weights (block count 52, no `nextn` tensors), although the original checkpoint has one MTP layer.
-Published separately: `mtp-NemoChonk-Flash-422B-A24B-Preview-MXFP4.gguf` (9.44 GB, ggml-org, SHA-256 `93dcf84e...3e4ebf02`; experts in
-4-bit MXFP4, own embedding and output matrix). The adapter does not support it yet.
+This export has no MTP weights (block count 52, no `nextn` tensors); they are published separately:
+`mtp-NemoChonk-Flash-422B-A24B-Preview-MXFP4.gguf` (9.44 GB, ggml-org, SHA-256 `93dcf84e...3e4ebf02`; experts in 4-bit MXFP4). MTP works but
+is **off by default, because the gain is small**: about 4-5% on host B, within the variation between launches, and a loss of 2-12% on host A. To enable it, add before `[[gpus]]`:
+
+```toml
+spec_type = "draft-mtp"
+spec_draft_model = "/path/to/mtp-NemoChonk-Flash-422B-A24B-Preview-MXFP4.gguf"
+spec_draft_n_max = 1
+# graph_mtp_cpu_experts = true   # draft experts in DDR: 1.2 GiB instead of 6.8 GiB of VRAM, 7 ms instead of 3.5 ms per draft pass
+# mtp_draft_device = 1           # default: the second GPU
+```
+
+**Decode speed**, six prompts of `bench/prompts/mtp_suite` x 200 free-running tokens, context 2048, one value per launch (harmonic mean of the
+prompts; the time the draft needs to read the prompt is included). The texts differ between MTP and plain decoding, and launches of the same setup
+differ by up to 7%:
+
+| Host | Plain | Draft on the second GPU | Draft experts on the CPU |
+|---|---|---|---|
+| B (3090 + 2080 Ti, 9 threads) | 16.31, 16.11, 16.68 | **17.68, 16.52** | 17.17 |
+| A (3090 + 5060 Ti, 10 threads, model over NFS) | 15.54, 16.01 | 15.51 | 13.92 |
+
+**Why the gain is small.** A 2-token step costs 97-104 ms against about 60 ms for one token (1.6 times), because the second token brings its own cold
+experts from DDR. With 77-79% of the drafts accepted that leaves at most about 10% before the cost of the draft. The draft also takes VRAM that
+otherwise holds hot experts (host B, second GPU: 167 instead of 1,369). `WindowPolicy` therefore verifies a draft only when its confidence makes that
+pay and runs a one-token step otherwise. Re-quantizing the draft to 2 bits was rejected: it lowers acceptance and saves little.
+
+**Accuracy.** 2-token steps do not reproduce one-token steps exactly, and the text can differ. The deviation is as large as the one caused by
+processing the prompt in batches of 160 + 103 instead of 263 tokens (all experts on the CPU, forced tokens, 5 positions x 36 MoE layers): the final
+hidden state differs by 2-35% against 2-25%, and the same ten experts are chosen in 150 against 163 of 180 cases. This falls under the accuracy rule
+above. MTP applies to fresh prompts only, not to prompts that reuse a cached prefix.
 
 Draft acceptance with this IQ2_XXS target, measured in llama.cpp (`llama-server`, 3090, `-ncmoe 47`, 9 threads, draft on the 2080 Ti with
 its experts on the CPU, `bench/prompts/mtp_suite`, 6 prompts x 96 greedy tokens):
@@ -180,8 +207,7 @@ over consecutive parts of one 520-token prompt, so the text differs between the 
 | 2 | 172 ms | **125.9 ms** | 1.6 |
 | 3 | 237 ms | 170.5 ms | 2.1 |
 
-The assist was off for steps of several tokens because `layer_experts_take_mmq` required a gate matrix, which these experts do not have. With it,
-one draft token should gain about 10% (estimate; the draft and the rollback of the recurrent state are not built yet).
+The assist was off for steps of several tokens because `layer_experts_take_mmq` required a gate matrix, which these experts do not have.
 
 ## Expert ranking
 

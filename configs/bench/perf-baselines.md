@@ -54,6 +54,20 @@ IQ2_XXS (104.9 GiB); shard hashes in `docs/models/nemochonk-flash.md`. **Host:**
 | Same config, 3090 alone | `c22866e0` | 43.3 | **16.30** |
 | Same config, both GPUs, 2,663-token prompt + 64 free-running tokens | `c22866e0` | **145.5** | 18.62 |
 
+**36-prompt expert ranking (2026-12-26):** six held-out prompts x 300 tokens, both GPUs: 15.29, 15.32 with the 10-prompt ranking, **16.49, 15.96**
+with the 36-prompt ranking (about +6%).
+
+**MTP (2026-12-26, `59e46c49`, off by default):** draft `mtp-NemoChonk-Flash-422B-A24B-Preview-MXFP4.gguf` (9.44 GB), one draft token, six
+prompts of `bench/prompts/mtp_suite` x 200 tokens, context 2048, one value per launch:
+
+| Host | Plain | Draft on the second GPU | Draft experts on the CPU |
+|---|---|---|---|
+| B (3090 + 2080 Ti) | 16.31, 16.11, 16.68 | 17.68, 16.52 | 17.17 |
+| A (3090 + 5060 Ti, model over NFS) | 15.54, 16.01 | 15.51 | 13.92 |
+
+Plain decoding is unchanged by the MTP code: logits bitwise identical, 16.20 and 16.46 tok/s against 15.41 and 16.53 before it (alternating launches,
+263 + 118 forced tokens, 10-prompt ranking).
+
 ## Shared-code regression check for the NemoChonk branch (2026-12-25/26)
 
 Clean master `8e7d15e2` against `feat/nemochonk`, same ggml, one run per build, `--verbosity 3`, `[REQUEST-DECODE-WALL]` unless noted.
