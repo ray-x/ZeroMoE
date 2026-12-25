@@ -337,6 +337,7 @@ class WindowPolicy {
   double switch_ms_;
   int probe_max_;
   bool patient_;
+  int measure_rounds_;
   std::vector<int> sizes_;
   std::vector<double> cost_;  // ms per verify-and-update round by rows, -1 until measured
   std::vector<int> seen_;     // rounds observed per row count, capped at 2
