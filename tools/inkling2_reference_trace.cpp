@@ -86,7 +86,8 @@ bool trace_callback(ggml_tensor *tensor, bool ask, void *data) {
       (!conv && !only_match(name))) return false;
   if (ask) return true;
   const std::string dump_name = conv ? "conv-write-" + std::to_string(trace.conv_writes++) : name;
-  if (conv || !state.empty()) tensor = tensor->src[0];
+  // The delta state is read from the cache it was written to: the source view need not hold it after the copy.
+  if (conv || state.starts_with("conv_state")) tensor = tensor->src[0];
   if (tensor->type != GGML_TYPE_F32 && tensor->type != GGML_TYPE_F16 &&
       tensor->type != GGML_TYPE_I32 && tensor->type != GGML_TYPE_I64) {
     trace.error = "unsupported trace tensor type for " + name;
