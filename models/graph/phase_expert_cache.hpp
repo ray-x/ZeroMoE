@@ -161,6 +161,7 @@ class PhaseExpertCache {
       offset += p.hot.slots * p.hot.stride;
     }
     epoch_.publish();
+    publish_experts(true);
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-start).count();
     LOG_INFO("[PHASE-CACHE] decode generation=%llu device=%d experts=%zu bytes=%zu refill_ms=%.3f SSD_loads=0\n",
              (unsigned long long)generation(), device, count, bytes_, ms);
@@ -181,6 +182,7 @@ class PhaseExpertCache {
     if (cudaDeviceSynchronize() != cudaSuccess || cudaFree(pool_) != cudaSuccess) return false;
     const size_t released = bytes_;
     pool_ = nullptr; bytes_ = 0;
+    publish_experts(false);
     for (auto &l : layers_) {
       if (l.ids_buffer) ggml_backend_buffer_free(l.ids_buffer);
       if (l.mask_buffer) ggml_backend_buffer_free(l.mask_buffer);
@@ -217,6 +219,11 @@ class PhaseExpertCache {
   }
 
  private:
+  void publish_experts(bool held) const {
+    if (auto *live = zeromoe::live::channel())
+      for (size_t l = 0; l < layers_.size(); ++l)
+        for (int expert : layers_[l].hot.experts) live->fixed_expert(device_, int(l), expert, held);
+  }
   struct DeviceGuard {
     int previous = -1;
     explicit DeviceGuard(int device) { cudaGetDevice(&previous); cudaSetDevice(device); }

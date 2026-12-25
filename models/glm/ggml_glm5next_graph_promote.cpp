@@ -334,6 +334,7 @@ void promote_step(FullGraph &g) {
   uint64_t live_hits = 0, live_misses = 0;
   if (live && !live->direct_routes()) {
     live->use_direct_routes();
+    live->graph_clear();  // the cells name topology slots from here on
     live->add_flag(zeromoe::live::kGraphOverlay);
   }
 

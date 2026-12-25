@@ -54,6 +54,14 @@ int main() {
         (graph[2 * 5] >> 32 & 15) == 3 && (graph[2 * 5] >> 36 & 0xff) == kPromoted);
   c.graph_clear();
   CHECK(graph[2 * 5] == 0 && h->graph_count == 0);
+  c.fixed_expert(1, 2, 3, true); c.fixed_expert(1, 2, 5, true);  // the second is out of range
+  CHECK(graph[2 * 5 + 3] == pack_slot(1, 2, 3, SlotState::Ready, kPinned) && h->graph_count == 15);
+  c.fixed_expert(1, 2, 3, false); c.fixed_expert(1, 9, 3, false);
+  CHECK(graph[2 * 5 + 3] == 0);
+  c.ram_expert(1, 2, true); c.ram_expert(1, 5, true);
+  CHECK(c.direct_ram() && reinterpret_cast<const uint8_t *>(base + h->off_ram)[1 * 5 + 2] == 1);
+  c.ram_expert(1, 2, false);
+  CHECK(reinterpret_cast<const uint8_t *>(base + h->off_ram)[1 * 5 + 2] == 0);
   CHECK(pack_slot(-1, -1, -1, SlotState::Free, 0, 5'000'000) ==
         (0xfffull | 0xffffull << 12 | 15ull << 28 | 1ull << 32 | 0xfffffull << 44));
 

@@ -236,6 +236,15 @@ class Channel {
     h_->graph_count.store(h_->graph_cap, std::memory_order_relaxed);
   }
 
+  // An expert held in a separate VRAM copy with a fixed set of experts, such as the phase cache. The cell is chosen by the
+  // expert's own id. Not shown together with kGraphOverlay, where cells name the topology's slots.
+  void fixed_expert(int gpu, int layer, int expert, bool held) {
+    if (h_->flags.load(std::memory_order_relaxed) & kGraphOverlay) return;
+    if (held) graph_slot(gpu, layer, expert, expert, SlotState::Ready, kPinned);
+    else if (layer >= 0 && layer < layers() && expert >= 0 && expert < experts())
+      words(h_->off_graph)[size_t(layer) * size_t(experts()) + size_t(expert)].store(0, std::memory_order_relaxed);
+  }
+
   // ---- VRAM regions: a buffer (or scheduler) is known by its address until it is released ----
   void claim(const void *key, int gpu, Region region, size_t bytes) {
     if (!key || gpu < 0 || gpu >= kGpuSlots) return;
