@@ -127,10 +127,16 @@ class Sampler {
     if (!lock.owns_lock()) return;
     const size_t E = size_t(channel_.experts());
     std::vector<uint8_t> held(size_t(channel_.layers()) * E, 0);
-    for (size_t l = 0; l < engine_->layers_experts.size() && l < size_t(channel_.layers()); ++l)
-      for (const auto &b : engine_->layers_experts[l])
-        if (b.slab_buffer && b.expert_id >= 0 && size_t(b.expert_id) < E)
-          held[l * E + size_t(b.expert_id)] = b.slab_pinned ? 2 : 1;
+    for (size_t l = 0; l < engine_->layers_experts.size() && l < size_t(channel_.layers()); ++l) {
+      const auto *arena = engine_->graph_ram_arena(int(l));
+      const bool arena_pinned = arena && arena->pinned;
+      for (const auto &b : engine_->layers_experts[l]) {
+        // Compact graph arenas hold the bytes without a slab of the block's own.
+        const bool shared = b.slab_from_shared_arena && b.gate_proj.host_ptr && !b.ram_loading;
+        if ((b.slab_buffer || shared) && b.expert_id >= 0 && size_t(b.expert_id) < E)
+          held[l * E + size_t(b.expert_id)] = b.slab_pinned || (shared && arena_pinned) ? 2 : 1;
+      }
+    }
     lock.unlock();
     for (size_t i = 0; i < held.size(); ++i) channel_.ram()[i].store(held[i], std::memory_order_relaxed);
     channel_.add_flag(kRamMap);
