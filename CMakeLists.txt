@@ -684,6 +684,14 @@ else()
     set(GGML_BUILD_COMMIT "${_zeromoe_ggml_build_commit}")
     message(STATUS "ZeroMoE: GGML source revision=${GGML_BUILD_COMMIT}")
     add_subdirectory("${ZEROMOE_GGML_ROOT}" ggml-build)
+    if(APPLE)
+        # The patched scheduler references these optional engine hooks weakly and checks them for null. ELF linkers
+        # accept that; Apple's needs to be told that they may stay undefined. PUBLIC: with a static ggml it is the
+        # final executable that is linked against them.
+        target_link_options(ggml-base PUBLIC
+            "LINKER:-U,_zeromoe_ggml_sched_early_cpu"
+            "LINKER:-U,_zeromoe_ggml_sched_early_cpu_pregate")
+    endif()
 endif()
 message(STATUS "ZeroMoE: using ggml at ${ZEROMOE_GGML_ROOT}")
 
@@ -1490,8 +1498,7 @@ else()
     # kernels_cpu) failed to link with undefined SafetensorsAdapter symbols
     # regardless of platform, unrelated to Apple Silicon vs x86 below.
     list(APPEND ZEROMOE_CPU_KERNEL_SRCS
-        models/base/safetensors_adapter.cpp
-        models/qwen/sched_early_cpu_unavailable.cpp)
+        models/base/safetensors_adapter.cpp)
     if(ZEROMOE_APPLE_SILICON)
         list(APPEND ZEROMOE_CPU_KERNEL_SRCS backends/cpu/kernels_cpu_neon.cpp)
         message(STATUS "ZeroMoE: using ARM NEON CPU kernel backend")
