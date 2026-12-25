@@ -667,20 +667,22 @@ struct Builder {
     };
     // The shared expert does not depend on the routed result: run it while the CPU lane computes.
     hooks.before_marker = [&](EarlyReadyLane &) { expand(shared); };
-    if (MoEBranch second = hot_branch(model->hot[1], l, "hot1"); second.present) {
-      hooks.extra_branches = [&, second](ggml_tensor *sum) -> ggml_tensor * {
-        const auto in = moe_partial::make_branch_inputs(ctx, second.route_map, second.route_mask, ids, weights, c.topk, int(S));
-        ggml_tensor *src = ggml_reshape_3d(ctx, plan.adopted ? plan.adopted->gpu_input : latent, s.latent, 1, S);
-        ggml_tensor *b = build_routed_branch(plan.spec, bg, bl, src, second.weights, in.ids, in.weights, model->gpu1);
-        if (!b) return nullptr;
-        return sum ? ggml_add(ctx, sum, b) : b;
-      };
-    }
-    const MoEBlockResult r = build_moe_ingraph(plan);
-    if (!r.out) throw std::runtime_error("MoE block construction failed at layer " + std::to_string(l));
+    const MoEBranch second = hot_branch(model->hot[1], l, "hot1");
+    const auto second_gpu = [&](ggml_tensor *sum) -> ggml_tensor * {
+      const auto in = moe_partial::make_branch_inputs(ctx, second.route_map, second.route_mask, ids, weights, c.topk, int(S));
+      ggml_tensor *src = ggml_reshape_3d(ctx, plan.adopted ? plan.adopted->gpu_input : latent, s.latent, 1, S);
+      ggml_tensor *b = build_routed_branch(plan.spec, bg, bl, src, second.weights, in.ids, in.weights, model->gpu1);
+      if (!b) return nullptr;
+      return sum ? ggml_add(ctx, sum, b) : b;
+    };
+    if (second.present) hooks.extra_branches = second_gpu;
+    // The shared block needs a branch on the core GPU or the CPU; a layer may live entirely on the second GPU.
+    ggml_tensor *routed_sum = plan.hot.present || plan.cold.present ? build_moe_ingraph(plan).out
+                              : second.present                       ? second_gpu(nullptr) : nullptr;
+    if (!routed_sum) throw std::runtime_error("MoE block construction failed at layer " + std::to_string(l));
     skip_new();
-    tap(l, "moe_out", r.out);
-    ggml_tensor *out = rms_norm(r.out, p + "ffn_routed_norm.weight");
+    tap(l, "moe_out", routed_sum);
+    ggml_tensor *out = rms_norm(routed_sum, p + "ffn_routed_norm.weight");
     return ggml_add(ctx, shared, ggml_mul_mat(ctx, weight(p + "ffn_latent_up.weight"), out));
   }
 
