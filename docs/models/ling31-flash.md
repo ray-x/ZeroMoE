@@ -36,9 +36,9 @@ Metric: `[REQUEST-DECODE-OUTPUT]` (first output to last output), *not* the shutd
   tokens. Smaller batches keep valid dummy ids, avoiding the measured two-token prefill regression.
   The threshold also avoids the expert-0 row-compaction overrun on large batches.
 
-- **Long prompts:** set `prefill_batch_tokens = 2048` and `--graph-prefill-op-offload true` to copy cold experts to the GPUs
-  in prefill: 74 tok/s on 2,048 tokens against 25 on the CPU path (2026-12-25, `configs/bench/perf-baselines.md`). Off by
-  default; tested on one prompt with a 64 GiB pool.
+- **Long prompts:** `graph_prefill_op_offload` is enabled by default for Ling, copying cold experts to the GPUs in
+  batched prefill: 74 tok/s on 2,048 tokens with `prefill_batch_tokens = 2048` against 25 on the CPU path (2026-12-25,
+  `configs/bench/perf-baselines.md`). Pass `--graph-prefill-op-offload false` to use the CPU path.
 
 ## Gotchas
 

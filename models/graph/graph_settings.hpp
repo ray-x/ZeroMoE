@@ -922,6 +922,8 @@ inline const std::vector<Override> &family_overrides() {
        "GPU assist of 3 slots is the measured setting for the GLM graph (docs/GLM5.3-Flash-baseline.md)"},
       {Family::Ling, "prefill_min_batch", 2,
        "value used by Ling31FlashGraphModel before the resolver existed"},
+      {Family::Ling, "prefill_op_offload", 1,
+       "copy cold experts to the GPUs in batched prefill (74 vs 25 tok/s at 2K; use graph_prefill_op_offload=false to disable)"},
       {Family::Glm, "mtp_cpu_experts", 1,
        "the NextN layer's routed experts are 96% of the draft and cost ~2 ms per draft step on the CPU; in VRAM they displace ~650 hot experts (docs/models/glm53-flash.md)"},
       {Family::NemoChonk, "mtp_prompt_window", 256,
