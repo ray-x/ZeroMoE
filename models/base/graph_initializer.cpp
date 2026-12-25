@@ -7,6 +7,7 @@
 #include "logger.hpp"
 #include "inkling2_spec.hpp"
 #include "minicpm5_spec.hpp"
+#include "nemochonk_mtp_graph.hpp"
 #include "nemochonk_spec.hpp"
 #include "mimo2_spec.hpp"
 #include <algorithm>
@@ -1835,7 +1836,16 @@ if (fam == ModelFamily::Qwen4Exp) {
                             fam == ModelFamily::GLM_DSA;
     const bool qwen4exp_shared_mtp_family =
         fam == ModelFamily::Qwen4Exp && engine.has_mtp_model;
-    if (!glm_family && !qwen4exp_shared_mtp_family) {
+    if (fam == ModelFamily::NemoChonk) {
+#if defined(ZEROMOE_USE_GGML_CUDA)
+      std::string reason;
+      if (!nemochonk_mtp::validate(engine, reason)) {
+        LOG_ERROR("[NEMOCHONK] %s\n", reason.c_str());
+        return false;
+      }
+      mtp_active = true;  // the full graph loads the draft layer itself
+#endif
+    } else if (!glm_family && !qwen4exp_shared_mtp_family) {
       LOG_STREAM_WARN() << "[MTP] requested but this model family is not yet "
                            "supported (Qwen4Exp requires mtp_model_path to be "
                            "configured); using ordinary generation\n";

@@ -23,6 +23,7 @@
 #include "dflash2_draft.hpp"
 #include "qwen/ggml_qwen4exp_graph.hpp"
 #include "glm_graph_mtp.hpp"
+#include "nemochonk_graph_mtp.hpp"
 #include "glm_graph_dflash2.hpp"
 #include "shutdown.hpp"
 #include <unordered_map>
@@ -1650,6 +1651,10 @@ const bool token_loop_diag_enabled =
                     engine, ram_mgr, prefetcher, prompt_ids, hidden_states, logits, max_new_tokens,
                     mtp_eos_id, mtp_distribution, sequence, sampler.rng, emit_mtp,
                     mtp_error, mtp_greedy, mtp_support);
+            } else if (engine.family_ops.family == ModelFamily::NemoChonk) {
+                mtp_started = nemochonk_graph_mtp_run(
+                    engine, prompt_ids, hidden_states, logits, max_new_tokens, mtp_eos_id, mtp_distribution, sequence,
+                    sampler.rng, emit_mtp, mtp_error, mtp_greedy, mtp_support);
             } else {
                 mtp_started = engine.dflash2_enabled
                     ? qwen4exp_graph_dflash2_run(

@@ -1069,6 +1069,7 @@ if(GGML_CUDA)
         core/spec_tokens.cpp
         core/qwen4exp_graph_mtp.cpp
         core/glm_graph_mtp.cpp
+        core/nemochonk_graph_mtp.cpp
         core/glm_graph_dflash2.cpp
         backends/cpu/kernels_cpu.cpp
         models/qwen/qwen_moe.cpp
@@ -1078,6 +1079,7 @@ if(GGML_CUDA)
         models/base/inkling2_graph.cpp
         models/base/minicpm5_graph.cpp
         models/base/nemochonk_graph.cpp
+        models/base/nemochonk_mtp_graph.cpp
         models/base/inkling2_dspark.cpp
         models/graph/full_graph_models.cpp
         ${ZEROMOE_CUDA_SRCS}
@@ -1217,6 +1219,7 @@ if(GGML_CUDA)
         core/qwen4exp_graph_mtp.cpp
         models/qwen/dflash2_draft.cpp
         core/glm_graph_mtp.cpp
+        core/nemochonk_graph_mtp.cpp
         core/glm_graph_dflash2.cpp
         backends/cpu/kernels_cpu.cpp
         models/qwen/qwen_moe.cpp
@@ -1226,6 +1229,7 @@ if(GGML_CUDA)
         models/base/inkling2_graph.cpp
         models/base/minicpm5_graph.cpp
         models/base/nemochonk_graph.cpp
+        models/base/nemochonk_mtp_graph.cpp
         models/base/inkling2_dspark.cpp
         models/base/safetensors_adapter.cpp
         models/graph/full_graph_models.cpp
