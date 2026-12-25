@@ -251,6 +251,25 @@ layers` log line (48 vs 36). The MTP draft head itself stays on GPU 0 in both
 arms (own 2.1 GB graph, ~267 ms build); only the target verify graph
 (6126 nodes, 1374 CUDA1) gets the block on GPU 1.
 
+## Qwen 3.8 Flash Next, Q2_0-expert artefact, host B (RTX 3090 alone), replies past 1,024 tokens, MTP (2026-12-25)
+
+Model: the Q2_0-expert artefact below (62.56 GiB, 3 shards) with the Q4_K_M MTP draft, n = 2, expert promotion on, context 16,384.
+2,084-token prompt, 1,500 generated tokens, the same forced tokens in every run, one request per process, `--telemetry` on.
+
+| Reserved decode KV | Commit | tok/s, tokens 5-1,500 | cycle median, tokens 0-400 | cycle median, 1,260-1,500 | longest cycle |
+|---|---|---|---|---|---|
+| 3,328, rebuilt at 4,608 in mid-reply (old rule) | `e6607ec6` | 85.6, 85.6, 85.3 | 25.2 ms | 29.3 ms | 2,131-2,151 ms |
+| 4,608 (`graph_decode_kv_capacity`) | `e6607ec6` | 96.0, 100.0 | 25.6 ms | 25.2 ms | 55-90 ms |
+| 8,192 | `e6607ec6` | 94.4 | 26.4 ms | 25.1 ms | 61 ms |
+| 16,384 | `e6607ec6` | 88.8 | 27.9 ms | 26.3 ms | 63 ms |
+| **3,840, the request's own end (new rule)** | `8bdc39ee` | **96.9, 99.6** | 25.5 ms | 24.6 ms | 55-60 ms |
+
+The old rule reserved 1,024 tokens past the prompt. A longer reply rebuilt the decode graph: 2.1 s, promotions lost (misses 7% ->
+30%), and 10,255 instead of 11,851 hot experts from then on. The new rule reserves prompt + `max_new_tokens`, at most 4,096 tokens
+ahead of the current position, because attention reads every reserved cell. Replies within 1,024 tokens of the prompt that ask for
+a much larger limit pay up to about 3% per cycle; the 64- and 400-token baselines are not affected. Plain decode, new rule: 64.9
+tok/s, no rebuild (no old-rule run of that case).
+
 ## Qwen 3.8 Flash Next, Q2_0-expert artefact, single RTX 3090, 16K prompt, plain and MTP (2026-11-26) -- CURRENT BASELINE (pre-gpu_unlock; gpu_unlock version: section above, within noise)
 Same model, draft, prompt, configs and command as the 2026-11-14 section below; re-baselined after the OS update of
 2026-11-15 and the decode CPU-headroom fix (`c588186`, `d121d66`). Investigation: `docs/experiments/qwen38-perf-drift-2026-11-26.md`.
