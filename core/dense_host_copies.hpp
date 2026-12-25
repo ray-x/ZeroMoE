@@ -64,11 +64,12 @@ size_t release_dense_host_copies(StreamingEngine &engine, OnDevice &&on_device, 
 }
 
 // Families whose full graph owns its dense arena and releases the host copies once the arena holds them
-// (glm5next_full_graph_bootstrap): GLM-5.3 Flash and Ling 3.1 Flash. GLM-5.3 (GLM_DSA) also runs this graph code but
-// has host DSA and layer-by-layer paths that read dense weights; it is not released until that is audited.
+// (glm5next_full_graph_bootstrap; create_model in minicpm5_graph.cpp): GLM-5.3 Flash, Ling 3.1 Flash and MiniCPM5.
+// GLM-5.3 (GLM_DSA) also runs the GLM graph code but has host DSA and layer-by-layer paths that read dense weights; it is
+// not released until that is audited.
 inline bool graph_family_releases(const StreamingEngine &engine) {
   const ModelFamily f = engine.family_ops.family;
-  return f == ModelFamily::GLM5NEXT || f == ModelFamily::BailingMoE3;
+  return f == ModelFamily::GLM5NEXT || f == ModelFamily::BailingMoE3 || f == ModelFamily::MiniCPM5;
 }
 
 // Logs how much dense data stays in host memory and why.

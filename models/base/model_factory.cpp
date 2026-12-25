@@ -15,6 +15,9 @@ std::unique_ptr<ModelBackend> ModelBackend::create(const GGUFFile &model_file) {
   case ModelFamily::Inkling2Loop:
     std::cerr << "[MODEL] Detected: Inkling-2 -- use the registered full-graph engine path.\n";
     return nullptr;
+  case ModelFamily::MiniCPM5:
+    std::cerr << "[MODEL] Detected: MiniCPM5 MoE -- use the registered full-graph engine path.\n";
+    return nullptr;
   case ModelFamily::GLM_DSA:
   case ModelFamily::DeepSeek_V3: // DeepSeek-V3 shares MLA architecture
     std::cerr << "[MODEL] Detected: GLM-DSA / DeepSeek-V3 (MLA attention)\n";

@@ -6,6 +6,7 @@
 #include "full_graph_model.hpp"
 #include "logger.hpp"
 #include "inkling2_spec.hpp"
+#include "minicpm5_spec.hpp"
 #include "mimo2_spec.hpp"
 #include <algorithm>
 #include <cstring>
@@ -612,6 +613,14 @@ bool GGUFGraphInitializer::build_model_graph(StreamingEngine &engine,
       return false;
     }
     first_dense = c.first_dense;
+  }
+
+  if (fam == ModelFamily::MiniCPM5) {
+    std::string reason;
+    if (!configure_minicpm5(file, c, reason)) {
+      LOG_ERROR("[MINICPM5] invalid model: %s\n", reason.c_str());
+      return false;
+    }
   }
 
   if (fam == ModelFamily::Inkling2Loop) {
@@ -2262,9 +2271,12 @@ if (fam == ModelFamily::Qwen4Exp) {
       dense_preload_manifest.push_back(p + "attn_q.weight");
       dense_preload_manifest.push_back(p + "attn_k.weight");
       dense_preload_manifest.push_back(p + "attn_v.weight");
-      dense_preload_manifest.push_back(p +
-                                       "attn_q_norm.weight"); // HY-V3 QK-norm
-      dense_preload_manifest.push_back(p + "attn_k_norm.weight");
+      if (fam == ModelFamily::MiniCPM5) {
+        dense_preload_manifest.push_back(p + "attn_gate.weight");
+      } else {
+        dense_preload_manifest.push_back(p + "attn_q_norm.weight"); // HY-V3 QK-norm
+        dense_preload_manifest.push_back(p + "attn_k_norm.weight");
+      }
       dense_preload_manifest.push_back(p + "attn_output.weight");
     }
 

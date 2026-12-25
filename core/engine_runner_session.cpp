@@ -236,6 +236,8 @@ std::expected<void, std::string> EngineRunner::run_repl() {
   if (!config.raw_prompt && tokenizer.has_inkling_template()) {
     prompt_tokens = tokenizer.inkling_chat_prompt(config.system_prompt, user_input, config.enable_thinking,
                                                   config.reasoning_effort);
+  } else if (!config.raw_prompt && tokenizer.has_minicpm5_template()) {
+    prompt_tokens = tokenizer.minicpm5_chat_prompt(config.system_prompt, user_input, config.enable_thinking);
   } else if (!config.raw_prompt &&
       engine.family_ops.family == ModelFamily::BailingMoE3 &&
       tokenizer.has_bailing_template()) {
