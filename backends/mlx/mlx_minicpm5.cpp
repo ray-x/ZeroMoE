@@ -34,9 +34,11 @@ namespace {
 
 constexpr int kBos = 0;
 constexpr size_t kWorkspaceBytes = 512ull << 20;
+constexpr size_t kDraftWorkspaceBytes = 224ull << 20; // context and buffers
 // Route sets larger than this are sorted by expert before the gathered
 // products, as mlx-vlm's SwitchGLU does.
 constexpr int kSortRoutes = 64;
+constexpr size_t kRowsPerExpert = 4; // MLX GatherQMM: B / E >= 4
 // Concurrent expert reads; NVMe needs several outstanding requests to reach
 // its sequential rate with slices of about 0.4 MiB.
 constexpr int kReaders = 6;
@@ -160,13 +162,20 @@ struct ExpertLinear {
   Rotation rotation;
   int bits = 0, group = 0;
 
-  // x: rotated [..., 1, 1 or k, inputs]. rows index `weight`, ids are expert
-  // numbers; both [..., k] or [pairs], and equal when all experts are resident.
+  // x: rotated [..., 1, 1 or k, inputs]. rows index `weight`, or its slots
+  // named by `used` if given; ids are expert numbers. Both are [..., k] or
+  // [pairs], and equal when all experts are resident.
   mx::array apply(const mx::array &x, const mx::array &rows,
-                  const mx::array &ids, bool sorted) const {
-    const mx::array y =
-        mx::gather_qmm(x, weight, ones, center, std::nullopt, rows, true, group,
-                       bits, "affine", std::nullopt, sorted);
+                  const mx::array &ids, bool sorted,
+                  const std::optional<mx::array> &used) const {
+    auto pick = [&](const mx::array &a) {
+      return used ? mx::slice(a, shape_of({0, 0, 0}),
+                              shape_of({used->shape(0), a.shape(1), a.shape(2)}))
+                  : a;
+    };
+    const mx::array y = mx::gather_qmm(
+        x, used ? mx::take(weight, *used, 0) : weight, pick(ones), pick(center),
+        std::nullopt, rows, true, group, bits, "affine", std::nullopt, sorted);
     return mx::multiply(y, mx::expand_dims(mx::take(rscale, ids, 0), -2));
   }
 };
@@ -411,8 +420,10 @@ struct MlxMiniCpm5::Impl {
     plan.state_bytes = 2ull * size_t(c.layers) * size_t(c.kv_heads) *
                        size_t(c.head_dim) * size_t(options.context_size) * 2ull;
     plan.workspace_bytes = kWorkspaceBytes;
-    if (!options.draft_path.empty())
+    if (!options.draft_path.empty()) {
       plan.dense_bytes += MlxDSpark::planned_bytes(options.draft_path);
+      plan.workspace_bytes += kDraftWorkspaceBytes;
+    }
     const size_t need = plan.dense_bytes + plan.expert_bytes_on_disk +
                         plan.state_bytes + plan.workspace_bytes;
     // MLX's CPU build reports no budget (0).
@@ -619,14 +630,29 @@ struct MlxMiniCpm5::Impl {
     return uses;
   }
 
-  // Makes one batch's experts resident and returns the slot of each route.
-  mx::array page_in(int layer, const Layer &l, const mx::array &ids) {
+  // Makes one batch's experts resident and returns the slot of each route. For
+  // large batches `used` receives the slots in expert order, and the result
+  // indexes that list instead: MLX runs its much faster sorted kernel only from
+  // four rows per matrix of the weight array, which a whole pool never reaches.
+  mx::array page_in(int layer, const Layer &l, const mx::array &ids,
+                    std::optional<mx::array> &used) {
     std::vector<Read> reads;
     for (const auto &[expert, slot] : l.pool->cache->acquire(layer, uses_of(ids)))
       reads.push_back({layer, expert, slot});
     read_experts(reads);
     const uint32_t *id = ids.data<uint32_t>();
     std::vector<uint32_t> rows(ids.size());
+    if (ids.size() / size_t(c.experts) >= kRowsPerExpert) {
+      std::vector<uint32_t> slots, rank(size_t(c.experts), 0);
+      for (const SlotCache::Use &u : uses_of(ids)) {
+        rank[size_t(u.expert)] = uint32_t(slots.size());
+        slots.push_back(uint32_t(l.pool->cache->find(layer, u.expert)));
+      }
+      used = mx::array(slots.begin(), shape_of({int(slots.size())}), mx::uint32);
+      for (size_t i = 0; i < rows.size(); ++i)
+        rows[i] = rank[id[i]];
+      return mx::array(rows.begin(), ids.shape(), mx::uint32);
+    }
     for (size_t i = 0; i < rows.size(); ++i)
       rows[i] = uint32_t(l.pool->cache->find(layer, int(id[i])));
     return mx::array(rows.begin(), ids.shape(), mx::uint32);
@@ -755,6 +781,7 @@ struct MlxMiniCpm5::Impl {
     const bool sorted = n * c.topk > kSortRoutes;
     mx::array experts = ids;
     mx::array rows = ids;
+    std::optional<mx::array> used;
     if (guessing) {
       rows = mx::take(l.slot_of, ids, 0);
     } else if (paged) {
@@ -765,7 +792,7 @@ struct MlxMiniCpm5::Impl {
         mx::eval(ids, *previous_step);
       else
         mx::eval(ids);
-      rows = page_in(layer, l, ids);
+      rows = page_in(layer, l, ids, used);
     }
     routes.push_back(ids);
     mx::array inverse = empty_array();
@@ -789,9 +816,10 @@ struct MlxMiniCpm5::Impl {
     const mx::array gate_in = input(l.gate.rotation);
     const mx::array up_in = l.shared_rotation ? gate_in : input(l.up.rotation);
     const mx::array act =
-        mx::multiply(Mlp::silu(l.gate.apply(gate_in, rows, experts, sorted)),
-                     l.up.apply(up_in, rows, experts, sorted));
-    mx::array out = l.down.apply(l.down.rotation.apply(act), rows, experts, sorted);
+        mx::multiply(Mlp::silu(l.gate.apply(gate_in, rows, experts, sorted, used)),
+                     l.up.apply(up_in, rows, experts, sorted, used));
+    mx::array out = l.down.apply(l.down.rotation.apply(act), rows, experts,
+                                 sorted, used);
     if (sorted)
       out = mx::take(out, inverse, 0);
     out = mx::reshape(out, shape_of({1, n, c.topk, c.hidden}));
@@ -806,7 +834,7 @@ struct MlxMiniCpm5::Impl {
     int position = 0, count = 0;
     mx::array h = empty_array();
     std::vector<mx::array> routes; // expert ids, one array per MoE layer
-    std::vector<mx::array> before_ffn; // each layer's state after attention
+    std::vector<mx::array> before_ffn; // state after attention, if guessing
     std::vector<mx::array> taps;       // layer outputs the draft reads
     Trace trace;
   };
@@ -831,8 +859,10 @@ struct MlxMiniCpm5::Impl {
                  : mx::add(k.h, self_attention(l, rms_norm(k.h, l.attn_norm,
                                                            c.eps),
                                                k.position));
-    k.before_ffn.resize(size_t(i), empty_array());
-    k.before_ffn.push_back(k.h);
+    if (guessing) {
+      k.before_ffn.resize(size_t(i), empty_array());
+      k.before_ffn.push_back(k.h);
+    }
     const mx::array f = rms_norm(k.h, l.ffn_norm, c.eps);
     if (t) {
       t->insert_or_assign(tag + "ffn_in", k.h);
@@ -1235,7 +1265,7 @@ bool MlxMiniCpm5::load(const std::string &model_dir,
     impl_->build_plan();
     if (!options.trace_dir.empty())
       std::filesystem::create_directories(options.trace_dir);
-    mx::set_cache_limit(256ull << 20);
+    mx::set_cache_limit(64ull << 20);
     // Keep the resident weights from being compressed or swapped.
     if (impl_->plan.budget != 0 && mx::metal::is_available())
       mx::set_wired_limit(impl_->plan.budget);
