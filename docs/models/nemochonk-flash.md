@@ -45,6 +45,9 @@ Adapter: `models/base/nemochonk_graph.cpp`; validation: `models/base/nemochonk_s
    the GPU. llama.cpp's CUDA backend does both in one fused multiply-add kernel. That is one extra rounding per addition
    (5e-8 relative, measured at the first MoE layer on the same input). With `graph_early_ready = false` the result is bitwise
    equal to llama.cpp.
+2. **Indexer on the GPU.** The CUDA kernel exists for 4, 16, 32 and 64 heads; this model has 8, so llama.cpp runs the operation
+   on the CPU. A score is a sum over heads, so ZeroMoE runs two CUDA passes of 4 heads and adds them. On the same random input
+   (2,560 keys, 64 queries) the relative error against float64 is 2.1e-7 (CPU: 8.5e-8), and neither changes a top-2048 pick.
 
 ## Reference profile
 
@@ -77,6 +80,17 @@ The logits are sensitive to where experts run. Moving the experts of layers 3-5 
 changes its logits by up to 0.14 relative RMS (cosine 0.990) on these 11 frames; the top token never changed. ZeroMoE with the
 early lane on differs from llama.cpp by at most 0.098 on the same frames.
 
+Long prompt (2,663 tokens + 10 forced, indexer active), same placement:
+
+| Run | Logits against llama.cpp | Indexer picks that differ |
+|---|---|---|
+| ZeroMoE, indexer on the CPU like llama.cpp (temporary build) | 11 / 11 frames bitwise equal | not traced |
+| ZeroMoE, indexer on the GPU in two passes (shipped) | relative RMS 0.018-0.151; top token differs in frame 1 | prefill 9,387 of 15.1 M |
+| llama.cpp with the experts of layers 7-49 on the GPU | relative RMS 0.022-0.172; top token never differs | prefill 84,128 of 15.1 M |
+
+In frame 1 the two leading tokens are 0.43 logits apart in the reference. The first difference is one pick in layer 7; it grows
+through the later layers. The CPU-indexer run shows that the rest of the graph is exact on this path.
+
 Reproduce: `tools/inkling2_reference_trace.cpp` (llama.cpp side), `ZEROMOE_FULL_GRAPH_PROBE_DIR` (ZeroMoE side),
 `tools/compare_minicpm5_trace.py --layers 52 --graph-only attn_out ffn_out pre_moe`.
 
@@ -88,7 +102,7 @@ for example through a directory of symlinks.
 
 ## Open gates
 
-- Prompts longer than 2048 tokens (the indexer path).
+- Owner decision: accept the GPU indexer and early lane although they are not bitwise equal to llama.cpp.
 - Direct comparison of the recurrent state.
 - Parity in the shipping placement (hot experts in VRAM, early lane on).
 - Matched performance against llama.cpp (at least 90%).
