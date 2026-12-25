@@ -43,6 +43,7 @@
 #include <limits>
 #include <ranges>
 #include <span>
+#include "live_telemetry.hpp"
 #include "request_stats.hpp"
 #include "logger.hpp"
 #include "generation_control.hpp"
@@ -625,6 +626,7 @@ struct RequestStatsScope {
         s.family = family;
     }
     ~RequestStatsScope() {
+        if (auto *live = zeromoe::live::channel()) live->set_phase(zeromoe::live::Phase::Idle);
         auto &sink = zeromoe::stats::Sink::instance();
         if (s.total_ms < 0)
             s.total_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - start).count();
@@ -663,6 +665,7 @@ inline void generate_text(StreamingEngine& engine, RAMSafetyManager& ram_mgr, GG
     }
     engine.qwen4exp_full_graph_failure.clear();
     int max_ctx = prompt_ids.size() + max_new_tokens;
+    engine.request_end = max_ctx;
     ram_mgr.calculate_safe_cache_capacity(engine, max_ctx);
 
     // Benchmark-only mode: max_new_tokens is normally an upper bound because
@@ -724,6 +727,8 @@ const bool token_loop_diag_enabled =
     auto request_snap_start = perf().snapshot();
     auto request_wall_start = std::chrono::high_resolution_clock::now();
     RequestStatsScope stats_scope(engine.family_ops.graph_model ? engine.family_ops.graph_model->name() : "");
+    zeromoe::live::Channel *const live = zeromoe::live::channel();
+    if (live) live->begin_request(stats_scope.s.seq, (int)prompt_ids.size());
 
     // ---- Prompt (prefix) state cache -------------------------------------
     // Restricted to the two families whose carried state is fully enumerated
@@ -1132,6 +1137,8 @@ const bool token_loop_diag_enabled =
             engine.glm5next_full_graph_output_ready = false;
             engine.deepseek_v4_full_graph_output_ready = false;
 
+            if (live) live->prompt_progress(pc_reuse + (int)pc_n_batched, pc_reuse);
+
             // Tokens beyond the bounded graph batch: the same S=1 steps the unbatched parity mode
             // uses (the decode graph reads the KV/recurrent state the batched part just wrote).
             // Further chunks through the graph while the family can continue from the state the previous chunk left;
@@ -1191,6 +1198,7 @@ const bool token_loop_diag_enabled =
                     engine.glm5next_full_graph_output_ready = false;
                     engine.deepseek_v4_full_graph_output_ready = false;
                     pc_n_batched += (size_t)n; // the chunk is done either way (layered path advances state too)
+                    if (live) live->prompt_progress(pc_reuse + (int)pc_n_batched, pc_reuse);
                     if (!graph_ran)
                         break;
                 }
@@ -1425,6 +1433,7 @@ const bool token_loop_diag_enabled =
     stats_scope.s.prompt_cached_tokens = pc_reuse;
     stats_scope.s.prefill_ms = prefill_wall_s * 1000.0;
     stats_scope.s.decode_start_unix_ms = zeromoe::stats::unix_ms_now();
+    if (live) live->begin_decode(stats_scope.s.prefill_ms);
     LOG_STREAM_INFO() << "[PREFILL-DONE] " << prompt_ids.size() << " tokens in " << prefill_wall_s
                        << "s (" << ((prefill_wall_s > 0.0) ? (prompt_ids.size() / prefill_wall_s) : 0.0)
                        << " tok/s) -- this request's own prefill pass only, matches the 'prefill=' figure "
@@ -1524,6 +1533,7 @@ const bool token_loop_diag_enabled =
                 stats_scope.s.step_ms.push_back(static_cast<float>(
                     std::chrono::duration<double, std::milli>(now - mtp_prev_emit).count()));
                 mtp_prev_emit = now;
+                if (live) live->step(stats_scope.s.step_ms.back());
                 if (mtp_emitted++ == 0)
                     stats_scope.s.ttft_ms = std::chrono::duration<double, std::milli>(
                         std::chrono::high_resolution_clock::now() - request_wall_start).count();
@@ -2107,6 +2117,7 @@ const bool token_loop_diag_enabled =
         double diag_loop_iter_ms = std::chrono::duration<double, std::milli>(
             std::chrono::high_resolution_clock::now() - diag_loop_iter_start).count();
         stats_scope.s.step_ms.push_back(static_cast<float>(diag_loop_iter_ms));
+        if (live) live->step(diag_loop_iter_ms);
         double diag_vramlog_delta_ms = diag_vramlog_ms - diag_vramlog_ms_prev;
         diag_vramlog_ms_prev = diag_vramlog_ms;
         if (token_loop_diag_enabled && !bench_silent) {

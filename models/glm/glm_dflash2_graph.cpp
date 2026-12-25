@@ -206,6 +206,7 @@ struct Runtime::Impl : GraphCore {
     for (Pass *p : {&inject1, &inject_chunk, &block}) {
       if (p->sched) {
         ggml_backend_sched_synchronize(p->sched);
+        zeromoe::live::release(p->sched);
         ggml_backend_sched_free(p->sched);
       }
     }
@@ -280,6 +281,7 @@ struct Runtime::Impl : GraphCore {
       error = std::string("cannot allocate the DFlash2 ") + what + " graph";
       return false;
     }
+    zeromoe::live::claim(p.sched, device, zeromoe::live::Region::Draft, ggml_backend_sched_get_buffer_size(p.sched, cuda));
     return true;
   }
 
@@ -503,6 +505,8 @@ std::unique_ptr<Runtime> Runtime::create(std::shared_ptr<StreamingEngine> owner,
   g.state.buffer = ggml_backend_alloc_ctx_tensors(g.state_ctx, g.cuda);
   if (!g.dense.buffer || !g.state.buffer) { error = "DFlash2 weight/K/V allocation failed"; return nullptr; }
   ggml_backend_buffer_set_usage(g.dense.buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+  zeromoe::live::claim(g.dense.buffer, g.device, zeromoe::live::Region::Draft, ggml_backend_buffer_get_size(g.dense.buffer));
+  zeromoe::live::claim(g.state.buffer, g.device, zeromoe::live::Region::Draft, ggml_backend_buffer_get_size(g.state.buffer));
   if (!g.upload_all(fd, model, uploads, error)) return nullptr;
   ggml_backend_tensor_set(g.head, g.head_ptr, 0, ggml_nbytes(g.head));
   ggml_backend_buffer_clear(g.state.buffer, 0);

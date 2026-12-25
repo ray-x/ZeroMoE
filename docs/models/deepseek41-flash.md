@@ -125,6 +125,7 @@ prompts (867-1,060 tokens) with 128 forced tokens each, identical in every run:
 The 32.05 tok/s below is in-sample: the pin file was surveyed from that same 959-token request (reproduced on 2026-12-13
 at 32.5). Defaults changed in `a73d9a03`: `deepseek_v41_decode_moe_strategy = "auto"` (split when
 `graph_cache_moe_cpu_cold_decode` is on), `deepseek_prefill_expert_rounds = 7`, `deepseek_prefill_helper_slots = 18`.
+With few free cache slots a layer can need more rounds than that; the engine then uses them, up to 32, and logs a warning.
 Pin count and survey pins have no effect under full residency; the dynamic slot count does. Steps and per-token numbers:
 `configs/bench/perf-baselines.md`, "GSQ-RCO single host".
 

@@ -417,6 +417,13 @@ DSparkDraft::DSparkDraft(GGUFFile &file, ggml_backend_t backend, ggml_tensor *he
 
 DSparkDraft::~DSparkDraft() = default;
 
+size_t DSparkDraft::allocated_bytes() const {
+  size_t n = 0;
+  for (auto *b : {impl_->weight_buffer, impl_->cache_buffer, impl_->subset_buffer})
+    if (b) n += ggml_backend_buffer_get_size(b);
+  return n;
+}
+
 int DSparkDraft::block_size() const { return impl_->block; }
 const std::vector<int> &DSparkDraft::tap_layers() const { return impl_->taps; }
 

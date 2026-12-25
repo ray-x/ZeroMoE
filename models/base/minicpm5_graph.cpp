@@ -11,6 +11,7 @@
 #include "dense_host_copies.hpp"
 #include "full_graph_boundary_probe.hpp"
 #include "ggml_moe_backend.hpp"
+#include "live_telemetry.hpp"
 #include "moe_routed_config.hpp"
 
 #include "ggml-cuda.h"
@@ -46,6 +47,8 @@ struct ModelState {
   size_t host_reserved = 0;
   ~ModelState() {
     if (cuda) ggml_backend_synchronize(cuda);
+    zeromoe::live::release(kv_buffer);
+    zeromoe::live::release(weights_buffer);
     if (kv_buffer) ggml_backend_buffer_free(kv_buffer);
     if (weights_buffer) ggml_backend_buffer_free(weights_buffer);
     if (kv_ctx) ggml_free(kv_ctx);
@@ -62,6 +65,7 @@ struct MiniCpmGraph : GraphCore {
   ~MiniCpmGraph() {
     if (sched) {
       ggml_backend_sched_synchronize(sched);
+      zeromoe::live::release(sched);
       ggml_backend_sched_free(sched);
       sched = nullptr;
     }
@@ -132,6 +136,18 @@ void create_model(StreamingEngine &engine) {
         engine, [&](const std::string &name, const QuantizedTensor &) { return state->weights.count(name) != 0; },
         /*mla_host_paths=*/false, "[MINICPM5-GRAPH]");
   model = std::move(state);
+  if (auto *live = zeromoe::live::channel()) {  // every expert is resident, in the same buffer as the dense weights
+    using namespace zeromoe::live;
+    const int gpu = engine.gpu->get_core_device();
+    size_t experts = 0;
+    for (int l = c.first_dense; l < c.n_layers; ++l) {
+      experts += size_t(c.n_experts) * engine.compute_expert_slab_bytes(l);
+      for (int e = 0; e < c.n_experts; ++e) live->graph_slot(gpu, l, e, e, SlotState::Ready, kPinned);
+    }
+    const size_t weights = ggml_backend_buffer_get_size(model->weights_buffer);
+    live->claim(model->weights_buffer, gpu, Region::Dense, weights > experts ? weights - experts : 0);
+    live->claim(model->kv_buffer, gpu, Region::Context, ggml_backend_buffer_get_size(model->kv_buffer));
+  }
 }
 
 // llama_graph_context::build_ffn, LLM_FFN_PAR + SILU: up, gate, swiglu_split, down.
@@ -300,6 +316,8 @@ std::unique_ptr<MiniCpmGraph> create_graph(StreamingEngine &engine, int tokens, 
     ggml_backend_sched_set_tensor_backend(g->sched, node, g->cuda);
   }
   if (!ggml_backend_sched_alloc_graph(g->sched, g->graph)) throw std::runtime_error("graph scheduler allocation failed");
+  zeromoe::live::claim(g->sched, g->device, tokens == 1 ? zeromoe::live::Region::Graph : zeromoe::live::Region::PrefillGraph,
+                       ggml_backend_sched_get_buffer_size(g->sched, g->cuda));
   g->ready = true;
   LOG_INFO("[MINICPM5-GRAPH] built S=%d active_kv=%d nodes=%d splits=%d workspace_bytes=%zu build_ms=%.1f\n", tokens,
            active_kv, ggml_graph_n_nodes(g->graph), ggml_backend_sched_get_n_splits(g->sched),

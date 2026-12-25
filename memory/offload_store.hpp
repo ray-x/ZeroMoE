@@ -21,6 +21,7 @@
 #include "expert_cache.hpp"
 #include "graph_config.hpp"
 #include "graph_settings_global.hpp"
+#include "live_telemetry.hpp"
 #include "logger.hpp"
 
 #include <array>
@@ -616,8 +617,14 @@ public:
   std::function<void(int, int)> after_populate, before_evict;
   // Runs for a prefill-transient expert once its planes are valid (the read-ahead thread registers it for DMA there).
   std::function<void(int, int)> after_transient;
-  void populated(int layer, int expert) { if (after_populate) after_populate(layer, expert); }
-  void transient_populated(int layer, int expert) { if (after_transient) after_transient(layer, expert); }
+  void populated(int layer, int expert) {
+    if (after_populate) after_populate(layer, expert);
+    zeromoe::live::ram_expert(layer, expert, true);
+  }
+  void transient_populated(int layer, int expert) {
+    if (after_transient) after_transient(layer, expert);
+    zeromoe::live::ram_expert(layer, expert, true);
+  }
   // Return one expert's pages to the OS; the slot reads as zeros until it is populated again.
   // Default on (ZEROMOE_OFFLOAD_RETARGET=0 disables): hand a victim's already-populated pages to the expert that replaces it instead of
   // freeing them (madvise) and faulting + zeroing fresh ones. mremap(MREMAP_DONTUNMAP) moves the page-table entries of each plane to
@@ -630,6 +637,7 @@ public:
       if (!a.base || !b.base) return false;
     }
     if (before_evict) before_evict(from_layer, from_expert);
+    zeromoe::live::ram_expert(from_layer, from_expert, false);
     for (int k = 0; k < 3; ++k) {
       const Map &a = map(from_layer, k), &b = map(to_layer, k);
       char *src = a.base + static_cast<uint64_t>(from_expert) * a.stride;
@@ -653,6 +661,7 @@ public:
   }
   void evict(int layer, int expert) {
     if (before_evict) before_evict(layer, expert);
+    zeromoe::live::ram_expert(layer, expert, false);
     // ZEROMOE_OFFLOAD_EVICT=free: MADV_FREE instead of MADV_DONTNEED. The pages stay mapped until the kernel needs them, so the next
     // read into the slot skips the page fault and zero-fill (measured ~0.5 ms of CPU and ~20% of the read time per 7 MB expert), at
     // the price of a soft memory budget: freed slots are reclaimed under pressure, not immediately.
@@ -961,7 +970,9 @@ public:
         dst[k] = arena_.ptr(layer, expert, k);
         if (!dst[k]) return false;
       }
-      return s->read_expert(layer, expert, dst) == ReadStatus::Ok;
+      if (s->read_expert(layer, expert, dst) != ReadStatus::Ok) return false;
+      zeromoe::live::disk_read(layer, expert, pb[0] + pb[1] + pb[2]);
+      return true;
     }
     return false;
   }

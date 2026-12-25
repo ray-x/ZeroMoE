@@ -7,6 +7,7 @@
 #include "ggml_qwen4exp_graph_internal.hpp"
 #include <thread>
 #include "graph_settings_global.hpp"
+#include "live_telemetry.hpp"
 #include "request_stats.hpp"
 
 #if defined(ZEROMOE_USE_GGML_CUDA)
@@ -364,6 +365,10 @@ void manage_decode_arena_for_prefill(StreamingEngine &engine, int S) {
           break;
         freed += got;
       }
+      if (auto *live = zeromoe::live::channel())
+        for (const auto &seg : g_graph_decode_arena_owner->expert_soft)
+          if (!seg.buffer)
+            for (int layer : seg.layers) live->graph_clear_layer(layer);
       zeromoe::stats::note("soft_released_gib", static_cast<double>(freed) / (1024.0 * 1024.0 * 1024.0));
       LOG_INFO("[GGML-QWEN-FULL] released %.2f GiB of the soft expert tier before a prefill (S=%d needs ~%.2f GiB, "
                "%.2f GiB was free); the next decode re-uploads only that part\n",
@@ -373,6 +378,7 @@ void manage_decode_arena_for_prefill(StreamingEngine &engine, int S) {
       return;
     }
   }
+  if (auto *live = zeromoe::live::channel()) live->graph_clear();
   // Destroy the decode borrower first (it aliases the arena), then the arena itself.
   if (g_graph && g_graph->decode_mode)
     g_graph.reset();
@@ -636,6 +642,7 @@ bool qwen4exp_full_graph_prepare(StreamingEngine &engine, int S, int pos_base,
       prefill_weight_source = g_graph_prefill_arena_owner.get();
     }
     if (prefill_weight_source->sched) {
+      zeromoe::live::release(prefill_weight_source->sched);
       ggml_backend_sched_free(prefill_weight_source->sched);
       prefill_weight_source->sched = nullptr;
     }

@@ -181,6 +181,7 @@ bool init_block(StreamingEngine &engine, NextnBlock &n) {
     LOG_WARN("[GLM-NEXTN] device buffer of %.1f MiB refused\n", dev_bytes / kMiB);
     return false;
   }
+  zeromoe::live::claim(n.dev_buf, n.device, zeromoe::live::Region::Draft, dev_bytes);
   ggml_backend_buffer_set_usage(n.dev_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
   ggml_tallocr dev_alloc = ggml_tallocr_new(n.dev_buf);
   if (ggml_tallocr_alloc(&dev_alloc, kv) != GGML_STATUS_SUCCESS)
@@ -408,6 +409,7 @@ bool glm5next_nextn_run(StreamingEngine &engine, const int32_t *tokens, const fl
 void glm5next_nextn_release() {
   NextnBlock &n = g_nextn;
   free_graph(n, true);
+  zeromoe::live::release(n.dev_buf);
   if (n.dev_buf)
     ggml_backend_buffer_free(n.dev_buf);
   if (n.host_buf)

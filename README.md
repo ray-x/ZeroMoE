@@ -52,6 +52,28 @@ echo "Hello" | ./build/zeromoe --config my-model.toml
 
 Check [supported models and their profiles](docs/models/README.md) before choosing a model. The profiles under [`configs/`](configs/) may also need local paths for mirrors, expert stores, or usage data. See the [configuration guide](docs/configuration.md) for TOML setup. Run `./build/zeromoe --help` or use the [CLI reference](docs/cli-reference.md) for command-line options.
 
+### Serve an API
+
+```bash
+./build/zeromoe --config my-model.toml --serve
+```
+
+This serves OpenAI Chat Completions and Anthropic Messages on `http://127.0.0.1:8080`, one request at a time. Listening on any other address needs an API key. The [API server guide](docs/api-server.md) lists the endpoints and current limits.
+
+### Use a draft model
+
+Qwen 3.8 Flash, Qwen4-35B and GLM 5.3 Flash can decode faster with a separate MTP draft GGUF:
+
+```bash
+./build/zeromoe --config my-model.toml --spec-type draft-mtp --spec-draft-model /path/to/mtp-draft.gguf --spec-draft-n-max 2
+```
+
+The gain depends on the model and the text. Tuned examples are [Qwen 3.8 Flash](configs/bench/qwen38-flash-q2_0exps-mtp.toml) and [GLM 5.3 Flash](configs/bench/glm53flash_mtp_offload_pool.toml). [DeepSeek V4.1 Flash](docs/models/deepseek41-flash.md) and [Inkling 2](docs/models/inkling2-loop.md) use DSpark drafts instead.
+
+### Watch a running engine
+
+Add `--telemetry` to publish the engine's live state to `/dev/shm`: what fills each GPU's VRAM, which experts are routed, promoted or read from disk, and the token rate. ZeroMoE-monitor, a separate project, shows it in a browser. On one RTX 3090, decode speed with and without `--telemetry` differed by less than 0.5%. See [live telemetry](docs/live-telemetry.md) for the contents, limits and measurements.
+
 ## How CUDA MoE works
 
 CUDA MoE models run through the shared full-graph runtime. Each supported GGUF architecture and tensor layout needs a registered model adapter; a family name alone does not guarantee support. The engine checks the adapter and plans graph memory before running. An unsupported model fails at startup, and a graph build or execution failure is fatal for that request. Memory fallback is allowed only when the planner finds that the graph does not fit and the model supports fallback.
@@ -59,11 +81,12 @@ CUDA MoE models run through the shared full-graph runtime. Each supported GGUF a
 - [Model support and setup](docs/models/README.md)
 - [Full-graph design and memory rules](docs/design/full-graph-model-onboarding.md)
 - [Runtime settings](docs/runtime-settings.md)
+- [Two-host pipeline](docs/design/cluster-pipeline.md)
 - [Benchmark profiles and measurements](configs/bench/README.md)
 
 ## Model family support and benchmarks
 
-### Hardware setup (A 7 years old workstation)
+### Hardware setup (a seven-year-old workstation)
 - **CPU:** Xeon W-2235 (6 cores / 12 threads, AVX-512 with VNNI, released Q4 2019)
 - **RAM:** 128 GB DDR4 2933 MHz
 - **GPUs:** RTX 3090 (24 GB, PCIe Gen3 x16) + RTX 5060 Ti (16 GB, PCIe Gen3 x8)
@@ -72,11 +95,12 @@ CUDA MoE models run through the shared full-graph runtime. Each supported GGUF a
 
 ### Supported model families and performance with Dell 5820 (v2019)
 
-| Model family | Quant / GGUF used in tests | Hardware | Prefill (peak) | Decode (peak seek/speed) | Notes |
+| Model family | Quant / GGUF used in tests | Hardware | Prefill (peak) | Decode (peak) | Notes |
 |---|---|---|---|---|---|
 | **GLM 5.3 Flash** | AJ IQ2_XXS (decode); AJ IQ2_XXS / GSQ-RCO 3.0-bit (prefill) | 3090 + 5060 Ti | **272.7 tok/s** (4090 tokens, AJ IQ2_XXS, 2026-10-16) | **16.7 tok/s** plain, **18.0 tok/s** with MTP (6 unseen prompts, 2026-12-13) | The earlier 15.84 tok/s (GSQ-RCO) was in-sample: its expert ranking was fitted on the same prompts. See [perf-baselines](configs/bench/perf-baselines.md). |
 | **GLM 5.3 DSA** | UD-IQ2_M | 3090 + 5060 Ti | **12.95 tok/s** (426 tokens) | **1.9-2.1 tok/s** (with retarget; best run 2.06 first-to-last) | SSD-bandwidth bound full-graph path. |
-| **Qwen 3.8 Flash** | UD-IQ3_XXS (+ MTP draft Q4_K_M); earlier GSQ-RCO Q2_0 / UD-IQ1_M | 3090 only | **548 tok/s** (5895 tokens, UD-IQ1_M, 2026-10-16) | **44.0-44.2 tok/s** plain, **50.9-51.1 tok/s** with MTP (UD-IQ3_XXS, 6 prompts x 128 tokens, 2026-12-13); GSQ-RCO Q2_0 measured 45-50 / 64-83 | Decode is bound by the per-layer CPU/GPU hand-off (CPU experts plus host time between layers). See [perf-baselines](configs/bench/perf-baselines.md). |
+| **Qwen 3.8 Flash** | UD-IQ3_XXS (+ MTP draft Q4_K_M); earlier GSQ-RCO Q2_0 / UD-IQ1_M | 3090 only | **548 tok/s** (5895 tokens, UD-IQ1_M, 2026-10-16) | **44.0-44.2 tok/s** plain, **50.9-51.1 tok/s** with MTP (UD-IQ3_XXS, 6 prompts x 128 tokens, 2026-12-13); GSQ-RCO Q2_0 measured 45-50 / 64-83; Q2_0-expert version of UD-Q2_0 with MTP: **97-100 tok/s** over a 1,500-token reply to a 2K prompt (second host's 3090, 2026-12-25) | Decode is bound by the per-layer CPU/GPU hand-off (CPU experts plus host time between layers). See [perf-baselines](configs/bench/perf-baselines.md). |
+| **Qwen4-35B-A3B** | UD-IQ4_NL (+ MTP draft Q8_0) | 3090 only; 5060 Ti only | 3090: **4,195-4,210 tok/s** (14,577 tokens, 2026-12-06) | 3090: **121 tok/s** plain, **151 tok/s** with MTP (19-token prompt, 2026-12-06). 5060 Ti: **150 tok/s** with MTP (4 seeds, 2026-12-12) | Bring-up: first-token logits were checked against llama.cpp; per-layer and route parity were not. Profile: [qwen4-35b.toml](configs/qwen4-35b.toml). |
 | **DeepSeek V4.1 Flash** | GSQ-RCO IQ2_XXS + Engram IQ4_NL, see [bench config](configs/bench/deepseek_v41_iq2xxs_fullres_dual_gpu.toml) | 3090 + 5060 Ti | **88-96 tok/s** (held-out prompts)<br>**~1,050 tok/s** (UD-IQ1_M, 16K prompt, [config](configs/bench/deepseek_v41_ud_iq1m_prefill_hosta.toml), 2026-12-22) | **18.0 tok/s** (held-out prompts, 110 GiB host RAM, every expert in RAM or VRAM, 2026-12-13) | UD-IQ1_M figure is prefill only; its logits depend on where experts run ([details](docs/models/deepseek41-flash.md)). CPU lane for part of the RAM-resident misses; up to ~32 tok/s on a prompt the pinned experts were chosen from. |
 | **MiMo V2.6 Flash** | See [bench config](configs/bench/mimo26_flash_gsq_rco_3bit_ingraph_dual.toml) | 3090 + 5060 Ti | **80.4 tok/s** (1022 tokens) | **13.4-15.7 tok/s** | Dual-GPU, in-graph decode. |
 | **Ling 3.1 Flash** | AD-IQ1_S, see [bench config](configs/bench/ling/) | 3090 + 5060 Ti | **22.2 tok/s** (1771 tokens) | **10.1 tok/s** (32-token check prompt); **7.7 tok/s** on 6 varied prompts x 128 tokens with a 100 GiB DDR pool | Full-graph prefill. Host RAM is the limit: see [ling31-flash.md](docs/models/ling31-flash.md). |
@@ -88,13 +112,22 @@ CUDA MoE models run through the shared full-graph runtime. Each supported GGUF a
 
 *Numbers are from [configs/bench/perf-baselines.md](configs/bench/perf-baselines.md) and the model docs in [docs/models/](docs/models/), on the hardware above unless a row names other GPUs. Performance varies by quantization, placement, and run conditions. See individual model docs in [docs/models/](docs/models/) for specific setup.*
 
+### Two hosts
+
+A model can be split by layers across two machines, so that each holds only its share of the experts. Host A has the RTX 3090 + RTX 5060 Ti above; host B has a Xeon W-2255 and an RTX 3090 + RTX 2080 Ti. The link is 10 GbE.
+
+| Model | Split | Prefill | Decode | Configs |
+|---|---|---|---|---|
+| **DeepSeek V4.1 Flash** GSQ-RCO IQ2_XXS | layers 0-19 / 20-39 | **166 tok/s** (1,338 tokens) | **29.7 tok/s** plain, **41.1 tok/s** with DSpark (2026-12-14) | [`deepseek41_split20_best_*`](configs/cluster/), [driver](bench/deepseek41/cluster/README.md) |
+| **GLM 5.3** UD-IQ2_M | layers 0-38 / 39-77 | - | **9.0 tok/s** with the model's NextN draft (2026-11-27) | [`glm53_split39_*`](configs/cluster/), [notes](docs/models/glm53.md) |
+
+These runs measured speed only; their output was not validated against llama.cpp. The connection between the hosts has no authentication or encryption, so use a direct cable or a private network.
+
 ## Development
 
 Run `make test-components` for the CPU component suite. On Linux with CUDA, `make test` runs the full engine suite. See [the tools guide](tools/README.md) for GGUF packing and verification, [validation](docs/validation.md) for model correctness checks, and [performance measurement](docs/performance-measurement.md) for benchmark practice.
 
 The repository uses [`.clang-format`](.clang-format) for C++, CUDA, and headers. Format files as you change them; CI checks changed first-party files.
-
-The engine also has an OpenAI and Anthropic compatible API server. See [the API server guide](docs/api-server.md) for setup and current limits.
 
 ## License
 

@@ -4162,6 +4162,22 @@ static int v41_prefill_rounds_needed(int overflow, int slots_per_round,
       : fallback_rounds;
 }
 
+// More rounds than configured are slower but still exact, so small caches get them instead of failing after a long load.
+// Past the setting's own maximum the graph would outgrow its node budget.
+static void v41_check_prefill_rounds(int layer, int needed, int configured) {
+  constexpr int kMaxRounds = 32;  // the clamp of deepseek_prefill_expert_rounds
+  if (needed > kMaxRounds)
+    throw std::runtime_error("DeepSeek prefill layer " + std::to_string(layer) + " needs " + std::to_string(needed) +
+                             " GPU expert rounds, more than the maximum of " + std::to_string(kMaxRounds) +
+                             "; give the expert cache more VRAM slots");
+  static bool warned = false;
+  if (needed > configured && !warned) {
+    warned = true;
+    LOG_WARN("[DSV41-CACHE-MOE] prefill needs %d GPU expert rounds at layer %d, more than deepseek_prefill_expert_rounds = %d; "
+             "using them (slower prefill, the expert cache has few free slots)\n", needed, layer, configured);
+  }
+}
+
 ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
                                  const int *token_ids,
                                  const int *decode_pos = nullptr,
@@ -5014,12 +5030,7 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
     est_slots_per_round = slots_per_round;
     const int needed =
         v41_prefill_rounds_needed(std::max(0, overflow - prestage_cap), slots_per_round, configured_rounds);
-    if (needed > configured_rounds)
-      throw std::runtime_error(
-          "DeepSeek prefill layer " + std::to_string(layer) +
-          " needs " + std::to_string(needed) +
-          " GPU expert rounds but deepseek_prefill_expert_rounds is " +
-          std::to_string(configured_rounds));
+    v41_check_prefill_rounds(layer, needed, configured_rounds);
     if (needed != configured_rounds)
       LOG_INFO("[DSV41-CACHE-MOE] layer=%d prefill rounds=%d (overflow=%d pinned=%d stage=%d route_cap=%d round_cap=%d pool_layers=%d)\n",
                layer, needed, overflow, pinned_resident_count,
@@ -5070,13 +5081,7 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
       const int needed = v41_prefill_rounds_needed(
           std::max(0, prefill_round_overflow - prestage_cap), prefill_round_cap + ptr->helper.slots,
           configured_rounds);
-      if (needed > configured_rounds)
-        throw std::runtime_error(
-            "DeepSeek prefill layer " + std::to_string(layer) + " needs " +
-            std::to_string(needed) + " GPU expert rounds with " +
-            std::to_string(ptr->helper.slots) +
-            " helper slots but deepseek_prefill_expert_rounds is " +
-            std::to_string(configured_rounds));
+      v41_check_prefill_rounds(layer, needed, configured_rounds);
       if (needed > rounds) {
         LOG_INFO("[DSV41-CACHE-MOE] layer=%d prefill rounds raised %d -> %d with %d helper slot(s)\n",
                  layer, rounds, needed, ptr->helper.slots);
@@ -5165,9 +5170,7 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
                              ptr->gstage.slots + (helper_x ? ptr->helper.slots : 0) < prestage_cap)) {
       // The rounds were counted with the pre-staged round's capacity; count them again without it.
       const int without = v41_prefill_rounds_needed(est_overflow, est_slots_per_round, configured_rounds);
-      if (without > configured_rounds)
-        throw std::runtime_error("DeepSeek prefill layer " + std::to_string(layer) + " needs " +
-                                 std::to_string(without) + " GPU expert rounds without its pre-staged round");
+      v41_check_prefill_rounds(layer, without, configured_rounds);
       LOG_WARN("[DSV41-CACHE-MOE] layer=%d pre-staged round unavailable; rounds %d -> %d\n", layer, rounds,
                std::max(rounds, without));
       rounds = std::max(rounds, without);

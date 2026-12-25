@@ -18,6 +18,7 @@
 #include "ggml_qwen4exp_graph.hpp"
 #include "gguf_loader.hpp"
 #include "gguf_tokenizer.hpp"
+#include "live_telemetry_sampler.hpp"
 #include "logger.hpp"
 #include "perf_timer.hpp"
 #include "ram_manager.hpp"
@@ -108,4 +109,7 @@ private:
   // REPL / shutdown state.
   std::chrono::high_resolution_clock::time_point session_start;
   std::string request_failure;
+
+  // Last member: destroyed (joined) before the subsystems it reads.
+  zeromoe::live::Sampler live_sampler;
 };

@@ -652,6 +652,7 @@ struct FullGraph : zeromoe::graph::GraphCore {
       dynamic_upload.reset();
     }
     if (sched) {
+      zeromoe::live::release(sched);
       ggml_backend_sched_free(sched);
       sched = nullptr;
     }
@@ -672,6 +673,7 @@ struct FullGraph : zeromoe::graph::GraphCore {
       expert1_buffer = nullptr;
     }
     if (state.buffer) {
+      zeromoe::live::release(state.buffer);
       ggml_backend_buffer_free(state.buffer);
       state.buffer = nullptr;
     }

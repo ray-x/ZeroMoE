@@ -13,6 +13,7 @@
 #include "io_uring_backend.hpp"
 #include "posix_fadvise_compat.hpp"
 #include "perf_timer.hpp"
+#include "live_telemetry.hpp"
 #include "logger.hpp"
 #include "memory_guard.hpp"  // MemoryGuard::allocation_blocked() -- see ensure_slab_capacity
 #include "family_ops.hpp" // FamilyOps -- see StreamingEngine::family_ops below
@@ -912,6 +913,8 @@ public:
     bool host_memory_allocation_failed = false;
 
     int max_t = 0;
+    // Position after the current request's last possible token (prompt + max_new_tokens); 0 outside a request.
+    int request_end = 0;
 
     // GPU dense-matmul dispatch handle (set by main.cpp after CudaManager
     // initialization). Forward-declared above (CudaManager itself, to avoid a
@@ -2686,6 +2689,7 @@ public:
                                          std::memory_order_relaxed);
         if (!ok)
             return false;
+        zeromoe::live::disk_read(layer_idx, expert_id, gb + ub + db);
 
         if (drop_expert_pages) {
             posix_fadvise(model_file.fd_for_tensor(*gM),
@@ -2767,6 +2771,7 @@ public:
                 down_read.get();
                 PERF_END(disk, t_disk_read);
                 perf().bytes_disk_read.fetch_add(total, std::memory_order_relaxed);
+                zeromoe::live::disk_read(layer_idx, expert_id, total);
                 populate_packed_slab(target_slot, expert_id, gb, ub, db, *gM, *uM, *dM);
                 return;
             }
@@ -2848,6 +2853,7 @@ public:
             }
             PERF_END(disk, t_disk_read);
             perf().bytes_disk_read.fetch_add(total, std::memory_order_relaxed);
+            zeromoe::live::disk_read(layer_idx, expert_id, total);
 
             if (drop_expert_pages) {
                 posix_fadvise(model_file.fd_for_tensor(*gM),
@@ -2967,6 +2973,7 @@ public:
         }
         PERF_END(disk, t_disk_read);
         perf().bytes_disk_read.fetch_add(total, std::memory_order_relaxed);
+        zeromoe::live::disk_read(layer_idx, expert_id, total);
 
         if (drop_expert_pages) {
             posix_fadvise(model_file.fd_for_tensor(gate), gate.offset, gb_pe, POSIX_FADV_DONTNEED);

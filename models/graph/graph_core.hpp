@@ -15,6 +15,7 @@
 
 #include <cmath>
 
+#include "live_telemetry.hpp"
 #include "engine.hpp"
 #include "early_ready_lane.hpp"
 #include "logger.hpp"
@@ -71,8 +72,10 @@ struct DeviceArena {
     tensors = 0;
   }
   void free_buffer() {
-    if (buffer)
+    if (buffer) {
+      zeromoe::live::release(buffer);
       ggml_backend_buffer_free(buffer);
+    }
     forget();
   }
 };
@@ -198,6 +201,9 @@ struct GraphCore {
   ggml_backend_buffer_t bind_host(ggml_tensor *t, void *ptr, size_t bytes,
                                   ggml_backend_buffer_usage usage) {
     if (!t || !ptr || bytes < ggml_nbytes(t))
+      return nullptr;
+    // ggml aborts on an unaligned pointer, e.g. std::vector storage. Callers copy into an owned buffer instead.
+    if (reinterpret_cast<uintptr_t>(ptr) % ggml_backend_buft_get_alignment(ggml_backend_cpu_buffer_type()) != 0)
       return nullptr;
     ggml_backend_buffer_t b = ggml_backend_cpu_buffer_from_ptr(ptr, bytes);
     if (!b)

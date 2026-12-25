@@ -67,6 +67,9 @@ VRAM workspace.
 | MTP, 64 tokens | 72.99 (5 reps) | 2,013 |
 | MTP, 400 tokens | 81.76 (3 reps) | 2,013 |
 
+Decode KV is reserved for the request's whole reply, up to 4,096 tokens ahead. Set `max_new_tokens` (or the API's `max_tokens`) near
+what is needed: a reply that outgrows the reservation rebuilds the graph (about 2 s) and loses the promoted experts.
+
 Details, provenance and the comparison with Speedy: `configs/bench/perf-baselines.md`. What was tried to get here,
 what each lever is worth and how to measure the next one: `docs/experiments/qwen38-mtp-decode-experiments.md`.
 Gotchas: compare MTP configurations on identical text (free-running tok/s moves +-5% with the continuation);

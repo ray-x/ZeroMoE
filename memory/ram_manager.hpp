@@ -3,6 +3,7 @@
 #include "engine.hpp"
 #include "gpu_topology.hpp"
 #include "kquant_dequant.hpp" // gpu_type_supported
+#include "live_telemetry.hpp"
 #include "logger.hpp"
 #include "perf_timer.hpp"
 #include <algorithm> // std::find (get_experts_batch's claimed_this_batch guard)
@@ -4464,6 +4465,7 @@ public:
                                               *uM, *dM);
                   publish_ram_slot(pv);
                   pad_bytes += gb + ub + db;
+                  zeromoe::live::disk_read(layer, pad_ids[p], gb + ub + db);
                   perf().n_pad_reads_ok.fetch_add(1, std::memory_order_relaxed);
                 } else {
                   revert_padding_claim(pv, layer, pad_ids[p]);
@@ -4507,6 +4509,7 @@ public:
               pending[i].load_ms = batch_ms; // shared batch time; per-expert
                                              // split isn't meaningful here
               total_bytes += gb + ub + db;
+              zeromoe::live::disk_read(layer, pending[i].expert_id, gb + ub + db);
               ram_swap_stats[swap_key(layer, pending[i].expert_id)].swap_in++;
             }
             if (geometry_ok) {

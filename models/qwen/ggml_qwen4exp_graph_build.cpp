@@ -1758,6 +1758,8 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
            g.expert_vram_file_read_calls,
            static_cast<double>(g.expert_vram_file_read_bytes) / (1024.0 * 1024.0 * 1024.0));
   g.graph_bytes = ggml_backend_sched_get_buffer_size(g.sched, g.cuda);
+  zeromoe::live::claim(g.sched, g.device, g.decode_mode ? zeromoe::live::Region::Graph : zeromoe::live::Region::PrefillGraph,
+                       g.graph_bytes);
   dump_qwen_moe_layout(g);
 
   // The graph is only useful for performance if the scheduler keeps most of

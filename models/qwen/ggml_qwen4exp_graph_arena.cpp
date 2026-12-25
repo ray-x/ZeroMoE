@@ -381,6 +381,7 @@ bool init_device_dense_arena(FullGraph &g) {
                                 GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
   g.dense.base = ggml_backend_buffer_get_base(g.dense.buffer);
   g.dense.capacity = ggml_backend_buffer_get_size(g.dense.buffer);
+  zeromoe::live::claim(g.dense.buffer, g.device, zeromoe::live::Region::Dense, g.dense.capacity);
   g.dense.used = 0;
   g.dense.tensors = 0;
   LOG_INFO("[GGML-QWEN-FULL] dense device arena=%.2f GiB for %d graph weight "
@@ -405,6 +406,7 @@ bool init_device_dense_arena(FullGraph &g) {
                                   GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     g.dense1.base = ggml_backend_buffer_get_base(g.dense1.buffer);
     g.dense1.capacity = ggml_backend_buffer_get_size(g.dense1.buffer);
+    zeromoe::live::claim(g.dense1.buffer, g.gpu1_device, zeromoe::live::Region::Dense, g.dense1.capacity);
     g.dense1.used = 0;
     g.dense1.tensors = 0;
     LOG_INFO("[GGML-QWEN-FULL] GPU-1 dense device arena=%.2f GiB for %d graph "
@@ -482,6 +484,7 @@ bool init_device_state_arena(FullGraph &g) {
                                 GGML_BACKEND_BUFFER_USAGE_COMPUTE);
   g.state.base = ggml_backend_buffer_get_base(g.state.buffer);
   g.state.capacity = ggml_backend_buffer_get_size(g.state.buffer);
+  zeromoe::live::claim(g.state.buffer, g.device, zeromoe::live::Region::Context, g.state.capacity);
   g.state.used = 0;
   if (g.prefill_device_state_inputs)
     ggml_backend_buffer_clear(g.state.buffer, 0);
@@ -502,6 +505,7 @@ bool init_device_state_arena(FullGraph &g) {
     ggml_backend_buffer_set_usage(g.state1.buffer, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
     g.state1.base = ggml_backend_buffer_get_base(g.state1.buffer);
     g.state1.capacity = ggml_backend_buffer_get_size(g.state1.buffer);
+    zeromoe::live::claim(g.state1.buffer, g.gpu1_device, zeromoe::live::Region::Context, g.state1.capacity);
     g.state1.used = 0;
     LOG_INFO("[GGML-QWEN-FULL-DECODE] GPU-1 state arena=%.2f GiB\n",
                   static_cast<double>(g.state1.capacity) / (1024.0 * 1024.0 * 1024.0));

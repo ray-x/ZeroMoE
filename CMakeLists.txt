@@ -121,6 +121,11 @@ target_include_directories(promotion_policy_test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/models/graph)
 add_test(NAME promotion_policy COMMAND promotion_policy_test)
 
+add_executable(live_telemetry_test EXCLUDE_FROM_ALL
+    tests/test_live_telemetry.cpp)
+target_include_directories(live_telemetry_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/core)
+add_test(NAME live_telemetry COMMAND live_telemetry_test)
+
 # ---------------------------------------------------------------------------
 # Build options
 # ---------------------------------------------------------------------------

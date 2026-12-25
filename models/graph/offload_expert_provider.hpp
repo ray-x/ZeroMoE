@@ -295,6 +295,7 @@ inline std::shared_ptr<GpuAssistShared> make_assist_ring(
     s->ring[p] =
         ggml_backend_alloc_buffer(s->be, s->plane_cap[p] * (size_t)s->slots + 4096);
     ok = s->ring[p] != nullptr;
+    if (ok) zeromoe::live::claim(s->ring[p], device, zeromoe::live::Region::Staging, ggml_backend_buffer_get_size(s->ring[p]));
   }
   return ok ? s : nullptr;
 }

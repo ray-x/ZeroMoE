@@ -249,6 +249,8 @@ void plan_core_hot(FullGraph &g) {
     h.base = static_cast<uint8_t *>(ggml_backend_buffer_get_base(h.buf));
     experts += h.experts.size();
     bytes += h.experts.size() * h.stride;
+    if (auto *live = zeromoe::live::channel())
+      for (int e : h.experts) live->fixed_expert(g.device, l, e, true);
   }
   LOG_INFO("[GGML-GLM5NEXT-CORE-HOT] %zu experts (%.2f GiB) on CoreEngine device %d\n", experts,
            (double)bytes / kGiB, g.device);
@@ -337,6 +339,9 @@ bool core_hot_pending() {
 }
 
 void free_core_hot() {
+  if (auto *live = zeromoe::live::channel())
+    for (size_t l = 0; l < g_core_hot.size(); ++l)
+      for (int e : g_core_hot[l].experts) live->fixed_expert(0, (int)l, e, false);
   for (CoreHotLayer &h : g_core_hot)
     if (h.buf)
       ggml_backend_buffer_free(h.buf);
@@ -950,6 +955,8 @@ ggml_tensor *hot1_weight(FullGraph &g, ggml_context *ctx, int layer,
       }
     }
     g.gpu1_bytes += ggml_nbytes(t);
+    if (auto *live = zeromoe::live::channel(); live && plane == 2)
+      for (int e : p->hot1) live->fixed_expert(second_gpu_device(g.device), layer, e, true);
   }
   ggml_set_name(t, (std::string("blk.") + std::to_string(layer) + "." + stem + ".gpu1_hot").c_str());
   return t;

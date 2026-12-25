@@ -359,6 +359,8 @@ std::shared_ptr<MtpGraphState> build(
   }
   g->device_weight_bytes = ggml_backend_buffer_get_size(g->dense.buffer);
   g->device_state_bytes = ggml_backend_buffer_get_size(g->state.buffer);
+  zeromoe::live::claim(g->dense.buffer, g->device, zeromoe::live::Region::Draft, ggml_backend_buffer_get_size(g->dense.buffer));
+  zeromoe::live::claim(g->state.buffer, g->device, zeromoe::live::Region::Draft, ggml_backend_buffer_get_size(g->state.buffer));
   ggml_backend_buffer_set_usage(g->dense.buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
   double weight_upload_ms = 0.0, head_upload_ms = 0.0;
   for (const auto &[tensor, source] : uploads) {

@@ -3,6 +3,7 @@
 //   GPU 0 (CoreEngine): Dense layers + KV cache + activations
 //   GPU 1+ (ExpertVault): MoE expert LRU cache in VRAM
 #pragma once
+#include "live_telemetry.hpp"
 #include "engine.hpp"
 #include "engine_config.hpp"
 #include "graph_config.hpp"
@@ -679,6 +680,7 @@ public:
             dense_pool_cap = 0;
             return false;
         }
+        zeromoe::live::claim(dense_pool, device_id, zeromoe::live::Region::Dense, total_bytes);
         dense_pool_cap = total_bytes;
         dense_pool_used = 0;
         return true;

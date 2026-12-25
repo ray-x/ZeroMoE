@@ -79,6 +79,7 @@ struct EngineConfig {
   // Graph settings supplied through --graph-<name>; applied after legacy env.
   zeromoe::graphsettings::CliValues graph_cli_settings;
   bool serve_api = false;
+  bool live_telemetry = false;  // --telemetry: publish live state to /dev/shm (docs/live-telemetry.md)
   std::string api_host = "127.0.0.1";
   int api_port = 8080;
   std::string api_model = "zeromoe";
@@ -2326,7 +2327,7 @@ bool deepseek_shared_dynamic_split = false;  // DeepSeek size-class cache: sprea
 int deepseek_pin_device = -1;  // DeepSeek startup pins fill this CUDA device's slots first (-1: no preference); when it equals
                                // deepseek_miss_upload_device, each layer's hottest pins go there but its evictable slots stay
                                // there too, and the cooler pins fill the other GPU
-int deepseek_prefill_expert_rounds = 7;  // DeepSeek prefill: extra GPU rounds per layer for experts without a VRAM slot (0: CPU lane)
+int deepseek_prefill_expert_rounds = 7;  // DeepSeek prefill: extra GPU rounds per layer for experts without a VRAM slot (0: CPU lane); raised when the free slots need more, up to 32
 int deepseek_cpu_lane_threads = 0;  // decode CPU lane threads; 0 = physical cores - 1
 std::string inkling_draft_checkpoint;  // Inkling-2-Small DSpark draft (safetensors): exact draft-follow; empty: off
 std::string inkling_expert_placement;  // Inkling static resident-expert map (TSV); empty: experts stay on the CPU

@@ -166,6 +166,7 @@ struct DecodeGraph : FullGraph {
   std::vector<int32_t> engram_hist;
   int64_t engram_next_pos = 0;
   ~DecodeGraph() {
+    zeromoe::live::release(raw_buffer);
     if (raw_buffer) ggml_backend_buffer_free(raw_buffer);
     if (raw_ctx) ggml_free(raw_ctx);
   }
@@ -1539,6 +1540,7 @@ bool build(DecodeGraph &g) {
         LOG_WARN("[GGML-DSV41-DECODE] device attention state allocation failed; host attention\n");
         g.raw_k.clear(); g.comp_src.clear(); g.comp_kall.clear();
       } else {
+        zeromoe::live::claim(g.raw_buffer, g.device, zeromoe::live::Region::Context, ggml_backend_buffer_get_size(g.raw_buffer));
         ggml_backend_buffer_clear(g.raw_buffer, 0);  // masked rows must not hold NaN
         g.raw_window = window;
         const int S = g.S;
@@ -1823,6 +1825,8 @@ bool build(DecodeGraph &g) {
     if (!graph_alloc_vram_headroom_ok(g, "[GGML-DSV41-DECODE]") ||
         !ggml_backend_sched_alloc_graph(g.sched, g.graph)) return false;
     g.graph_workspace_bytes = ggml_backend_sched_get_buffer_size(g.sched, g.cuda);
+    zeromoe::live::claim(g.sched, g.device, g.decode_mode ? zeromoe::live::Region::Graph : zeromoe::live::Region::PrefillGraph,
+                         g.graph_workspace_bytes);
     LOG_INFO("[GGML-DSV41-DECODE] built layer range [%d,%d) nodes=%d splits=%d dense=%.3f GiB "
              "workspace=%.3f GiB; boundary export only (no collapse/head)\n", g.layer_lo, g.layer_hi,
              ggml_graph_n_nodes(g.graph), ggml_backend_sched_get_n_splits(g.sched),
@@ -1875,6 +1879,8 @@ bool build(DecodeGraph &g) {
   if (!graph_alloc_vram_headroom_ok(g, "[GGML-DSV41-DECODE]") ||
       !ggml_backend_sched_alloc_graph(g.sched, g.graph)) return false;
   g.graph_workspace_bytes = ggml_backend_sched_get_buffer_size(g.sched, g.cuda);
+  zeromoe::live::claim(g.sched, g.device, g.decode_mode ? zeromoe::live::Region::Graph : zeromoe::live::Region::PrefillGraph,
+                       g.graph_workspace_bytes);
   LOG_INFO("[GGML-DSV41-DECODE] built nodes=%d splits=%d dense=%.3f GiB "
            "dense_capacity=%.3f GiB "
            "workspace=%.3f GiB; graph-owned MoE bytes=0 (existing DDR/VRAM "

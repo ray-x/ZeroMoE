@@ -550,6 +550,7 @@ std::expected<void, std::string> EngineRunner::run_repl() {
 }
 
 std::expected<void, std::string> EngineRunner::shutdown_and_report() {
+  live_sampler.stop();
   const FullGraphModel *graph_model = engine.family_ops.graph_model;
   std::string graph_gate_failure;
   std::string usage_failure;

@@ -8,6 +8,7 @@
 
 #include "ggml_qwen4exp_graph_internal.hpp"
 #include "graph_settings_global.hpp"
+#include "live_telemetry.hpp"
 #include "moe_partial_route.hpp"
 #include "nvtx_range.hpp"
 #include <algorithm>
@@ -120,6 +121,31 @@ PredictStats g_pred;
 
 }  // namespace
 
+void qwen4exp_publish_placement(const FullGraph &g) {
+  using zeromoe::live::SlotState;
+  auto *live = zeromoe::live::channel();
+  if (!live) return;
+  live->graph_clear();
+  using zeromoe::live::kPinned;
+  // Without promotion the startup set never changes.
+  const uint32_t hot_set = g.engine->qwen4exp_expert_promotion >= 2 ? 0 : kPinned;
+  const int n_experts = g.engine->model_file.architecture_config.n_experts;
+  const int whole = std::clamp(g.device_expert_layers, 0, g.n_layers);
+  const int first = g.device_expert_trailing ? g.n_layers - whole : 0;
+  for (int l = first; l < first + whole; ++l)
+    if (!is_cpu_affinity_layer(l))
+      for (int e = 0; e < n_experts; ++e) live->graph_slot(g.device, l, e, e, SlotState::Ready, kPinned);
+  for (const auto &[layer, ids] : g.split_gpu_expert_ids)
+    for (size_t s = 0; s < ids.size(); ++s)
+      live->graph_slot(g.device, layer, static_cast<int>(s), ids[s], SlotState::Ready, hot_set);
+  for (const auto &[layer, ids] : g.split_gpu1_expert_ids) {
+    const auto it = g.split_gpu_expert_ids.find(layer);
+    const size_t base = it == g.split_gpu_expert_ids.end() ? 0 : it->second.size();
+    for (size_t s = 0; s < ids.size(); ++s)
+      live->graph_slot(g.gpu1_device, layer, static_cast<int>(base + s), ids[s], SlotState::Ready, kPinned);
+  }
+}
+
 // Call after a run has completed (device idle) and `tokens` of its tokens are committed.
 void qwen4exp_promotion_step(FullGraph &g, int tokens) {
   if (g.engine->qwen4exp_expert_promotion <= 0 || !g.decode_mode || tokens < 1) return;
@@ -141,6 +167,9 @@ void qwen4exp_promotion_step(FullGraph &g, int tokens) {
   ggml_backend_tensor_get(g.usage_track_ids, g.promo_ids_host.data(), 0,
                           g.promo_ids_host.size() * sizeof(int32_t)); }
   const int ntok = std::min(tokens, g.S);
+  auto *live = zeromoe::live::channel();
+  const uint64_t routed_before = policy.stats().routed, misses_before = policy.stats().misses;
+  if (live && !live->direct_routes()) live->use_direct_routes();
   { ZE_NVTX("promo.count");
   for (int t = 0; t < ntok; ++t)
     for (int l = 0; l < g.n_layers; ++l) {
@@ -182,14 +211,26 @@ void qwen4exp_promotion_step(FullGraph &g, int tokens) {
         }
       }
       for (int k = 0; k < c.topk; ++k)
-        if (ids[k] >= 0 && ids[k] < c.n_experts) policy.note_routed(l, ids[k]);
+        if (ids[k] >= 0 && ids[k] < c.n_experts) {
+          policy.note_routed(l, ids[k]);
+          if (live) live->route(l, ids[k]);
+        }
     }
+  }
+  if (live) {
+    const uint64_t misses = policy.stats().misses - misses_before;
+    live->count(policy.stats().routed - routed_before - misses, misses);
   }
 
   // 2. copies that have landed make their experts resident
   if (!g.promo_pending.empty()) {
     if (cudaEventQuery(g.promo_event) == cudaSuccess) {
-      for (const auto &a : g.promo_pending) { policy.confirm(a); dirty[static_cast<size_t>(a.layer)] = 1; }
+      for (const auto &a : g.promo_pending) {
+        policy.confirm(a);
+        dirty[static_cast<size_t>(a.layer)] = 1;
+        if (live) live->graph_slot(g.device, a.layer, a.slot, a.expert_in, zeromoe::live::SlotState::Ready, zeromoe::live::kPromoted);
+      }
+      if (live) live->header()->promotions.fetch_add(g.promo_pending.size(), std::memory_order_relaxed);
       g.promo_pending.clear();
     } else {
       ++g.promo_late;
@@ -208,7 +249,9 @@ void qwen4exp_promotion_step(FullGraph &g, int tokens) {
                         plane.src + static_cast<size_t>(a.expert_in) * plane.stride, plane.bytes,
                         cudaMemcpyHostToDevice, g.promo_stream);
       dirty[static_cast<size_t>(a.layer)] = 1;
+      if (live) live->graph_slot(g.device, a.layer, a.slot, a.expert_in, zeromoe::live::SlotState::Uploading, zeromoe::live::kPromoted);
     }
+    if (live) live->header()->evictions.fetch_add(actions.size(), std::memory_order_relaxed);
     if (!actions.empty()) {
       cudaEventRecord(g.promo_event, g.promo_stream);
       g.promo_pending = std::move(actions);

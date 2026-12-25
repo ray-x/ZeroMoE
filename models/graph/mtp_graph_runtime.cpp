@@ -1,6 +1,7 @@
 #include <tuple>
 #include <algorithm>
 #include "mtp_graph_runtime.hpp"
+#include "live_telemetry.hpp"
 #include "nvtx_range.hpp"
 #include <cuda_runtime.h>
 
@@ -14,6 +15,7 @@ namespace zeromoe::graph {
 MtpGraphState::~MtpGraphState() {
   if (sched) {
     ggml_backend_sched_synchronize(sched);
+    zeromoe::live::release(sched);
     ggml_backend_sched_free(sched);
     sched = nullptr;
   }
@@ -97,6 +99,7 @@ std::unique_ptr<MtpGraphRuntime> MtpGraphRuntime::create(
     const double scheduler_alloc_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - scheduler_alloc_started).count();
     const size_t actual_device = ggml_backend_sched_get_buffer_size(g.sched, g.cuda);
+    zeromoe::live::claim(g.sched, g.device, zeromoe::live::Region::Draft, actual_device);
     const size_t actual_host = ggml_backend_sched_get_buffer_size(g.sched, g.cpu);
     if (actual_device > device_budget - g.device_weight_bytes - g.device_state_bytes) {
       error = "draft scheduler workspace exceeds device budget after allocation";

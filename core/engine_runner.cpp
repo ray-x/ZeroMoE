@@ -202,6 +202,11 @@ std::expected<void, std::string> EngineRunner::run() {
     return result;
   if (auto result = init_ram_tier(); !result)
     return result;
+  if (config.live_telemetry) {
+    live_sampler.start(engine, gpu.topology, ram_mgr);
+    if (gpu.dense_pool)  // allocated before the channel existed
+      zeromoe::live::claim(gpu.dense_pool, gpu.device_id, zeromoe::live::Region::Dense, gpu.dense_pool_cap);
+  }
   if (auto result = validate_expert_placement(); !result)
     return result;
   if (const FullGraphModel *model = engine.family_ops.graph_model;
@@ -213,6 +218,7 @@ std::expected<void, std::string> EngineRunner::run() {
     return result;
   if (auto result = start_workers(); !result)
     return result;
+  live_sampler.ready();
   const bool range_driver = !config.cluster_boundary_out.empty() || !config.cluster_boundary_in.empty();
   std::expected<void, std::string> serve_result =
       std::unexpected(std::string("request did not run"));

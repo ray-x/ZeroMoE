@@ -1,6 +1,7 @@
 // dspark_draft.cpp -- see dspark_draft.hpp. Op sequence follows tools/dspark_study/draft.py line by line.
 #include "dspark_draft.hpp"
 #include "direct_io.hpp"
+#include "live_telemetry.hpp"
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -163,6 +164,7 @@ struct Draft::Impl {
     if (dalloc) ggml_gallocr_free(dalloc);
     if (ictx) ggml_free(ictx);
     if (dctx) ggml_free(dctx);
+    zeromoe::live::release(wbuf);
     if (wbuf) ggml_backend_buffer_free(wbuf);
     if (wctx) ggml_free(wctx);
     if (be) ggml_backend_free(be);
@@ -476,6 +478,7 @@ std::unique_ptr<Draft> Draft::load(const std::string &draft_path, const std::str
   ggml_set_name(m->e0, "dspark_e0");
   m->wbuf = ggml_backend_alloc_ctx_tensors(m->wctx, m->be);
   if (!m->wbuf) { err = "device allocation of the draft weights failed"; return nullptr; }
+  zeromoe::live::claim(m->wbuf, m->device, zeromoe::live::Region::Draft, ggml_backend_buffer_get_size(m->wbuf));
   std::vector<uint8_t> stage;
   for (auto &sl : sliced) {  // resident subset: copy the kept experts' planes
     const size_t plane = sl.t->nb[2], off = df.offset(sl.name);
