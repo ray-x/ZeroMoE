@@ -15,6 +15,7 @@
 
 #include <cmath>
 
+#include "live_telemetry.hpp"
 #include "engine.hpp"
 #include "early_ready_lane.hpp"
 #include "logger.hpp"
@@ -71,8 +72,10 @@ struct DeviceArena {
     tensors = 0;
   }
   void free_buffer() {
-    if (buffer)
+    if (buffer) {
+      zeromoe::live::release(buffer);
       ggml_backend_buffer_free(buffer);
+    }
     forget();
   }
 };

@@ -57,6 +57,19 @@ int main() {
   CHECK(pack_slot(-1, -1, -1, SlotState::Free, 0, 5'000'000) ==
         (0xfffull | 0xffffull << 12 | 15ull << 28 | 1ull << 32 | 0xfffffull << 44));
 
+  const int decode = 0, prefill = 0;  // only the addresses matter
+  const auto region = [&](Region r) { return h->region_bytes[1][uint32_t(r)].load(); };
+  c.claim(&decode, 1, Region::Context, 100);
+  c.claim(&prefill, 1, Region::PrefillGraph, 50);
+  CHECK(region(Region::Context) == 100 && region(Region::PrefillGraph) == 50);
+  c.claim(&decode, 1, Region::Context, 70);  // the same address again replaces the old size
+  c.claim(&decode, 9, Region::Context, 5);   // no such device: ignored
+  c.release(&prefill); c.release(&prefill); c.release(nullptr);
+  CHECK(region(Region::Context) == 70 && region(Region::PrefillGraph) == 0);
+  c.disk_read(2, 1, 1000); c.disk_read(2, 1, 24); c.disk_read(3, 0, 9);  // the last one is out of range
+  CHECK(reinterpret_cast<const uint32_t *>(base + h->off_disk)[2 * 5 + 1] == 2);
+  CHECK(h->disk_reads == 2 && h->disk_bytes == 1024 && h->off_disk + 15 * 4 <= h->total_bytes);
+
   // Tail node: two prompt chunks, a decode step, a 3-token pass of which 2 are kept, then the next step.
   const uint64_t before = h->steps;
   TailProgress tail;

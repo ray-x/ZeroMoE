@@ -141,6 +141,7 @@ static bool preload_batch_load(
   }
   perf().bytes_disk_read.fetch_add(total_bytes, std::memory_order_relaxed);
   for (auto &g : geoms) {
+    zeromoe::live::disk_read(g.layer, g.expert_id, g.gb + g.ub + g.db);
     if (engine.graph_ram_layer_projection_compact(g.layer)) {
       if (!engine.populate_graph_ram_projection_views(g.layer, g.expert_id,
                                                       *g.slot))

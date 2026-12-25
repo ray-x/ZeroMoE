@@ -642,6 +642,7 @@ bool qwen4exp_full_graph_prepare(StreamingEngine &engine, int S, int pos_base,
       prefill_weight_source = g_graph_prefill_arena_owner.get();
     }
     if (prefill_weight_source->sched) {
+      zeromoe::live::release(prefill_weight_source->sched);
       ggml_backend_sched_free(prefill_weight_source->sched);
       prefill_weight_source->sched = nullptr;
     }

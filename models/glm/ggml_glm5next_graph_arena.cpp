@@ -390,6 +390,7 @@ static bool init_scratch_arena(FullGraph &g) {
                                 GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
   g.scratch.base = ggml_backend_buffer_get_base(g.scratch.buffer);
   g.scratch.capacity = ggml_backend_buffer_get_size(g.scratch.buffer);
+  zeromoe::live::claim(g.scratch.buffer, g.device, zeromoe::live::Region::Graph, g.scratch.capacity);
   g.scratch.used = 0;
   g.scratch.tensors = 0;
   return true;
@@ -462,6 +463,7 @@ bool init_dense_arena(FullGraph &g) {
                                   GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     owner->arena.base = ggml_backend_buffer_get_base(owner->arena.buffer);
     owner->arena.capacity = ggml_backend_buffer_get_size(owner->arena.buffer);
+    zeromoe::live::claim(owner->arena.buffer, g.device, zeromoe::live::Region::Dense, owner->arena.capacity);
     owner->arena.used = 0;
     owner->arena.tensors = 0;
     LOG_INFO("[GGML-GLM5NEXT-FULL] dense owner arena=%.2f GiB (union, includes "
@@ -560,6 +562,7 @@ bool init_decode_state_arena(FullGraph &g) {
                                 GGML_BACKEND_BUFFER_USAGE_COMPUTE);
   g.state.base = ggml_backend_buffer_get_base(g.state.buffer);
   g.state.capacity = ggml_backend_buffer_get_size(g.state.buffer);
+  zeromoe::live::claim(g.state.buffer, g.device, zeromoe::live::Region::Context, g.state.capacity);
   g.state.used = 0;
   LOG_INFO("[GGML-GLM5NEXT-FULL-DECODE] device state arena=%.2f GiB, "
            "KV capacity=%d\n",

@@ -1277,6 +1277,8 @@ bool build_graph(FullGraph &g) {
            g.decode_mode ? "decode" : "prefill", bp_layers, bp_attn, bp_pilot, bp_ffn,
            g.dense_upload_ms, g.dense_uploads, g.dense_cache_hits, bp_ms(bp_t3));
   g.graph_workspace_bytes = ggml_backend_sched_get_buffer_size(g.sched, g.cuda);
+  zeromoe::live::claim(g.sched, g.device, g.decode_mode ? zeromoe::live::Region::Graph : zeromoe::live::Region::PrefillGraph,
+                       g.graph_workspace_bytes);
   LOG_INFO("[GLM-BUILD-PROFILE] %s S=%d: graph workspace %.1f MiB on the CoreEngine GPU%s\n",
            g.decode_mode ? "decode" : "prefill", g.S, (double)g.graph_workspace_bytes / (1024.0 * 1024.0),
            g.gpu1 ? (", " + std::to_string(ggml_backend_sched_get_buffer_size(g.sched, g.gpu1) >> 20) +

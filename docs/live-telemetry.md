@@ -18,6 +18,8 @@ The header and array layout are defined in `core/live_telemetry.hpp`; all values
 | VRAM slots owned by a full graph (static hot set and run-time promotions) | the graph's placement and promotion code |
 | Decode and prefill route counts per layer and expert | sampler, or the promotion step where it reads the routes |
 | VRAM hits and misses, promotions, evictions | promotion step |
+| VRAM of dense weights, context (KV cache and recurrent state), decode graph and prefill graph, per GPU | where each buffer is allocated and freed |
+| Experts read from the model files: count per expert, total reads and bytes | the functions that read an expert |
 | Experts held in DDR, and which of them are pinned | sampler, about once a second |
 
 The sampler only uses `try_lock`; when the engine holds a cache lock it skips that round. It makes no CUDA calls after
@@ -32,6 +34,10 @@ the next one arrives, so its count is one token behind.
 ## Limits
 
 - Sampled data misses a slot change that is undone within 50 ms.
+- A slot is flagged pinned when nothing can evict it. The others are replaced by a score of recency and use count.
+- Expert reads are counted when the engine reads the file. With `direct_io = false` the page cache can serve them without
+  touching the drive. Models whose graph copies weights from a mapped file (MiniCPM5) report none.
+- VRAM that no graph reports, such as draft models and driver overhead, is not in any region.
 - Slots are listed in slot order. They are not physical VRAM addresses.
 - Exact hit rates and promotions need `expert_promotion` (`auto`/`on`, or `observe` for hits only) on Qwen, or GLM's
   promotion. Other setups show routes only if the engine counts them itself (`route_freq`): MiMo, and GLM or Qwen

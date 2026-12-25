@@ -126,20 +126,23 @@ void qwen4exp_publish_placement(const FullGraph &g) {
   auto *live = zeromoe::live::channel();
   if (!live) return;
   live->graph_clear();
+  using zeromoe::live::kPinned;
+  // Without promotion the startup set never changes.
+  const uint32_t hot_set = g.engine->qwen4exp_expert_promotion >= 2 ? 0 : kPinned;
   const int n_experts = g.engine->model_file.architecture_config.n_experts;
   const int whole = std::clamp(g.device_expert_layers, 0, g.n_layers);
   const int first = g.device_expert_trailing ? g.n_layers - whole : 0;
   for (int l = first; l < first + whole; ++l)
     if (!is_cpu_affinity_layer(l))
-      for (int e = 0; e < n_experts; ++e) live->graph_slot(g.device, l, e, e, SlotState::Ready);
+      for (int e = 0; e < n_experts; ++e) live->graph_slot(g.device, l, e, e, SlotState::Ready, kPinned);
   for (const auto &[layer, ids] : g.split_gpu_expert_ids)
     for (size_t s = 0; s < ids.size(); ++s)
-      live->graph_slot(g.device, layer, static_cast<int>(s), ids[s], SlotState::Ready);
+      live->graph_slot(g.device, layer, static_cast<int>(s), ids[s], SlotState::Ready, hot_set);
   for (const auto &[layer, ids] : g.split_gpu1_expert_ids) {
     const auto it = g.split_gpu_expert_ids.find(layer);
     const size_t base = it == g.split_gpu_expert_ids.end() ? 0 : it->second.size();
     for (size_t s = 0; s < ids.size(); ++s)
-      live->graph_slot(g.gpu1_device, layer, static_cast<int>(base + s), ids[s], SlotState::Ready);
+      live->graph_slot(g.gpu1_device, layer, static_cast<int>(base + s), ids[s], SlotState::Ready, kPinned);
   }
 }
 

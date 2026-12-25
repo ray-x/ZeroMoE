@@ -360,6 +360,7 @@ bool qwen4exp_full_graph_decode_prepare(StreamingEngine &engine, int pos_base,
   }
   if (prefill_arena_source && prefill_arena_source->sched &&
       !prefill_state_handoff) {
+    zeromoe::live::release(prefill_arena_source->sched);
     ggml_backend_sched_free(prefill_arena_source->sched);
     prefill_arena_source->sched = nullptr;
     LOG_INFO("[GGML-QWEN-FULL-DECODE] released completed prefill scheduler "

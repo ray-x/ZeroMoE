@@ -941,6 +941,7 @@ struct CompletionPayloadBinding {
       // qwen4exp_full_graph_run synchronizes before returning.  Avoid calling
       // into the borrowed CUDA backend during process teardown: the shared
       // backend can already be in CUDA runtime shutdown at this point.
+      zeromoe::live::release(sched);
       ggml_backend_sched_free(sched);
       sched = nullptr;
     }
@@ -1021,6 +1022,7 @@ struct CompletionPayloadBinding {
       ggml_backend_buffer_free(expert1.buffer);
     expert1.forget();
     if (dense.buffer && !dense_source_graph) {
+      zeromoe::live::release(dense.buffer);
       ggml_backend_buffer_free(dense.buffer);
     }
     dense.buffer = nullptr;
@@ -1029,14 +1031,17 @@ struct CompletionPayloadBinding {
     dense.used = 0;
     dense.tensors = 0;
     if (dense1.buffer && !dense_source_graph) {
+      zeromoe::live::release(dense1.buffer);
       ggml_backend_buffer_free(dense1.buffer);
     }
     dense1.forget();
     if (state1.buffer) {
+      zeromoe::live::release(state1.buffer);
       ggml_backend_buffer_free(state1.buffer);
     }
     state1.forget();
     if (state.buffer) {
+      zeromoe::live::release(state.buffer);
       ggml_backend_buffer_free(state.buffer);
       state.buffer = nullptr;
     }

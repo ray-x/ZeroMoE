@@ -21,6 +21,7 @@
 #include "expert_cache.hpp"
 #include "graph_config.hpp"
 #include "graph_settings_global.hpp"
+#include "live_telemetry.hpp"
 #include "logger.hpp"
 
 #include <array>
@@ -961,7 +962,9 @@ public:
         dst[k] = arena_.ptr(layer, expert, k);
         if (!dst[k]) return false;
       }
-      return s->read_expert(layer, expert, dst) == ReadStatus::Ok;
+      if (s->read_expert(layer, expert, dst) != ReadStatus::Ok) return false;
+      zeromoe::live::disk_read(layer, expert, pb[0] + pb[1] + pb[2]);
+      return true;
     }
     return false;
   }

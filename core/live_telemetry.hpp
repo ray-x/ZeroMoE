@@ -16,7 +16,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -29,12 +31,17 @@
 namespace zeromoe::live {
 
 constexpr uint64_t kMagic = 0x3156494c454f4d5aull;  // "ZMOELIV1", little-endian
-constexpr uint32_t kVersion = 1;
+constexpr uint32_t kVersion = 2;
 constexpr size_t kHeaderBytes = 4096;
 constexpr uint32_t kStepRing = 512;
+constexpr int kGpuSlots = 8;
+constexpr int kRegionSlots = 8;
 
 enum class Phase : uint32_t { Loading = 0, Idle = 1, Prefill = 2, Decode = 3, Stopping = 4 };
 enum class SlotState : uint32_t { Absent = 0, Free = 1, Ready = 2, Uploading = 3 };
+// VRAM of the engine outside the expert slots, by purpose. What no graph reports stays in the reader's remainder.
+enum class Region : uint32_t { Dense = 0, Context = 1, Graph = 2, PrefillGraph = 3 };
+// kPinned: never chosen for eviction. Other slots are replaced by recency and frequency of use.
 enum SlotFlag : uint32_t { kPinned = 1, kDdrBacked = 2, kPromoted = 4, kActiveArea = 8 };
 enum HeaderFlag : uint32_t {
   kExactHits = 1,   // vram_hits/vram_misses are counted by the engine against the residency each step ran with
@@ -71,12 +78,16 @@ struct Header {
   char family[64];
   uint64_t reserved;
   std::atomic<uint32_t> step_us[kStepRing];  // step i is at i % kStepRing; `steps` is published after it
+  std::atomic<uint64_t> region_bytes[kGpuSlots][kRegionSlots];  // [CUDA device id][Region]
+  uint64_t off_disk;                                            // u32 per expert: reads from the model files
+  std::atomic<uint64_t> disk_reads, disk_bytes;                 // totals of the same reads
 };
 static_assert(std::atomic<uint64_t>::is_always_lock_free && std::atomic<uint32_t>::is_always_lock_free);
 static_assert(offsetof(Header, off_topo) == 32 && offsetof(Header, topo_count) == 88 &&
               offsetof(Header, heartbeat_ms) == 104 && offsetof(Header, prompt_tokens) == 144 &&
               offsetof(Header, steps) == 160 && offsetof(Header, n_gpus) == 208 && offsetof(Header, gpu_bus) == 216 &&
-              offsetof(Header, model) == 376 && offsetof(Header, step_us) == 576 && sizeof(Header) <= kHeaderBytes);
+              offsetof(Header, model) == 376 && offsetof(Header, step_us) == 576 &&
+              offsetof(Header, region_bytes) == 2624 && offsetof(Header, off_disk) == 3136 && sizeof(Header) <= kHeaderBytes);
 
 struct Shape {
   int n_layers = 0, n_experts = 0, topk = 0;
@@ -111,7 +122,8 @@ class Channel {
     const auto align = [](size_t v) { return (v + 63) & ~size_t(63); };
     const size_t topo = kHeaderBytes, graph = align(topo + s.topo_cap * 8), route = align(graph + cells * 8),
                  route_prefill = align(route + cells * 4), ram = align(route_prefill + cells * 4),
-                 layer_bytes = align(ram + cells), total = align(layer_bytes + size_t(s.n_layers) * 8);
+                 layer_bytes = align(ram + cells), disk = align(layer_bytes + size_t(s.n_layers) * 8),
+                 total = align(disk + cells * 4);
     ::unlink(path.c_str());  // a leftover of an earlier process with this pid
     const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) { error = path + ": " + std::strerror(errno); return false; }
@@ -134,7 +146,7 @@ class Channel {
     h_->n_layers = uint32_t(s.n_layers); h_->n_experts = uint32_t(s.n_experts); h_->topk = uint32_t(s.topk);
     h_->topo_cap = uint32_t(s.topo_cap); h_->graph_cap = uint32_t(cells);
     h_->off_topo = topo; h_->off_graph = graph; h_->off_route = route; h_->off_route_prefill = route_prefill;
-    h_->off_ram = ram; h_->off_layer_bytes = layer_bytes; h_->total_bytes = total;
+    h_->off_ram = ram; h_->off_layer_bytes = layer_bytes; h_->off_disk = disk; h_->total_bytes = total;
     h_->start_ms = now_ms();
     h_->heartbeat_ms = h_->start_ms;
     std::snprintf(h_->model, sizeof h_->model, "%s", s.model.c_str());
@@ -223,6 +235,29 @@ class Channel {
     h_->graph_count.store(h_->graph_cap, std::memory_order_relaxed);
   }
 
+  // ---- VRAM regions: a buffer (or scheduler) is known by its address until it is released ----
+  void claim(const void *key, int gpu, Region region, size_t bytes) {
+    if (!key || gpu < 0 || gpu >= kGpuSlots) return;
+    std::lock_guard<std::mutex> lock(claims_mu_);
+    drop(key);
+    if (!bytes) return;
+    claims_[key] = {gpu, region, bytes};
+    h_->region_bytes[gpu][uint32_t(region)].fetch_add(bytes, std::memory_order_relaxed);
+  }
+  void release(const void *key) {
+    std::lock_guard<std::mutex> lock(claims_mu_);
+    drop(key);
+  }
+
+  // ---- one expert (or some of its planes) read from the model files; any thread ----
+  void disk_read(int layer, int expert, size_t bytes) {
+    if (layer < 0 || layer >= layers() || expert < 0 || expert >= experts()) return;
+    reinterpret_cast<std::atomic<uint32_t> *>(base_ + h_->off_disk)[size_t(layer) * size_t(experts()) + size_t(expert)]
+        .fetch_add(1, std::memory_order_relaxed);
+    h_->disk_reads.fetch_add(1, std::memory_order_relaxed);
+    h_->disk_bytes.fetch_add(bytes, std::memory_order_relaxed);
+  }
+
   // ---- routing ----
   void route(int layer, int expert, bool prefill = false) {
     if (layer < 0 || layer >= layers() || expert < 0 || expert >= experts()) return;
@@ -237,6 +272,15 @@ class Channel {
   bool direct_routes() const { return direct_routes_.load(std::memory_order_relaxed); }
 
  private:
+  struct Claim { int gpu; Region region; size_t bytes; };
+  void drop(const void *key) {
+    const auto it = claims_.find(key);
+    if (it == claims_.end()) return;
+    h_->region_bytes[it->second.gpu][uint32_t(it->second.region)].fetch_sub(it->second.bytes, std::memory_order_relaxed);
+    claims_.erase(it);
+  }
+  std::mutex claims_mu_;
+  std::unordered_map<const void *, Claim> claims_;
   std::atomic<uint64_t> *words(uint64_t off) { return reinterpret_cast<std::atomic<uint64_t> *>(base_ + off); }
   uint8_t *base_ = nullptr;
   size_t bytes_ = 0;
@@ -283,5 +327,15 @@ class TailProgress {
 // request runs.
 inline std::atomic<Channel *> g_channel{nullptr};
 inline Channel *channel() { return g_channel.load(std::memory_order_acquire); }
+
+inline void claim(const void *key, int gpu, Region region, size_t bytes) {
+  if (auto *live = channel()) live->claim(key, gpu, region, bytes);
+}
+inline void release(const void *key) {
+  if (auto *live = channel()) live->release(key);
+}
+inline void disk_read(int layer, int expert, size_t bytes) {
+  if (auto *live = channel()) live->disk_read(layer, expert, bytes);
+}
 
 }  // namespace zeromoe::live
