@@ -1,0 +1,20 @@
+# NemoChonk Flash 422B-A24B (Mistral 5 Flash Preview): dense weights, KV and recurrent state on GPU 0, the hottest experts
+# in the VRAM of both GPUs, all other experts in DDR (docs/models/nemochonk-flash.md).
+model_path = "/llm/models/NemoChonk-Flash-422B-A24B-Preview-GSQ-RCO-GGUF/NemoChonk-Flash-422B-A24B-Preview-GSQ-RCO-IQ2_XXS-00001-of-00003.gguf"
+context_size = 8192
+max_new_tokens = 512
+temperature = 0.0
+enable_thinking = true
+reasoning_effort = "high"
+host_ram_gb = 16.0
+ram_preload_all_experts = false
+direct_io = false
+drop_pages = false
+use_active_layer_area = false
+omp_max_threads = 9
+
+[[gpus]]
+device_id = 0
+name = "NVIDIA GeForce RTX 3090"
+role = "dense+moe"
+vram_gb = 24.0
