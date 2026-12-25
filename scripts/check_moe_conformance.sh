@@ -76,7 +76,7 @@ done
 # Direct environment reads of GLM/Ling graph knobs may only shrink. What remains are experimental and
 # diagnostic switches (dynamic cache heat, pilot ridge, GPU1 hot-set usage, dumps, traces); tunables of the
 # supported configurations come from graph_settings.hpp, so a new one goes there.
-GLM_ENV_READS=$(grep -rEh 'graphcfg::(env|flag_on|flag_unless_off|integer|atoi_or|atof_or)\("ZEROMOE_(GLM5NEXT|LING)_' models | wc -l)
+GLM_ENV_READS=$({ grep -rEh 'graphcfg::(env|flag_on|flag_unless_off|integer|atoi_or|atof_or)\("ZEROMOE_(GLM5NEXT|LING)_' models || true; } | wc -l)
 GLM_ENV_READS_MAX=81
 if (( GLM_ENV_READS > GLM_ENV_READS_MAX )); then
   echo "FAIL: $GLM_ENV_READS direct ZEROMOE_GLM5NEXT_/LING_ env reads (max $GLM_ENV_READS_MAX): add the knob to graph_settings.hpp"; fail=1
