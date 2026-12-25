@@ -1,0 +1,291 @@
+#include "mlx_iq.hpp"
+
+#include "mlx_iq_grids.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <map>
+#include <stdexcept>
+#include <vector>
+
+namespace zeromoe::mlx {
+namespace {
+
+constexpr int kBlock = 256; // values per block, in 8 parts of 32
+
+size_t block_bytes(IqType type) {
+  switch (type) {
+  case IqType::IQ2_XXS: return 66;
+  case IqType::IQ2_XS: return 74;
+  case IqType::IQ1_S: return 50;
+  case IqType::IQ1_M: return 56;
+  }
+  throw std::runtime_error("unknown IQ type");
+}
+
+float half(uint32_t h) {
+  const int exponent = (h >> 10) & 31, mantissa = h & 1023;
+  const float sign = (h & 0x8000) ? -1.0f : 1.0f;
+  return exponent == 0 ? sign * std::ldexp(float(mantissa), -24)
+                       : sign * std::ldexp(float(mantissa + 1024), exponent - 25);
+}
+
+uint32_t u16(const uint8_t *p) { return uint32_t(p[0]) | uint32_t(p[1]) << 8; }
+
+// Eight values of one IQ2 code; the eighth sign makes the number of minus
+// signs even.
+void iq2_part(uint16_t code, uint32_t signs, float scale, float *dst) {
+  static constexpr float kMagnitude[3] = {8, 25, 43};
+  signs |= uint32_t(__builtin_popcount(signs) & 1) << 7;
+  for (int j = 0; j < 8; ++j)
+    dst[j] = scale * kMagnitude[(code >> (2 * j)) & 3] *
+             ((signs >> j) & 1 ? -1.0f : 1.0f);
+}
+
+void iq1_part(uint32_t index, float shift, float scale, float *dst) {
+  for (int j = 0; j < 8; ++j)
+    dst[j] = scale * (float((kIq1Grid[index] >> (2 * j)) & 3) - 1.0f + shift);
+}
+
+// Part `s` (32 values) of one block.
+void decode_part(IqType type, const uint8_t *b, int s, float *dst) {
+  if (type == IqType::IQ2_XXS) {
+    const uint8_t *q = b + 2 + 8 * s;
+    const uint32_t tail = u16(q + 4) | u16(q + 6) << 16;
+    const float scale = half(u16(b)) * (0.5f + float(tail >> 28)) * 0.25f;
+    for (int g = 0; g < 4; ++g)
+      iq2_part(kIq2xxsGrid[q[g]], (tail >> (7 * g)) & 127, scale, dst + 8 * g);
+  } else if (type == IqType::IQ2_XS) {
+    const uint8_t *q = b + 2 + 8 * s;
+    const uint32_t scales = b[66 + s];
+    for (int g = 0; g < 4; ++g) {
+      const uint32_t v = u16(q + 2 * g);
+      const uint32_t n = g < 2 ? scales & 15 : scales >> 4;
+      iq2_part(kIq2xsGrid[v & 511], v >> 9,
+               half(u16(b)) * (0.5f + float(n)) * 0.25f, dst + 8 * g);
+    }
+  } else if (type == IqType::IQ1_S) {
+    const uint8_t *q = b + 2 + 4 * s;
+    const uint32_t h = u16(b + 34 + 2 * s);
+    const float scale = half(u16(b)) * float(2 * ((h >> 12) & 7) + 1);
+    for (int g = 0; g < 4; ++g)
+      iq1_part(q[g] | ((h >> (3 * g)) & 7) << 8, h & 0x8000 ? -0.125f : 0.125f,
+               scale, dst + 8 * g);
+  } else {
+    const uint8_t *q = b + 4 * s, *h = b + 32 + 2 * s, *sc = b + 48;
+    const float d = half(u16(sc) >> 12 | (u16(sc + 2) >> 12) << 4 |
+                         (u16(sc + 4) >> 12) << 8 | (u16(sc + 6) >> 12) << 12);
+    const uint32_t steps = u16(sc + 2 * (s / 2)) >> (6 * (s % 2));
+    for (int g = 0; g < 4; ++g) {
+      const uint32_t n = h[g / 2] >> (4 * (g % 2));
+      iq1_part(q[g] | (n & 7) << 8, n & 8 ? -0.125f : 0.125f,
+               d * float(2 * ((steps >> (3 * (g / 2))) & 7) + 1), dst + 8 * g);
+    }
+  }
+}
+
+// Code book as one byte per value, eight per entry.
+mx::array code_book(IqType type) {
+  static std::map<int, mx::array> made;
+  const bool one_bit = type == IqType::IQ1_S || type == IqType::IQ1_M;
+  const int key = one_bit ? 1 : type == IqType::IQ2_XS ? 2 : 3;
+  if (const auto it = made.find(key); it != made.end())
+    return it->second;
+  const uint16_t *grid = key == 1 ? kIq1Grid : key == 2 ? kIq2xsGrid : kIq2xxsGrid;
+  const int entries = key == 1 ? 2048 : key == 2 ? 512 : 256;
+  std::vector<int8_t> bytes;
+  for (int i = 0; i < entries; ++i)
+    for (int j = 0; j < 8; ++j) {
+      const int code = (grid[i] >> (2 * j)) & 3;
+      bytes.push_back(int8_t(one_bit ? code - 1 : code == 0 ? 8 : code == 1 ? 25 : 43));
+    }
+  return made.emplace(key, mx::array(bytes.begin(), shape_of({entries, 8}), mx::int8))
+      .first->second;
+}
+
+// part(b, s, y, book): dot product of part s of block b with 32 inputs.
+const char *const kHeader = R"(
+inline uint u16(const device uchar *p) { return uint(p[0]) | uint(p[1]) << 8; }
+
+inline float iq2_dot(const device char4 *e, uint signs, thread const float4 *y) {
+  signs |= (popcount(signs) & 1) << 7;
+  const uint4 bit = uint4(1, 2, 4, 8);
+  const float4 lo = select(y[0], -y[0], (signs & bit) != 0);
+  const float4 hi = select(y[1], -y[1], ((signs >> 4) & bit) != 0);
+  return dot(lo, float4(e[0])) + dot(hi, float4(e[1]));
+}
+
+inline float iq1_dot(const device char4 *e, thread const float4 *y, float sum,
+                     float shift) {
+  return dot(y[0], float4(e[0])) + dot(y[1], float4(e[1])) + shift * sum;
+}
+
+inline float part_dot(const device uchar *b, uint s, thread const float4 *y,
+                      thread const float *sums, const device char4 *book) {
+#if IQ_TYPE == 16
+  const device uchar *q = b + 2 + 8 * s;
+  const uint tail = u16(q + 4) | u16(q + 6) << 16;
+  float sum = 0;
+  for (uint g = 0; g < 4; ++g)
+    sum += iq2_dot(book + 2 * uint(q[g]), (tail >> (7 * g)) & 127, y + 2 * g);
+  return sum * float(as_type<half>(ushort(u16(b)))) * (0.5f + float(tail >> 28)) * 0.25f;
+#elif IQ_TYPE == 17
+  const device uchar *q = b + 2 + 8 * s;
+  const uint scales = b[66 + s];
+  float2 sum = 0;
+  for (uint g = 0; g < 4; ++g) {
+    const uint v = u16(q + 2 * g);
+    sum[g / 2] += iq2_dot(book + 2 * (v & 511), v >> 9, y + 2 * g);
+  }
+  return dot(sum, 0.5f + float2(scales & 15, scales >> 4)) *
+         float(as_type<half>(ushort(u16(b)))) * 0.25f;
+#elif IQ_TYPE == 19
+  const device uchar *q = b + 2 + 4 * s;
+  const uint h = u16(b + 34 + 2 * s);
+  const float shift = h & 0x8000 ? -0.125f : 0.125f;
+  float sum = 0;
+  for (uint g = 0; g < 4; ++g)
+    sum += iq1_dot(book + 2 * (uint(q[g]) | ((h >> (3 * g)) & 7) << 8), y + 2 * g,
+                   sums[g], shift);
+  return sum * float(as_type<half>(ushort(u16(b)))) * float(2 * ((h >> 12) & 7) + 1);
+#else
+  const device uchar *q = b + 4 * s, *h = b + 32 + 2 * s, *sc = b + 48;
+  const uint d = u16(sc) >> 12 | (u16(sc + 2) >> 12) << 4 |
+                 (u16(sc + 4) >> 12) << 8 | (u16(sc + 6) >> 12) << 12;
+  const uint steps = u16(sc + 2 * (s / 2)) >> (6 * (s % 2));
+  float2 sum = 0;
+  for (uint g = 0; g < 4; ++g) {
+    const uint n = uint(h[g / 2]) >> (4 * (g % 2));
+    sum[g / 2] += iq1_dot(book + 2 * (uint(q[g]) | (n & 7) << 8), y + 2 * g, sums[g],
+                          n & 8 ? -0.125f : 0.125f);
+  }
+  return dot(sum, float2(2 * (steps & 7) + 1, 2 * ((steps >> 3) & 7) + 1)) *
+         float(as_type<half>(ushort(d)));
+#endif
+}
+)";
+
+// One SIMD group computes ROWS * SHARE output rows for one pair. Its threads
+// split the columns; when there are fewer than 32 parts, SHARE groups of
+// threads take different rows instead of idling.
+const char *const kSource = R"(
+  const uint lane = simd_lane % PARTS_AT_ONCE, share = simd_lane / PARTS_AT_ONCE;
+  const uint pair = threadgroup_position_in_grid.y;
+  const uint first = threadgroup_position_in_grid.x * ROWS * SHARE;
+  const device uchar *m =
+      matrices + ulong(which[pair]) * (ulong(OUT) * ROW_BYTES) +
+      ulong(first + share * ROWS) * ROW_BYTES;
+  const device float *in = x + ulong(token[pair]) * COLUMNS;
+  float acc[ROWS] = {0};
+  for (uint p = lane; p < COLUMNS / 32; p += PARTS_AT_ONCE) {
+    float4 y[8];
+    for (uint i = 0; i < 8; ++i)
+      y[i] = float4(in[32 * p + 4 * i], in[32 * p + 4 * i + 1],
+                    in[32 * p + 4 * i + 2], in[32 * p + 4 * i + 3]);
+    float sums[4];
+    for (uint g = 0; g < 4; ++g)
+      sums[g] = dot(y[2 * g] + y[2 * g + 1], float4(1));
+    const device uchar *b = m + (p / 8) * BLOCK_BYTES;
+    for (uint r = 0; r < ROWS; ++r)
+      acc[r] += part_dot(b + r * ROW_BYTES, p % 8, y, sums,
+                         (const device char4 *)book);
+  }
+  for (uint s = 0; s < SHARE; ++s)
+    for (uint r = 0; r < ROWS; ++r) {
+      const float total = simd_sum(share == s ? acc[r] : 0.0f);
+      if (simd_lane == 0)
+        out[ulong(pair) * OUT + first + s * ROWS + r] = total;
+    }
+)";
+
+mx::array on_cpu(IqType type, const mx::array &matrices, const mx::array &x,
+                 const mx::array &token, const mx::array &which) {
+  const mx::array m = mx::contiguous(matrices), in = mx::contiguous(x);
+  const mx::array t = mx::contiguous(token), w = mx::contiguous(which);
+  mx::eval(m, in, t, w);
+  const int rows = m.shape(1), columns = in.shape(1), pairs = int(t.size());
+  const size_t row_bytes = size_t(m.shape(2));
+  std::vector<float> out(size_t(pairs) * size_t(rows)), v(static_cast<size_t>(columns));
+  // By matrix, so that each row is decoded once.
+  std::map<uint32_t, std::vector<int>> users;
+  for (int p = 0; p < pairs; ++p)
+    users[w.data<uint32_t>()[p]].push_back(p);
+  for (const auto &[matrix, ps] : users)
+    for (int r = 0; r < rows; ++r) {
+      iq_decode_row(type,
+                    m.data<uint8_t>() +
+                        (size_t(matrix) * size_t(rows) + size_t(r)) * row_bytes,
+                    v.data(), columns);
+      for (const int p : ps) {
+        const float *a = in.data<float>() + size_t(t.data<uint32_t>()[p]) * size_t(columns);
+        float sum = 0;
+        for (int i = 0; i < columns; ++i)
+          sum += a[i] * v[size_t(i)];
+        out[size_t(p) * size_t(rows) + size_t(r)] = sum;
+      }
+    }
+  return mx::array(out.begin(), shape_of({pairs, rows}), mx::float32);
+}
+
+} // namespace
+
+bool is_iq_type(uint32_t t) { return t == 16 || t == 17 || t == 19 || t == 29; }
+
+size_t iq_row_bytes(IqType type, int columns) {
+  if (columns <= 0 || columns % kBlock)
+    throw std::runtime_error("IQ rows hold a multiple of 256 values");
+  return size_t(columns / kBlock) * block_bytes(type);
+}
+
+void iq_decode_row(IqType type, const uint8_t *src, float *dst, int columns) {
+  const size_t bytes = block_bytes(type);
+  for (int at = 0; at < columns; at += kBlock, src += bytes)
+    for (int s = 0; s < 8; ++s)
+      decode_part(type, src, s, dst + at + 32 * s);
+}
+
+mx::array iq_gather_mm(IqType type, const mx::array &matrices,
+                       const mx::array &x, const mx::array &token,
+                       const mx::array &which) {
+  const int rows = matrices.shape(1), columns = x.shape(1);
+  constexpr int kRows = 4;
+  const int at_once = std::min(32, columns / 32), share = 32 / at_once;
+  if (matrices.ndim() != 3 || x.ndim() != 2 || token.size() != which.size() ||
+      size_t(matrices.shape(2)) != iq_row_bytes(type, columns) ||
+      32 % at_once != 0 || rows % (kRows * share) != 0)
+    throw std::runtime_error("unsupported shape for an IQ product");
+  const mx::array in = mx::astype(x, mx::float32);
+  if (mx::default_device().type != mx::Device::gpu)
+    return on_cpu(type, matrices, in, token, which);
+
+  static std::map<int, mx::fast::CustomKernelFunction> kernels;
+  auto it = kernels.find(int(type));
+  if (it == kernels.end())
+    it = kernels
+             .emplace(int(type),
+                      mx::fast::metal_kernel(
+                          "zeromoe_iq_" + std::to_string(int(type)),
+                          {"matrices", "x", "token", "which", "book"}, {"out"},
+                          std::string("  const uint simd_lane = "
+                                      "thread_index_in_simdgroup;\n") + kSource,
+                          "#define IQ_TYPE " + std::to_string(int(type)) + "\n" +
+                              kHeader))
+             .first;
+  const int pairs = int(token.size());
+  return it->second(
+      {matrices, in, mx::flatten(token), mx::flatten(which), code_book(type)},
+      {shape_of({pairs, rows})}, {mx::float32},
+      std::make_tuple(32 * rows / (kRows * share), pairs, 1),
+      std::make_tuple(32, 1, 1),
+      {{"OUT", rows},
+       {"COLUMNS", columns},
+       {"ROW_BYTES", int(matrices.shape(2))},
+       {"BLOCK_BYTES", int(block_bytes(type))},
+       {"ROWS", kRows},
+       {"SHARE", share},
+       {"PARTS_AT_ONCE", at_once}},
+      std::nullopt, false, {})[0];
+}
+
+} // namespace zeromoe::mlx
