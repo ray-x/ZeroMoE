@@ -223,6 +223,7 @@ if(ZEROMOE_MLX_ONLY AND ZEROMOE_MLX)
         backends/mlx/mlx_iq.cpp
         backends/mlx/mlx_delta_net.cpp
         backends/mlx/mlx_qwen4.cpp
+        backends/mlx/mlx_qwen4_ops.cpp
         backends/mlx/mlx_dspark.cpp
         backends/mlx/mlx_minicpm5.cpp
         backends/mlx/mlx_model.cpp
@@ -268,6 +269,9 @@ if(ZEROMOE_MLX_ONLY AND ZEROMOE_MLX)
     add_executable(mlx_delta_net_test tests/test_mlx_delta_net.cpp)
     target_link_libraries(mlx_delta_net_test PRIVATE zeromoe_mlx_runtime)
     add_test(NAME mlx_delta_net COMMAND mlx_delta_net_test)
+    add_executable(mlx_qwen4_ops_test tests/test_mlx_qwen4_ops.cpp)
+    target_link_libraries(mlx_qwen4_ops_test PRIVATE zeromoe_mlx_runtime)
+    add_test(NAME mlx_qwen4_ops COMMAND mlx_qwen4_ops_test)
     add_executable(mlx_iq_test tests/test_mlx_iq.cpp)
     target_link_libraries(mlx_iq_test PRIVATE zeromoe_mlx_runtime)
     add_test(NAME mlx_iq COMMAND mlx_iq_test)
@@ -1588,6 +1592,7 @@ else()
             backends/mlx/mlx_iq.cpp
             backends/mlx/mlx_delta_net.cpp
             backends/mlx/mlx_qwen4.cpp
+            backends/mlx/mlx_qwen4_ops.cpp
             backends/mlx/mlx_dspark.cpp
             backends/mlx/mlx_minicpm5.cpp
             backends/mlx/mlx_model.cpp
@@ -1639,6 +1644,9 @@ else()
         add_executable(mlx_delta_net_test tests/test_mlx_delta_net.cpp)
         target_link_libraries(mlx_delta_net_test PRIVATE zeromoe_mlx_runtime)
         add_test(NAME mlx_delta_net COMMAND mlx_delta_net_test)
+        add_executable(mlx_qwen4_ops_test tests/test_mlx_qwen4_ops.cpp)
+        target_link_libraries(mlx_qwen4_ops_test PRIVATE zeromoe_mlx_runtime)
+        add_test(NAME mlx_qwen4_ops COMMAND mlx_qwen4_ops_test)
         add_executable(mlx_iq_test tests/test_mlx_iq.cpp)
         target_link_libraries(mlx_iq_test PRIVATE zeromoe_mlx_runtime)
         add_test(NAME mlx_iq COMMAND mlx_iq_test)

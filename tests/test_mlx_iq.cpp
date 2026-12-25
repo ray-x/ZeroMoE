@@ -3,6 +3,7 @@
 // With --bench: time per product at the sizes of one Qwen4-35B token.
 #include "mlx_iq.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -52,71 +53,103 @@ bool decoder(IqType type, uint64_t expected) {
   return h == expected;
 }
 
-bool product(IqType type, int rows, int columns) {
-  const int matrices = 5, tokens = 3;
+bool product(IqType type, int rows, int columns, bool two) {
+  const int matrices = 5, tokens = 3, pairs = 11;
   const size_t row_bytes = iq_row_bytes(type, columns);
-  const std::vector<uint8_t> b =
-      blocks(type, size_t(matrices) * size_t(rows) * size_t(columns / 256));
+  const size_t count = size_t(matrices) * size_t(rows) * size_t(columns / 256);
+  const std::vector<uint8_t> a = blocks(type, count), b = blocks(type, count);
   std::vector<float> x(size_t(tokens) * size_t(columns));
   for (float &e : x)
     e = float(int(next() >> 16) - 32768) / 16384.0f;
-  const std::vector<uint32_t> token{0, 2, 1, 1, 2, 0, 2}, which{4, 0, 3, 1, 1, 2, 4};
-  const mx::array out = iq_gather_mm(
-      type, mx::array(b.begin(), shape_of({matrices, rows, int64_t(row_bytes)}), mx::uint8),
-      mx::array(x.begin(), shape_of({tokens, columns}), mx::float32),
-      mx::array(token.begin(), shape_of({7}), mx::uint32),
-      mx::array(which.begin(), shape_of({7}), mx::uint32));
+  // Runs of equal matrices, also across the kernel's groups of 8 pairs.
+  const std::vector<uint32_t> token{0, 2, 1, 1, 2, 0, 2, 1, 0, 2, 1};
+  const std::vector<uint32_t> which{4, 0, 0, 3, 1, 1, 1, 2, 2, 2, 4};
+  const std::vector<uint32_t> place{3, 0, 10, 1, 2, 9, 4, 8, 5, 7, 6};
+  const auto stack = [&](const std::vector<uint8_t> &v) {
+    return mx::array(v.begin(), shape_of({matrices, rows, int64_t(row_bytes)}), mx::uint8);
+  };
+  const auto ids = [&](const std::vector<uint32_t> &v) {
+    return mx::array(v.begin(), shape_of({pairs}), mx::uint32);
+  };
+  const mx::array out = iq_products(
+      type, stack(a), two ? std::optional<mx::array>(stack(b)) : std::nullopt,
+      mx::array(x.begin(), shape_of({tokens, columns}), mx::float32), ids(token),
+      ids(which), ids(place));
   mx::eval(out);
   double worst = 0;
   std::vector<float> v(static_cast<size_t>(columns));
-  for (size_t p = 0; p < 7; ++p)
-    for (int r = 0; r < rows; ++r) {
-      iq_decode_row(type, b.data() + (size_t(which[p]) * size_t(rows) + size_t(r)) * row_bytes,
-                    v.data(), columns);
-      double sum = 0, size = 0;
-      for (int i = 0; i < columns; ++i) {
-        const double t = double(v[size_t(i)]) * double(x[token[p] * size_t(columns) + size_t(i)]);
-        sum += t;
-        size += std::abs(t);
-      }
-      const double got = double(out.data<float>()[p * size_t(rows) + size_t(r)]);
-      worst = std::max(worst, std::isfinite(got) ? std::abs(got - sum) / size : 1.0);
+  const auto exact = [&](const std::vector<uint8_t> &m, size_t p, int r, double &size) {
+    iq_decode_row(type, m.data() + (size_t(which[p]) * size_t(rows) + size_t(r)) * row_bytes,
+                  v.data(), columns);
+    double sum = 0;
+    size = 0;
+    for (int i = 0; i < columns; ++i) {
+      const double t = double(v[size_t(i)]) * double(x[token[p] * size_t(columns) + size_t(i)]);
+      sum += t;
+      size += std::abs(t);
     }
-  std::printf("type %d, %d x %d: largest error %.1e of the summed magnitudes\n",
-              int(type), rows, columns, worst);
+    return sum;
+  };
+  for (size_t p = 0; p < size_t(pairs); ++p)
+    for (int r = 0; r < rows; ++r) {
+      double size = 0, other = 0;
+      double want = exact(a, p, r, size);
+      if (two) {
+        const double up = exact(b, p, r, other);
+        want = want / (1 + std::exp(-want)) * up;
+        size *= 1.1 * other;
+      }
+      const double got = double(out.data<float>()[place[p] * size_t(rows) + size_t(r)]);
+      worst = std::max(worst, std::isfinite(got) ? std::abs(got - want) / size : 1.0);
+    }
+  std::printf("type %d, %d x %d%s: largest error %.1e of the summed magnitudes\n",
+              int(type), rows, columns, two ? ", gated" : "", worst);
   return worst < 2e-6;
 }
 
-void bench(IqType type, int rows, int columns, int tokens) {
+void bench(IqType type, int rows, int columns, int tokens, bool two) {
   const int matrices = 256, pairs = 8 * tokens;
   const std::vector<uint8_t> b =
       blocks(type, size_t(matrices) * size_t(rows) * size_t(columns / 256));
-  const mx::array m(b.begin(), shape_of({matrices, rows, int64_t(iq_row_bytes(type, columns))}),
-                    mx::uint8);
-  const mx::array x = mx::random::normal(shape_of({tokens, columns}));
-  std::vector<uint32_t> token, which;
+  const auto stack = [&] {
+    mx::array m(b.begin(), shape_of({matrices, rows, int64_t(iq_row_bytes(type, columns))}),
+                mx::uint8);
+    m.eval();
+    return m;
+  };
+  const mx::array first = stack(), second = stack();
+  const mx::array x = mx::astype(mx::random::normal(shape_of({tokens, columns})), mx::float16);
+  std::vector<uint32_t> which, order(static_cast<size_t>(pairs)), token;
   for (int p = 0; p < pairs; ++p) {
-    token.push_back(uint32_t(p / 8));
     which.push_back(next() >> 24);
+    order[size_t(p)] = uint32_t(p);
   }
+  if (tokens > 1)
+    std::sort(which.begin(), which.end());
+  for (int p = 0; p < pairs; ++p)
+    token.push_back(next() % uint32_t(tokens));
   const mx::array t(token.begin(), shape_of({pairs}), mx::uint32);
   const mx::array w(which.begin(), shape_of({pairs}), mx::uint32);
-  mx::eval(m, x, t, w);
+  const mx::array o(order.begin(), shape_of({pairs}), mx::uint32);
+  mx::eval(x, t, w, o);
   double best = 1e9;
-  for (int round = 0; round < 8; ++round) {
+  const int chain = tokens > 64 ? 10 : 40;
+  for (int round = 0; round < 6; ++round) {
     // A chain, as in a model: every product waits for the one before.
     const auto start = std::chrono::steady_clock::now();
     mx::array carry = x;
-    for (int i = 0; i < 40; ++i) {
-      const mx::array y = iq_gather_mm(type, m, carry, t, w);
-      carry = mx::add(x, mx::multiply(mx::sum(y), mx::array(1e-9f)));
+    for (int i = 0; i < chain; ++i) {
+      const mx::array y = iq_products(type, first,
+                                      two ? std::optional<mx::array>(second) : std::nullopt,
+                                      carry, t, w, o);
+      carry = mx::astype(mx::add(x, mx::multiply(mx::sum(y), mx::array(1e-12f))), mx::float16);
     }
     mx::eval(carry);
     best = std::min(best, std::chrono::duration<double, std::milli>(
                               std::chrono::steady_clock::now() - start).count());
   }
-  std::printf("type %d, %d x %d, %d token(s): %.3f ms per product\n", int(type),
-              rows, columns, tokens, best / 40);
+  std::printf("type %d, %d x %d%s, %d token(s): %.3f ms\n", int(type), rows, columns,
+              two ? ", gated" : "", tokens, best / chain);
 }
 
 } // namespace
@@ -127,17 +160,17 @@ int main(int argc, char **argv) {
   ok &= decoder(IqType::IQ1_S, 0xe040c2843600ad83ull);
   ok &= decoder(IqType::IQ1_M, 0x94ae37157d04fd83ull);
   for (const IqType type : {IqType::IQ2_XXS, IqType::IQ2_XS, IqType::IQ1_S, IqType::IQ1_M}) {
-    ok &= product(type, 512, 2048);
-    ok &= product(type, 2048, 512);
-    ok &= product(type, 64, 256);
+    ok &= product(type, 512, 2048, true);
+    ok &= product(type, 2048, 512, false);
+    ok &= product(type, 64, 256, false);
   }
   if (argc > 1 && std::string(argv[1]) == "--bench")
-    for (const int tokens : {1, 8, 64}) {
-      bench(IqType::IQ1_S, 512, 2048, tokens);
-      bench(IqType::IQ1_M, 512, 2048, tokens);
-      bench(IqType::IQ2_XXS, 512, 2048, tokens);
-      bench(IqType::IQ2_XXS, 2048, 512, tokens);
-      bench(IqType::IQ2_XS, 2048, 512, tokens);
+    for (const int tokens : {1, 32, 256}) {
+      bench(IqType::IQ1_S, 512, 2048, tokens, true);
+      bench(IqType::IQ1_M, 512, 2048, tokens, true);
+      bench(IqType::IQ2_XXS, 512, 2048, tokens, true);
+      bench(IqType::IQ2_XXS, 2048, 512, tokens, false);
+      bench(IqType::IQ2_XS, 2048, 512, tokens, false);
     }
   std::puts(ok ? "PASS: MLX IQ formats" : "FAIL: MLX IQ formats");
   return ok ? 0 : 1;

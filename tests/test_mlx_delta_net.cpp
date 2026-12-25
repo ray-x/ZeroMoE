@@ -47,6 +47,8 @@ int main() {
     hi[0] = to;
     return mx::slice(a, lo, hi);
   };
+  const auto flat = [&](const mx::array &a) { return mx::reshape(a, {tokens, -1}); };
+  const mx::array qkv = mx::concatenate({flat(q), flat(k), flat(v)}, 1);
   bool ok = true;
   for (const int split : {tokens, 3}) {
     std::vector<mx::array> outs;
@@ -54,8 +56,8 @@ int main() {
     for (int at = 0; at < tokens; at += split) {
       const int to = std::min(tokens, at + split);
       const auto [out, after] =
-          gated_delta_net(part(q, at, to), part(k, at, to), part(v, at, to),
-                          part(gate, at, to), part(beta, at, to), next);
+          gated_delta_net(part(qkv, at, to), key_heads, part(gate, at, to),
+                          part(beta, at, to), next);
       outs.push_back(out);
       next = after;
     }

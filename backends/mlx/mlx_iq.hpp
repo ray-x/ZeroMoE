@@ -18,14 +18,18 @@ size_t iq_row_bytes(IqType type, int columns); // columns: a multiple of 256
 // Decodes `columns` values, the reference for the Metal kernel.
 void iq_decode_row(IqType type, const uint8_t *src, float *dst, int columns);
 
-// For each pair p: out[p] = matrices[which[p]] * x[token[p]].
-//   matrices  [n, rows, iq_row_bytes(columns)], uint8
-//   x         [tokens, columns], converted to float32
-//   token, which  [pairs], uint32
+// Products of stacked matrices with chosen rows of x. For each i:
+//   out[place[i]] = A[which[i]] * x[token[i]], and with `second` given
+//   out[place[i]] = silu(A[which[i]] * x[token[i]]) * (B[which[i]] * x[token[i]])
+// Equal neighbours in `which` share the decoding, so sort it for large batches.
+//   first, second  [n, rows, iq_row_bytes(columns)], uint8, same type
+//   x              [tokens, columns], half or float32
+//   token, which, place  [pairs], uint32; place is a permutation
 // Returns [pairs, rows], float32. Lazy on the GPU; on MLX's CPU device the
-// indices and matrices are evaluated and decoded on the spot.
-mx::array iq_gather_mm(IqType type, const mx::array &matrices,
-                       const mx::array &x, const mx::array &token,
-                       const mx::array &which);
+// inputs are evaluated and decoded on the spot.
+mx::array iq_products(IqType type, const mx::array &first,
+                      const std::optional<mx::array> &second, const mx::array &x,
+                      const mx::array &token, const mx::array &which,
+                      const mx::array &place);
 
 } // namespace zeromoe::mlx

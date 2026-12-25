@@ -3,11 +3,13 @@
 #include "mlx_delta_net.hpp"
 #include "mlx_gguf.hpp"
 #include "mlx_iq.hpp"
+#include "mlx_qwen4_ops.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <future>
 #include <map>
 #include <optional>
 #include <stdexcept>
@@ -109,6 +111,11 @@ struct Experts {
   IqType gate_type{}, up_type{}, down_type{};
 };
 
+// A block's input and the logits that scale its output per stream.
+struct Mixed {
+  mx::array x, low;
+};
+
 struct Layer {
   Mixer attention_mixer, ffn_mixer;
   bool recurrent = false;
@@ -126,7 +133,7 @@ struct Layer {
   mx::array history = empty_array(), state = empty_array();
 
   MlxQuantizedWeight out;
-  mx::array router = empty_array(), shared_router = empty_array();
+  mx::array router = empty_array(); // [experts + 1, hidden], the shared expert last
   MlxQuantizedWeight shared_gate, shared_up, shared_down;
   Experts experts;
 };
@@ -152,6 +159,22 @@ mx::array full(const mx::array &x) { return mx::astype(x, mx::float32); }
 
 mx::array silu(const mx::array &x) { return mx::multiply(x, mx::sigmoid(x)); }
 
+// Element-wise steps, fused into one GPU kernel each.
+std::vector<mx::array> scaled_silu(const std::vector<mx::array> &in) {
+  return {mx::astype(silu(mx::multiply(full(in[0]), in[1])), kHalf)};
+}
+std::vector<mx::array> gated_silu(const std::vector<mx::array> &in) {
+  return {mx::multiply(silu(in[0]), in[1])};
+}
+std::vector<mx::array> output_gate(const std::vector<mx::array> &in) {
+  return {mx::astype(mx::multiply(full(in[0]), mx::sigmoid(full(in[1]))), kHalf)};
+}
+std::vector<mx::array> decay_and_rate(const std::vector<mx::array> &in) {
+  const mx::array alpha = mx::add(full(in[1]), in[2]);
+  return {mx::sigmoid(full(in[0])),
+          mx::multiply(mx::logaddexp(alpha, mx::array(0.0f)), in[3])};
+}
+
 mx::array rows(const mx::array &a, int from, int to) {
   mx::Shape lo(a.ndim(), 0), hi = a.shape();
   lo[0] = from;
@@ -171,6 +194,7 @@ mx::array last(const mx::array &a, int from, int to) {
 struct MlxQwen4::Impl {
   Config c;
   MlxSessionOptions options;
+  Qwen4Ops ops{};
   MlxGguf main, second;
   const MlxGguf *ngram_file = nullptr;
   std::vector<Layer> layers;
@@ -256,8 +280,9 @@ struct MlxQwen4::Impl {
           l.index_k_norm = vec(b + "indexer.k_norm.weight", {c.index_dim});
         }
       }
-      l.router = vec(b + "ffn_gate_inp.weight", {c.experts, c.hidden});
-      l.shared_router = vec(b + "ffn_gate_inp_shexp.weight", {1, c.hidden});
+      l.router = mx::concatenate({vec(b + "ffn_gate_inp.weight", {c.experts, c.hidden}),
+                                  vec(b + "ffn_gate_inp_shexp.weight", {1, c.hidden})}, 0);
+      l.router.eval();
       const int shared = main.shape(b + "ffn_up_shexp.weight").at(0);
       l.shared_gate = mat(b + "ffn_gate_shexp.weight", shared, c.hidden);
       l.shared_up = mat(b + "ffn_up_shexp.weight", shared, c.hidden);
@@ -265,6 +290,7 @@ struct MlxQwen4::Impl {
       Experts &e = l.experts;
       e.gate = experts(b + "ffn_gate_exps.weight", c.expert_ff, c.hidden, e.gate_type);
       e.up = experts(b + "ffn_up_exps.weight", c.expert_ff, c.hidden, e.up_type);
+      require(e.gate_type == e.up_type, "gate and up experts differ in type");
       e.down = experts(b + "ffn_down_exps.weight", c.hidden, c.expert_ff, e.down_type);
     }
     const std::string b = "blk." + std::to_string(c.ple_layer) + ".ple_";
@@ -371,23 +397,13 @@ struct MlxQwen4::Impl {
     return mx::multiply(mx::fast::rms_norm(x, std::nullopt, c.eps), w);
   }
 
-  // Returns the block input [tokens, hidden] and, for blocks, how strongly each
-  // stream takes the block's output.
-  std::pair<mx::array, mx::array> mix(const mx::array &h, const Mixer &m) const {
-    const int n = h.shape(0);
-    const mx::array share(1.0f / float(c.streams));
-    const mx::array x = grouped_norm(h, m.norm);
-    const mx::array low =
-        mx::multiply(full(product(mx::reshape(x, {n, c.streams * c.hidden}), m.down)), share);
-    const mx::array gate = mx::reshape(full(product(silu(last(low, 0, c.low_rank)), m.up)),
-                                       {n, c.streams, c.hidden});
-    return {mx::multiply(mx::sum(mx::multiply(x, mx::sigmoid(gate)), 1), share),
-            last(low, c.low_rank, low.shape(1))};
-  }
-
-  mx::array combine(const mx::array &h, const mx::array &out, const mx::array &inject) const {
-    const mx::array w = mx::multiply(mx::sigmoid(inject), mx::array(2.0f));
-    return mx::add(h, mx::multiply(mx::expand_dims(out, 1), mx::expand_dims(w, -1)));
+  Mixed mix(const mx::array &h, const Mixer &m) const {
+    const mx::array x = ops.stream_norm(h, m.norm);
+    const mx::array low = product(x, m.down);
+    const mx::array gate = product(
+        fused(scaled_silu, {last(low, 0, c.low_rank), mx::array(1.0f / float(c.streams))})[0],
+        m.up);
+    return {ops.stream_mean(x, gate), low};
   }
 
   // Depthwise causal convolution over history + x; keeps the new history.
@@ -422,28 +438,22 @@ struct MlxQwen4::Impl {
   }
 
   mx::array linear_attention(Layer &l, const mx::array &x) {
-    const int n = x.shape(0), d = c.state;
-    const int key_width = c.key_heads * d, qkv = l.kernel.shape(1);
-    const mx::array mixed = full(product(x, l.qkvz));
-    const mx::array ba = full(product(x, l.beta_alpha));
-    const mx::array beta = mx::sigmoid(last(ba, 0, c.value_heads));
-    const mx::array alpha = mx::add(last(ba, c.value_heads, 2 * c.value_heads), l.dt);
-    const mx::array gate = mx::multiply(mx::logaddexp(alpha, mx::array(0.0f)), l.a);
-    const mx::array y = silu(convolve(last(mixed, 0, qkv), l.kernel, 1, l.history));
-    const auto unit = [&](const mx::array &a) {
-      return mx::multiply(mx::fast::rms_norm(mx::reshape(a, {n, c.key_heads, d}),
-                                             std::nullopt, c.eps / float(d)),
-                          mx::array(1.0f / std::sqrt(float(d))));
-    };
-    const auto [out, state] = gated_delta_net(
-        unit(last(y, 0, key_width)), unit(last(y, key_width, 2 * key_width)),
-        mx::reshape(last(y, 2 * key_width, qkv), {n, c.value_heads, d}), gate, beta, l.state);
+    const int n = x.shape(0), qkv = l.kernel.shape(1);
+    const mx::array mixed = product(x, l.qkvz);
+    const mx::array ba = product(x, l.beta_alpha);
+    const auto rates = fused(decay_and_rate, {last(ba, 0, c.value_heads),
+                                              last(ba, c.value_heads, 2 * c.value_heads),
+                                              l.dt, l.a});
+    const auto [heads, history] = ops.convolve(l.history, mixed, l.kernel);
+    l.history = history;
+    const auto [out, state] =
+        gated_delta_net(heads, c.key_heads, rates[1], rates[0], l.state);
     l.state = state;
-    const mx::array z = mx::reshape(last(mixed, qkv, mixed.shape(1)), {n, c.value_heads, d});
-    return full(product(mx::reshape(mx::multiply(rms_norm(out, l.norm, c.eps),
-                                                 mx::sigmoid(z)),
-                                    {n, c.value_heads * d}),
-                        l.out));
+    const mx::array z =
+        mx::reshape(last(mixed, qkv, mixed.shape(1)), {n, c.value_heads, c.state});
+    return product(mx::reshape(fused(output_gate, {rms_norm(out, l.norm, c.eps), z})[0],
+                               {n, c.value_heads * c.state}),
+                   l.out);
   }
 
   // [tokens, heads, dim] -> rotated [1, heads, tokens, dim].
@@ -524,36 +534,32 @@ struct MlxQwen4::Impl {
     const mx::array out = scaled_attention(
         q, mx::slice(l.keys, zero, to), mx::slice(l.values, zero, to),
         1.0f / std::sqrt(float(d)), !chosen && n > 1 ? "causal" : "", chosen);
-    const mx::array gated = mx::multiply(full(mx::transpose(mx::squeeze(out, 0), {1, 0, 2})),
-                                         mx::sigmoid(last(qg, d, 2 * d)));
-    return full(product(mx::reshape(gated, {n, c.heads * d}), l.out));
+    const mx::array gated = fused(
+        output_gate, {mx::transpose(mx::squeeze(out, 0), {1, 0, 2}), last(qg, d, 2 * d)})[0];
+    return product(mx::reshape(gated, {n, c.heads * d}), l.out);
   }
 
-  mx::array moe(int layer, const Layer &l, const mx::array &x) {
+  // The block's output, mixed into the streams `h`.
+  mx::array moe(int layer, const Layer &l, const mx::array &h, const Mixed &in) {
+    const mx::array &x = in.x;
     const int n = x.shape(0), pairs = n * c.topk;
-    const mx::array p = mx::softmax(mx::matmul(x, mx::transpose(l.router)), -1, true);
-    const mx::array ids = last(mx::argpartition(mx::negative(p), c.topk - 1, -1), 0, c.topk);
-    const mx::array picked = mx::take_along_axis(p, ids, -1);
-    const mx::array weights = mx::divide(
-        picked, mx::maximum(mx::sum(picked, -1, true), mx::array(1e-12f)));
-    keep("ffn_moe_topk", layer, ids);
-    const mx::array which = mx::reshape(mx::astype(ids, mx::uint32), {pairs});
-    const mx::array pair = mx::arange(0, pairs, mx::uint32);
-    const mx::array token = mx::floor_divide(pair, mx::array(uint32_t(c.topk)));
+    const Qwen4Ops::Route r =
+        ops.route(mx::matmul(full(x), mx::transpose(l.router)));
+    keep("ffn_moe_topk", layer, r.ids);
+    const mx::array ids = mx::reshape(r.ids, {pairs});
+    // Neighbours with the same expert share the decoding of its weights.
+    const mx::array order =
+        n == 1 ? mx::arange(0, pairs, mx::uint32) : mx::astype(mx::argsort(ids), mx::uint32);
+    const mx::array which = n == 1 ? ids : mx::take(ids, order);
+    const mx::array token = mx::floor_divide(order, mx::array(uint32_t(c.topk)));
     const Experts &e = l.experts;
-    const mx::array gate = iq_gather_mm(e.gate_type, e.gate, x, token, which);
-    const mx::array up = iq_gather_mm(e.up_type, e.up, x, token, which);
-    const mx::array out = iq_gather_mm(e.down_type, e.down, mx::multiply(silu(gate), up),
-                                       pair, which);
+    const mx::array hidden = iq_products(e.gate_type, e.gate, e.up, x, token, which, order);
     const mx::array routed =
-        mx::sum(mx::multiply(mx::reshape(out, {n, c.topk, c.hidden}),
-                             mx::expand_dims(weights, -1)), 1);
-    const mx::array shared =
-        full(product(mx::multiply(silu(product(x, l.shared_gate)), product(x, l.shared_up)),
-                     l.shared_down));
-    return mx::add(routed,
-                   mx::multiply(shared, mx::sigmoid(mx::matmul(
-                                            x, mx::transpose(l.shared_router)))));
+        iq_products(e.down_type, e.down, std::nullopt, hidden, order, which, order);
+    const mx::array shared = product(
+        fused(gated_silu, {product(x, l.shared_gate), product(x, l.shared_up)})[0],
+        l.shared_down);
+    return ops.add_experts(h, routed, r, shared, in.low);
   }
 
   void keep(const std::string &name, int layer, const mx::array &a) {
@@ -561,39 +567,43 @@ struct MlxQwen4::Impl {
       trace.insert_or_assign(name + "-" + std::to_string(layer), a);
   }
 
-  // One batch as a lazy graph; `all` returns the logits of every token.
-  mx::array graph(int at, int n, bool all) {
+  // Embeddings and n-gram rows of a batch, read from the files.
+  struct Input {
+    mx::array embedded, ngrams;
+  };
+  Input read_input(int at, int n) const {
     std::vector<int64_t> ids(tokens.begin() + at, tokens.begin() + at + n), hashed;
     for (int i = 0; i < n; ++i)
       ngram_rows(size_t(at + i), hashed);
-    mx::array input = mx::array(mx::allocator::malloc(size_t(n) * size_t(c.hidden) * 4),
-                                {n, c.hidden}, mx::float32);
-    mx::array table = mx::array(mx::allocator::malloc(size_t(n) * size_t(c.hidden) * 4),
-                                {n, c.hidden}, mx::float32);
-    main.read_rows("token_embd.weight", ids, input.data<float>());
-    ngram_file->read_rows(kNgramTable, hashed, table.data<float>());
+    const auto fresh = [&] {
+      return mx::array(mx::allocator::malloc(size_t(n) * size_t(c.hidden) * 4), {n, c.hidden},
+                       mx::float32);
+    };
+    Input in{fresh(), fresh()};
+    main.read_rows("token_embd.weight", ids, in.embedded.data<float>());
+    ngram_file->read_rows(kNgramTable, hashed, in.ngrams.data<float>());
+    return in;
+  }
 
-    mx::array h = mx::broadcast_to(mx::expand_dims(input, 1), {n, c.streams, c.hidden});
+  // One batch as a lazy graph; `all` returns the logits of every token.
+  mx::array graph(const Input &in, int at, int n, bool all) {
+    mx::array h = mx::contiguous(mx::broadcast_to(mx::expand_dims(in.embedded, 1),
+                                                  {n, c.streams, c.hidden}));
     for (int i = 0; i < c.layers; ++i) {
       Layer &l = layers[size_t(i)];
       if (i == c.ple_layer)
-        h = add_ngrams(h, table);
-      {
-        const auto [x, inject] = mix(h, l.attention_mixer);
-        const mx::array out = l.recurrent ? linear_attention(l, x) : attention(l, x, at);
-        keep("hc_mixed", i, x);
-        keep(l.recurrent ? "linear_attn_out" : "attn_output", i, out);
-        h = combine(h, out, inject);
-      }
-      const auto [x, inject] = mix(h, l.ffn_mixer);
-      const mx::array out = moe(i, l, x);
-      keep("ffn_out", i, out);
-      h = combine(h, out, inject);
+        h = add_ngrams(h, in.ngrams);
+      const Mixed a = mix(h, l.attention_mixer);
+      const mx::array out = l.recurrent ? linear_attention(l, a.x) : attention(l, a.x, at);
+      keep("hc_mixed", i, a.x);
+      keep(l.recurrent ? "linear_attn_out" : "attn_output", i, out);
+      h = ops.add(h, out, a.low);
+      h = moe(i, l, h, mix(h, l.ffn_mixer));
       keep("l_last", i, h);
     }
     if (!all)
       h = rows(h, n - 1, n);
-    return full(product(mix(h, final_mixer).first, head));
+    return full(product(mix(h, final_mixer).x, head));
   }
 
   void run(const std::vector<int> &batch, std::vector<float> &logits) {
@@ -602,10 +612,18 @@ struct MlxQwen4::Impl {
     for (const int id : batch)
       require(id >= 0 && id < c.vocab, "token id outside the vocabulary");
     tokens.insert(tokens.end(), batch.begin(), batch.end());
+    const auto read = [&](int at) {
+      return read_input(start + at, std::min(options.prefill_chunk, n - at));
+    };
+    std::future<Input> next;
     for (int at = 0; at < n; at += options.prefill_chunk) {
       const int count = std::min(options.prefill_chunk, n - at);
       tracing = !options.trace_dir.empty() && count <= kMaxTraced;
-      const mx::array out = graph(start + at, count, tracing);
+      const Input in = next.valid() ? next.get() : read(at);
+      // The disk works on the next batch while the GPU computes this one.
+      if (at + count < n)
+        next = std::async(std::launch::async, read, at + count);
+      const mx::array out = graph(in, start + at, count, tracing);
       std::vector<mx::array> work;
       if (at + count == n || tracing)
         work.push_back(out);
@@ -671,6 +689,7 @@ bool MlxQwen4::load(const std::string &path, const MlxSessionOptions &options,
     require(find(path, file), "no single GGUF model in " + path);
     m.main.open(file);
     m.c.load(m.main);
+    m.ops = {m.c.streams, m.c.hidden, m.c.key_heads, m.c.state, m.c.topk, m.c.eps};
     if (const auto at = file.rfind(kFirst); at != std::string::npos)
       m.second.open(std::string(file).replace(at, std::string(kFirst).size(), kSecond));
     const std::string t = "tokenizer.ggml.";
