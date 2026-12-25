@@ -113,23 +113,30 @@ int MlxModel::sample(const std::vector<float> &logits,
   choices.reserve(logits.size());
   double total = 0.0;
   for (size_t i = 0; i < logits.size(); ++i) {
-    const double p = std::exp((double(logits[i]) - double(*best)) /
-                              double(options.temperature));
-    if (p > 0.0) {
-      choices.push_back({p, static_cast<int>(i)});
-      total += p;
-    }
+    const double e = (double(logits[i]) - double(*best)) / double(options.temperature);
+    // A whole vocabulary of tokens below this adds up to less than 1e-11.
+    if (e < -40.0)
+      continue;
+    const double p = std::exp(e);
+    choices.push_back({p, static_cast<int>(i)});
+    total += p;
   }
   if (options.top_p > 0.0f && options.top_p < 1.0f) {
     // Smallest set of most likely tokens that reaches top_p.
-    std::sort(choices.begin(), choices.end(), [](const Choice &a, const Choice &b) {
-      return a.p != b.p ? a.p > b.p : a.id < b.id;
-    });
+    // A heap orders only the tokens that are kept, usually a few.
+    const auto after = [](const Choice &a, const Choice &b) {
+      return a.p != b.p ? a.p < b.p : a.id > b.id;
+    };
+    std::make_heap(choices.begin(), choices.end(), after);
     double kept = 0.0;
-    size_t keep = 0;
-    while (keep < choices.size() && kept < double(options.top_p) * total)
-      kept += choices[keep++].p;
-    choices.resize(keep);
+    std::vector<Choice> leading;
+    while (!choices.empty() && kept < double(options.top_p) * total) {
+      std::pop_heap(choices.begin(), choices.end(), after);
+      leading.push_back(choices.back());
+      choices.pop_back();
+      kept += leading.back().p;
+    }
+    choices = std::move(leading);
     total = kept;
   }
   double target = std::uniform_real_distribution<double>(0.0, total)(*rng_);
