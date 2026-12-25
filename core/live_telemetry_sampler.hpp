@@ -35,7 +35,7 @@ class Sampler {
     s.model = zeromoe::stats::Sink::instance().model();
     s.family = engine.family_ops.graph_model ? engine.family_ops.graph_model->name() : "";
     for (int l = 0; l < c.n_layers; ++l)
-      s.layer_bytes.push_back(l < c.first_dense ? 0 : engine.compute_expert_slab_bytes(l));
+      s.layer_bytes.push_back(l < c.first_dense ? 0 : expert_bytes(engine, l));
     for (const auto &dev : topology.devices) {
       char bus[32] = {};
       if (cudaDeviceGetPCIBusId(bus, sizeof bus, dev.id) == cudaSuccess) s.gpus.emplace_back(dev.id, bus);
@@ -70,6 +70,17 @@ class Sampler {
  private:
   static constexpr int kPeriodMs = 50;
   static constexpr int kRamEvery = 20;  // the DDR scan touches every expert record: once a second
+
+  static size_t expert_bytes(const StreamingEngine &engine, int layer) {
+    if (const size_t n = engine.compute_expert_slab_bytes(layer)) return n;
+    // Inkling stores gate and up in one tensor, which the engine's own size function does not know.
+    size_t total = 0;
+    for (const char *name : {".ffn_gate_up_exps.weight", ".ffn_down_exps.weight"}) {
+      const auto it = engine.model_file.tensors.find("blk." + std::to_string(layer) + name);
+      if (it != engine.model_file.tensors.end()) total += it->second.size_bytes;
+    }
+    return total / size_t(std::max(1, engine.model_file.architecture_config.n_experts));
+  }
 
   void loop() {
     std::unique_lock<std::mutex> lock(mu_);
@@ -123,6 +134,7 @@ class Sampler {
   }
 
   void copy_ram() {
+    if (channel_.direct_ram()) return;  // the graph's own DDR tier reports each change
     std::unique_lock<std::mutex> lock(ram_->ram_mutex, std::try_to_lock);
     if (!lock.owns_lock()) return;
     const size_t E = size_t(channel_.experts());

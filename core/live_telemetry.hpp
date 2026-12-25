@@ -258,6 +258,15 @@ class Channel {
     h_->disk_bytes.fetch_add(bytes, std::memory_order_relaxed);
   }
 
+  // ---- one expert entered or left a DDR tier that RAMSafetyManager does not own; any thread ----
+  void ram_expert(int layer, int expert, bool held) {
+    if (layer < 0 || layer >= layers() || expert < 0 || expert >= experts()) return;
+    direct_ram_.store(true, std::memory_order_relaxed);
+    ram()[size_t(layer) * size_t(experts()) + size_t(expert)].store(held ? 1 : 0, std::memory_order_relaxed);
+    add_flag(kRamMap);
+  }
+  bool direct_ram() const { return direct_ram_.load(std::memory_order_relaxed); }
+
   // ---- routing ----
   void route(int layer, int expert, bool prefill = false) {
     if (layer < 0 || layer >= layers() || expert < 0 || expert >= experts()) return;
@@ -286,7 +295,7 @@ class Channel {
   size_t bytes_ = 0;
   Header *h_ = nullptr;
   std::string path_;
-  std::atomic<bool> direct_routes_{false};
+  std::atomic<bool> direct_routes_{false}, direct_ram_{false};
 };
 
 // Request progress on the tail node of a two-host run. It sees steps, not requests, and learns how many tokens of a
@@ -333,6 +342,9 @@ inline void claim(const void *key, int gpu, Region region, size_t bytes) {
 }
 inline void release(const void *key) {
   if (auto *live = channel()) live->release(key);
+}
+inline void ram_expert(int layer, int expert, bool held) {
+  if (auto *live = channel()) live->ram_expert(layer, expert, held);
 }
 inline void disk_read(int layer, int expert, size_t bytes) {
   if (auto *live = channel()) live->disk_read(layer, expert, bytes);
