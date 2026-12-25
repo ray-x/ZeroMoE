@@ -251,10 +251,18 @@ layers` log line (48 vs 36). The MTP draft head itself stays on GPU 0 in both
 arms (own 2.1 GB graph, ~267 ms build); only the target verify graph
 (6126 nodes, 1374 CUDA1) gets the block on GPU 1.
 
-## Qwen 3.8 Flash Next, Q2_0-expert artefact, host B (RTX 3090 alone), replies past 1,024 tokens, MTP (2026-12-25)
+## Qwen 3.8 Flash Next, Q2_0-expert artefact, host B (RTX 3090 alone), 2K prompt, 1,500-token reply, MTP (2026-12-25) -- HOST B LONG-REPLY BASELINE
 
 Model: the Q2_0-expert artefact below (62.56 GiB, 3 shards) with the Q4_K_M MTP draft, n = 2, expert promotion on, context 16,384.
 2,084-token prompt, 1,500 generated tokens, the same forced tokens in every run, one request per process, `--telemetry` on.
+
+**Environment (host B):** kernel `6.18.66-2-cachyos-lts`, NVIDIA open driver `620.85.02`, Xeon W-2255 (10 cores / 20 threads, governor
+`powersave`), 125 GiB DDR, swappiness 100, RTX 3090 alone (`CUDA_VISIBLE_DEVICES=0`). **Config:**
+`configs/bench/qwen38-flash-q2_0exps-mtp.toml` with only the three file paths changed. **Prompt:** the first 6,000 bytes of
+`docs/models/glm53.md`. **Command:** `build/zeromoe bench --config <cfg> --bench-prompt <prompt> --bench-ngen 1500 --bench-reps 1
+--bench-warmup 0 --telemetry`. The forced tokens (`spec_follow_tokens`) came from a free-running run of the old rule and were not
+kept, nor were the raw logs: record new ones for the next comparison and run both arms on them. Step times were read from the
+telemetry channel; tok/s leaves out the first four tokens.
 
 | Reserved decode KV | Commit | tok/s, tokens 5-1,500 | cycle median, tokens 0-400 | cycle median, 1,260-1,500 | longest cycle |
 |---|---|---|---|---|---|
@@ -267,7 +275,7 @@ Model: the Q2_0-expert artefact below (62.56 GiB, 3 shards) with the Q4_K_M MTP 
 The old rule reserved 1,024 tokens past the prompt. A longer reply rebuilt the decode graph: 2.1 s, promotions lost (misses 7% ->
 30%), and 10,255 instead of 11,851 hot experts from then on. The new rule reserves prompt + `max_new_tokens`, at most 4,096 tokens
 ahead of the current position, because attention reads every reserved cell. Replies within 1,024 tokens of the prompt that ask for
-a much larger limit pay up to about 3% per cycle; the 64- and 400-token baselines are not affected. Plain decode, new rule: 64.9
+a much larger limit pay up to about 3% per cycle; the 16K baselines (64 and 400 tokens) reserve the same as before, so they were not re-measured. Plain decode, new rule: 64.9
 tok/s, no rebuild (no old-rule run of that case).
 
 ## Qwen 3.8 Flash Next, Q2_0-expert artefact, single RTX 3090, 16K prompt, plain and MTP (2026-11-26) -- CURRENT BASELINE (pre-gpu_unlock; gpu_unlock version: section above, within noise)
