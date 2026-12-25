@@ -181,7 +181,11 @@ bool nemochonk_graph_mtp_run(StreamingEngine &engine, const std::vector<int> &pr
   static std::unique_ptr<zeromoe::spec::WindowPolicy> policy;
   static int policy_window = 0;
   if (!policy || policy_window != window) {
-    policy = std::make_unique<zeromoe::spec::WindowPolicy>(zeromoe::spec::WindowPolicy::Options{window, {window}});
+    zeromoe::spec::WindowPolicy::Options options;
+    options.block = window;
+    options.sizes = {window};
+    options.measure_rounds = 2;
+    policy = std::make_unique<zeromoe::spec::WindowPolicy>(options);
     policy_window = window;
   }
   policy->expect_change();

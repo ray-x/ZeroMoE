@@ -39,6 +39,7 @@ class WindowPolicy {
     // Cheap switching: one slow round says nothing about the draft (the first one after a prompt often is), and a probe
     // whose drafts were all right resumes drafting if it paid off, whatever the confidence predicted. Measured with the MLX backend only.
     bool patient = false;
+    int measure_rounds = 1;      // full-width rounds before their cost is believed (2: the first also builds the graph)
   };
 
   // Inkling's DSpark: every size resident, cheap switching.
@@ -46,7 +47,7 @@ class WindowPolicy {
 
   explicit WindowPolicy(const Options &o)
       : block_(o.block), plain_(o.plain), switch_ms_(o.switch_ms), probe_max_(o.probe_max),
-        patient_(o.patient) {
+        patient_(o.patient), measure_rounds_(o.measure_rounds) {
     if (o.sizes.empty()) {
       for (int r : {2, 3, 4, 6})
         if (r < block_) sizes_.push_back(r);
@@ -91,7 +92,7 @@ class WindowPolicy {
   // Rows for this round given the draft's per-token confidence (conf.size() == the drafted tokens). 1 = a plain step.
   int choose(const std::vector<float> &conf) {
     const int usable = int(conf.size());
-    if (cost_[size_t(block_)] < 0 && usable >= block_ - 1) return block_;  // measure the full block first
+    if (seen_[size_t(block_)] < measure_rounds_ && usable >= block_ - 1) return block_;  // measure the full block first
     if (plain_ && !expensive_switch() && cost_[1] < 0) return 1;           // then the plain step
     std::vector<double> expected(size_t(usable) + 1, 1.0);
     double prefix = 1.0;
@@ -119,7 +120,7 @@ class WindowPolicy {
     if (have_plain) last_gain_ = rows == 1 ? cost(1) / (draft_ms + cost(1)) : best / plain;
     // A probe whose prediction says "plain" would verify one row and learn nothing, so the estimate could never
     // recover from being too pessimistic. Verify a few rows so the acceptance statistics move.
-    if (probing_ && rows == 1 && usable >= kProbeRows - 1) rows = std::min(kProbeRows, block_);
+    if (probing_ && rows == 1 && usable >= std::min(kProbeRows, block_) - 1) rows = std::min(kProbeRows, block_);
     if (!expensive_switch()) probing_ = false;
     return rows;
   }
