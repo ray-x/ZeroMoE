@@ -61,6 +61,7 @@ struct OffloadProfile {
   double probation_fraction = 0.25;
   bool byte_capacity = false;
   bool async_loads = false;
+  bool direct_seed = false;  // startup pool reads bypass the page cache
   // Page-lock arena slots for direct DMA (staging and GPU assist).
   bool pin_for_dma = false;
   std::function<bool(void *, size_t)> pin_fn;
@@ -185,6 +186,7 @@ inline bool make_store_config(const StreamingEngine &engine,
   sc.probation_fraction = profile.probation_fraction;
   sc.byte_capacity = profile.byte_capacity;
   sc.async_loads = profile.async_loads;
+  sc.direct_seed = profile.direct_seed;
   if (profile.pin_for_dma && profile.pin_fn && profile.unpin_fn) {
     sc.pin_fn = profile.pin_fn;
     sc.unpin_fn = profile.unpin_fn;

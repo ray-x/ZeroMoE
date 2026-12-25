@@ -10,6 +10,7 @@
 
 #if defined(ZEROMOE_USE_GGML_CUDA)
 #include "cuda_manager.hpp"
+#include "direct_weight_loader.hpp"
 #include "full_graph_boundary_probe.hpp"
 #include "ggml_expert_copy.hpp"
 #include "ggml_moe_backend.hpp"
@@ -267,23 +268,21 @@ void create_hot_set(StreamingEngine &engine, ModelState &m, HotSet &set, ggml_ba
   if (!set.buffer) throw std::runtime_error("hot expert allocation failed on GPU " + std::to_string(device));
   ggml_backend_buffer_set_usage(set.buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
   auto *live = zeromoe::live::channel();
+  DirectWeightLoader loader(engine.model_file.shard_paths);
   for (int l = 0; l < c.n_layers; ++l) {
     auto &hot = set.layers[size_t(l)];
     for (const auto &[tensor, stem] : {std::pair{hot.up, "ffn_up_exps.weight"}, {hot.down, "ffn_down_exps.weight"}}) {
       if (!tensor) continue;
       const auto &meta = expert_meta(engine, l, stem);
-      for (size_t i = 0; i < hot.experts.size(); ++i) {
-        const auto *data = engine.model_file.mmap_bytes(meta, meta.offset + size_t(hot.experts[i]) * tensor->nb[2],
-                                                        tensor->nb[2]);
-        if (!data) throw std::runtime_error(std::string("unmapped expert plane: ") + tensor->name);
-        ggml_backend_tensor_set(tensor, data, i * tensor->nb[2], tensor->nb[2]);
-      }
+      for (size_t i = 0; i < hot.experts.size(); ++i)
+        loader.add(tensor, i * tensor->nb[2], meta.shard_idx, meta.offset + size_t(hot.experts[i]) * tensor->nb[2], tensor->nb[2]);
     }
     if (live)
       for (int e : hot.experts)
         live->graph_slot(device, l, e, e, zeromoe::live::SlotState::Ready, zeromoe::live::kPinned);
     set.experts += hot.experts.size();
   }
+  loader.run();
   set.bytes = used;
 }
 
@@ -300,6 +299,7 @@ void create_offload(StreamingEngine &engine, ModelState &m) {
   prof.pinned_fraction = double(tun.offload_pinned_pct.value) / 100.0;
   prof.byte_capacity = true;
   prof.async_loads = true;
+  prof.direct_seed = true;
   prof.seed_unranked = true;
   const int assist_slots = int(tun.gpu_assist_slots.value);
   if (assist_slots > 0 || tun.offload_pin.value) {  // page-locked slots: GPU assist and op-offloaded prefill copies
@@ -405,12 +405,12 @@ void create_model(StreamingEngine &engine) {
   m.weights_buffer = ggml_backend_alloc_ctx_tensors(m.ctx, m.cuda);
   if (!m.weights_buffer) throw std::runtime_error("GPU weight allocation failed");
   ggml_backend_buffer_set_usage(m.weights_buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+  DirectWeightLoader loader(engine.model_file.shard_paths);
   for (const auto &[name, t] : m.weights) {
     const auto &meta = engine.model_file.tensors.at(name);
-    const auto *data = engine.model_file.mmap_bytes(meta, meta.offset, ggml_nbytes(t));
-    if (!data) throw std::runtime_error("unmapped graph weight: " + name);
-    ggml_backend_tensor_set(t, data, 0, ggml_nbytes(t));
+    loader.add(t, 0, meta.shard_idx, meta.offset, ggml_nbytes(t));
   }
+  loader.run();
   std::vector<ggml_tensor *> none(size_t(c.n_layers), nullptr);
   m.k = m.v = m.index_k = none;
   for (int l = 0; l < c.n_layers; ++l) {

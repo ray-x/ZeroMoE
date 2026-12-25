@@ -50,6 +50,7 @@ struct ExpertStoreConfig {
   bool byte_capacity = false;  // weigh entries by their real per-layer size
   bool huge_pages = false;
   bool async_loads = false;
+  bool direct_seed = false;  // fill the pool from the model shards with O_DIRECT reads, past the page cache
   const char *log_tag = "[OFFLOAD]";
   // Register never-evicted experts for DMA. Both must be set to enable it.
   std::function<bool(void *, size_t)> pin_fn;
@@ -84,7 +85,10 @@ class ExpertStore {
   // Returns the number of experts that failed to load.
   size_t seed(const std::vector<ExpertKey> &ranked) {
     cache_->seed(ranked);
-    return residency_->populate_resident();
+    model_.bypass_page_cache = cfg_.direct_seed;
+    const size_t failed = residency_->populate_resident();
+    model_.bypass_page_cache = false;
+    return failed;
   }
 
   ExpertResidency::Ensure ensure(int layer, const int32_t *ids, int n,
