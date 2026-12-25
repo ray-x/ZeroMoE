@@ -3130,14 +3130,14 @@ One run per GLM row; two runs for DeepSeek 16K and Ling 2K. Runs are under `buil
 | Model, prompt | Chunk | Prefill | Notes |
 |---|---|---|---|
 | GLM 5.3 Flash AJ-IQ2_XXS, 4,096 tokens | 1,024 | 218 tok/s | |
-| GLM 5.3 Flash AJ-IQ2_XXS, 4,096 tokens | 2,048 | **302 tok/s** | recommended chunk size |
+| GLM 5.3 Flash AJ-IQ2_XXS, 4,096 tokens | 2,048 | **299–302 tok/s** | recommended chunk size (`6345bd6c` retime: 299.0 tok/s, bitwise identical logits) |
 | GLM 5.3 Flash AJ-IQ2_XXS, 4,096 tokens | 4,096 | 180 tok/s | prefetch ring does not fit |
 | GLM 5.3 Flash AJ-IQ2_XXS, 8,192 tokens | 2,048 | **301 tok/s** | |
 | GLM 5.3 Flash AJ-IQ2_XXS, 8,192 tokens | 4,096 | 165 tok/s | |
 | Ling 3.1 Flash AD-IQ1_S, 2,048 tokens | 512 | 24.6 / 24.7 tok/s | op-offload off / on (does not engage at 512) |
 | Ling 3.1 Flash AD-IQ1_S, 2,048 tokens | 1,024 | 39.7 tok/s | `--graph-prefill-op-offload true` (64 GiB DDR pool) |
 | Ling 3.1 Flash AD-IQ1_S, 2,048 tokens | 2,048 | **74.3-74.4 tok/s** | `--graph-prefill-op-offload true` (off by default); two runs, identical logits |
-| DeepSeek V4.1 Flash UD-IQ1_M, 16,384 tokens | 8,192 | **1,053-1,054 tok/s** | two runs; 8K logits within run-to-run spread |
+| DeepSeek V4.1 Flash UD-IQ1_M, 16,384 tokens | 8,192 | **1,053-1,054 tok/s** | three runs (`6345bd6c` retime: 1,053.95 tok/s, `cosine=0.99994`); 8K logits within run-to-run spread |
 | MiMo V2.6 Flash GSQ-RCO 3-bit, 4,096 tokens (host B, 3090 only) | 512 | 58.1 tok/s | 8 chunks; decode 10.23 tok/s |
 | MiMo V2.6 Flash GSQ-RCO 3-bit, 4,096 tokens (host B, 3090 only) | 1,024 | 103.9 tok/s | 4 chunks (+79% vs 512); decode 10.62 tok/s |
 | MiMo V2.6 Flash GSQ-RCO 3-bit, 4,096 tokens (host B, 3090 only) | 4,096 (`sub=2048`) | 186.0 tok/s | 1 chunk, 2 slices (2x PCIe copies); decode 10.76 tok/s |
