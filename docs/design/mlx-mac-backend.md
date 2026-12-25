@@ -47,7 +47,8 @@ paging.
 
 Safetensors tensor offsets are only 8-byte aligned (often `6 mod 16`). MLX's
 vectorized copy paths assume a more aligned source and silently produced
-garbage/NaNs. `MlxTensorStore` copies each mapped tensor slice through a
+garbage/NaNs. Whole tensors are therefore read straight into MLX-owned memory
+(`MlxTensorStore::load`), and `load_rows` copies each mapped slice through a
 64-byte-aligned staging buffer before handing it to MLX. Expert slices are read
 directly from a process-lifetime read-only mmap, so the source pages remain
 file-backed and reclaimable by macOS.
@@ -357,16 +358,81 @@ python3 tools/mlx_minicpm5_router_bias.py ~/models/MiniCPM5-15B-A2.5B-oQ3h-mlx  
 - **Experts.** oQh format version 1: 3- and 4-bit codes with one scale per output row, in a basis rotated by signs and a
   256-wide Walsh-Hadamard transform. The engine rotates the activation, runs `gather_qmm` with shared unit scales, and
   multiplies by the row scale. Other oQh versions, group-scaled experts and plain affine experts are rejected.
-- **Memory.** Every tensor stays resident and each forward is one MLX graph; there is no paging. Weights 6.64 GiB, KV
-  0.11 GiB at context 4096, workspace estimate 0.50 GiB, against a 10.89 GiB budget on a 16 GiB M3.
+- **Memory.** Weights 6.64 GiB, KV 0.11 GiB at context 4096, workspace estimate 0.50 GiB: about 7.3 GiB with every
+  expert resident. By default the plan is what macOS reports as available at startup (`kern.memorystatus_level`) less
+  1 GiB, and at most the working-set budget; `--memory-gib F` sets it by hand. For a 16 GiB Mac use 6-8 GiB. If the
+  model does not fit the plan, part of the experts is read on demand (next section). The smallest plan is about 2.2 GiB
+  at a short context.
+
 - **Parity check.** Run the engine with `--prompt-ids`, `--force-ids` and `--trace-dir`, then
   `tools/mlx_minicpm5_reference.py`, which runs mlx-vlm's own model with the experts expanded to float32 matrices.
 
-### Status (2026-12-25): checked on MLX's Linux CPU build only
+### Paging
 
-The Metal build, its numerics, memory use and speed on a Mac are **not tested yet**, and neither is a prompt longer than 17
-tokens. Reference: mlx-vlm 0.8.6 with MLX 0.33.0, with the same corrected router biases.
+- Experts live in two slot pools (3/3/4-bit and 4/4/4-bit layers) of preallocated arrays. A miss is read with `pread`
+  straight into its slot by up to six threads. There is no separate expert store to build.
+- **Prompt.** All prompt chunks go through one layer before the next layer starts, so a layer's experts are read once.
+- **Decode.** Waiting for each layer's routes means 27 GPU round trips per token. Instead the whole token runs as if every
+  expert were resident; the routes seen then name nearly all missing experts, which are read together, and the pass
+  repeats from the first layer that missed. Results are exact: logits hash-equal to the resident path.
+- **Eviction.** LFRU with a bonus of 4 per use (`--evict-freq-bonus`). Replaying the routes of 10 held-out prompts (IQ2_M
+  routes, 26 of 27 MoE layers) gave, in MiB read per decoded token after a 256-token prompt:
 
+  | Expert memory | bonus 0 (LRU) | 4 | 16 | 64 | 1024 |
+  |---|---:|---:|---:|---:|---:|
+  | 1.36 GiB | 165 | 164 | 178 | 300 | 333 |
+  | 2.20 GiB | 88 | 85 | 94 | 176 | 229 |
+  | 3.20 GiB | 39 | 35 | 40 | 69 | 127 |
+  | 4.20 GiB | 14 | 11 | 13 | 23 | 53 |
+
+- **Usage survey.** `--dump-usage` and `--usage-file` work, but a warm start changes little: decode misses are the same
+  after the first tokens, and prompt reads fall by 1-16% depending on the plan. Pinning a survey's experts was clearly
+  worse than letting the cache adapt, so nothing is pinned.
+- Bypassing the macOS file cache for expert reads made no difference in speed (12.2 against 12.0 tok/s at 6 GiB) or in
+  free memory; it stays bypassed so that the plan covers all memory the model uses.
+
+### DSpark draft
+
+`--draft PATH` takes [`MiniCPM5-15B-A2.5B-DSpark-Q4_K_M.gguf`](https://huggingface.co/keinebenutzer/MiniCPM5-15B-A2.5B-DSpark-Q4_K_M.gguf)
+(255 MB) or OpenBMB's BF16 checkpoint directory, which is quantized to 4 bits while loading. The draft reads the outputs
+of layers 1, 7, 13, 19 and 25 and proposes 7 tokens per pass. Every emitted token is the target's own pick, for greedy
+and for sampled decoding. `models/spec/window_policy.hpp` chooses how many proposals to verify from the draft's
+confidence and measured pass times, and stops drafting while it does not pay. Pass times are measured at load, because
+the first use of a batch size compiles Metal pipelines; without that the policy could give up at once.
+
+Batches of different size round differently, so greedy text can differ from plain decoding at near ties. llama.cpp shows
+the same on CUDA.
+
+### Results (2026-12-25)
+
+MacBook Air 13" M3 (`Mac15,12`, 16 GiB), macOS 26.7.3, MLX 0.32.5, `MiniCPM5-15B-A2.5B-oQ3h-mlx` (7.14 GB), greedy, short
+prompts. Other programs were running throughout (Xcode builds, another MLX model, macOS photo analysis), so read these as
+ranges, not as a baseline; runs during which another model used the GPU are left out.
+
+| Plan | Decode |
+|---|---|
+| all resident, first version (weights copied from a mapping) | 5.0 tok/s, 25 s load, swapping |
+| all resident | 33-36 tok/s (best 41.5), 2-6 s load when memory is free |
+| all resident + DSpark, math prompt | 73-76 tok/s |
+| all resident + DSpark, code prompt | 43-74 tok/s |
+| all resident + DSpark, general and Chinese prompts | 24-28 tok/s against 26-31 plain in alternating runs |
+| 6 GiB | 12-15 tok/s |
+| 4 GiB | 8.5 tok/s |
+
+Peak memory stayed inside the plan (3.6 GiB of 4, 5.5 of 6, 7.0 resident). The paged and resident runs printed the same text.
+
+DSpark with llama.cpp `a48159cd9` on the RTX 3090 (IQ2_M target, Q4_K_M draft, block 7, 200 tokens): math 499, code 405,
+general 163, Chinese 94 tok/s, against 191-194 plain; 7.1, 5.7, 2.1 and 1.2 tokens per target pass.
+
+Not tested on a Mac: prompts beyond 52 tokens, sampling quality, long sessions, and Inkling 2 after the shared changes to
+weight loading and sampling.
+
+### Parity (2026-12-25)
+
+Measured on MLX's Linux CPU build. Reference: mlx-vlm 0.8.6 with MLX 0.33.0, with the same corrected router biases.
+
+- 112 prompt tokens in three batches plus 6 forced tokens: the top token agrees in 9 of 9 frames, logit cosine at least
+  0.9981 against mlx-vlm in bfloat16.
 - 6 prompt tokens in two batches plus 5 forced tokens: the top token agrees in 7 of 7 frames, logit cosine at least
   0.9981 against mlx-vlm in bfloat16. Layer 0 is bitwise equal.
 - Expert sets differ in some rows, by about as much as bfloat16 itself causes. On the two prefill batches, against mlx-vlm

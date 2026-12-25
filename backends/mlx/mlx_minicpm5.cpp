@@ -631,6 +631,8 @@ struct MlxMiniCpm5::Impl {
   }
 
   void load_weights() {
+    // Also when paging: cached reads would keep a second copy of the experts in
+    // the pools, outside the memory plan, at the expense of other programs.
     store.keep_in_file_cache(false);
     const std::string m = root + "model.";
     embed = affine(m + "embed_tokens", c.vocab, c.hidden);
@@ -673,8 +675,6 @@ struct MlxMiniCpm5::Impl {
     usage.assign(size_t(c.layers), std::vector<uint64_t>(size_t(c.experts), 0));
     if (paged)
       build_pools();
-    // Experts read on demand do profit: spare memory then holds recent ones.
-    store.keep_in_file_cache(true);
     if (paged && !options.usage_file.empty())
       warm_pools(options.usage_file);
   }
