@@ -266,6 +266,14 @@ struct EarlyReadyLane {
     refresh_routes();
   }
 
+  // One expert enters (`cpu`) or leaves this lane, whose expert tensor is indexed by expert id. Same restriction as refresh_routes().
+  void set_route(int expert, bool cpu) {
+    const size_t e = size_t(expert);
+    cpu_remap[e] = original_remap[e] = cpu ? expert : -1;
+    cpu_mask[e] = original_mask[e] = cpu ? 1.0f : 0.0f;
+    cold_mask[e] = cpu;
+  }
+
   // Called on the CPU lane right before its graph runs with the routed experts
   // this lane owns (mask != 0, deduplicated, in route order). Return false to
   // fail the token. Used by the SSD-offload path to make them resident.

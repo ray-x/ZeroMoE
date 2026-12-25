@@ -43,6 +43,35 @@ class PhaseExpertCache {
   }
   bool active() const { return pool_ != nullptr; }
   size_t bytes() const { return bytes_; }
+  int device() const { return device_; }
+
+  // Expert swapping (phase_expert_swap.hpp), between graph runs only. vacate() takes a slot's expert out of the host tables,
+  // occupy() enters the slot's new expert, and upload_routes() sends the layer's tables to the device.
+  uint8_t *slot(int l, int s) const { const auto &hot = layers_[size_t(l)].hot; return hot.base + size_t(s) * hot.stride; }
+  void vacate(int l, int s) {
+    auto &p = layers_[size_t(l)];
+    const int e = p.hot.experts[size_t(s)];
+    p.hot.slot_by_expert[size_t(e)] = -1;
+    p.ids[size_t(e)] = mmid_inactive_route_id(true);
+    p.mask[size_t(e)] = 0.0f;
+    if (auto *live = zeromoe::live::channel()) live->fixed_expert(device_, l, e, false);
+  }
+  void occupy(int l, int s, int e) {
+    auto &p = layers_[size_t(l)];
+    p.hot.experts[size_t(s)] = e;
+    p.hot.slot_by_expert[size_t(e)] = s;
+    p.ids[size_t(e)] = s;
+    p.mask[size_t(e)] = 1.0f;
+    if (auto *live = zeromoe::live::channel()) live->fixed_expert(device_, l, e, true);
+  }
+  bool upload_routes(int l, cudaStream_t stream) const {
+    const auto &p = layers_[size_t(l)];
+    return cudaMemcpyAsync(ggml_backend_buffer_get_base(p.ids_buffer), p.ids.data(), p.ids.size() * sizeof(int32_t),
+                           cudaMemcpyHostToDevice, stream) == cudaSuccess &&
+           cudaMemcpyAsync(ggml_backend_buffer_get_base(p.mask_buffer), p.mask.data(), p.mask.size() * sizeof(float),
+                           cudaMemcpyHostToDevice, stream) == cudaSuccess;
+  }
+
   const Layer *layer(int l) const {
     return active() && l >= 0 && size_t(l) < layers_.size() && !layers_[size_t(l)].hot.empty()
              ? &layers_[size_t(l)] : nullptr;

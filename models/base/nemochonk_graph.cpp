@@ -22,6 +22,7 @@
 #include "moe_routed_config.hpp"
 #include "offload_expert_runtime.hpp"
 #include "op_profile.hpp"
+#include "phase_expert_swap.hpp"
 
 #include "ggml-cuda.h"
 #include <cuda_runtime.h>
@@ -145,6 +146,7 @@ struct ModelState {
   OffloadExpertRuntime offload;
   GpuAssistConfig assist;
   PhaseExpertCache phase_cache;                 // more hot experts in the VRAM that op-offloaded prefill leaves to decode
+  PhaseExpertSwap swap;                         // replaces extension experts by the ones decode routes to
   bool balanced_assist = false;                 // split cold experts by per-expert cost instead of by slot count
   OpProfile profile;
   int capacity = 0;
@@ -906,6 +908,22 @@ void set_inputs(NemoGraph &g, int position) {
   }
 }
 
+PromotionConfig swap_config(const StreamingEngine &engine) {
+  const auto &tun = settings().tun;
+  PromotionConfig cfg;
+  cfg.enabled = engine.qwen4exp_expert_promotion >= 2;
+  cfg.cap = int(tun.promo_cap.value);
+  cfg.burst_extra = int(tun.promo_burst.value);
+  cfg.min_misses = int(tun.promo_min_misses.value);
+  cfg.freq_weight = uint64_t(tun.promo_freq_weight.value);
+  cfg.decay_every = uint32_t(tun.promo_decay_every.value);
+  return cfg;
+}
+
+PhaseExpertSwap::Lanes no_lanes;
+const PhaseExpertSwap::Lanes &lanes_of(const std::unique_ptr<NemoGraph> &g) { return g ? g->early_ready : no_lanes; }
+bool settle_swaps() { return model->swap.settle(model->phase_cache, {&lanes_of(decode), &lanes_of(window)}); }
+
 // Periodic decode timing: lane work, waits and store loads per token.
 void log_lane_stats(const NemoGraph &g) {
   static int steps = 0;
@@ -924,6 +942,14 @@ void log_lane_stats(const NemoGraph &g) {
            "| store misses=%llu loads=%llu cold_routes=%llu\n", steps, (unsigned long long)calls, (unsigned long long)split,
            wait / 1000.0, compute / 1000.0, stall / 1000.0, (unsigned long long)ct.misses.load(),
            (unsigned long long)ct.loads.load(), (unsigned long long)ct.cold_routes.load());
+  if (const auto *st = model->swap.stats()) {
+    uint64_t routed = 0, cold = 0;
+    for (const auto &entry : g.early_ready) { routed += entry.second->routed_rows; cold += entry.second->cold_rows; }
+    LOG_INFO("[NEMOCHONK-SWAP] since graph build: %.1f%% of routed experts outside VRAM | swaps=%llu (%.2f GiB) unused=%llu | uses: "
+             "swapped in=%llu, startup set=%llu\n", routed ? 100.0 * double(cold) / double(routed) : 0.0,
+             (unsigned long long)st->confirmed, double(model->swap.bytes()) / kGiB, (unsigned long long)st->wasted,
+             (unsigned long long)st->hits_promoted, (unsigned long long)st->hits_static);
+  }
 }
 
 bool fail(StreamingEngine &engine, const std::exception &e) {
@@ -993,11 +1019,13 @@ bool nemochonk_graph_prepare(StreamingEngine &engine, int tokens, int position) 
       nemochonk_graph_shutdown();
       create_model(engine);
     }
+    const auto &c = engine.model_file.architecture_config;
     auto &graph = graph_for(tokens);
     const int active_kv = nemochonk_active_kv(int64_t(position) + tokens, model->capacity);
     if (const auto phase = phase_cache_options(); phase.bytes) {
       auto &m = *model;
       if (wants_op_offload(tokens) && m.phase_cache.active()) {
+        if (!settle_swaps()) throw std::runtime_error("expert swap failed");
         decode.reset();
         window.reset();
         if (!m.phase_cache.release()) throw std::runtime_error("phase cache release failed");
@@ -1005,13 +1033,17 @@ bool nemochonk_graph_prepare(StreamingEngine &engine, int tokens, int position) 
         prefill.reset();  // return its workspace before the cache takes the free VRAM
         decode.reset();
         window.reset();
+        const auto permanent = [&](int l, int e) { return !m.spec.moe(l) || m.hot[0].has(l, e) || m.hot[1].has(l, e); };
         m.phase_cache.prepare_decode(engine, m.offload.store(), m.cuda, engine.gpu->get_core_device(), phase.bytes,
                                      phase.reserve_bytes, settings().tun.offload_usage_file.value,
-                                     [&](int l, int e) { return !m.spec.moe(l) || m.hot[0].has(l, e) || m.hot[1].has(l, e); });
+                                     permanent);
+        if (engine.qwen4exp_expert_promotion > 0 && settings().tun.early_ready.value != 0)
+          m.swap.attach(m.phase_cache, m.offload.store(), swap_config(engine), c.n_layers, c.n_experts, permanent);
       }
     }
     if (!graph || graph->S != tokens || graph->active_kv != active_kv ||
         graph->placement_generation != model->phase_cache.generation()) {
+      if (!settle_swaps()) throw std::runtime_error("expert swap failed");
       graph.reset();
       if (decode_step(tokens)) prefill.reset();  // its workspace is GiBs of VRAM and decode does not use it
       else window.reset();                       // next to both step graphs there is no VRAM left for a prompt batch
@@ -1057,6 +1089,7 @@ bool run_graph(StreamingEngine &engine, float *hidden, int tokens, int position,
     if (tokens == 1) model->profile.end(g.sched, "[NEMOCHONK-OP-PROFILE]");
     if (status != GGML_STATUS_SUCCESS) throw std::runtime_error("graph execution failed");
     if (!decode_step(tokens)) {
+      model->swap.begin_request();
       const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
       const auto &ct = model->offload.store().counters();
       LOG_INFO("[NEMOCHONK-PREFILL] pos=%d S=%d %.1f ms (%.1f tok/s) | store misses=%llu transient_loads=%llu | expert "
@@ -1068,6 +1101,9 @@ bool run_graph(StreamingEngine &engine, float *hidden, int tokens, int position,
         LOG_INFO("[NEMOCHONK-WINDOW-TIME] pos=%d tokens=%d total=%.3f ms\n", position, tokens,
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
       log_lane_stats(g);
+      if (!model->swap.after_step(model->phase_cache, model->offload.store(), g.early_ready, {&lanes_of(decode), &lanes_of(window)},
+                                  tokens))
+        throw std::runtime_error("expert swap failed");
     }
     if (!g.boundary_taps.empty()) {
       const std::string dir = std::string(std::getenv("ZEROMOE_FULL_GRAPH_PROBE_DIR")) + "/pos-" + std::to_string(position);
