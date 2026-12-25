@@ -35,6 +35,9 @@ constexpr int kSortRoutes = 64;
 // Concurrent expert reads; NVMe needs several outstanding requests to reach
 // its sequential rate with slices of about 0.4 MiB.
 constexpr int kReaders = 6;
+// Best of 0-1024 in a replay of 10 held-out prompts at 1.4-4.2 GiB of experts;
+// 64 reads up to twice as much per token (docs/design/mlx-mac-backend.md).
+constexpr uint64_t kFreqBonus = 4;
 
 struct Config {
   int hidden = 0, layers = 0, heads = 0, kv_heads = 0, head_dim = 0;
@@ -162,7 +165,8 @@ struct Mlp {
 // built, and every earlier graph that used the pool has been evaluated.
 struct Pool {
   std::vector<int> layers;
-  size_t slot_bytes = 0;
+  size_t slot_bytes = 0, unit_bytes = 0;
+  int slots = 0;
   mx::array weight[3] = {empty_array(), empty_array(), empty_array()};
   std::unique_ptr<SlotCache> cache;
 };
@@ -209,7 +213,6 @@ struct MlxMiniCpm5::Impl {
   std::vector<std::vector<uint64_t>> usage; // [layer][expert] routed tokens
   double read_seconds = 0;
   int position = 0;
-  std::vector<mx::array> routes; // this forward's expert ids, one per MoE layer
 
   const std::string root = "language_model.";
 
@@ -386,7 +389,8 @@ struct MlxMiniCpm5::Impl {
                    plan.budget / gib);
   }
 
-  // Splits the expert budget over the pools in proportion to their data.
+  // Splits the expert budget over the pools in proportion to their data, but
+  // gives each pool at least one layer's experts: a prefill batch can use all.
   void build_pools() {
     for (int i = c.first_dense; i < c.layers; ++i) {
       const Layer &l = layers[size_t(i)];
@@ -395,28 +399,59 @@ struct MlxMiniCpm5::Impl {
       p.slot_bytes = (l.gate.source->length + l.up.source->length +
                       l.down.source->length) /
                      size_t(c.experts);
+      // Unit scales and centers add a few percent per slot.
+      p.unit_bytes = 0;
+      for (const ExpertLinear *e : {&l.gate, &l.up, &l.down})
+        p.unit_bytes += 4 * size_t(e->rscale.shape(1)) *
+                        size_t(e->rotation.signs.shape(0) / e->group);
+    }
+    const size_t experts = size_t(c.experts);
+    size_t least = 0;
+    std::vector<Pool *> open;
+    for (auto &[bits, p] : pools) {
+      least += experts * (p.slot_bytes + p.unit_bytes);
+      open.push_back(&p);
+    }
+    size_t left = plan.expert_cache_bytes;
+    if (left < least) {
+      char text[160];
+      std::snprintf(text, sizeof text,
+                    "the memory plan is too small: this model needs at least "
+                    "%.2f GiB at this context size",
+                    double(plan.dense_bytes + plan.state_bytes +
+                           plan.workspace_bytes + least) /
+                            1073741824.0 +
+                        0.005);
+      throw std::runtime_error(text);
+    }
+    // Smallest pools first, so a raised minimum comes out of the larger ones.
+    auto data = [&](const Pool *p) {
+      return p->layers.size() * experts * (p->slot_bytes + p->unit_bytes);
+    };
+    std::sort(open.begin(), open.end(),
+              [&](const Pool *a, const Pool *b) { return data(a) < data(b); });
+    for (size_t k = 0; k < open.size(); ++k) {
+      size_t rest = 0, reserved = 0;
+      for (size_t m = k; m < open.size(); ++m) {
+        rest += data(open[m]);
+        if (m > k)
+          reserved += experts * (open[m]->slot_bytes + open[m]->unit_bytes);
+      }
+      Pool &p = *open[k];
+      const size_t each = p.slot_bytes + p.unit_bytes;
+      const size_t fair = size_t(double(left) * double(data(&p)) / double(rest));
+      const size_t slots =
+          std::min({std::max(fair / each, experts), (left - reserved) / each,
+                    p.layers.size() * experts});
+      p.slots = int(slots);
+      left -= slots * each;
     }
     for (auto &[bits, p] : pools) {
       const Layer &first = layers[size_t(p.layers.front())];
       const ExpertLinear *parts[3] = {&first.gate, &first.up, &first.down};
-      // Unit scales and centers add a few percent per slot.
-      size_t unit = 0;
-      for (const ExpertLinear *e : parts)
-        unit += 2 * size_t(e->rscale.shape(1)) *
-                size_t(e->rotation.signs.shape(0) / e->group) * 2;
-      const double share = double(p.slot_bytes) * double(p.layers.size()) *
-                           c.experts / double(plan.expert_bytes_on_disk);
-      const int all = int(p.layers.size()) * c.experts;
-      const int slots = int(std::min<double>(
-          all, double(plan.expert_cache_bytes) * share /
-                   double(p.slot_bytes + unit)));
-      if (slots < c.experts)
-        throw std::runtime_error(
-            "the memory budget leaves " + std::to_string(slots) +
-            " expert slots for a group of layers, but one prefill batch can "
-            "need " + std::to_string(c.experts) +
-            "; raise --memory-gib or lower --ctx-size");
-      p.cache = std::make_unique<SlotCache>(slots, options.expert_evict_freq_bonus);
+      const int slots = p.slots;
+      p.cache = std::make_unique<SlotCache>(
+          slots, options.expert_evict_freq_bonus.value_or(kFreqBonus));
       std::vector<mx::array> made;
       for (int k = 0; k < 3; ++k) {
         const auto &shape = parts[k]->source->shape;
@@ -438,7 +473,8 @@ struct MlxMiniCpm5::Impl {
         std::fprintf(stderr,
                      "[MLX] expert pool %d/%d/%d bit: %d of %d experts (%zu "
                      "layers), %.2f MiB each\n",
-                     bits[0], bits[1], bits[2], slots, all, p.layers.size(),
+                     bits[0], bits[1], bits[2], slots,
+                     int(p.layers.size()) * c.experts, p.layers.size(),
                      p.slot_bytes / 1048576.0);
     }
   }
@@ -582,6 +618,7 @@ struct MlxMiniCpm5::Impl {
   }
 
   void reset() {
+    pending.reset();
     position = 0;
     const mx::Shape shape =
         shape_of({1, c.kv_heads, options.context_size, c.head_dim});
@@ -597,7 +634,7 @@ struct MlxMiniCpm5::Impl {
 
   using Trace = std::unordered_map<std::string, mx::array>;
 
-  mx::array self_attention(Layer &l, const mx::array &x) {
+  mx::array self_attention(Layer &l, const mx::array &x, int at) {
     const int n = x.shape(1);
     auto split = [&](const mx::array &a, int heads, int dim) {
       return mx::reshape(a, shape_of({1, n, heads, dim}));
@@ -607,14 +644,14 @@ struct MlxMiniCpm5::Impl {
                               2, -1);
     auto rope = [&](const mx::array &a) {
       return mx::fast::rope(mx::transpose(a, {0, 2, 1, 3}), c.head_dim, false,
-                            c.rope_theta, 1.0f, position);
+                            c.rope_theta, 1.0f, at);
     };
     const mx::array q = rope(qg[0]);
     const mx::array k = rope(split(qmatmul(x, l.k), c.kv_heads, c.head_dim));
     const mx::array v = mx::transpose(
         split(qmatmul(x, l.v), c.kv_heads, c.head_dim), {0, 2, 1, 3});
-    const int end = position + n;
-    const mx::Shape from = shape_of({0, 0, position, 0});
+    const int end = at + n;
+    const mx::Shape from = shape_of({0, 0, at, 0});
     const mx::Shape to = shape_of({1, c.kv_heads, end, c.head_dim});
     l.keys = mx::slice_update(l.keys, k, from, to);
     l.values = mx::slice_update(l.values, v, from, to);
@@ -628,7 +665,8 @@ struct MlxMiniCpm5::Impl {
                    l.o);
   }
 
-  mx::array moe(int layer, const Layer &l, const mx::array &x, Trace *trace,
+  mx::array moe(int layer, const Layer &l, const mx::array &x,
+                std::vector<mx::array> &routes, Trace *trace,
                 const std::string &tag) {
     const mx::array scores =
         mx::sigmoid(mx::matmul(mx::astype(x, mx::float32), l.router));
@@ -690,6 +728,104 @@ struct MlxMiniCpm5::Impl {
     return mx::add(mx::astype(out, x.dtype()), l.mlp.apply(x));
   }
 
+  // One contiguous run of tokens on its way through the layers.
+  struct Chunk {
+    int position = 0, count = 0;
+    mx::array h = empty_array();
+    std::vector<mx::array> routes; // expert ids, one array per MoE layer
+    Trace trace;
+  };
+
+  Chunk embed_tokens(const mx::array &ids, int at) const {
+    Chunk k;
+    k.position = at;
+    k.count = ids.shape(1);
+    k.h = mx::dequantize(mx::take(embed.weight, ids, 0),
+                         mx::take(embed.scales, ids, 0),
+                         mx::take(embed.biases, ids, 0), embed.group_size,
+                         embed.bits);
+    return k;
+  }
+
+  void layer_step(int i, Chunk &k) {
+    Layer &l = layers[size_t(i)];
+    Trace *t = options.trace_dir.empty() ? nullptr : &k.trace;
+    const std::string tag = "layer." + std::to_string(i) + ".";
+    k.h = mx::add(k.h, self_attention(l, rms_norm(k.h, l.attn_norm, c.eps),
+                                      k.position));
+    const mx::array f = rms_norm(k.h, l.ffn_norm, c.eps);
+    if (t) {
+      t->emplace(tag + "ffn_in", k.h);
+      t->emplace(tag + "ffn_norm", f);
+    }
+    k.h = mx::add(k.h, l.moe ? moe(i, l, f, k.routes, t, tag) : l.mlp.apply(f));
+    if (t)
+      t->emplace(tag + "out", k.h);
+  }
+
+  // Logits of the chunk's last token.
+  mx::array output(const Chunk &k) const {
+    const mx::array last = mx::slice(k.h, shape_of({0, k.count - 1, 0}),
+                                     shape_of({1, k.count, c.hidden}));
+    return mx::contiguous(mx::flatten(mx::astype(
+        qmatmul(rms_norm(last, norm, c.eps), head), mx::float32)));
+  }
+
+  // Everything one evaluation must produce for this chunk.
+  std::vector<mx::array> results(Chunk &k) const {
+    std::vector<mx::array> out = k.routes;
+    out.push_back(k.h);
+    for (const Layer &l : layers) {
+      out.push_back(l.keys);
+      out.push_back(l.values);
+    }
+    for (auto &kv : k.trace) {
+      // The writer needs plain row-major data.
+      if (kv.second.dtype() == mx::bfloat16)
+        kv.second = mx::astype(kv.second, mx::float32);
+      kv.second = mx::contiguous(kv.second);
+      out.push_back(kv.second);
+    }
+    return out;
+  }
+
+  // Bookkeeping for an evaluated chunk whose tokens are final.
+  void finish(const Chunk &k) {
+    for (size_t r = 0; r < k.routes.size(); ++r)
+      for (size_t j = 0; j < k.routes[r].size(); ++j)
+        ++usage[size_t(c.first_dense) + r][k.routes[r].data<uint32_t>()[j]];
+    if (!options.trace_dir.empty())
+      mx::save_safetensors(options.trace_dir + "/pos-" +
+                               std::to_string(k.position) + ".safetensors",
+                           k.trace);
+  }
+
+  // The token after the last returned one, already running on the GPU under the
+  // assumption that the caller picks the argmax. A wrong guess is dropped: its
+  // KV cells lie past `position` and the real token overwrites them.
+  struct Pending {
+    Chunk chunk;
+    mx::array token = empty_array(), logits = empty_array();
+  };
+  std::unique_ptr<Pending> pending;
+
+  void look_ahead(const mx::array &logits) {
+    pending.reset();
+    if (!options.lookahead || paged || !options.trace_dir.empty() ||
+        position >= options.context_size)
+      return;
+    auto next = std::make_unique<Pending>();
+    next->token = mx::reshape(mx::argmax(logits), shape_of({1, 1}));
+    next->chunk = embed_tokens(next->token, position);
+    for (int i = 0; i < c.layers; ++i)
+      layer_step(i, next->chunk);
+    next->logits = output(next->chunk);
+    std::vector<mx::array> work = results(next->chunk);
+    work.push_back(next->logits);
+    mx::async_eval(work);
+    pending = std::move(next);
+  }
+
   void run(const std::vector<int> &tokens, std::vector<float> &logits) {
     const int n = static_cast<int>(tokens.size());
     if (n == 0 || position + n > options.context_size)
@@ -697,56 +833,53 @@ struct MlxMiniCpm5::Impl {
     for (const int id : tokens)
       if (id < 0 || id >= c.vocab)
         throw std::runtime_error("token id outside the vocabulary");
-    Trace trace;
-    Trace *t = options.trace_dir.empty() ? nullptr : &trace;
 
-    const mx::array ids(tokens.begin(), shape_of({1, n}), mx::int32);
-    mx::array h = mx::dequantize(
-        mx::take(embed.weight, ids, 0), mx::take(embed.scales, ids, 0),
-        mx::take(embed.biases, ids, 0), embed.group_size, embed.bits);
-    std::vector<mx::array> outputs;
-    routes.clear();
-    for (size_t i = 0; i < layers.size(); ++i) {
-      Layer &l = layers[i];
-      const std::string tag = "layer." + std::to_string(i) + ".";
-      h = mx::add(h, self_attention(l, rms_norm(h, l.attn_norm, c.eps)));
-      const mx::array f = rms_norm(h, l.ffn_norm, c.eps);
-      if (t) {
-        t->emplace(tag + "ffn_in", h);
-        t->emplace(tag + "ffn_norm", f);
+    std::vector<Chunk> chunks;
+    mx::array result = empty_array();
+    if (pending && n == 1 && pending->token.item<uint32_t>() == uint32_t(tokens[0])) {
+      chunks.push_back(std::move(pending->chunk));
+      result = pending->logits;
+    } else {
+      pending.reset();
+      for (int at = 0; at < n; at += options.prefill_chunk) {
+        const int count = std::min(options.prefill_chunk, n - at);
+        chunks.push_back(embed_tokens(
+            mx::array(tokens.begin() + at, shape_of({1, count}), mx::int32),
+            position + at));
       }
-      h = mx::add(h, l.moe ? moe(static_cast<int>(i), l, f, t, tag) : l.mlp.apply(f));
-      if (t)
-        t->emplace(tag + "out", h);
-      outputs.push_back(l.keys);
-      outputs.push_back(l.values);
-    }
-    const mx::array last = mx::slice(h, shape_of({0, n - 1, 0}),
-                                     shape_of({1, n, c.hidden}));
-    const mx::array result = mx::contiguous(mx::flatten(
-        mx::astype(qmatmul(rms_norm(last, norm, c.eps), head), mx::float32)));
-    outputs.push_back(result);
-    if (t) {
-      t->emplace("logits", result);
-      for (auto &kv : *t) {
-        // The writer needs plain row-major data.
-        if (kv.second.dtype() == mx::bfloat16)
-          kv.second = mx::astype(kv.second, mx::float32);
-        kv.second = mx::contiguous(kv.second);
-        outputs.push_back(kv.second);
+      if (paged) {
+        // Whole prompt through one layer at a time, so each layer's experts
+        // are read once however long the prompt is.
+        for (int i = 0; i < c.layers; ++i)
+          for (Chunk &k : chunks)
+            layer_step(i, k);
+      } else {
+        for (Chunk &k : chunks) {
+          for (int i = 0; i < c.layers; ++i)
+            layer_step(i, k);
+          if (&k != &chunks.back())
+            mx::eval(results(k));
+        }
       }
+      result = output(chunks.back());
+      if (!options.trace_dir.empty())
+        chunks.back().trace.emplace("logits", result);
     }
-    outputs.insert(outputs.end(), routes.begin(), routes.end());
-    mx::eval(outputs);
-    for (size_t k = 0; k < routes.size(); ++k)
-      for (size_t j = 0; j < routes[k].size(); ++j)
-        ++usage[size_t(c.first_dense) + k][routes[k].data<uint32_t>()[j]];
-    if (t)
-      mx::save_safetensors(options.trace_dir + "/pos-" +
-                               std::to_string(position) + ".safetensors",
-                           *t);
-    logits.assign(result.data<float>(), result.data<float>() + c.vocab);
     position += n;
+    if (n > 1 || !options.lookahead || paged) {
+      std::vector<mx::array> work{result};
+      for (Chunk &k : chunks)
+        for (mx::array &a : results(k))
+          work.push_back(a);
+      mx::eval(work);
+    } else {
+      mx::async_eval(result);
+    }
+    look_ahead(result);
+    result.eval();
+    for (const Chunk &k : chunks)
+      finish(k);
+    logits.assign(result.data<float>(), result.data<float>() + c.vocab);
   }
 };
 
@@ -788,6 +921,8 @@ bool MlxMiniCpm5::forward(const std::vector<int> &tokens,
     return false;
   }
 }
+
+int MlxMiniCpm5::prefill_batch(int) const { return impl_->options.context_size; }
 
 void MlxMiniCpm5::reset() { impl_->reset(); }
 

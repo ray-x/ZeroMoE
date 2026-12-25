@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -22,9 +23,9 @@ struct MlxSessionOptions {
   // Tier 2 prewarm, as a fraction of the cache. Mirrors
   // pin_vram_lru_fraction; these entries stay evictable.
   double usage_preload_fraction = 0.0;
-  // LFRU: one cache hit is worth this many accesses of recency. 64 is the
-  // project default; long mixed sessions can use a larger value.
-  uint64_t expert_evict_freq_bonus = 64;
+  // LFRU: one cache hit is worth this many accesses of recency. Unset uses the
+  // family's default (Inkling 2: 64, MiniCPM5: 4).
+  std::optional<uint64_t> expert_evict_freq_bonus;
   // CUDA-compatible VRAM residency policy. Tier 1 pins the usage-ranked hot
   // set; pinned entries are excluded from LFRU eviction.
   int pinned_experts = 1024;
@@ -46,6 +47,10 @@ struct MlxSessionOptions {
   // Total memory plan in bytes; 0 uses memory_fraction. MiniCPM5 only: a model
   // that does not fit keeps part of its experts and reads the rest on demand.
   size_t memory_bytes = 0;
+  int prefill_chunk = 256;
+  // Start the next greedy token on the GPU before the caller asks for it.
+  // MiniCPM5 only, and only while every expert is resident.
+  bool lookahead = false;
   bool verbose = true;
   // Directory for per-forward boundary tensors (parity checks); MiniCPM5 only.
   std::string trace_dir;
@@ -108,6 +113,8 @@ public:
   // Runs one contiguous batch and returns the last token's logits.
   virtual bool forward(const std::vector<int> &tokens,
                        std::vector<float> &logits, std::string &error) = 0;
+  // Largest batch to pass to forward(), given the requested prefill chunk.
+  virtual int prefill_batch(int requested) const { return requested; }
   virtual void reset() = 0;
   virtual const MlxTokenizer &tokenizer() const = 0;
   virtual std::vector<int> prompt_tokens(const std::string &text,

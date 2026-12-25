@@ -22,6 +22,8 @@ public:
             std::string &error) override;
   bool forward(const std::vector<int> &tokens, std::vector<float> &logits,
                std::string &error) override;
+  // forward() splits a prompt itself: how depends on where the experts are.
+  int prefill_batch(int requested) const override;
   void reset() override;
   const MlxTokenizer &tokenizer() const override { return tokenizer_; }
   std::vector<int> prompt_tokens(const std::string &text,

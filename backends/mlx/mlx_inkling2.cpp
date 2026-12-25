@@ -2446,7 +2446,7 @@ bool MlxInkling2::load(const std::string &model_dir,
       est_slots * 3 / 4);
   impl_->experts = std::make_unique<ExpertCache>(
       impl_->store, impl_->config, impl_->plan.expert_cache_bytes,
-      impl_->disk_store.get(), options.expert_evict_freq_bonus,
+      impl_->disk_store.get(), options.expert_evict_freq_bonus.value_or(64),
       options.pin_threshold, pin_cap);
   // Bound MLX's transient buffer cache before the preload allocates experts.
   mx::set_cache_limit(256ull << 20);

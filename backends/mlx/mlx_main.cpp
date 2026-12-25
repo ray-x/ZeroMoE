@@ -17,6 +17,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -51,7 +52,8 @@ struct Args {
   bool expert_prefetch = true;
   int expert_prefetch_window = 4;
   int flash_prefill_min_tokens = 128;
-  uint64_t evict_freq_bonus = 64;
+  std::optional<uint64_t> evict_freq_bonus;
+  bool lookahead = true;
   uint64_t seed = 0;
   bool chat = false;
   bool verbose = false;
@@ -97,13 +99,14 @@ void usage(const char *argv0) {
       << "  --no-expert-prefetch   Disable background expert I/O prefetch\n"
       << "  --flash-prefill-min-tokens N  Flash prefill threshold (default 128)\n"
       << "  --dump-usage PATH      Write the per-(layer,expert) route histogram\n"
-      << "  --evict-freq-bonus N   LFRU hit bonus in access-clock ticks (default 64)\n"
+      << "  --evict-freq-bonus N   LFRU hit bonus in access-clock ticks (default 64; MiniCPM5 4)\n"
       << "  --memory-fraction F    Fraction of the MLX recommended working set\n"
       << "  --memory-gib F         Total memory plan; experts that do not fit are read on demand (MiniCPM5)\n"
       << "  --accelerator MODE     auto|gpu|ane (ANE is scaffolded, not enabled)\n"
       << "  --dump-logits PATH     Write the final prefill top-k logits\n"
       << "  --prompt-ids PATH      Token ids to run instead of a text prompt\n"
       << "  --force-ids PATH       Decode these token ids instead of sampling\n"
+      << "  --no-lookahead         Do not start the next greedy token early (MiniCPM5)\n"
       << "  --trace-dir PATH       Write boundary tensors per forward (MiniCPM5)\n"
       << "  --verbose              Log memory plan and cache statistics\n";
 }
@@ -195,6 +198,8 @@ bool parse(int argc, char **argv, Args &out) {
       out.memory_gib = std::atof(value(i).c_str());
     else if (flag == "--system")
       out.system = value(i);
+    else if (flag == "--no-lookahead")
+      out.lookahead = false;
     else if (flag == "--no-think")
       out.thinking = false;
     else if (flag == "--prompt-ids")
@@ -296,6 +301,9 @@ int main(int argc, char **argv) {
   options.memory_fraction = args.memory_fraction;
   options.verbose = true;
   options.trace_dir = args.trace_dir;
+  options.prefill_chunk = args.prefill_chunk;
+  options.lookahead =
+      args.lookahead && args.temperature <= 0.0f && args.force_ids.empty();
   options.memory_bytes = static_cast<size_t>(args.memory_gib * 1073741824.0);
 
   std::string error;
@@ -430,8 +438,9 @@ int main(int argc, char **argv) {
     std::vector<float> logits;
     const auto prefill_start = std::chrono::steady_clock::now();
     int consumed = 0;
+    const int batch = model.prefill_batch(args.prefill_chunk);
     while (consumed < static_cast<int>(prompt_ids.size())) {
-      const int n = std::min(args.prefill_chunk,
+      const int n = std::min(batch,
                              static_cast<int>(prompt_ids.size()) - consumed);
       std::vector<int> chunk(prompt_ids.begin() + consumed,
                              prompt_ids.begin() + consumed + n);
