@@ -108,11 +108,12 @@ through the later layers. The CPU-indexer run shows that the rest of the graph i
 | ZeroMoE without phase cache, against llama.cpp | 0.032 / 0.452 | 1, 107 |
 | ZeroMoE with phase cache, against llama.cpp | 0.033 / 0.503 | 107 |
 | llama.cpp with the experts of layers 3-5 on the GPU, against itself | max 0.384 | 1 of 119 |
-| ZeroMoE with the shipped config, two launches | 0.013 / 0.447 (first 48 frames bitwise equal) | 107 |
+| ZeroMoE with the shipped config, two launches | **0 / 0 (119 / 119 frames bitwise equal)** | none |
 
-The two launches differed because the DDR pool follows the free RAM at startup: 8,714 against 8,711 pinned experts. An
-unpinned expert is never sent to a GPU assist, so three experts were computed on another device. The pinned budget is now
-rounded down to whole GiB (`memory/expert_store.hpp`); the repeat with that change is still open.
+Launches are repeatable because the pinned budget is rounded down to whole GiB (`memory/expert_store.hpp`). Before that, the DDR
+pool followed the free RAM at startup and pinned 8,714 against 8,711 experts. An unpinned expert is never sent to a GPU assist, so
+three experts ran on another device and the logits differed from frame 48 on (up to 0.447). Two launches can still differ if the
+free RAM falls on either side of a whole GiB; `graph_offload_ddr_gib` fixes the pool size.
 
 Reproduce: `tools/inkling2_reference_trace.cpp` (llama.cpp side), `ZEROMOE_FULL_GRAPH_PROBE_DIR` (ZeroMoE side),
 `tools/compare_minicpm5_trace.py --layers 52 --graph-only attn_out ffn_out pre_moe`.
@@ -144,7 +145,29 @@ Decode steps measured with the same prompt: usage ranking from a 10-prompt surve
 ## MTP
 
 This export has no MTP weights (block count 52, no `nextn` tensors), although the original checkpoint has one MTP layer.
-Published separately: `mtp-NemoChonk-Flash-422B-A24B-Preview-MXFP4.gguf` (9.44 GB, ggml-org). The adapter does not support it yet.
+Published separately: `mtp-NemoChonk-Flash-422B-A24B-Preview-MXFP4.gguf` (9.44 GB, ggml-org, SHA-256 `93dcf84e...3e4ebf02`; experts in
+4-bit MXFP4, own embedding and output matrix). The adapter does not support it yet.
+
+Draft acceptance with this IQ2_XXS target, measured in llama.cpp (`llama-server`, 3090, `-ncmoe 47`, 9 threads, draft on the 2080 Ti with
+its experts on the CPU, `bench/prompts/mtp_suite`, 6 prompts x 96 greedy tokens):
+
+| Draft tokens | Accepted | llama.cpp decode tok/s |
+|---|---|---|
+| 0 | - | 9.02 |
+| 1 | 229 / 282 = 81.2% | 7.16 |
+| 3 | 313 / 495 = 63.2% | 5.58 |
+
+**Not worth building with the present step cost.** One draft token yields 1.81 tokens per cycle, so a 2-token step plus the draft must
+cost less than 1.81 plain steps. ZeroMoE on both GPUs, same settings for all rows (early lane, assist, op-offload and phase cache off):
+
+| Tokens per step | Step time | Against one token |
+|---|---|---|
+| 1 (decode graph, 65 tokens) | 76.8 ms | 1.0 |
+| 2 (prompt in chunks of 2) | 172 ms | 2.2 |
+| 4 (prompt in chunks of 4) | 342 ms | 4.5 |
+
+The multi-token steps use the prompt graph, which is not tuned for two tokens. Each token brings its own ten experts per layer, so the CPU
+part doubles even in a tuned graph. A rejected draft (19%) also has to restore the state of the 40 recurrent layers.
 
 ## Host B notes
 
@@ -155,5 +178,4 @@ for example through a directory of symlinks.
 ## Open gates
 
 - Owner decision: accept the GPU indexer and early lane although they are not bitwise equal to llama.cpp.
-- Repeated request bitwise equal in the shipping placement, and `scripts/check_kernel_numerics.sh`.
 - MTP.
