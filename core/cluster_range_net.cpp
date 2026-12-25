@@ -24,6 +24,7 @@
 #include "ggml_deepseek_v41_graph.hpp"
 #include "dsv41_engram.hpp"
 #include "ggml_glm5next_graph.hpp"
+#include "live_telemetry.hpp"
 #include "pipeline.hpp"
 #include "graph_settings_global.hpp"
 
@@ -646,9 +647,15 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
   };
   {
     auto inner = handler.on_step;
-    handler.on_step = [inner, &idle_keeper](MsgType kind, const StepView &sv, ResultPayload &r, std::string &e) {
+    auto *live = zeromoe::live::channel();
+    handler.on_step = [inner, &idle_keeper, live, progress = zeromoe::live::TailProgress{}, epoch = Clock::now()](
+                          MsgType kind, const StepView &sv, ResultPayload &r, std::string &e) mutable {
       idle_keeper.stop.store(true, std::memory_order_relaxed);
+      const bool prefill = kind == MsgType::PrefillChunk;
+      const int pos = static_cast<int>(sv.pos_base), tokens = static_cast<int>(sv.n_tokens);
+      if (live) progress.arrive(*live, prefill, pos, tokens, static_cast<int>(sv.prompt_end), ms_since(epoch));
       const StepOutcome o = inner(kind, sv, r, e);
+      if (live && prefill) progress.prefilled(*live, pos + tokens, ms_since(epoch));
       // The next step arrives after the master's range and the link; launch off the reply path.
       if (keep_warm_us() > 0) std::thread([] { keep_gpus_warm(); }).detach();
       return o;
@@ -656,6 +663,7 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
   }
   WorkerSession ws(link, handler);
   const Status st = ws.serve(&reason);
+  if (auto *live = zeromoe::live::channel()) live->set_phase(zeromoe::live::Phase::Idle);
   if (draft && draft_calls)
     LOG_INFO("[NET-WORKER-DSPARK] %ld draft passes: draft %.3f ms/pass, inject %.3f ms/pass\n", draft_calls,
              draft_ms_sum / draft_calls, inject_ms_sum / draft_calls);
@@ -736,6 +744,14 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
     return std::unexpected(std::string("net master: begin: ") + status_name(st) + " " + reason);
   LOG_INFO("[NET-MASTER] layers [0,%d) -> worker [%d,%d) at %s: %zu prompt tokens, %d decode steps\n", hi, hi, NL,
            config.cluster_connect.c_str(), prompt.size(), live);
+
+  struct LiveRequest {
+    zeromoe::live::Channel *channel = zeromoe::live::channel();
+    ~LiveRequest() { if (channel) channel->set_phase(zeromoe::live::Phase::Idle); }
+    // One pass that produced `tokens` tokens in `ms`.
+    void pass(double ms, int tokens = 1) { if (channel) for (int i = 0; i < tokens; ++i) channel->step(ms / tokens); }
+  } live_request;
+  if (live_request.channel) live_request.channel->begin_request(1, static_cast<int>(prompt.size()));
 
   // Adjustable split (dsv41_layer_range.hpp): every step's carry ends with the rows that the worker's mirrored KV
   // source committed for the step's positions, [token][key | indexer key].
@@ -896,6 +912,7 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
         return std::unexpected(std::string("net master: prefill: submit: ") + status_name(st) + " " + why);
       inflight = true;
       ++chunks;
+      if (live_request.channel) live_request.channel->prompt_progress(off + len, 0);
       LOG_INFO("[NET-TIME] prefill-chunk tokens=%d pos=%d a_compute_ms=%.3f\n", len, off, compute_ms);
     }
     first = collect_one();
@@ -909,10 +926,12 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
       const int len = std::min(chunk, n - off);
       first = step(true, prompt.data() + off, len, off);
       if (!first) return std::unexpected("net master: prefill: " + first.error());
+      if (live_request.channel) live_request.channel->prompt_progress(off + len, 0);
     }
   }
   if (!first) return std::unexpected("net master: prefill: " + first.error());
   generated.push_back(*first);
+  if (live_request.channel) live_request.channel->begin_decode(prefill_total_ms);
   if (plain && last_out.carry.size() == sizeof(std::int32_t)) {
     // Pipelined GLM decode with the worker's NextN draft. While the worker computes position p, this host runs its
     // layers for the draft of the token at p + 1. When the kept token (the worker's argmax, or the forced token)
@@ -956,6 +975,7 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
     hooks.on_miss = [&](int p) { glm5next_full_graph_decode_rewind(engine, p); };
     hooks.swap_slots = [&] { std::swap(bnd_cur, bnd_spec); };
     hooks.observe_step = [&](long step, int p, bool hit, double redo, double spec_ms, double wait, double step_ms) {
+      live_request.pass(step_ms);
       LOG_INFO("[NET-NEXTN-PIPE] step=%ld pos=%d hit=%d redo_ms=%.3f spec_ms=%.3f wait_ms=%.3f b_ms=%.3f step_ms=%.3f\n",
                step, p, hit ? 1 : 0, redo, spec_ms, wait, prev.us_compute / 1000.0, step_ms);
     };
@@ -1157,6 +1177,7 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
         std::swap(car_cur, car_spec);
       };
       hooks.observe_step = [&](long step, int p, bool hit, double redo, double spec_ms, double wait, double step_ms) {
+      live_request.pass(step_ms);
         LOG_INFO("[NET-DSPARK-PIPE] step=%ld pos=%d hit=%d redo_ms=%.3f spec_ms=%.3f wait_ms=%.3f step_ms=%.3f\n", step,
                  p, hit ? 1 : 0, redo, spec_ms, wait, step_ms);
       };
@@ -1280,6 +1301,7 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
       pos += a;
       ++acc_hist[static_cast<size_t>(std::min(a, B + 1))];
       const double wall = ms_since(t_pass);
+      live_request.pass(wall, a);
       LOG_INFO("[NET-DSPARK-PASS] pass=%d pos=%d verified=%d accepted=%d a_ms=%.3f rtt_ms=%.3f b_ms=%.3f rollback_ms=%.3f wall_ms=%.3f\n",
                passes, pos - a, k + 1, a, a_ms, rtt_ms, b_ms, rb_ms, wall);
       if (passes >= 8) {  // first passes run each graph for the first time (CUDA graph capture)
@@ -1406,8 +1428,10 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
   const auto t_dec = Clock::now();
   for (int i = 0; i < live; ++i) {
     int tok = forced.empty() ? generated.back() : forced[static_cast<size_t>(i)];
+    const auto t_step = Clock::now();
     auto next = step(false, &tok, 1, n + i);
     if (!next) return std::unexpected("net master: decode " + std::to_string(i) + ": " + next.error());
+    live_request.pass(ms_since(t_step));
     generated.push_back(*next);
   }
   const double dec_wall_ms = ms_since(t_dec);

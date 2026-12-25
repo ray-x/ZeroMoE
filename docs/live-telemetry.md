@@ -23,6 +23,12 @@ The header and array layout are defined in `core/live_telemetry.hpp`; all values
 The sampler only uses `try_lock`; when the engine holds a cache lock it skips that round. It makes no CUDA calls after
 startup.
 
+## Two hosts
+
+Start both processes with `--telemetry` and run one monitor on each host. Each publishes only the layers it owns; the
+other layers have an expert size of 0. Both show the token rate of the whole pipeline. The tail node reports a step when
+the next one arrives, so its count is one token behind.
+
 ## Limits
 
 - Sampled data misses a slot change that is undone within 50 ms.

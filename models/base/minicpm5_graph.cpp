@@ -11,6 +11,7 @@
 #include "dense_host_copies.hpp"
 #include "full_graph_boundary_probe.hpp"
 #include "ggml_moe_backend.hpp"
+#include "live_telemetry.hpp"
 #include "moe_routed_config.hpp"
 
 #include "ggml-cuda.h"
@@ -132,6 +133,10 @@ void create_model(StreamingEngine &engine) {
         engine, [&](const std::string &name, const QuantizedTensor &) { return state->weights.count(name) != 0; },
         /*mla_host_paths=*/false, "[MINICPM5-GRAPH]");
   model = std::move(state);
+  if (auto *live = zeromoe::live::channel())  // every expert is resident
+    for (int l = c.first_dense; l < c.n_layers; ++l)
+      for (int e = 0; e < c.n_experts; ++e)
+        live->graph_slot(engine.gpu->get_core_device(), l, e, e, zeromoe::live::SlotState::Ready);
 }
 
 // llama_graph_context::build_ffn, LLM_FFN_PAR + SILU: up, gate, swiglu_split, down.

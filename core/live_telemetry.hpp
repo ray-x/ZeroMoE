@@ -8,6 +8,7 @@
 // Readers map /dev/shm/zeromoe-live-<pid>. The layout is documented in docs/live-telemetry.md and pinned by the
 // static_asserts here; bump kVersion on any change. Header-only and free of CUDA/ggml.
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -242,6 +243,40 @@ class Channel {
   Header *h_ = nullptr;
   std::string path_;
   std::atomic<bool> direct_routes_{false};
+};
+
+// Request progress on the tail node of a two-host run. It sees steps, not requests, and learns how many tokens of a
+// multi-token step were kept only from the next step's position, so each step reports the tokens of the one before it.
+// The times are those between steps, so the rate is the pipeline's and not this node's share of the work.
+class TailProgress {
+ public:
+  // `prompt_end` is the prompt length, or 0 when the head node did not send it. Call when a step arrives.
+  void arrive(Channel &c, bool prefill, int pos, int tokens, int prompt_end, double now) {
+    if (prefill) {
+      if (pos == 0 || !active_) { c.begin_request(1, std::max(prompt_end, pos + tokens)); start_ = now; active_ = true; }
+      c.header()->prompt_tokens.store(uint32_t(std::max(prompt_end, pos + tokens)), std::memory_order_relaxed);
+      decoding_ = false;
+      return;
+    }
+    if (!decoding_) {
+      c.begin_decode(prefill_ms_);
+      decoding_ = true;
+    } else if (const int kept = pos - pos_; kept > 0) {
+      for (int i = 0; i < kept; ++i) c.step((now - last_) / kept);
+    }
+    pos_ = pos;
+    last_ = now;
+  }
+  // Call when a prefill step has been computed.
+  void prefilled(Channel &c, int done, double now) {
+    c.prompt_progress(done, 0);
+    prefill_ms_ = now - start_;
+  }
+
+ private:
+  bool active_ = false, decoding_ = false;
+  int pos_ = 0;
+  double start_ = 0, last_ = 0, prefill_ms_ = 0;
 };
 
 // The process's channel, or nullptr when telemetry is off. Set at startup and cleared at shutdown, both while no

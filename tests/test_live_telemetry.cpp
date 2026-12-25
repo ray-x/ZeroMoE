@@ -57,6 +57,19 @@ int main() {
   CHECK(pack_slot(-1, -1, -1, SlotState::Free, 0, 5'000'000) ==
         (0xfffull | 0xffffull << 12 | 15ull << 28 | 1ull << 32 | 0xfffffull << 44));
 
+  // Tail node: two prompt chunks, a decode step, a 3-token pass of which 2 are kept, then the next step.
+  const uint64_t before = h->steps;
+  TailProgress tail;
+  tail.arrive(c, true, 0, 8, 12, 100); tail.prefilled(c, 8, 110);
+  CHECK(h->phase == uint32_t(Phase::Prefill) && h->prompt_tokens == 12 && h->prompt_done == 8);
+  tail.arrive(c, true, 8, 4, 12, 120); tail.prefilled(c, 12, 130);
+  tail.arrive(c, false, 12, 1, 0, 140);
+  CHECK(h->phase == uint32_t(Phase::Decode) && h->prefill_us == 30000 && h->steps == before);
+  tail.arrive(c, false, 13, 3, 0, 150);
+  CHECK(h->steps == before + 1 && h->step_us[before % kStepRing] == 10000);
+  tail.arrive(c, false, 15, 1, 0, 170);
+  CHECK(h->steps == before + 3 && h->step_us[(before + 2) % kStepRing] == 10000 && h->generated == 3);
+
   c.close();
   CHECK(h->phase == uint32_t(Phase::Stopping));  // a reader that still maps the file sees the shutdown
   CHECK(::access(path.c_str(), F_OK) != 0);
