@@ -6,6 +6,7 @@
 // axis) and a Llama.cpp strided mode that points a persistent
 // MUL_MAT_ID graph at complete host-RAM expert arenas.
 
+#include "aligned_free.hpp"
 #include "graph_config.hpp"
 #include "graph_settings_global.hpp"
 #include "ggml_moe_backend.hpp"
@@ -520,7 +521,7 @@ void GgmlQwenCpuMoeRunner::free_graph() {
   }
   gate_ = up_ = gate_up_ = down_ = nullptr;
   if (weight_storage_)
-    std::free(weight_storage_);
+    zm_aligned_free(weight_storage_);
   weight_storage_ = nullptr;
   weight_storage_bytes_ = 0;
   n_experts_ = d_model_ = d_ff_ = topk_ = 0;
@@ -1792,7 +1793,7 @@ swiglu_clamp_ == swiglu_clamp &&
       if (wbuf)
         ggml_backend_buffer_free(wbuf);
       ggml_free(wctx);
-      std::free(weight_storage_);
+      zm_aligned_free(weight_storage_);
       weight_storage_ = nullptr;
       weight_storage_bytes_ = 0;
       return false;
@@ -1860,7 +1861,7 @@ swiglu_clamp_ == swiglu_clamp &&
     }
     external_weight_bufs_.clear();
     if (weight_storage_) {
-      std::free(weight_storage_);
+      zm_aligned_free(weight_storage_);
       weight_storage_ = nullptr;
       weight_storage_bytes_ = 0;
     }

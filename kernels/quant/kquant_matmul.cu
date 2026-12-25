@@ -25,6 +25,7 @@
 // writing through a pointer.
 
 
+#include "weak_symbol.hpp"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cstdint>
@@ -654,8 +655,7 @@ extern "C" void launch_q6_K_matmul(float* y, const float* x, const void* w, int 
 // GGML. It is absent from ordinary GGML builds, which remain fully supported.
 using ZeroMoEF32QuantHook = bool (*)(const ggml_tensor *, const ggml_tensor *,
                                        const ggml_tensor *, ggml_tensor *, void *, bool);
-extern "C" void ggml_cuda_set_f32_quant_matmul_hook(ZeroMoEF32QuantHook)
-    __attribute__((weak));
+extern "C" void ggml_cuda_set_f32_quant_matmul_hook(ZeroMoEF32QuantHook) ZM_WEAK;
 static std::atomic<uint64_t> f32_quant_graph_launches{0};
 
 // The reduction and dequantization order matches the existing native kernel.

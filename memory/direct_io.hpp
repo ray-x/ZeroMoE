@@ -28,6 +28,7 @@
 // (microseconds, for a few-MB expert slab) is negligible next to the
 // disk read it's paired with, and worth it to keep every existing
 // buffer's size/layout exactly as it was before this feature existed.
+#include "aligned_free.hpp"
 #include <cstdint>
 #include <cstddef>
 #include <cstdlib>
@@ -80,7 +81,7 @@ struct AlignedScratch {
     size_t cap = 0;
     size_t reservation = 0;
     ~AlignedScratch() {
-        if (buf) free(buf);
+        if (buf) zm_aligned_free(buf);
         MemoryGuard::release_host_bytes(reservation);
     }
     bool ensure(size_t need, size_t alignment) {
@@ -97,7 +98,7 @@ struct AlignedScratch {
         // Reserve the replacement before dropping the old scratch so a
         // concurrent direct-I/O batch cannot observe an under-counted growth
         // peak. The old buffer remains valid if allocation fails.
-        if (buf) free(buf);
+        if (buf) zm_aligned_free(buf);
         MemoryGuard::release_host_bytes(reservation);
         prefault_read_destination(replacement, need);
         buf = replacement;

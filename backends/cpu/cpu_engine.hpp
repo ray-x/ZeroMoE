@@ -7,6 +7,7 @@
 //   * Tokenizer and generation state
 #pragma once
 
+#include "aligned_free.hpp"
 #include "qwen4exp_cpu_state.hpp"
 #include "cpu_config.hpp"
 #include "gguf_loader.hpp"
@@ -53,7 +54,7 @@ struct CPUQuantizedTensor {
   }
   CPUQuantizedTensor &operator=(CPUQuantizedTensor &&o) noexcept {
     if (this != &o) {
-      free(host_ptr);
+      zm_aligned_free(host_ptr);
       meta = std::move(o.meta);
       host_ptr = o.host_ptr;
       host_size = o.host_size;
@@ -62,7 +63,7 @@ struct CPUQuantizedTensor {
     }
     return *this;
   }
-  ~CPUQuantizedTensor() { free(host_ptr); }
+  ~CPUQuantizedTensor() { zm_aligned_free(host_ptr); }
 };
 
 // One routed expert resident in the host LRU cache.
@@ -94,7 +95,7 @@ struct CPUExpertSlot {
   }
   CPUExpertSlot &operator=(CPUExpertSlot &&o) noexcept {
     if (this != &o) {
-      free(slab);
+      zm_aligned_free(slab);
       layer = o.layer;
       expert = o.expert;
       slab = o.slab;
@@ -113,7 +114,7 @@ struct CPUExpertSlot {
     }
     return *this;
   }
-  ~CPUExpertSlot() { free(slab); }
+  ~CPUExpertSlot() { zm_aligned_free(slab); }
 };
 
 // Host-only LRU expert cache with optional pin/preload from a usage file.

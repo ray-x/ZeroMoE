@@ -76,3 +76,10 @@ inline std::vector<std::string> tekken_num3_pretokenize(const std::string &text)
       R"([^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)");
   return pcre2_split(code.get(), text);
 }
+
+// Qwen3.5 and Qwen4 (llama.cpp LLAMA_VOCAB_PRE_TYPE_QWEN35).
+inline std::vector<std::string> qwen4_pretokenize(const std::string &text) {
+  static const auto code = pcre2_compile_pretokenizer(
+      R"((?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)");
+  return pcre2_split(code.get(), text);
+}

@@ -43,6 +43,7 @@
 //   ./build/gguf_tool dma <model.gguf|dir> [<model2> ...] \
 //       [--experts N[,N2,...]] [--submissions M] [--seed S] [--workers W]
 
+#include "aligned_free.hpp"
 #include "gguf_common.hpp"
 #include "io_uring_backend.hpp"
 #include <algorithm>
@@ -445,8 +446,8 @@ int cmd_dma(int argc, char **argv) {
           mismatches++;
         }
       }
-      free(buf_combined);
-      free(buf_separate);
+      zm_aligned_free(buf_combined);
+      zm_aligned_free(buf_separate);
       std::cout << "correctness: " << (check_n - mismatches) << "/" << check_n
                 << " combined-vs-separate reads byte-identical";
       if (mismatches) {
@@ -607,7 +608,7 @@ int cmd_dma(int argc, char **argv) {
           }
         }
       }
-      free(scratch);
+      zm_aligned_free(scratch);
 
       double c_gbps = combined_ns > 0 ? (combined_bytes / 1e9) / (combined_ns / 1e9) : 0;
       double s_gbps = separate_ns > 0 ? (separate_bytes / 1e9) / (separate_ns / 1e9) : 0;

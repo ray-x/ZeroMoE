@@ -2219,7 +2219,7 @@ static void test_expert_pack_file() {
   const ssize_t got = direct_io::pread_direct_aware(pack.fd(), true, kBlock, buffer, 2 * kBlock, pack.offset(*layer, 1));
   assert(got == (ssize_t)(2 * kBlock));
   assert(std::memcmp(buffer, file.data() + 3 * kBlock, 2 * kBlock) == 0);
-  std::free(buffer);
+  zm_aligned_free(buffer);
 
   assert(!pack.open(path, zeromoe::ExpertPackFile::kGateUp, false).empty() && !pack.is_open());
   write_pack("ZMXPACK1", zeromoe::ExpertPackFile::kDown, kBlock + 1);
@@ -2454,7 +2454,7 @@ void test_route_usage() {
   assert(pins.count((1ull << 32) | 3u) == 1u);
 
   // Dump/load round-trip with merge.
-  std::string tmp = "/tmp/zeromoe_test_usage.txt";
+  std::string tmp = (std::filesystem::temp_directory_path() / "zeromoe_test_usage.txt").string();
   assert(usage.dump(tmp));
 
   RouteUsage loaded;
@@ -3009,7 +3009,8 @@ void test_moe_decode_batch() {
 }
 
 void test_tokenizer_metadata_shard() {
-  char dir[] = "/tmp/zeromoe-tokenizer-shards-XXXXXX";
+  std::string dir_template = (std::filesystem::temp_directory_path() / "zeromoe-tokenizer-shards-XXXXXX").string();
+  char *dir = dir_template.data();
   assert(mkdtemp(dir));
   const std::string root(dir);
   const auto empty = root + "/00002.gguf";

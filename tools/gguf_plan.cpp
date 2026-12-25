@@ -38,6 +38,7 @@
 // instead.
 //
 // Build: see gguf_common.hpp (compiled together with the other gguf_*.cpp).
+#include "host_meminfo.hpp"
 #include "gguf_common.hpp"
 #include "../memory/resident_memory_policy.hpp"
 #include <algorithm>
@@ -159,9 +160,15 @@ struct CategoryTotal {
 // Run a shell command and capture stdout. Used only for best-effort system
 // detection (nvidia-smi / sysctl) -- absence or failure is expected on many
 // boxes (no NVIDIA GPU, non-macOS-non-Linux), never treated as an error.
+#if defined(_WIN32)
+constexpr const char *kDiscardStderr = " 2>NUL";
+#else
+constexpr const char *kDiscardStderr = " 2>/dev/null";
+#endif
+
 std::string run_capture(const std::string &cmd) {
   std::string out;
-  FILE *p = popen((cmd + " 2>/dev/null").c_str(), "r");
+  FILE *p = popen((cmd + kDiscardStderr).c_str(), "r");
   if (!p)
     return out;
   char buf[4096];
@@ -209,8 +216,8 @@ void print_detected_gpus() {
 
 void print_detected_ram() {
   // Linux: /proc/meminfo's MemTotal is in kB.
-  std::ifstream meminfo("/proc/meminfo");
-  if (meminfo) {
+  std::istringstream meminfo(host_meminfo_text());
+  {
     std::string line;
     while (std::getline(meminfo, line)) {
       if (line.rfind("MemTotal:", 0) == 0) {

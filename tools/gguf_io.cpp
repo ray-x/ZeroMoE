@@ -32,6 +32,7 @@
 // file sits in RAM/disk cache and both paths look like memory speed (the A/B
 // ratio is meaningless there even though the harness still runs correctly).
 
+#include "aligned_free.hpp"
 #include "gguf_common.hpp" // cmd_io decl + shared helpers (pulls gguf_loader.hpp + direct_io.hpp)
 #include <algorithm>
 #include <charconv>
@@ -343,7 +344,7 @@ int cmd_io(int argc, char **argv) {
         void *tb = nullptr;
         if (posix_memalign(&tb, 4096, 4096) == 0 && tb) {
           ok = pread(r_direct_fd, tb, 4096, 0) >= 0;
-          free(tb);
+          zm_aligned_free(tb);
         } else {
           ok = false;
         }
@@ -521,7 +522,7 @@ int cmd_io(int argc, char **argv) {
 
   if (r_direct_fd >= 0)
     close(r_direct_fd);
-  free(buf);
+  zm_aligned_free(buf);
   return 0;
 }
 } // namespace gguf_tool

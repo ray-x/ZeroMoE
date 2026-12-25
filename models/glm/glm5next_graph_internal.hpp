@@ -1,5 +1,6 @@
 #pragma once
 
+#include "aligned_free.hpp"
 #include "graph_core.hpp"
 
 // Shared internals of the GLM5NEXT / DeepSeek-V4 full-graph translation units.
@@ -645,7 +646,7 @@ struct FullGraph : zeromoe::graph::GraphCore {
       }
       if (dynamic_upload->staging) {
         cudaHostUnregister(dynamic_upload->staging);
-        std::free(dynamic_upload->staging);
+        zm_aligned_free(dynamic_upload->staging);
       }
       MemoryGuard::release_host_bytes(
           dynamic_upload->host_reservation_bytes);

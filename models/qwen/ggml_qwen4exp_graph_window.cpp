@@ -7,6 +7,7 @@
 // that must keep only a prefix restores a checkpoint taken before the window
 // (ggml_qwen4exp_graph_checkpoint.cpp) and replays the prefix.
 
+#include "weak_symbol.hpp"
 #include <set>
 #include <fstream>
 #include <numeric>
@@ -16,7 +17,11 @@
 // Optional scheduler attribution hook: present only when the GGML tree was
 // built with the ZEROMOE_SCHED_TIMING instrumentation. Weak, so a prebuilt
 // tree without it still links.
-extern "C" void zeromoe_sched_timing_window() __attribute__((weak));
+#if defined(_WIN32)
+static void (*const zeromoe_sched_timing_window)() = nullptr;  // hooks are strong there, and no patch defines this one
+#else
+extern "C" void zeromoe_sched_timing_window() ZM_WEAK;
+#endif
 
 #if defined(ZEROMOE_USE_GGML_CUDA)
 

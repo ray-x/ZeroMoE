@@ -4,6 +4,7 @@
 // Split out of the former single-file ggml_glm5next_graph.cpp; shared
 // declarations live in ggml_glm5next_graph_impl.hpp.
 
+#include "aligned_free.hpp"
 #include "ggml_glm5next_graph_impl.hpp"
 #include "graph_settings_global.hpp"
 
@@ -74,7 +75,7 @@ ggml_tensor *load_full_weight(FullGraph &g, ggml_context *ctx,
       LOG_ERROR("[GGML-GLM5NEXT-FULL] short read for %s: %zd/%zu\n",
                 name.c_str(), got, bytes);
       if (transient_device_source)
-        std::free(p);
+        zm_aligned_free(p);
       if (transient_host_reserved)
         MemoryGuard::release_host_bytes(required);
       return nullptr;
@@ -85,7 +86,7 @@ ggml_tensor *load_full_weight(FullGraph &g, ggml_context *ctx,
     ok = arena_alloc(g.expert.buffer, g.expert.base, g.expert.capacity,
                      g.expert.used, t, p, bytes);
     if (transient_device_source)
-      std::free(p);
+      zm_aligned_free(p);
     if (transient_host_reserved)
       MemoryGuard::release_host_bytes(required);
   } else if (dense_weight) {
@@ -98,7 +99,7 @@ ggml_tensor *load_full_weight(FullGraph &g, ggml_context *ctx,
         if (g.owned[i].ptr != p)
           continue;
         MemoryGuard::release_host_bytes(g.owned[i].reservation_bytes);
-        std::free(p);
+        zm_aligned_free(p);
         g.owned.erase(g.owned.begin() + (std::ptrdiff_t)i);
         break;
       }
@@ -318,7 +319,7 @@ bool read_pack_gate_up(const StreamingEngine &engine, const GGUFTensor &gate,
       ok_gate && read_tensor_direct(
                      engine, up, static_cast<uint8_t *>(scratch) + gate_bytes);
   if (!ok_up) {
-    std::free(scratch);
+    zm_aligned_free(scratch);
     MemoryGuard::release_host_bytes(scratch_bytes);
     return false;
   }
@@ -335,7 +336,7 @@ bool read_pack_gate_up(const StreamingEngine &engine, const GGUFTensor &gate,
     std::memcpy(out, up_src + e * up_expert_bytes, up_expert_bytes);
     out += up_expert_bytes;
   }
-  std::free(scratch);
+  zm_aligned_free(scratch);
   MemoryGuard::release_host_bytes(scratch_bytes);
   return true;
 }
@@ -459,7 +460,7 @@ bool read_pack_gate_up_selected(const StreamingEngine &engine,
       i += count;
     }
   }
-  std::free(scratch);
+  zm_aligned_free(scratch);
   MemoryGuard::release_host_bytes(scratch_bytes);
   return ok;
 }
@@ -526,7 +527,7 @@ ggml_tensor *load_gate_up_weight(FullGraph &g, ggml_context *ctx, int layer,
       LOG_ERROR("[GGML-GLM5NEXT-FULL] short read for packed %s\n",
                 meta.name.c_str());
       if (transient)
-        std::free(p);
+        zm_aligned_free(p);
       if (transient_reserved)
         MemoryGuard::release_host_bytes(meta.bytes);
       return nullptr;
@@ -538,7 +539,7 @@ ggml_tensor *load_gate_up_weight(FullGraph &g, ggml_context *ctx, int layer,
     ok = arena_alloc(g.expert.buffer, g.expert.base, g.expert.capacity,
                      g.expert.used, t, p, meta.bytes);
     if (transient)
-      std::free(p);
+      zm_aligned_free(p);
     if (transient_reserved)
       MemoryGuard::release_host_bytes(meta.bytes);
   } else {
@@ -595,7 +596,7 @@ bool arena_load_selected(FullGraph &g, ggml_tensor *t, Loader &&load) {
                   arena_alloc(g.expert.buffer, g.expert.base,
                               g.expert.capacity, g.expert.used, t, scratch,
                               bytes);
-  std::free(scratch);
+  zm_aligned_free(scratch);
   MemoryGuard::release_host_bytes(bytes);
   return ok;
 }
@@ -776,7 +777,7 @@ bool compact_partial_source(FullGraph &g) {
     }
     std::memmove(static_cast<uint8_t *>(g.expert_source_base) + off, tmp,
                  bytes);
-    std::free(scratch);
+    zm_aligned_free(scratch);
     MemoryGuard::release_host_bytes(bytes);
     cold_views.emplace(name,
                        static_cast<uint8_t *>(g.expert_source_base) + off);

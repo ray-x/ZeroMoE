@@ -7,6 +7,7 @@
 // dense_host_copy_needed() lists the tensors host paths read; release_dense_host_copies() frees the rest of the copies
 // that are on a device and logs both totals, so a run shows what it keeps in host memory and why.
 
+#include "aligned_free.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -51,7 +52,7 @@ size_t release_dense_host_copies(StreamingEngine &engine, OnDevice &&on_device, 
       ++kept_n;
       continue;
     }
-    std::free(tensor.host_ptr);
+    zm_aligned_free(tensor.host_ptr);
     tensor.host_ptr = nullptr;
     engine.release_host_memory(bytes);
     freed += bytes;

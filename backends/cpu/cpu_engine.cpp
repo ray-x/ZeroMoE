@@ -1,5 +1,6 @@
 // src/cpu_engine.cpp — Host-only engine: dense-weight loading, expert LRU,
 // KV cache, and tokenizer setup for zeromoe_cpu.
+#include "aligned_free.hpp"
 #include "cpu_engine.hpp"
 #include "cpu_model_backend.hpp"
 
@@ -46,7 +47,7 @@ static bool densify_tensor(CPUQuantizedTensor &qt) {
     int I = static_cast<int>(qt.meta.shape[0]);
     int O = static_cast<int>(ne / I);
     if (O <= 0) {
-      free(f32_buf);
+      zm_aligned_free(f32_buf);
       return false;
     }
     size_t row_bytes = qt.host_size / O;
@@ -56,13 +57,13 @@ static bool densify_tensor(CPUQuantizedTensor &qt) {
                             f32_buf + (size_t)o * I, I)) {
         std::cerr << "[CPU-ENGINE] Failed to dequantize row " << o
                   << " (type=" << (int)qt.meta.type << ")\n";
-        free(f32_buf);
+        zm_aligned_free(f32_buf);
         return false;
       }
     }
   }
 
-  free(qt.host_ptr);
+  zm_aligned_free(qt.host_ptr);
   qt.host_ptr = reinterpret_cast<uint8_t *>(f32_buf);
   qt.host_size = (size_t)ne * sizeof(float);
   qt.meta.type = GGUFType::F32;
@@ -465,7 +466,7 @@ bool CPUEngine::build(int max_ctx, bool load_weights) {
     if (fd < 0) {
       LOG_ERROR("[CPU-ENGINE] No file descriptor for tensor %s\n",
                 name.c_str());
-      free(qt.host_ptr);
+      zm_aligned_free(qt.host_ptr);
       return false;
     }
     ssize_t r = pread(fd, qt.host_ptr, t_meta.size_bytes, t_meta.offset);
@@ -473,7 +474,7 @@ bool CPUEngine::build(int max_ctx, bool load_weights) {
       LOG_ERROR("[CPU-ENGINE] Failed to read tensor %s: expected %zu bytes, "
                 "got %zd (errno=%d)\n",
                 name.c_str(), t_meta.size_bytes, r, errno);
-      free(qt.host_ptr);
+      zm_aligned_free(qt.host_ptr);
       return false;
     }
 
@@ -489,7 +490,7 @@ bool CPUEngine::build(int max_ctx, bool load_weights) {
                      static_cast<unsigned long long>(t_meta.shape[i]));
       }
       std::fprintf(stderr, "])\n");
-      free(qt.host_ptr);
+      zm_aligned_free(qt.host_ptr);
       return false;
     }
 
@@ -505,7 +506,7 @@ bool CPUEngine::build(int max_ctx, bool load_weights) {
       if (bad == std::min<int64_t>(nelem, 16)) {
         LOG_ERROR("[CPU-ENGINE] Tensor %s is all NaN/Inf after densification\n",
                   name.c_str());
-        free(qt.host_ptr);
+        zm_aligned_free(qt.host_ptr);
         return false;
       }
     }
@@ -649,14 +650,14 @@ bool CPUEngine::build_from_safetensors(const std::string &path, int max_ctx) {
     if (!file) {
       std::cerr << "[CPU-ENGINE] Failed to read tensor " << canonical_name
                 << "\n";
-      free(qt.host_ptr);
+      zm_aligned_free(qt.host_ptr);
       return false;
     }
 
     if (!densify_tensor(qt)) {
       std::cerr << "[CPU-ENGINE] Failed to densify tensor " << canonical_name
                 << "\n";
-      free(qt.host_ptr);
+      zm_aligned_free(qt.host_ptr);
       return false;
     }
 

@@ -153,6 +153,8 @@ inline void log_effective(const char *tag, bool include_unread = true) {
   std::map<std::string, std::string> in_env;
 #if defined(__APPLE__)
   char **process_env = *_NSGetEnviron();
+#elif defined(_WIN32)
+  char **process_env = _environ;
 #else
   char **process_env = environ;
 #endif

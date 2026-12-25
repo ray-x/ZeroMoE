@@ -109,5 +109,25 @@ function(zeromoe_apply_ggml_patches ggml_root)
     _zeromoe_ggml_apply_dir(ggml TRUE)
     _zeromoe_ggml_apply_dir(ggml-host-node TRUE)
     _zeromoe_ggml_apply_dir(ggml-host-node-beellama FALSE)
+    if(WIN32)
+        # cl.exe (nvcc's host compiler there) rejects GNU attributes. The hook this one marks as optional is always
+        # defined by the engine, which is the only thing a Windows build links ggml-cuda into.
+        set(_cuda "${ggml_root}/src/ggml-cuda/ggml-cuda.cu")
+        file(READ "${_cuda}" _text)
+        string(REPLACE " __attribute__((weak));" ";" _text "${_text}")
+        file(WRITE "${_cuda}" "${_text}")
+        # clang-cl compiles this one and supports weak hooks on COFF; the series only enabled them for GNU platforms.
+        set(_sched "${ggml_root}/src/ggml-backend.cpp")
+        file(READ "${_sched}" _text)
+        string(REPLACE "#if defined(__GNUC__) && !defined(_WIN32)" "#if defined(__clang__)" _text "${_text}")
+        file(WRITE "${_sched}" "${_text}")
+        # The cpu-supports builtins need compiler-rt, which is not on link.exe's path. A Windows build targets a fixed
+        # instruction set, so the compile-time answer is the right one.
+        set(_quants "${ggml_root}/src/ggml-cpu/arch/x86/quants.c")
+        file(READ "${_quants}" _text)
+        string(REPLACE "__builtin_cpu_init();" "" _text "${_text}")
+        string(REPLACE "__builtin_cpu_supports(\"avx512vnni\")" "ggml_cpu_has_avx512_vnni()" _text "${_text}")
+        file(WRITE "${_quants}" "${_text}")
+    endif()
     file(WRITE "${_stamp_file}" "${_stamp}")
 endfunction()

@@ -60,3 +60,11 @@ Request-level greedy decode is 202.0 – 202.7 tok/s (3090) and 148.8 – 148.9 
 on the 3090 with the default temperature (one pre-commit run), because the full logits are read back and sampled on the
 host. The first request also uploads the weights and builds the graph; its time to first token was 0.96 – 0.97 s (3090) and
 1.17 – 1.18 s (5060 Ti) with the file in the page cache.
+
+## DSpark draft (llama.cpp only)
+
+ZeroMoE's CUDA graph has no DSpark support for this model yet. As a guide to what a port could gain, llama.cpp `a48159cd9`
+on the RTX 3090 with the IQ2_M target, `MiniCPM5-15B-A2.5B-DSpark-Q4_K_M.gguf` (255 MB), block 7, greedy, 200 tokens:
+math 499, code 405, general text 163 and Chinese 94 tok/s, against 192-194 without a draft.
+
+The MLX backend for Macs supports the draft; see [the MLX design note](../design/mlx-mac-backend.md#minicpm5).

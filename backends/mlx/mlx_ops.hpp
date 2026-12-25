@@ -103,4 +103,17 @@ inline mx::array qmatmul(const mx::array &x, const MlxQuantizedWeight &q) {
       /*transpose=*/true, q.group_size, q.bits, q.mode);
 }
 
+// The window_size parameter was added in front of mask_mode in newer MLX.
+template <class A>
+mx::array scaled_attention(const A &q, const A &k, const A &v, float scale,
+                           const std::string &mode,
+                           const std::optional<A> &mask = std::nullopt) {
+  if constexpr (requires {
+                  mx::fast::scaled_dot_product_attention(q, k, v, scale, mode, mask);
+                })
+    return mx::fast::scaled_dot_product_attention(q, k, v, scale, mode, mask);
+  else
+    return mx::fast::scaled_dot_product_attention(q, k, v, scale, -1, mode, mask);
+}
+
 } // namespace zeromoe::mlx

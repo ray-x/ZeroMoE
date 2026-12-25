@@ -14,6 +14,7 @@
 #include "cpu_model_backend.hpp"
 #include "kernels_cpu.hpp"
 #include "rope.hpp"
+#include <numeric>
 #include <algorithm>
 #include <cmath>
 #include <cstring>

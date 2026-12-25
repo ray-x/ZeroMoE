@@ -10,7 +10,9 @@ the layer output; full-model teacher-forced parity has not been accepted yet.
 
 - Platform: Apple Silicon, macOS.
 - Format: MLX safetensors directories with `config.json` and `tokenizer.json`.
-- First family: `inkling2_loop` (Inkling 2 Mini / Inkling 2 Small).
+- Families: `inkling2_loop` (Inkling 2 Mini / Inkling 2 Small) and `minicpm5_moe` (MiniCPM5-15B-A2.5B, see
+  [MiniCPM5](#minicpm5)). `create_mlx_model()` selects one from `model_type`; both implement `MlxModel`
+  (`backends/mlx/mlx_model.hpp`). Sections before "MiniCPM5" describe Inkling 2.
 - Entry point: `zeromoe_mlx` (`ZEROMOE_MLX_ONLY=ON` builds it without the GGML
   CPU engine).
 
@@ -45,7 +47,8 @@ paging.
 
 Safetensors tensor offsets are only 8-byte aligned (often `6 mod 16`). MLX's
 vectorized copy paths assume a more aligned source and silently produced
-garbage/NaNs. `MlxTensorStore` copies each mapped tensor slice through a
+garbage/NaNs. Whole tensors are therefore read straight into MLX-owned memory
+(`MlxTensorStore::load`), and `load_rows` copies each mapped slice through a
 64-byte-aligned staging buffer before handing it to MLX. Expert slices are read
 directly from a process-lifetime read-only mmap, so the source pages remain
 file-backed and reclaimable by macOS.
@@ -335,3 +338,253 @@ cmake --build build-mlx -j
 
 The full build also adds `zeromoe_mlx` on Apple Silicon when `ZEROMOE_MLX=ON`
 and MLX is found.
+
+## MiniCPM5
+
+Checkpoint: [`anerjy/MiniCPM5-15B-A2.5B-oQ3h-mlx`](https://huggingface.co/anerjy/MiniCPM5-15B-A2.5B-oQ3h-mlx),
+revision `b661c974`, 7.14 GB. Code: `backends/mlx/mlx_minicpm5.cpp`.
+
+```
+python3 tools/mlx_minicpm5_router_bias.py ~/models/MiniCPM5-15B-A2.5B-oQ3h-mlx   # once
+./build-mlx/zeromoe_mlx --model ~/models/MiniCPM5-15B-A2.5B-oQ3h-mlx --chat --prompt "Hello" --ctx-size 4096 --predict 512
+```
+
+`--no-think` drops the thinking block and `--system TEXT` adds a system message.
+
+- **Router biases.** The checkpoint stores `e_score_correction_bias` as bfloat16. The values sit near 170-260 and differ
+  by about 0.02 within a layer, so the 160 values of a layer collapse to one or two (checked on layers 1, 5, 14 and 27,
+  maximum error 0.36-0.65) and the router picks wrong experts. The tool above fetches the float32 values from OpenBMB's
+  MLX checkpoint (about 0.1 MB) into `zeromoe_router_bias.safetensors`; the engine refuses to run without them.
+- **Experts.** oQh format version 1: 3- and 4-bit codes with one scale per output row, in a basis rotated by signs and a
+  256-wide Walsh-Hadamard transform. The engine rotates the activation, runs `gather_qmm` with shared unit scales, and
+  multiplies by the row scale. Other oQh versions, group-scaled experts and plain affine experts are rejected.
+- **Memory.** Weights 6.64 GiB, KV 0.11 GiB at context 4096, workspace estimate 0.50 GiB: about 7.3 GiB with every
+  expert resident. By default the plan is what macOS reports as available at startup (`kern.memorystatus_level`) less
+  1 GiB, and at most the working-set budget; `--memory-gib F` sets it by hand. For a 16 GiB Mac use 6-8 GiB. If the
+  model does not fit the plan, part of the experts is read on demand (next section). The smallest plan is about 2.2 GiB
+  at a short context.
+
+- **Parity check.** Run the engine with `--prompt-ids`, `--force-ids` and `--trace-dir`, then
+  `tools/mlx_minicpm5_reference.py`, which runs mlx-vlm's own model with the experts expanded to float32 matrices.
+
+### Paging
+
+- Experts live in two slot pools (3/3/4-bit and 4/4/4-bit layers) of preallocated arrays. A miss is read with `pread`
+  straight into its slot by up to six threads. There is no separate expert store to build.
+- **Prompt.** All prompt chunks go through one layer before the next layer starts, so a layer's experts are read once.
+- **Decode.** Waiting for each layer's routes means 27 GPU round trips per token. Instead the whole token runs as if every
+  expert were resident; the routes seen then name nearly all missing experts, which are read together, and the pass
+  repeats from the first layer that missed.
+- **Exactness.** On Metal, logits are bitwise equal between the resident plan and 6, 4 and 2.6 GiB plans at the same
+  `--prefill-chunk`, checked with every pass fixed at 8 tokens (52-token prompt, batches of 8 and 32), and at 6 and 4 GiB
+  for a 1,436-token prompt. Normal draft runs can still differ, because the policy picks pass sizes from timings.
+- **Large prompt batches** gather the layer's experts into a compact array first. MLX uses its fast sorted kernel only from
+  four rows per matrix in the weight array, which a whole pool never reaches.
+- **Eviction.** LFRU with a bonus of 4 per use (`--evict-freq-bonus`). Replaying the routes of 10 held-out prompts (IQ2_M
+  routes, 26 of 27 MoE layers) gave, in MiB read per decoded token after a 256-token prompt:
+
+  | Expert memory | bonus 0 (LRU) | 4 | 16 | 64 | 1024 |
+  |---|---:|---:|---:|---:|---:|
+  | 1.36 GiB | 165 | 164 | 178 | 300 | 333 |
+  | 2.20 GiB | 88 | 85 | 94 | 176 | 229 |
+  | 3.20 GiB | 39 | 35 | 40 | 69 | 127 |
+  | 4.20 GiB | 14 | 11 | 13 | 23 | 53 |
+
+- **Usage survey.** `--dump-usage` and `--usage-file` work, but a warm start changes little: decode misses are the same
+  after the first tokens, and prompt reads fall by 1-16% depending on the plan. Pinning a survey's experts was clearly
+  worse than letting the cache adapt, so nothing is pinned.
+- Bypassing the macOS file cache for expert reads made no difference in speed (12.2 against 12.0 tok/s at 6 GiB) or in
+  free memory; it stays bypassed so that the plan covers all memory the model uses.
+
+### DSpark draft
+
+`--draft PATH` takes [`MiniCPM5-15B-A2.5B-DSpark-Q4_K_M.gguf`](https://huggingface.co/keinebenutzer/MiniCPM5-15B-A2.5B-DSpark-Q4_K_M.gguf)
+(255 MB) or OpenBMB's BF16 checkpoint directory, which is quantized to 4 bits while loading. The draft reads the outputs
+of layers 1, 7, 13, 19 and 25 and proposes 7 tokens per pass. Every emitted token is the target's own pick, for greedy
+and for sampled decoding. `models/spec/window_policy.hpp` chooses how many proposals to verify from the draft's
+confidence and measured pass times, and stops drafting while it does not pay. Pass times are measured at load, because
+the first use of a batch size compiles Metal pipelines; without that the policy could give up at once.
+
+The policy runs with `patient = true` here. Without it one slow round, often the first after a prompt, stopped the draft, and
+the pauses between trials then doubled although every checked token was right: the math prompt gave 68 or 39 tok/s from run to
+run. With it four runs of 150 tokens gave 69-71 tok/s, thinking on and off; the general prompt gave 38-40, plain decoding
+42 (one run, math prompt). CUDA models that share the policy keep the old behaviour, which was not measured again.
+
+Batches of different size round differently, so greedy text can differ from plain decoding at near ties. llama.cpp shows
+the same on CUDA.
+
+### Results (2026-12-25)
+
+MacBook Air 13" M3 (`Mac15,12`, 16 GiB), macOS 26.7.3, MLX 0.32.5, `MiniCPM5-15B-A2.5B-oQ3h-mlx` (7.14 GB), DSpark
+Q4_K_M, context 2048, greedy, up to 150 tokens, prompts of 21-52 tokens. GPU idle before each run, load average 2-6.
+Math at 6 and 7 GiB: commit `f9621eb0`, two alternating runs each. The rest: `d3474ee6`, mostly one run per cell; later
+commits changed only paged prompts, buffer sizes and the plan.
+
+| Plan | Prompt | Plain tok/s | DSpark tok/s | Tokens per target pass |
+|---|---|---:|---:|---:|
+| 7.6 GiB, all resident | math | 39.3, 44.1 | 75.2 | 6.2 |
+| 7.6 GiB, all resident | code | 38.9 | 68.3 | 4.8 |
+| 7.6 GiB, all resident | general | 37.5 | 34.7 | 1.1 |
+| 7.6 GiB, all resident | Chinese (67 tokens) | 38.4 | 32.8 | 1.0 |
+| 7 GiB | math | 21.6, 21.7 | 29.8, 29.0 | 5.1 |
+| 6 GiB | math | 15.1, 15.5 | 19.2, 19.1 | 4.8 |
+| 6 GiB | general | 15.2 | 14.7 | 1.0 |
+| 5 GiB | math | 10.2 | - | |
+
+- The draft is off unless `--draft` is given. Use it for math and code. On text it cannot predict it costs about 14% over 120
+  tokens (first trial drafts) and about 5% over 450 tokens (Chinese; 38.2 against 40.2 tok/s, one run each). The policy
+  now waits up to 96 tokens between trials instead of 24; with 24 the 450-token run gave 34.3 tok/s. A new prompt is
+  tried again within a few tokens.
+- **Fully loaded with a draft needs 7.7 GiB** (7.66 at context 2048, 7.72 at 4096): use `--memory-gib 8`. The table's 7.6 GiB
+  draft runs predate the draft's workspace being counted; that setting now reads some experts from disk.
+- A 1,436-token prompt takes 4.0 s resident and 7.0 s at 6 GiB from a cold cache (10.2 s before `f9621eb0`).
+- Peak memory footprint at 6 GiB: 5.79 GiB (short prompt), 5.96 (1,436 tokens), 5.97 (1,436 tokens and draft). At 7 GiB:
+  6.78 with a draft. Resident without a draft: 6.97-7.45.
+- Throughput varies: under sustained load one 7 GiB run gave 17.1 tok/s.
+- The first version, which copied weights out of a file mapping, gave 5.0 tok/s fully resident after a 25 s load.
+- **Open:** earlier the same day, several 6 GiB runs did not finish within 24-40 s. The process was waiting for the GPU.
+  With the machine quiet the same binary ran normally with no swap growth, so another program using the GPU is likely, but
+  GPU use was not recorded during the slow runs.
+
+DSpark with llama.cpp `a48159cd9` on the RTX 3090 (IQ2_M target, Q4_K_M draft, block 7, 200 tokens): math 499, code 405,
+general 163, Chinese 94 tok/s, against 191-194 plain; 7.1, 5.7, 2.1 and 1.2 tokens per target pass.
+
+Not tested on a Mac: prompts beyond 1,436 tokens, sampling quality, long sessions, and Inkling 2 after the shared changes to
+weight loading and sampling.
+
+### Parity (2026-12-25)
+
+Measured on MLX's Linux CPU build. Reference: mlx-vlm 0.8.6 with MLX 0.33.0, with the same corrected router biases.
+
+- 112 prompt tokens in three batches plus 6 forced tokens: the top token agrees in 9 of 9 frames, logit cosine at least
+  0.9981 against mlx-vlm in bfloat16.
+- 6 prompt tokens in two batches plus 5 forced tokens: the top token agrees in 7 of 7 frames, logit cosine at least
+  0.9981 against mlx-vlm in bfloat16. Layer 0 is bitwise equal.
+- Expert sets differ in some rows, by about as much as bfloat16 itself causes. On the two prefill batches, against mlx-vlm
+  in float32: 37 of 162 rows for this engine (logit cosine at least 0.9996) and 42 of 162 for mlx-vlm's own bfloat16 run
+  (at least 0.9983).
+- Tokenizer: 8,617 of 8,617 ids equal to Hugging Face `tokenizers` on a mixed-script text. The single-turn chat prompt
+  text equals the checkpoint's template with thinking on and off, with and without a system message.
+
+## Qwen4
+
+Model: [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), `UD-IQ1_S`: 9.75 GB of weights
+(file 1) and the n-gram table (file 2). Code: `backends/mlx/mlx_qwen4.cpp`, stage order from llama.cpp's
+`src/models/qwen4exp.cpp`.
+
+```
+./build-mlx/zeromoe_mlx --model ~/models/Qwen4-35B-A3B-GGUF --chat --prompt "Hello" --ctx-size 4096 --predict 512 --draft mtp
+```
+
+`--model` takes the first `.gguf` file or a directory holding one model. The two files must have their original names in one
+directory; either may be a symlink, so the n-gram table can live on an external disk.
+
+- **Not loaded.** Token embeddings and the n-gram table are read row by row (16 table rows per token). During a prompt the
+  rows of the next batch are read while the GPU computes the current one.
+- **Experts** stay in the file's IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S and IQ3_XXS blocks. `mlx_iq.cpp` decodes them inside the matrix
+  product.
+  Routes are sorted by expert, and up to 8 neighbours with the same expert share the decoding. Other expert formats are
+  rejected.
+- **Precision.** Dense products and the KV cache use float16; residual streams, norms, the delta net and experts float32.
+  float16 was closer to an all-float32 run than bfloat16.
+- **Fused stages.** `mlx_qwen4_ops.cpp` runs the steps between matrix products (stream norm and mean, convolution, routing,
+  combining) as single Metal kernels.
+- **Prompt batches** are 128 tokens by default: 128, 256 and 512 gave 180, 177 and 165 tok/s, and larger ones need more memory.
+
+### Guessing ahead (`--draft mtp`)
+
+The file's multi-token prediction block guesses two tokens per pass and the model checks them in one batch. Every emitted
+token is the model's own pick, greedy or sampled. It takes about 0.7 GiB more. When guesses are rejected, only the delta-net
+states and the convolution histories have to go back: the state update runs again for the kept tokens from saved inputs. On
+the first rejections of a run the result was within 9e-4 of a plain pass, the size of float16 rounding between batch sizes.
+`models/spec/window_policy.hpp` stops guessing while it does not pay. Batch sizes round differently, so greedy text can
+differ from plain decoding at near ties.
+
+### Paging
+
+If the model does not fit the memory plan (`--memory-gib F`, or what macOS reports as available less 1 GiB, and at most
+10 GiB on a 16 GiB Mac), part of the
+experts is read on demand.
+
+- One slot pool per expert layout, filled at load, LFRU eviction as for MiniCPM5. `--usage-file` fills it with the experts a
+  survey used most, otherwise in index order. `--dump-usage` writes a survey (only while experts are paged).
+- **Decode** runs groups of five layers as if every expert were resident, reads what the routes show to be missing, and
+  repeats from the first layer that missed, with the delta-net states of the later layers restored. Groups of 3, 5 and 8
+  layers gave 16.5, 16.6 and 16.1 tok/s at 6 GiB; the whole model as one group, with pools empty at the start, 11.2.
+- **Prompts** go through one layer in runs of 1,024 tokens.
+- **Exactness.** Logits and all traced layer tensors are bitwise equal to a fully resident run: 69-token prompt and 12 forced
+  tokens at 6 and 4.2 GiB (4.2 GiB before layers were grouped), 2,688-token prompt and 4 forced tokens at 6 GiB.
+
+### Results (2026-12-25)
+
+MacBook Air 13" M3 (`Mac15,12`, 16 GiB), macOS 26.7.3, MLX 0.32.5, commit `350a91cc`, `Qwen4-35B-A3B-UD-IQ1_S`, n-gram
+table on an external T7 drive; the fully resident draft runs use the next commit, with the policy change below. Context 2048, greedy, 150 tokens, prompts of 33-50 tokens. The machine was in normal use
+(load average 4-7), so rates vary.
+
+| Plan | Prompt | Plain tok/s | `--draft mtp` tok/s | Tokens per pass |
+|---|---|---:|---:|---:|
+| all resident | math | 29.4, 29.1, 28.3 | 43.6, 40.0 | 2.3, 2.1 |
+| all resident | code | 28.7, 29.0 | 38.7, 35.0 | 2.1, 2.1 |
+| all resident | general | 29.5, 29.0 | 41.2, 39.7 | 2.2, 2.2 |
+| 8 GiB | math | 21.6 | - | |
+| 6 GiB | math | 17.6 | 21.4 | 2.1 |
+| 5 GiB | math | 15.7 | - | |
+
+| Peak memory footprint | |
+|---|---:|
+| all resident, 69-token prompt, context 2048 | 9.20 GiB |
+| all resident, 2,688-token prompt, context 4096 | 9.44 GiB |
+| the same with `--draft mtp` | 9.99 GiB |
+| `--memory-gib 6`, 2,688-token prompt, context 4096 | 6.02 GiB |
+
+A 2,688-token prompt takes 15.2 s resident (177 tok/s) and 21.3 s at 6 GiB.
+
+### UD-IQ2_XXS (2026-12-25)
+
+`Qwen4-35B-A3B-UD-IQ2_XXS` (file 1: 11.06 GiB on the internal SSD; the n-gram file, identical to UD-IQ1_S's, on an
+external USB drive, a Samsung T7), commit
+`0c8ac5ba`, same machine. The experts take 8.67 GiB, so they are always paged on 16 GiB. Three prompts that are not in the
+survey, 100 greedy tokens each, context 2048; tok/s over all three:
+
+| Plan | Survey | Plain | Misses | `--draft mtp` | Misses |
+|---|---|---:|---:|---:|---:|
+| 10 GiB | none | 20.0, 19.5 | 2,402 | 20.2 | 4,150 |
+| 10 GiB | `bench/profiles/qwen4_35b_a3b.usage` | 22.2, 22.2, 22.3, 20.3 | 801 | 27.4, 22.0, 25.6, 26.6 | 2,197-2,358 |
+| 11 GiB | the same | 24.7, 24.2, 25.3, 25.1, 24.8, 25.2 | 84 | 31.5, 30.2, 31.7, 30.5, 28.7 | 886-945 |
+
+- Spotlight indexing and other programs slowed many runs; these started with Spotlight idle. Left out as disturbed: draft
+  runs of 14.7-15.1 (no survey), 17.0 and 18.7 (survey), 17.7 (11 GiB), and a plain run of 17.4 at 11 GiB with 84 misses.
+  An early pair for the n-gram comparison (18.9 and 21.9 plain from the USB drive at 11 GiB) is left out too. The draft rates
+  vary more than the plain ones.
+- **Where the n-gram file is hardly matters.** On the internal SSD plain decode was about 2% faster (25.7, 25.7, 25.4 against
+  25.1, 24.8, 25.2 tok/s at 11 GiB, alternating on a quiet machine); with the draft no difference was measurable. Reading the 16
+  rows of a token takes 0.4 ms there and 1.4 ms from the USB drive.
+- After about 7 minutes of nonstop runs, the last two at 10 GiB fell to 16.2 (plain) and 14.9 (draft) with unchanged misses.
+  Heat is the likely cause (no fan), but macOS logged no thermal warning. They are not in the table.
+- With no misses (same prompt again) decode runs at 25 tok/s plain and 28-29 with the draft: that is the limit of paging work.
+- The survey covers 48 prompts: 12 general ones and every third of `tests/moe_usage_survey/prompts` without the LRU cache one.
+- Peak footprint at the default 10 GiB plan, 1,863-token prompt: 9.77 GiB plain, 10.17 GiB with the draft.
+- Did not help: other eviction weights (simulated), groups of 10 or 40 layers, smaller prompt batches (more memory, slower).
+- Logits and traced tensors are bitwise equal at 5, 6, 9 and 10 GiB, with and without the survey. Decoders match ggml on 5.1
+  million random values per new format. **Not compared with llama.cpp on this file.**
+
+### Parity (2026-12-25)
+
+Reference: llama.cpp `a48159cd9`, UD-IQ1_S, 69-token prompt and 12 forced tokens, all 81 positions. llama.cpp rounds
+activations to 8 bits, so its own CPU and CUDA runs differ; that difference is the yardstick.
+
+| Comparison | Same top token | Median logit cosine |
+|---|---:|---:|
+| llama.cpp CPU and CUDA | 74 of 81 | 0.991 |
+| this engine and llama.cpp CUDA | 72 of 81 | 0.994 |
+| this engine and llama.cpp CPU | 73 of 81 | 0.991 |
+
+- 2,688-token prompt, where attention selects blocks: 12 of 12 forced tokens have the same top token as CUDA, logit cosine
+  0.988-0.999 (commit `8cd92bc5`).
+- Decoded weights equal ggml's bit for bit for the four expert formats. Token ids equal llama.cpp's on 310 mixed lines
+  (5,473 ids).
+
+Sampling (`--temp 0.7 --top-p 0.95`) cost 15 ms per token before it stopped sorting the whole vocabulary; plain decoding of
+the same text rose from 20.6 to 28.6 tok/s.
+
+Not tested: other quantizations, contexts beyond 4,096 tokens, long sessions, images, tool calls.

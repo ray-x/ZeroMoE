@@ -1,5 +1,6 @@
 #pragma once
 
+#include "weak_symbol.hpp"
 #include "ggml.h"
 #include "ggml-backend.h"
 #include <algorithm>
@@ -10,11 +11,11 @@
 
 // New ggml moved selective MoE transfers out of its scheduler and into this
 // application callback. Older forks implement patches 0007/0008 internally.
-#if defined(__GNUC__) && !defined(_WIN32)
+#if defined(__GNUC__) || defined(__clang__)
 extern "C" void ggml_backend_sched_set_copy_callback(
     ggml_backend_sched_t,
     bool (*)(ggml_backend_t, const ggml_tensor *, ggml_tensor *, ggml_cgraph *, void *),
-    void *) __attribute__((weak));
+    void *) ZM_WEAK;
 #endif
 
 namespace zeromoe::ggmlcopy {
@@ -98,7 +99,7 @@ struct ExpertCopy {
   }
 
   bool attach(ggml_backend_sched_t sched) {
-#if defined(__GNUC__) && !defined(_WIN32)
+#if defined(__GNUC__) || defined(__clang__)
     if (ggml_backend_sched_set_copy_callback) {
       ggml_backend_sched_set_copy_callback(sched, copy, this);
       attached = true;

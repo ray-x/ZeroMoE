@@ -45,8 +45,10 @@ if [ "$ARCH" = "arm64" ] && [ "$(uname -s)" = "Darwin" ]; then
     # the large-matmul test exercises MPS; the framework links below are then
     # required. Without the define kernels_cpu_neon.cpp stays NEON-only and
     # the Metal objects would be unused.
-    METAL_FLAGS="-DZEROMOE_METAL=1"
-    EXTRA_SRCS="backends/cpu/kernels_metal.mm"
+    # kernels_metal.mm is written for ARC, as in CMakeLists.txt.
+    METAL_FLAGS="-DZEROMOE_METAL=1 -fobjc-arc"
+    # The NEON file routes K-quant/IQ dequantization through ggml_dequant_row.
+    EXTRA_SRCS="backends/cpu/kernels_metal.mm backends/cpu/ggml_dequant.cpp"
     EXTRA_LDFLAGS="-framework Metal -framework MetalPerformanceShaders -framework Foundation"
 else
     KERNEL_SRC="backends/cpu/kernels_cpu.cpp"
@@ -69,36 +71,10 @@ else
     # rather than assumed, same as CMake's check_cxx_compiler_flag, so a
     # non-AVX-512 x86 host still gets the old behaviour (and the same
     # clearer compiler error) instead of an unknown-flag failure.
-    # kernels_cpu.cpp also pulls two link-time dependencies the NEON file
-    # does not: the IQ2/IQ3 grid tables (backends/cpu/ggml_grids.cpp -- ms_grid_*) and
-    # ggml's own quantize_row_q8_K_ref (used by the ggml-port AVX2 dot
-    # prototypes). libggml is only present once the CUDA build has been
-    # configured, so link it opportunistically and say so if it is missing,
-    # rather than failing with a wall of undefined references.
-    EXTRA_SRCS="backends/cpu/ggml_grids.cpp"
-    # ggml_grids.cpp includes ggml-common.h, which lives in the ggml source
-    # tree. Find it wherever this checkout put it: a fetched build/_deps tree,
-    # a user-supplied ZEROMOE_GGML_ROOT, or the third_party submodule.
-    if [ -z "${GGML_SRC_DIR:-}" ]; then
-        GGML_SRC_DIR="$(find . -maxdepth 6 -name ggml-common.h \
-            -not -path './.git/*' -not -path './obsolete/*' 2>/dev/null | head -n 1)"
-        [ -n "$GGML_SRC_DIR" ] && GGML_SRC_DIR="$(dirname "$GGML_SRC_DIR")"
-    fi
-    GGML_SRC_DIR="${GGML_SRC_DIR:-}"
-    [ -n "$GGML_SRC_DIR" ] && INC_FLAGS="-I$GGML_SRC_DIR -I$GGML_SRC_DIR/../include"
-    if [ -z "${GGML_LIB_DIR:-}" ]; then
-        GGML_LIB_DIR="$(find . -maxdepth 7 -name 'libggml-base.so*' \
-            -not -path './.git/*' 2>/dev/null | head -n 1)"
-        [ -n "$GGML_LIB_DIR" ] && GGML_LIB_DIR="$(dirname "$GGML_LIB_DIR")"
-    fi
-    GGML_LIB_DIR="${GGML_LIB_DIR:-}"
-    if compgen -G "$GGML_LIB_DIR/libggml-base.*" >/dev/null; then
-        GGML_LIB_DIR="$(cd "$GGML_LIB_DIR" && pwd)"
-        EXTRA_LDFLAGS="-L$GGML_LIB_DIR -lggml-cpu -lggml-base -Wl,-rpath,$GGML_LIB_DIR"
-    else
-        echo "[run_components] WARNING: $GGML_LIB_DIR/libggml-base.so not found" \
-             "(run 'make build' first); backends/cpu/kernels_cpu.cpp will not link."
-    fi
+    # kernels_cpu.cpp also needs the IQ2/IQ3 grid tables
+    # (backends/cpu/ggml_grids.cpp -- ms_grid_*) and ggml's own
+    # quantize_row_q8_K_ref (used by the ggml-port AVX2 dot prototypes).
+    EXTRA_SRCS="backends/cpu/ggml_grids.cpp core/cpu_stage_profile.cpp"
     # The compiler accepting these flags does not mean the machine can execute
     # them: kernels_cpu.cpp has no runtime dispatch, so the test binary would
     # die with SIGILL on the first kernel call. CMakeLists.txt refuses to
@@ -137,6 +113,32 @@ else
     fi
 fi
 
+# Both kernel backends use ggml: headers from its source tree, and libggml-base
+# from an existing build. Find them wherever this checkout put them: a fetched
+# build/_deps tree, a user-supplied ZEROMOE_GGML_ROOT, or the third_party
+# submodule. The libraries only exist after a build, so say so if they are
+# missing rather than failing with a wall of undefined references.
+if [ -z "${GGML_SRC_DIR:-}" ]; then
+    GGML_SRC_DIR="$(find . -maxdepth 6 -name ggml-common.h \
+        -not -path './.git/*' -not -path './obsolete/*' 2>/dev/null | head -n 1)"
+    [ -n "$GGML_SRC_DIR" ] && GGML_SRC_DIR="$(dirname "$GGML_SRC_DIR")"
+fi
+GGML_SRC_DIR="${GGML_SRC_DIR:-}"
+[ -n "$GGML_SRC_DIR" ] && INC_FLAGS="-I$GGML_SRC_DIR -I$GGML_SRC_DIR/../include"
+if [ -z "${GGML_LIB_DIR:-}" ]; then
+    GGML_LIB_DIR="$(find . -maxdepth 7 \( -name 'libggml-base.so*' -o -name 'libggml-base*.dylib' \) \
+        -not -path './.git/*' 2>/dev/null | head -n 1)"
+    [ -n "$GGML_LIB_DIR" ] && GGML_LIB_DIR="$(dirname "$GGML_LIB_DIR")"
+fi
+GGML_LIB_DIR="${GGML_LIB_DIR:-}"
+if compgen -G "$GGML_LIB_DIR/libggml-base.*" >/dev/null; then
+    GGML_LIB_DIR="$(cd "$GGML_LIB_DIR" && pwd)"
+    EXTRA_LDFLAGS="$EXTRA_LDFLAGS -L$GGML_LIB_DIR -lggml-cpu -lggml-base -Wl,-rpath,$GGML_LIB_DIR"
+else
+    echo "[run_components] WARNING: no shared libggml-base found" \
+         "(run ./setup.sh first, or set GGML_LIB_DIR); $KERNEL_SRC will not link."
+fi
+
 # OpenMP is optional.  If the compiler accepts -fopenmp we use it; otherwise
 # the kernel sources compile single-threaded (the #pragma omp lines are
 # ignored and <omp.h> is not included).
@@ -159,7 +161,13 @@ ROUTE_TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/zeromoe-route-test.XXXXXX")"
 trap 'rm -rf "$ROUTE_TEST_DIR"' EXIT
 ROUTE_TEST_BIN="$ROUTE_TEST_DIR/test_moe_partial_route"
 echo "[run_components] compiling allocation-free route classification tests"
-"$CXX" -std=c++20 -O2 -Icore -Ibackends/ggml -o "$ROUTE_TEST_BIN" tests/test_moe_partial_route.cpp
+# The CUDA capability hook is an optional weak reference. ELF linkers leave it
+# null; Apple's needs to be told that it may stay undefined.
+ROUTE_LDFLAGS=""
+if [ "$(uname -s)" = "Darwin" ]; then
+    ROUTE_LDFLAGS="-Wl,-U,_ggml_cuda_mul_mat_id_negative_skip_batched"
+fi
+"$CXX" -std=c++20 -O2 -Icore -Ibackends/ggml -o "$ROUTE_TEST_BIN" tests/test_moe_partial_route.cpp $ROUTE_LDFLAGS
 for MODE in capable stock; do
     echo "[run_components] route classification mode: $MODE"
     "$ROUTE_TEST_BIN" "$MODE"

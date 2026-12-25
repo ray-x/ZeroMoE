@@ -8,6 +8,18 @@ struct block_q4_0 {
     uint8_t qs[16];   
 };
 
+// Signed byte-wise dot product. __dp4a needs compute capability 6.1; Tesla P100
+// (6.0) gets the scalar equivalent.
+static __device__ __forceinline__ int dp4a_i8(int a, int b, int c) {
+#if __CUDA_ARCH__ >= 610
+    return __dp4a(a, b, c);
+#else
+    for (int shift = 0; shift < 32; shift += 8)
+        c += static_cast<int8_t>(a >> shift) * static_cast<int8_t>(b >> shift);
+    return c;
+#endif
+}
+
 __global__ void gguf_q4_0_dp4a_matmul(float* __restrict__ y,
                                        const float* __restrict__ x,
                                        const block_q4_0* __restrict__ weights,
@@ -83,11 +95,11 @@ __global__ void gguf_q4_0_dp4a_matmul(float* __restrict__ y,
                     // dot(w - 8, x) == dot(w, x) - 8 * sum(x)
                     // We sum 'x' insanely fast using dp4a with an all-ones vector
                     int ones = 0x01010101;
-                    int x_sum = __dp4a(ones, x_low, 0) + __dp4a(ones, x_high, 0);
+                    int x_sum = dp4a_i8(ones, x_low, 0) + dp4a_i8(ones, x_high, 0);
                     
                     int dot = 0;
-                    dot = __dp4a(w_low, x_low, dot);
-                    dot = __dp4a(w_high, x_high, dot);
+                    dot = dp4a_i8(w_low, x_low, dot);
+                    dot = dp4a_i8(w_high, x_high, dot);
                     dot -= 8 * x_sum; // Applies the -8 scale shift without touching the weight bits
                     
                     float scale = __half2float(w_row[b_global].d) * s_x_scale[b_in_chunk];

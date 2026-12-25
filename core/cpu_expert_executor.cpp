@@ -12,23 +12,9 @@
 #include <cmath>
 #include <ctime>
 
-CpuExpertStageProfile &cpu_expert_stage_profile() {
-  static thread_local CpuExpertStageProfile profile;
-  return profile;
-}
-
-extern "C" void zeromoe_cpu_stage_add_quant(double ms) {
-  auto &p = cpu_expert_stage_profile();
-  if (p.enabled) p.quant_ms += ms;
-}
-extern "C" void zeromoe_cpu_stage_add_parallel(double ms) {
-  auto &p = cpu_expert_stage_profile();
-  if (p.enabled) p.parallel_ms += ms;
-}
-extern "C" void zeromoe_cpu_stage_note_threads(int max_threads, int threads) {
-  auto &p = cpu_expert_stage_profile();
-  if (p.enabled) { p.omp_max_threads = max_threads; p.omp_threads = threads; }
-}
+// The stage profile storage and the zeromoe_cpu_stage_* hooks it backs live in
+// core/cpu_stage_profile.cpp, so the CPU kernel backend can link without this file
+// (which pulls in the engine and CUDA headers).
 static double process_cpu_ms_now() {
   struct timespec ts;
   clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);

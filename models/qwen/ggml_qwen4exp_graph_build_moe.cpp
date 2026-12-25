@@ -1288,7 +1288,7 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
     ew.up = up_exps;
     ew.down = down_exps;
     bool fuse_gate_up_pair = false;
-#if defined(__GNUC__) && !defined(_WIN32)
+#if defined(__GNUC__) || defined(__clang__)
     fuse_gate_up_pair =
         !g.decode_mode && g.S > 8 && g_qwen4exp_prefill_op_offload &&
         !ew.gate_up && ew.down && ew.gate && ew.up &&
@@ -1302,7 +1302,7 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
     const moe_routed::FfnNodes ffn =
         moe_routed::expert_ffn(ctx, ew, input3, ids, 0.0f, false,
                                fuse_gate_up_pair);
-#ifdef __GNUC__
+#if defined(__GNUC__) || defined(__clang__)
     if (fuse_gate_up_pair && ffn.gate_up) {
       // The packed node owns both views and must execute on CUDA.
       ggml_backend_sched_set_tensor_backend(g.sched, ffn.gate_up, g.cuda);

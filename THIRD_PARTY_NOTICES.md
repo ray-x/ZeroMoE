@@ -11,6 +11,15 @@ licenses; the notices below are reproduced as required.
 | [nlohmann/json](https://github.com/nlohmann/json) | v3.11.3 | Fetched by the build and linked into the API server. | Copyright (c) 2013-2022 Niels Lohmann |
 | [cpp-httplib](https://github.com/yhirose/cpp-httplib) | `5bcfea7b90575c80a3e54a6967b11b39afa60d5c` | Fetched by the build and linked into the API server. | Copyright (c) 2017 Yuji Hirose |
 
+## Components in the binary releases
+
+| Component | License | Where |
+|---|---|---|
+| [PCRE2](https://github.com/PCRE2Project/pcre2) 10.50 | BSD-3-Clause with the PCRE2 exemption for binary packages | linked statically into every binary release |
+| [LLVM OpenMP runtime](https://openmp.llvm.org/) | Apache-2.0 with LLVM exceptions | `libomp.dll` in the Windows archives |
+| GNU OpenMP runtime (libgomp) | GPL-3.0 with the GCC Runtime Library Exception | `lib/libgomp.so.1` in the Ubuntu and Linux CPU archives |
+| NVIDIA CUDA runtime, cuBLAS | NVIDIA CUDA Toolkit EULA, included as `NVIDIA-CUDA-LICENSE.txt` | the separate `cuda12-runtime` archives |
+
 ## Ported ggml quantization code
 
 The following files contain dequantization or matmul code ported from ggml's

@@ -12,6 +12,25 @@ __global__ void dsv41_copy_mapped_kernel(const float *src, float *dst, size_t n)
     dst[i] = src[i];
 }
 
+// Host-visible flag accesses. The scoped memory model and nanosleep start with Volta (7.0); Pascal gets the same
+// ordering from a volatile access and a system fence.
+static __device__ __forceinline__ unsigned flag_load_acquire(unsigned *flag) {
+#if __CUDA_ARCH__ >= 700
+  unsigned v;
+  asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(flag) : "memory");
+#else
+  const unsigned v = *(volatile unsigned *)flag;
+  __threadfence_system();
+#endif
+  return v;
+}
+static __device__ __forceinline__ void flag_store_relaxed(unsigned *flag, unsigned v) {
+#if __CUDA_ARCH__ >= 700
+  asm volatile("st.relaxed.sys.global.u32 [%0], %1;" ::"l"(flag), "r"(v) : "memory");
+#else
+  *(volatile unsigned *)flag = v;
+#endif
+}
 __global__ void dsv41_copy_to_mapped_kernel(const float *src, float *dst, size_t n) {
   for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x)
     dst[i] = src[i];
@@ -25,22 +44,22 @@ __global__ void dsv41_lane_merge_kernel(const float *gpu, float *dst, const vola
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
     ready = 0;
     for (;;) {
-      unsigned v;
-      asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(flag) : "memory");
-      if (v) { ready = 1; break; }
+      if (flag_load_acquire(flag)) { ready = 1; break; }
       asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
       if (t - t0 > 30ull * 1000000000ull) {
-        asm volatile("st.relaxed.sys.global.u32 [%0], %1;" ::"l"(flag + 1), "r"(1u) : "memory");
+        flag_store_relaxed(flag + 1, 1u);
         break;
       }
+#if __CUDA_ARCH__ >= 700
       __nanosleep(256);
+#endif
     }
   }
   __syncthreads();
   const bool add = ready != 0;
   for (size_t i = threadIdx.x; i < n; i += blockDim.x) dst[i] = add ? gpu[i] + lane[i] : gpu[i];
   __syncthreads();
-  if (threadIdx.x == 0 && add) asm volatile("st.relaxed.sys.global.u32 [%0], %1;" ::"l"(flag), "r"(0u) : "memory");
+  if (threadIdx.x == 0 && add) flag_store_relaxed(flag, 0u);
 }
 // Prefill attention mask [padded, S] (see ggml_deepseek_v41_graph.cpp, the host fill this replaces): 0 where query
 // pos_base + q may see key k, -inf elsewhere. Raw keys [raw_prefix, raw_end) hold absolute positions raw_start + k -
