@@ -14,6 +14,9 @@ drop_pages = false
 use_active_layer_area = false
 omp_max_threads = 9
 
+# expert ranking of a ten-prompt survey (decode routes); relative to the repository root
+graph_offload_usage_file = "docs/ssd-offload/data/nemochonk_survey10_usage_decode.txt"
+
 [[gpus]]
 device_id = 0
 name = "NVIDIA GeForce RTX 3090"
