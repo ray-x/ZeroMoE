@@ -405,6 +405,11 @@ and for sampled decoding. `models/spec/window_policy.hpp` chooses how many propo
 confidence and measured pass times, and stops drafting while it does not pay. Pass times are measured at load, because
 the first use of a batch size compiles Metal pipelines; without that the policy could give up at once.
 
+The policy runs with `patient = true` here. Without it one slow round, often the first after a prompt, stopped the draft, and
+the pauses between trials then doubled although every checked token was right: the math prompt gave 68 or 39 tok/s from run to
+run. With it four runs of 150 tokens gave 69-71 tok/s, thinking on and off; the general prompt gave 38-40, plain decoding
+42 (one run, math prompt). CUDA models that share the policy keep the old behaviour, which was not measured again.
+
 Batches of different size round differently, so greedy text can differ from plain decoding at near ties. llama.cpp shows
 the same on CUDA.
 
@@ -460,3 +465,94 @@ Measured on MLX's Linux CPU build. Reference: mlx-vlm 0.8.6 with MLX 0.33.0, wit
   (at least 0.9983).
 - Tokenizer: 8,617 of 8,617 ids equal to Hugging Face `tokenizers` on a mixed-script text. The single-turn chat prompt
   text equals the checkpoint's template with thinking on and off, with and without a system message.
+
+## Qwen4
+
+Model: [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), `UD-IQ1_S`: 9.75 GB of weights
+(file 1) and the n-gram table (file 2). Code: `backends/mlx/mlx_qwen4.cpp`, stage order from llama.cpp's
+`src/models/qwen4exp.cpp`.
+
+```
+./build-mlx/zeromoe_mlx --model ~/models/Qwen4-35B-A3B-GGUF --chat --prompt "Hello" --ctx-size 4096 --predict 512 --draft mtp
+```
+
+`--model` takes the first `.gguf` file or a directory holding one model. The two files must have their original names in one
+directory; either may be a symlink, so the n-gram table can live on an external disk.
+
+- **Not loaded.** Token embeddings and the n-gram table are read row by row (16 table rows per token). During a prompt the
+  rows of the next batch are read while the GPU computes the current one.
+- **Experts** stay in the file's IQ1_S, IQ1_M, IQ2_XXS and IQ2_XS blocks. `mlx_iq.cpp` decodes them inside the matrix product.
+  Routes are sorted by expert, and up to 8 neighbours with the same expert share the decoding. Other expert formats are
+  rejected.
+- **Precision.** Dense products and the KV cache use float16; residual streams, norms, the delta net and experts float32.
+  float16 was closer to an all-float32 run than bfloat16.
+- **Fused stages.** `mlx_qwen4_ops.cpp` runs the steps between matrix products (stream norm and mean, convolution, routing,
+  combining) as single Metal kernels.
+- **Prompt batches** are 128 tokens by default: 128, 256 and 512 gave 180, 177 and 165 tok/s, and larger ones need more memory.
+
+### Guessing ahead (`--draft mtp`)
+
+The file's multi-token prediction block guesses two tokens per pass and the model checks them in one batch. Every emitted
+token is the model's own pick, greedy or sampled. It takes about 0.7 GiB more. When guesses are rejected, only the delta-net
+states and the convolution histories have to go back: the state update runs again for the kept tokens from saved inputs. On
+the first rejections of a run the result was within 9e-4 of a plain pass, the size of float16 rounding between batch sizes.
+`models/spec/window_policy.hpp` stops guessing while it does not pay. Batch sizes round differently, so greedy text can
+differ from plain decoding at near ties.
+
+### Paging
+
+If the model does not fit the memory plan (`--memory-gib F`, or what macOS reports as available less 1 GiB), part of the
+experts is read on demand.
+
+- One slot pool per expert layout, filled at load, LFRU eviction as for MiniCPM5.
+- **Decode** runs groups of five layers as if every expert were resident, reads what the routes show to be missing, and
+  repeats from the first layer that missed, with the delta-net states of the later layers restored. Groups of 3, 5 and 8
+  layers gave 16.5, 16.6 and 16.1 tok/s at 6 GiB; the whole model as one group, with pools empty at the start, 11.2.
+- **Prompts** go through one layer in runs of 1,024 tokens.
+- **Exactness.** Logits and all traced layer tensors are bitwise equal to a fully resident run: 69-token prompt and 12 forced
+  tokens at 6 and 4.2 GiB (4.2 GiB before layers were grouped), 2,688-token prompt and 4 forced tokens at 6 GiB.
+
+### Results (2026-12-25)
+
+MacBook Air 13" M3 (`Mac15,12`, 16 GiB), macOS 26.7.3, MLX 0.32.5, commit `350a91cc`, `Qwen4-35B-A3B-UD-IQ1_S`, n-gram
+table on an external T7 drive; the fully resident draft runs use the next commit, with the policy change below. Context 2048, greedy, 150 tokens, prompts of 33-50 tokens. The machine was in normal use
+(load average 4-7), so rates vary.
+
+| Plan | Prompt | Plain tok/s | `--draft mtp` tok/s | Tokens per pass |
+|---|---|---:|---:|---:|
+| all resident | math | 29.4, 29.1, 28.3 | 43.6, 40.0 | 2.3, 2.1 |
+| all resident | code | 28.7, 29.0 | 38.7, 35.0 | 2.1, 2.1 |
+| all resident | general | 29.5, 29.0 | 41.2, 39.7 | 2.2, 2.2 |
+| 8 GiB | math | 21.6 | - | |
+| 6 GiB | math | 17.6 | 21.4 | 2.1 |
+| 5 GiB | math | 15.7 | - | |
+
+| Peak memory footprint | |
+|---|---:|
+| all resident, 69-token prompt, context 2048 | 9.20 GiB |
+| all resident, 2,688-token prompt, context 4096 | 9.44 GiB |
+| the same with `--draft mtp` | 9.99 GiB |
+| `--memory-gib 6`, 2,688-token prompt, context 4096 | 6.02 GiB |
+
+A 2,688-token prompt takes 15.2 s resident (177 tok/s) and 21.3 s at 6 GiB.
+
+### Parity (2026-12-25)
+
+Reference: llama.cpp `a48159cd9`, same file, 69-token prompt and 12 forced tokens, all 81 positions. llama.cpp rounds
+activations to 8 bits, so its own CPU and CUDA runs differ; that difference is the yardstick.
+
+| Comparison | Same top token | Median logit cosine |
+|---|---:|---:|
+| llama.cpp CPU and CUDA | 74 of 81 | 0.991 |
+| this engine and llama.cpp CUDA | 72 of 81 | 0.994 |
+| this engine and llama.cpp CPU | 73 of 81 | 0.991 |
+
+- 2,688-token prompt, where attention selects blocks: 12 of 12 forced tokens have the same top token as CUDA, logit cosine
+  0.988-0.999 (commit `8cd92bc5`).
+- Decoded weights equal ggml's bit for bit for the four expert formats. Token ids equal llama.cpp's on 310 mixed lines
+  (5,473 ids).
+
+Sampling (`--temp 0.7 --top-p 0.95`) cost 15 ms per token before it stopped sorting the whole vocabulary; plain decoding of
+the same text rose from 20.6 to 28.6 tok/s.
+
+Not tested: other quantizations, contexts beyond 4,096 tokens, long sessions, images, tool calls.
