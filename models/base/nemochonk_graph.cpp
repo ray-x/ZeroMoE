@@ -110,6 +110,7 @@ struct ModelState {
   HotSet hot[2];                                // core GPU, second GPU
   OffloadExpertRuntime offload;
   GpuAssistConfig assist;
+  PhaseExpertCache phase_cache;                 // more hot experts in the VRAM that op-offloaded prefill leaves to decode
   bool balanced_assist = false;                 // split cold experts by per-expert cost instead of by slot count
   OpProfile profile;
   int capacity = 0;
@@ -670,6 +671,7 @@ struct Builder {
     plan.tag = kTag;
     MoEBlockGraph &bg = plan.graph;
     bg.engine = g.engine; bg.ctx = ctx; bg.graph = g.graph; bg.sched = g.sched; bg.cuda = g.cuda; bg.cpu = g.cpu;
+    bg.phase_cache = &model->phase_cache;
     bg.device = g.device; bg.decode = one; bg.n_tokens = int(S); bg.name_prefix = "nemochonk";
     bg.pin_prefill_branch_sums = true;
     MoEBlockLayer &bl = plan.layer;
@@ -782,6 +784,7 @@ std::unique_ptr<NemoGraph> create_graph(StreamingEngine &engine, int tokens, int
   g->attn_mask = input(GGML_TYPE_F16, {active_kv, tokens, 1, 1}, "nemochonk_mask");
   g->out_ids = input(GGML_TYPE_I32, {1}, "nemochonk_out_ids");
   static_cast<int32_t *>(g->out_ids->data)[0] = tokens - 1;
+  model->phase_cache.bind(*g);
   Builder(*g, c).build();
   if (!ggml_backend_sched_alloc_graph(g->sched, g->graph)) throw std::runtime_error("graph scheduler allocation failed");
   const size_t workspace = ggml_backend_sched_get_buffer_size(g->sched, g->cuda);
@@ -898,7 +901,21 @@ bool nemochonk_graph_prepare(StreamingEngine &engine, int tokens, int position) 
     }
     auto &graph = tokens == 1 ? decode : prefill;
     const int active_kv = nemochonk_active_kv(int64_t(position) + tokens, model->capacity);
-    if (!graph || graph->S != tokens || graph->active_kv != active_kv) {
+    if (const auto phase = phase_cache_options(); phase.bytes) {
+      auto &m = *model;
+      if (wants_op_offload(tokens) && m.phase_cache.active()) {
+        decode.reset();
+        if (!m.phase_cache.release()) throw std::runtime_error("phase cache release failed");
+      } else if (tokens == 1 && !m.phase_cache.active()) {
+        prefill.reset();  // return its workspace before the cache takes the free VRAM
+        decode.reset();
+        m.phase_cache.prepare_decode(engine, m.offload.store(), m.cuda, engine.gpu->get_core_device(), phase.bytes,
+                                     phase.reserve_bytes, settings().tun.offload_usage_file.value,
+                                     [&](int l, int e) { return !m.spec.moe(l) || m.hot[0].has(l, e) || m.hot[1].has(l, e); });
+      }
+    }
+    if (!graph || graph->S != tokens || graph->active_kv != active_kv ||
+        graph->placement_generation != model->phase_cache.generation()) {
       graph.reset();
       if (tokens == 1) prefill.reset();  // its workspace is GiBs of VRAM and decode does not use it
       graph = create_graph(engine, tokens, active_kv);

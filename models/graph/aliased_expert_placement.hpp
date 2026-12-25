@@ -324,16 +324,16 @@ inline ggml_tensor *make_alias_weight(const StreamingEngine &engine,
   size_t offset = 0;
   if (std::strcmp(stem, "ffn_up_exps.weight") == 0) {
     const GGUFTensor *gate = model_tensor(engine, base + "ffn_gate_exps.weight");
-    if (!gate || gate->size_bytes % n_experts != 0)
+    if (gate && gate->size_bytes % n_experts != 0)
       return nullptr;
-    offset = (size_t)gate->size_bytes / n_experts;
+    offset = gate ? (size_t)gate->size_bytes / n_experts : 0;  // no gate matrix: the slab starts with up
   } else if (std::strcmp(stem, "ffn_down_exps.weight") == 0) {
     const GGUFTensor *gate = model_tensor(engine, base + "ffn_gate_exps.weight");
     const GGUFTensor *up = model_tensor(engine, base + "ffn_up_exps.weight");
-    if (!gate || !up || gate->size_bytes % n_experts != 0 ||
+    if (!up || (gate && gate->size_bytes % n_experts != 0) ||
         up->size_bytes % n_experts != 0)
       return nullptr;
-    const size_t gate_bytes = (size_t)gate->size_bytes / n_experts;
+    const size_t gate_bytes = gate ? (size_t)gate->size_bytes / n_experts : 0;
     const size_t up_bytes = (size_t)up->size_bytes / n_experts;
     if (gate_bytes > SIZE_MAX - up_bytes)
       return nullptr;

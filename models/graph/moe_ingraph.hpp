@@ -63,7 +63,8 @@ inline MoEBlockResult build_moe_ingraph(MoEIngraphPlan &plan) {
     plan.hooks.extra_branches = [&plan, phase, inner](ggml_tensor *out) {
       if (inner) out = inner(out);
       auto *input = plan.adopted ? plan.adopted->gpu_input : plan.layer.input;
-      return phase->build_extra(*plan.graph.engine, plan.spec, plan.graph, plan.layer, input, out);
+      return phase->build_extra(*plan.graph.engine, plan.spec, plan.graph, plan.layer, input, out,
+                                plan.cold.weights.relu2_clamp);
     };
     plan.placement = ExpertPlacementClass::MixedVramDdr;
   }
