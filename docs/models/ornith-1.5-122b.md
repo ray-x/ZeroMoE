@@ -119,9 +119,9 @@ gates. It raised minimum survey coverage to 80.03% but measured 33.70/33.53
 tok/s versus 34.44 tok/s for global ranking; CPU PSI was higher in the floor
 runs. The runtime knob was removed; the offline simulation remains documented,
 but no speed benefit was established.
-See the [recovery handoff](../handoff/ornith-122b-recovery-2026-10-31.md),
-[Qwen profile audit](../handoff/qwen38-to-ornith-profile-transfer-2026-10-31.md),
-and [profile artifacts](../../build_mtp_results/2026-10-31-ornith-recovery-3090/).
+Local records, not published: recovery handoff `ornith-122b-recovery-2026-10-31.md`,
+Qwen profile audit `qwen38-to-ornith-profile-transfer-2026-10-31.md`,
+and profile artifacts `build_mtp_results/2026-10-31-ornith-recovery-3090/`.
 
 ## Latest correctness and performance gates
 

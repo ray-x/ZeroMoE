@@ -752,7 +752,7 @@ dependency revisions or optional EXL3 checkout paths.
 The tables contain one row per **surface/name**, not one independent behavior. The same behavior may have TOML, environment, CLI and graph aliases.
 IDs are snapshot-local; track decisions by `surface` + `name` when regenerating after a merge.
 Every row includes when it is read, a proposed keep/remove/combine decision, affected feature and change risk.
-The companion [JSON](configuration-knob-audit.json) includes source excerpts, declaration comments/initializers, file hashes, all discovered worktree references, member-name occurrence candidates, validation requirements and `review_decision` fields (filled in for reviewed rows).
+The companion `configuration-knob-audit.json` (not published with the repository) includes source excerpts, declaration comments/initializers, file hashes, all discovered worktree references, member-name occurrence candidates, validation requirements and `review_decision` fields (filled in for reviewed rows).
 **Recommendations are source-linked candidates, not individually proven safe deletions.** A lexical occurrence cannot prove a knob obsolete or a runtime branch reachable. Exact enclosing predicates/defaults must be checked before edits.
 `when used` means execution phase, not introduction date or observed recent use. No history/benchmark reachability claims are made.
 
