@@ -15,15 +15,21 @@ if [[ -r /proc/cpuinfo ]]; then
     if grep -qw avx512_vnni /proc/cpuinfo; then has_avx512=yes; fi
 fi
 
+# Python reports the real exit status everywhere; Git Bash turns every Windows crash code into 127.
 run() {
-    local status=0
-    "$@" || status=$?
-    # SIGILL on Unix; STATUS_ILLEGAL_INSTRUCTION as Git Bash reports it (0xC000001D, truncated or mapped to a signal).
-    if [[ "$has_avx512" != yes && "$(uname -m)" != arm64 && ( "$status" -eq 132 || "$status" -eq 29 ) ]]; then
-        echo "::warning title=Runner CPU lacks AVX-512::$(basename "$1") was not verified on this machine."
-        return 0
-    fi
-    return "$status"
+    python3 - "$has_avx512" "$@" <<'PY'
+import os, platform, subprocess, sys
+has_avx512, *cmd = sys.argv[1:]
+code = subprocess.run([os.path.abspath(cmd[0]), *cmd[1:]]).returncode
+if code == 0:
+    sys.exit(0)
+illegal = code in (-4, 0xC000001D)  # SIGILL, STATUS_ILLEGAL_INSTRUCTION
+if illegal and has_avx512 != "yes" and platform.machine() != "arm64":
+    print(f"::warning title=Runner CPU lacks AVX-512::{os.path.basename(cmd[0])} was not verified on this machine.")
+    sys.exit(0)
+print(f"{cmd[0]} failed with {code} ({code & 0xFFFFFFFF:#x})", file=sys.stderr)
+sys.exit(1)
+PY
 }
 
 if [[ "$1" == --run ]]; then
@@ -64,7 +70,7 @@ for engine in zeromoe zeromoe.exe zeromoe_cpu zeromoe_cpu.exe; do
     if [[ -f "$engine" ]]; then
         run "./$engine" --version | tee "$work/version.txt"
         if [[ -n "${ZEROMOE_RELEASE_VERSION:-}" ]] && ! grep -q '::warning' "$work/version.txt"; then
-            grep -qF "$ZEROMOE_RELEASE_VERSION" "$work/version.txt"
+            grep -F "$ZEROMOE_RELEASE_VERSION" "$work/version.txt" >/dev/null
         fi
     fi
 done
