@@ -3,6 +3,7 @@
 #include "nemochonk_mtp_graph.hpp"
 
 #if defined(ZEROMOE_USE_GGML_CUDA)
+#include "direct_weight_loader.hpp"
 #include "engine.hpp"
 #include "logger.hpp"
 #include "moe_routed_config.hpp"
@@ -80,11 +81,6 @@ bool read_draft(const StreamingEngine &e, Draft &d, std::string &reason) {
   return true;
 }
 
-const void *mapped(const GGUFFile &file, const std::string &name, size_t bytes) {
-  const auto &meta = file.tensors.at(name);
-  return meta.size_bytes == bytes ? file.mmap_bytes(meta, meta.offset, bytes) : nullptr;
-}
-
 int kv_rows(int capacity) { return (capacity + 255) / 256 * 256; }
 
 std::shared_ptr<MtpGraphState> build(StreamingEngine &engine, const Options &opts, const Draft &d, std::string &error) {
@@ -112,24 +108,22 @@ std::shared_ptr<MtpGraphState> build(StreamingEngine &engine, const Options &opt
 
   // Weights: the draft file's layer, plus the trunk's output head (aliased when it is on this device).
   std::map<std::string, ggml_tensor *> weights;
-  std::vector<std::pair<ggml_tensor *, const void *>> uploads;
+  struct Load { ggml_tensor *tensor; const GGUFFile *file; const GGUFTensor *meta; };
+  std::vector<Load> loads;
   auto add = [&](const GGUFFile &file, const std::string &file_name, const std::string &name, const std::vector<int64_t> &dims) {
-    ggml_tensor *t = new_tensor(g->weight_ctx, static_cast<ggml_type>(file.tensors.at(file_name).type), dims);
-    const void *data = t ? mapped(file, file_name, ggml_nbytes(t)) : nullptr;
-    if (!data) return false;
+    const GGUFTensor &meta = file.tensors.at(file_name);
+    ggml_tensor *t = new_tensor(g->weight_ctx, static_cast<ggml_type>(meta.type), dims);
+    if (!t || meta.size_bytes != ggml_nbytes(t)) return false;
     ggml_set_name(t, file_name.c_str());
     weights[name] = t;
-    if (!opts.cpu_experts || !is_routed(name)) {
-      uploads.emplace_back(t, data);
-      return true;
-    }
+    loads.push_back({t, &file, &meta});
+    if (!opts.cpu_experts || !is_routed(name)) return true;
     // ggml's CPU backend needs 64-byte alignment, which a GGUF does not promise.
     ggml_backend_buffer_t buffer = ggml_backend_alloc_buffer(g->cpu, ggml_nbytes(t));
     if (!buffer) return false;
     g->host_buffers.push_back(buffer);
     if (ggml_backend_tensor_alloc(buffer, t, ggml_backend_buffer_get_base(buffer)) != GGML_STATUS_SUCCESS) return false;
     ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-    ggml_backend_tensor_set(t, data, 0, ggml_nbytes(t));
     return true;
   };
   for (const auto &want : tensors(d))
@@ -151,7 +145,16 @@ std::shared_ptr<MtpGraphState> build(StreamingEngine &engine, const Options &opt
   zeromoe::live::claim(g->dense.buffer, g->device, zeromoe::live::Region::Draft, g->device_weight_bytes);
   zeromoe::live::claim(g->state.buffer, g->device, zeromoe::live::Region::Draft, g->device_state_bytes);
   ggml_backend_buffer_set_usage(g->dense.buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-  for (const auto &[t, data] : uploads) ggml_backend_tensor_set(t, data, 0, ggml_nbytes(t));
+  try {
+    for (const GGUFFile *file : {&engine.mtp_model_file, &engine.model_file}) {
+      DirectWeightLoader loader(file->shard_paths);
+      for (const Load &l : loads)
+        if (l.file == file) loader.add(l.tensor, 0, l.meta->shard_idx, l.meta->offset, l.meta->size_bytes);
+      loader.run();
+    }
+  } catch (const std::exception &e) {
+    return fail(e.what());
+  }
 
   ggml_context *ctx = g->ctx;
   g->embedding = g->host_input(ctx, GGML_TYPE_F32, {D, kRows}, 0, "nemochonk_mtp_embedding");
@@ -244,8 +247,8 @@ bool validate(const StreamingEngine &engine, std::string &reason) {
 std::unique_ptr<MtpGraphRuntime> create(StreamingEngine &engine, const Options &options, std::string &error) {
   Draft d;
   if (!read_draft(engine, d, error)) return nullptr;
-  if (options.device < 0 || options.capacity <= 0 || !engine.mtp_model_file.enable_mmap() || !engine.model_file.enable_mmap()) {
-    error = "MTP draft: invalid device or context size, or the files cannot be mapped";
+  if (options.device < 0 || options.capacity <= 0) {
+    error = "MTP draft: invalid device or context size";
     return nullptr;
   }
   // Admission bound for the shared runtime: weights, K/V, and a cushion for alignment and the graph's workspace.
