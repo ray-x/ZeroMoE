@@ -70,6 +70,19 @@ threads, governor **`powersave`** (the other host B rows in this section used `p
 MiMo V2.6 Flash 3-bit uses the same phase cache (2,048 MiB, 64 tokens, host B): 14.53, 14.65 at `67bdc0b0` (`powersave`), 14.67 on master before
 the NemoChonk work.
 
+**Long replies, and MTP after its policy and VRAM fixes (2026-12-26, plain from `67bdc0b0`, MTP from `88e3d484` to `c9d964ac`):** context 4096, same hosts and governors, one value per launch.
+Long replies are 4 prompts x 1,000 tokens; the mixed session is the one in the table above.
+
+| Host | Test | Swapping | Swapping + MTP |
+|---|---|---|---|
+| A, 3090 + 5060 Ti | long replies | **19.68, 19.69** | 18.70 |
+| A | mixed session | **18.68** | 17.44 |
+| B, 3090 + 2080 Ti | long replies | 19.84, 19.95 | 20.24, 19.57, 20.23 |
+| B | mixed session | **19.04** | 18.59, 18.77, 18.74 |
+
+GLM-5.3 Flash AJ-IQ2_XXS with MTP shares this code (`configs/bench/glm53flash_mtp_offload_pool.toml`, 3090 + 5060 Ti, 32 + 200 tokens): 17.40 tok/s on master
+`d226e98c`, 17.47 at `9f8ef84a`, identical text and accepted drafts (115 of 168).
+
 **36-prompt expert ranking (2026-12-26):** six held-out prompts x 300 tokens, both GPUs: 15.29, 15.32 with the 10-prompt ranking, **16.49, 15.96**
 with the 36-prompt ranking (about +6%).
 

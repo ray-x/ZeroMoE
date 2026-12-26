@@ -189,7 +189,7 @@ Decode steps measured with the same prompt: usage ranking from a 10-prompt surve
 
 This export has no MTP weights (block count 52, no `nextn` tensors); they are published separately:
 `mtp-NemoChonk-Flash-422B-A24B-Preview-MXFP4.gguf` (9.44 GB, ggml-org, SHA-256 `93dcf84e...3e4ebf02`; experts in 4-bit MXFP4). MTP works but
-is **off by default, because the gain is small**: about 2% on host B and a loss of 2% on host A, both with expert swapping. To enable it, add before `[[gpus]]`:
+is **off by default, because it does not pay**: with expert swapping it is between 2% faster and 2% slower on host B and 2-7% slower on host A. To enable it, add before `[[gpus]]`:
 
 ```toml
 spec_type = "draft-mtp"
@@ -208,10 +208,29 @@ spec_draft_n_max = 1
 
 Swapping speeds up plain steps more than 2-token steps, so less is left for MTP to gain.
 
-**Known limit:** in a session that mixes short and 2,862-token prompts MTP is 10% slower than plain decoding (host B, context 4096, one launch each: 17.20
-against 19.03). From the first long prompt on, `WindowPolicy` runs only 6-9 two-token steps per 200 tokens (77-100 otherwise), whose measured
-time is 95-230 ms instead of about 83, while 160-300 draft steps are still paid for. The likely cause is that the slow first step after the prompt enters the cost
-estimate; not fixed.
+**Long replies and mixed sessions** (context 4096, `--verbosity 3`, one value per launch, commits `67bdc0b0` to `c9d964ac`). Long replies: an essay, JSON, a
+refactoring and a C server, 1,000 tokens each. Mixed session: short, 2,862-token, short, 2,862-token, short prompt, 200 tokens each.
+
+| Host | Test | Plain | MTP |
+|---|---|---|---|
+| A (3090 + 5060 Ti) | long replies | **19.68, 19.69** | 18.70 |
+| A | mixed session | **18.68, 18.71** | 17.44 |
+| B (3090 + 2080 Ti) | long replies | 19.84, 19.95 | 20.24, 19.57, 20.23 |
+| B | mixed session | **19.03, 19.04** | 18.59, 18.77, 18.74 |
+
+On host A the draft takes 6.8 GiB of the 5060 Ti from hot experts (1,046 instead of 2,252), which makes plain steps about 10% slower.
+
+`WindowPolicy` options used here (`robust_costs`): one slow step, such as the first after a long prompt, raises the learned cost by at most 10%, and while
+drafting is paused the average of several probes decides when to resume. Before, one slow step nearly stopped drafting for the rest of a session (17.20 in
+the mixed session on host B).
+
+**Tried without gain:**
+
+* **Longer drafts.** A step of 1 / 2 / 3 / 4 tokens takes 55 / 89 / 127 / 184 ms on host A, so a third token costs about as much as the plain step it
+  replaces: 18.19 tok/s with up to three drafts against 18.84 with one. Keep `spec_draft_n_max = 1`.
+* **Another CPU/GPU split** (`graph_assist_cost_us`, assist slots): 19.40-19.62 over five settings on host A, 20.08-20.80 over four on host B, within the
+  spread of repeated launches.
+* **Draft experts on the CPU, host B:** 20.09 on the long replies; a draft pass takes 7.1 instead of 3.7 ms.
 
 **Before swapping**, six prompts of `bench/prompts/mtp_suite` x 200 free-running tokens, context 2048, one value per launch (harmonic mean of the
 prompts; the time the draft needs to read the prompt is included). The texts differ between MTP and plain decoding, and launches of the same setup
@@ -256,12 +275,17 @@ The assist was off for steps of several tokens because `layer_experts_take_mmq` 
 
 ## Long prompts after short ones
 
-Two faults that only showed in sessions mixing prompt lengths, both independent of swapping and fixed on 2026-12-26:
+Three faults that only showed in sessions of several prompts, all fixed on 2026-12-26:
 
 * The graph of a short prompt kept the phase cache in use, so a later long prompt could not have its VRAM and ran in batches of 128 tokens: 21 tok/s
   instead of 168 (2,862 tokens, host A).
 * After a long prompt about 200 MB less VRAM is free. The phase cache then gave up all its experts and the decode graph was rebuilt for every token:
   7-8 tok/s. It now keeps what fits (1,337 of 1,368 experts).
+* A prompt below 256 tokens runs next to the phase cache. After a 1,000-token MTP reply 0.01 GiB of VRAM was left on host A and a CUDA call failed. MTP
+  now reserves 320 MiB more, and a short prompt that finds less than 256 MiB free takes the cache's VRAM like a long one (0.7 s to refill).
+
+When ggml aborts, its backtrace forks the process, and the kernel then copies the pinned expert pool: a cgroup or the host can run out of memory, which
+hides the real error. It is the last line of stdout/stderr, not in the log file. `GGML_NO_BACKTRACE=1` avoids the copy.
 
 Test speed with `bench` runs that alternate short and long prompts, not only with one prompt length.
 
