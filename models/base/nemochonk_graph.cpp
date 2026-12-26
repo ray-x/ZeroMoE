@@ -192,6 +192,7 @@ struct NemoGraph : GraphCore {
 std::unique_ptr<ModelState> model;
 std::unique_ptr<NemoGraph> decode, window, prefill;  // one token, 2-4 tokens, prompt batches
 constexpr size_t kWindowGraphBytes = 320ull << 20;   // workspace and lane buffers of the window graph
+constexpr size_t kShortPromptBytes = 192ull << 20;   // workspace (0.13 GiB at 250 tokens) and kernel scratch of a prompt without op offload
 
 void report_finding(const std::string &f) {
   zeromoe::graphsettings::report_preflight("nemochonk", Family::NemoChonk, f);
@@ -1012,10 +1013,13 @@ bool nemochonk_graph_prepare(StreamingEngine &engine, int tokens, int position) 
     }
     auto &graph = graph_for(tokens);
     const int active_kv = nemochonk_active_kv(int64_t(position) + tokens, model->capacity);
+    if (!decode_step(tokens)) window.reset();  // next to both step graphs there is no VRAM left for a prompt batch
     if (const auto phase = phase_cache_options(); phase.bytes) {
       auto &m = *model;
       if (wants_op_offload(tokens)) m.phase_unavailable = false;
-      if (wants_op_offload(tokens) && m.phase_cache.active()) {
+      // A short prompt runs next to the cache if its graph still fits; otherwise, like a long one, it takes the cache's VRAM.
+      const bool no_room = !decode_step(tokens) && !prefill && free_vram(engine.gpu->get_core_device()) < kShortPromptBytes;
+      if (m.phase_cache.active() && (wants_op_offload(tokens) || no_room)) {
         prefill.reset();  // a short prompt's graph, built while the cache was active, holds it too
         decode.reset();
         window.reset();
@@ -1024,8 +1028,8 @@ bool nemochonk_graph_prepare(StreamingEngine &engine, int tokens, int position) 
         prefill.reset();  // return its workspace before the cache takes the free VRAM
         decode.reset();
         window.reset();
-        // The configured reserve covers plain decoding; speculative decoding adds the window graph.
-        const size_t reserve = phase.reserve_bytes + (m.draft ? kWindowGraphBytes : 0);
+        // The configured reserve covers plain decoding; speculative decoding (which owns m.draft while it runs) adds the window graph.
+        const size_t reserve = phase.reserve_bytes + (m.after.empty() ? 0 : kWindowGraphBytes);
         m.phase_unavailable = !m.phase_cache.prepare_decode(
             engine, m.offload.store(), m.cuda, engine.gpu->get_core_device(), phase.bytes, reserve,
             settings().tun.offload_usage_file.value, [&](int l, int e) { return !m.spec.moe(l) || m.hot[0].has(l, e) || m.hot[1].has(l, e); });
@@ -1037,7 +1041,6 @@ bool nemochonk_graph_prepare(StreamingEngine &engine, int tokens, int position) 
         graph->placement_generation != model->phase_cache.generation()) {
       graph.reset();
       if (decode_step(tokens)) prefill.reset();  // its workspace is GiBs of VRAM and decode does not use it
-      else window.reset();                       // next to both step graphs there is no VRAM left for a prompt batch
       graph = create_graph(engine, tokens, active_kv);
     }
     return true;
