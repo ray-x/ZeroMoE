@@ -229,7 +229,7 @@ public:
                       << "\" merges=" << merge_rank.size() << "\n";
 
 #if !defined(ZEROMOE_USE_PCRE2)
-    if (pre_type == "inkling2" || pre_type == "minicpm5" || pre_type == "tekken-num3") {
+    if (pre_type == "inkling2" || pre_type == "minicpm5" || pre_type == "tekken-num3" || deepseek3_split()) {
       LOG_ERROR("[Tokenizer] this model requires PCRE2 Unicode support; install libpcre2-8 development files and rebuild.\n");
       return false;
     }
@@ -420,11 +420,16 @@ public:
     return ids;
   }
 
+  // DeepSeek V3 to V4.1; V4.1 GGUFs carry "joyai-llm", which splits the same way.
+  bool deepseek3_split() const {
+    return pre_type == "joyai-llm" || pre_type == "deepseek-v3" || pre_type == "deepseek-v4";
+  }
+
   // Encodes raw text into token ids via byte-level BPE (see class comment
   // for the pretokenizer's known limitations).
   std::vector<int> encode(const std::string &text) {
 #if !defined(ZEROMOE_USE_PCRE2)
-    if (pre_type == "inkling2" || pre_type == "minicpm5" || pre_type == "tekken-num3")
+    if (pre_type == "inkling2" || pre_type == "minicpm5" || pre_type == "tekken-num3" || deepseek3_split())
       throw std::runtime_error("this tokenizer requires PCRE2 Unicode support");
 #endif
     std::vector<int> out;
@@ -436,6 +441,7 @@ public:
          (pre_type == "inkling2" ? inkling2_pretokenize(text) :
           pre_type == "minicpm5" ? minicpm5_pretokenize(text) :
           pre_type == "tekken-num3" ? tekken_num3_pretokenize(text) :
+          deepseek3_split() ? deepseek3_pretokenize(text) :
 #endif
          ((pre_type == "glm4" || pre_type == "bailingmoe2" || qwen35_split)
               ? pretokenize_glm4(text, pre_type == "glm4" ? 3 : 1)

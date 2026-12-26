@@ -77,6 +77,31 @@ inline std::vector<std::string> tekken_num3_pretokenize(const std::string &text)
   return pcre2_split(code.get(), text);
 }
 
+// DeepSeek V3 to V4.1 (llama.cpp LLAMA_VOCAB_PRE_TYPE_DEEPSEEK3_LLM / JOYAI_LLM, the same three splits as the model's
+// tokenizer.json): digit groups first, then CJK runs, then the main pattern on each remaining piece on its own.
+inline std::vector<std::string> deepseek3_pretokenize(const std::string &text) {
+  static const auto pieces = pcre2_compile_pretokenizer(
+      R"(\p{N}{1,3}|[\x{4e00}-\x{9fa5}\x{3040}-\x{309f}\x{30a0}-\x{30ff}]+|[^\p{N}\x{4e00}-\x{9fa5}\x{3040}-\x{309f}\x{30a0}-\x{30ff}]+)");
+  static const auto whole = pcre2_compile_pretokenizer(R"([\p{N}\x{4e00}-\x{9fa5}\x{3040}-\x{309f}\x{30a0}-\x{30ff}])");
+  // The last alternative keeps a run no pattern covers (zero-width joiners, control characters) as one piece, as HF does.
+  static const std::string main_pattern =
+      R"re([!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)re";
+  static const auto words = pcre2_compile_pretokenizer((main_pattern + "|(?:(?!" + main_pattern + R"()[\s\S])+)").c_str());
+  std::unique_ptr<pcre2_match_data, decltype(&pcre2_match_data_free)> data(
+      pcre2_match_data_create_from_pattern(whole.get(), nullptr), pcre2_match_data_free);
+  if (!data) throw std::runtime_error("tokenizer match allocation failed");
+  std::vector<std::string> chunks;
+  for (auto &piece : pcre2_split(pieces.get(), text)) {
+    if (pcre2_match(whole.get(), reinterpret_cast<PCRE2_SPTR>(piece.data()), piece.size(), 0, PCRE2_ANCHORED,
+                    data.get(), nullptr) > 0) {
+      chunks.push_back(std::move(piece));
+      continue;
+    }
+    for (auto &chunk : pcre2_split(words.get(), piece)) chunks.push_back(std::move(chunk));
+  }
+  return chunks;
+}
+
 // Qwen3.5 and Qwen4 (llama.cpp LLAMA_VOCAB_PRE_TYPE_QWEN35).
 inline std::vector<std::string> qwen4_pretokenize(const std::string &text) {
   static const auto code = pcre2_compile_pretokenizer(
