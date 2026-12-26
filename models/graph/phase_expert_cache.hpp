@@ -14,6 +14,8 @@
 #include <functional>
 #include <memory>
 #include <stdexcept>
+#include <utility>
+#include <vector>
 
 namespace zeromoe::graph {
 
@@ -116,6 +118,12 @@ class PhaseExpertCache {
         used += stride + 256; // includes a conservative per-layer alignment allowance
       }
     }
+    // Try the experts an earlier, tighter refill gave up again, unless swapping has brought them back since.
+    for (const auto &[l, expert] : given_up_) {
+      auto &held = layers_[size_t(l)].hot.experts;
+      if (std::find(held.begin(), held.end(), expert) == held.end() && store.residency().ready({l, expert})) held.push_back(expert);
+    }
+    given_up_.clear();
     for (size_t l = 0; l < layers_.size(); ++l) {
       const auto &p = layers_[l];
       for (int expert : p.hot.experts) {
@@ -139,9 +147,11 @@ class PhaseExpertCache {
     measure();
     const size_t wanted = count;
     while (count && payload > limit - 512) {
-      std::max_element(layers_.begin(), layers_.end(), [](const Layer &a, const Layer &b) {
+      const auto fullest = std::max_element(layers_.begin(), layers_.end(), [](const Layer &a, const Layer &b) {
         return a.hot.experts.size() < b.hot.experts.size();
-      })->hot.experts.pop_back();
+      });
+      given_up_.emplace_back(int(fullest - layers_.begin()), fullest->hot.experts.back());
+      fullest->hot.experts.pop_back();
       measure();
     }
     if (count && count < wanted)
@@ -280,6 +290,7 @@ class PhaseExpertCache {
   zeromoe::memory::PlacementEpoch epoch_;
   ggml_backend_buffer_t descriptor_ = nullptr;
   std::vector<Layer> layers_;
+  std::vector<std::pair<int, int>> given_up_;  // (layer, expert) that did not fit at the last refill
 };
 
 } // namespace zeromoe::graph

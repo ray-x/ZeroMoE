@@ -42,7 +42,7 @@ class PhaseExpertSwap {
   // Call after every PhaseExpertCache::prepare_decode(). The contents outlive a release and refill, and so do the use counts.
   void attach(PhaseExpertCache &cache, int n_layers) {
     if (!cache.active()) return;
-    if (active()) {  // a refill may have given up slots at the end of a layer
+    if (active()) {  // a refill may have given up slots at the end of a layer, or regained them
       for (int l = 0; l < n_layers; ++l) slots_[size_t(l)].resize(cache.layer(l) ? cache.layer(l)->hot.experts.size() : 0);
       return;
     }
