@@ -39,9 +39,13 @@ class PhaseExpertSwap {
   bool active() const { return stream_ != nullptr; }
   const Stats &stats() const { return stats_; }
 
-  // Call when the cache holds experts. Its contents outlive a release and refill, and so do the use counts.
+  // Call after every PhaseExpertCache::prepare_decode(). The contents outlive a release and refill, and so do the use counts.
   void attach(PhaseExpertCache &cache, int n_layers) {
-    if (active() || !cache.active()) return;
+    if (!cache.active()) return;
+    if (active()) {  // a refill may have given up slots at the end of a layer
+      for (int l = 0; l < n_layers; ++l) slots_[size_t(l)].resize(cache.layer(l) ? cache.layer(l)->hot.experts.size() : 0);
+      return;
+    }
     device_ = cache.device();
     if (!on_device([&] { return cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) == cudaSuccess; })) {
       stream_ = nullptr;

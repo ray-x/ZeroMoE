@@ -8,6 +8,7 @@
 #include "moe_block.hpp"
 #include "graph_settings_global.hpp"
 #include "placement_epoch.hpp"
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <functional>
@@ -115,21 +116,37 @@ class PhaseExpertCache {
         used += stride + 256; // includes a conservative per-layer alignment allowance
       }
     }
-    size_t payload = 0, count = 0;
     for (size_t l = 0; l < layers_.size(); ++l) {
-      auto &p = layers_[l];
-      if (p.hot.empty()) continue;
+      const auto &p = layers_[l];
       for (int expert : p.hot.experts) {
         if (permanent_hot(int(l), expert) || !store.residency().ready({int(l), expert})) {
           LOG_WARN("[PHASE-CACHE] DDR refill unavailable layer=%zu expert=%d; no demand load issued\n", l, expert);
           return false;
         }
       }
-      payload = (payload + 255) & ~size_t(255);
-      payload += p.hot.experts.size() * p.hot.stride;
-      count += p.hot.experts.size();
     }
-    if (!count || payload > limit - 512) {
+    size_t payload = 0, count = 0;
+    const auto measure = [&] {
+      payload = count = 0;
+      for (const auto &p : layers_) {
+        if (p.hot.experts.empty()) continue;
+        payload = ((payload + 255) & ~size_t(255)) + p.hot.experts.size() * p.hot.stride;
+        count += p.hot.experts.size();
+      }
+    };
+    // A refill can find less free VRAM than the first fill (a large prompt batch leaves device buffers behind): keep what fits
+    // and give up the last slots of the fullest layers.
+    measure();
+    const size_t wanted = count;
+    while (count && payload > limit - 512) {
+      std::max_element(layers_.begin(), layers_.end(), [](const Layer &a, const Layer &b) {
+        return a.hot.experts.size() < b.hot.experts.size();
+      })->hot.experts.pop_back();
+      measure();
+    }
+    if (count && count < wanted)
+      LOG_INFO("[PHASE-CACHE] refill: %zu of %zu experts fit in the free VRAM\n", count, wanted);
+    if (!count) {
       LOG_WARN("[PHASE-CACHE] decode extension empty: %zu candidate experts, payload=%zu limit=%zu free=%zu\n", count,
                payload, limit, free);
       return false;

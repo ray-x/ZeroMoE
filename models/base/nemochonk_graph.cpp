@@ -146,6 +146,7 @@ struct ModelState {
   OffloadExpertRuntime offload;
   GpuAssistConfig assist;
   PhaseExpertCache phase_cache;                 // more hot experts in the VRAM that op-offloaded prefill leaves to decode
+  bool phase_unavailable = false;               // the extension could not be filled; try again after the next long prompt
   PhaseExpertSwap swap;                         // replaces extension experts by the ones decode routes to
   bool balanced_assist = false;                 // split cold experts by per-expert cost instead of by slot count
   OpProfile profile;
@@ -1012,18 +1013,19 @@ bool nemochonk_graph_prepare(StreamingEngine &engine, int tokens, int position) 
     const int active_kv = nemochonk_active_kv(int64_t(position) + tokens, model->capacity);
     if (const auto phase = phase_cache_options(); phase.bytes) {
       auto &m = *model;
+      if (wants_op_offload(tokens)) m.phase_unavailable = false;
       if (wants_op_offload(tokens) && m.phase_cache.active()) {
         prefill.reset();  // a short prompt's graph, built while the cache was active, holds it too
         decode.reset();
         window.reset();
         if (!m.phase_cache.release()) throw std::runtime_error("phase cache release failed");
-      } else if (decode_step(tokens) && !m.phase_cache.active()) {
+      } else if (decode_step(tokens) && !m.phase_cache.active() && !m.phase_unavailable) {
         prefill.reset();  // return its workspace before the cache takes the free VRAM
         decode.reset();
         window.reset();
-        m.phase_cache.prepare_decode(engine, m.offload.store(), m.cuda, engine.gpu->get_core_device(), phase.bytes,
-                                     phase.reserve_bytes, settings().tun.offload_usage_file.value,
-                                     [&](int l, int e) { return !m.spec.moe(l) || m.hot[0].has(l, e) || m.hot[1].has(l, e); });
+        m.phase_unavailable = !m.phase_cache.prepare_decode(
+            engine, m.offload.store(), m.cuda, engine.gpu->get_core_device(), phase.bytes, phase.reserve_bytes,
+            settings().tun.offload_usage_file.value, [&](int l, int e) { return !m.spec.moe(l) || m.hot[0].has(l, e) || m.hot[1].has(l, e); });
         if (engine.qwen4exp_expert_promotion >= 2 && m.assist.slots > 0)
           m.swap.attach(m.phase_cache, engine.model_file.architecture_config.n_layers);
       }
