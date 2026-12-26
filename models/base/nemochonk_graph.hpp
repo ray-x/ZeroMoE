@@ -16,10 +16,10 @@ int nemochonk_prefill_batch(const StreamingEngine &engine);
 void nemochonk_graph_shutdown();
 
 #if defined(ZEROMOE_USE_GGML_CUDA)
-// Speculative decoding (spec_type = "draft-mtp"). A window is one decode step over 2 to nemochonk_window_tokens() tokens; `hidden`
+// Speculative decoding (spec_type = "draft-mtp"). A window is one decode step over nemochonk_window_tokens() tokens; `hidden`
 // (embeddings in, collapsed streams out) and `logits` have one row per token. After a run, commit keeps the first `keep`.
 int nemochonk_window_tokens();
-bool nemochonk_window_run(StreamingEngine &engine, float *hidden, int tokens, int position, float *logits);
-bool nemochonk_window_commit(int position, int tokens, int keep);
+bool nemochonk_window_run(StreamingEngine &engine, float *hidden, int position, float *logits);
+bool nemochonk_window_commit(int position, int keep);
 std::unique_ptr<zeromoe::graph::MtpGraphRuntime> &nemochonk_draft();
 #endif

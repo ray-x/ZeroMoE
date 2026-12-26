@@ -12,10 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstdio>
 #include <cstring>
-#include <map>
-#include <string>
 
 namespace {
 using namespace zeromoe::graph;
@@ -47,7 +44,8 @@ class OutputNorm {
   std::vector<float> gain_;
 };
 
-// The full graph: one-token steps, and windows of two or more tokens.
+// The full graph: one-token steps, and windows of a fixed number of tokens (a shorter one is padded and only its own
+// tokens are kept).
 class WindowTarget final : public SpecTarget {
  public:
   WindowTarget(StreamingEngine &engine, const OutputNorm &norm)
@@ -77,18 +75,18 @@ class WindowTarget final : public SpecTarget {
     const auto started = Clock::now();
     const auto &c = engine_.model_file.architecture_config;
     const size_t D = size_t(c.hidden), V = size_t(c.vocab), n = tokens.size();
-    if (n < 2 || n > window_ || wide.size() != n * D || logits.size() != n * V) {
+    if (!n || n > window_ || wide.size() != n * D || logits.size() != n * V) {
       error = "window buffers have the wrong size";
       return false;
     }
     hidden_.resize(window_ * D);
     logits_.resize(window_ * V);
-    for (size_t i = 0; i < n; ++i)
-      if (!spec_embed_token(engine_, tokens[i], hidden_.data() + i * D)) {
+    for (size_t i = 0; i < window_; ++i)
+      if (!spec_embed_token(engine_, tokens[std::min(i, n - 1)], hidden_.data() + i * D)) {
         error = "token embedding failed";
         return false;
       }
-    if (!nemochonk_window_run(engine_, hidden_.data(), int(n), position, logits_.data())) {
+    if (!nemochonk_window_run(engine_, hidden_.data(), position, logits_.data())) {
       error = "window step failed: " + engine_.qwen4exp_full_graph_failure;
       return false;
     }
@@ -100,29 +98,26 @@ class WindowTarget final : public SpecTarget {
       return false;
     }
     position_ = position;
-    tokens_ = int(n);
-    ms[n] += ms_since(started);
-    ++steps[n];
+    ms += ms_since(started);
+    ++steps;
     return true;
   }
   bool commit_prefix(int m, std::string &error) override {
-    if (nemochonk_window_commit(position_, tokens_, m)) return true;
+    if (nemochonk_window_commit(position_, m)) return true;
     error = "keeping the accepted tokens failed";
     return false;
   }
   bool save(int &, std::string &error) override { error = "windows keep no checkpoints"; return false; }
   bool restore(int, std::string &error) override { error = "windows keep no checkpoints"; return false; }
   void release(int) override {}
-  double plain_ms = 0.0;
-  int plain_steps = 0;
-  std::map<size_t, double> ms;  // by window size
-  std::map<size_t, int> steps;
+  double ms = 0.0, plain_ms = 0.0;
+  int steps = 0, plain_steps = 0;
 
  private:
   StreamingEngine &engine_;
   const OutputNorm &norm_;
   size_t window_;
-  int position_ = 0, tokens_ = 0;
+  int position_ = 0;
   std::vector<float> hidden_, logits_;
 };
 
@@ -186,6 +181,7 @@ bool nemochonk_graph_mtp_run(StreamingEngine &engine, const std::vector<int> &pr
   WindowTarget target(engine, norm);
   GraphMtpDraft graph_draft(std::move(runtime), [&engine](int token, float *out) { return spec_embed_token(engine, token, out); }, D);
   TimedDraft draft(graph_draft);
+  // The last tokens of a window may be padding: keep room for them in the context.
   SpecConfig config{V, D, window - 1, max_new_tokens, eos_id, engine.max_t - window, /*batch_verify=*/true};
   using zeromoe::graphsettings::Family;
   config.draft_prompt_window = int(std::max(0L, zeromoe::graphsettings::settings_for(Family::NemoChonk).tun.mtp_prompt_window.value));
@@ -196,7 +192,7 @@ bool nemochonk_graph_mtp_run(StreamingEngine &engine, const std::vector<int> &pr
   if (!policy || policy_window != window) {
     zeromoe::spec::WindowPolicy::Options options;
     options.block = window;
-    for (int rows = 2; rows <= window; ++rows) options.sizes.push_back(rows);
+    options.sizes = {window};
     options.measure_rounds = 2;
     options.patient = options.robust_costs = true;  // the first window after a long prompt is several times slower
     options.gain_keep = 0.95;  // a round with one draft wins or loses outright, so judge many of them
@@ -206,7 +202,6 @@ bool nemochonk_graph_mtp_run(StreamingEngine &engine, const std::vector<int> &pr
   }
   policy->expect_change();
   config.policy = policy.get();
-  config.policy_extends = true;
   config.batch_prompt = true;
   bool ok = spec_load_follow(engine.spec_follow_tokens, max_new_tokens, config.follow, error);
   SpecStats stats;
@@ -214,14 +209,9 @@ bool nemochonk_graph_mtp_run(StreamingEngine &engine, const std::vector<int> &pr
   ok = ok && speculate(target, draft, config, prompt, distribution, rng,
                        [&](int token) { return spec_emit_token(sequence, token, eos_id, emit); }, stats, error, greedy, support);
   spec_dump_tokens(engine.spec_follow_dump, std::vector<int>(sequence.begin() + long(n), sequence.end()));
-  std::string sizes;
-  for (const auto &[rows, count] : target.steps) {
-    char part[96];
-    std::snprintf(part, sizeof part, "%d windows of %zu tokens at %.2f ms, ", count, rows, target.ms[rows] / count);
-    sizes += part;
-  }
-  LOG_INFO("[NEMOCHONK-MTP] %.0f ms for %llu tokens: %s%d draft steps at %.2f ms, %d plain steps at %.2f ms\n",
-           ms_since(started), (unsigned long long)stats.emitted, sizes.c_str(),
+  LOG_INFO("[NEMOCHONK-MTP] %.0f ms for %llu tokens: %d windows of %d tokens at %.2f ms, %d draft steps at %.2f ms, "
+           "%d plain steps at %.2f ms\n",
+           ms_since(started), (unsigned long long)stats.emitted, target.steps, window, target.steps ? target.ms / target.steps : 0.0,
            draft.steps, draft.steps ? draft.ms / draft.steps : 0.0, target.plain_steps,
            target.plain_steps ? target.plain_ms / target.plain_steps : 0.0);
   mtp_graph_report(stats);
