@@ -95,6 +95,9 @@ add_test(NAME link_balance COMMAND link_balance_test)
 add_executable(dsv41_layer_range_test tests/test_dsv41_layer_range.cpp)
 target_include_directories(dsv41_layer_range_test PRIVATE models/deepseek)
 add_test(NAME dsv41_layer_range COMMAND dsv41_layer_range_test)
+add_executable(dsv41_kv_codec_test tests/dsv41_kv_codec_test.cpp)
+target_include_directories(dsv41_kv_codec_test PRIVATE models/deepseek)
+add_test(NAME dsv41_kv_codec COMMAND dsv41_kv_codec_test)
 
 add_executable(inkling2_spec_test tests/test_inkling2_spec.cpp)
 target_include_directories(inkling2_spec_test PRIVATE models/base memory core models/graph backends/cpu)
@@ -930,6 +933,8 @@ if(GGML_CUDA)
     # kernel wrapper (cuda_manager.hpp) and QwenMoEBackend's vtable. Shared
     # between both executables the same way models/base/model_factory.cpp
     # already is, since both need the identical GPU dispatch surface.
+    # Without fused multiply-add the key codec picks the same codes as the host and ggml on near-ties.
+    set_source_files_properties(kernels/models/dsv41_kv_codec.cu PROPERTIES COMPILE_OPTIONS "--fmad=false")
     set(ZEROMOE_CUDA_SRCS
         kernels/math/attn_score_softmax.cu
         kernels/math/zm_lane_export.cu
@@ -938,6 +943,7 @@ if(GGML_CUDA)
         kernels/models/dspark_keep_warm.cu
         kernels/models/dsv41_payload_copy.cu
         kernels/models/dsv41_indexer_score.cu
+        kernels/models/dsv41_kv_codec.cu
         kernels/quant/dequant_bf16.cu
         kernels/math/expert_accum.cu
         kernels/math/expert_activation.cu
@@ -1441,6 +1447,12 @@ add_test(NAME vram_dynamic_slot_plan COMMAND vram_dynamic_slot_plan_test)
             CUDA_SEPARABLE_COMPILATION OFF CUDA_ARCHITECTURES 86)
         target_link_libraries(dsv41_indexer_score_test PRIVATE CUDA::cudart)
     endif()
+
+    # DeepSeek V4.1 key formats: the GPU kernel against the host codec.
+    add_executable(dsv41_kv_codec_gpu_test EXCLUDE_FROM_ALL
+        tests/dsv41_kv_codec_gpu_test.cpp kernels/models/dsv41_kv_codec.cu)
+    set_target_properties(dsv41_kv_codec_gpu_test PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)
+    target_link_libraries(dsv41_kv_codec_gpu_test PRIVATE CUDA::cudart)
 
     if(ZEROMOE_USE_GGML_CUDA)
         add_executable(dsv41_cache_graph_test EXCLUDE_FROM_ALL

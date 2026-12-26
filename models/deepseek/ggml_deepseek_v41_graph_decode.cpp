@@ -6,6 +6,7 @@
 #include "graph_config.hpp"
 #include "graph_settings_global.hpp"
 #include "dsv41_attention.hpp"
+#include "dsv41_kv_graph.hpp"
 #include "dsv4_compressed_attention.hpp"
 #include "glm5next_graph_internal.hpp"
 #include "cache_backed_moe.hpp"
@@ -838,6 +839,19 @@ ggml_tensor *build_grouped_outproj(DecodeGraph &g, ggml_tensor *context,
   return out ? ggml_reshape_1d(g.ctx, out, g.D) : nullptr;
 }
 
+// Opt-in attention-state formats (dsv41_kv_codec.hpp), applied where a key is produced.
+ggml_tensor *kvq(DecodeGraph &g, ggml_tensor *x, int format) {
+  return zeromoe::dsv41::kv_apply(g.ctx, g.sched, g.cuda, x, format);
+}
+
+// The host attention path stores F32 keys only: refuse it rather than ignore a requested format.
+bool kv_formats_block_host_attention(const DecodeGraph &g, int layer) {
+  const auto &e = *g.engine;
+  if (!e.dsv41_kv_window_format && !e.dsv41_kv_compressed_format && !e.dsv41_kv_index_format) return false;
+  LOG_ERROR("[DSV41-KV] layer %d fell back to host attention, which has no dsv41_kv_*_format support\n", layer);
+  return true;
+}
+
 // Raw-SWA attention on the device (V4.1 layers with compress ratio 0):
 // RoPE on the 64-dim tail of Q and KV, KV written into the F16 window cache,
 // flash attention over the window with the per-head sinks (K == V), and the
@@ -864,7 +878,8 @@ ggml_tensor *build_raw_swa_attention(DecodeGraph &g, const QkvNodes &n,
     return ggml_rope_set_offset(t, g.qk_nope);
   };
   auto *q = rope(ggml_reshape_3d(g.ctx, n.q, qh, g.H, 1));
-  auto *kv = rope(ggml_reshape_3d(g.ctx, n.kv, qh, 1, 1));
+  auto *kv = kvq(g, rope(ggml_reshape_3d(g.ctx, n.kv, qh, 1, 1)), g.engine->dsv41_kv_window_format);
+  if (!kv) return nullptr;
   auto *write = ggml_set_rows(g.ctx, k_cache, ggml_reshape_2d(g.ctx, kv, qh, 1), g.raw_slot);
   ggml_build_forward_expand(g.graph, write);
   wb_stage(g, kv, g.wb16, g.wb_win.at(layer));
@@ -949,9 +964,11 @@ bool build_comp_commit(DecodeGraph &g, const QkvNodes &n, const std::string &p, 
   latent = ggml_mul(g.ctx, ggml_rms_norm(g.ctx, latent, c.eps), wnorm);
   // indexer key: RoPE-free latent -> attn_k -> k_norm -> RoPE on its tail
   auto *ik = ggml_mul(g.ctx, ggml_rms_norm(g.ctx, ggml_mul_mat(g.ctx, wik, latent), c.eps), wikn);
-  ik = comp_rope(g, ggml_reshape_3d(g.ctx, ik, ikd, 1, 1), cs.commit_pos, ikd - g.qk_rope, false);
+  ik = kvq(g, comp_rope(g, ggml_reshape_3d(g.ctx, ik, ikd, 1, 1), cs.commit_pos, ikd - g.qk_rope, false), g.engine->dsv41_kv_index_format);
+  if (!ik) return false;
   cs.ikeys_cur = ggml_set_rows(g.ctx, cs.ikeys, ggml_reshape_2d(g.ctx, ik, ikd, 1), cs.commit_row);
-  auto *key = comp_rope(g, ggml_reshape_3d(g.ctx, latent, qh, 1, 1), cs.commit_pos, g.qk_nope, false);
+  auto *key = kvq(g, comp_rope(g, ggml_reshape_3d(g.ctx, latent, qh, 1, 1), cs.commit_pos, g.qk_nope, false), g.engine->dsv41_kv_compressed_format);
+  if (!key) return false;
   cs.keys_cur = ggml_set_rows(g.ctx, cs.keys, ggml_reshape_2d(g.ctx, key, qh, 1), cs.commit_row);
   ggml_build_forward_expand(g.graph, cs.ikeys_cur);
   ggml_build_forward_expand(g.graph, cs.keys_cur);
@@ -1056,7 +1073,8 @@ ggml_tensor *build_comp_attention(DecodeGraph &g, const QkvNodes &n, const std::
   const int qh = g.qk_nope + g.qk_rope, W = g.raw_window, K = g.comp_topk;
   ggml_tensor *kall = g.comp_kall.at(layer);
   auto *q = comp_rope(g, ggml_reshape_3d(g.ctx, n.q, qh, g.H, 1), g.raw_pos, g.qk_nope, false);
-  auto *kv = comp_rope(g, ggml_reshape_3d(g.ctx, n.kv, qh, 1, 1), g.raw_pos, g.qk_nope, false);
+  auto *kv = kvq(g, comp_rope(g, ggml_reshape_3d(g.ctx, n.kv, qh, 1, 1), g.raw_pos, g.qk_nope, false), g.engine->dsv41_kv_window_format);
+  if (!kv) return nullptr;
   auto *w1 = ggml_set_rows(g.ctx, kall, ggml_reshape_2d(g.ctx, kv, qh, 1), g.raw_slot);
   wb_stage(g, kv, g.wb16, g.wb_win.at(layer));
   const bool reference_layout = (cs.ratio == 2 ||
@@ -1160,7 +1178,8 @@ ggml_tensor *build_raw_swa_attention_n(DecodeGraph &g, const QkvNodes &n, const 
     return ggml_rope_set_offset(t, g.qk_nope);
   };
   auto *q = rope(ggml_reshape_3d(g.ctx, n.q, qh, g.H, g.S), false);
-  auto *kv = rope(ggml_reshape_3d(g.ctx, n.kv, qh, 1, g.S), false);
+  auto *kv = kvq(g, rope(ggml_reshape_3d(g.ctx, n.kv, qh, 1, g.S), false), g.engine->dsv41_kv_window_format);
+  if (!kv) return nullptr;
   wb_stage_n(g, kv, g.wb16, g.wb_win.at(layer));
   auto *k = verify_window_keys(g, it->second, kv);                                   // [qh, rows, 1, S]
   auto *qp = ggml_permute(g.ctx, ggml_reshape_4d(g.ctx, q, qh, g.H, 1, g.S), 0, 2, 1, 3);  // [qh, 1, H, S]
@@ -1200,8 +1219,10 @@ bool build_comp_commit_n(DecodeGraph &g, const QkvNodes &n, const std::string &p
   }
   latent = ggml_mul(g.ctx, ggml_rms_norm(g.ctx, latent, c.eps), wnorm);
   auto *ik = ggml_mul(g.ctx, ggml_rms_norm(g.ctx, ggml_mul_mat(g.ctx, wik, latent), c.eps), wikn);
-  ik = comp_rope(g, ggml_reshape_3d(g.ctx, ik, ikd, 1, S), cs.commit_pos, ikd - g.qk_rope, false);
-  auto *key = comp_rope(g, ggml_reshape_3d(g.ctx, latent, qh, 1, S), cs.commit_pos, g.qk_nope, false);
+  ik = kvq(g, comp_rope(g, ggml_reshape_3d(g.ctx, ik, ikd, 1, S), cs.commit_pos, ikd - g.qk_rope, false), g.engine->dsv41_kv_index_format);
+  if (!ik) return false;
+  auto *key = kvq(g, comp_rope(g, ggml_reshape_3d(g.ctx, latent, qh, 1, S), cs.commit_pos, g.qk_nope, false), g.engine->dsv41_kv_compressed_format);
+  if (!key) return false;
   // Per-pass copies: later queries see earlier batch keys; visibility masks
   // keep every query from seeing blocks completed after its own position.
   auto *ikeys = ggml_cpy(g.ctx, cs.ikeys, ggml_dup_tensor(g.ctx, cs.ikeys));
@@ -1245,7 +1266,8 @@ ggml_tensor *build_comp_attention_n(DecodeGraph &g, const QkvNodes &n, const std
   const int qh = g.qk_nope + g.qk_rope, K = g.comp_topk, S = g.S;
   ggml_tensor *kall = g.comp_kall.at(layer);
   auto *q = comp_rope(g, ggml_reshape_3d(g.ctx, n.q, qh, g.H, S), g.raw_pos, g.qk_nope, false);
-  auto *kv = comp_rope(g, ggml_reshape_3d(g.ctx, n.kv, qh, 1, S), g.raw_pos, g.qk_nope, false);
+  auto *kv = kvq(g, comp_rope(g, ggml_reshape_3d(g.ctx, n.kv, qh, 1, S), g.raw_pos, g.qk_nope, false), g.engine->dsv41_kv_window_format);
+  if (!kv) return nullptr;
   wb_stage_n(g, kv, g.wb16, g.wb_win.at(layer));
   auto *k = verify_window_keys(g, kall, kv);  // window rows; the scratch row W is overwritten below
   auto *gathered = ggml_get_rows(g.ctx, cs.keys_cur, ggml_reshape_1d(g.ctx, sel_it->second, (int64_t)K * S));
@@ -1313,6 +1335,7 @@ ggml_tensor *attention(DecodeGraph &g, ggml_tensor *cur, int layer) {
     }
     // Host path: dsv4_attention_gguf owns the projections, the window cache
     // and the grouped output projection.
+    if (kv_formats_block_host_attention(g, layer)) return nullptr;
     auto *out = ggml_map_custom1(g.ctx, cur, swa_node, 1, site);
     if (!out) return nullptr;
     ggml_backend_sched_set_tensor_backend(g.sched, out, g.cpu);
@@ -1343,6 +1366,7 @@ ggml_tensor *attention(DecodeGraph &g, ggml_tensor *cur, int layer) {
 
   // Compressed layers: projections on the device, the stateful compressed
   // cache / indexer / head attention in the host context node.
+  if (kv_formats_block_host_attention(g, layer)) return nullptr;
   const auto *qa = resident(*g.engine, p + "attn_q_a.weight");
   if (!qa || qa->meta.shape.size() < 2) return nullptr;
   const int ql = (int)qa->meta.shape[1];

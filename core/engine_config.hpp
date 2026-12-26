@@ -2,6 +2,7 @@
 // Loaded from TOML config files. Specifies model paths, GPU roles, memory
 // layout.
 #pragma once
+#include "dsv41_kv_codec.hpp"
 #include "logger.hpp"
 #include "memory_reserve.hpp"
 #include "resident_memory_policy.hpp"
@@ -89,6 +90,11 @@ struct EngineConfig {
   // request boundary; it never reconstructs the engine or resident pools.
   // "auto" (default): "split" when the decode CPU lane is on (graph_cache_moe_cpu_cold_decode, default on), else "h2d".
   std::string deepseek_v41_decode_moe_strategy = "auto";
+  // DeepSeek V4.1 attention-state formats, each one of DSV41_KV_FORMAT_NAMES (models/deepseek/dsv41_kv_codec.hpp).
+  // "native" keeps F16 window and compressed keys and F32 index keys.
+  std::string dsv41_kv_window_format = "native";
+  std::string dsv41_kv_compressed_format = "native";
+  std::string dsv41_kv_index_format = "native";
   // Benchmark isolation: pin the startup VRAM hot set, reserve the configured
   // dynamic slots, and flush only those dynamic identities between requests.
   bool deepseek_v41_strategy_test_isolation = false;
@@ -2595,6 +2601,9 @@ inline bool EngineConfig::load(const std::string &path) {
   model_path = doc.root.get_str("model_path");
   deepseek_v41_decode_moe_strategy = doc.root.get_str(
       "deepseek_v41_decode_moe_strategy", deepseek_v41_decode_moe_strategy);
+  dsv41_kv_window_format = doc.root.get_str("dsv41_kv_window_format", dsv41_kv_window_format);
+  dsv41_kv_compressed_format = doc.root.get_str("dsv41_kv_compressed_format", dsv41_kv_compressed_format);
+  dsv41_kv_index_format = doc.root.get_str("dsv41_kv_index_format", dsv41_kv_index_format);
   deepseek_v41_strategy_test_isolation = doc.root.get_bool(
       "deepseek_v41_strategy_test_isolation", deepseek_v41_strategy_test_isolation);
   engram_model_path = doc.root.get_str("engram_model_path");
@@ -3347,6 +3356,12 @@ inline bool EngineConfig::validate() {
     std::cerr << "[CONFIG] deepseek_v41_decode_moe_strategy must be auto, h2d, cpu, or split\n";
     return false;
   }
+  for (const auto &[key, value] : {std::pair<const char *, const std::string &>{"window", dsv41_kv_window_format},
+                                   {"compressed", dsv41_kv_compressed_format}, {"index", dsv41_kv_index_format}})
+    if (zeromoe::dsv41::kv_format_from_name(value.c_str()) < 0) {
+      std::cerr << "[CONFIG] dsv41_kv_" << key << "_format = \"" << value << "\": use one of " DSV41_KV_FORMAT_NAMES "\n";
+      return false;
+    }
   if (deepseek_v41_strategy_test_isolation &&
       (!full_moe_vram_dynamic_slots_explicit ||
        full_moe_vram_dynamic_slots <= 0)) {

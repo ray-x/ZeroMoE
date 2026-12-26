@@ -4,6 +4,7 @@
 
 #include "glm5next_graph_internal.hpp"
 #include "graph_settings_global.hpp"
+#include "dsv41_kv_graph.hpp"
 #include "dsv41_engram.hpp"
 #include "ggml_deepseek_v41_graph.hpp"
 #include "ggml_glm5next_graph.hpp"
@@ -1039,6 +1040,8 @@ ggml_tensor *build_v41_attention(
   raw = v41_rope_tail(ctx, raw, g.qk_nope, g.qk_rope, g.positions,
                       n_ctx_orig, theta, freq_scale, ext_factor,
                       attn_factor);
+  raw = zeromoe::dsv41::kv_apply(ctx, g.sched, g.cuda, raw, g.engine->dsv41_kv_window_format);
+  if (!raw) return nullptr;
   v41_mark_trace(g, "raw-kv", layer, raw);
 
   FullGraph::Dsv41LayerTensors lt;
@@ -1092,6 +1095,8 @@ ggml_tensor *build_v41_attention(
                                g.qk_nope, g.qk_rope, block_pos,
                                n_ctx_orig, theta, freq_scale, ext_factor,
                                attn_factor);
+    compressed = zeromoe::dsv41::kv_apply(ctx, g.sched, g.cuda, compressed, g.engine->dsv41_kv_compressed_format);
+    if (!compressed) return nullptr;
     lt.keys = compressed;  // this chunk's blocks only
 
     // The indexer consumes the pooled latent before compressed RoPE, and its
@@ -1127,6 +1132,8 @@ ggml_tensor *build_v41_attention(
                        idim - g.qk_rope, g.qk_rope, block_pos,
                        n_ctx_orig, theta, freq_scale, ext_factor,
                        attn_factor);
+    ik = zeromoe::dsv41::kv_apply(ctx, g.sched, g.cuda, ik, g.engine->dsv41_kv_index_format);
+    if (!ik) return nullptr;
     if (index_trace) v41_mark_trace(g, "comp-index-keys", layer, ik);
     lt.indexer_keys = ik;  // this chunk's rows only: the run writes them to the host state at pos_base / ratio
     ncompressed = blocks;
