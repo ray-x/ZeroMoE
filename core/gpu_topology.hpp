@@ -3052,7 +3052,8 @@ public:
     // (decayed hit_count >= min_hits) takes the slot of the coldest pinned expert of the same layer on the same GPU
     // when that pin's hit_count is under half of it: one device-to-device copy into the pinned region slot (readers
     // wait on the slot's upload_event like any async upload), identities swapped, the dynamic slot freed once the
-    // copy lands. The dropped pin keeps its DDR copy (expert_repin keeps every expert in DDR). Call between passes.
+    // copy lands. The dropped pin keeps its DDR copy (expert_repin keeps every expert in DDR), except with
+    // full_moe_ddr_backup_slots > 0, where a VRAM-only expert is written back to DDR when evicted. Call between passes.
     // Cross-GPU: the coldest pin of the hot expert's layer may sit on another GPU (host_src given); that slot is filled from the expert's DDR copy (host_src) by an async upload on its own GPU's copy
     // stream, during the idle time between passes, and the dynamic slot is freed at once (nothing copies from it).
     struct HostSrc { const uint8_t *ptr = nullptr; size_t bytes = 0; bool pinned = false; };
@@ -3126,6 +3127,12 @@ public:
                 add_unpinned_index_locked(yi);
                 x.pinned = true;
                 remove_unpinned_index_locked(xi);
+                // Bounded COPY/MOVE: a pin needs no DDR copy. Its host buffer is what y's write-back takes when y is
+                // evicted (same layer, same size class), so the host tier does not grow.
+                if (x.ddr_backed && release_ddr_backup && release_ddr_backup(x.layer_idx, x.expert_id)) {
+                    x.ddr_backed = false;
+                    ++repin_released_backups_total;
+                }
                 ++repin_swaps_total;
                 repin_cross_gpu_total += x.gpu_id != y.gpu_id ? 1 : 0;
                 ++swaps;
@@ -3201,7 +3208,20 @@ public:
         }
         return swaps;
     }
+    // Set ddr_backed on every resident expert for which in_ddr(layer, expert) is true. Returns how many were marked.
+    int mark_ddr_backed(const std::function<bool(int, int)> &in_ddr) {
+        GPU_TOPO_TIMED_LOCK(lock);
+        int marked = 0;
+        for (auto &loc : expert_vram_cache) {
+            if (loc.layer_idx < 0 || loc.ddr_backed || !in_ddr(loc.layer_idx, loc.expert_id)) continue;
+            loc.ddr_backed = true;
+            ++marked;
+        }
+        return marked;
+    }
+
     uint64_t repin_swaps_total = 0;
+    uint64_t repin_released_backups_total = 0;
     uint64_t repin_cross_gpu_total = 0;
 
     // Decode-phase pin release (full_moe_vram_decode_dynamic_slots): startup pins per layer, hottest first, and how

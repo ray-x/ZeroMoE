@@ -138,6 +138,31 @@ void test_bounded_backup_boot_split() {
   check(boot_vram_only_slots(0, 2000, 735) == 0, "an empty class boot-loads nothing");
 }
 
+void test_repin_backups_follow_the_ram_cap() {
+  using zeromoe::memory::repin_ddr_backup_slots;
+  constexpr size_t GB = 1000000000;
+  check(repin_ddr_backup_slots(98 * GB, 30 * GB, 4 * GB, 116 * GB, GB / 100, 1662) == 0,
+        "a model that fits under the cap keeps a full DDR copy");
+  check(repin_ddr_backup_slots(98 * GB, 30 * GB, 4 * GB, 102 * GB, GB / 100, 1662) == 0,
+        "an exact fit is a full copy");
+  check(repin_ddr_backup_slots(132 * GB, 30 * GB, 4 * GB, 116 * GB, GB / 100, 1662) == 1000,
+        "otherwise the bytes left under the cap become backups");
+  check(repin_ddr_backup_slots(132 * GB, 30 * GB, 4 * GB, 130 * GB, GB / 100, 1662) == 1661,
+        "backups stay below the dynamic slot count");
+  check(repin_ddr_backup_slots(132 * GB, 30 * GB, 4 * GB, 90 * GB, GB / 100, 1662) == 1,
+        "a cap that is too small is left for the residency plan to reject");
+}
+
+void test_repin_backups_follow_the_slot_limit() {
+  using zeromoe::memory::limit_repin_backups_by_slots;
+  check(limit_repin_backups_by_slots(0, 15360, 4700, 0, 1662) == 0, "no slot limit keeps the full copy");
+  check(limit_repin_backups_by_slots(0, 15360, 4700, 15360, 1662) == 0, "a full copy may use every slot");
+  check(limit_repin_backups_by_slots(0, 15360, 4700, 11000, 1662) == 340, "a full copy above the limit turns partial");
+  check(limit_repin_backups_by_slots(200, 15360, 4700, 11000, 1662) == 200, "a smaller choice is kept");
+  check(limit_repin_backups_by_slots(800, 15360, 4700, 11000, 1662) == 340, "a larger choice is cut");
+  check(limit_repin_backups_by_slots(800, 15360, 4700, 9000, 1662) == 1, "never below one");
+}
+
 void test_dummy_candidate_requires_pinned_matching_ddr_source() {
   check(is_pinned_ddr_dummy_candidate(7, 7, true, true, true),
         "matching pinned DDR expert with a slab is usable");
@@ -225,6 +250,8 @@ test_dynamic_64_slot_candidate_preserves_full_placement_capacity();
   test_existing_core_pins_reduce_available_pool();
   test_infeasible_dynamic_reserve_fails_closed();
   test_bounded_backup_boot_split();
+  test_repin_backups_follow_the_ram_cap();
+  test_repin_backups_follow_the_slot_limit();
   test_dummy_candidate_requires_pinned_matching_ddr_source();
   test_prefill_dummy_stage_uses_gpu_local_reserve();
   test_prefill_dummy_stage_rejects_missing_fallback_inputs();
