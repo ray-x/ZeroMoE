@@ -64,6 +64,7 @@ class WindowPolicy {
     }
     cost_.assign(size_t(block_) + 1, -1.0);
     seen_.assign(size_t(block_) + 1, 0);
+    last_run_.assign(size_t(block_) + 1, 0);
   }
 
   // The verify sizes above one row (one row is the plain step).
@@ -100,6 +101,7 @@ class WindowPolicy {
     if (seen_[size_t(block_)] < measure_rounds_ || conf.empty()) return true;
     const int rows = int(conf.size()) + 1;  // verified without another draft
     if (rows >= block_) return false;
+    if (stale_size(conf, rows + 1)) return true;
     const double step_ms = draft_cost(block_ - 1) / double(block_ - 1);
     double prefix = 1.0, expected = 1.0, best = plain_ && cost_[1] >= 0 ? 1.0 / cost_[1] : 0.0;
     for (int k = 1; k < rows; ++k) {
@@ -127,6 +129,8 @@ class WindowPolicy {
     const double plain = have_plain ? 1.0 / cost(1) : 0.0;
     // With expensive switching a drafted round never turns plain on its own: the run-level decision below does that.
     const bool round_may_be_plain = plain_ && !expensive_switch();
+    if (!skipping_)
+      if (const int stale = stale_size(conf, 2); stale && stale - 1 <= usable) return stale;
     double best = round_may_be_plain ? plain : 0.0;
     int rows = round_may_be_plain ? 1 : sizes_.front();
     for (int r : sizes_) {
@@ -155,6 +159,8 @@ class WindowPolicy {
   // `switched`: this round also moved between the plain graph and a verify graph (its time includes the rebuild).
   void observe(int rows, int hits, double round_ms, double draft_ms, bool drafted, const std::vector<float> &conf,
                bool switched = false) {
+    ++round_;
+    last_run_[size_t(rows)] = round_;
     // Before this round's own time enters the cost.
     const double usual = patient_ && seen_[size_t(rows)] == 2 ? kSlowRound * cost_[size_t(rows)] : round_ms;
     if (switched && expensive_switch()) {
@@ -269,9 +275,18 @@ class WindowPolicy {
   double acceptance(float confidence) const { return accept(confidence); }
 
  private:
+  // robust_costs: the smallest size >= `from` that has not run for kStaleRounds while every draft made so far is confident,
+  // 0 if none. A size's first rounds are its slowest, so without this the wide ones would be judged by them for good.
+  int stale_size(const std::vector<float> &conf, int from) const {
+    if (!robust_costs_ || std::any_of(conf.begin(), conf.end(), [](float c) { return c < kSureDraft; })) return 0;
+    for (int r : sizes_)
+      if (r >= from && round_ - last_run_[size_t(r)] >= kStaleRounds) return r;
+    return 0;
+  }
+
   static constexpr int kBuckets = 8;
   static constexpr int kProbeEvery = 6;
-  static constexpr int kNarrowRows = 4, kNarrowStreak = 16, kRecheck = 24, kPlainRefresh = 24, kProbeRows = 3, kSureRecheck = 12;
+  static constexpr int kNarrowRows = 4, kNarrowStreak = 16, kRecheck = 24, kPlainRefresh = 24, kProbeRows = 3, kSureRecheck = 12, kStaleRounds = 32;
   static constexpr double kSlowRound = 1.25;
   static constexpr double kRobustRise = 1.1;  // robust_costs: a round enters the cost of its size as at most this much slower
   static constexpr float kSureDraft = 0.8f;
@@ -382,6 +397,8 @@ class WindowPolicy {
   std::vector<double> cost_;  // ms per verify-and-update round by rows, -1 until measured
   std::vector<int> seen_;     // rounds observed per row count, capped at 2
   std::array<Bucket, kBuckets> buckets_{};
+  std::vector<int> last_run_;  // the round in which each size last ran
+  int round_ = 0;
   double draft_ms_[2] = {-1.0, -1.0};  // measured draft ms: full width, narrow
   bool narrow_ = false;
   int narrow_streak_ = 0, since_wide_ = 0, since_plain_ = 0, since_verify_ = 0;

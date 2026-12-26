@@ -102,7 +102,33 @@ static double drafts_per_round(float confidence, bool right) {
   }
   return rounds ? double(drafted) / rounds : 0.0;
 }
+// The first two rounds of the widest window take 200 ms, later ones 139, and every draft is right: tokens per round later on.
+static double slow_first_wide() {
+  WindowPolicy::Options o;
+  o.block = 4;
+  o.sizes = {2, 3, 4};
+  o.measure_rounds = 2;
+  o.gain_keep = 0.95;
+  o.patient = o.robust_costs = true;
+  WindowPolicy p(o);
+  const double ms[] = {0, 55, 90, 115, 139};
+  int wide = 0, tokens = 0, rounds = 0;
+  for (int r = 0; r < 400; ++r) {
+    if (!p.should_draft()) { p.observe(1, 0, ms[1], 0, false, {}); continue; }
+    std::vector<float> conf;
+    while (conf.size() < 3 && (conf.empty() || p.extend(conf))) conf.push_back(0.97f);
+    const int rows = p.choose(conf);
+    const double draft_ms = 3.6 * double(conf.size());
+    conf.resize(size_t(rows - 1));
+    p.observe(rows, rows - 1, rows == 4 && ++wide <= 2 ? 200 : ms[rows], draft_ms, true, conf);
+    if (r >= 200) { tokens += rows; ++rounds; }
+  }
+  return rounds ? double(tokens) / rounds : 0.0;
+}
 int main() {
+  const double later = slow_first_wide();
+  std::printf("tokens per round after slow first wide windows: %.2f\n", later);
+  if (later < 3.5) { std::printf("window policy: FAIL\n"); return 1; }
   const int stuck = after_outlier(300, false), robust = after_outlier(300, true);
   const double sure = drafts_per_round(0.99f, true), unsure = drafts_per_round(0.3f, false);
   std::printf("windows after slow rounds: %d, robust %d of 100; drafts per round: right %.2f, wrong %.2f\n", stuck, robust, sure, unsure);
