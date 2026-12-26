@@ -72,28 +72,46 @@ transfers; this change alone does not establish that target (the single-host rec
   optimizations below have not been compared with llama.cpp (teacher-forced), and the 90%-of-llama.cpp
   and `check_full_graph_moe_perf.py` gates have not been run. See "Open acceptance gaps".
 
-## Update 2026-12-26: optional formats for the attention keys (accuracy only, no memory saved yet)
+## Update 2026-12-26: attention keys in the model's own formats (no memory saved yet)
 
-Three root-level TOML keys, default `native` (F16 window and compressed keys, F32 index keys):
+Three root-level TOML keys. The defaults are the formats V4.1 was trained with; `native` keeps F16 window and compressed keys and F32
+index keys:
 
 ```
-dsv41_kv_window_format = "native"      # last 128 tokens of every layer
-dsv41_kv_compressed_format = "native"  # pooled keys of the whole context, 512 values per row
-dsv41_kv_index_format = "native"       # search keys of those rows, 128 values per row
+dsv41_kv_window_format = "f8_e4m3"       # last 128 tokens of every layer
+dsv41_kv_compressed_format = "fp4_e4m3"  # pooled keys of the whole context, 512 values per row
+dsv41_kv_index_format = "mxfp4"          # search keys of those rows, 128 values per row, and the index queries
 ```
 
-Each takes any of:
+**Why FP4**, although `turboquant5` and `iq4_nl` have a lower error on random data: the V4.1 report (arXiv 2609.19969, section 2.4.4)
+trained the compressed keys in FP4 (E2M1, one E4M3 scale per 16 values), takes over V4's FP4-trained indexer queries and keys (MXFP4), and
+keeps the window in FP8 "due to its sensitivity to quantization". Rounding follows DeepSeek's `inference/kernel.py` exactly. Packed, the
+two growing caches take the report's 890 bytes per token: 222.5 MiB at 256K against 960 MiB native. This is specific to V4.1; other
+models need their own evidence. The reference also rounds the attention output to FP8 before `wo_a`; ZeroMoE does not.
+
+UD-IQ1_M 1214 with the 1017 Engram, RTX 3090 + RTX 5060 Ti, 4,096 context: next-token loss on 1,024 forced tokens of one real document
+(2,500-token prompt), one run each, full-fit gate PASS:
+
+| key formats | loss | decode tok/s |
+|---|---:|---:|
+| native | 1.7539 | 18.23 |
+| defaults (FP8 / FP4 / MXFP4) | 1.7409 (-0.0130 +- 0.0053) | 17.72 (-2.8%) |
+
+Each key takes any of:
 
 | format | bits per value | relative RMS error, Gaussian data | reference |
 |---|---:|---:|---|
-| `f8_e4m3` | 8.25 | 2.7% | E4M3 codes as ggml, plus one power-of-two scale per 32 values |
+| `f8_e4m3` | 8.25 | 2.7% | DeepSeek `act_quant`, one power-of-two scale per 32 values |
+| `fp4_e4m3` | 4.5 | 9.5% | DeepSeek `fp4_act_quant`, E4M3 scale per 16 values |
+| `mxfp4` | 4.25 | 11.6% | DeepSeek `fp4_act_quant`, power-of-two scale per 32 values |
 | `turboquant6` / `turboquant5` / `turboquant4` | 6.125 / 5.125 / 4.125 | 2.5% / 4.9% / 9.6% | llama-cpp-turboquant `TURBO6_0` / `TURBO5_0` / `TURBO4_0` |
 | `iq4_nl` | 4.5 | 7.6% | ggml `quantize_iq4_nl` |
 
 Keys are encoded and decoded where they are produced (`models/deepseek/dsv41_kv_codec.hpp`); **the buffers stay F16/F32, so nothing is
-saved until the cache is packed**. Host attention has no support and stops with an error. The codecs equal their references bit for bit
-on random rows (`f8_e4m3`: the codes; its scales have no reference), and the GPU kernel equals the host codec (`dsv41_kv_codec_gpu_test`).
-Tried and dropped: FP4 (11.6%), `q4_0` (8.6%) and `q4_1` (7.8%), all worse than `iq4_nl`.
+saved until the cache is packed**. Host attention keeps F32 keys and logs a warning. The codecs equal their references bit for bit on
+random rows, and the GPU kernel equals the host codec (`dsv41_kv_codec_gpu_test`). Tried and dropped: `q4_0` (8.6%) and `q4_1` (7.8%).
+
+### Comparison of the other formats against F16 keys
 
 UD-IQ1_M 1214 with the 1017 Engram, RTX 3090 + RTX 5060 Ti, 4,096 context, one prompt, the same 128 tokens forced in every run, logits
 against the first native run, one run per row. Sizes are calculated for packed compressed and index keys at 256K tokens; the window and
@@ -115,9 +133,14 @@ per-layer copies add about 29 MiB (native) at any context.
 | `f8_e4m3` | `turboquant5` | `iq4_nl` | 250 MiB | 124/128 | 0.0088 | 15.99 |
 | `f8_e4m3` | `turboquant6` | `iq4_nl` | 290 MiB | 124/128 | 0.0094 | 15.85 |
 | `f8_e4m3` | `turboquant5` | `turboquant4` | 246 MiB | 122/128 | 0.0100 | 16.49 |
+| native | `turboquant4` | `turboquant4` | 206 MiB | 124/128 | 0.0102 | 16.81 |
+| native | `turboquant5` | `turboquant4` | 246 MiB | 125/128 | 0.0067 | 16.70 |
+| native | `turboquant5` | `turboquant5` | 250 MiB | 124/128 | 0.0058 | 16.82 |
+| native | `turboquant6` | `turboquant4` | 286 MiB | 123/128 | 0.0065 | 16.77 |
+| `f8_e4m3` | `turboquant4` | `turboquant4` | 206 MiB | 122/128 | 0.0138 | 16.46 |
 
-- Keep `native` up to about 64K (240 MiB there). For a packed long-context cache, `turboquant5` compressed + `turboquant4` index is the
-  first candidate; the window does not grow with context, so quantizing it saves little.
+- This table scores closeness to F16 keys on text the F16 run wrote, so it does not say which format suits the model best.
+- `turboquant5` for both growing caches (native window) drifts least of the quantized pairs: the candidate for later use.
 - Small differences between rows are noise at this sample size, and nothing here tests long contexts.
 - **Open, above 16,384 positions:** the indexer's candidate-block selection (`attention.indexer.candidate_*`, llama.cpp
   `src/models/deepseek41.cpp`) is not implemented, so later index layers search all rows. Up to 16,384 it makes no difference.

@@ -1255,6 +1255,10 @@ ggml_tensor *build_v41_attention(
       iq = v41_rope_tail(ctx, iq, idim - g.qk_rope, g.qk_rope,
                          g.positions, n_ctx_orig, theta, freq_scale,
                          ext_factor, attn_factor);
+      if (g.engine->dsv41_kv_index_format == (int)zeromoe::dsv41::KvFormat::MxFp4) {  // trained on the queries too
+        iq = zeromoe::dsv41::kv_apply(ctx, g.sched, g.cuda, iq, g.engine->dsv41_kv_index_format);
+        if (!iq) return nullptr;
+      }
       auto *iw = ggml_scale(ctx, v41_matmul(ctx, ww, cur),
                            1.0f / std::sqrt(float(idim * ih)));
       auto *k = ik->second;
