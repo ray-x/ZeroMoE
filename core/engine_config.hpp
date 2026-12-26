@@ -1377,9 +1377,12 @@ struct EngineConfig {
   bool require_full_moe_residency = false;
   // Gradual decode-time re-pinning (DeepSeek V4.1 graph decode): after each pass, up to expert_repin_swaps hot
   // dynamic experts with at least expert_repin_min_hits hits take the coldest pin of their layer (on either GPU).
-  // Keeps every expert in DDR, so the host needs room for the whole model's experts. Two-host long-document plain
+  // Keeps every expert in DDR, so the host needs room for the whole model's experts, unless full_moe_ddr_backup_slots
+  // > 0: experts held only in VRAM are then written back to DDR when evicted. Two-host long-document plain
   // decode 26.7 -> 28.9 tok/s (2026-11-24).
+  // Not set in the config: on for DeepSeek V4.1 with require_full_moe_residency (EngineRunner::choose_repin_mode).
   bool expert_repin = false;
+  bool expert_repin_explicit = false;
   int expert_repin_swaps = 4;
   int expert_repin_min_hits = 2;
   // Per-hit bonus in the VRAM expert cache's eviction score (last_used_clock + hits * bonus); 64 = one hit is worth
@@ -1429,7 +1432,9 @@ struct EngineConfig {
   // (dynamic - N) dynamic slots VRAM-only, so DDR holds only N copies of dynamic experts. Evicting a VRAM-only
   // expert writes it back to DDR asynchronously and drops the DDR copy of the hottest backed expert of that size
   // class to recover the host buffer, so DDR use does not grow with full_moe_vram_dynamic_slots.
+  // Not set in the config: re-pinning picks it at startup so that DDR stays under host_ram_gb.
   int full_moe_ddr_backup_slots = 0;
+  bool full_moe_ddr_backup_slots_explicit = false;
   // Two vault GPUs, size-class pools: how much more of the dynamic reserve GPU 0 takes than its share of the slots
   // (1 = proportional). Prefill stages a layer's misses in these slots on both cards; the 3090 uploads and computes
   // them faster than the x8 5060 Ti, so the balance matters (DeepSeek V4.1 IQ1_M, host A, 16K prefill: 1 -> 487.6,
@@ -3084,6 +3089,7 @@ inline bool EngineConfig::load(const std::string &path) {
       doc.root.get_bool("require_full_moe_residency", require_full_moe_residency);
   require_full_moe_residency_explicit = doc.root.has("require_full_moe_residency");
   expert_repin = doc.root.get_bool("expert_repin", expert_repin);
+  expert_repin_explicit = doc.root.has("expert_repin");
   expert_repin_swaps = (int)doc.root.get_int("expert_repin_swaps", expert_repin_swaps);
   expert_repin_min_hits = (int)doc.root.get_int("expert_repin_min_hits", expert_repin_min_hits);
   expert_evict_freq_bonus = (int)doc.root.get_int("expert_evict_freq_bonus", expert_evict_freq_bonus);
@@ -3131,6 +3137,7 @@ inline bool EngineConfig::load(const std::string &path) {
   full_moe_vram_dynamic_slots_explicit = doc.root.has("full_moe_vram_dynamic_slots");
   full_moe_ddr_backup_slots =
       (int)doc.root.get_int("full_moe_ddr_backup_slots", full_moe_ddr_backup_slots);
+  full_moe_ddr_backup_slots_explicit = doc.root.has("full_moe_ddr_backup_slots");
   full_moe_vram_dynamic_primary_weight =
       doc.root.get_double("full_moe_vram_dynamic_primary_weight", full_moe_vram_dynamic_primary_weight);
   if (!(full_moe_vram_dynamic_primary_weight > 0.0) || full_moe_vram_dynamic_primary_weight > 1000.0) {
@@ -3411,10 +3418,10 @@ inline bool EngineConfig::validate() {
   }
   if (full_moe_ddr_backup_slots != 0 &&
       (full_moe_ddr_backup_slots < 0 || full_moe_ddr_backup_slots >= full_moe_vram_dynamic_slots ||
-       !require_full_moe_residency || expert_repin || expert_pin_release_prewarm ||
+       !require_full_moe_residency || expert_pin_release_prewarm ||
        full_moe_vram_decode_dynamic_slots > 0)) {
     std::cerr << "[CONFIG] full_moe_ddr_backup_slots must be in [1, full_moe_vram_dynamic_slots) and needs "
-                 "require_full_moe_residency=true, expert_repin=false, expert_pin_release_prewarm=false and "
+                 "require_full_moe_residency=true, expert_pin_release_prewarm=false and "
                  "full_moe_vram_decode_dynamic_slots=0\n";
     return false;
   }

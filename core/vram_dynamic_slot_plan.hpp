@@ -140,6 +140,28 @@ inline int boot_vram_only_slots(int pool_dynamic, int dynamic_total, int backups
                           (dynamic_total - backups) / dynamic_total);
 }
 
+// Re-pinning under a host RAM cap: 0 = every expert fits in DDR next to the swap buffers and the headroom, so DDR
+// keeps a full copy. Otherwise how many dynamic slots can keep a DDR copy (at least 1; the residency plan rejects a
+// cap that is too small even for that). vram_bytes: experts the GPUs hold, max_slab: the largest expert.
+inline int repin_ddr_backup_slots(size_t model_bytes, size_t vram_bytes, size_t reserved_bytes, size_t cap_bytes,
+                                  size_t max_slab, int dynamic_total) {
+  if (model_bytes + reserved_bytes <= cap_bytes || dynamic_total < 2 || max_slab == 0) return 0;
+  const size_t needed = reserved_bytes + (model_bytes > vram_bytes ? model_bytes - vram_bytes : 0);
+  const size_t spare = cap_bytes > needed ? cap_bytes - needed : 0;
+  return static_cast<int>(std::clamp<size_t>(spare / max_slab, 1, static_cast<size_t>(dynamic_total - 1)));
+}
+
+// The same choice under a limit on DDR expert slots (0 = no limit). vram_slots: experts the GPUs hold.
+inline int limit_repin_backups_by_slots(int backups, size_t model_slots, size_t vram_slots, size_t max_ddr_slots,
+                                        int dynamic_total) {
+  if (max_ddr_slots == 0 || dynamic_total < 2) return backups;
+  if (backups == 0 && model_slots <= max_ddr_slots) return 0;
+  const size_t needed = model_slots > vram_slots ? model_slots - vram_slots : 0;
+  const size_t room = max_ddr_slots > needed ? max_ddr_slots - needed : 0;
+  const size_t wanted = backups == 0 ? static_cast<size_t>(dynamic_total - 1) : static_cast<size_t>(backups);
+  return static_cast<int>(std::clamp<size_t>(room, 1, wanted));
+}
+
 inline bool is_pinned_ddr_dummy_candidate(int expected_expert,
                                           int block_expert,
                                           bool ownerless,

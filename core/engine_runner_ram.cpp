@@ -5,8 +5,11 @@
 #include "graph_config.hpp"
 #include "graph_settings_global.hpp"
 #include "execution_policy.hpp"
+#include "vram_dynamic_slot_plan.hpp"
 
 #include <limits>
+#include <set>
+#include <unordered_map>
 
 std::expected<void, std::string> EngineRunner::validate_expert_placement() {
   const auto &c = engine.model_file.architecture_config;
@@ -162,6 +165,83 @@ std::expected<void, std::string> EngineRunner::validate_expert_placement() {
   return {};
 }
 
+// Settings the config leaves open: whether to re-pin, and how many dynamic experts keep a DDR copy so that the
+// experts, swap buffers and headroom stay under host_ram_gb. Needs the placed VRAM cache and the DDR byte budget.
+// This is an estimate: the residency plan in preload_experts() counts exactly and calls relax_repin_ddr() if needed.
+void EngineRunner::choose_repin_mode() {
+  // Strategy test isolation drops the dynamic slots without a write-back and needs a fixed pin set. The default
+  // preload (full_moe_residency_auto) relies on its own backup count.
+  if (!config.require_full_moe_residency || config.full_moe_residency_auto || !ram_mgr.vram_cache ||
+      engine.family_ops.family != ModelFamily::DeepSeek_V41 || !gpu.topology.expert_size_class_layout ||
+      config.deepseek_v41_strategy_test_isolation || config.expert_pin_release_prewarm ||
+      config.full_moe_vram_decode_dynamic_slots > 0)
+    return;
+  repin_auto = !config.expert_repin_explicit;
+  if (repin_auto) config.expert_repin = engine.expert_repin = true;
+  if (!config.expert_repin || config.full_moe_ddr_backup_slots_explicit) return;
+  const size_t n_experts = (size_t)engine.model_file.architecture_config.n_experts;
+  size_t model_bytes = 0, model_slots = 0, max_slab = 0, reserved_bytes = 0;
+  std::unordered_map<int, size_t> pool_min_slab;
+  std::set<size_t> slab_sizes;
+  for (int layer = 0; layer < (int)engine.layers_experts.size(); ++layer) {
+    const size_t slab = engine.compute_expert_slab_bytes(layer);
+    const int pool = gpu.topology.expert_pool_for_layer(layer);
+    const bool cpu_layer = is_cpu_affinity_layer(layer);  // all of its experts live in DDR
+    if (slab == 0 || (pool < 0 && !cpu_layer)) continue;
+    model_bytes += slab * n_experts;
+    model_slots += n_experts;
+    max_slab = std::max(max_slab, slab);
+    slab_sizes.insert(slab);
+    if (cpu_layer) continue;
+    const auto it = pool_min_slab.try_emplace(pool, slab).first;
+    it->second = std::min(it->second, slab);
+  }
+  size_t dynamic_slots = 0, dynamic_bytes = 0, static_slots = 0, static_bytes = 0;
+  for (const auto &slot : gpu.topology.expert_vram_cache) {
+    if (slot.swap_spare || !pool_min_slab.count(slot.pool_id)) continue;
+    (slot.dynamic_reserved ? dynamic_slots : static_slots) += 1;
+    (slot.dynamic_reserved ? dynamic_bytes : static_bytes) += pool_min_slab[slot.pool_id];
+  }
+  // With a partial copy only pins fill the static slots.
+  const size_t pins = std::min(static_slots, (size_t)std::max(0, config.pinned_vram_capacity));
+  if (static_slots > 0) static_bytes = (size_t)((double)static_bytes * (double)pins / (double)static_slots);
+  for (size_t slab : slab_sizes) reserved_bytes += slab * (size_t)kFullResidencySwapTokensPerClass;
+  reserved_bytes += (size_t)(config.full_moe_host_headroom_gb * 1.0e9);
+  config.full_moe_ddr_backup_slots = zeromoe::memory::limit_repin_backups_by_slots(
+      zeromoe::memory::repin_ddr_backup_slots(model_bytes, dynamic_bytes + static_bytes, reserved_bytes,
+                                              ram_mgr.ram_expert_budget_bytes, max_slab, (int)dynamic_slots),
+      model_slots, dynamic_slots + pins, (size_t)std::max(0, ram_mgr.configured_total_experts), (int)dynamic_slots);
+  repin_backups_auto = true;
+  LOG_STREAM_INFO() << "[REPIN] on: experts " << model_bytes / 1.0e9 << " GB, DDR budget "
+                    << ram_mgr.ram_expert_budget_bytes / 1.0e9 << " GB (host_ram_gb " << config.host_ram_gb << ") -> "
+                    << (config.full_moe_ddr_backup_slots
+                            ? "partial DDR copy, " + std::to_string(config.full_moe_ddr_backup_slots) + " of " +
+                                  std::to_string(dynamic_slots) + " dynamic experts backed"
+                            : std::string("full DDR copy")) << "\n";
+}
+
+// The residency plan needs `excess` more DDR experts than fit. Give up automatic choices, never explicit ones: first
+// DDR backups, then re-pinning itself. Returns true if the plan should be made again; nothing is loaded yet.
+bool EngineRunner::relax_repin_ddr(size_t excess) {
+  if (config.expert_repin && repin_backups_auto && config.full_moe_ddr_backup_slots > 1) {
+    const size_t backups = (size_t)config.full_moe_ddr_backup_slots;
+    config.full_moe_ddr_backup_slots = (int)(backups - std::clamp<size_t>(excess, 1, backups - 1));
+    LOG_INFO("[REPIN] the residency plan needs less DDR: %d dynamic experts backed\n", config.full_moe_ddr_backup_slots);
+    return true;
+  }
+  if (!config.expert_repin || !repin_auto) return false;
+  LOG_WARN("[REPIN] off: the experts do not fit under host_ram_gb with re-pinning\n");
+  config.expert_repin = engine.expert_repin = false;
+  if (repin_backups_auto) {
+    config.full_moe_ddr_backup_slots = 0;
+    ram_mgr.bounded_ddr_backups = false;
+    g_bounded_swap_stats.enabled = false;
+    ram_mgr.vram_cache->swap_buffer_deficit = nullptr;
+    ram_mgr.vram_cache->release_ddr_backup = nullptr;
+  }
+  return true;
+}
+
 std::expected<void, std::string> EngineRunner::init_ram_tier() {
   auto &cfg = engine.model_file.architecture_config;
   // prefetcher.start() moved to AFTER the [PIN] preload block below (see
@@ -304,6 +384,7 @@ std::expected<void, std::string> EngineRunner::init_ram_tier() {
   // unwired). Captures engine/ram_mgr by reference -- both outlive the
   // GpuTopology instance this callback is attached to (same function scope,
   // torn down together at the end of run_engine).
+  choose_repin_mode();
   if (config.require_full_moe_residency && ram_mgr.vram_cache) {
     // Full-residency async swap: VRAM evictions are demoted to DDR through
     // recycled host buffers and promotions release their source DDR slot.

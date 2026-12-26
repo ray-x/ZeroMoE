@@ -72,6 +72,35 @@ transfers; this change alone does not establish that target (the single-host rec
   optimizations below have not been compared with llama.cpp (teacher-forced), and the 90%-of-llama.cpp
   and `check_full_graph_moe_perf.py` gates have not been run. See "Open acceptance gaps".
 
+## Update 2026-12-26 (2): re-pinning works on one host and picks its RAM mode from `host_ram_gb`
+
+`expert_repin` swaps a busy evictable expert with the coldest pin of its layer after each token. Two things kept it from helping:
+
+- Startup pins were never marked as also held in DDR. Eviction takes DDR-backed experts first, so pins that re-pinning released were
+  never evicted and blocked their slots (IQ1_S: misses rose from 39.5 to 50.5 per token). `GpuTopology::mark_ddr_backed()` fixes this.
+- It required a DDR copy of every expert, which UD-IQ1_M (132 GB) does not have room for. It now also runs with a partial DDR copy: an
+  evicted expert without a copy is written back first, and an expert that becomes a pin gives its copy up.
+
+DeepSeek V4.1 configs that set `require_full_moe_residency = true` now re-pin by default (`expert_repin = false` turns it off). At startup
+`EngineRunner::choose_repin_mode()` keeps a full DDR copy if it fits under `host_ram_gb`, otherwise as many DDR copies of the dynamic
+experts as fit. If the exact plan still does not fit, it lowers the copies and finally turns re-pinning off. Settings written in the config
+are never overridden. Not changed: strategy test isolation, `expert_pin_release_prewarm`, `full_moe_vram_decode_dynamic_slots`, and the
+default preload for configs without residency keys.
+
+RTX 3090 + RTX 5060 Ti (host A), 1214 files, 16K context, FP4 keys, forced tokens of one long HTML answer, one run per row, every expert
+compared with the model file after each re-pinning run:
+
+| File | Setting | Misses per token | Decode tok/s |
+|---|---|---|---|
+| GSQ-RCO-IQ1_S, 5,136 tokens | no re-pinning (free-running server run) | 39.5 | 23.0 |
+| | re-pinning, full DDR copy | 20.6 | 29.7 |
+| | and the RTX 3090 filled (`moe_cache_reserve_gb = 3.2`) | 16.7 | 31.3 |
+| UD-IQ1_M, 8,340 tokens | no re-pinning (free-running server run) | 51.4 | 17.35 |
+| | re-pinning, 735 DDR copies, RTX 3090 filled | 30.3 | 21.4 |
+
+UD-IQ1_M writes 13.6 experts per token back to DDR instead of 4.6; the rate includes it. The gain grows with the length of the answer: the first
+600 tokens run at 25.8 (IQ1_S) and 19.0 tok/s (UD-IQ1_M). Not measured: long prompts with the RTX 3090 filled, and the two-host configs.
+
 ## Update 2026-12-26: attention keys in the model's own formats (no memory saved yet)
 
 Three root-level TOML keys. The defaults are the formats V4.1 was trained with; `native` keeps F16 window and compressed keys and F32
@@ -218,7 +247,7 @@ Host A alone (RTX 3090 + RTX 5060 Ti), `3825913`, profiles `configs/bench/deepse
 
 Full-fit and provenance PASS on every run. Long decode is slow on one host because DDR holds 101 of the 132 GB of
 experts and long text keeps reading the rest from NVMe (the cluster holds each half entirely in DDR: 29.0 tok/s).
-Cross-GPU re-pin (config `expert_repin`) needs every expert in DDR and stops at startup on one host (132 GB + 5 GB headroom).
+Cross-GPU re-pin (config `expert_repin`) needed every expert in DDR and stopped at startup on one host (132 GB + 5 GB headroom); since 2026-12-26 it also runs with a partial DDR copy.
 
 Regression found and fixed (`3825913`): the mapped route payload (`60397fd`) built its marker from two leaf tensors
 of the whole payload row. With the prefill CPU lane (the single-host decode profile) the row also holds the

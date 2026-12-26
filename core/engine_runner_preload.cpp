@@ -288,9 +288,11 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
   // after startup: either re-pinning (which targets the coldest pin and may
   // drop one on either GPU) or decode-phase pin release (whose released
   // experts must stay uploadable from the pinned RAM tier). Without either,
-  // the per-layer DDR complement is enough.
+  // the per-layer DDR complement is enough. Bounded COPY/MOVE
+  // (full_moe_ddr_backup_slots > 0) re-pins without it: an evicted VRAM-only
+  // expert is written back to DDR first.
   const bool ddr_keeps_all_experts =
-      config.expert_repin ||
+      (config.expert_repin && config.full_moe_ddr_backup_slots == 0) ||
       (gpu.topology.decode_release_per_layer > 0 && !config.expert_pin_release_prewarm);
   // Tier-2 experts go into evictable dynamic slots instead of being pinned.
   const bool boot_dynamic =
@@ -1907,6 +1909,8 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
           }
           if (ram_mgr.configured_total_experts > 0 &&
               required_ram_slots > (size_t)ram_mgr.configured_total_experts) {
+            if (relax_repin_ddr(required_ram_slots - (size_t)ram_mgr.configured_total_experts))
+              return preload_experts();
             return std::unexpected("full-residency DDR complement needs " +
                                    std::to_string(required_ram_slots) + " slots, exceeding " +
                                    std::to_string(ram_mgr.configured_total_experts) +
@@ -1926,6 +1930,11 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
                   : required_ram_bytes + headroom_bytes;
           if (required_with_headroom_overflow ||
               required_with_headroom > ram_mgr.ram_expert_budget_bytes) {
+            const size_t slab = swap_token_sizes.empty()
+                ? 1 : *std::max_element(swap_token_sizes.begin(), swap_token_sizes.end());
+            if (!required_with_headroom_overflow &&
+                relax_repin_ddr((required_with_headroom - ram_mgr.ram_expert_budget_bytes + slab - 1) / slab))
+              return preload_experts();
             return std::unexpected("full-residency DDR complement plus " +
                                    std::to_string(config.full_moe_host_headroom_gb) +
                                    " GB prefill/request headroom requires " +
@@ -2536,6 +2545,17 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
                           << (total_pinned >= physical_vram_target ? "target met" : "below target")
                           << ")\n";
       }
+    }
+    if (ddr_keeps_all_experts && config.require_full_moe_residency) {
+      // Startup uploads run before the promotion hook that sets ddr_backed. Without the flag, a pin released while
+      // decoding is never evicted: evict_lru prefers DDR-backed victims, so the cold expert keeps its slot for good.
+      const int marked = gpu.topology.mark_ddr_backed([&](int layer, int expert) {
+        if (layer < 0 || layer >= (int)engine.layers_experts.size()) return false;
+        for (const auto &slot : engine.layers_experts[(size_t)layer])
+          if (slot.expert_id == expert) return slot.slab_buffer != nullptr;
+        return false;
+      });
+      LOG_STREAM_INFO() << "[PIN] " << marked << " startup VRAM expert(s) marked as also held in DDR\n";
     }
     strict_pin_failures = tier1_pin_fail + tier2_pin_fail;
 

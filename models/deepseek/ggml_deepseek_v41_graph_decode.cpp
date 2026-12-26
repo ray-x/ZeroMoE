@@ -2922,14 +2922,16 @@ void deepseek_v41_full_graph_decode_shutdown() {
       const uint64_t repin_cross =
           runtime_ram && runtime_ram->vram_cache
               ? runtime_ram->vram_cache->repin_cross_gpu_total : 0;
-      LOG_INFO("[DSV41-REPIN] repin_step calls=%llu total=%.3f ms mean=%.1f us/call tokens=%llu per_token=%.1f us swaps=%llu cross_gpu=%llu\n",
+      LOG_INFO("[DSV41-REPIN] repin_step calls=%llu total=%.3f ms mean=%.1f us/call tokens=%llu per_token=%.1f us swaps=%llu cross_gpu=%llu released_ddr=%llu\n",
                static_cast<unsigned long long>(repin_calls),
                static_cast<double>(repin_ns) / 1.0e6,
                repin_calls ? static_cast<double>(repin_ns) / 1.0e3 / repin_calls : 0.0,
                static_cast<unsigned long long>(lane_tokens),
                lane_tokens ? static_cast<double>(repin_ns) / 1.0e3 / lane_tokens : 0.0,
                static_cast<unsigned long long>(repin_swaps),
-               static_cast<unsigned long long>(repin_cross));
+               static_cast<unsigned long long>(repin_cross),
+               static_cast<unsigned long long>(
+                   runtime_ram && runtime_ram->vram_cache ? runtime_ram->vram_cache->repin_released_backups_total : 0));
     }
   }
   if (decode && decode->runs > 0)
