@@ -26,6 +26,10 @@ inline BranchInputs make_branch_inputs(ggml_context *ctx,
   BranchInputs r;
   if (!ctx || !route_ids_tensor || !route_mask_tensor || !ids || !weights)
     return r;
+  if (n_tokens > 1 && route_ids_tensor->ne[2] == 1) {  // one table for all tokens: ggml_get_rows wants a flat index
+    if (!ggml_is_contiguous(ids)) ids = ggml_cont(ctx, ids);
+    ids = ggml_reshape_1d(ctx, ids, int64_t(topk) * n_tokens);
+  }
   ggml_tensor *mapped = ggml_get_rows(ctx, route_ids_tensor, ids);
   ggml_tensor *mask = ggml_get_rows(ctx, route_mask_tensor, ids);
   r.ids = ggml_reshape_2d(ctx, mapped, topk, n_tokens);

@@ -8,11 +8,14 @@
 #include "moe_block.hpp"
 #include "graph_settings_global.hpp"
 #include "placement_epoch.hpp"
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <functional>
 #include <memory>
 #include <stdexcept>
+#include <utility>
+#include <vector>
 
 namespace zeromoe::graph {
 
@@ -43,6 +46,33 @@ class PhaseExpertCache {
   }
   bool active() const { return pool_ != nullptr; }
   size_t bytes() const { return bytes_; }
+  int device() const { return device_; }
+
+  // Expert swapping (phase_expert_swap.hpp), between graph runs only: replace() enters a slot's new expert in the host tables,
+  // upload_routes() sends the layer's tables to the device.
+  uint8_t *slot(int l, int s) const { const auto &hot = layers_[size_t(l)].hot; return hot.base + size_t(s) * hot.stride; }
+  void replace(int l, int s, int expert) {
+    auto &p = layers_[size_t(l)];
+    const auto set = [&](int e, int32_t slot, int32_t id, float mask) {
+      p.hot.slot_by_expert[size_t(e)] = slot; p.ids[size_t(e)] = id; p.mask[size_t(e)] = mask;
+    };
+    const int out = p.hot.experts[size_t(s)];
+    set(out, -1, mmid_inactive_route_id(true), 0.0f);
+    set(expert, s, s, 1.0f);
+    p.hot.experts[size_t(s)] = expert;
+    if (auto *live = zeromoe::live::channel()) {
+      live->fixed_expert(device_, l, out, false);
+      live->fixed_expert(device_, l, expert, true);
+    }
+  }
+  bool upload_routes(int l, cudaStream_t stream) const {
+    const auto &p = layers_[size_t(l)];
+    return cudaMemcpyAsync(ggml_backend_buffer_get_base(p.ids_buffer), p.ids.data(), p.ids.size() * sizeof(int32_t),
+                           cudaMemcpyHostToDevice, stream) == cudaSuccess &&
+           cudaMemcpyAsync(ggml_backend_buffer_get_base(p.mask_buffer), p.mask.data(), p.mask.size() * sizeof(float),
+                           cudaMemcpyHostToDevice, stream) == cudaSuccess;
+  }
+
   const Layer *layer(int l) const {
     return active() && l >= 0 && size_t(l) < layers_.size() && !layers_[size_t(l)].hot.empty()
              ? &layers_[size_t(l)] : nullptr;
@@ -88,21 +118,45 @@ class PhaseExpertCache {
         used += stride + 256; // includes a conservative per-layer alignment allowance
       }
     }
-    size_t payload = 0, count = 0;
+    // Try the experts an earlier, tighter refill gave up again, unless swapping has brought them back since.
+    for (const auto &[l, expert] : given_up_) {
+      auto &held = layers_[size_t(l)].hot.experts;
+      if (std::find(held.begin(), held.end(), expert) == held.end() && store.residency().ready({l, expert})) held.push_back(expert);
+    }
+    given_up_.clear();
     for (size_t l = 0; l < layers_.size(); ++l) {
-      auto &p = layers_[l];
-      if (p.hot.empty()) continue;
+      const auto &p = layers_[l];
       for (int expert : p.hot.experts) {
         if (permanent_hot(int(l), expert) || !store.residency().ready({int(l), expert})) {
           LOG_WARN("[PHASE-CACHE] DDR refill unavailable layer=%zu expert=%d; no demand load issued\n", l, expert);
           return false;
         }
       }
-      payload = (payload + 255) & ~size_t(255);
-      payload += p.hot.experts.size() * p.hot.stride;
-      count += p.hot.experts.size();
     }
-    if (!count || payload > limit - 512) {
+    size_t payload = 0, count = 0;
+    const auto measure = [&] {
+      payload = count = 0;
+      for (const auto &p : layers_) {
+        if (p.hot.experts.empty()) continue;
+        payload = ((payload + 255) & ~size_t(255)) + p.hot.experts.size() * p.hot.stride;
+        count += p.hot.experts.size();
+      }
+    };
+    // A refill can find less free VRAM than the first fill (a large prompt batch leaves device buffers behind): keep what fits
+    // and give up the last slots of the fullest layers.
+    measure();
+    const size_t wanted = count;
+    while (count && payload > limit - 512) {
+      const auto fullest = std::max_element(layers_.begin(), layers_.end(), [](const Layer &a, const Layer &b) {
+        return a.hot.experts.size() < b.hot.experts.size();
+      });
+      given_up_.emplace_back(int(fullest - layers_.begin()), fullest->hot.experts.back());
+      fullest->hot.experts.pop_back();
+      measure();
+    }
+    if (count && count < wanted)
+      LOG_INFO("[PHASE-CACHE] refill: %zu of %zu experts fit in the free VRAM\n", count, wanted);
+    if (!count) {
       LOG_WARN("[PHASE-CACHE] decode extension empty: %zu candidate experts, payload=%zu limit=%zu free=%zu\n", count,
                payload, limit, free);
       return false;
@@ -206,14 +260,14 @@ class PhaseExpertCache {
     };
     auto *ids = map(GGML_TYPE_I32, ggml_backend_buffer_get_base(p->ids_buffer), p->ids_buffer);
     auto *mask = map(GGML_TYPE_F32, ggml_backend_buffer_get_base(p->mask_buffer), p->mask_buffer);
-    auto in = moe_partial::make_branch_inputs(bg.ctx, ids, mask, bl.route_ids, bl.route_weights, spec.topk, 1);
+    auto in = moe_partial::make_branch_inputs(bg.ctx, ids, mask, bl.route_ids, bl.route_weights, spec.topk, bg.n_tokens);
     moe_routed::ExpertWeights w;
     w.relu2_clamp = relu2_clamp;  // set for experts without a gate matrix
     w.gate = make_alias_weight(e, bg.ctx, bl.layer, "ffn_gate_exps.weight", p->hot, descriptor_, bg.device, false);
     w.up = make_alias_weight(e, bg.ctx, bl.layer, "ffn_up_exps.weight", p->hot, descriptor_, bg.device, false);
     w.down = make_alias_weight(e, bg.ctx, bl.layer, "ffn_down_exps.weight", p->hot, descriptor_, bg.device, false);
     if (!w.valid()) throw std::runtime_error("phase cache expert layout cannot be represented");
-    auto *x = ggml_reshape_3d(bg.ctx, input, spec.d_model, 1, 1);
+    auto *x = ggml_reshape_3d(bg.ctx, input, spec.d_model, 1, bg.n_tokens);
     auto *extra = build_routed_branch(spec, bg, bl, x, w, in.ids, in.weights, bg.cuda);
     if (!extra) throw std::runtime_error("phase cache branch construction failed");
     return out ? ggml_add(bg.ctx, out, extra) : extra;
@@ -236,6 +290,7 @@ class PhaseExpertCache {
   zeromoe::memory::PlacementEpoch epoch_;
   ggml_backend_buffer_t descriptor_ = nullptr;
   std::vector<Layer> layers_;
+  std::vector<std::pair<int, int>> given_up_;  // (layer, expert) that did not fit at the last refill
 };
 
 } // namespace zeromoe::graph

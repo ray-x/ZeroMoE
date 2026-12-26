@@ -266,6 +266,14 @@ struct EarlyReadyLane {
     refresh_routes();
   }
 
+  // One expert enters (`cpu`) or leaves this lane, whose expert tensor is indexed by expert id. Same restriction as refresh_routes().
+  void set_route(int expert, bool cpu) {
+    const size_t e = size_t(expert);
+    cpu_remap[e] = original_remap[e] = cpu ? expert : -1;
+    cpu_mask[e] = original_mask[e] = cpu ? 1.0f : 0.0f;
+    cold_mask[e] = cpu;
+  }
+
   // Called on the CPU lane right before its graph runs with the routed experts
   // this lane owns (mask != 0, deduplicated, in route order). Return false to
   // fail the token. Used by the SSD-offload path to make them resident.
@@ -283,6 +291,11 @@ struct EarlyReadyLane {
   // rest. The copy reads the expert straight from the host arena; `expert_planes` returns its three plane
   // pointers. Results differ from the CPU kernels only by float rounding.
   std::function<bool(int expert, const void *planes[3])> expert_planes;
+  // Expert swapping (phase_expert_swap.hpp). on_assisted: the first assist device has computed this expert, whose planes stay
+  // in its staging ring until the next assist. before_assist: that ring is about to be overwritten.
+  struct StagedExpert { int expert; const void *plane[3]; size_t bytes[3]; };
+  std::function<void(const StagedExpert &)> on_assisted;
+  std::function<void()> before_assist;
   // The strategy view of this lane (adapter-first migration). EarlyReadyLaneStrategy forwards the
   // adapter's callbacks to the members above and re-expresses `residency_ready` (residency complete)
   // as the strategy state machine. It owns no CUDA resources and is destroyed (trivially) with the lane.
@@ -948,6 +961,7 @@ struct EarlyReadyLane {
         for (int32_t p : pending) if (p == e) return true;
         return false;
       };
+      if (before_assist) before_assist();
       int n_ready = 0;
       for (int j = 0; j < n_owned; ++j) n_ready += !is_pending(owned[j]);
       int cursor = n_owned - 1;
@@ -1113,6 +1127,16 @@ struct EarlyReadyLane {
           cpu_mask[assisted[a][j]] = original_mask[assisted[a][j]];
         }
         total_assisted += n_assisted[a];
+        if (a == 0 && on_assisted)
+          for (int j = 0; j < n_assisted[a]; ++j) {
+            StagedExpert e{assisted[a][j], {}, {}};
+            for (int pl = 0; pl < 3; ++pl)
+              if (A.ring[pl]) {
+                e.plane[pl] = static_cast<const char *>(A.ring[pl]->data) + static_cast<size_t>(j) * A.plane[pl];
+                e.bytes[pl] = A.plane[pl];
+              }
+            on_assisted(e);
+          }
       }
       const int cpu_experts = n_owned - total_assisted;
       if (balanced_assist && cpu_experts > 0 && cpu_graph_us > 0)

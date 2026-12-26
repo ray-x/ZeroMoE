@@ -311,6 +311,8 @@ std::expected<void, std::string> EngineRunner::load_model() {
     } else if (fam == ModelFamily::GLM5NEXT && engine.mtp_graph_native) {
       // GLM-5.3 Flash: NextN draft from the separate MTP GGUF on the full-graph target (glm_graph_mtp.cpp).
       engine.qwen4exp_wide_export = false;
+    } else if (fam == ModelFamily::NemoChonk && engine.mtp_graph_native) {
+      engine.qwen4exp_wide_export = false;  // draft layer from the separate MTP GGUF (nemochonk_graph_mtp.cpp)
     } else {
       engine.mtp_graph_native = false;  // Qwen4Exp and GLM5NEXT graph MTP only
       engine.qwen4exp_wide_export = false;
@@ -318,7 +320,7 @@ std::expected<void, std::string> EngineRunner::load_model() {
                                  engine.cluster_layer_hi >= n_layers;
       if (!glm_head_node)
         return std::unexpected(
-            "spec_type = \"draft-mtp\" is graph-native only: Qwen4Exp (graph MTP) or GLM-DSA on the cluster node "
+            "spec_type = \"draft-mtp\" is graph-native only: Qwen4Exp, GLM-5.3 Flash and NemoChonk (graph MTP) or GLM-DSA on the cluster node "
             "that owns the LM head (NextN pipeline); this model/topology has no graph MTP");
     }
   }

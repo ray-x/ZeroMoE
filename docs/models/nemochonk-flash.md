@@ -6,7 +6,7 @@
 host); context size 8192 with prompts up to 2,663 tokens; text through the CLI with `configs/nemochonk-flash.toml`.
 
 **Not tested or not supported:** other quantizations, longer contexts or prompts, hosts where experts must be read from disk, the API server, tool
-calls, vision, MTP (see "MTP").
+calls, vision. MTP is optional (see "MTP").
 
 **Accuracy rule** (the same as for Ling 3.1 Flash): with all experts on the CPU the logits are bitwise equal to llama.cpp; the kernel check
 `scripts/check_kernel_numerics.sh` passes; a repeated launch of the shipped setup is bitwise identical. Logits in the shipped setup are
@@ -128,7 +128,38 @@ free RAM falls on either side of a whole GiB; `graph_offload_ddr_gib` fixes the 
 Reproduce: `tools/inkling2_reference_trace.cpp` (llama.cpp side), `ZEROMOE_FULL_GRAPH_PROBE_DIR` (ZeroMoE side),
 `tools/compare_minicpm5_trace.py --layers 52 --graph-only attn_out ffn_out pre_moe`.
 
-## Performance (2026-12-25, host B, governor `performance`)
+## Expert swapping (2026-12-26)
+
+The experts that the phase cache adds to the 3090 after prefill (1,368, 7.85 GiB) follow the text during decode. The GPU assist already copies up
+to two missing experts per layer to the 3090 and computes them there. Swapping keeps those copies: they replace the slots of the layer with the lowest
+`last step used + number of uses`, by a copy within the card, so nothing extra crosses PCIe (`models/graph/phase_expert_swap.hpp`). The permanent hot
+sets on both GPUs do not change. It is on by default for this model; `expert_promotion = "off"` keeps the fixed list.
+
+Decode tok/s, `bench/prompts/mtp_suite`, free-running, context 2048, harmonic mean over the prompts, one value per launch:
+
+| Host | Test | Fixed list | Swapping | Change |
+|---|---|---|---|---|
+| A (3090 + 5060 Ti, 10 threads, governor `performance`) | 6 prompts x 200 tokens | 16.14, 16.17 | **19.49, 19.48** | +21% |
+| A | 2 prompts x 1,000 tokens | 15.56 | **19.13** | +23% |
+| A, 3090 alone | 2 prompts x 200 tokens | 14.41 | **18.45** | +28% |
+| A, one session: short, 2,862-token, short, 2,862-token, short prompt | 200 tokens each, context 4096 | 15.29 | **18.71** | +22% |
+| B, the same session, `powersave` | 200 tokens each, context 4096 | - | **19.03** | - |
+| B (3090 + 2080 Ti, 9 threads, governor `powersave`) | 6 prompts x 200 tokens | 16.82, 16.81 | **19.91, 19.91** | +18% |
+
+On host A the experts outside VRAM fall from 3.7 to 2.1 of 10 per layer, and the time spent on them from 30 to 21 ms per step.
+
+* **Output.** With the fixed list the logits are bitwise identical to the version before swapping. With swapping an expert can run on the GPU instead of
+  the CPU, which rounds differently: over 119 forced tokens the most likely token is the same at every step, and the logits differ by 2.5% (median
+  relative RMS, 30% at most). Two launches with the same requests are bitwise identical. A request repeated **within** a session need not be, because
+  the resident experts carry over; use `expert_promotion = "off"` for the repeated-request check.
+* **Rejected: copying missing experts from RAM** (Qwen4Exp's `ExpertPromotionPolicy`, commit `b2c7ec61`). The extra PCIe traffic costs most of the gain:
+  17.8 tok/s with the 12 + 20 budget, 19.4 with 4 and 19.0 with 2 copies per step, against 20.3 for in-card copies and 17.0-17.1 for the fixed list
+  (host A, two prompts, one launch each).
+* **Simulated on recorded routes:** 73% (host A) and 69% (host B) of the routed experts come from VRAM, against 54% and 47% with the fixed list. The
+  DeepSeek-V4.1 LRFU variants (survey counts as a prior, half-lives, remembered counts) change that by at most 0.1 point. Making the permanent
+  sets swappable as well would add 1-2 points and needs a few GB more RAM; not built.
+
+## Performance (2026-12-25, host B, governor `performance`, before expert swapping)
 
 Matched against llama.cpp: RTX 3090 only, 1 + 255 tokens, context 256, 10 threads, same GGUF.
 
@@ -156,9 +187,69 @@ Decode steps measured with the same prompt: usage ranking from a 10-prompt surve
 
 ## MTP
 
-This export has no MTP weights (block count 52, no `nextn` tensors), although the original checkpoint has one MTP layer.
-Published separately: `mtp-NemoChonk-Flash-422B-A24B-Preview-MXFP4.gguf` (9.44 GB, ggml-org, SHA-256 `93dcf84e...3e4ebf02`; experts in
-4-bit MXFP4, own embedding and output matrix). The adapter does not support it yet.
+This export has no MTP weights (block count 52, no `nextn` tensors); they are published separately:
+`mtp-NemoChonk-Flash-422B-A24B-Preview-MXFP4.gguf` (9.44 GB, ggml-org, SHA-256 `93dcf84e...3e4ebf02`; experts in 4-bit MXFP4). MTP works but
+is **off by default, because it does not pay**: with expert swapping it is between 2% faster and 2% slower on host B and 2-7% slower on host A. To enable it, add before `[[gpus]]`:
+
+```toml
+spec_type = "draft-mtp"
+spec_draft_model = "/path/to/mtp-NemoChonk-Flash-422B-A24B-Preview-MXFP4.gguf"
+spec_draft_n_max = 1
+# graph_mtp_cpu_experts = true   # draft experts in DDR: 1.2 GiB instead of 6.8 GiB of VRAM, 7 ms instead of 3.5 ms per draft pass
+# mtp_draft_device = 1           # default: the second GPU
+```
+
+**With expert swapping** (same six prompts x 200 tokens, draft on the second GPU, one value per launch):
+
+| Host | Plain | MTP |
+|---|---|---|
+| B (governor `powersave`) | 19.91, 19.91 | **20.43, 20.23, 20.30, 20.24** |
+| A (governor `performance`) | **19.49, 19.48** | 19.14 |
+
+Swapping speeds up plain steps more than 2-token steps, so less is left for MTP to gain.
+
+**Long replies and mixed sessions** (context 4096, `--verbosity 3`, one value per launch, commits `67bdc0b0` to `c9d964ac`). Long replies: an essay, JSON, a
+refactoring and a C server, 1,000 tokens each. Mixed session: short, 2,862-token, short, 2,862-token, short prompt, 200 tokens each.
+
+| Host | Test | Plain | MTP |
+|---|---|---|---|
+| A (3090 + 5060 Ti) | long replies | **19.68, 19.69** | 18.70 |
+| A | mixed session | **18.68, 18.71** | 17.44 |
+| B (3090 + 2080 Ti) | long replies | 19.84, 19.95 | 20.24, 19.57, 20.23 |
+| B | mixed session | **19.03, 19.04** | 18.59, 18.77, 18.74 |
+
+On host A the draft takes 6.8 GiB of the 5060 Ti from hot experts (1,046 instead of 2,252), which makes plain steps about 10% slower.
+
+`WindowPolicy` options used here (`robust_costs`): one slow step, such as the first after a long prompt, raises the learned cost by at most 10%, and while
+drafting is paused the average of several probes decides when to resume. Before, one slow step nearly stopped drafting for the rest of a session (17.20 in
+the mixed session on host B).
+
+**Tried without gain:**
+
+* **Longer drafts.** A step of 1 / 2 / 3 / 4 tokens takes 55 / 89 / 127 / 184 ms on host A, so a third token costs about as much as the plain step it
+  replaces: 18.19 tok/s with up to three drafts against 18.84 with one. Keep `spec_draft_n_max = 1`.
+* **Another CPU/GPU split** (`graph_assist_cost_us`, assist slots): 19.40-19.62 over five settings on host A, 20.08-20.80 over four on host B, within the
+  spread of repeated launches.
+* **Draft experts on the CPU, host B:** 20.09 on the long replies; a draft pass takes 7.1 instead of 3.7 ms.
+
+**Before swapping**, six prompts of `bench/prompts/mtp_suite` x 200 free-running tokens, context 2048, one value per launch (harmonic mean of the
+prompts; the time the draft needs to read the prompt is included). The texts differ between MTP and plain decoding, and launches of the same setup
+differ by up to 7%:
+
+| Host | Plain | Draft on the second GPU | Draft experts on the CPU |
+|---|---|---|---|
+| B (3090 + 2080 Ti, 9 threads) | 16.31, 16.11, 16.68 | **17.68, 16.52** | 17.17 |
+| A (3090 + 5060 Ti, 10 threads, model over NFS) | 15.54, 16.01 | 15.51 | 13.92 |
+
+**Why the gain is small.** A 2-token step costs 97-104 ms against about 60 ms for one token (1.6 times), because the second token brings its own cold
+experts from DDR. With 77-79% of the drafts accepted that leaves at most about 10% before the cost of the draft. The draft also takes VRAM that
+otherwise holds hot experts (host B, second GPU: 167 instead of 1,369). `WindowPolicy` therefore verifies a draft only when its confidence makes that
+pay and runs a one-token step otherwise. Re-quantizing the draft to 2 bits was rejected: it lowers acceptance and saves little.
+
+**Accuracy.** 2-token steps do not reproduce one-token steps exactly, and the text can differ. The deviation is as large as the one caused by
+processing the prompt in batches of 160 + 103 instead of 263 tokens (all experts on the CPU, forced tokens, 5 positions x 36 MoE layers): the final
+hidden state differs by 2-35% against 2-25%, and the same ten experts are chosen in 150 against 163 of 180 cases. This falls under the accuracy rule
+above. MTP applies to fresh prompts only, not to prompts that reuse a cached prefix.
 
 Draft acceptance with this IQ2_XXS target, measured in llama.cpp (`llama-server`, 3090, `-ncmoe 47`, 9 threads, draft on the 2080 Ti with
 its experts on the CPU, `bench/prompts/mtp_suite`, 6 prompts x 96 greedy tokens):
@@ -169,17 +260,52 @@ its experts on the CPU, `bench/prompts/mtp_suite`, 6 prompts x 96 greedy tokens)
 | 1 | 229 / 282 = 81.2% | 7.16 |
 | 3 | 313 / 495 = 63.2% | 5.58 |
 
-**Not worth building with the present step cost.** One draft token yields 1.81 tokens per cycle, so a 2-token step plus the draft must
-cost less than 1.81 plain steps. ZeroMoE on both GPUs, same settings for all rows (early lane, assist, op-offload and phase cache off):
+**Step cost.** One draft token yields 1.81 tokens per cycle, so a 2-token step plus the draft must cost less than 1.81 plain steps. An earlier
+version of this note said that a 2-token step costs 2.2 plain steps. That was a measuring error: `prefill_min_batch` (64) turned all but the first
+of those steps into one-token steps. Measured on host A (RTX 3090 + RTX 5060 Ti, Xeon W-2235, 10 threads, model over NFS, shipped config), median
+over consecutive parts of one 520-token prompt, so the text differs between the rows:
 
-| Tokens per step | Step time | Against one token |
+| Tokens per step | CPU lane without GPU assist | With GPU assist (6 + 2 slots) | Against one token |
+|---|---|---|---|
+| 1 | - | 79.5 ms | 1.0 |
+| 2 | 172 ms | **125.9 ms** | 1.6 |
+| 3 | 237 ms | 170.5 ms | 2.1 |
+
+The assist was off for steps of several tokens because `layer_experts_take_mmq` required a gate matrix, which these experts do not have.
+
+## Long prompts after short ones
+
+Three faults that only showed in sessions of several prompts, all fixed on 2026-12-26:
+
+* The graph of a short prompt kept the phase cache in use, so a later long prompt could not have its VRAM and ran in batches of 128 tokens: 21 tok/s
+  instead of 168 (2,862 tokens, host A).
+* After a long prompt about 200 MB less VRAM is free. The phase cache then gave up all its experts and the decode graph was rebuilt for every token:
+  7-8 tok/s. It now keeps what fits (1,337 of 1,368 experts).
+* A prompt below 256 tokens runs next to the phase cache. After a 1,000-token MTP reply 0.01 GiB of VRAM was left on host A and a CUDA call failed. MTP
+  now reserves 320 MiB more, and a short prompt that finds less than 256 MiB free takes the cache's VRAM like a long one (0.7 s to refill).
+
+When ggml aborts, its backtrace forks the process, and the kernel then copies the pinned expert pool: a cgroup or the host can run out of memory, which
+hides the real error. It is the last line of stdout/stderr, not in the log file. `GGML_NO_BACKTRACE=1` avoids the copy.
+
+Test speed with `bench` runs that alternate short and long prompts, not only with one prompt length.
+
+## Expert ranking
+
+`docs/ssd-offload/data/nemochonk_survey36_usage_decode.txt`: 36 prompts (code, agents and tool calls, long documents, mathematics, five
+languages, writing), 14,600 decode tokens. Tested on six prompts that are not in it (`bench/prompts/mtp_suite`), host B, both GPUs, 300 tokens each:
+
+| Ranking | Routes covered by the 2,141 / 3,491 hottest experts | Decode tok/s, 2 runs |
 |---|---|---|
-| 1 (decode graph, 65 tokens) | 76.8 ms | 1.0 |
-| 2 (prompt in chunks of 2) | 172 ms | 2.2 |
-| 4 (prompt in chunks of 4) | 342 ms | 4.5 |
+| 10 prompts, 1,590 tokens | 29.6% / 41.0% | 15.29, 15.32 |
+| 36 prompts, 14,600 tokens | 32.8% / 43.9% | **16.49, 15.96** |
+| Ranked on the test prompts themselves (upper bound) | 50.6% / 64.8% | - |
 
-The multi-token steps use the prompt graph, which is not tuned for two tokens. Each token brings its own ten experts per layer, so the CPU
-part doubles even in a tuned graph. A rejected draft (19%) also has to restore the state of the 40 recurrent layers.
+## Loading and memory
+
+Dense weights, hot experts, the RAM pool and the MTP draft are read with `O_DIRECT` (`memory/offload_store.hpp`,
+`models/graph/direct_weight_loader.hpp`). Before, about 28 GiB of mapped file pages stayed in memory while the 96 GiB pool filled, and the memory guard
+stopped 4 of 6 launches from host A's local disk. Now 5 of 5 start there in about 50 s with 12 GiB free. The MTP draft was still loaded through a mapping
+at first, which stopped one of two launches on host B; with direct reads 3 of 3 start.
 
 ## Host B notes
 

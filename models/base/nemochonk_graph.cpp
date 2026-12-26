@@ -2,6 +2,7 @@
 // the build_* helpers in src/llama-graph.cpp and src/models/delta-net-base.cpp); do not reorder or fuse without a
 // same-input boundary comparison (tools/compare_minicpm5_trace.py --layers 52).
 #include "nemochonk_graph.hpp"
+#include "nemochonk_mtp_graph.hpp"
 #include "nemochonk_spec.hpp"
 
 #include "engine.hpp"
@@ -9,6 +10,7 @@
 
 #if defined(ZEROMOE_USE_GGML_CUDA)
 #include "cuda_manager.hpp"
+#include "direct_weight_loader.hpp"
 #include "full_graph_boundary_probe.hpp"
 #include "ggml_expert_copy.hpp"
 #include "ggml_moe_backend.hpp"
@@ -20,6 +22,7 @@
 #include "moe_routed_config.hpp"
 #include "offload_expert_runtime.hpp"
 #include "op_profile.hpp"
+#include "phase_expert_swap.hpp"
 
 #include "ggml-cuda.h"
 #include <cuda_runtime.h>
@@ -98,6 +101,36 @@ struct HotSet {
   }
 };
 
+// The state that a step overwrites: per recurrent layer, conv F32 [conv-1, channels] and delta F32 [state, state, groups].
+// Instances have the same layout, so one copy of the whole buffer replaces one by another.
+struct RecurrentState {
+  ggml_context *ctx = nullptr;
+  ggml_backend_buffer_t buffer = nullptr;
+  std::vector<ggml_tensor *> conv, delta;
+  bool create(ggml_backend_t backend, const NemoChonkSpec &s) {
+    ctx = ggml_init({kMetaBytes, nullptr, true});
+    if (!ctx) return false;
+    conv.assign(s.recurrent.size(), nullptr);
+    delta = conv;
+    for (size_t l = 0; l < conv.size(); ++l) {
+      if (!s.recurrent[l]) continue;
+      conv[l] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, s.conv - 1, s.conv_channels());
+      delta[l] = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, s.state, s.state, s.groups);
+    }
+    buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    if (buffer) ggml_backend_buffer_clear(buffer, 0);
+    return buffer != nullptr;
+  }
+  size_t bytes() const { return ggml_backend_buffer_get_size(buffer); }
+  void release() {
+    zeromoe::live::release(buffer);
+    if (buffer) ggml_backend_buffer_free(buffer);
+    if (ctx) ggml_free(ctx);
+    buffer = nullptr;
+    ctx = nullptr;
+  }
+};
+
 struct ModelState {
   StreamingEngine *engine = nullptr;
   NemoChonkSpec spec;
@@ -106,11 +139,15 @@ struct ModelState {
   ggml_backend_buffer_t weights_buffer = nullptr, state_buffer = nullptr;
   std::unordered_map<std::string, ggml_tensor *> weights;
   std::vector<ggml_tensor *> k, v, index_k;     // MQA layers: F16 [dim, capacity]
-  std::vector<ggml_tensor *> conv, delta;       // recurrent layers: F32 [conv-1, channels], [state, state, groups]
+  RecurrentState live;                          // after the last position
+  std::vector<RecurrentState> after;            // speculative decoding: after token i of a window, except its last token
+  std::unique_ptr<MtpGraphRuntime> draft;       // the MTP draft layer; lent to the speculation driver during a request
   HotSet hot[2];                                // core GPU, second GPU
   OffloadExpertRuntime offload;
   GpuAssistConfig assist;
   PhaseExpertCache phase_cache;                 // more hot experts in the VRAM that op-offloaded prefill leaves to decode
+  bool phase_unavailable = false;               // the extension could not be filled; try again after the next long prompt
+  PhaseExpertSwap swap;                         // replaces extension experts by the ones decode routes to
   bool balanced_assist = false;                 // split cold experts by per-expert cost instead of by slot count
   OpProfile profile;
   int capacity = 0;
@@ -118,7 +155,10 @@ struct ModelState {
   size_t host_reserved = 0;
   ~ModelState() {
     if (cuda) ggml_backend_synchronize(cuda);
+    draft.reset();  // may use the trunk's output head
     for (auto &h : hot) h.release();
+    for (auto &r : after) r.release();
+    live.release();
     zeromoe::live::release(state_buffer);
     zeromoe::live::release(weights_buffer);
     if (state_buffer) ggml_backend_buffer_free(state_buffer);
@@ -132,7 +172,7 @@ struct ModelState {
 struct NemoGraph : GraphCore {
   int active_kv = 0;
   ggml_tensor *kv_rows = nullptr;     // I64 [S]: cache row of each token
-  ggml_tensor *out_ids = nullptr;     // I32 [1]: the row whose logits are computed
+  ggml_tensor *out_ids = nullptr;     // I32: the rows whose logits are computed
   ggml_tensor *prediction = nullptr;  // argmax of the logits, decode only
   zeromoe::ggmlcopy::ExpertCopy expert_copy;  // selective host->GPU copies for op-offloaded prefill
   bool op_offload = false;
@@ -150,11 +190,17 @@ struct NemoGraph : GraphCore {
 };
 
 std::unique_ptr<ModelState> model;
-std::unique_ptr<NemoGraph> decode, prefill;
+std::unique_ptr<NemoGraph> decode, window, prefill;  // one token, 2-4 tokens, prompt batches
+constexpr size_t kWindowGraphBytes = 320ull << 20;   // workspace and lane buffers of the window graph
+constexpr size_t kShortPromptBytes = 256ull << 20;   // workspace (0.13 GiB at 250 tokens) and scratch of a prompt without op offload; 192 MiB failed
 
 void report_finding(const std::string &f) {
   zeromoe::graphsettings::report_preflight("nemochonk", Family::NemoChonk, f);
 }
+
+// Up to four tokens run as one decode step (CPU lane, GPU assist, phase cache): the pass that verifies speculative drafts.
+bool decode_step(int tokens) { return tokens <= 4; }
+std::unique_ptr<NemoGraph> &graph_for(int tokens) { return tokens == 1 ? decode : decode_step(tokens) ? window : prefill; }
 
 bool is_expert(const std::string &name) { return name.find("_exps.") != std::string::npos; }
 
@@ -227,23 +273,21 @@ void create_hot_set(StreamingEngine &engine, ModelState &m, HotSet &set, ggml_ba
   if (!set.buffer) throw std::runtime_error("hot expert allocation failed on GPU " + std::to_string(device));
   ggml_backend_buffer_set_usage(set.buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
   auto *live = zeromoe::live::channel();
+  DirectWeightLoader loader(engine.model_file.shard_paths);
   for (int l = 0; l < c.n_layers; ++l) {
     auto &hot = set.layers[size_t(l)];
     for (const auto &[tensor, stem] : {std::pair{hot.up, "ffn_up_exps.weight"}, {hot.down, "ffn_down_exps.weight"}}) {
       if (!tensor) continue;
       const auto &meta = expert_meta(engine, l, stem);
-      for (size_t i = 0; i < hot.experts.size(); ++i) {
-        const auto *data = engine.model_file.mmap_bytes(meta, meta.offset + size_t(hot.experts[i]) * tensor->nb[2],
-                                                        tensor->nb[2]);
-        if (!data) throw std::runtime_error(std::string("unmapped expert plane: ") + tensor->name);
-        ggml_backend_tensor_set(tensor, data, i * tensor->nb[2], tensor->nb[2]);
-      }
+      for (size_t i = 0; i < hot.experts.size(); ++i)
+        loader.add(tensor, i * tensor->nb[2], meta.shard_idx, meta.offset + size_t(hot.experts[i]) * tensor->nb[2], tensor->nb[2]);
     }
     if (live)
       for (int e : hot.experts)
         live->graph_slot(device, l, e, e, zeromoe::live::SlotState::Ready, zeromoe::live::kPinned);
     set.experts += hot.experts.size();
   }
+  loader.run();
   set.bytes = used;
 }
 
@@ -260,6 +304,7 @@ void create_offload(StreamingEngine &engine, ModelState &m) {
   prof.pinned_fraction = double(tun.offload_pinned_pct.value) / 100.0;
   prof.byte_capacity = true;
   prof.async_loads = true;
+  prof.direct_seed = true;
   prof.seed_unranked = true;
   const int assist_slots = int(tun.gpu_assist_slots.value);
   if (assist_slots > 0 || tun.offload_pin.value) {  // page-locked slots: GPU assist and op-offloaded prefill copies
@@ -311,6 +356,30 @@ void create_offload(StreamingEngine &engine, ModelState &m) {
   }
 }
 
+// The MTP draft layer and the state copies that let a verified window keep only its accepted tokens.
+void create_draft(StreamingEngine &engine, ModelState &m, int device) {
+  int devices = 0;
+  cudaGetDeviceCount(&devices);
+  nemochonk_mtp::Options options;
+  // By default on the second GPU, whose VRAM is worth less: it only holds the experts that rank below the core GPU's.
+  options.device = engine.mtp_draft_device >= 0 ? engine.mtp_draft_device : devices > 1 ? (device == 0 ? 1 : 0) : device;
+  options.capacity = m.capacity;
+  options.cpu_experts = settings().tun.mtp_cpu_experts.value != 0;
+  options.cpu_threads = engine.omp_max_threads;
+  if (options.device == device) options.trunk_head = m.weights.at("output.weight");
+  std::string error;
+  m.draft = nemochonk_mtp::create(engine, options, error);
+  if (!m.draft) throw std::runtime_error(error);
+  constexpr int kMaxDraft = 3;  // decode_step() runs at most four tokens
+  const int drafts = std::clamp(engine.mtp_draft_tokens, 1, kMaxDraft);
+  if (drafts != engine.mtp_draft_tokens) LOG_WARN("%s spec_draft_n_max=%d: using %d\n", kTag, engine.mtp_draft_tokens, drafts);
+  m.after.resize(size_t(drafts));
+  for (auto &r : m.after) {
+    if (!r.create(m.cuda, m.spec)) throw std::runtime_error("GPU allocation of the draft verification state failed");
+    zeromoe::live::claim(r.buffer, device, zeromoe::live::Region::Draft, r.bytes());
+  }
+}
+
 void create_model(StreamingEngine &engine) {
   const auto &c = engine.model_file.architecture_config;
   auto state = std::make_unique<ModelState>();
@@ -341,29 +410,29 @@ void create_model(StreamingEngine &engine) {
   m.weights_buffer = ggml_backend_alloc_ctx_tensors(m.ctx, m.cuda);
   if (!m.weights_buffer) throw std::runtime_error("GPU weight allocation failed");
   ggml_backend_buffer_set_usage(m.weights_buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+  DirectWeightLoader loader(engine.model_file.shard_paths);
   for (const auto &[name, t] : m.weights) {
     const auto &meta = engine.model_file.tensors.at(name);
-    const auto *data = engine.model_file.mmap_bytes(meta, meta.offset, ggml_nbytes(t));
-    if (!data) throw std::runtime_error("unmapped graph weight: " + name);
-    ggml_backend_tensor_set(t, data, 0, ggml_nbytes(t));
+    loader.add(t, 0, meta.shard_idx, meta.offset, ggml_nbytes(t));
   }
+  loader.run();
   std::vector<ggml_tensor *> none(size_t(c.n_layers), nullptr);
-  m.k = m.v = m.index_k = m.conv = m.delta = none;
+  m.k = m.v = m.index_k = none;
   for (int l = 0; l < c.n_layers; ++l) {
-    if (s.recurrent[size_t(l)]) {
-      m.conv[l] = ggml_new_tensor_2d(m.state_ctx, GGML_TYPE_F32, s.conv - 1, s.conv_channels());
-      m.delta[l] = ggml_new_tensor_3d(m.state_ctx, GGML_TYPE_F32, s.state, s.state, s.groups);
-    } else {
+    if (!s.recurrent[size_t(l)]) {
       m.k[l] = ggml_new_tensor_2d(m.state_ctx, GGML_TYPE_F16, c.head_dim, m.capacity);
       m.v[l] = ggml_new_tensor_2d(m.state_ctx, GGML_TYPE_F16, c.head_dim, m.capacity);
       m.index_k[l] = ggml_new_tensor_2d(m.state_ctx, GGML_TYPE_F16, s.indexer_dim, m.capacity);
     }
   }
   m.state_buffer = ggml_backend_alloc_ctx_tensors(m.state_ctx, m.cuda);
-  if (!m.state_buffer) throw std::runtime_error("GPU KV/recurrent state allocation failed");
+  if (!m.state_buffer || !m.live.create(m.cuda, s)) throw std::runtime_error("GPU KV/recurrent state allocation failed");
   ggml_backend_buffer_clear(m.state_buffer, 0);
   zeromoe::live::claim(m.weights_buffer, device, zeromoe::live::Region::Dense, ggml_backend_buffer_get_size(m.weights_buffer));
   zeromoe::live::claim(m.state_buffer, device, zeromoe::live::Region::Context, ggml_backend_buffer_get_size(m.state_buffer));
+  zeromoe::live::claim(m.live.buffer, device, zeromoe::live::Region::Context, m.live.bytes());
+  // Before the hot sets: they take the VRAM that is left on each GPU.
+  if (engine.mtp_enabled) create_draft(engine, m, device);
 
   const auto &tun = settings().tun;
   const auto ranked = zeromoe::offload::rank_hottest_first(tun.offload_usage_file.value, c.first_dense,
@@ -401,7 +470,7 @@ void create_model(StreamingEngine &engine) {
   LOG_INFO("%s loaded %zu dense weights (%.2f GiB) on GPU %d; KV capacity=%d, KV+state %.2f GiB; hot experts: GPU %d "
            "%zu (%.2f GiB), GPU %d %zu (%.2f GiB)\n", kTag, m.weights.size(),
            ggml_backend_buffer_get_size(m.weights_buffer) / kGiB, device, m.capacity,
-           ggml_backend_buffer_get_size(m.state_buffer) / kGiB, device, m.hot[0].experts, m.hot[0].bytes / kGiB,
+           (ggml_backend_buffer_get_size(m.state_buffer) + m.live.bytes()) / kGiB, device, m.hot[0].experts, m.hot[0].bytes / kGiB,
            m.hot[1].device, m.hot[1].experts, m.hot[1].bytes / kGiB);
   create_offload(engine, m);
   GraphRouteSurvey::get().configure(settings().diag.usage_record_file.value, c.n_layers, c.first_dense, c.n_experts);
@@ -411,7 +480,8 @@ void create_model(StreamingEngine &engine) {
 // A small constant graph input resident on the GPU (route maps / masks).
 ggml_tensor *device_const(NemoGraph &g, ggml_type type, int64_t n_experts, const void *data, size_t bytes,
                           const std::string &name) {
-  ggml_tensor *t = ggml_new_tensor_3d(g.ctx, type, 1, n_experts, g.S);
+  // a decode step shares one table between its tokens (the lane and the phase cache edit it); a prompt batch has one per token
+  ggml_tensor *t = ggml_new_tensor_3d(g.ctx, type, 1, n_experts, g.decode_mode ? 1 : g.S);
   if (!t || ggml_nbytes(t) != bytes) throw std::runtime_error("route map tensor shape mismatch");
   ggml_backend_buffer_t b = ggml_backend_alloc_buffer(g.cuda, bytes);
   if (!b) throw std::runtime_error("route map buffer allocation failed");
@@ -555,12 +625,18 @@ struct Builder {
                                    ggml_mul_mat(ctx, weight(p + "attn_k.weight"), x), 0);
     qkv = ggml_concat(ctx, qkv, ggml_mul_mat(ctx, weight(p + "attn_v.weight"), x), 0);
     qkv = ggml_reshape_3d(ctx, qkv, channels, S, 1);
-    ggml_tensor *history = ggml_reshape_3d(ctx, model->conv[l], s.conv - 1, channels, 1);
+    const bool keep_states = decode_step(int(S)) && S > 1 && model->after.size() >= size_t(S - 1);
+    ggml_tensor *history = ggml_reshape_3d(ctx, model->live.conv[l], s.conv - 1, channels, 1);
     ggml_tensor *conv = ggml_concat(ctx, history, ggml_transpose(ctx, qkv), 0);
-    ggml_tensor *last = ggml_view_3d(ctx, conv, s.conv - 1, channels, 1, conv->nb[1], conv->nb[2],
-                                     ggml_row_size(conv->type, S));
-    expand(ggml_cpy(ctx, last, ggml_view_2d(ctx, model->conv[l], (s.conv - 1) * channels, 1,
-                                            ggml_nbytes(model->conv[l]), 0)));
+    const auto save_conv = [&](int64_t tokens, ggml_tensor *to) {  // the convolution inputs that follow `tokens` tokens
+      ggml_tensor *tail = ggml_view_3d(ctx, conv, s.conv - 1, channels, 1, conv->nb[1], conv->nb[2],
+                                       ggml_row_size(conv->type, tokens));
+      expand(ggml_cpy(ctx, tail, ggml_view_2d(ctx, to, (s.conv - 1) * channels, 1, ggml_nbytes(to), 0)));
+      return tail;
+    };
+    ggml_tensor *last = save_conv(S, model->live.conv[l]);
+    if (keep_states)
+      for (int64_t t = 1; t < S; ++t) save_conv(t, model->after[size_t(t - 1)].conv[l]);
     tap(l, "conv_state", last);
     ggml_tensor *mixed = ggml_silu(ctx, ggml_ssm_conv(ctx, conv, weight(p + "ssm_conv1d.weight")));
     auto part = [&](int64_t offset, int64_t width, int64_t steps) {
@@ -579,18 +655,28 @@ struct Builder {
     q = ggml_pad_ext(ctx, q, 0, 0, 0, 0, r - 1, 0, 0, 0);
     decay = ggml_pad(ctx, ggml_reshape_3d(ctx, decay, h, 1, S), 0, r - 1, 0, 0);
     value = ggml_pad(ctx, value, d - v, 0, 0, 0);  // the kernel expects a square state
-    ggml_tensor *result = ggml_gated_delta_net_ext(
-        ctx, ggml_reshape_4d(ctx, q, d, h, S * r, 1), ggml_reshape_4d(ctx, k, d, h, S * r, 1),
-        ggml_reshape_4d(ctx, value, d, h, S * r, 1), ggml_reshape_4d(ctx, decay, 1, h, S * r, 1),
-        ggml_reshape_4d(ctx, beta, 1, h, S * r, 1), ggml_reshape_4d(ctx, model->delta[l], d, d, h, 1), nullptr, nullptr,
-        nullptr, nullptr, false);
-    const size_t row = ggml_row_size(result->type, d);
-    ggml_tensor *out = ggml_view_4d(ctx, result, d, h, S * r, 1, row, row * h, row * h * S * r, 0);
-    ggml_tensor *next = ggml_view_4d(ctx, result, d, d, h, 1, row, row * d, row * d * h, row * h * S * r);
-    expand(ggml_cpy(ctx, next, ggml_view_2d(ctx, model->delta[l], d * d * h, 1, ggml_nbytes(model->delta[l]), 0)));
+    // One pass over all tokens, or one per token when the state after each token is kept.
+    const int64_t per_pass = keep_states ? 1 : S, steps = per_pass * r;
+    ggml_tensor *out = nullptr, *next = ggml_reshape_4d(ctx, model->live.delta[l], d, d, h, 1);
+    for (int64_t t = 0; t < S; t += per_pass) {
+      const auto pass = [&](ggml_tensor *x, int64_t width) {
+        x = ggml_reshape_4d(ctx, x, width, h, S * r, 1);
+        return per_pass == S ? x : ggml_view_4d(ctx, x, width, h, steps, 1, x->nb[1], x->nb[2], x->nb[3], t * r * x->nb[2]);
+      };
+      ggml_tensor *result = ggml_gated_delta_net_ext(ctx, pass(q, d), pass(k, d), pass(value, d), pass(decay, 1), pass(beta, 1),
+                                                     next, nullptr, nullptr, nullptr, nullptr, false);
+      const size_t row = ggml_row_size(result->type, d);
+      next = ggml_view_4d(ctx, result, d, d, h, 1, row, row * d, row * d * h, row * h * steps);
+      ggml_tensor *to = t + per_pass == S ? model->live.delta[l] : model->after[size_t(t)].delta[l];
+      ggml_tensor *stored = ggml_cpy(ctx, next, ggml_view_2d(ctx, to, d * d * h, 1, ggml_nbytes(to), 0));
+      expand(stored);
+      // CUDA fuses this copy into the kernel, which then leaves the state part of `result` unwritten: go on from the copy.
+      if (t + per_pass < S) next = ggml_reshape_4d(ctx, stored, d, d, h, 1);
+      ggml_tensor *part_out = ggml_view_3d(ctx, result, v, h, per_pass, row, r * row * h, (r - 1) * row * h);
+      part_out = ggml_cont_2d(ctx, part_out, v * h, per_pass);
+      out = out ? ggml_concat(ctx, out, part_out, 1) : part_out;
+    }
     tap(l, "delta_state", next);
-    out = ggml_view_3d(ctx, out, v, h, S, out->nb[1], r * out->nb[2], (r - 1) * out->nb[2]);
-    out = ggml_cont_2d(ctx, out, v * h, S);
     out = ggml_mul(ctx, out, ggml_silu(ctx, ggml_mul_mat(ctx, weight(p + "attn_gate.weight"), x)));
     out = ggml_rms_norm(ctx, ggml_reshape_3d(ctx, out, v, h, S), c.eps);
     out = ggml_mul(ctx, ggml_reshape_2d(ctx, out, v * h, S), weight(p + "ssm_norm.weight"));
@@ -602,7 +688,7 @@ struct Builder {
     using zeromoe::quant::takes_mmq;
     const bool mmq = takes_mmq(uint32_t(b.weights.up->type)) && takes_mmq(uint32_t(b.weights.down->type));
     const auto map = moe_partial::ExpertBranchMap::build(
-        index, S, S == 1, owned,
+        index, g.decode_mode ? 1 : int(S), S == 1, owned,
         S > 1 && mmq ? moe_partial::SentinelPolicy::AutoBatched : moe_partial::SentinelPolicy::Auto);
     const std::string name = std::string("nemochonk_") + tag + "_" + std::to_string(l);
     b.route_map = device_const(g, GGML_TYPE_I32, c.n_experts, map.route_ids().data(),
@@ -660,7 +746,7 @@ struct Builder {
       if (!plan.cold.weights.valid()) throw std::runtime_error("cannot map DDR experts of layer " + std::to_string(l));
       branch(plan.cold, l, "cold", identity, cold);
     }
-    const bool one = S == 1;
+    const bool one = decode_step(int(S));
     plan.spec = moe_block_spec(c);
     plan.spec.d_model = s.latent;
     plan.placement = classify_expert_placement(plan.hot.present, plan.cold.present, ExpertPlacementClass::StorageBacked,
@@ -672,7 +758,7 @@ struct Builder {
     MoEBlockGraph &bg = plan.graph;
     bg.engine = g.engine; bg.ctx = ctx; bg.graph = g.graph; bg.sched = g.sched; bg.cuda = g.cuda; bg.cpu = g.cpu;
     bg.phase_cache = &model->phase_cache;
-    bg.device = g.device; bg.decode = one; bg.n_tokens = int(S); bg.name_prefix = "nemochonk";
+    bg.device = g.device; bg.decode = one; bg.n_tokens = int(S); bg.lane_multi_token = one && S > 1; bg.name_prefix = "nemochonk";
     bg.pin_prefill_branch_sums = true;
     MoEBlockLayer &bl = plan.layer;
     bl.layer = l; bl.input = latent; bl.route_ids = ids; bl.route_weights = weights;
@@ -683,7 +769,20 @@ struct Builder {
     };
     hooks.adopt_lane = [&](std::unique_ptr<EarlyReadyLane> lane) {
       lane->balanced_assist = model->balanced_assist;
-      return model->offload.adopt_lane(l, plan.cold.weights, std::move(lane), model->assist, true, g.early_ready);
+      lane->assist_window_ok = S > 1 && layer_experts_take_mmq(*g.engine, l);
+      GpuAssistConfig assist = model->assist;
+      if (g.engine->mtp_enabled && assist.slots > 0) {
+        // Several tokens have several times the cold experts. The one-token and the window graph share the staging ring.
+        assist.ring_slots = std::max(assist.slots, int(settings().tun.window_assist_slots.value));
+        if (assist.slots2 > 0) assist.ring_slots2 = std::max(assist.slots2, int(settings().tun.window_assist2_slots.value));
+        if (S > 1) {
+          assist.slots = assist.ring_slots;
+          assist.slots2 = assist.ring_slots2;
+        }
+      }
+      EarlyReadyLane *adopted = model->offload.adopt_lane(l, plan.cold.weights, std::move(lane), assist, true, g.early_ready);
+      if (adopted) model->swap.bind(model->phase_cache, *adopted, l);
+      return adopted;
     };
     // The shared expert does not depend on the routed result: run it while the CPU lane computes.
     hooks.before_marker = [&](EarlyReadyLane &) { expand(shared); };
@@ -756,7 +855,7 @@ std::unique_ptr<NemoGraph> create_graph(StreamingEngine &engine, int tokens, int
   g->n_layers = c.n_layers;
   g->cuda = model->cuda;
   g->kv_capacity = model->capacity;
-  g->decode_mode = tokens == 1;
+  g->decode_mode = decode_step(tokens);
   g->active_kv = active_kv;
   g->cpu = ggml_backend_cpu_init();
   if (!g->cpu || !MemoryGuard::try_reserve_host_bytes(kGraphContextBytes))
@@ -782,8 +881,10 @@ std::unique_ptr<NemoGraph> create_graph(StreamingEngine &engine, int tokens, int
   g->input = input(GGML_TYPE_F32, {c.hidden, tokens}, "nemochonk_input");
   g->kv_rows = input(GGML_TYPE_I64, {tokens}, "nemochonk_kv_rows");
   g->attn_mask = input(GGML_TYPE_F16, {active_kv, tokens, 1, 1}, "nemochonk_mask");
-  g->out_ids = input(GGML_TYPE_I32, {1}, "nemochonk_out_ids");
-  static_cast<int32_t *>(g->out_ids->data)[0] = tokens - 1;
+  // logits: of every token in a decode step (draft verification), of the last one in a prompt batch
+  const int rows = decode_step(tokens) ? tokens : 1;
+  g->out_ids = input(GGML_TYPE_I32, {rows}, "nemochonk_out_ids");
+  for (int i = 0; i < rows; ++i) static_cast<int32_t *>(g->out_ids->data)[i] = tokens - rows + i;
   model->phase_cache.bind(*g);
   Builder(*g, c).build();
   if (!ggml_backend_sched_alloc_graph(g->sched, g->graph)) throw std::runtime_error("graph scheduler allocation failed");
@@ -812,6 +913,9 @@ void set_inputs(NemoGraph &g, int position) {
   }
 }
 
+PhaseExpertSwap::Lanes no_lanes;
+const PhaseExpertSwap::Lanes &lanes_of(const std::unique_ptr<NemoGraph> &g) { return g ? g->early_ready : no_lanes; }
+
 // Periodic decode timing: lane work, waits and store loads per token.
 void log_lane_stats(const NemoGraph &g) {
   static int steps = 0;
@@ -830,6 +934,14 @@ void log_lane_stats(const NemoGraph &g) {
            "| store misses=%llu loads=%llu cold_routes=%llu\n", steps, (unsigned long long)calls, (unsigned long long)split,
            wait / 1000.0, compute / 1000.0, stall / 1000.0, (unsigned long long)ct.misses.load(),
            (unsigned long long)ct.loads.load(), (unsigned long long)ct.cold_routes.load());
+  if (model->swap.active()) {
+    const auto &st = model->swap.stats();
+    uint64_t routed = 0, cold = 0;
+    for (const auto &entry : g.early_ready) { routed += entry.second->routed_rows; cold += entry.second->cold_rows; }
+    LOG_INFO("[NEMOCHONK-SWAP] %.1f%% of routed experts outside VRAM since graph build | total swaps=%llu; uses of extension experts: "
+             "%llu, %.1f%% swapped in\n", routed ? 100.0 * double(cold) / double(routed) : 0.0, (unsigned long long)st.swaps,
+             (unsigned long long)st.uses, st.uses ? 100.0 * double(st.uses_swapped) / double(st.uses) : 0.0);
+  }
 }
 
 bool fail(StreamingEngine &engine, const std::exception &e) {
@@ -899,25 +1011,36 @@ bool nemochonk_graph_prepare(StreamingEngine &engine, int tokens, int position) 
       nemochonk_graph_shutdown();
       create_model(engine);
     }
-    auto &graph = tokens == 1 ? decode : prefill;
+    auto &graph = graph_for(tokens);
     const int active_kv = nemochonk_active_kv(int64_t(position) + tokens, model->capacity);
+    if (!decode_step(tokens)) window.reset();  // next to both step graphs there is no VRAM left for a prompt batch
     if (const auto phase = phase_cache_options(); phase.bytes) {
       auto &m = *model;
-      if (wants_op_offload(tokens) && m.phase_cache.active()) {
+      if (wants_op_offload(tokens)) m.phase_unavailable = false;
+      // A short prompt runs next to the cache if its graph still fits; otherwise, like a long one, it takes the cache's VRAM.
+      const bool no_room = !decode_step(tokens) && !prefill && free_vram(engine.gpu->get_core_device()) < kShortPromptBytes;
+      if (m.phase_cache.active() && (wants_op_offload(tokens) || no_room)) {
+        prefill.reset();  // a short prompt's graph, built while the cache was active, holds it too
         decode.reset();
+        window.reset();
         if (!m.phase_cache.release()) throw std::runtime_error("phase cache release failed");
-      } else if (tokens == 1 && !m.phase_cache.active()) {
+      } else if (decode_step(tokens) && !m.phase_cache.active() && !m.phase_unavailable) {
         prefill.reset();  // return its workspace before the cache takes the free VRAM
         decode.reset();
-        m.phase_cache.prepare_decode(engine, m.offload.store(), m.cuda, engine.gpu->get_core_device(), phase.bytes,
-                                     phase.reserve_bytes, settings().tun.offload_usage_file.value,
-                                     [&](int l, int e) { return !m.spec.moe(l) || m.hot[0].has(l, e) || m.hot[1].has(l, e); });
+        window.reset();
+        // The configured reserve covers plain decoding; speculative decoding (which owns m.draft while it runs) adds the window graph.
+        const size_t reserve = phase.reserve_bytes + (m.after.empty() ? 0 : kWindowGraphBytes);
+        m.phase_unavailable = !m.phase_cache.prepare_decode(
+            engine, m.offload.store(), m.cuda, engine.gpu->get_core_device(), phase.bytes, reserve,
+            settings().tun.offload_usage_file.value, [&](int l, int e) { return !m.spec.moe(l) || m.hot[0].has(l, e) || m.hot[1].has(l, e); });
+        if (engine.qwen4exp_expert_promotion >= 2 && m.assist.slots > 0)
+          m.swap.attach(m.phase_cache, engine.model_file.architecture_config.n_layers);
       }
     }
     if (!graph || graph->S != tokens || graph->active_kv != active_kv ||
         graph->placement_generation != model->phase_cache.generation()) {
       graph.reset();
-      if (tokens == 1) prefill.reset();  // its workspace is GiBs of VRAM and decode does not use it
+      if (decode_step(tokens)) prefill.reset();  // its workspace is GiBs of VRAM and decode does not use it
       graph = create_graph(engine, tokens, active_kv);
     }
     return true;
@@ -930,15 +1053,21 @@ bool nemochonk_graph_prepare(StreamingEngine &engine, int tokens, int position) 
 #endif
 }
 
-bool nemochonk_graph_run(StreamingEngine &engine, float *hidden, int tokens, int position, float *logits, int vocab) {
 #if defined(ZEROMOE_USE_GGML_CUDA)
+namespace {
+// `logits` receives the last `logit_rows` rows.
+bool run_graph(StreamingEngine &engine, float *hidden, int tokens, int position, float *logits, int vocab, int logit_rows) {
   if (!hidden || !nemochonk_graph_prepare(engine, tokens, position)) return false;
   try {
     // The recurrent state only moves forward: a request continues the last position or starts over.
-    if (position == 0) ggml_backend_buffer_clear(model->state_buffer, 0);
-    else if (position != model->last_position + 1) throw std::runtime_error("non-contiguous graph state position");
+    if (position == 0) {
+      ggml_backend_buffer_clear(model->state_buffer, 0);
+      ggml_backend_buffer_clear(model->live.buffer, 0);
+    } else if (position != model->last_position + 1) {
+      throw std::runtime_error("non-contiguous graph state position");
+    }
     model->last_position = -2;  // an aborted run leaves partial state; only a restart may follow it
-    auto &g = *(tokens == 1 ? decode : prefill);
+    auto &g = *graph_for(tokens);
     set_inputs(g, position);
     const size_t row = size_t(g.D) * sizeof(float);
     std::memcpy(g.input->data, hidden, row * tokens);
@@ -953,7 +1082,7 @@ bool nemochonk_graph_run(StreamingEngine &engine, float *hidden, int tokens, int
     ggml_backend_sched_synchronize(g.sched);
     if (tokens == 1) model->profile.end(g.sched, "[NEMOCHONK-OP-PROFILE]");
     if (status != GGML_STATUS_SUCCESS) throw std::runtime_error("graph execution failed");
-    if (tokens > 1) {
+    if (!decode_step(tokens)) {
       const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
       const auto &ct = model->offload.store().counters();
       LOG_INFO("[NEMOCHONK-PREFILL] pos=%d S=%d %.1f ms (%.1f tok/s) | store misses=%llu transient_loads=%llu | expert "
@@ -961,7 +1090,12 @@ bool nemochonk_graph_run(StreamingEngine &engine, float *hidden, int tokens, int
                (unsigned long long)ct.transient_loads.load(), (unsigned long long)g.expert_copy.plane_copies,
                double(g.expert_copy.bytes) / kGiB);
     } else {
+      if (tokens > 1)
+        LOG_INFO("[NEMOCHONK-WINDOW-TIME] pos=%d tokens=%d total=%.3f ms\n", position, tokens,
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
       log_lane_stats(g);
+      if (!model->swap.after_step(model->phase_cache, g.early_ready, {&lanes_of(decode), &lanes_of(window)}))
+        throw std::runtime_error("expert swap failed");
     }
     if (!g.boundary_taps.empty()) {
       const std::string dir = std::string(std::getenv("ZEROMOE_FULL_GRAPH_PROBE_DIR")) + "/pos-" + std::to_string(position);
@@ -973,16 +1107,51 @@ bool nemochonk_graph_run(StreamingEngine &engine, float *hidden, int tokens, int
     } else if (logits) {
       if (vocab != engine.model_file.architecture_config.vocab)
         throw std::runtime_error("logit buffer has wrong vocabulary size");
-      ggml_backend_tensor_get(g.logits, logits, 0, size_t(vocab) * sizeof(float));
+      const size_t bytes = size_t(vocab) * sizeof(float);
+      ggml_backend_tensor_get(g.logits, logits, bytes * size_t(g.logits->ne[1] - logit_rows), bytes * logit_rows);
       engine.qwen4exp_full_graph_logits_ready = true;
     }
-    ggml_backend_tensor_get(g.output, reinterpret_cast<char *>(hidden) + row * (tokens - 1), row * (tokens - 1), row);
+    const int first = engine.mtp_enabled ? 0 : tokens - 1;  // the draft layer reads the hidden state of every position
+    ggml_backend_tensor_get(g.output, reinterpret_cast<char *>(hidden) + row * first, row * first, row * (tokens - first));
     model->last_position = position + tokens - 1;
     engine.full_graph_output_ready = true;
     return true;
   } catch (const std::exception &e) {
     return fail(engine, e);
   }
+}
+} // namespace
+
+int nemochonk_window_tokens() { return model ? int(model->after.size()) + 1 : 0; }
+
+bool nemochonk_window_run(StreamingEngine &engine, float *hidden, int position, float *logits) {
+  const int tokens = nemochonk_window_tokens();
+  return tokens > 1 && run_graph(engine, hidden, tokens, position, logits, engine.model_file.architecture_config.vocab, tokens);
+}
+
+bool nemochonk_window_commit(int position, int keep) {
+  const int tokens = nemochonk_window_tokens();
+  if (keep < 1 || keep > tokens || model->last_position != position + tokens - 1) return false;
+  if (keep == tokens) return true;
+  // KV rows are written by position and hidden by the mask, so only the recurrent state goes back.
+  auto &m = *model;
+  const auto &from = m.after[size_t(keep - 1)];
+  if (cudaMemcpyAsync(ggml_backend_buffer_get_base(m.live.buffer), ggml_backend_buffer_get_base(from.buffer), m.live.bytes(),
+                      cudaMemcpyDeviceToDevice) != cudaSuccess || cudaStreamSynchronize(nullptr) != cudaSuccess)
+    return false;
+  m.last_position = position + keep - 1;
+  return true;
+}
+
+std::unique_ptr<zeromoe::graph::MtpGraphRuntime> &nemochonk_draft() {
+  static std::unique_ptr<MtpGraphRuntime> none;
+  return model ? model->draft : none;
+}
+#endif
+
+bool nemochonk_graph_run(StreamingEngine &engine, float *hidden, int tokens, int position, float *logits, int vocab) {
+#if defined(ZEROMOE_USE_GGML_CUDA)
+  return run_graph(engine, hidden, tokens, position, logits, vocab, 1);
 #else
   (void)engine; (void)hidden; (void)tokens; (void)position; (void)logits; (void)vocab;
   return false;
@@ -993,6 +1162,7 @@ void nemochonk_graph_shutdown() {
 #if defined(ZEROMOE_USE_GGML_CUDA)
   GraphRouteSurvey::get().flush();
   decode.reset();
+  window.reset();
   prefill.reset();
   GraphRouteSurvey::get().release_sites();
   if (model) model->offload.store().report("shutdown");

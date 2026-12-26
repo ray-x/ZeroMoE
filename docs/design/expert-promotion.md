@@ -8,6 +8,9 @@ design to build: **A** the best design regardless of origin (batched swaps from 
 Strata's `adapt()`) or **B** an extension of ZeroMoE's own tiered cache (reactive, hit-count
 threshold, eviction score).
 
+NemoChonk uses a different mechanism, because on its hosts the copies from RAM cost most of what they gain: it keeps the experts that the GPU assist
+has just computed (`models/graph/phase_expert_swap.hpp`, results in `docs/models/nemochonk-flash.md`).
+
 ## Method
 
 Routing traces from plain S=1 decode of six prompts (code review, palindrome, LeetCode, story, math,

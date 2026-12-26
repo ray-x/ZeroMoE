@@ -185,6 +185,44 @@ inline bool pread_all(int fd, void *dst, size_t len, off_t off) {
   struct iovec v = {dst, len};
   return preadv_all(fd, &v, 1, off);
 }
+// Reads any byte range through an O_DIRECT descriptor: the enclosing 4096-aligned blocks go to a reused bounce buffer, then the
+// range is copied out. Nothing enters the page cache. False (nothing usable in dst) when the file system refuses or the read is short.
+inline bool pread_bounce(int fd_direct, void *dst, size_t len, off_t off) {
+  constexpr size_t kBlock = 4096;
+  struct Buffer { void *data = nullptr; size_t size = 0; };
+  struct Pool {
+    std::mutex mu;
+    std::vector<Buffer> idle;
+    ~Pool() { for (Buffer &b : idle) std::free(b.data); }
+  };
+  static Pool pool;
+  if (fd_direct < 0) return false;
+  const size_t head = static_cast<size_t>(off) % kBlock;
+  const size_t want = head + len, span = (want + kBlock - 1) / kBlock * kBlock;
+  Buffer b;
+  {
+    std::lock_guard<std::mutex> lock(pool.mu);
+    if (!pool.idle.empty()) { b = pool.idle.back(); pool.idle.pop_back(); }
+  }
+  if (b.size < span) {
+    std::free(b.data);
+    b = {};
+    if (::posix_memalign(&b.data, kBlock, span)) return false;
+    b.size = span;
+  }
+  size_t got = 0;
+  while (got < want) {
+    const ssize_t r = ::pread(fd_direct, static_cast<char *>(b.data) + got, span - got, off - static_cast<off_t>(head) + static_cast<off_t>(got));
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) break;
+    got += static_cast<size_t>(r);
+    if (got % kBlock) break;  // end of the file
+  }
+  if (got >= want) std::memcpy(dst, static_cast<const char *>(b.data) + head, len);
+  std::lock_guard<std::mutex> lock(pool.mu);
+  pool.idle.push_back(b);
+  return got >= want;
+}
 inline uint64_t key(int layer, int expert) { return (static_cast<uint64_t>(static_cast<uint32_t>(layer)) << 32) | static_cast<uint32_t>(expert); }
 } // namespace detail
 
@@ -424,6 +462,9 @@ public:
   // buffered path for ~1/6 of the CPU, which matters because the CPU expert matmuls run at the same time.
   bool use_direct = false; // opt-in via ZEROMOE_GLM5NEXT_MODEL_DIRECT=1: no decode gain measured
   std::atomic<uint64_t> direct_planes{0}, buffered_planes{0};
+  // Set while the DDR pool is filled at startup: planes at any offset bypass the page cache (pread_bounce), so the load neither
+  // fills RAM with file pages next to the growing pool nor waits for the kernel to reclaim them.
+  std::atomic<bool> bypass_page_cache{false};
   ModelReader(const ModelReader &) = delete;
   ModelReader &operator=(const ModelReader &) = delete;
 
@@ -545,6 +586,10 @@ private:
   bool read_plane(int fd, int fd_dir, void *dst, size_t len, off_t off) {
     if (use_direct && fd_dir >= 0 && len % 4096 == 0 && static_cast<uint64_t>(off) % 4096 == 0 && reinterpret_cast<uintptr_t>(dst) % 4096 == 0 &&
         detail::pread_all(fd_dir, dst, len, off)) {
+      direct_planes.fetch_add(1, std::memory_order_relaxed);
+      return true;
+    }
+    if (bypass_page_cache.load(std::memory_order_relaxed) && detail::pread_bounce(fd_dir, dst, len, off)) {
       direct_planes.fetch_add(1, std::memory_order_relaxed);
       return true;
     }
