@@ -176,6 +176,7 @@ struct SpecConfig {
   // to draft at all. While it skips drafting the draft is paused; it resumes on the last `resume_window` positions
   // (SpecDraft::skip_to) or, without skip_to, catches up every paused position. Null: always draft max_draft.
   zeromoe::spec::WindowPolicy *policy = nullptr;
+  bool policy_extends = false;  // ask the policy after every draft whether another one pays (WindowPolicy::extend)
   int resume_window = 16;
   bool batch_prompt = false;  // the draft reads the prompt SpecDraft::max_rows() tokens at a time
 };
@@ -626,6 +627,10 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
         if (!greedy_mode && size_t(cur_tok) < q[0].size()) draft_conf *= q[0][size_t(cur_tok)];
         if (policy) conf.push_back(prefetched_conf);
         continue;
+      }
+      if (cfg.policy_extends && policy && j > 1 && !policy->extend(conf)) {
+        k = j - 1;
+        break;
       }
       if (!draft_step(cur_tok, pos + j - 1, cur_h, scratch_h, scratch_l)) return false;
       const auto t_ctx = std::chrono::steady_clock::now();

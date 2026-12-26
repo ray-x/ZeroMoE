@@ -39,6 +39,10 @@ class WindowPolicy {
     // Cheap switching: one slow round says nothing about the draft (the first one after a prompt often is), and a probe
     // whose drafts were all right resumes drafting if it paid off, whatever the confidence predicted. Measured with the MLX backend only.
     bool patient = false;
+    // One slow round (a graph build, the first round after a long prompt) raises the learned cost of its size by a few percent
+    // only, and a size that has not run for a while is tried again on a confident draft. Without this one outlier can price
+    // the drafted windows out, and rounds that never verify never correct the estimate.
+    bool robust_costs = false;
     double gain_keep = 0.7;      // weight of the past in the running gain that decides whether to keep drafting
     int measure_rounds = 1;      // full-width rounds before their cost is believed (2: the first also builds the graph)
   };
@@ -48,7 +52,7 @@ class WindowPolicy {
 
   explicit WindowPolicy(const Options &o)
       : block_(o.block), plain_(o.plain), switch_ms_(o.switch_ms), probe_max_(o.probe_max),
-        patient_(o.patient), measure_rounds_(o.measure_rounds), gain_keep_(o.gain_keep) {
+        patient_(o.patient), robust_costs_(o.robust_costs), measure_rounds_(o.measure_rounds), gain_keep_(o.gain_keep) {
     if (o.sizes.empty()) {
       for (int r : {2, 3, 4, 6})
         if (r < block_) sizes_.push_back(r);
@@ -90,6 +94,23 @@ class WindowPolicy {
     return since_wide_ >= kRecheck ? block_ - 1 : kNarrowRows - 1;
   }
 
+  // Whether to draft another token after those in `conf`: only while the token it can add is worth its own draft and
+  // verify time at the best rate reachable without it.
+  bool extend(const std::vector<float> &conf) const {
+    if (seen_[size_t(block_)] < measure_rounds_ || conf.empty()) return true;
+    const int rows = int(conf.size()) + 1;  // verified without another draft
+    if (rows >= block_) return false;
+    const double step_ms = draft_cost(block_ - 1) / double(block_ - 1);
+    double prefix = 1.0, expected = 1.0, best = plain_ && cost_[1] >= 0 ? 1.0 / cost_[1] : 0.0;
+    for (int k = 1; k < rows; ++k) {
+      prefix *= accept(conf[size_t(k - 1)]);
+      expected += prefix;
+      best = std::max(best, expected / (step_ms * k + cost(k + 1)));
+    }
+    const double extra_ms = step_ms + std::max(0.0, cost(rows + 1) - cost(rows));
+    return prefix * accept(1.0f) > best * extra_ms;
+  }
+
   // Rows for this round given the draft's per-token confidence (conf.size() == the drafted tokens). 1 = a plain step.
   int choose(const std::vector<float> &conf) {
     const int usable = int(conf.size());
@@ -117,11 +138,15 @@ class WindowPolicy {
       }
     }
     if (rows - 1 > usable) rows = 1;  // nothing drafted that fits a verify size
+    if (robust_costs_ && rows == 1 && usable >= sizes_.front() - 1 && conf[0] >= kSureDraft && ++since_verify_ >= kSureRecheck)
+      rows = sizes_.front();  // the costs may be out of date
+    if (rows > 1) since_verify_ = 0;
     // A drafted round that ends up plain still paid for its draft; a drafted window's rate already includes it.
     if (have_plain) last_gain_ = rows == 1 ? cost(1) / (draft_ms + cost(1)) : best / plain;
     // A probe whose prediction says "plain" would verify one row and learn nothing, so the estimate could never
     // recover from being too pessimistic. Verify a few rows so the acceptance statistics move.
-    if (probing_ && rows == 1 && usable >= std::min(kProbeRows, block_) - 1) rows = std::min(kProbeRows, block_);
+    const int probe_rows = robust_costs_ ? std::min({kProbeRows, block_, usable + 1}) : std::min(kProbeRows, block_);
+    if (probing_ && rows == 1 && usable >= probe_rows - 1) rows = probe_rows;
     if (!expensive_switch()) probing_ = false;
     return rows;
   }
@@ -141,7 +166,8 @@ class WindowPolicy {
       // The first round of a size also builds its graph; the second replaces it instead of blending with it.
       double &c = cost_[size_t(rows)];
       const double keep = rows == 1 ? 0.5 : 0.8;
-      c = c < 0 || seen_[size_t(rows)] == 1 ? round_ms : keep * c + (1.0 - keep) * round_ms;
+      const double ms = robust_costs_ && seen_[size_t(rows)] == 2 ? std::min(round_ms, kRobustRise * c) : round_ms;
+      c = c < 0 || seen_[size_t(rows)] == 1 ? round_ms : keep * c + (1.0 - keep) * ms;
       seen_[size_t(rows)] = std::min(seen_[size_t(rows)] + 1, 2);
     }
     const bool warm_up = seen_[size_t(rows)] <= 1;
@@ -236,8 +262,10 @@ class WindowPolicy {
  private:
   static constexpr int kBuckets = 8;
   static constexpr int kProbeEvery = 6;
-  static constexpr int kNarrowRows = 4, kNarrowStreak = 16, kRecheck = 24, kPlainRefresh = 24, kProbeRows = 3;
+  static constexpr int kNarrowRows = 4, kNarrowStreak = 16, kRecheck = 24, kPlainRefresh = 24, kProbeRows = 3, kSureRecheck = 12;
   static constexpr double kSlowRound = 1.25;
+  static constexpr double kRobustRise = 1.1;  // robust_costs: a round enters the cost of its size as at most this much slower
+  static constexpr float kSureDraft = 0.8f;
   static constexpr double kStop = 0.95, kResume = 1.05;  // hysteresis on the drafted-to-plain rate ratio
   // Expensive switching: drafted rounds before the one-off plain measurement, its length, a probe's length, the
   // share of decode time the probes' switches may cost, and the cap on the plain stretch between probes.
@@ -338,6 +366,7 @@ class WindowPolicy {
   double switch_ms_;
   int probe_max_;
   bool patient_;
+  bool robust_costs_;
   int measure_rounds_;
   double gain_keep_;
   std::vector<int> sizes_;
@@ -346,7 +375,7 @@ class WindowPolicy {
   std::array<Bucket, kBuckets> buckets_{};
   double draft_ms_[2] = {-1.0, -1.0};  // measured draft ms: full width, narrow
   bool narrow_ = false;
-  int narrow_streak_ = 0, since_wide_ = 0, since_plain_ = 0;
+  int narrow_streak_ = 0, since_wide_ = 0, since_plain_ = 0, since_verify_ = 0;
   double gain_ = 1.2, last_gain_ = 1.2;
   bool skipping_ = false;
   int since_probe_ = 0, probe_every_ = kProbeEvery;

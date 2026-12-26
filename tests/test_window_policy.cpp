@@ -60,7 +60,53 @@ static int slow_start(double slow, bool patient) {
   }
   return plain;
 }
+// Windows of 2 tokens that pay (83 ms against 52), with slow rounds in the middle: windows run in the 100 rounds after them.
+static int after_outlier(double slow_ms, bool robust) {
+  WindowPolicy::Options o;
+  o.block = 2;
+  o.sizes = {2};
+  o.measure_rounds = 2;
+  o.gain_keep = 0.98;
+  o.patient = o.robust_costs = robust;
+  WindowPolicy p(o);
+  int windows = 0;
+  for (int r = 0; r < 200; ++r) {
+    if (!p.should_draft()) { p.observe(1, 0, 52, 0, false, {}); continue; }
+    std::vector<float> conf{0.95f};
+    const int rows = p.choose(conf);
+    conf.resize(size_t(rows - 1));
+    p.observe(rows, rows > 1 && r % 8 ? 1 : 0, rows == 1 ? 52 : r >= 98 && r < 101 ? slow_ms : 83, 3.6, true, conf);
+    windows += r >= 101 && rows > 1;
+  }
+  return windows;
+}
+// Tokens drafted per round once the costs are known.
+static double drafts_per_round(float confidence, bool right) {
+  WindowPolicy::Options o;
+  o.block = 4;
+  o.sizes = {2, 3, 4};
+  o.measure_rounds = 2;
+  o.patient = o.robust_costs = true;
+  WindowPolicy p(o);
+  const double ms[] = {0, 50, 83, 116, 149};
+  int drafted = 0, rounds = 0;
+  for (int r = 0; r < 200; ++r) {
+    if (!p.should_draft()) { p.observe(1, 0, ms[1], 0, false, {}); continue; }
+    std::vector<float> conf;
+    while (conf.size() < 3 && (conf.empty() || p.extend(conf))) conf.push_back(confidence);
+    if (r >= 20) { drafted += int(conf.size()); ++rounds; }
+    const int rows = p.choose(conf);
+    const double draft_ms = 3.6 * double(conf.size());
+    conf.resize(size_t(rows - 1));
+    p.observe(rows, right ? rows - 1 : 0, ms[rows], draft_ms, true, conf);
+  }
+  return rounds ? double(drafted) / rounds : 0.0;
+}
 int main() {
+  const int stuck = after_outlier(300, false), robust = after_outlier(300, true);
+  const double sure = drafts_per_round(0.99f, true), unsure = drafts_per_round(0.3f, false);
+  std::printf("windows after slow rounds: %d, robust %d of 100; drafts per round: right %.2f, wrong %.2f\n", stuck, robust, sure, unsure);
+  if (stuck > 30 || robust < 85 || sure < 2.5 || unsure > 1.5) { std::printf("window policy: FAIL\n"); return 1; }
   const int hasty = slow_start(4, false), patient = slow_start(4, true), smooth = slow_start(1, true);
   std::printf("right draft, slow first round: %d plain rounds, patient %d; normal first round %d\n", hasty, patient, smooth);
   if (patient > smooth + 8 || patient * 2 > hasty) { std::printf("window policy: FAIL\n"); return 1; }

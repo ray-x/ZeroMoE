@@ -35,6 +35,7 @@
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <array>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -190,15 +191,18 @@ struct NemoGraph : GraphCore {
 };
 
 std::unique_ptr<ModelState> model;
-std::unique_ptr<NemoGraph> decode, window, prefill;  // one token, 2-4 tokens, prompt batches
+constexpr int kMaxWindow = 4;
+std::unique_ptr<NemoGraph> decode, prefill;                      // one token, prompt batches
+std::array<std::unique_ptr<NemoGraph>, kMaxWindow - 1> windows;  // 2 to 4 tokens, one graph per size
+void reset_windows() { for (auto &w : windows) w.reset(); }
 
 void report_finding(const std::string &f) {
   zeromoe::graphsettings::report_preflight("nemochonk", Family::NemoChonk, f);
 }
 
 // Up to four tokens run as one decode step (CPU lane, GPU assist, phase cache): the pass that verifies speculative drafts.
-bool decode_step(int tokens) { return tokens <= 4; }
-std::unique_ptr<NemoGraph> &graph_for(int tokens) { return tokens == 1 ? decode : decode_step(tokens) ? window : prefill; }
+bool decode_step(int tokens) { return tokens <= kMaxWindow; }
+std::unique_ptr<NemoGraph> &graph_for(int tokens) { return tokens == 1 ? decode : decode_step(tokens) ? windows[size_t(tokens - 2)] : prefill; }
 
 bool is_expert(const std::string &name) { return name.find("_exps.") != std::string::npos; }
 
@@ -368,7 +372,7 @@ void create_draft(StreamingEngine &engine, ModelState &m, int device) {
   std::string error;
   m.draft = nemochonk_mtp::create(engine, options, error);
   if (!m.draft) throw std::runtime_error(error);
-  constexpr int kMaxDraft = 3;  // decode_step() runs at most four tokens
+  constexpr int kMaxDraft = kMaxWindow - 1;
   const int drafts = std::clamp(engine.mtp_draft_tokens, 1, kMaxDraft);
   if (drafts != engine.mtp_draft_tokens) LOG_WARN("%s spec_draft_n_max=%d: using %d\n", kTag, engine.mtp_draft_tokens, drafts);
   m.after.resize(size_t(drafts));
@@ -770,7 +774,7 @@ struct Builder {
       lane->assist_window_ok = S > 1 && layer_experts_take_mmq(*g.engine, l);
       GpuAssistConfig assist = model->assist;
       if (g.engine->mtp_enabled && assist.slots > 0) {
-        // Several tokens have several times the cold experts. The one-token and the window graph share the staging ring.
+        // Several tokens have several times the cold experts. The one-token and the window graphs share the staging ring.
         assist.ring_slots = std::max(assist.slots, int(settings().tun.window_assist_slots.value));
         if (assist.slots2 > 0) assist.ring_slots2 = std::max(assist.slots2, int(settings().tun.window_assist2_slots.value));
         if (S > 1) {
@@ -1017,12 +1021,12 @@ bool nemochonk_graph_prepare(StreamingEngine &engine, int tokens, int position) 
       if (wants_op_offload(tokens) && m.phase_cache.active()) {
         prefill.reset();  // a short prompt's graph, built while the cache was active, holds it too
         decode.reset();
-        window.reset();
+        reset_windows();
         if (!m.phase_cache.release()) throw std::runtime_error("phase cache release failed");
       } else if (decode_step(tokens) && !m.phase_cache.active() && !m.phase_unavailable) {
         prefill.reset();  // return its workspace before the cache takes the free VRAM
         decode.reset();
-        window.reset();
+        reset_windows();
         m.phase_unavailable = !m.phase_cache.prepare_decode(
             engine, m.offload.store(), m.cuda, engine.gpu->get_core_device(), phase.bytes, phase.reserve_bytes,
             settings().tun.offload_usage_file.value, [&](int l, int e) { return !m.spec.moe(l) || m.hot[0].has(l, e) || m.hot[1].has(l, e); });
@@ -1034,7 +1038,7 @@ bool nemochonk_graph_prepare(StreamingEngine &engine, int tokens, int position) 
         graph->placement_generation != model->phase_cache.generation()) {
       graph.reset();
       if (decode_step(tokens)) prefill.reset();  // its workspace is GiBs of VRAM and decode does not use it
-      else window.reset();                       // next to both step graphs there is no VRAM left for a prompt batch
+      else reset_windows();                      // next to both step graphs there is no VRAM left for a prompt batch
       graph = create_graph(engine, tokens, active_kv);
     }
     return true;
@@ -1088,7 +1092,7 @@ bool run_graph(StreamingEngine &engine, float *hidden, int tokens, int position,
         LOG_INFO("[NEMOCHONK-WINDOW-TIME] pos=%d tokens=%d total=%.3f ms\n", position, tokens,
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
       log_lane_stats(g);
-      if (!model->swap.after_step(model->phase_cache, g.early_ready, {&lanes_of(decode), &lanes_of(window)}))
+      if (!model->swap.after_step(model->phase_cache, g.early_ready, {&lanes_of(decode), &lanes_of(windows[0]), &lanes_of(windows[1]), &lanes_of(windows[2])}))
         throw std::runtime_error("expert swap failed");
     }
     if (!g.boundary_taps.empty()) {
@@ -1118,13 +1122,11 @@ bool run_graph(StreamingEngine &engine, float *hidden, int tokens, int position,
 
 int nemochonk_window_tokens() { return model ? int(model->after.size()) + 1 : 0; }
 
-bool nemochonk_window_run(StreamingEngine &engine, float *hidden, int position, float *logits) {
-  const int tokens = nemochonk_window_tokens();
-  return tokens > 1 && run_graph(engine, hidden, tokens, position, logits, engine.model_file.architecture_config.vocab, tokens);
+bool nemochonk_window_run(StreamingEngine &engine, float *hidden, int tokens, int position, float *logits) {
+  return tokens > 1 && tokens <= nemochonk_window_tokens() && run_graph(engine, hidden, tokens, position, logits, engine.model_file.architecture_config.vocab, tokens);
 }
 
-bool nemochonk_window_commit(int position, int keep) {
-  const int tokens = nemochonk_window_tokens();
+bool nemochonk_window_commit(int position, int tokens, int keep) {
   if (keep < 1 || keep > tokens || model->last_position != position + tokens - 1) return false;
   if (keep == tokens) return true;
   // KV rows are written by position and hidden by the mask, so only the recurrent state goes back.
@@ -1156,7 +1158,7 @@ void nemochonk_graph_shutdown() {
 #if defined(ZEROMOE_USE_GGML_CUDA)
   GraphRouteSurvey::get().flush();
   decode.reset();
-  window.reset();
+  reset_windows();
   prefill.reset();
   GraphRouteSurvey::get().release_sites();
   if (model) model->offload.store().report("shutdown");
