@@ -22,6 +22,7 @@ a built binary.
 | `--serve` | Serve the OpenAI Chat Completions and Anthropic Messages APIs from the loaded model. |
 | `--host <addr>` | API bind address (default `127.0.0.1`; a non-loopback bind requires `--api-key` or `ZEROMOE_API_KEY`). |
 | `--port <port>` | API port (default 8080). |
+| `--request-timeout <s>` | Seconds a request may queue and generate before the server stops it with error 408 (default 600). |
 | `--alias <name>` | API model name (default `zeromoe`). |
 | `--api-key <key>` | API key checked on API routes; also read from `ZEROMOE_API_KEY`. |
 | `--spec-type <none|draft-mtp>` | Speculative mode supported by ZeroMoE. |

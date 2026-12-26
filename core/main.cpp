@@ -134,6 +134,7 @@ void print_usage(bool all = false) {
       << "  --serve          Serve OpenAI and Anthropic APIs (optional server build)\n"
       << "  --host <host>    API bind address (default: 127.0.0.1)\n"
       << "  --port <port>    API port (default: 8080)\n"
+      << "  --request-timeout <s>  Seconds a request may queue and generate before it is stopped (default: 600)\n"
       << "  --alias <id>     API model name (default: zeromoe)\n"
       << "  --api-key <key>  API key (or ZEROMOE_API_KEY)\n"
       << "  --gen-config     Generate a minimal starter config and exit\n"
@@ -360,6 +361,7 @@ int cluster_live_steps_cli = 0;
   std::string api_model_cli = "zeromoe";
   std::string api_key_cli;
   int api_port_cli = 8080;
+  int api_timeout_cli = 600;
   std::string spec_type_cli;
   std::string spec_draft_model_cli;
   int spec_draft_n_max_cli = -1;
@@ -396,6 +398,17 @@ int cluster_live_steps_cli = 0;
           throw std::invalid_argument("port");
       } catch (const std::exception &) {
         std::cerr << "Error: --port must be in [1, 65535]\n";
+        return 1;
+      }
+    } else if (arg == "--request-timeout" && i + 1 < argc) {
+      try {
+        size_t end = 0;
+        const std::string value = argv[++i];
+        api_timeout_cli = std::stoi(value, &end);
+        if (end != value.size() || api_timeout_cli <= 0 || api_timeout_cli > 86400)
+          throw std::invalid_argument("request-timeout");
+      } catch (const std::exception &) {
+        std::cerr << "Error: --request-timeout must be in [1, 86400] seconds\n";
         return 1;
       }
     } else if (arg == "--alias" && i + 1 < argc)
@@ -745,6 +758,7 @@ int cluster_live_steps_cli = 0;
   config.live_telemetry = telemetry_cli;
   config.api_host = api_host_cli;
   config.api_port = api_port_cli;
+  config.api_timeout_seconds = api_timeout_cli;
   config.api_model = api_model_cli;
   config.api_key = api_key_cli;
   if (config.serve_api && (config.raw_prompt || raw_prompt_cli || zeromoe::bench::plan().enabled)) {
