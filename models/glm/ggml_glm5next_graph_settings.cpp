@@ -200,6 +200,7 @@ static bool gpu_assist_type_ok(int type) {
   case GGML_TYPE_IQ2_S:
   case GGML_TYPE_IQ3_XXS:
   case GGML_TYPE_IQ3_S:
+  case GGML_TYPE_Q1_0:
   case GGML_TYPE_Q2_0:
     return true;
   default:

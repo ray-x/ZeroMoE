@@ -145,6 +145,7 @@ enum class GGUFType : uint32_t {
   // this type on every MoE layer -- without this case those tensors fall
   // through calculate_size()'s `return numel;` 1-byte/element fallback,
   // a ~18x undersized read.
+  Q1_0 = 41,
   Q2_0 = 42,
 };
 

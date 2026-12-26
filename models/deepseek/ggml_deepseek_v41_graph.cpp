@@ -923,7 +923,8 @@ static ggml_tensor *v41_attn_output(FullGraph &g, ggml_context *ctx, const Archi
   const int rank = c.o_lora_rank;
   const int group_in = qh * g.H / groups;
   if (rank <= 0 || group_in * groups != qh * g.H ||
-      woa->ne[0] != group_in || woa->ne[1] != (int64_t)(groups * rank))
+      woa->ne[0] != group_in ||
+      ggml_nelements(woa) != (int64_t)group_in * rank * groups)
     return nullptr;
   ggml_tensor *woa3 = ggml_reshape_3d(ctx, woa, group_in, rank, groups);
   ggml_tensor *grouped_input = ggml_reshape_3d(ctx, context, group_in, groups, rows);

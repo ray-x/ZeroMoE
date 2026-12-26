@@ -83,6 +83,7 @@ struct EngineConfig {
   bool live_telemetry = false;  // --telemetry: publish live state to /dev/shm (docs/live-telemetry.md)
   std::string api_host = "127.0.0.1";
   int api_port = 8080;
+  int api_timeout_seconds = 600;  // --request-timeout: longest a request may queue and generate
   std::string api_model = "zeromoe";
   std::string api_key;
   // Experimental DeepSeek V4.1 decode policy for DDR-resident expert misses.
