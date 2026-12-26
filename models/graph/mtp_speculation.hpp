@@ -568,15 +568,24 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
         std::string skip_error;
         if (draft.skip_to(window_start, skip_error)) start = window_start;
       }
-      for (int p2 = start; p2 < pos; ++p2) {
-        const int row = p2 - 1 - paused_from;
-        if (row < 0 || size_t(row + 1) * W > paused_wides.size()) {
+      const int batch = cfg.batch_prompt ? std::max(1, draft.max_rows()) : 1;
+      for (int p2 = start; p2 < pos;) {
+        const int row = p2 - 1 - paused_from, rows = std::min(batch, pos - p2);
+        if (row < 0 || size_t(row + rows) * W > paused_wides.size()) {
           error = "paused draft is missing its resume rows";
           return false;
         }
-        if (!draft_step(seq[size_t(p2)], p2, std::span<const float>(paused_wides.data() + size_t(row) * W, W),
-                        scratch_h, scratch_l))
-          return false;
+        const std::span<const float> hidden(paused_wides.data() + size_t(row) * W, size_t(rows) * W);
+        if (rows == 1) {
+          if (!draft_step(seq[size_t(p2)], p2, hidden, scratch_h, scratch_l)) return false;
+        } else {
+          batch_hidden.resize(size_t(rows) * W);
+          batch_logits.resize(size_t(rows) * V);
+          ++stats.draft_steps;
+          if (!draft.step_rows(std::span<const int>(seq.data() + p2, size_t(rows)), p2, hidden, batch_hidden, batch_logits, error))
+            return false;
+        }
+        p2 += rows;
       }
       draft_paused = false;
       paused_wides.clear();

@@ -199,7 +199,8 @@ bool nemochonk_graph_mtp_run(StreamingEngine &engine, const std::vector<int> &pr
     for (int rows = 2; rows <= window; ++rows) options.sizes.push_back(rows);
     options.measure_rounds = 2;
     options.patient = options.robust_costs = true;  // the first window after a long prompt is several times slower
-    options.gain_keep = 0.98;  // a round with one draft wins or loses outright, so judge many of them
+    options.gain_keep = 0.95;  // a round with one draft wins or loses outright, so judge many of them
+    options.probe_max = 48;    // a probe first replays the tokens since the pause through the draft
     policy = std::make_unique<zeromoe::spec::WindowPolicy>(options);
     policy_window = window;
   }

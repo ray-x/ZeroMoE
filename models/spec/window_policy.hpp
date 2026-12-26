@@ -213,7 +213,14 @@ class WindowPolicy {
       const double paid = patient_ && hits > 0 && hits == rows - 1 && cost_[1] > 0
                               ? double(hits + 1) * cost_[1] / (draft_ms + std::min(round_ms, usual))
                               : 0.0;
-      if (last_gain_ >= kResume || paid >= kResume) {
+      if (robust_costs_) {
+        // One round wins or loses outright, so resume on the average of the probes and look again soon after a good one.
+        const double ms = draft_ms + std::min(round_ms, usual);
+        const double measured = cost_[1] > 0 && ms > 0 ? double(hits + 1) * cost_[1] / ms : last_gain_;
+        gain_ = 0.7 * gain_ + 0.3 * measured;
+        skipping_ = gain_ < 1.0;
+        probe_every_ = measured > 1.0 ? kProbeEvery : std::min(probe_every_ * 2, probe_max_);
+      } else if (last_gain_ >= kResume || paid >= kResume) {
         skipping_ = false;
         // One good round only: the next bad one stops again.
         gain_ = last_gain_ >= kResume ? last_gain_ : kResume;
