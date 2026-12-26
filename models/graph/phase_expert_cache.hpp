@@ -45,24 +45,22 @@ class PhaseExpertCache {
   size_t bytes() const { return bytes_; }
   int device() const { return device_; }
 
-  // Expert swapping (phase_expert_swap.hpp), between graph runs only. vacate() takes a slot's expert out of the host tables,
-  // occupy() enters the slot's new expert, and upload_routes() sends the layer's tables to the device.
+  // Expert swapping (phase_expert_swap.hpp), between graph runs only: replace() enters a slot's new expert in the host tables,
+  // upload_routes() sends the layer's tables to the device.
   uint8_t *slot(int l, int s) const { const auto &hot = layers_[size_t(l)].hot; return hot.base + size_t(s) * hot.stride; }
-  void vacate(int l, int s) {
+  void replace(int l, int s, int expert) {
     auto &p = layers_[size_t(l)];
-    const int e = p.hot.experts[size_t(s)];
-    p.hot.slot_by_expert[size_t(e)] = -1;
-    p.ids[size_t(e)] = mmid_inactive_route_id(true);
-    p.mask[size_t(e)] = 0.0f;
-    if (auto *live = zeromoe::live::channel()) live->fixed_expert(device_, l, e, false);
-  }
-  void occupy(int l, int s, int e) {
-    auto &p = layers_[size_t(l)];
-    p.hot.experts[size_t(s)] = e;
-    p.hot.slot_by_expert[size_t(e)] = s;
-    p.ids[size_t(e)] = s;
-    p.mask[size_t(e)] = 1.0f;
-    if (auto *live = zeromoe::live::channel()) live->fixed_expert(device_, l, e, true);
+    const auto set = [&](int e, int32_t slot, int32_t id, float mask) {
+      p.hot.slot_by_expert[size_t(e)] = slot; p.ids[size_t(e)] = id; p.mask[size_t(e)] = mask;
+    };
+    const int out = p.hot.experts[size_t(s)];
+    set(out, -1, mmid_inactive_route_id(true), 0.0f);
+    set(expert, s, s, 1.0f);
+    p.hot.experts[size_t(s)] = expert;
+    if (auto *live = zeromoe::live::channel()) {
+      live->fixed_expert(device_, l, out, false);
+      live->fixed_expert(device_, l, expert, true);
+    }
   }
   bool upload_routes(int l, cudaStream_t stream) const {
     const auto &p = layers_[size_t(l)];
