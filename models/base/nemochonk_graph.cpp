@@ -192,7 +192,7 @@ struct NemoGraph : GraphCore {
 std::unique_ptr<ModelState> model;
 std::unique_ptr<NemoGraph> decode, window, prefill;  // one token, 2-4 tokens, prompt batches
 constexpr size_t kWindowGraphBytes = 320ull << 20;   // workspace and lane buffers of the window graph
-constexpr size_t kShortPromptBytes = 192ull << 20;   // workspace (0.13 GiB at 250 tokens) and kernel scratch of a prompt without op offload
+constexpr size_t kShortPromptBytes = 256ull << 20;   // workspace (0.13 GiB at 250 tokens) and scratch of a prompt without op offload; 192 MiB failed
 
 void report_finding(const std::string &f) {
   zeromoe::graphsettings::report_preflight("nemochonk", Family::NemoChonk, f);
