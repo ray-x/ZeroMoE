@@ -72,6 +72,58 @@ transfers; this change alone does not establish that target (the single-host rec
   optimizations below have not been compared with llama.cpp (teacher-forced), and the 90%-of-llama.cpp
   and `check_full_graph_moe_perf.py` gates have not been run. See "Open acceptance gaps".
 
+## Update 2026-12-26: optional formats for the attention keys (accuracy only, no memory saved yet)
+
+Three root-level TOML keys, default `native` (F16 window and compressed keys, F32 index keys):
+
+```
+dsv41_kv_window_format = "native"      # last 128 tokens of every layer
+dsv41_kv_compressed_format = "native"  # pooled keys of the whole context, 512 values per row
+dsv41_kv_index_format = "native"       # search keys of those rows, 128 values per row
+```
+
+Each takes any of:
+
+| format | bits per value | relative RMS error, Gaussian data | reference |
+|---|---:|---:|---|
+| `f8_e4m3` | 8.25 | 2.7% | E4M3 codes as ggml, plus one power-of-two scale per 32 values |
+| `turboquant6` / `turboquant5` / `turboquant4` | 6.125 / 5.125 / 4.125 | 2.5% / 4.9% / 9.6% | llama-cpp-turboquant `TURBO6_0` / `TURBO5_0` / `TURBO4_0` |
+| `iq4_nl` | 4.5 | 7.6% | ggml `quantize_iq4_nl` |
+
+Keys are encoded and decoded where they are produced (`models/deepseek/dsv41_kv_codec.hpp`); **the buffers stay F16/F32, so nothing is
+saved until the cache is packed**. Host attention has no support and stops with an error. The codecs equal their references bit for bit
+on random rows (`f8_e4m3`: the codes; its scales have no reference), and the GPU kernel equals the host codec (`dsv41_kv_codec_gpu_test`).
+Tried and dropped: FP4 (11.6%), `q4_0` (8.6%) and `q4_1` (7.8%), all worse than `iq4_nl`.
+
+UD-IQ1_M 1214 with the 1017 Engram, RTX 3090 + RTX 5060 Ti, 4,096 context, one prompt, the same 128 tokens forced in every run, logits
+against the first native run, one run per row. Sizes are calculated for packed compressed and index keys at 256K tokens; the window and
+per-layer copies add about 29 MiB (native) at any context.
+
+| window | compressed | index | packed at 256K | same top token | mean KL | decode tok/s |
+|---|---|---|---:|---:|---:|---:|
+| native | native | native | 960 MiB | reference | 0 | 16.95 |
+| native | native | native (repeat) | 960 MiB | 126/128 | 0.0012 | 17.01 |
+| `f8_e4m3` | native | native | 960 MiB | 124/128 | 0.0087 | 16.70 |
+| native | `turboquant4` | native | 485 MiB | 125/128 | 0.0116 | 16.90 |
+| native | `turboquant5` | native | 525 MiB | 125/128 | 0.0068 | 16.87 |
+| native | `turboquant6` | native | 565 MiB | 124/128 | 0.0068 | 16.86 |
+| native | `iq4_nl` | native | 500 MiB | 122/128 | 0.0085 | 16.41 |
+| native | native | `turboquant4` | 681 MiB | 125/128 | 0.0038 | 16.83 |
+| native | native | `turboquant5` | 691 MiB | 126/128 | 0.0039 | 16.88 |
+| native | native | `turboquant6` | 701 MiB | 122/128 | 0.0046 | 16.86 |
+| native | native | `iq4_nl` | 685 MiB | 124/128 | 0.0041 | 16.38 |
+| `f8_e4m3` | `turboquant5` | `iq4_nl` | 250 MiB | 124/128 | 0.0088 | 15.99 |
+| `f8_e4m3` | `turboquant6` | `iq4_nl` | 290 MiB | 124/128 | 0.0094 | 15.85 |
+| `f8_e4m3` | `turboquant5` | `turboquant4` | 246 MiB | 122/128 | 0.0100 | 16.49 |
+
+- Keep `native` up to about 64K (240 MiB there). For a packed long-context cache, `turboquant5` compressed + `turboquant4` index is the
+  first candidate; the window does not grow with context, so quantizing it saves little.
+- Small differences between rows are noise at this sample size, and nothing here tests long contexts.
+- **Open, above 16,384 positions:** the indexer's candidate-block selection (`attention.indexer.candidate_*`, llama.cpp
+  `src/models/deepseek41.cpp`) is not implemented, so later index layers search all rows. Up to 16,384 it makes no difference.
+- **Open:** the host reserve for this state (`memory/ram_manager.hpp`) counts 30.7 KB per context token; the allocation is about 6.4 KB.
+  With the UD-IQ1_M full-residency profile, contexts above about 6.4K then need fewer `full_moe_vram_dynamic_slots`.
+
 ## Update 2026-12-24: single host UD-IQ1_M session decode 18.68 tok/s (bounded hybrid + EFT)
 
 RTX 3090 + RTX 5060 Ti, PCIe gen3, 124.5 GiB host RAM, `DeepSeek-V4.1-Flash-1214-UD-IQ1_M`

@@ -450,6 +450,8 @@ public:
     std::vector<int> dsv41_decode_prefetch_layers;
     int dsv41_prefill_expert_rounds = 0;  // extra GPU rounds per layer for prefill experts without a VRAM slot
     int dsv41_prefill_helper_slots = 0;  // those rounds also on the second GPU, with this many staging slots there
+    // dsv41_kv_codec.hpp KvFormat of the window keys, compressed keys and index keys (0 = native).
+    int dsv41_kv_window_format = 0, dsv41_kv_compressed_format = 0, dsv41_kv_index_format = 0;
     int dsv41_prefill_graph_staging_slots = 0;  // graph-GPU staging the route node fills during the first pass
     int dsv41_prefill_graph_attn_sub = 0, dsv41_prefill_graph_moe_sub = 0;  // rows per prefill sub-chunk (0: off)
     // Threads of the DeepSeek decode CPU lane; 0 = physical cores minus one, which stays free for the main thread
