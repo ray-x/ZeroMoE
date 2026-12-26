@@ -590,6 +590,8 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
       draft_paused = false;
       paused_wides.clear();
     }
+    // The policy judges what drafting costs from round to round, without the replay that ends a pause.
+    const auto t_draft0 = cfg.policy_extends ? std::chrono::steady_clock::now() : t_cycle0;
     if (!draft_paused && draft.next_position() != pos) {
       // A batched catch-up may already have appended the pending token's row;
       // its proposal is then `prefetched` and consumed below, so the cursor
@@ -997,7 +999,7 @@ inline bool speculate(SpecTarget &target, SpecDraft &draft,
       if (!drafting) ++stats.plain_rounds;
       policy->observe(drafting ? k + 1 : 1, accepted,
                       std::chrono::duration<double, std::milli>(t_end - t_drafted).count(),
-                      std::chrono::duration<double, std::milli>(t_drafted - t_cycle0).count(), drafting, conf,
+                      std::chrono::duration<double, std::milli>(t_drafted - t_draft0).count(), drafting, conf,
                       switched);
     }
     for (int j = 0; j < accepted; ++j)

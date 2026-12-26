@@ -166,7 +166,8 @@ class WindowPolicy {
       // The first round of a size also builds its graph; the second replaces it instead of blending with it.
       double &c = cost_[size_t(rows)];
       const double keep = rows == 1 ? 0.5 : 0.8;
-      const double ms = robust_costs_ && seen_[size_t(rows)] == 2 ? std::min(round_ms, kRobustRise * c) : round_ms;
+      const double most = skipping_ && rows > 1 ? 1.0 : kRobustRise;  // a lone probe may lower the cost, not raise it
+      const double ms = robust_costs_ && seen_[size_t(rows)] == 2 ? std::min(round_ms, most * c) : round_ms;
       c = c < 0 || seen_[size_t(rows)] == 1 ? round_ms : keep * c + (1.0 - keep) * ms;
       seen_[size_t(rows)] = std::min(seen_[size_t(rows)] + 1, 2);
     }
@@ -215,7 +216,8 @@ class WindowPolicy {
                               : 0.0;
       if (robust_costs_) {
         // One round wins or loses outright, so resume on the average of the probes and look again soon after a good one.
-        const double ms = draft_ms + std::min(round_ms, usual);
+        // A lone window is slower than one in a run of windows; its learned cost says what resuming would cost.
+        const double ms = draft_ms + std::min(round_ms, cost(rows));
         const double measured = cost_[1] > 0 && ms > 0 ? double(hits + 1) * cost_[1] / ms : last_gain_;
         gain_ = 0.7 * gain_ + 0.3 * measured;
         skipping_ = gain_ < 1.0;

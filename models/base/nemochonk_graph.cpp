@@ -192,7 +192,7 @@ struct NemoGraph : GraphCore {
 
 std::unique_ptr<ModelState> model;
 constexpr int kMaxWindow = 4;
-constexpr size_t kWindowGraphBytes = 192ull << 20;  // measured 0.13 GiB per graph: workspace and the buffers of its lanes
+constexpr size_t kWindowGraphBytes = 320ull << 20;  // workspace and lane buffers of a 3- or 4-token graph; 192 MiB were too few
 std::unique_ptr<NemoGraph> decode, prefill;                      // one token, prompt batches
 std::array<std::unique_ptr<NemoGraph>, kMaxWindow - 1> windows;  // 2 to 4 tokens, one graph per size
 void reset_windows() { for (auto &w : windows) w.reset(); }
