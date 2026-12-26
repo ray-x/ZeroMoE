@@ -1013,6 +1013,7 @@ bool nemochonk_graph_prepare(StreamingEngine &engine, int tokens, int position) 
     if (const auto phase = phase_cache_options(); phase.bytes) {
       auto &m = *model;
       if (wants_op_offload(tokens) && m.phase_cache.active()) {
+        prefill.reset();  // a short prompt's graph, built while the cache was active, holds it too
         decode.reset();
         window.reset();
         if (!m.phase_cache.release()) throw std::runtime_error("phase cache release failed");
