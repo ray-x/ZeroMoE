@@ -3,6 +3,7 @@
 # output_norm.weight. 84 GiB DDR pool + auto-sized hot sets (3090 ~21.8 GiB, 2080 Ti ~1.6 GiB) hold all 9,728 experts of layers 40-77.
 # The 2080 Ti is the CoreEngine (role dense+moe).
 model_path = "/home/ray/models/GLM-5.3-UD-IQ2_M"
+ram_preload_all_experts = false  # keeps the setup these numbers were measured with; the default is now true
 log_path = "logs/glm53_split40_b.log"
 cluster_layer_lo = 40
 cluster_layer_hi = 78

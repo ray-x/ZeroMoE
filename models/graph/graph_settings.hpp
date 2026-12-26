@@ -436,7 +436,7 @@ inline const std::vector<Field<long>> &long_fields() {
       {"mtp_prompt_window", ZEROMOE_SETTINGS_REF(tun.mtp_prompt_window), 2048, Parse::IntStrict,
        claims_for(Family::Qwen, Family::NemoChonk), {}, false},
       {"alloc_floor_mib", ZEROMOE_SETTINGS_REF(tun.alloc_floor_mib), 1024, Parse::IntStrict,
-       claims_for(F::Qwen, F::Glm), {}, false},
+       claims_for(F::Qwen, F::Glm, F::Other), {}, false},
       {"storage_timeout_ms", ZEROMOE_SETTINGS_REF(tun.storage_timeout_ms), 100, Parse::IntStrict,
        claims_for(Family::Qwen), {}, false},
       {"ring_spin_us", ZEROMOE_SETTINGS_REF(tun.ring_spin_us), 0, Parse::IntStrict,

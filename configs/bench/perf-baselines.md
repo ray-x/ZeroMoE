@@ -3147,3 +3147,134 @@ Use 2,048-token chunks for GLM. GLM prefill figures from before `f64775bd` (incl
 For Ling, the CPU path was killed at the 95 GiB cap with a 2,048-token chunk; first-step logits of the 2,048-token GPU-offload run match the 512-token CPU run at cosine 0.9945 with the same top token, and `scripts/check_kernel_numerics.sh` passes.
 For MiMo (host B, RTX 3090 only, `CUDA_VISIBLE_DEVICES=0`, `moe_cache_gb=12.0`, 90 GiB DDR pool; artifacts in `~/ZeroMoE/worktrees/shared-prefill/build_mtp_results/2026-12-25-mimo-hostb-3090/`), first-step logits of 1K/2K/4K chunks match 512 at cosine 0.9911–0.9955 with the same top token (steps 0–1 match across all four; 1K/2K/4K match through step 2).
 GLM, Ling, and MiMo do not have a llama.cpp comparison yet, and all three fail `check_full_graph_moe_run.py --full-fit` because their memory plan reports `memory_plan=unknown`.
+### DeepSeek V4.1 Flash 1214, one RTX 3090 (Host B): ZeroMoE vs Strata on UD-IQ1_M and GSQ-RCO-IQ1_S (2026-12-24)
+
+This section documents a same-host comparison run on 2026-12-24. It was
+written after the runs; the Q1_0 code change needed for the GSQ-RCO runs was
+committed separately as `72716d25` on `feat/preload-all-moe-default`. The
+default-preload patch itself was still uncommitted in the benchmarked source
+snapshot (see Provenance). This documentation entry is intentionally left
+uncommitted.
+
+#### Hardware, models, and workload
+
+- Host B only: Intel Xeon W-2255 (10 cores / 20 threads), 125 GiB RAM, no swap,
+  Linux 6.18.66-2-cachyos-lts. One visible GPU used: RTX 3090 24 GiB
+  (compute capability 8.6, driver 620.85.02); the second GPU (RTX 2080 Ti) was
+  idle. Before each run, no competing `zeromoe`/`strata-dsv41`/`llama-*`/
+  `ollama`/`vllm` process was present. `MemAvailable` never fell below
+  7.4 GiB in the ZeroMoE preload runs.
+- Models (local under `/llm/models/DeepSeek-V4.1-Flash-1214/` on Host B):
+  - `UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf`
+    (132.2 GB of routed experts; 40 layers x 384 experts = 15,360).
+  - `DeepSeek-V4.1-Flash-1214-GSQ-RCO/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-00001-of-00005.gguf`
+    (97 GiB total; copied from Host A the same day; checksums not verified).
+  - Both engines used the same 1214 Engram sidecar
+    `DeepSeek-V4.1-Flash-1214-engram-IQ4_NL.gguf`.
+  - Not run: UD-IQ1_S, GSQ-RCO-IQ1_M, DSpark, dual-GPU, long prompts/contexts,
+    and Host A. (Strata's higher published GSQ-RCO numbers are not reproduced
+    or refuted by this single-GPU plain-decode test.)
+- Workload identical for every engine/model: prompt file `zm-prompt.txt`,
+  one line `Write a short C++ function to compute the Fibonacci sequence.`
+  (17 tokens; token IDs
+  `0,128803,21750,260,3107,345,13,13,2019,304,23917,270,26509,8205,16,128804,128822`),
+  128 generated tokens, greedy (`temperature = 0.0`, `top_p = 1.0` in the
+  ZeroMoE TOML; Strata `--dspark none`).
+- Timing boundary: the reported decode rate is steady decode only, excluding
+  model load / graph build / expert preload (reported separately below) and
+  excluding prefill. ZeroMoE numbers are `decode_tok_s` from
+  `--stats-file` JSONL (rep 1 = first request in the process, rep 2 = the same
+  prompt repeated in the same process). Strata was run once per model, so its
+  rates are single samples against ZeroMoE's two reps.
+
+#### How each engine was configured and invoked
+
+ZeroMoE (`feat/preload-all-moe-default`, default expert preload; no residency
+keys in the TOML, so the new default supplied them):
+
+- Configs (Host B results dir, see Artifacts): `q-fit-survey.toml` for
+  UD-IQ1_M; `iq1s-zm.toml` for GSQ-RCO-IQ1_S, identical except `model_path`
+  (GSQ file) and `pin_file = ""` (no survey for the GSQ run).
+- Key settings: `host_ram_gb = 124.5`, `ram_pinned_budget_gb = 116.0`,
+  `moe_cache_gb = 16.6` (single `[[gpus]]` entry, device 0, `dense_gb = 7.9`,
+  `kv_cache_gb = 2.0`), `graph_alloc_floor_mib = 512`,
+  `prefill_batch_tokens = 512`, `context_size = 4096`, `io_uring = true`,
+  `graph_cache_moe_graph/decode/async_upload = true`, `deepseek_prefill_read_ahead = 4`,
+  `omp_max_threads = 10`, `expert_fetch_threads = 10`,
+  `prefetch_worker_threads = 6`, `freeze_usage_stats = true`.
+  UD-IQ1_M run: `pin_file = "configs/bench/deepseek_v41_ud_iq1m1214_decode_pins.txt"`.
+- The default auto-enabled bounded VRAM+RAM residency: UD-IQ1_M got 1,697
+  dynamic VRAM slots (1,903 VRAM experts total, 13,462 in DDR, 5 backups);
+  GSQ-RCO-IQ1_S got 2,297 dynamic slots (2,552 VRAM, 12,815 DDR) because its
+  mean slab is smaller. Startup read 139.80 GB (UD-IQ1_M) / 103.83 GB
+  (GSQ-RCO-IQ1_S) from disk into RAM+VRAM before the first request
+  (`[FULL-RESIDENCY-CHECK] resident=15360/15360`, 0 missing).
+- Command:
+  `CUDA_VISIBLE_DEVICES=0 ZEROMOE_GENERATED_TOKEN_FILE=<out>.tokens build/zeromoe bench --config <toml> --bench-prompt <R>/zm-prompt.txt --bench-ngen 128 --bench-reps 2 --bench-warmup 0 --stats-file <out>.stats.jsonl`
+
+Strata (`/tmp/strata-dsv41`, plain decode, all other options default):
+
+- UD-IQ1_M:
+  `/tmp/strata-dsv41 --model <UD-IQ1_M shard 1> --engram <1214-engram-IQ4_NL.gguf> --gpus 0 --max-context 8192 --dspark none --vision off --ids 0,128803,21750,260,3107,345,13,13,2019,304,23917,270,26509,8205,16,128804,128822 --n 128`
+- GSQ-RCO-IQ1_S: same command with the GSQ shard-1 model path.
+- Strata copied its CPU-lane experts into RAM at load (13,595 experts /
+  117.0 GB in 29.1 s for UD-IQ1_M; 12,813 / 81.5 GB in 23.1 s for
+  GSQ-RCO-IQ1_S) and kept 1,765 (UD) / 2,547 (GSQ) experts in VRAM.
+
+#### Results (decode tok/s; prefill in parentheses)
+
+| Model | Strata (plain, 1 run) | ZeroMoE rep 1 | ZeroMoE rep 2 (same process) | ZeroMoE vs Strata |
+|---|---:|---:|---:|---:|
+| UD-IQ1_M | 12.25 (prompt 1.67 s) | 14.87 (prefill 1.47 s) | 15.97 (prefill 1.18 s) | +21% / +30% |
+| GSQ-RCO-IQ1_S | 16.15 (prompt 1.03 s) | 20.85 (prefill 1.62 s) | 23.02 (prefill 0.84 s) | +29% / +43% |
+
+Expert-cache misses during decode: ZeroMoE 0 in both models (100% hit);
+Strata reported 0.1 MB/token (UD-IQ1_M) and 0.0 MB/token (GSQ-RCO-IQ1_S) of
+decode disk reads. ZeroMoE RSS at exit: 113.02 GB (UD-IQ1_M), 80.96 GB
+(GSQ-RCO-IQ1_S). Both ZeroMoE runs passed
+`python3 tools/check_full_graph_moe_run.py <log> --full-fit` (gate PASS, graph
+decode only). GSQ-RCO-IQ1_S required two fixes first (commit `72716d25`):
+adding GGUF type 41 `Q1_0` (128 elements / 18 bytes, MMQ-capable; used for
+gate/up in 24 of 40 layers) to ZeroMoE's quant tables, and accepting the 3D
+`attn_output_a.weight` shape `(4096, 1024, 8)` in the DeepSeek V4.1 prefill
+graph output projection.
+
+#### Provenance
+
+- ZeroMoE UD-IQ1_M runs: source base `a2bbf9b4a303d082a066c47f543bd9406c0c17f4`
+  plus the uncommitted default-preload patch; binary sha256
+  `49a0efe89f446f6dfdb00c8add22f835ff72f6e4f6fd5fef78c2f3711298dfab`.
+  GSQ-RCO-IQ1_S run: same base plus the Q1_0/3D-attn_output patch (later
+  committed as `72716d25`); binary sha256
+  `636d0f3fbd8dc8e6801f779896139099320ba2f8837dc75b1fb8b33d44c78054`,
+  source snapshot sha256 `433bf5babcdcd221a9f166186c5a3dbe646562afc82cb29b66ab3c4705a1a6ef` (`source_dirty = true`).
+  Build: Release, CUDA architectures `75;86` (native sm_86 kernel for the
+  3090), GCC 16.2.1 / NVCC 13.5 (`cuda_13.5.r13.5`), ggml base
+  `a48159cd9903ccaaa585f393ec086a0a921d89b5` with the ZeroMoE ggml patch
+  manifest (sha256 `9e097c0ebb6367813cd04de122d0319cfc63a20ef953e62e124888318350f036`;
+  project patches are part of the measured implementation, not
+  kernel-identical to upstream). The UD-IQ1_M and GSQ-RCO-IQ1_S ZeroMoE runs
+  therefore used two builds of the same patch series, differing only by the
+  Q1_0 additions.
+- Strata: source `b931c30634583e5db46bb8ef95433b13d588c249` (main checkout
+  `/home/ray/Projects/Strata`), binary built in `build-dsv41-sm86/`, sha256
+  `a254f0e33f006f8a5eba7b7bc3b55e5255b177233a6e09e7d4ceadb9a873ceef`
+  (the copy at Host B `/tmp/strata-dsv41`); its log identifies the one-GPU
+  decode path as "v1.1.27's path" (`DS4_STREAM=0`).
+- Correctness caveat: no teacher-forced llama.cpp logit/hidden-state
+  comparison exists yet for the 1214 UD-IQ1_M or GSQ-RCO-IQ1_S setups, so
+  which engine's output is correct is unresolved. Within ZeroMoE, UD-IQ1_M
+  output tokens were identical to its own reference token file in every
+  compared run; GSQ-RCO-IQ1_S tokens were not cross-checked. Strata and
+  ZeroMoE generated different tokens from the same prompt.
+
+#### Artifacts (Host B)
+
+`~/zeromoe-preload-default/build_mtp_results/2026-12-24-a2bbf9b4-hostb-1x3090-full-preload/`:
+`zm-prompt.txt`, `q-fit-survey.{toml,log,stats.jsonl,tokens}`,
+`iq1s-zm.{toml,log,stats.jsonl,tokens}` (note: this stats file also contains
+the two earlier failed seq-1 error lines from the pre-fix runs; the successful
+run is the final two `ok` lines), `strata-hostb-sameprompt-plain.log` (UD-IQ1_M),
+`strata-hostb-gsq-iq1s-plain.log` (GSQ-RCO-IQ1_S), plus the `partial*.source.patch`
+and `partial*.build-info.json` provenance files for the preload patch series.
+

@@ -4,6 +4,7 @@
 # (the split-40 pool of 84 GiB held 9,728; at 84 GiB this layout spilled 20 experts to disk, ~10 ms/token).
 # The 2080 Ti is the CoreEngine (role dense+moe).
 model_path = "/home/ray/models/GLM-5.3-UD-IQ2_M"
+ram_preload_all_experts = false  # keeps the setup these numbers were measured with; the default is now true
 log_path = "logs/glm53_split39_b.log"
 cluster_layer_lo = 39
 cluster_layer_hi = 78

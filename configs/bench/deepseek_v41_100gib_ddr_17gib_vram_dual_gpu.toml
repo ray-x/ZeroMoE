@@ -9,6 +9,7 @@
 # the engine's persistent device pool across prefill/decode graph lifetimes.
 
 model_path = "/path/to/model-or-shard-directory"
+ram_preload_all_experts = false  # keeps the setup these numbers were measured with; the default is now true
 log_level = "INFO"
 context_size = 4096
 max_new_tokens = 40

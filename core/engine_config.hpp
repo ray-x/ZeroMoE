@@ -1361,10 +1361,15 @@ struct EngineConfig {
   // Preload every expert described by the model into the RAM tier, including
   // experts absent from the historical pin files. This is useful when DDR is
   // large enough to hold the complete MoE and avoids a first-request disk
-  // miss for an expert with no usage history. Default false preserves the
-  // usage-ranked preload behavior.
+  // miss for an expert with no usage history. Unset: EngineRunner::
+  // apply_expert_preload_default() turns it on for every CUDA MoE model. An
+  // explicit false keeps the usage-ranked preload.
   bool ram_preload_all_experts = false;
   bool ram_preload_all_experts_explicit = false;
+  // require_full_moe_residency was turned on by that default, not by the
+  // config: a model that does not fit falls back to a partial preload.
+  bool full_moe_residency_auto = false;
+  bool require_full_moe_residency_explicit = false;
   // Require every routed expert to be resident across the DDR and VRAM
   // tiers before requests are accepted. The preload planner fills all
   // available VRAM slots, assigns each layer's remaining experts to DDR,
@@ -3077,6 +3082,7 @@ inline bool EngineConfig::load(const std::string &path) {
   ram_preload_all_experts_explicit = doc.root.has("ram_preload_all_experts");
   require_full_moe_residency =
       doc.root.get_bool("require_full_moe_residency", require_full_moe_residency);
+  require_full_moe_residency_explicit = doc.root.has("require_full_moe_residency");
   expert_repin = doc.root.get_bool("expert_repin", expert_repin);
   expert_repin_swaps = (int)doc.root.get_int("expert_repin_swaps", expert_repin_swaps);
   expert_repin_min_hits = (int)doc.root.get_int("expert_repin_min_hits", expert_repin_min_hits);

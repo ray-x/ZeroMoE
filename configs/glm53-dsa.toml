@@ -1,6 +1,7 @@
 # GLM 5.3 DSA experimental starter profile, derived from the current dual-GPU
 # benchmark recipe. Validate model and mirror paths and memory fit on your host.
 model_path = "/path/to/model-or-shard-directory"
+ram_preload_all_experts = false  # keeps the setup these numbers were measured with; the default is now true
 mirror_model_path = "/path/to/mirror-model-directory"
 # dense_model_path = "/path/to/local-resource"
 log_path = "logs/glm53_dsa_graph2gpu_tke.log"

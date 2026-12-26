@@ -305,6 +305,12 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
   int strict_pin_failures = 0;
   int tier1_pin_fail = 0, tier2_pin_fail = 0;
   std::vector<StreamingEngine::UsageEntry> strategy_test_manifest;
+  if (config.full_moe_residency_auto &&
+      (!ram_mgr.vram_cache || ram_mgr.vram_cache->expert_vram_cache_cap == 0 || graph_ram_cache ||
+       !gpu.topology.expert_size_class_layout)) {
+    drop_auto_full_residency("no size-class VRAM expert cache");
+    return preload_experts();
+  }
   if (config.require_full_moe_residency) {
     if (!config.ram_preload_all_experts)
       return std::unexpected("require_full_moe_residency requires ram_preload_all_experts=true");
@@ -1764,6 +1770,10 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
                 ++fit_left[slot.pool_id];
             long dyn_fit = 0;
             for (const auto &[pool, fit] : fit_left) dyn_fit += fit;
+            if (config.full_moe_ddr_backup_slots >= dyn_fit && config.full_moe_residency_auto) {
+              drop_auto_full_residency("too few dynamic VRAM slots");
+              return preload_experts();
+            }
             if (config.full_moe_ddr_backup_slots >= dyn_fit)
               return std::unexpected(
                   "full_moe_ddr_backup_slots must be below the fitted dynamic "
@@ -1771,6 +1781,17 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
             for (const auto &[pool, fit] : fit_left)
               bounded_vram_only_pool[pool] = zeromoe::memory::boot_vram_only_slots(
                   fit, (int)dyn_fit, config.full_moe_ddr_backup_slots);
+            // Default preload: the hottest experts of each size class take its
+            // dynamic slots, whatever their layer. An explicit configuration
+            // keeps filling layers in ascending order.
+            std::unordered_map<int, int> ranked_assigned;
+            if (config.full_moe_residency_auto) {
+              std::unordered_map<int, int> room, pool_left = fit_left;
+              for (int layer : layers)
+                room[layer] = is_cpu_affinity_layer(layer)
+                                  ? 0 : (int)by_layer[layer].size() - pin_start[layer];
+              rank_remaining(pin_start, room, dyn_fit, ranked_assigned, &pool_left);
+            }
             std::unordered_map<int, int> pool_seen;
             for (int layer : layers) {
               if (is_cpu_affinity_layer(layer)) continue;
@@ -1778,7 +1799,9 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
               const int pins = pin_start.count(layer) ? pin_start[layer] : 0;
               const int n_ex = (int)by_layer[layer].size();
               const int avail = std::max(0, n_ex - pins);
-              const int assigned = std::min(avail, fit_left[pool]);
+              const int assigned = std::min(
+                  config.full_moe_residency_auto ? std::min(avail, ranked_assigned[layer]) : avail,
+                  fit_left[pool]);
               fit_left[pool] -= assigned;
               const int seen_before = pool_seen[pool];
               const int vonly =
@@ -1839,12 +1862,56 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
               std::numeric_limits<size_t>::max() - required_ram_bytes)
             return std::unexpected("full-residency DDR+swap byte estimate overflowed");
           required_ram_bytes += swap_token_bytes;
+          if (config.full_moe_residency_auto) {
+            // Does not fit: leave the coldest experts on storage. by_layer is
+            // sorted hottest first, so each layer loses the end of its list.
+            const size_t budget = ram_mgr.ram_expert_budget_bytes;
+            const size_t max_slots = ram_mgr.configured_total_experts > 0
+                ? (size_t)ram_mgr.configured_total_experts : std::numeric_limits<size_t>::max();
+            const size_t headroom = (size_t)(config.full_moe_host_headroom_gb * 1.0e9);
+            auto over = [&] {
+              return required_ram_slots > max_slots || required_ram_bytes + headroom > budget;
+            };
+            std::vector<TierCand> coldest;
+            if (over())
+              for (int layer : layers)
+                if (!is_cpu_affinity_layer(layer)) {
+                  const int first = bounded_pins_layer[layer] + bounded_assigned[layer];
+                  for (int i = first; i < first + bounded_tail_layer[layer]; ++i)
+                    coldest.push_back({layer, i, by_layer[layer][i].count});
+                }
+            std::stable_sort(coldest.begin(), coldest.end(), [](const TierCand &a, const TierCand &b) {
+              return a.count != b.count ? a.count < b.count : a.idx > b.idx;
+            });
+            size_t left_out = 0;
+            uint64_t left_out_uses = 0, all_uses = 0;
+            for (const auto &c : coldest) {
+              if (!over()) break;
+              --bounded_tail_layer[c.layer];
+              --ram_caps[(size_t)c.layer];
+              --required_ram_slots;
+              required_ram_bytes -= engine.compute_expert_slab_bytes(c.layer);
+              left_out_uses += c.count;
+              ++left_out;
+            }
+            if (left_out > 0) {
+              for (int layer : layers)
+                for (const auto &e : by_layer[layer]) all_uses += e.count;
+              ram_mgr.partial_residency = true;
+              LOG_WARN("[PRELOAD-DEFAULT] %zu of %zu experts do not fit in VRAM + host RAM and stay on storage: the "
+                       "coldest ones, %.3f%% of the uses recorded in pin_file%s\n",
+                       left_out, layers.size() * (size_t)model_experts,
+                       all_uses > 0 ? 100.0 * (double)left_out_uses / (double)all_uses : 0.0,
+                       all_uses > 0 ? "" : " (no usage survey: the choice is arbitrary; set pin_file)");
+            }
+          }
           if (ram_mgr.configured_total_experts > 0 &&
-              required_ram_slots > (size_t)ram_mgr.configured_total_experts)
+              required_ram_slots > (size_t)ram_mgr.configured_total_experts) {
             return std::unexpected("full-residency DDR complement needs " +
                                    std::to_string(required_ram_slots) + " slots, exceeding " +
                                    std::to_string(ram_mgr.configured_total_experts) +
                                    " ram_cache_total_experts");
+          }
           const double headroom_bytes_f = config.full_moe_host_headroom_gb * 1.0e9;
           if (!std::isfinite(headroom_bytes_f) || headroom_bytes_f < 0.0 ||
               headroom_bytes_f > (double)std::numeric_limits<size_t>::max())
@@ -1858,7 +1925,7 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
                   ? std::numeric_limits<size_t>::max()
                   : required_ram_bytes + headroom_bytes;
           if (required_with_headroom_overflow ||
-              required_with_headroom > ram_mgr.ram_expert_budget_bytes)
+              required_with_headroom > ram_mgr.ram_expert_budget_bytes) {
             return std::unexpected("full-residency DDR complement plus " +
                                    std::to_string(config.full_moe_host_headroom_gb) +
                                    " GB prefill/request headroom requires " +
@@ -1870,6 +1937,7 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
                                    " GB total), exceeding safe byte budget " +
                                    std::to_string((double)ram_mgr.ram_expert_budget_bytes / 1.0e9) +
                                    " GB; increase compact VRAM placement or host budget");
+          }
           ram_mgr.full_residency_cap_by_layer = std::move(ram_caps);
           LOG_STREAM_INFO() << "[FULL-RESIDENCY-PLAN] DDR=" << required_ram_slots << " slots/"
                             << (double)(required_ram_bytes - swap_token_bytes) / 1.0e9
@@ -1897,6 +1965,8 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
                                 ? ram_mgr.full_residency_cap_by_layer[(size_t)layer]
                                 : layer_ram_limit(layer);
           ram_room[layer] = std::max(0, std::min(limit, n - s0));
+          if (ram_mgr.partial_residency && !aff)
+            ram_room[layer] = std::max(0, bounded_tail_layer[layer]);
           ram_budget +=
               (config.ram_preload_all_experts || selective_strategy_manifest)
                   ? ram_room[layer]
@@ -2575,7 +2645,7 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
     LOG_STREAM_INFO() << "[FULL-RESIDENCY-CHECK] resident=" << resident_experts << "/"
                       << total_experts << " identities; DDR=" << ddr_experts
                       << ", VRAM=" << vram_experts << ", missing=" << missing_experts << "\n";
-    if (missing_experts != 0)
+    if (missing_experts != 0 && !ram_mgr.partial_residency)
       return std::unexpected("full-residency verification found " +
                              std::to_string(missing_experts) + " cold experts: " + missing_sample);
     // Preload is complete and every expert is resident in VRAM+DDR. Enable
@@ -2584,6 +2654,7 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
     std::string swap_error;
     if (!ram_mgr.init_full_residency_swap(engine, &swap_error))
       return std::unexpected(swap_error);
+    if (ram_mgr.partial_residency) ram_mgr.rebase_preload_clocks(engine);
     gpu.topology.vram_swap_active = true;
   }
 

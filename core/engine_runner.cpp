@@ -13,6 +13,81 @@
 #include <omp.h>
 #endif
 
+// Default: hold every routed expert in VRAM + host RAM before the first request.
+// Runs after load_model() and before the expert caches are sized.
+void EngineRunner::apply_expert_preload_default() {
+  if (config.cpu_only || gpu.topology.devices.empty() ||
+      engine.model_file.architecture_config.n_experts <= 0 ||
+      config.deepseek_v41_strategy_test_isolation)
+    return;
+  if (!config.ram_preload_all_experts) {
+    if (config.ram_preload_all_experts_explicit)
+      return;
+    config.ram_preload_all_experts = true;
+    engine.qwen_ram_preload_all_experts = true;
+    LOG_INFO("[PRELOAD-DEFAULT] ram_preload_all_experts=true (unset in the config; set it to false to start cold)\n");
+  }
+  // DeepSeek V4.1 can also keep its evictable VRAM slots filled with experts
+  // that have no RAM copy, so capacity is VRAM + RAM. Leave any config that
+  // chose its own residency or uses an incompatible tier policy alone.
+  if (engine.family_ops.family != ModelFamily::DeepSeek_V41 ||
+      config.require_full_moe_residency_explicit || config.require_full_moe_residency ||
+      !config.pin_global_tiers || config.pin_strategy != "global_topn" ||
+      config.vram_preload_prefix_layers > 0 || config.expert_repin ||
+      config.expert_pin_release_prewarm || config.full_moe_vram_decode_dynamic_slots > 0)
+    return;
+  if (config.full_moe_vram_dynamic_slots <= 0) {
+    double slab_sum = 0.0, cache_gb = 0.0;
+    int moe_layers = 0;
+    for (int layer = 0; layer < (int)engine.layers_experts.size(); ++layer)
+      if (const size_t slab = engine.compute_expert_slab_bytes(layer)) {
+        slab_sum += (double)slab;
+        ++moe_layers;
+      }
+    for (const auto &g : config.gpus) cache_gb += std::max(0.0, g.moe_cache_gb);
+    // Most of the cache should be evictable. One RTX 3090, UD-IQ1_M, 1,903 slots:
+    // without a survey 811 / 1200 / 1700 dynamic slots decode at 10.5 / 12.9 /
+    // 14.7 tok/s; with one, 964 / 1697 decode at 12.2 / 14.9.
+    constexpr double evictable = 0.88;
+    const int slots = moe_layers > 0
+        ? (int)(evictable * cache_gb * 1.0e9 / (slab_sum / moe_layers)) : 0;
+    if (slots < 2) return;
+    config.full_moe_vram_dynamic_slots = slots;
+  }
+  if (config.full_moe_ddr_backup_slots <= 0) config.full_moe_ddr_backup_slots = 1;
+  if (config.full_moe_ddr_backup_slots >= config.full_moe_vram_dynamic_slots) return;
+  config.require_full_moe_residency = true;
+  config.full_moe_residency_auto = true;
+  // init_host_and_gpu() already copied these two from the config.
+  ram_mgr.move_on_promotion = false;
+  gpu.topology.reserve_vram_swap_spares = true;
+  LOG_INFO("[PRELOAD-DEFAULT] filling VRAM and host RAM with different experts: dynamic VRAM slots=%d, "
+           "RAM backups=%d\n", config.full_moe_vram_dynamic_slots, config.full_moe_ddr_backup_slots);
+}
+
+// The VRAM cache cannot run the default plan: undo it before anything is loaded.
+void EngineRunner::drop_auto_full_residency(const std::string &why) {
+  LOG_WARN("[PRELOAD-DEFAULT] cannot fill the evictable VRAM slots (%s); preloading pinned VRAM experts and host RAM "
+           "only\n", why.c_str());
+  config.require_full_moe_residency = false;
+  config.full_moe_residency_auto = false;
+  config.full_moe_ddr_backup_slots = 0;
+  ram_mgr.move_on_promotion = config.move_on_promotion;
+  ram_mgr.bounded_ddr_backups = false;
+  g_bounded_swap_stats.enabled = false;
+  gpu.topology.reserve_vram_swap_spares = false;
+  if (ram_mgr.vram_cache) {
+    ram_mgr.vram_cache->on_vram_evict = nullptr;
+    ram_mgr.vram_cache->on_vram_promote = nullptr;
+    ram_mgr.vram_cache->swap_buffer_deficit = nullptr;
+    ram_mgr.vram_cache->release_ddr_backup = nullptr;
+    if (config.vram_evict_demote_to_ram)
+      ram_mgr.vram_cache->on_vram_evict = [this](const VramEvictNotification &info) {
+        ram_mgr.demote_from_vram(engine, info.old_layer, info.old_expert, info.device_ptr, info.bytes, info.gpu_id);
+      };
+  }
+}
+
 std::expected<void, std::string> EngineRunner::apply_graph_tuning() {
   const FullGraphModel *model = engine.family_ops.graph_model;
   const bool cpu_only = config.cpu_only;
@@ -190,6 +265,7 @@ std::expected<void, std::string> EngineRunner::run() {
     return result;
   if (auto result = resolve_cuda_moe_graph_policy(); !result)
     return result;
+  apply_expert_preload_default();
   if (auto result = apply_graph_tuning(); !result)
     return result;
   if (auto result = resolve_cuda_moe_graph_policy(); !result)

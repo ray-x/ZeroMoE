@@ -3,6 +3,7 @@
 # loads: 84 GiB DDR pool + auto-sized hot sets (3090 ~21.9 GiB, 5060 Ti ~6.3 GiB) hold all 9,472 experts of layers 3-39.
 # The 5060 Ti is the CoreEngine (role dense+moe): dense weights, attention, KV. All settings come from this file.
 model_path = "/home/ray/vllm-workspace/GLM-5.3-GGUF-align"
+ram_preload_all_experts = false  # keeps the setup these numbers were measured with; the default is now true
 log_path = "logs/glm53_split40_a.log"
 cluster_layer_lo = 0
 cluster_layer_hi = 40

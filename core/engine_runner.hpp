@@ -61,6 +61,8 @@ private:
   std::expected<void, std::string> init_host_and_gpu();
   std::expected<void, std::string> load_model();
   std::expected<void, std::string> apply_graph_tuning();
+  void apply_expert_preload_default();
+  void drop_auto_full_residency(const std::string &why);
   std::expected<void, std::string> plan_expert_cache();
   std::expected<void, std::string>
   resolve_cuda_moe_graph_policy(bool final_placement = false);

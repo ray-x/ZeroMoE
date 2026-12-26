@@ -322,6 +322,11 @@ public:
   };
   std::atomic<bool> full_residency_swap_ready_{false};
   bool disable_reactive_promotion_ = false;
+  // Swap mode with some experts left on storage (the default preload when the
+  // model does not fit). Every host buffer is in use, so a storage miss must
+  // replace a resident RAM expert and a write-back without a free buffer is
+  // dropped: neither may allocate.
+  bool partial_residency = false;
   std::vector<int> full_residency_runtime_cap_;
   std::unordered_map<size_t, std::vector<SwapHostBuffer>> swap_free_buffers_;
 
@@ -972,6 +977,11 @@ public:
           break;
         }
       }
+    }
+    if (!have && partial_residency) {
+      perf().n_vram_evict_demote_skipped.fetch_add(1, std::memory_order_relaxed);
+      if (prev_dev >= 0) cudaSetDevice(prev_dev);
+      return;
     }
     if (!have) {
       // Defensive fallback: should not happen once the per-size-class tokens
@@ -3010,7 +3020,10 @@ public:
     // (a slot mid-claim by someone else must never be reused).
     int lru_idx = -1;
     uint64_t lru_score = 0;
+    const bool resident_only =
+        partial_residency && full_residency_swap_ready_.load(std::memory_order_acquire);
     for (size_t i = 0; i < cap; ++i) {
+      if (resident_only && !layer_slots[i].slab_buffer) continue;
       bool excluded = extra_exclude &&
                       std::find(extra_exclude->begin(), extra_exclude->end(),
                                 i) != extra_exclude->end();
@@ -3628,6 +3641,23 @@ public:
   static uint64_t preload_clock_bonus(uint64_t history_count) {
     if (history_count == 0) return 0;
     return kHistoryRetentionClock + std::min<uint64_t>(history_count, uint64_t{1} << 20) * kHistoryCountStep;
+  }
+  // Partial residency: storage misses keep replacing RAM experts, so the bonus
+  // above would evict the experts this session uses (they lost it) and keep
+  // untouched survey experts. Keep the survey order, coldest first, but as
+  // ordinary clock values: any later use is newer than all of them.
+  void rebase_preload_clocks(StreamingEngine &engine) {
+    RAM_TIMED_LOCK(lock);
+    std::vector<MoEExpertBlock *> slots;
+    for (auto &layer_slots : engine.layers_experts)
+      for (auto &slot : layer_slots)
+        if (slot.expert_id != -1) slots.push_back(&slot);
+    std::stable_sort(slots.begin(), slots.end(), [](const MoEExpertBlock *a, const MoEExpertBlock *b) {
+      return a->last_used_clock < b->last_used_clock;
+    });
+    uint64_t clock = 0;
+    for (MoEExpertBlock *slot : slots) slot->last_used_clock = ++clock;
+    global_clock = std::max(global_clock, clock);
   }
   void preload_ram_slot(StreamingEngine &engine, int layer, int expert_id,
                         size_t slot_idx, uint64_t history_count = 0) {
