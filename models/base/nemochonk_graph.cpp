@@ -1028,8 +1028,8 @@ bool nemochonk_graph_prepare(StreamingEngine &engine, int tokens, int position) 
         prefill.reset();  // return its workspace before the cache takes the free VRAM
         decode.reset();
         reset_windows();
-        // The configured reserve holds the graphs of one and two tokens; every further window size needs its own.
-        const size_t reserve = phase.reserve_bytes + (m.after.size() > 1 ? (m.after.size() - 1) * kWindowGraphBytes : 0);
+        // The configured reserve covers plain decoding; every window size of speculative decoding adds a graph.
+        const size_t reserve = phase.reserve_bytes + m.after.size() * kWindowGraphBytes;
         m.phase_unavailable = !m.phase_cache.prepare_decode(
             engine, m.offload.store(), m.cuda, engine.gpu->get_core_device(), phase.bytes, reserve,
             settings().tun.offload_usage_file.value, [&](int l, int e) { return !m.spec.moe(l) || m.hot[0].has(l, e) || m.hot[1].has(l, e); });
