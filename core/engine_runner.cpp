@@ -369,10 +369,6 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
   engine.dsv41_kv_window_format = zeromoe::dsv41::kv_format_from_name(config.dsv41_kv_window_format.c_str());
   engine.dsv41_kv_compressed_format = zeromoe::dsv41::kv_format_from_name(config.dsv41_kv_compressed_format.c_str());
   engine.dsv41_kv_index_format = zeromoe::dsv41::kv_format_from_name(config.dsv41_kv_index_format.c_str());
-  if (engine.dsv41_kv_window_format || engine.dsv41_kv_compressed_format || engine.dsv41_kv_index_format)
-    std::printf("[DSV41-KV] window=%s compressed=%s index=%s (values encoded and decoded; buffers stay F16/F32)\n",
-                config.dsv41_kv_window_format.c_str(), config.dsv41_kv_compressed_format.c_str(),
-                config.dsv41_kv_index_format.c_str());
   engine.dsv41_prefill_graph_staging_slots = config.deepseek_prefill_graph_staging_slots;
   engine.dsv41_prefill_graph_attn_sub = config.deepseek_prefill_graph_attn_sub;
   engine.dsv41_prefill_graph_moe_sub = config.deepseek_prefill_graph_moe_sub;

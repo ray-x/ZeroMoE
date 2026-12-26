@@ -839,17 +839,22 @@ ggml_tensor *build_grouped_outproj(DecodeGraph &g, ggml_tensor *context,
   return out ? ggml_reshape_1d(g.ctx, out, g.D) : nullptr;
 }
 
-// Opt-in attention-state formats (dsv41_kv_codec.hpp), applied where a key is produced.
+// Attention-state formats (dsv41_kv_codec.hpp), applied where a key is produced.
 ggml_tensor *kvq(DecodeGraph &g, ggml_tensor *x, int format) {
   return zeromoe::dsv41::kv_apply(g.ctx, g.sched, g.cuda, x, format);
 }
 
-// The host attention path stores F32 keys only: refuse it rather than ignore a requested format.
-bool kv_formats_block_host_attention(const DecodeGraph &g, int layer) {
+// The model was trained with MXFP4 index queries as well as keys; other index formats keep the queries as they are.
+ggml_tensor *index_query(DecodeGraph &g, ggml_tensor *iq) {
+  const int f = g.engine->dsv41_kv_index_format;
+  return f == (int)zeromoe::dsv41::KvFormat::MxFp4 ? kvq(g, iq, f) : iq;
+}
+
+// The host attention path keeps F32 keys whatever format is set.
+void kv_formats_warn_host_attention(const DecodeGraph &g, int layer) {
   const auto &e = *g.engine;
-  if (!e.dsv41_kv_window_format && !e.dsv41_kv_compressed_format && !e.dsv41_kv_index_format) return false;
-  LOG_ERROR("[DSV41-KV] layer %d fell back to host attention, which has no dsv41_kv_*_format support\n", layer);
-  return true;
+  if (e.dsv41_kv_window_format || e.dsv41_kv_compressed_format || e.dsv41_kv_index_format)
+    LOG_WARN("[DSV41-KV] layer %d uses host attention: its decode keys stay F32, dsv41_kv_*_format is not applied\n", layer);
 }
 
 // Raw-SWA attention on the device (V4.1 layers with compress ratio 0):
@@ -1014,7 +1019,9 @@ bool build_indexer(DecodeGraph &g, const QkvNodes &n, const std::string &p, int 
   auto *ww = weight(g, p + "indexer.proj.weight");
   if (!wq || !ww || !cs.ikeys_cur) return false;
   auto *iq = ggml_reshape_3d(g.ctx, ggml_mul_mat(g.ctx, wq, n.qlr), ikd, ih, 1);
-  iq = ggml_reshape_2d(g.ctx, comp_rope(g, iq, g.raw_pos, ikd - g.qk_rope, false), ikd, ih);
+  iq = index_query(g, comp_rope(g, iq, g.raw_pos, ikd - g.qk_rope, false));
+  if (!iq) return false;
+  iq = ggml_reshape_2d(g.ctx, iq, ikd, ih);
   auto *iw = ggml_reshape_2d(g.ctx, ggml_mul_mat(g.ctx, ww, n.normed), 1, ih);
   const float scale = 1.0f / std::sqrt(float(ikd * ih));
   const bool reference_indexer = (cs.ratio == 2 ||
@@ -1241,8 +1248,9 @@ bool build_indexer_n(DecodeGraph &g, const QkvNodes &n, const std::string &p, in
   auto *wq = weight(g, p + "indexer.attn_q_b.weight");
   auto *ww = weight(g, p + "indexer.proj.weight");
   if (!wq || !ww || !cs.ikeys_cur) return false;
-  auto *iq = comp_rope(g, ggml_reshape_3d(g.ctx, ggml_mul_mat(g.ctx, wq, n.qlr), ikd, ih, S), g.raw_pos,
-                       ikd - g.qk_rope, false);                                   // [ikd, ih, S]
+  auto *iq = index_query(g, comp_rope(g, ggml_reshape_3d(g.ctx, ggml_mul_mat(g.ctx, wq, n.qlr), ikd, ih, S), g.raw_pos,
+                                     ikd - g.qk_rope, false));                    // [ikd, ih, S]
+  if (!iq) return false;
   auto *iw = ggml_reshape_3d(g.ctx, ggml_mul_mat(g.ctx, ww, n.normed), 1, ih, S);
   auto *sc = ggml_mul_mat(g.ctx, cs.ikeys_cur, ggml_reshape_2d(g.ctx, iq, ikd, (int64_t)ih * S));
   sc = ggml_mul(g.ctx, ggml_relu(g.ctx, ggml_reshape_3d(g.ctx, sc, cs.cap + 1, ih, S)), iw);
@@ -1335,7 +1343,7 @@ ggml_tensor *attention(DecodeGraph &g, ggml_tensor *cur, int layer) {
     }
     // Host path: dsv4_attention_gguf owns the projections, the window cache
     // and the grouped output projection.
-    if (kv_formats_block_host_attention(g, layer)) return nullptr;
+    kv_formats_warn_host_attention(g, layer);
     auto *out = ggml_map_custom1(g.ctx, cur, swa_node, 1, site);
     if (!out) return nullptr;
     ggml_backend_sched_set_tensor_backend(g.sched, out, g.cpu);
@@ -1366,7 +1374,7 @@ ggml_tensor *attention(DecodeGraph &g, ggml_tensor *cur, int layer) {
 
   // Compressed layers: projections on the device, the stateful compressed
   // cache / indexer / head attention in the host context node.
-  if (kv_formats_block_host_attention(g, layer)) return nullptr;
+  kv_formats_warn_host_attention(g, layer);
   const auto *qa = resident(*g.engine, p + "attn_q_a.weight");
   if (!qa || qa->meta.shape.size() < 2) return nullptr;
   const int ql = (int)qa->meta.shape[1];
@@ -1635,6 +1643,10 @@ bool build(DecodeGraph &g) {
         stage = std::max(stage, std::max((size_t)ggml_nelements(g.wb16), (size_t)ggml_nelements(g.wb32)));
         g.raw_stage.resize(stage);
         g.comp_stage_f32.resize(stage);
+        LOG_INFO("[DSV41-KV] key formats: window=%s compressed=%s index=%s (encoded and decoded; buffers stay F16/F32)\n",
+                 zeromoe::dsv41::kv_format_name(e.dsv41_kv_window_format),
+                 zeromoe::dsv41::kv_format_name(e.dsv41_kv_compressed_format),
+                 zeromoe::dsv41::kv_format_name(e.dsv41_kv_index_format));
         LOG_INFO("[GGML-DSV41-DECODE] device attention: raw-SWA layers=%zu compressed layers=%zu "
                  "sources=%zu top_k=%d window=%d (%.1f MiB)\n", g.raw_k.size(), g.comp_kall.size(),
                  g.comp_src.size(), g.comp_topk, window,

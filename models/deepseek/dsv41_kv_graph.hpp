@@ -25,7 +25,7 @@ inline ggml_tensor *kv_apply(ggml_context *ctx, ggml_backend_sched_t sched, ggml
                  ggml_type_name(x->type));
     return nullptr;
   }
-  static const int ids[kKvFormats] = {0, 1, 2, 3, 4, 5};
+  static const int ids[kKvFormats] = {0, 1, 2, 3, 4, 5, 6, 7};
   static zeromoe::graph::CudaDeviceOpContext ops[kKvFormats];
   auto &op = ops[format];
   op.enqueue = kv_roundtrip_enqueue;

@@ -1,9 +1,20 @@
 #pragma once
-// DeepSeek V4.1 attention-state formats (opt-in): one row in, its encode -> decode result out. Any format can be used
-// for any of the three caches (window keys, compressed keys, index keys). The same code runs on the host
+// DeepSeek V4.1 attention-state formats: one row in, its encode -> decode result out. Any format can be used for any of
+// the three caches (window keys, compressed keys, index keys). The same code runs on the host
 // (tests/dsv41_kv_codec_test.cpp) and on the GPU (kernels/models/dsv41_kv_codec.cu).
 //
-//   f8_e4m3      E4M3 codes, one power-of-two scale per 32 values (ggml's F8_E4M3 has the same codes and no scales)
+// The model's own formats, with the rounding of DeepSeek's inference/kernel.py (act_quant, fp4_act_quant):
+//   f8_e4m3      window keys: E4M3 codes, one power-of-two scale per 32 values
+//   fp4_e4m3     compressed keys: E2M1 codes, one E4M3 scale per 16 values (NVFP4 without its global scale)
+//   mxfp4        index keys and index queries: E2M1 codes, one power-of-two scale per 32 values
+//
+// Why FP4 although other 4-bit formats have a lower error on random data: V4.1 was trained for it. The technical report
+// (arXiv 2609.19969, section 2.4.4) uses quantization-aware training for the FP4 compressed keys and takes over V4's
+// FP4-trained indexer queries and keys; it keeps the window in FP8 "due to its sensitivity to quantization". The keys
+// are rounded after RoPE. This holds for V4.1 only: do not assume it for another model family without its own source.
+// Packed, compressed (288 B) and index (68 B) rows give the report's 890 bytes per token.
+//
+// Alternatives, not trained for:
 //   turboquant4 turboquant5 turboquant6   4, 5 or 6 bits per value plus one F16 norm per 128 values
 //                (llama-cpp-turboquant GGML_TYPE_TURBO4_0, _TURBO5_0, _TURBO6_0)
 //   iq4_nl       16 fixed levels and one F16 scale per 32 values (ggml's quantize_iq4_nl; beats q4_0 and q4_1)
@@ -19,18 +30,22 @@
 
 namespace zeromoe::dsv41 {
 
-enum class KvFormat : int { Native = 0, Fp8, Turbo4, Turbo5, Turbo6, IQ4_NL };
-constexpr int kKvFormats = 6;
+enum class KvFormat : int { Native = 0, Fp8, Turbo4, Turbo5, Turbo6, IQ4_NL, Fp4E4m3, MxFp4 };
+constexpr int kKvFormats = 8;
 constexpr int kKvScaleBlock = 32;
 constexpr int kKvGroup = 128;  // no format couples values across groups of 128
 
-#define DSV41_KV_FORMAT_NAMES "native, f8_e4m3, turboquant4, turboquant5, turboquant6, iq4_nl"
+#define DSV41_KV_FORMAT_NAMES "native, f8_e4m3, turboquant4, turboquant5, turboquant6, iq4_nl, fp4_e4m3, mxfp4"
+
+inline const char *kv_format_name(int f) {
+  const char *names[kKvFormats] = {"native", "f8_e4m3", "turboquant4", "turboquant5", "turboquant6", "iq4_nl", "fp4_e4m3",
+                                   "mxfp4"};
+  return f >= 0 && f < kKvFormats ? names[f] : "?";
+}
 
 // Settings name -> KvFormat, -1 when unknown.
 inline int kv_format_from_name(const char *name) {
-  const char *names[kKvFormats] = {"native", "f8_e4m3", "turboquant4", "turboquant5",
-                                     "turboquant6", "iq4_nl"};
-  for (int i = 0; i < kKvFormats; ++i) if (!strcmp(name, names[i])) return i;
+  for (int i = 0; i < kKvFormats; ++i) if (!strcmp(name, kv_format_name(i))) return i;
   return -1;
 }
 
@@ -58,15 +73,45 @@ DSV41_HD inline float kv_e4m3(float v) {
   return copysignf(q, v);
 }
 
-// One power-of-two scale puts the block maximum in (224, 448].
-DSV41_HD inline void kv_f8_block(const float *in, float *out) {
-  float m = 0.0f;
-  for (int i = 0; i < kKvScaleBlock; ++i) m = fmaxf(m, fabsf(in[i]));
+// Smallest power of two >= x, x a positive normal number.
+DSV41_HD inline float kv_pow2_ceil(float x) {
   int e = 0;
-  const float f = frexpf(m / 448.0f, &e);
-  if (f == 0.5f) --e;               // ceil(log2(m / 448))
-  const float scale = ldexpf(1.0f, e), inv = ldexpf(1.0f, -e);
-  for (int i = 0; i < kKvScaleBlock; ++i) out[i] = m > 0.0f ? kv_e4m3(in[i] * inv) * scale : 0.0f;
+  const float f = frexpf(x, &e);
+  return ldexpf(1.0f, f == 0.5f ? e - 1 : e);
+}
+
+// Nearest E2M1 value (0 .5 1 1.5 2 3 4 6), ties to the even code; |v| above 6 saturates.
+DSV41_HD inline float kv_e2m1(float v) {
+  const float a = fabsf(v);
+  const float q = a <= 0.25f ? 0.0f : a < 0.75f ? 0.5f : a <= 1.25f ? 1.0f : a < 1.75f ? 1.5f
+                : a <= 2.5f ? 2.0f : a < 3.5f ? 3.0f : a <= 5.0f ? 4.0f : 6.0f;
+  return copysignf(q, v);
+}
+
+DSV41_HD inline float kv_absmax(const float *in, int n) {
+  float m = 0.0f;
+  for (int i = 0; i < n; ++i) m = fmaxf(m, fabsf(in[i]));
+  return m;
+}
+
+// act_quant(x, 32, power-of-two scales); 1e-4 and the two floors below are the reference's.
+DSV41_HD inline void kv_f8_block(const float *in, float *out) {
+  const float s = kv_pow2_ceil(fmaxf(kv_absmax(in, 32), 1e-4f) * (1.0f / 448.0f));
+  for (int i = 0; i < 32; ++i) out[i] = kv_e4m3(in[i] / s) * s;
+}
+
+// fp4_act_quant(x, 32, E8M0 scales)
+DSV41_HD inline void kv_mxfp4_block(const float *in, float *out) {
+  const float s = kv_pow2_ceil(fmaxf(kv_absmax(in, 32), 6.0f * 1.1754943508222875e-38f) * (1.0f / 6.0f));
+  for (int i = 0; i < 32; ++i) out[i] = kv_e2m1(in[i] / s) * s;
+}
+
+// fp4_act_quant(x, 16, E4M3 scales), two groups
+DSV41_HD inline void kv_fp4_e4m3_block(const float *in, float *out) {
+  for (int g = 0; g < 32; g += 16) {
+    const float s = kv_e4m3(fmaxf(kv_absmax(in + g, 16), 6.0f / 512.0f) / 6.0f);
+    for (int i = g; i < g + 16; ++i) out[i] = kv_e2m1(in[i] / s) * s;
+  }
 }
 
 // TurboQuant as in llama-cpp-turboquant (ggml/src/ggml-turbo-quant.c): per group of 128,
@@ -184,7 +229,9 @@ DSV41_HD inline void kv_roundtrip_group(const float *in, float *out, int n, KvFo
   if (kv_is_turbo(f)) { kv_turbo(in, out, 4 + (int)f - (int)KvFormat::Turbo4); return; }
   if (f == KvFormat::Native) { for (int i = 0; i < n; ++i) out[i] = in[i]; return; }
   for (int b = 0; b < n; b += kKvScaleBlock) {
-    if (f == KvFormat::IQ4_NL) kv_iq4_nl(in + b, out + b);
+    if (f == KvFormat::Fp4E4m3) kv_fp4_e4m3_block(in + b, out + b);
+    else if (f == KvFormat::MxFp4) kv_mxfp4_block(in + b, out + b);
+    else if (f == KvFormat::IQ4_NL) kv_iq4_nl(in + b, out + b);
     else kv_f8_block(in + b, out + b);
   }
 }

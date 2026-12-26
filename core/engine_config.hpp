@@ -91,10 +91,11 @@ struct EngineConfig {
   // "auto" (default): "split" when the decode CPU lane is on (graph_cache_moe_cpu_cold_decode, default on), else "h2d".
   std::string deepseek_v41_decode_moe_strategy = "auto";
   // DeepSeek V4.1 attention-state formats, each one of DSV41_KV_FORMAT_NAMES (models/deepseek/dsv41_kv_codec.hpp).
-  // "native" keeps F16 window and compressed keys and F32 index keys.
-  std::string dsv41_kv_window_format = "native";
-  std::string dsv41_kv_compressed_format = "native";
-  std::string dsv41_kv_index_format = "native";
+  // The defaults are the formats the model was trained with (arXiv 2609.19969, 2.4.4); "native" keeps F16 window and
+  // compressed keys and F32 index keys. The buffers stay F16/F32 either way.
+  std::string dsv41_kv_window_format = "f8_e4m3";
+  std::string dsv41_kv_compressed_format = "fp4_e4m3";
+  std::string dsv41_kv_index_format = "mxfp4";
   // Benchmark isolation: pin the startup VRAM hot set, reserve the configured
   // dynamic slots, and flush only those dynamic identities between requests.
   bool deepseek_v41_strategy_test_isolation = false;
