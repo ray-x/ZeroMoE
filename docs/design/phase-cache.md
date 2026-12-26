@@ -39,7 +39,10 @@ generation; release refuses while any graph borrower remains. Graph reuse checks
 and placement generation, and GLM's run paths reject stale bindings before executing. MiMo re-prepares before
 execution. Old captured graphs are retired with their schedulers instead of replayed against recycled addresses.
 
-If allocation headroom or pinned DDR sources are unavailable, the extension stays disabled and execution uses
+A refill can find less free VRAM than the first fill (a 2,048-token prompt batch leaves about 200 MB of device buffers behind). It then keeps the
+experts that fit, drops the last slots of the fullest layers, and tries the dropped experts again at the next refill.
+
+If no expert fits, the allocation fails, or pinned DDR sources are unavailable, the extension stays disabled and execution uses
 the permanent cache. No SSD read is issued to make an extension fit. This guarantee concerns extension refills:
 a model whose normal DDR+VRAM placement is incomplete may still have its existing demand misses.
 

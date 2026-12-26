@@ -54,10 +54,26 @@ IQ2_XXS (104.9 GiB); shard hashes in `docs/models/nemochonk-flash.md`. **Host:**
 | Same config, 3090 alone | `c22866e0` | 43.3 | **16.30** |
 | Same config, both GPUs, 2,663-token prompt + 64 free-running tokens | `c22866e0` | **145.5** | 18.62 |
 
+**Expert swapping and direct loading (2026-12-26, `67fece40`, on by default), current numbers:** `bench/prompts/mtp_suite`, free-running, context 2048,
+`--verbosity 3`, harmonic mean over the prompts, one value per launch. Host A: Xeon W-2235, local model files, 10 threads, governor `performance`. Host B: 9
+threads, governor **`powersave`** (the other host B rows in this section used `performance`).
+
+| Host and test | Fixed list | Swapping | Swapping + MTP |
+|---|---|---|---|
+| A, 3090 + 5060 Ti, 6 prompts x 200 | 16.14, 16.17 | **19.49, 19.48** | 19.14 |
+| A, 3090 + 5060 Ti, 2 prompts x 1,000 | 15.56 | **19.13** | - |
+| A, 3090 + 5060 Ti, session of short and 2,862-token prompts, context 4096, `67bdc0b0` (long prompts read at 168 tok/s) | 15.29 | **18.71** | - |
+| B, the same session, `67bdc0b0` (long prompts read at 154 tok/s) | - | **19.03** | 17.20 |
+| A, 3090 alone, 2 prompts x 200 | 14.41 | **18.45** | - |
+| B, 3090 + 2080 Ti, 6 prompts x 200 | 16.82, 16.81 | **19.91, 19.91** | 20.43; `e933578e`: 20.23, 20.30, 20.24 |
+
+MiMo V2.6 Flash 3-bit uses the same phase cache (2,048 MiB, 64 tokens, host B): 14.53, 14.65 at `67bdc0b0` (`powersave`), 14.67 on master before
+the NemoChonk work.
+
 **36-prompt expert ranking (2026-12-26):** six held-out prompts x 300 tokens, both GPUs: 15.29, 15.32 with the 10-prompt ranking, **16.49, 15.96**
 with the 36-prompt ranking (about +6%).
 
-**MTP (2026-12-26, `59e46c49`, off by default):** draft `mtp-NemoChonk-Flash-422B-A24B-Preview-MXFP4.gguf` (9.44 GB), one draft token, six
+**MTP before swapping (2026-12-26, `59e46c49`, off by default):** draft `mtp-NemoChonk-Flash-422B-A24B-Preview-MXFP4.gguf` (9.44 GB), one draft token, six
 prompts of `bench/prompts/mtp_suite` x 200 tokens, context 2048, one value per launch:
 
 | Host | Plain | Draft on the second GPU | Draft experts on the CPU |

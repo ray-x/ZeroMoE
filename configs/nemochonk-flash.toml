@@ -23,6 +23,7 @@ graph_gpu_assist2_slots = 1                 # the same for the second GPU
 graph_assist_cost_us = "280,500,1000"       # CPU, 3090, 2080 Ti: microseconds per expert
 graph_prefill_chunk = 2048                  # 2,663-token prompt: 145 tok/s, against 72 with 512
 graph_phase_cache_mib = 12288               # after prefill, fill the VRAM it used with more hot experts
+# expert_promotion = "off"                  # default "auto": those experts follow the text during decode (+18-23%)
 
 [[gpus]]
 device_id = 0
