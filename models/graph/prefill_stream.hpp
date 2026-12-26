@@ -39,7 +39,7 @@ struct ExpertLocation;
 class GpuTopology;
 struct MoEExpertBlock;
 
-namespace zeromoe::graph::prefill {
+namespace zeromoe::graph::prefill_stream {
 
 // ---- graph handle -------------------------------------------------------------------------------------------------
 struct StreamGraph {
@@ -241,4 +241,4 @@ ExpertLocation *upload_balanced(GpuTopology &topo, const std::vector<ExpertSlotP
                                 int layer, const PrefetchGate::Item &item, bool prefer_bounce,
                                 bool stop_if_present = false);
 
-}  // namespace zeromoe::graph::prefill
+}  // namespace zeromoe::graph::prefill_stream_stream

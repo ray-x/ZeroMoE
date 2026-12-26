@@ -15,7 +15,7 @@
 
 extern "C" cudaStream_t zeromoe_ggml_backend_cuda_get_stream(ggml_backend_t backend);
 
-namespace zeromoe::graph::prefill {
+namespace zeromoe::graph::prefill_stream {
 namespace {
 
 // ggml may be capturing the split into a CUDA graph; events then need the external form.
@@ -556,6 +556,6 @@ bool PrefetchGate::enqueue(const ggml_tensor *, void *stream, void *user) {
   return true;
 }
 
-}  // namespace zeromoe::graph::prefill
+}  // namespace zeromoe::graph::prefill_stream_stream
 
 #endif  // ZEROMOE_USE_GGML_CUDA

@@ -728,7 +728,7 @@ bool v41_bind_shape_leaves(FullGraph &g) {
   return true;
 }
 
-namespace stream = zeromoe::graph::prefill;
+namespace stream = zeromoe::graph::prefill_stream;
 
 // The view of this graph that the shared prefill code works on.
 stream::StreamGraph v41_stream(const FullGraph &g, ggml_context *ctx = nullptr) {
