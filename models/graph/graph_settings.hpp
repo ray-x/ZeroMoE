@@ -916,7 +916,7 @@ inline const std::vector<Override> &family_overrides() {
       {Family::Glm, "mtp_cpu_experts", 1,
        "the NextN layer's routed experts are 96% of the draft and cost ~2 ms per draft step on the CPU; in VRAM they displace ~650 hot experts (docs/models/glm53-flash.md)"},
       {Family::NemoChonk, "mtp_prompt_window", 256,
-       "the draft layer reads the prompt one token per step, a few milliseconds each"},
+       "the draft layer reads the prompt two tokens per step, a few milliseconds each"},
       {Family::Glm, "alloc_floor_mib", 2048,
        "GLM keeps a 2 GiB graph allocator admission floor by default"},
   };
