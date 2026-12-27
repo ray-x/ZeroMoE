@@ -27,12 +27,16 @@
 extern "C" bool zeromoe_zm_lane_export(const float * x, float * x_dev, float * x_host, int n_x,
                                        const int * ids, int * ids_host, const float * w, float * w_host,
                                        int n_rows, const int * pos, int * pos_host,
-                                       void * ready_dev, const void * epoch_dev, void * stream) ZM_WEAK;
+                                       void * ready_dev, void * turn_dev, void * stream) ZM_WEAK;
+extern "C" bool zeromoe_zm_lane_join(const int * ids, const float * cpu_mask, int n_rows, float * out,
+                                     const float * host_dev, int d, const void * turn_dev, const void * done_dev,
+                                     void * failed_dev, void * stream) ZM_WEAK;
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cuda.h"
 #include "memory_guard.hpp"
 #include <cuda_runtime.h>
+#include <immintrin.h>
 #include "qwen4exp_stage_pool.hpp"
 #include "moe_routed_ggml.hpp"
 #include "pilot_ridge.hpp"
@@ -98,6 +102,7 @@ struct EarlyReadyLane {
   ggml_backend_buffer_t device_buffer = nullptr;
   ggml_backend_buffer_t output_device_buffer = nullptr;
   ggml_backend_buffer_t tables_device_buffer = nullptr;
+  ggml_backend_buffer_t turn_device_buffer = nullptr;
   ggml_backend_buffer_t prediction_buffer = nullptr;
   ggml_backend_buffer_t ridge_buffer = nullptr;
   ggml_backend_buffer_t prediction_marker_buffer = nullptr;
@@ -145,7 +150,7 @@ struct EarlyReadyLane {
   bool skip_all_hot = false;
   bool async_output_copy = false;
   // Device views of the pinned input/route buffers (zm_lane_export writes them).
-  float *input_dev_view = nullptr, *weights_dev_view = nullptr;
+  float *input_dev_view = nullptr, *weights_dev_view = nullptr, *output_dev_view = nullptr;
   int32_t *ids_dev_view = nullptr, *position_dev_view = nullptr;
   // Per output row (slot): whether the device copy / the host output may hold nonzero bits.
   std::vector<uint8_t> gpu_row_nonzero, host_row_nonzero;
@@ -159,6 +164,17 @@ struct EarlyReadyLane {
   uint32_t gate_token = 0, gate_pending = 0;
   bool gate_failed = false;
   bool resident_tables = false;
+  // One launch for the whole decode graph (docs/design/one-launch-decode.md): the layer does not end its CUDA graph for
+  // the CPU's rows. The fork publishes its turn number in `flags->ready`, run_joined() answers in `flags->done`, and
+  // `join`, a kernel in the same graph, waits for that answer if the layer routed to an expert on the CPU.
+  struct JoinFlags {
+    alignas(64) uint32_t ready;   // written by the GPU
+    alignas(64) uint32_t done;    // written by the CPU
+    alignas(64) uint32_t failed;  // written by the GPU: the CPU did not answer in time
+  };
+  JoinFlags *flags = nullptr, *flags_dev = nullptr;
+  uint32_t *turn_dev = nullptr;  // device memory: launches of the fork so far
+  ggml_tensor *join = nullptr;   // non-null = this mode
   std::vector<uint8_t> cold_mask;
   // Buffers owned on behalf of the builder (e.g. host copies of routing tables).
   std::vector<ggml_backend_buffer_t> extra_buffers;
@@ -218,6 +234,7 @@ struct EarlyReadyLane {
     if (device >= 0) cudaSetDevice(device);
     if (output_device_buffer) ggml_backend_buffer_free(output_device_buffer);
     if (tables_device_buffer) ggml_backend_buffer_free(tables_device_buffer);
+    if (turn_device_buffer) ggml_backend_buffer_free(turn_device_buffer);
     if (prediction_buffer) ggml_backend_buffer_free(prediction_buffer);
     if (ridge_buffer) ggml_backend_buffer_free(ridge_buffer);
     if (prediction_marker_buffer) ggml_backend_buffer_free(prediction_marker_buffer);
@@ -389,7 +406,8 @@ struct EarlyReadyLane {
     const size_t weight_off = id_off + align(rows * sizeof(int32_t));
     const size_t pos_off = weight_off + align(rows * sizeof(float));
     const size_t out_off = pos_off + 64;
-    const size_t pin_bytes = out_off + align(static_cast<size_t>(d) * rows * sizeof(float));
+    const size_t flags_off = out_off + align(static_cast<size_t>(d) * rows * sizeof(float));
+    const size_t pin_bytes = flags_off + sizeof(JoinFlags);
     cudaSetDevice(device);
     // No cudaEventBlockingSync on `ready`: the lane synchronizes on it once per
     // layer (48 times per decode token), and the blocking flag makes the host
@@ -409,6 +427,7 @@ struct EarlyReadyLane {
     ids = reinterpret_cast<int32_t *>(base + id_off);
     weights = reinterpret_cast<float *>(base + weight_off);
     position = reinterpret_cast<int32_t *>(base + pos_off);
+    flags = reinterpret_cast<JoinFlags *>(base + flags_off);
     pinned_buffer = ggml_backend_cpu_buffer_from_ptr(pinned.get(), pin_bytes);
     if (!pinned_buffer) return false;
     auto *x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d, 1, n_tok);
@@ -548,6 +567,24 @@ struct EarlyReadyLane {
         output_done.create(cudaEventDisableTiming, device) == cudaSuccess;
   }
 
+  // Call after prepare_gpu_output() and prepare_gpu_tables(). Returns the node that ends the CPU branch, or null when this
+  // lane needs the host between two launches.
+  ggml_tensor *prepare_join(ggml_backend_t backend, ggml_context *outer_ctx, ggml_tensor *fork) {
+    if (!zeromoe_zm_lane_export || !zeromoe_zm_lane_join || !gpu_output || !gpu_tables[3] || !fork || !fork->src[2] ||
+        d % 4 != 0 || !map_pinned_views())
+      return nullptr;
+    turn_device_buffer = ggml_backend_alloc_buffer(backend, 256);
+    if (!turn_device_buffer) return nullptr;
+    turn_dev = static_cast<uint32_t *>(ggml_backend_buffer_get_base(turn_device_buffer));
+    if (cudaSetDevice(device) != cudaSuccess || cudaMemset(turn_dev, 0, sizeof(uint32_t)) != cudaSuccess) return nullptr;
+    join = ggml_cpy(outer_ctx, gpu_output, gpu_output);
+    join->src[2] = fork->src[2];   // routed experts
+    join->src[3] = gpu_tables[3];  // 1 for the experts of the CPU
+    join->src[4] = fork;
+    join->extra = this;
+    return join;
+  }
+
   bool prepare_gpu_tables(ggml_backend_t backend, ggml_context *outer_ctx,
                           ggml_tensor *remap_gpu, ggml_tensor *remap_cpu,
                           ggml_tensor *mask_gpu, ggml_tensor *mask_cpu) {
@@ -670,10 +707,17 @@ struct EarlyReadyLane {
     weights_dev_view = reinterpret_cast<float *>(view(weights));
     ids_dev_view = reinterpret_cast<int32_t *>(view(ids));
     position_dev_view = reinterpret_cast<int32_t *>(view(position));
+    output_dev_view = reinterpret_cast<float *>(view(output->data));
+    flags_dev = reinterpret_cast<JoinFlags *>(view(flags));
     return true;
   }
 
   bool enqueue(const ggml_tensor *node, cudaStream_t stream) {
+    if (join && node == join)
+      return zeromoe_zm_lane_join(static_cast<const int *>(node->src[2]->data),
+                                  static_cast<const float *>(node->src[3]->data), k * n_tok,
+                                  static_cast<float *>(gpu_output->data), output_dev_view, d, turn_dev, &flags_dev->done,
+                                  &flags_dev->failed, stream);
     if (node->type == GGML_TYPE_I32 && stage_source) {
       GGML_ASSERT(cudaMemcpyAsync(prediction_ids, node->src[0]->data, k * sizeof(int32_t),
                     cudaMemcpyDeviceToHost, stream) == cudaSuccess);
@@ -710,8 +754,10 @@ struct EarlyReadyLane {
                   static_cast<const int *>(node->src[2]->data), ids_dev_view,
                   static_cast<const float *>(node->src[3]->data), weights_dev_view, int(rows),
                   node->src[4] ? static_cast<const int *>(node->src[4]->data) : nullptr,
-                  node->src[4] ? position_dev_view : nullptr, nullptr, nullptr, stream)
+                  node->src[4] ? position_dev_view : nullptr, join ? &flags_dev->ready : nullptr,
+                  join ? turn_dev : nullptr, stream)
                   ? cudaSuccess : cudaErrorUnknown, "fork export");
+      if (join) return true;
     } else {
       checked(cudaMemcpyAsync(node->data, node->src[0]->data, d * n_tok * sizeof(float),
                               cudaMemcpyDeviceToDevice, stream), "input snapshot");
@@ -1218,6 +1264,59 @@ struct EarlyReadyLane {
       cpu_samples.push_back(done - copied);
     shared_last_exit() = ggml_time_us();
     ++calls; completed = true;
+  }
+
+  // run() for a lane with `join`. The rest of the graph is already on its way, launched by another thread, so this makes
+  // no CUDA call: it could block behind the GPU, which is waiting for this function.
+  void run_joined() {
+    GGML_ASSERT(join && !completed);
+    ZE_NVTX("lane.run");
+    const int64_t start = ggml_time_us();
+    const uint32_t turn = static_cast<uint32_t>(calls) + 1;
+    {
+      ZE_NVTX("lane.wait_ready");
+      for (uint32_t spins = 1; __atomic_load_n(&flags->ready, __ATOMIC_ACQUIRE) != turn; ++spins) {
+        _mm_pause();
+        if ((spins & 0xfffff) == 0 && ggml_time_us() - start > 20'000'000)
+          GGML_ABORT("layer %d: no routes from the GPU after 20 s (turn %u, last %u)", trace_layer, turn, flags->ready);
+      }
+    }
+    const int64_t routed = ggml_time_us();
+    GGML_ASSERT(expected_pos < 0 || *position == expected_pos);
+    log_moe_route_trace_record(trace_layer, ids, k);
+    const int n_rows = k * n_tok;
+    int cold_count = 0;
+    for (int i = 0; i < n_rows; ++i) {
+      GGML_ASSERT(ids[i] >= 0 && ids[i] < n_experts);
+      if (!std::isfinite(weights[i])) report_nonfinite_weights(i, n_rows);
+      cold_count += cpu_mask[ids[i]] != 0.0f;
+    }
+    residency_ready = true;
+    if (cold_count > 0) {
+      GGML_ASSERT(ggml_backend_graph_compute(cpu, graph) == GGML_STATUS_SUCCESS);
+      // The GPU takes only the rows of CPU experts.
+      const uint32_t *bits = static_cast<const uint32_t *>(output->data);
+      for (int r = 0; r < n_rows; ++r) {
+        if (cpu_mask[ids[r]] == 0.0f) continue;
+        uint32_t nonfinite = 0;
+        const uint32_t *row = bits + static_cast<size_t>(r) * d;
+        for (int i = 0; i < d; ++i) nonfinite |= uint32_t((row[i] & 0x7f800000u) == 0x7f800000u);
+        GGML_ASSERT(!nonfinite);
+      }
+    }
+    __atomic_store_n(&flags->done, turn, __ATOMIC_RELEASE);
+    const int64_t done = ggml_time_us();
+    last_route_ids.assign(ids, ids + n_rows);
+    routed_rows += static_cast<uint64_t>(n_rows);
+    cold_rows += static_cast<uint64_t>(cold_count);
+    all_hot_visits += cold_count == 0;
+    all_hot_skips += cold_count == 0;
+    wait_us += routed - start;
+    compute_us += done - routed;
+    if (wait_samples.size() < 4096) wait_samples.push_back(routed - start);
+    if (cpu_samples.size() < 4096) cpu_samples.push_back(done - routed);
+    ++calls;
+    completed = true;
   }
 
   // Process-wide timestamp of the previous lane call (layer N -> N+1, and the

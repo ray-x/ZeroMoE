@@ -499,6 +499,19 @@ static ggml_tensor *zm_subset_head_projection(FullGraph &g, ggml_tensor *out_wei
   return compact;
 }
 
+// Whether the decode graph can run as one launch, with its CPU experts joined inside the CUDA graph. The other lane
+// features hand over to the host between two launches.
+static bool one_launch_possible(const FullGraph &g) {
+  const auto &tun = zeromoe::graphsettings::active_settings().tun;
+  int major = 0;
+  return g.decode_mode && !g.ranged() && !g.layer_timing_enabled && !g.remote_gpu1 && g.split_gpu1_expert_ids.empty() &&
+         !g.stage_enabled && g.engine->qwen4exp_cold_gpu_assist_slots == 0 && tun.early_ready_predict.value == 0 &&
+         tun.early_ready_stage_layer.value.empty() && tun.early_ready_resident_tables.value != 0 &&
+         zeromoe_zm_lane_export && zeromoe_zm_lane_join &&
+         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, g.device) == cudaSuccess &&
+         major >= 7;  // older GPUs run without CUDA graphs
+}
+
 bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
   g_qwen4exp_build_graph_retry_smaller_expert_layers = false;
   g.head_subset_ids.clear();
@@ -553,6 +566,7 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
   g.graph = ggml_new_graph_custom(g.ctx, kGraphSize, false);
   if (!g.graph)
     return false;
+  g.one_launch = one_launch_possible(g);
 
   if (g.engine->family_ops.family == ModelFamily::Qwen) {
     // Standard Qwen uses one [D,S] residual stream. Keeping HC=1 as an
@@ -684,7 +698,7 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
       // CUDA prologue assignment; ordinary mode keeps the CPU assignment.
       ggml_backend_sched_set_tensor_backend(
           g.sched, res,
-          env_qwen4exp_host_node_enabled()
+          env_qwen4exp_host_node_enabled() || g.one_launch
               ? g.cuda
               : g.cpu);
     }

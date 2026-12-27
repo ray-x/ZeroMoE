@@ -1050,12 +1050,20 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
           g.early_stage_pools.push_back(std::move(pool));
         }
       }
+      // Several nodes need the ids or weights without gaps between the tokens: one copy of each serves all of them.
+      ggml_tensor *dense_ids = nullptr, *dense_weights = nullptr;
+      const auto dense = [&](ggml_tensor *t) {
+        ggml_tensor *&copy = t == ids ? dense_ids : dense_weights;
+        GGML_ASSERT(t == ids || t == weights);
+        if (!copy) copy = ggml_is_contiguous(t) ? t : ggml_cont(ctx, t);
+        return copy;
+      };
       // The split tables are [1, n_experts, 1]; ggml_get_rows wants one row
       // index per element, so a window (S > 1) looks up the flattened ids and
       // the results are reshaped back to the [topk, S] / weights layout.
       ggml_tensor *ids_flat =
           g.S == 1 ? ids
-                   : ggml_reshape_1d(ctx, ggml_cont(ctx, ids),
+                   : ggml_reshape_1d(ctx, dense(ids),
                                      static_cast<int64_t>(c.topk) * g.S);
       const auto lookup_like_weights = [&](ggml_tensor *table) {
         ggml_tensor *r = ggml_get_rows(ctx, table, ids_flat);
@@ -1107,8 +1115,8 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
         GGML_ASSERT(ggml_backend_tensor_alloc(early->device_buffer, dst,
                     ggml_backend_buffer_get_base(early->device_buffer)) == GGML_STATUS_SUCCESS);
         auto *fork = ggml_cpy(ctx, cur, dst);
-        fork->src[2] = ggml_cont(ctx, ids);
-        fork->src[3] = ggml_cont(ctx, weights);
+        fork->src[2] = dense(ids);
+        fork->src[3] = dense(weights);
         fork->src[4] = g.positions;
         fork->extra = early.get();
         ggml_set_name(fork, ("qwen_early_ready_fork_l" + std::to_string(layer)).c_str());
@@ -1140,6 +1148,15 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
             ggml_build_forward_expand(g.graph, early->prediction);
           }
         }
+        if (g.one_launch) {
+          GGML_ASSERT(early->prepare_gpu_output(g.cuda, ctx));
+          cold_weighted = early->prepare_join(g.cuda, ctx, fork);
+          GGML_ASSERT(cold_weighted);
+          early->cpu_marker = cold_weighted;
+          ggml_set_name(cold_weighted, ("qwen_early_ready_join_l" + std::to_string(layer)).c_str());
+          ggml_backend_sched_set_tensor_backend(g.sched, early->gpu_output, g.cuda);
+          ggml_backend_sched_set_tensor_backend(g.sched, cold_weighted, g.cuda);
+        } else {
         auto *cold_leaf = ggml_dup_tensor(ctx, early->output);
         cold_leaf->buffer = early->output->buffer;
         cold_leaf->data = early->output->data;
@@ -1149,7 +1166,8 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
         ggml_set_name(cold_weighted, ("qwen_early_ready_cold_l" + std::to_string(layer)).c_str());
         ggml_backend_sched_set_tensor_backend(g.sched, cold_leaf, g.cpu);
         ggml_backend_sched_set_tensor_backend(g.sched, cold_weighted, g.cpu);
-        if (early->async_output_copy) {
+        }
+        if (early->async_output_copy && !g.one_launch) {
           early->cpu_marker = cold_weighted;
           GGML_ASSERT(early->prepare_gpu_output(g.cuda, ctx));
           ggml_set_name(early->gpu_output,
