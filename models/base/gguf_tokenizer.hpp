@@ -396,6 +396,35 @@ public:
     return ids;
   }
 
+  // One user turn, rendered as the Qwen4 GGUF's chat template does with add_generation_prompt (the server's render_qwen4()).
+  // Its effort line and the missing line break after <think> differ from Qwen 3.8.
+  std::vector<int> qwen4_chat_prompt(const std::string &system, const std::string &user, bool thinking, const std::string &effort) {
+    std::vector<int> ids;
+    auto text = [&](const std::string &s) {
+      const std::vector<int> encoded = encode(s);
+      ids.insert(ids.end(), encoded.begin(), encoded.end());
+    };
+    auto special = [&](int id, const char *literal) {
+      if (id >= 0) ids.push_back(id);
+      else text(literal);
+    };
+    auto message = [&](const std::string &role, const std::string &body) {
+      ids.push_back(im_start_id);
+      text(role + "\n" + body);
+      ids.push_back(im_end_id);
+      text("\n");
+    };
+    const char *level = !thinking ? "off" : effort == "max" || effort == "xhigh" ? "xhigh" : effort == "low" || effort == "minimal" ? "low" : "high";
+    message("system", std::string("Reasoning effort is set to ") + level + ".");
+    if (!system.empty()) message("system", system);
+    message("user", user);
+    ids.push_back(im_start_id);
+    text("assistant\n");
+    special(ds_think_start_id, "<think>");
+    if (!thinking) special(ds_think_end_id, "</think>");
+    return ids;
+  }
+
   bool has_nemochonk_template() const {
     return pre_type == "tekken-num3" && token_to_id.count("[INST]") && token_to_id.count("[/INST]") &&
            token_to_id.count("[MODEL_SETTINGS]") && token_to_id.count("[/MODEL_SETTINGS]");

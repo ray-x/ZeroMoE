@@ -238,6 +238,8 @@ std::expected<void, std::string> EngineRunner::run_repl() {
                                                   config.reasoning_effort);
   } else if (!config.raw_prompt && tokenizer.has_minicpm5_template()) {
     prompt_tokens = tokenizer.minicpm5_chat_prompt(config.system_prompt, user_input, config.enable_thinking);
+  } else if (!config.raw_prompt && tokenizer.has_chatml_template() && tokenizer.has_qwen4_template()) {
+    prompt_tokens = tokenizer.qwen4_chat_prompt(config.system_prompt, user_input, config.enable_thinking, config.reasoning_effort);
   } else if (!config.raw_prompt && tokenizer.has_nemochonk_template()) {
     prompt_tokens = tokenizer.nemochonk_chat_prompt(config.system_prompt, user_input, config.enable_thinking,
                                                     config.reasoning_effort);
