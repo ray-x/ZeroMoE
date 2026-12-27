@@ -14,8 +14,8 @@ One binary, four subcommands:
 | -------------------------------------------------------------------- | ------------------------------------------------------------------------ |
 | [`pack`](#pack--align-or-unpack-a-gguf-model-for-o_direct-streaming) | Re-align (default) or unpack GGUF tensors for `O_DIRECT` streaming.      |
 | [`verify`](#verify--pre-flight-completeness--byte-compare-gate)      | Pre-flight completeness gate + optional byte-compare between two models. |
-| [`io`](#io--crossplatform-per-expert-read-pattern-ab-benchmark)      | A/B per-expert read-throughput benchmark, original vs repacked.          |
-| [`plan`](#plan--dense-moe--system-sizing-advisor)                     | Read-only sizing advisor: dense/MoE VRAM requirement, detected GPU/RAM, `.zeromoe_usage` summary. |
+| [`io`](#io--cross-platform-per-expert-read-pattern-ab-benchmark)      | A/B per-expert read-throughput benchmark, original vs repacked.          |
+| [`plan`](#plan--dense--moe--system-sizing-advisor)                     | Read-only sizing advisor: dense/MoE VRAM requirement, detected GPU/RAM, `.zeromoe_usage` summary. |
 
 > **Prerequisite — MoE model only.** These tools only apply to
 > Mixture-of-Experts models whose GGUF files contain Unsloth-style packed

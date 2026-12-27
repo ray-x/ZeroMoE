@@ -1,6 +1,8 @@
 # Two-node pipeline-parallel cluster
 
-Status: design draft (2026-11-03). Supersedes the first draft ("2-Node P2P LLM Inference
+Status (2026-12-27): **built and used** for DeepSeek V4.1 Flash and GLM 5.3 over 10 GbE; [how to run it](../running.md#two-pcs),
+[results](../supported-models.md#two-pcs). The text below is the design of 2026-11-03 with later additions: it still speaks of a 1 GbE cable,
+of phases to come and of environment variables that are gone. It supersedes the first draft ("2-Node P2P LLM Inference
 Cluster"); the review changes are listed in section 12.
 
 ## 1. Goal and non-goals

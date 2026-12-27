@@ -1,7 +1,7 @@
 # Settings resolver and sparse profile pins
 
-Status: **defaults, family overrides, canonical root TOML, compatibility environment
-aliases and generated graph CLI flags implemented**. Qwen whole-layer placement and
+Status (2026-12-27): **defaults, family overrides, canonical root TOML and generated graph CLI flags are implemented**. The
+compatibility environment aliases described below were built and have been removed again: no graph setting reads the environment. Qwen whole-layer placement and
 CPU threads use the process-wide `-t/--threads` option. Profile pins and capability negotiation
 remain design proposals. User-facing behavior and commands: [configuration guide](../configuration.md).
 The sections below describe the broader target design, not all shipped behavior.

@@ -1,6 +1,8 @@
 # DeepSeek V4.1 Flash 1017 Engram onboarding
 
-Status: **in progress**. The SSD-sidecar loader and same-layer dummy-route fix are in the current dirty master worktree. A guarded full-graph smoke completed prefill and eight decode tokens without NaNs. Full-fit, reference parity, cleanup, and performance gates remain open.
+> **History.** The 1017 model with its Engram table runs since November 2026; the current state is on the [model page](../models/deepseek41-flash.md).
+
+Status at the time of writing: **in progress**. The SSD-sidecar loader and same-layer dummy-route fix are in the current dirty master worktree. A guarded full-graph smoke completed prefill and eight decode tokens without NaNs. Full-fit, reference parity, cleanup, and performance gates remain open.
 
 ## Model package
 

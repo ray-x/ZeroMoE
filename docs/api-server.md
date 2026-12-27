@@ -5,53 +5,34 @@ Anthropic Messages. HTTP workers submit typed jobs to a bounded queue; one
 inference owner performs tokenization and generation. Model state never belongs
 to an HTTP worker. There is no subprocess gateway or continuous batching.
 
-This is an initial implementation, not a claim of drop-in compatibility with
-every agent client. Protocol integration and synthetic CPU checkpoint tests
-exist; real-GGUF tool/template behavior, reference-logit parity, and the native
-Linux/CUDA serving build still require validation.
+It is not a drop-in replacement for every agent client; see
+[tools and protocol limits](#tools-and-protocol-limits). The server is part of every
+[ZeroMoE build](install.md).
 
-## Build
+## Models
 
-The server is always built. Building it fetches pinned cpp-httplib and
-nlohmann/json dependencies; it does not download model weights. There is no
-option to omit it from the binary.
+| Engine | Models that can be served |
+| --- | --- |
+| CUDA (`zeromoe`) | DeepSeek V4.1 Flash, GLM 5.3, GLM 5.3 Flash, Ling 3.1 Flash, MiMo V2.6 Flash, Qwen 3.8 Flash, Qwen4-35B, Qwen 3.6, Ornith 1.5. Tool calls: the Qwen models and Ornith only |
+| CPU (`zeromoe_cpu`) | GGUF models of the generic Qwen MoE backend, such as Qwen 3.6. Not safetensors |
 
-Linux/CUDA:
-
-```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target zeromoe server_tests -j"$(nproc)"
-```
-
-macOS/CPU:
-
-```bash
-cmake -S . -B build-cpu -DCMAKE_BUILD_TYPE=Release \
-  -DGGML_CUDA=OFF
-cmake --build build-cpu --target zeromoe_cpu server_tests cpu_api_tests \
-  -j"$(sysctl -n hw.ncpu)"
-ctest --test-dir build-cpu --output-on-failure
-```
-
-The CPU API currently accepts GGUF models using the generic Qwen MoE backend
-(including Qwen3.6 MoE), not every model accepted by the CPU CLI. Safetensors
-serving is rejected. CUDA serving uses the registered full-graph
-adapter for the exact `qwen35moe` GGUF architecture; other architectures still
-need their own adapter and memory plan.
+MiniCPM5, NemoChonk Flash and Inkling 2 have no chat template in the server yet. It
+stops at the start with "API serving has no chat template for this model".
 
 ## Start
 
-Use a working model configuration with real local weight paths and enough
-context for the complete conversation plus the requested output. Before a real
-run, check existing inference processes and available RAM; on CUDA hosts also
-check competing GPU processes/free VRAM. Do not start another engine against an
-already allocated memory budget.
+```bash
+./build/zeromoe --model /path/to/model.gguf --serve
+```
+
+The context must hold the whole conversation plus the reply: raise `-c` for coding
+agents. Stop other programs that use the GPU first. With a config file, a key and
+an address on the local network:
 
 ```bash
-export ZEROMOE_API_KEY='replace-with-a-long-random-value'
-# Or pass --api-key KEY directly to the server process.
+export ZEROMOE_API_KEY='replace-with-a-long-random-value'   # or --api-key KEY
 ./build/zeromoe --config /path/to/model.toml --serve \
-  --host 127.0.0.1 --port 8080 --alias zeromoe
+  --host 192.168.1.10 --port 8080 --alias zeromoe
 ```
 
 For the supported CPU backend:
