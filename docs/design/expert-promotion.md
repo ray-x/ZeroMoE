@@ -4,8 +4,7 @@ Qwen4Exp's full-graph decode keeps a static hot set in VRAM (Option B: global to
 file recorded on other prompts); everything else is computed on the CPU from host RAM. The legacy
 tiered VRAM cache (`GpuTopology`, eviction score `last_used_clock + 64 * hit_count`) is disabled on
 this path. This study asks how much a promotion mechanism could remove CPU expert work, and which
-design to build: **A** the best design regardless of origin (batched swaps from decayed counts, as in
-Strata's `adapt()`) or **B** an extension of ZeroMoE's own tiered cache (reactive, hit-count
+design to build: **A** the best design regardless of origin (batched swaps from decayed counts) or **B** an extension of ZeroMoE's own tiered cache (reactive, hit-count
 threshold, eviction score).
 
 NemoChonk uses a different mechanism, because on its hosts the copies from RAM cost most of what they gain: it keeps the experts that the GPU assist
@@ -226,4 +225,4 @@ eviction score, with a switch that freezes the hot set for validation.
 
 The simulation assumes a promoted expert is resident immediately and ignores the cost of the copies
 (host RAM bandwidth is shared with the CPU experts) and the numerics of moving an expert between CPU
-and GPU (Q8_K vs Q8_1 activation rounding), so output depends on cache history. 
+and GPU (Q8_K vs Q8_1 activation rounding), so output depends on cache history.
