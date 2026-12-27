@@ -92,7 +92,7 @@ public:
      if (capacity_rows_ == 0) capacity_rows_ = 8192;
    }
    return capacity_rows_;
-  }
+ }
   static size_t capacity_static() { return 8192; }
   // One lock for n lookups: hits are touched in index order (the order n single get() calls would use) and then
   // copied to out + i * head_dim in parallel; hit[i] tells which. A prefill chunk looks up ~200k rows per layer.

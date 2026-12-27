@@ -23,7 +23,7 @@
 #include "miss_balance.hpp"
 namespace zeromoe {
 class CpuExpertCopies;
-}                                        // namespace zeromoe
+}  // namespace zeromoe
 #include "dsv4_compressed_attention.hpp" // Dsv4CompressedLayerState -- see StreamingEngine::dsv4_compressed below
 #include <cuda_runtime.h>
 #include <sys/mman.h>

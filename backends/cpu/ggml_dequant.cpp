@@ -166,7 +166,7 @@ extern "C" int ggml_quantize_row_ref(uint32_t type, const float *src, void *dst,
       std::vector<float> imatrix(n, 1.0f);
       quantize_iq2_xxs(src, dst, 1, n, imatrix.data());
       return 1;
-  }
+    }
   case 17: {
     ggml_quantize_init(GGML_TYPE_IQ2_XS);
     std::vector<float> imatrix(n, 1.0f);

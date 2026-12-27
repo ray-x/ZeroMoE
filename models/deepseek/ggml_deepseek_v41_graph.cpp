@@ -4754,7 +4754,7 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
         const int dev = topo.devices[(size_t)vi].id;
         if (dev >= 0 && dev < (int)topo.devices.size() && topo.devices[(size_t)dev].copy_stream)
           gate.copy_streams.push_back({dev, topo.devices[(size_t)dev].copy_stream});
-        }
+      }
     }
     auto *marker = stream::device_marker(sg_ref, ptr->prefetch_gate->op, combined, g.cuda,
                                          "dsv41_prefetch_gate_l", layer, false);
