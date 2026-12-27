@@ -21,6 +21,7 @@
 #include "family_ops.hpp" // FamilyOps -- see StreamingEngine::family_ops below
 #include "moe_execution_strategy.hpp"
 #include "miss_balance.hpp"
+namespace zeromoe { class CpuExpertCopies; }  // memory/cpu_expert_copies.hpp
 #include "dsv4_compressed_attention.hpp" // Dsv4CompressedLayerState -- see StreamingEngine::dsv4_compressed below
 #include <cuda_runtime.h>
 #include <sys/mman.h>
@@ -607,6 +608,7 @@ public:
     bool qwen4exp_track_router_usage = false;
     std::atomic<uint64_t> qwen4exp_usage_tracked_tokens{0};    // 0 = static hot set, 1 = observe (count misses only), 2 = promote (see EngineConfig).
     int qwen4exp_expert_promotion = 0;
+    std::shared_ptr<zeromoe::CpuExpertCopies> cpu_expert_copies;  // Qwen4Exp graph: faster copies of experts the CPU computes
 
     bool qwen4exp_option_b_layer_enabled(int layer) const {
       if (!qwen4exp_option_b_committed)
@@ -1254,6 +1256,7 @@ public:
                 slot.host_reservation_bytes = 0;
             }
         }
+        cpu_expert_copies.reset();  // its threads read the arenas below
         // Shared graph arenas own the bytes referenced by their slots.  They
         // are released once per layer, after all slot aliases have stopped
         // being used, and their single CUDA registration is undone here.

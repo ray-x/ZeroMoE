@@ -24,9 +24,12 @@
 //   Gate/up must share one input activation type. The SwiGLU result is
 //   quantized separately for down, so gate/up and down may use different
 //   activation types (for example IQ2_S/Q8_K with Q2_0/Q8_0).
+//   copies [E] optional pointers to a faster CPU copy of an expert's gate rows, then its up rows (iq2_planes.hpp); null
+//          where there is none. Entries may appear while the op runs: both forms give the same bits.
 // Output: [D, topk, S] f32, slot (k, t) = down(swiglu(gate x, up x)) * (w * mask) for a cold expert, else 0.
 
 #include "ggml.h"
+#include "iq2_planes.hpp"
 
 #include <memory>
 
@@ -41,6 +44,6 @@ bool supported(const ggml_tensor *gate, const ggml_tensor *up, const ggml_tensor
 // Builds the node. `ctx_owner` receives the scratch the node refers to and must outlive the graph.
 ggml_tensor *build(ggml_context *ctx, std::shared_ptr<Context> &ctx_owner, ggml_tensor *x, ggml_tensor *ids,
                    ggml_tensor *w, ggml_tensor *remap, ggml_tensor *mask, ggml_tensor *gate, ggml_tensor *up,
-ggml_tensor *down, int max_threads);
+                   ggml_tensor *down, int max_threads, const zeromoe::iq2planes::Block *const *copies = nullptr);
 
 }  // namespace qwen4exp_cold

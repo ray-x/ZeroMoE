@@ -1083,7 +1083,9 @@ if(GGML_CUDA)
         models/qwen/ggml_qwen4exp_graph_window.cpp
         models/qwen/qwen4exp_qsa.cpp
         models/qwen/ggml_qwen4exp_graph_promote.cpp
+        models/qwen/ggml_qwen4exp_graph_cpu_copies.cpp
         models/qwen/cold_ffn_fused.cpp
+        backends/cpu/iq2_planes.cpp
         ${ZEROMOE_REMOTE_LANE_SRC}
         models/qwen/ggml_qwen4exp_graph_settings.cpp
         models/glm/ggml_glm5next_graph.cpp
@@ -1233,7 +1235,9 @@ if(GGML_CUDA)
         models/qwen/ggml_qwen4exp_graph_window.cpp
         models/qwen/qwen4exp_qsa.cpp
         models/qwen/ggml_qwen4exp_graph_promote.cpp
+        models/qwen/ggml_qwen4exp_graph_cpu_copies.cpp
         models/qwen/cold_ffn_fused.cpp
+        backends/cpu/iq2_planes.cpp
         ${ZEROMOE_REMOTE_LANE_SRC}
         models/qwen/ggml_qwen4exp_graph_settings.cpp
         models/glm/ggml_glm5next_graph.cpp
@@ -1394,10 +1398,16 @@ add_test(NAME auto_setup COMMAND auto_setup_test)
         ${ZEROMOE_GGML_SRC_DIR})
     target_link_libraries(quant_table_test PRIVATE ggml)
     add_executable(cold_ffn_fused_test EXCLUDE_FROM_ALL tests/test_cold_ffn_fused.cpp
-        models/qwen/cold_ffn_fused.cpp)
-    target_include_directories(cold_ffn_fused_test PRIVATE models/qwen ${ZEROMOE_GGML_SRC_DIR}
+        models/qwen/cold_ffn_fused.cpp backends/cpu/iq2_planes.cpp)
+    target_include_directories(cold_ffn_fused_test PRIVATE models/qwen backends/cpu ${ZEROMOE_GGML_SRC_DIR}
         ${ZEROMOE_GGML_SRC_DIR}/../include)
     target_link_libraries(cold_ffn_fused_test PRIVATE ggml)
+    add_executable(cpu_expert_copies_test EXCLUDE_FROM_ALL tests/test_cpu_expert_copies.cpp backends/cpu/iq2_planes.cpp)
+    target_include_directories(cpu_expert_copies_test PRIVATE memory backends/cpu ${ZEROMOE_GGML_SRC_DIR}/../include)
+    target_link_libraries(cpu_expert_copies_test PRIVATE ggml)
+    add_executable(iq2_planes_test EXCLUDE_FROM_ALL tests/test_iq2_planes.cpp backends/cpu/iq2_planes.cpp)
+    target_include_directories(iq2_planes_test PRIVATE backends/cpu ${ZEROMOE_GGML_SRC_DIR}/../include)
+    target_link_libraries(iq2_planes_test PRIVATE ggml)
     target_include_directories(graph_settings_test PRIVATE ${ZEROMOE_INCLUDE_DIRS})
     add_executable(resident_memory_policy_test EXCLUDE_FROM_ALL tests/test_resident_memory_policy.cpp)
     target_include_directories(resident_memory_policy_test PRIVATE ${ZEROMOE_INCLUDE_DIRS})

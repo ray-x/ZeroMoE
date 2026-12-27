@@ -123,6 +123,7 @@ struct GraphSettings {
   // Soft pin tier for split expert arenas (decode only): GiB of the last layers'
   // experts kept in separately freeable buffers so prefill can reclaim them.
   // Qwen4Exp adaptive expert promotion (docs/design/expert-promotion.md).
+  Resolved<long> cpu_expert_copies_gib;  // Qwen4Exp: RAM for faster copies of the experts the CPU computes (-1 = what the budget allows)
   Resolved<long> decode_reserve_trim_mib;  // Qwen4Exp: MiB taken off the decode-time VRAM reserves so the hot set can use them
   // Qwen4Exp graph-native MTP: overlap the draft setup with prompt prefill.
   Resolved<std::string> mtp_draft_vocab;  // Qwen4Exp graph-native MTP: file of u32 token ids the draft head scores (empty = the whole vocabulary)
@@ -333,6 +334,8 @@ inline const std::vector<Field<long>> &long_fields() {
        claims_for(F::Glm), false},
       {"gpu_assist2_slots", ZEROMOE_SETTINGS_REF(tun.gpu_assist2_slots), 1, Parse::IntAtoi,
        claims_for(F::Glm, F::MiMo2, F::NemoChonk), false},
+      {"cpu_expert_copies_gib", ZEROMOE_SETTINGS_REF(tun.cpu_expert_copies_gib), -1, Parse::IntStrict,
+       claims_for(Family::Qwen), false},
       {"decode_reserve_trim_mib", ZEROMOE_SETTINGS_REF(tun.decode_reserve_trim_mib), 0, Parse::IntStrict,
        claims_for(Family::Qwen), false},
       {"mtp_target_head_subset", ZEROMOE_SETTINGS_REF(tun.mtp_target_head_subset), 1, Parse::FlagOn,
@@ -456,6 +459,7 @@ inline bool valid_integer(const std::string &name, long n) {
   if (name == "early_ready_predict_layer") return n >= -1 && n <= 1000000;
   if (name == "graph_host_offset") return n >= 0 && n <= 4096;
   if (name == "sparse_decode_reserve") return n >= 0 && n <= 1000000;
+  if (name == "cpu_expert_copies_gib") return n >= -1 && n <= 1024;
   if (name == "decode_reserve_trim_mib") return n >= 0 && n <= 4096;
   if (name == "decode_topk") return n >= 0 && n <= 1024;
   if (name == "assist_device") return n >= -1 && n <= 1000;
@@ -555,6 +559,7 @@ inline const char *meaning(const std::string &name) {
       {"gpu_prefill", "DeepSeek V4.1 GPU prefill (default off)."},
       {"cache_moe_graph", "DeepSeek V4.1 cache-backed MoE graph (default off)."},
       {"cache_moe_decode", "DeepSeek V4.1 cache-backed MoE decode (default off)."},
+      {"cpu_expert_copies_gib", "Qwen4Exp: GiB of RAM for faster copies of the experts the CPU computes during decode (IQ2_XXS and IQ2_S files, CPUs with AVX-512 VNNI). They are made in the background after loading and give the same results. -1 (default): as many as the RAM budget allows; 0: none."},
       {"decode_reserve_trim_mib", "Qwen4Exp: MiB taken off the decode-time VRAM reserves (planner, hot-set admission, arena margin) so more experts stay resident. Default 0 keeps the conservative reserves (about 4.25 GiB with graph-native MTP); during a 16K decode about 2.3 GiB of the card was idle. Raise it only after checking free VRAM under your own workload; the draft build keeps its own hard cap."},
       {"mtp_prompt_window", "Qwen4Exp and NemoChonk graph-native MTP: the draft head catches up on only the last N prompt tokens after prefill (earlier positions are masked out of its attention; the target still verifies every token, so output is unchanged). 0 = every prompt token, one S=1 step each (about 1.6 ms)."},
       {"mtp_draft_vocab", "Qwen4Exp graph-native MTP: path of a little-endian u32 token-id list (unique ids below the vocabulary). The draft head then scores only those tokens (about a third of a draft step at the full 248k vocabulary); the target still verifies every token, so output is unchanged and only draft acceptance can change. Empty (default): the whole vocabulary."},

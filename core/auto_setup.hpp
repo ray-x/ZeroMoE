@@ -35,6 +35,7 @@ struct Model {
   int experts_per_token = 0;   // routed experts used for one token, all layers
   double dense_gb = 0.0;       // everything else that lives on the first GPU
   double kv_bytes_per_token = 0.0;
+  double cpu_copies_gb = 0.0;  // faster RAM copies of all routed experts for the CPU (cpu_expert_copies.hpp); 0 = the format has none
 };
 
 struct Limits {
@@ -159,6 +160,7 @@ inline OneGpuPlan make_one_gpu_plan(const Machine &machine, const Model &model, 
   const double most = std::max(0.0, machine.ram_available_gb - kRamReserveGb);
   // The dense weights are in RAM twice while loading (measured with Qwen 3.8 Flash).
   plan.needed_ram_gb = model.expert_gb + 2.0 * model.dense_gb + limits.draft_gb + kRamFloorGb;
+  if (model.expert_gb > 0.0) plan.needed_ram_gb += model.cpu_copies_gb * std::max(0.0, 1.0 - plan.cache_gb / model.expert_gb);  // those outside VRAM
   plan.host_ram_gb = limits.host_ram_gb > 0.0 ? limits.host_ram_gb : std::min(most, plan.needed_ram_gb);
   if (limits.host_ram_gb > 0.0)
     plan.pool_gib = std::max(1.0, (std::min(limits.host_ram_gb, model.expert_gb + limits.process_gb) - limits.process_gb) / 1.073741824);

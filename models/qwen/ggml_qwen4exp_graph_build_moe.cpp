@@ -955,7 +955,7 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
         early = std::make_unique<EarlyReadyLane>();
         early->trace_layer = layer;
         EarlyReadyLane::CpuColdGraphBuilder cold_builder =
-            [cpu_threads = g.cpu_threads, topk = c.topk,
+            [cpu_threads = g.cpu_threads, topk = c.topk, copies = cpu_expert_copies(g, layer),
              tokens = g.S, allow_fused = g.stage_route_ids == nullptr](
                 ggml_context *private_ctx, ggml_tensor *private_input,
                 ggml_tensor *private_ids, ggml_tensor *private_weights,
@@ -974,7 +974,7 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
               private_ctx, fused_owner, private_input, private_ids,
               private_weights, private_remap, private_mask,
               private_experts.gate, private_experts.up, private_experts.down,
-              cpu_threads);
+              cpu_threads, copies);
           if (fused)
             owner = std::move(fused_owner);
           return fused;
@@ -1253,7 +1253,7 @@ ggml_tensor *build_moe(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
           fused = qwen4exp_cold::build(
               ctx, owner, input3, ggml_cont(ctx, ids),
               ggml_cont(ctx, weights), tab.remap_cpu, tab.mask_cpu, gate_exps, up_exps,
-              down_exps, g.cpu_threads);
+              down_exps, g.cpu_threads, cpu_expert_copies(g, layer));
           if (fused) {
             g.cold_fused.push_back(std::move(owner));
             ggml_backend_sched_set_tensor_backend(g.sched, fused, g.cpu);

@@ -1,4 +1,5 @@
 #include "auto_setup.hpp"
+#include "iq2_planes.hpp"
 
 #include "engine_config.hpp"
 #include "hardware_facts.hpp"
@@ -28,20 +29,26 @@ Model read_model(const GGUFFile &file) {
   const int n_experts = file.get_config_int("expert_count"), used = file.get_config_int("expert_used_count");
   int layers = 0;
   size_t experts = 0, dense = 0;
+  double copies = 0.0;
+  const ModelFamily family = detect_model_family(file);
   for (const auto &[name, tensor] : file.tensors) {
     if (name.find("_exps.") != std::string::npos) {
       experts += tensor.size_bytes;
+      const auto type = static_cast<ggml_type>(tensor.type);
+      if (family == ModelFamily::Qwen4Exp && name.find("ffn_down_exps.") == std::string::npos && zeromoe::iq2planes::supported(type))
+        copies += (double)zeromoe::iq2planes::row_bytes(tensor.size_bytes / ggml_type_size(type) * 256);
       layers += name.find("ffn_down_exps.") != std::string::npos ? 1 : 0;
     } else if (name != "token_embd.weight" && name != "per_layer_token_embd.weight" && name.find("engram_embd") == std::string::npos) {
       dense += tensor.size_bytes;
     }
   }
   m.expert_gb = (double)experts / 1.0e9;
+  m.cpu_copies_gb = copies / 1.0e9;
   m.dense_gb = (double)dense / 1.0e9;
   if (layers > 0 && n_experts > 0) m.expert_mb = (double)experts / 1.0e6 / ((double)layers * n_experts);
   m.experts_per_token = layers * used;
   m.kv_bytes_per_token = 3840.0;  // V4.1 native key formats: 960 MiB at 256K tokens
-  if (detect_model_family(file) == ModelFamily::MiMo2) {  // plain 16-bit keys and values
+  if (family == ModelFamily::MiMo2) {  // plain 16-bit keys and values
     m.kv_bytes_per_token = 0.0;
     for (const int64_t heads : file.get_config_int_array("attention.head_count_kv"))
       m.kv_bytes_per_token += 2.0 * (double)heads * (file.get_config_int("attention.key_length") + file.get_config_int("attention.value_length"));
