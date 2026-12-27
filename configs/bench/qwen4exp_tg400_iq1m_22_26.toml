@@ -26,7 +26,6 @@ pin_file = "tests/moe_usage_survey/zeromoe_usage_survey_qwen4exp_usage_tap"
 prefill_pin_file = "tests/moe_usage_survey/zeromoe_usage_survey_prefill"
 freeze_usage_stats = true
 
-qwen4exp_option_b_top_n = 256
 
 
 moe_ggml_device = 0

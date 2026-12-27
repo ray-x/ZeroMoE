@@ -42,10 +42,10 @@ Rules:
 | `pin_file` | the expert use remembered for this model, else a shipped survey |
 | `spec_draft_model`, `spec_type`, `spec_draft_n_max` | off; naming the draft file turns it on |
 | `spec_draft_cpu_moe` | `"auto"`: experts of an MTP draft on the CPU when that costs less time than the VRAM they free saves; its dense layers stay on the GPU |
-| `spec_draft_p_min` | `0` (off); Qwen: stop drafting below this probability |
+| `spec_draft_p_min` | `0` (off); Qwen: stop drafting below this probability; two hosts with a DSpark draft: 0.5, below it the draft runs again instead of using its next token |
 | `spec_draft_device` | GPU of the draft, for every kind (MTP, DFlash2, DSpark): the model's GPU; NemoChonk and DSpark take the second one |
 | `max_new_tokens`, `temperature`, `top_p`, `top_k`, `repeat_penalty`, `system_prompt`, `enable_thinking`, `reasoning_effort`, `prompt_cache` | sampling and reply defaults |
-| `cluster_serve`, `cluster_connect` | one host |
+| `cluster_serve`, `cluster_connect` | one host. With two, `cluster_layer_range` gives each its layers; a draft (`spec_draft_model`) goes on the host with `cluster_connect` only |
 | `log_path`, `log_level` | no file, `INFO` |
 
 The list lives in `core/user_settings.hpp`.
@@ -114,8 +114,7 @@ ZeroMoE/model-specific.
 For multi-GPU ZeroMoE runs, use the recipe's `[[gpus]]` tables. Those tables
 also assign dense/MoE roles and per-device cache budgets; they do not have a
 one-to-one equivalent to llama.cpp's `--device`, `--split-mode`, and
-`--tensor-split`. ZeroMoE's MTP `mtp_graph` key selects its graph-native
-implementation and remains ZeroMoE-specific.
+`--tensor-split`.
 
 ## ZeroMoE-specific settings retained for review
 
@@ -129,7 +128,7 @@ treated as ordinary tuning switches:
 | Usage and pin profiles | `pin_file`, `prefill_pin_file`, `graph_offload_usage_file`, `graph_usage_record_file` | Create/consume route-frequency profiles to choose resident experts |
 | Per-device MoE topology | `[[gpus]]` roles, cache sizes, reservations, and active-layer pools | Assigns trunk, hotset, and expert-cache responsibilities per GPU |
 | Expert-storage I/O | `direct_io`, `drop_pages` | Selects ZeroMoE's expert-slab I/O path; no direct llama.cpp CLI equivalent |
-| Expert pack files | `expert_pack_gate_up`, `expert_pack_down` | 4 KiB-aligned second copy of the routed experts, see below |
+| Expert pack files | `expert_pack` | 4 KiB-aligned second copy of the routed experts, see below |
 | Inkling DSpark draft | `spec_draft_model` | Inkling-2-Small draft safetensors: exact draft-follow (`docs/models/inkling2-small.md`) |
 | Inkling expert placement | `inkling_expert_placement` | TSV map of experts kept on the GPUs |
 | Host resource safety | `host_ram_gb`, memory guard and pinned-memory budgets | Bounds ZeroMoE's host expert tier and startup admission |
@@ -151,9 +150,8 @@ python3 tools/build_expert_pack.py <model_dir> <gate_up_out> <down_out> --verify
 ```
 
 ```toml
-# Root settings, before [[gpus]]; both or neither
-expert_pack_gate_up = "/fast-drive-a/gate_up.zmx"
-expert_pack_down = "/fast-drive-b/down.zmx"
+# Root setting, before [[gpus]]: the gate+up file, then the down file
+expert_pack = "/fast-drive-a/gate_up.zmx, /fast-drive-b/down.zmx"
 ```
 
 The two files together are about as large as the routed experts themselves. Putting them on two drives splits every

@@ -5,24 +5,33 @@ under `configs/`, `docs/models/`, `bench/` and `tests/`. "Seen" is what those co
 
 | | Before | Now |
 |---|---|---|
-| Root keys | 287 | **96**: 29 for users (`core/user_settings.hpp`), 67 advanced |
-| `graph_*` settings | 146 | **73** |
+| Root keys | 287 | **78**: 29 for users (`core/user_settings.hpp`), 49 advanced |
+| `graph_*` settings | 146 | **65** |
 | `[[gpus]]` fields | 10 | 10 |
 
-An old config that sets a removed key still starts, with one warning (`core/retired_settings.hpp`). Why 195 root keys went (four new: `kv_cache_type`,
-`spec_draft_cpu_moe`, `spec_draft_p_min`, `moe_cache_cpu_share`):
+An old config that sets a removed key still starts, with one warning (`core/retired_settings.hpp`). Why 215 root keys went (six new: `kv_cache_type`,
+`spec_draft_cpu_moe`, `spec_draft_p_min`, `moe_cache_cpu_share`, `cluster_layer_range`, `expert_pack`):
 
 | Reason | Keys |
 |---|---|
-| One value was right everywhere, or the option lost its comparison: a constant | 115 |
+| One value was right everywhere, or the option lost its comparison: a constant | 116 |
 | Every config of a model family used the same value: the family decides (`settle()` in `core/auto_setup.cpp`) | 45 |
-| Follows from another setting or is worked out at startup (2026-12-27) | 7 |
+| Follows from another setting or is worked out at startup (2026-12-27) | 10 |
+| Two keys that only work together became one: `cluster_layer_range = "LO:HI"` (the old two still work), `expert_pack = "gate_up, down"` (2026-12-27) | 4 |
+| Token files for comparing runs with a draft: the test files normal decoding already uses, `ZEROMOE_TEACHER_FORCE_TOKEN_FILE` and `ZEROMOE_GENERATED_TOKEN_FILE` (2026-12-27) | 2 |
 | Three names for the draft model and its vocabulary became one each; the old names still work and say so (2026-12-27) | 3 |
 | KV formats: one `kv_cache_type` (3); one more constant and one family value (2026-12-27) | 5 |
 | No config set them: two read from the files, three constant (2026-12-27) | 5 |
 | One draft gate, `spec_draft_p_min`, instead of one each for MTP and DFlash2 (2026-12-27) | 2 |
 | Thread counts: they follow `omp_max_threads` / `-t` | 4 |
+| Two-host draft: `spec_draft_model` on the host with `cluster_connect` replaces nine `dspark_*` keys on two hosts (2026-12-27) | 9 |
+| It never had an effect: `mem_guard_stop_mb` was read but not used, the guard always kept 10 GiB of host RAM free (or `graph_mem_guard_floor_mb`) (2026-12-27) | 1 |
 | Two-host test options: command line only | 9 |
+
+The last eight `graph_*` settings to go (2026-12-27) were set by no config or script: `early_ready_prelaunch`, `early_ready_predict` (off), `decode_gpu_hc` (on),
+`cuda_schedule` (auto), `early_ready_skip_all_hot`, `graph_register` (the model and the number of GPUs decide, as their defaults did), `prefill_min_batch`,
+`prefill_moe_sub` (one value per model). Looked at and kept: `dense_requant`, `decode_topk`, `mtp_target_head_subset` (speed against exact output on Qwen4),
+`prefill_split` (depends on the PCIe links of the two GPUs), and five DeepSeek V4.1 switches that `deepseek_v41_100gib_ddr_17gib_vram_dual_gpu.toml` runs without.
 
 Options that went because they lost: `qwen4exp_gpu_stage_*` (24.2 to 8.9 tok/s against 26.3 without it), `qwen4exp_cpu_offload*` (host callbacks were slower), both in
 `tests/option_b_split_reverify_howto.md`; `qwen4exp_cold_gpu_assist_slots` (17% slower); `pin_core_gpu_top_n` and `dsv4_outproj_gpu` (no gain).
@@ -60,13 +69,13 @@ speculation and two-host keys are merged.
 | `attn_score_threads` | 0 | 39 | 2 values | fold into `threads` | **removed**: follows `omp_max_threads` |
 | `cluster_boundary_in` | - | 0 | never set | move to `[advanced]` | **removed**: command line only |
 | `cluster_boundary_out` | - | 0 | never set | move to `[advanced]` | **removed**: command line only |
-| `cluster_connect` | - | 0 | never set | fold into `peer` | step 6: a feature, merge it |
+| `cluster_connect` | - | 0 | never set | keep | user setting |
 | `cluster_decode_tokens` | - | 0 | never set | move to `[advanced]` | **removed**: command line only |
-| `cluster_layer_hi` | 0 | 16 | 4 values | fold into `peer` | needs the planner |
-| `cluster_layer_lo` | 0 | 16 | 4 values | fold into `peer` | needs the planner |
+| `cluster_layer_hi` | 0 | 16 | 4 values | one key: `cluster_layer_range` | done 2026-12-27 |
+| `cluster_layer_lo` | 0 | 16 | 4 values | one key: `cluster_layer_range` | done 2026-12-27 |
 | `cluster_live_steps` | 0 | 0 | never set | move to `[advanced]` | **removed**: command line only |
 | `cluster_prompt_tokens` | - | 0 | never set | move to `[advanced]` | **removed**: command line only |
-| `cluster_serve` | - | 0 | never set | fold into `peer` | step 6: a feature, merge it |
+| `cluster_serve` | - | 0 | never set | keep | user setting |
 | `cluster_sim_latency_us` | 0 | 0 | never set | move to `[advanced]` | **removed**: command line only |
 | `cluster_sim_mbps` | 0 | 0 | never set | move to `[advanced]` | **removed**: command line only |
 | `cluster_split_layer` | 0 | 0 | never set | fold into `peer` | **removed**: command line only |
@@ -113,21 +122,21 @@ speculation and two-host keys are merged.
 | `disk_batch_padding_evict_dup` | false | 1 | always the default | auto: storage and read-ahead | **removed** |
 | `disk_batch_padding_target` | 8 | 1 | always the default | auto: storage and read-ahead | **removed** |
 | `drop_pages` | false | 57 | 2 values | auto: storage and read-ahead | needs the planner |
-| `dspark_cost` | - | 0 | never set | fold into `spec_type` | step 6: a feature, merge it |
+| `dspark_cost` | - | 0 | never set | fold into `spec_type` | **removed**: only for batched checking, which lost to the pipeline (28.8 vs 35.2 tok/s) |
 | `dspark_device` | 1 | 0 | never set (a benchmark script sets it) | keep as `spec_draft_device` | done; the old name works |
-| `dspark_draft` | - | 0 | never set | fold into `spec_type` | step 6: a feature, merge it |
+| `dspark_draft` | - | 0 | never set | fold into `spec_type` | **removed**: a draft on the second host only worked with batched checking |
 | `dspark_draft_ms` | 6.0 | 0 | never set | fold into `spec_type` | **removed**: constant |
 | `dspark_draft_vocab` | - | 0 | never set | fold into `spec_type` | **merged**: now `spec_draft_vocab` |
 | `dspark_dump_path` | - | 0 | never set | move to `[advanced]` |  |
 | `dspark_expert_stats` | false | 0 | never set | move to `[advanced]` | **removed**: constant |
-| `dspark_master_draft` | - | 0 | never set | fold into `spec_type` | step 6: a feature, merge it |
-| `dspark_max_drafts` | 5 | 0 | never set | fold into `spec_type` | step 6: a feature, merge it |
+| `dspark_master_draft` | - | 0 | never set | fold into `spec_type` | **merged**: now `spec_draft_model` on the host with `cluster_connect`; the old name works |
+| `dspark_max_drafts` | 5 | 0 | never set | fold into `spec_type` | **removed**: only for batched checking |
 | `dspark_model_path` | - | 4 | one value everywhere | fold into `spec_type` | **merged**: now `spec_draft_model` |
-| `dspark_pipe` | false | 0 | never set | fold into `spec_type` | step 6: a feature, merge it |
-| `dspark_resident_experts` | - | 0 | never set | fold into `spec_type` | step 6: a feature, merge it |
-| `dspark_send_taps` | false | 0 | never set | fold into `spec_type` | step 6: a feature, merge it |
-| `dspark_target` | - | 0 | never set | fold into `spec_type` | step 6: a feature, merge it |
-| `dspark_threshold` | -1.0 | 0 | never set | fold into `spec_type` | step 6: a feature, merge it |
+| `dspark_pipe` | false | 0 | never set | fold into `spec_type` | **removed**: always on, it won every comparison |
+| `dspark_resident_experts` | - | 0 | never set | fold into `spec_type` | **removed**: no config or document used it; the whole draft is on the GPU |
+| `dspark_send_taps` | false | 0 | never set | fold into `spec_type` | **removed**: the first host asks for them when the two connect |
+| `dspark_target` | - | 0 | never set | fold into `spec_type` | **removed**: found in the model file |
+| `dspark_threshold` | -1.0 | 0 | never set | fold into `spec_type` | **removed**: it only turned drafting on; `spec_draft_model` does that, `spec_draft_p_min` is the gate |
 | `dsv41_kv_compressed_format` | fp4_e4m3 | 0 | never set | fold into `kv_cache_type` | **merged**: `kv_cache_type` |
 | `dsv41_kv_index_format` | mxfp4 | 0 | never set | fold into `kv_cache_type` | **merged**: `kv_cache_type` |
 | `dsv41_kv_window_format` | f8_e4m3 | 0 | never set | fold into `kv_cache_type` | **merged**: `kv_cache_type` |
@@ -141,8 +150,8 @@ speculation and two-host keys are merged.
 | `expert_fetch_threads` | 4 | 53 | 3 values | fold into `threads` | **removed**: follows `omp_max_threads` |
 | `expert_gpu_activation` | false | 45 | 2 values | auto: GPU kernels | **removed**: the model family decides |
 | `expert_hit_decay_interval` | 4096 | 0 | never set | auto: expert cache | **removed**: the automatic setup decides |
-| `expert_pack_down` | - | 1 | one value everywhere | auto: files beside the model | step 6: a feature, merge it |
-| `expert_pack_gate_up` | - | 1 | one value everywhere | auto: files beside the model | step 6: a feature, merge it |
+| `expert_pack_down` | - | 1 | one value everywhere | one key: `expert_pack` | done 2026-12-27 |
+| `expert_pack_gate_up` | - | 1 | one value everywhere | one key: `expert_pack` | done 2026-12-27 |
 | `expert_pin_release_prewarm` | false | 0 | never set | auto: storage and read-ahead | **removed**: constant |
 | `expert_promotion` | auto | 1 | one value everywhere | auto: expert cache | step 1b: family default |
 | `expert_repin` | false | 9 | 2 values | auto: expert cache | needs the planner |
@@ -174,9 +183,9 @@ speculation and two-host keys are merged.
 | `max_new_tokens` | 1024 | 60 | 19 values | request field, server default |  |
 | `mem_guard` | true | 14 | always the default | move to `[advanced]` | **removed**: constant, always on |
 | `mem_guard_poll_ms` | 500 | 29 | always the default | move to `[advanced]` | **removed**: constant |
-| `mem_guard_stop_mb` | 10240 | 35 | 5 values | move to `[advanced]` |  |
+| `mem_guard_stop_mb` | 10240 | 35 | 5 values | move to `[advanced]` | **removed**: it never had an effect |
 | `mem_guard_swapout_mib_s` | 64.0 | 15 | one value everywhere | move to `[advanced]` |  |
-| `mem_guard_warn_mb` | 32768 | 35 | 4 values | move to `[advanced]` |  |
+| `mem_guard_warn_mb` | 32768 | 35 | 4 values | auto: 1.5 x the guard's limit | **removed** 2026-12-27 |
 | `mirror_coverage_file` | - | 0 | never set | move to `[advanced]` |  |
 | `mirror_model_path` | - | 3 | 2 values | move to `[advanced]` |  |
 | `model_path` | - | 60 | 30 values | becomes `model` |  |
@@ -263,11 +272,11 @@ speculation and two-host keys are merged.
 | `qwen4exp_option_b_max_layers` | 0 | 0 | never set | auto: expert cache | **removed** |
 | `qwen4exp_option_b_min_coverage` | 0.80f | 11 | always the default | auto: expert cache | **removed** |
 | `qwen4exp_option_b_right_size_top_n` | false | 10 | always the default | auto: expert cache | **removed**: constant |
-| `qwen4exp_option_b_selected_layers` | - | 10 | 3 values | auto: expert cache | needs the planner |
+| `qwen4exp_option_b_selected_layers` | - | 10 | 3 values | auto: every expert layer this host runs | done 2026-12-27 |
 | `qwen4exp_option_b_stage_count` | 1 | 11 | always the default | auto: expert cache | **removed** |
 | `qwen4exp_option_b_stage_expert` | -1 | 11 | always the default | auto: expert cache | **removed** |
-| `qwen4exp_option_b_top_n` | 0 | 11 | 2 values | auto: expert cache | needs the planner |
-| `qwen4exp_prefill_state_handoff` | false | 1 | one value everywhere | auto: GPU kernels | step 1b: family default |
+| `qwen4exp_option_b_top_n` | 0 | 11 | 2 values | auto: the model's expert count | done 2026-12-27 |
+| `qwen4exp_prefill_state_handoff` | false | 1 | one value everywhere | constant: off | done 2026-12-27, measured |
 | `qwen4exp_router_pilot` | false | 0 | never set | auto: storage and read-ahead | **removed**: constant |
 | `qwen4exp_router_pilot_k` | 10 | 0 | never set | auto: storage and read-ahead | **removed** |
 | `qwen4exp_router_pilot_predict_layers` | - | 0 | never set | auto: storage and read-ahead | **removed**: constant |
@@ -315,8 +324,8 @@ speculation and two-host keys are merged.
 | `spec_draft_model` | - | 6 | 3 values | keep |  |
 | `spec_draft_n_max` | - | 12 | 3 values | move to `[advanced]` |  |
 | `spec_draft_vocab` | - | 0 | never set | fold into `spec_type` | step 6: a feature, merge it |
-| `spec_follow_dump` | - | 0 | never set | move to `[advanced]` |  |
-| `spec_follow_tokens` | - | 0 | never set | move to `[advanced]` |  |
+| `spec_follow_dump` | - | 0 | never set | test file `ZEROMOE_GENERATED_TOKEN_FILE` | done 2026-12-27 |
+| `spec_follow_tokens` | - | 0 | never set | test file `ZEROMOE_TEACHER_FORCE_TOKEN_FILE` | done 2026-12-27 |
 | `spec_mtp_gate` | - | 0 | never set | keep as `spec_draft_p_min` | done; the old name works |
 | `spec_type` | - | 16 | 2 values | keep |  |
 | `speculative_active_layer_max_k` | 2 | 7 | one value everywhere | auto: expert cache | **removed**: GLM-5.3: 4 |

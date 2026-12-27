@@ -9,8 +9,7 @@
 # to read from the GGUF.
 model_path = "/home/ray/vllm-workspace/ud-model-shards"
 engram_model_path = "/home/ray/vllm-workspace/ud-model-shards/DeepSeek-V4.1-Flash-1017-engram-IQ4_NL.gguf"
-expert_pack_gate_up = "/home/ray/zeromoe-pack/gate_up.zmx"  # keep the two halves on different NVMe drives
-expert_pack_down = "/data/zeromoe-pack/down.zmx"
+expert_pack = "/home/ray/zeromoe-pack/gate_up.zmx, /data/zeromoe-pack/down.zmx"  # keep the two halves on different NVMe drives
 graph_gpu_prefill = true
 graph_cache_moe_graph = true
 graph_cache_moe_decode = true
@@ -42,8 +41,6 @@ host_ram_gb = 119.0  # 121 fails on a scratch allocation at the first request
 host_ram_startup_margin_gib = 4.0
 graph_mem_guard_floor_mb = 4608
 # Separate emergency floor used only by host-pressure watchdog.
-mem_guard_warn_mb = 16384
-mem_guard_stop_mb = 4608
 mem_guard_swapout_mib_s = 128.0
 ram_cache_total_experts = 0
 ram_preload_all_experts = true

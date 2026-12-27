@@ -352,15 +352,11 @@ struct EarlyReadyLane {
                    ggml_row_size(down->type, down->ne[0]) * down->ne[1];
     {
       const auto &st = zeromoe::graphsettings::active_settings();
-      skip_all_hot = st.tun.early_ready_skip_all_hot.value != 0;
-      // Qwen on one GPU defaults to skipping the lane on all-hot layers (bitwise identical logits, +1-1.5% on one RTX 3090; it was
-      // 7% slower with a second GPU or remote worker, which keep the old default). An explicit setting always wins.
-      if (st.tun.early_ready_skip_all_hot.src == zeromoe::graphsettings::Source::Default &&
-          st.family == zeromoe::graphsettings::Family::Qwen) {
-        const bool second_gpu = st.tun.gpu1_hot_gib.value > 0.0 || !st.tun.remote_experts.value.empty() ||
-                                (!st.tun.gpu1_layers.value.empty() && st.tun.gpu1_layers.value != "0");
-        skip_all_hot = !second_gpu;
-      }
+      // Qwen on one GPU skips the lane on all-hot layers (bitwise identical logits, +1-1.5% on one RTX 3090); with a second GPU
+      // or a remote worker that was 7% slower.
+      const bool second_gpu = st.tun.gpu1_hot_gib.value > 0.0 || !st.tun.remote_experts.value.empty() ||
+                              (!st.tun.gpu1_layers.value.empty() && st.tun.gpu1_layers.value != "0");
+      skip_all_hot = st.family == zeromoe::graphsettings::Family::Qwen && !second_gpu;
     }
     // Accepted production profile (early-ready + immutable resident route tables +
     // asynchronous cold-output upload): on unless explicitly disabled with =0.

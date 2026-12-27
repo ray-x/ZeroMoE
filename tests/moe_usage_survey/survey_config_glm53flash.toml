@@ -14,8 +14,6 @@ drop_pages = true
 host_ram_gb = 106.0
 ram_preload_all_experts = true
 ram_pinned_budget_gb = 65.0
-mem_guard_warn_mb = 16384
-mem_guard_stop_mb = 10240
 
 freeze_usage_stats = false
 pin_file = "/path/to/moestream-graph/survey_glm53flash_20261008/usage_decode"

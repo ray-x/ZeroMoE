@@ -1342,8 +1342,6 @@ attn_qabsorb_gpu = false
 # allocation is bounded (the RAM tier re-reads that expert); thrashing is not.
 # Uses /proc/meminfo MemAvailable, NOT MemFree -- MemFree excludes reclaimable
 # page cache and reads near-zero on a healthy machine.
-mem_guard_warn_mb  = 4096   # log a warning below this
-mem_guard_stop_mb  = 200    # refuse new host allocations below this
 
 # VRAM headroom for DYNAMIC (grow-at-runtime) buffers: keep at least this much
 # free on each GPU. NOTE this is a free-memory FLOOR, not llama.cpp's

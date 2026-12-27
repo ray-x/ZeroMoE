@@ -168,7 +168,9 @@ static void write_hello(ByteWriter &w, const HelloInfo &h) {
   w.u32(h.hidden);
   w.u32(h.hc_mult);
   w.u32(h.context);
-  w.u64(h.features);
+  w.u32(static_cast<std::uint32_t>(h.tap_layers.size()));
+  for (std::uint32_t l : h.tap_layers) w.u32(l);
+  w.u32(h.tap_window);
 }
 
 static bool read_hello(ByteReader &r, HelloInfo &h) {
@@ -180,7 +182,11 @@ static bool read_hello(ByteReader &r, HelloInfo &h) {
   h.hidden = r.u32();
   h.hc_mult = r.u32();
   h.context = r.u32();
-  h.features = r.u64();
+  const std::uint32_t taps = r.u32();
+  if (taps > 64) return false;
+  h.tap_layers.resize(taps);
+  for (auto &l : h.tap_layers) l = r.u32();
+  h.tap_window = r.u32();
   if (!ok_strings || !r.ok() || role > 1 || dtype > 2) return false;
   h.role = static_cast<NodeRole>(role);
   h.dtype = static_cast<BoundaryDtype>(dtype);
@@ -222,7 +228,10 @@ std::string hello_incompatibility(const HelloInfo &m, const HelloInfo &w) {
   if (m.hidden != w.hidden) return num("hidden size", m.hidden, w.hidden);
   if (m.hc_mult != w.hc_mult) return num("hc_mult", m.hc_mult, w.hc_mult);
   if (m.context != w.context) return num("context size", m.context, w.context);
-  if (m.features != w.features) return num("feature bits", m.features, w.features);
+  for (std::uint32_t l : m.tap_layers)
+    if (l < m.split_layer || l >= m.n_layers)
+      return "the draft reads layer " + std::to_string(l) + ", which the worker does not run (it has layers " +
+             std::to_string(m.split_layer) + " to " + std::to_string(m.n_layers - 1) + ")";
   return {};
 }
 

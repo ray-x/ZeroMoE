@@ -220,7 +220,8 @@ per-layer copies add about 29 MiB (native) at any context.
 RTX 3090 + RTX 5060 Ti, PCIe gen3, 124.5 GiB host RAM, `DeepSeek-V4.1-Flash-1214-UD-IQ1_M`
 with the 1017 Engram IQ4_NL sidecar. Eight-turn session (prompts 1,680-2,287 tokens,
 640 generated tokens per turn, 4,766 total): **decode 18.68 tok/s, prefill 200.9 tok/s**,
-46.78 decode misses/token and 11.04 decode D2H/token. Settings:
+46.78 decode misses/token and 11.04 decode D2H/token. Settings at the time (the second to fourth were removed since; the automatic setup
+replaces them):
 `full_moe_vram_dynamic_slots = 1662`, `full_moe_ddr_backup_slots = 735`,
 `expert_hit_decay_interval = 8192`, `expert_evict_freq_bonus = 4096`, and
 `deepseek_decode_upload_eft = true` (default off; each decode miss uploads to the GPU
@@ -366,8 +367,8 @@ Host A RTX 3090 + RTX 5060 Ti (layers [0,20), DSpark draft on the 5060 Ti), host
 [20,40)), 1 GbE. Recipe, configs and driver: `bench/deepseek41/cluster/README.md`, `configs/cluster/deepseek41_split20_best_*`.
 - Deterministic decode: the indexer's multi-row radix `top_k` wrote indices through atomics; `ggml_argsort_top_k`
   (bitonic) gives a fixed order (6353826).
-- Pipelined speculative decode (`dspark_pipe = true` in host A's config, with `dspark_master_draft` there and `dspark_send_taps = true` on host B; the
-  DSpark settings are config keys, see the starter config): host A computes its range for the draft's guess while host B
+- Pipelined speculative decode (`spec_draft_model` in host A's config, nothing on host B; until 2026-12-27 this took six
+  `dspark_*` settings on two hosts): host A computes its range for the draft's guess while host B
   computes the current token; a miss restores the Engram history and rewinds. Same tokens as plain decode. The draft
   chain (default, confidence gate 0.5) reuses the draft block's next slot instead of a new draft pass.
 - Long sessions: eviction frequency bonus 4,096 (config `expert_evict_freq_bonus`) stops host B's LRU
@@ -507,7 +508,7 @@ python3 tools/check_full_graph_moe_run.py <server.log> --full-fit --require-full
 
 Startup takes minutes (preloads ~12.8k experts into DDR, pins the rest in VRAM). Prefer the guarded harness
 (`systemd-run` scope with `MemorySwapMax=0`, memory gate, host-pressure watchdog `tools/host_pressure_watchdog.py`).
-Key config values: `full_moe_vram_dynamic_slots = 160`, `graph_engram_cache_mb = 128`, `attn_score_threads = 8`,
+Key config values then (`attn_score_threads` now follows `-t`): `full_moe_vram_dynamic_slots = 160`, `graph_engram_cache_mb = 128`, `attn_score_threads = 8`,
 `full_moe_host_headroom_gb = 5.0`, `host_ram_startup_margin_gib = 4.0`, `prefill_pin_file = ""`, and the
 decode pin file `configs/bench/deepseek_v41_iq2xxs_decode_pins.txt` (observed decode routes of this workload;
 regenerate for other workloads). Rejected settings: `OMP_WAIT_POLICY=active`, global `OMP_NUM_THREADS=6`,

@@ -133,8 +133,6 @@ void deepseek41_defaults(EngineConfig &config, const std::string &model_path, co
   config.deepseek_v41_decode_moe_strategy = "balance";  // has no effect while cache_moe_cpu_cold_decode is off
   config.deepseek_shared_dynamic_split = machine.gpus.size() > 1;
   config.ram_preload_all_experts = true;
-  config.mem_guard_warn_mb = 6144;
-  config.mem_guard_stop_mb = 3072;
   config.mem_guard_swapout_mib_s = 128.0;
   config.pin_file = usage_path(model_path);
   config.prefill_pin_file.clear();
@@ -157,8 +155,6 @@ void glm53_flash_defaults(EngineConfig &config, const GGUFFile &file, const std:
   const std::string survey = survey_file(file, model_path, {"glm-5.3-flash.usage", "glm-5.3.usage"});
   config.host_ram_reserve = "20GiB";
   config.ram_preload_all_experts = true;
-  config.mem_guard_warn_mb = 16384;
-  config.mem_guard_stop_mb = 10240;
   config.freeze_usage_stats = true;
   config.pin_file = survey;
   config.prefill_pin_file.clear();
@@ -264,12 +260,7 @@ void qwen38_defaults(EngineConfig &config, const GGUFFile &file, const std::stri
   config.pin_ram_fraction = 0.9;
   config.use_active_layer_area = true;
   config.decode_async_prewarm_mode = "off";
-  const int layers = file.get_config_int("block_count"), experts = file.get_config_int("expert_count");
-  config.qwen4exp_option_b_selected_layers.clear();
-  for (int l = 0; l < layers; ++l)
-    if (file.tensors.count("blk." + std::to_string(l) + ".ffn_down_exps.weight")) config.qwen4exp_option_b_selected_layers.push_back(l);
-  config.qwen4exp_option_b_top_n = experts;
-  config.qwen4exp_option_b_global_top_k = (int)config.qwen4exp_option_b_selected_layers.size() * experts;  // cut to the free VRAM
+  config.qwen4exp_option_b_global_top_k = file.get_config_int("block_count") * file.get_config_int("expert_count");  // cut to the free VRAM
   graph_defaults(config, {{"device_expert_layers", "0"}});
 }
 
@@ -531,6 +522,12 @@ void settle(EngineConfig &config) {
     config.glm5next_moe_prefill_gpu = config.glm5next_dense_prefill_fusion = config.dense_bf16_prefill_gemm = true;
     config.attn_score_gpu = true;
     config.attn_score_gpu_max_context = 512;
+  }
+  if (family == ModelFamily::Qwen4Exp && config.qwen4exp_option_b_global_top_k > 0) {  // the most used experts of every layer that runs here
+    const int layers = file.get_config_int("block_count"), end = config.cluster_layer_hi > 0 ? std::min(config.cluster_layer_hi, layers) : layers;
+    for (int l = config.cluster_layer_lo; l < end; ++l)
+      if (file.tensors.count("blk." + std::to_string(l) + ".ffn_down_exps.weight")) config.qwen4exp_option_b_selected_layers.push_back(l);
+    config.qwen4exp_option_b_top_n = file.get_config_int("expert_count");
   }
   if (family == ModelFamily::Qwen4Exp) {
     config.dense_bf16_prefill_gemm = config.dense_bf16_kquant = true;

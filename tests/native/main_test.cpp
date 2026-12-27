@@ -46,7 +46,7 @@ int main(int argc, char **argv) {
     std::cout << "========================================\n";
 
     if (std::getenv("ZEROMOE_TEST_ONLY_QWEN_STATE_HANDOFF_CONFIG")) {
-        return test_qwen_prefill_state_handoff_config() ? 0 : 1;
+        return test_config_file() ? 0 : 1;
     }
 
     // Diagnostic-only escape hatch (2026-09-10): run just Test 35 in
@@ -134,7 +134,7 @@ int main(int argc, char **argv) {
     bool glm5next_dense_projection_fusion_ok =
         test_glm5next_dense_projection_fusion();
     bool gpu_device_allowlist_ok = test_gpu_device_allowlist();
-    bool qwen_state_handoff_config_ok = test_qwen_prefill_state_handoff_config();
+    bool config_file_ok = test_config_file();
 
     std::cout << "========================================\n";
     if (!fused_kernels_ok) {
@@ -295,7 +295,7 @@ int main(int argc, char **argv) {
         std::cout << "❌ GPU config allow-list test FAILED -- see [Test 32] output above.\n";
         return 1;
     }
-    if (!qwen_state_handoff_config_ok) {
+    if (!config_file_ok) {
         std::cout << "❌ Qwen prefill state handoff config test FAILED.\n";
         return 1;
     }

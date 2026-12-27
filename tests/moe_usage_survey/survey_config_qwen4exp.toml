@@ -70,8 +70,6 @@ pin_ram_fraction = 1.0
 
 
 
-mem_guard_warn_mb  = 16384
-mem_guard_stop_mb  = 10240
 
 
 [[gpus]]

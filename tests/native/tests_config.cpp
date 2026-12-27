@@ -30,35 +30,21 @@ bool test_gpu_device_allowlist() {
     return ok;
 }
 
-bool test_qwen_prefill_state_handoff_config() {
-    std::cout << "[Test] Qwen prefill state handoff config...\n";
+bool test_config_file() {
+    std::cout << "[Test] Config file: values, old names, removed settings...\n";
     char config_path[] = "/tmp/zeromoe_state_handoff_config_XXXXXX";
     const int config_fd = mkstemp(config_path);
     if (config_fd < 0)
         return false;
     close(config_fd);
-    bool ok = !EngineConfig{}.qwen4exp_prefill_state_handoff;
-    for (const std::string& setting : {std::string(),
-                                     std::string("qwen4exp_prefill_state_handoff = true\n"),
-                                     std::string("qwen4exp_prefill_state_handoff = false\n")}) {
-        {
-            std::ofstream output(config_path);
-            output << "model_path = \"/test/model.gguf\"\n" << setting;
-            ok = ok && output.good();
-        }
-        EngineConfig config;
-        const bool loaded = config.load(config_path);
-        ok = ok && loaded &&
-             config.qwen4exp_prefill_state_handoff ==
-                 (setting.find("true") != std::string::npos);
-    }
+    bool ok = true;
     // kv_cache_type: the trained formats, one format for every part, or one per part.
     for (const auto &[line, window, index] : {std::tuple{"", "f8_e4m3", "mxfp4"}, std::tuple{"kv_cache_type = \"turboquant5\"\n", "turboquant5", "turboquant5"},
                                               std::tuple{"kv_cache_type = \"f8_e4m3/turboquant5/iq4_nl\"\n", "f8_e4m3", "iq4_nl"}}) {
-        std::ofstream(config_path) << "model_path = \"/test/model.gguf\"\n" << line << "[advanced]\nmem_guard_warn_mb = 12345\npin_threshold = 3\n";
+        std::ofstream(config_path) << "model_path = \"/test/model.gguf\"\n" << line << "[advanced]\nmem_guard_swapout_mib_s = 99.0\nmem_guard_stop_mb = 3072\npin_threshold = 3\n";
         EngineConfig config;
         ok = config.load(config_path) && config.dsv41_kv_window_format == window && config.dsv41_kv_index_format == index &&
-             config.mem_guard_warn_mb == 12345 && config.pin_threshold == 8 && ok;  // a retired name is ignored
+             config.mem_guard_swapout_mib_s == 99.0 && config.pin_threshold == 8 && ok;  // a retired name is ignored
     }
     std::ofstream(config_path) << "model_path = \"/test/model.gguf\"\nkv_cache_type = \"f8_e4m3/mxfp4\"\n";
     EngineConfig two_parts;
@@ -67,10 +53,9 @@ bool test_qwen_prefill_state_handoff_config() {
                                   "graph_mtp_cpu_experts = true\nmtp_draft_device = 1\n";
     EngineConfig kept;  // a file that does not name an automatic value must not reset it
     ok = kept.load(config_path, [](EngineConfig &c) {
-             c.qwen4exp_option_b_selected_layers = {3, 4, 5};
              c.qwen4exp_option_b_global_top_k = 99;
              c.prefill_batch_tokens = 1234;
-         }) && kept.qwen4exp_option_b_selected_layers.size() == 3 && kept.qwen4exp_option_b_global_top_k == 99 &&
+         }) && kept.qwen4exp_option_b_global_top_k == 99 &&
          kept.prefill_batch_tokens == 1234 && ok;
     EngineConfig overrides;
     ok = overrides.load(config_path) && overrides.moe_cache_cpu_share == 0.25 && overrides.spec_draft_p_min == 0.38 &&
@@ -80,15 +65,25 @@ bool test_qwen_prefill_state_handoff_config() {
         EngineConfig draft;
         ok = draft.load(config_path) && draft.mtp_draft_device == 1 && ok;
     }
-    for (const char *line : {"moe_cache_cpu_share = 1.5\n", "spec_draft_p_min = 1.0\n", "spec_draft_cpu_moe = \"maybe\"\n"}) {
+    // The earlier two-host draft settings: the draft keeps working under its new name, the rest is ignored.
+    std::ofstream(config_path) << "model_path = \"/test/model.gguf\"\ndspark_master_draft = \"/a/draft.gguf\"\ndspark_threshold = 0.55\ndspark_pipe = true\n";
+    EngineConfig old_draft;
+    ok = old_draft.load(config_path) && old_draft.dspark_model_path == "/a/draft.gguf" && zeromoe::is_retired_setting("dspark_threshold") && ok;
+    for (const char *line : {"cluster_layer_range = \"20:43\"\n", "cluster_layer_lo = 20\ncluster_layer_hi = 43\n"}) {
+        std::ofstream(config_path) << "model_path = \"/test/model.gguf\"\nexpert_pack = \"/a/gate_up.zmx, /b/down.zmx\"\n" << line;
+        EngineConfig two_hosts;
+        ok = two_hosts.load(config_path) && two_hosts.cluster_layer_lo == 20 && two_hosts.cluster_layer_hi == 43 &&
+             two_hosts.expert_pack_gate_up == "/a/gate_up.zmx" && two_hosts.expert_pack_down == "/b/down.zmx" && ok;
+    }
+    for (const char *line : {"cluster_layer_range = \"43:20\"\n", "cluster_layer_range = \"20\"\n", "expert_pack = \"one.zmx\"\n", "moe_cache_cpu_share = 1.5\n", "spec_draft_p_min = 1.0\n", "spec_draft_cpu_moe = \"maybe\"\n"}) {
         std::ofstream(config_path) << "model_path = \"/test/model.gguf\"\n" << line;
         EngineConfig wrong;
         ok = !wrong.load(config_path) && ok;
     }
-    ok = zeromoe::is_user_setting("context_size") && !zeromoe::is_user_setting("mem_guard_warn_mb") && zeromoe::is_retired_setting("pin_threshold") && ok;
+    ok = zeromoe::is_user_setting("context_size") && !zeromoe::is_user_setting("mem_guard_swapout_mib_s") && zeromoe::is_retired_setting("pin_threshold") && ok;
     EngineConfig::write_starter(config_path);
     EngineConfig sample;
-    ok = sample.load(config_path) && !sample.qwen4exp_prefill_state_handoff && ok;
+    ok = sample.load(config_path) && ok;
     std::remove(config_path);
     std::cout << "  -> " << (ok ? "PASSED" : "FAILED") << "\n";
   return ok;

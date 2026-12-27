@@ -46,8 +46,6 @@ pin_file           = "tests/moe_usage_survey/zeromoe_usage_survey_qwen4exp_usage
 prefill_pin_file   = "tests/moe_usage_survey/zeromoe_usage_survey_prefill"
 freeze_usage_stats = true
 
-qwen4exp_option_b_selected_layers = []
-qwen4exp_option_b_top_n = 512          # per-layer ceiling only in global-pool mode (512 = no ceiling)
 # Global pool: rank every (layer, expert) of the 48 selected layers together and keep the
 # top K of the pool, spent where the survey says the traffic is.
 qwen4exp_option_b_global_top_k = 0

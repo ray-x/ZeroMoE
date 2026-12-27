@@ -607,8 +607,8 @@ std::unique_ptr<Graph> create_graph(StreamingEngine &e, int tokens) {
   declare_positions(*g, "mimo_positions");
   MimoAttention attention_block(*g);
   if (!g->input || !g->positions || !attention_block.declare_inputs()) return nullptr;
-  const int slice = int(st.tun.prefill_moe_sub.value);
-  if (g_model->ingraph_moe && slice > 0 && tokens > slice) {
+  constexpr int slice = 1024;  // GPU expert branches of longer prompt batches: the 3090 has little free memory beside the expert cache
+  if (g_model->ingraph_moe && tokens > slice) {
     g->row_index = host_input(*g, g->ctx, GGML_TYPE_I32, {tokens}, size_t(tokens) * sizeof(int32_t), "mimo_row_index");
     if (!g->row_index) return nullptr;
     for (int s = 0; s < tokens; ++s) static_cast<int32_t *>(g->row_index->data)[s] = s;

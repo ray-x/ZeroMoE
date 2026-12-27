@@ -140,8 +140,12 @@ std::expected<void, std::string> EngineRunner::load_model() {
       if (l < 0 || l >= (int)target_blocks)
         return std::unexpected("DSpark target layer " + std::to_string(l) +
                                " is outside the target's " + std::to_string((int)target_blocks) + " blocks");
-    engine.spec_tap_request.layers = dc.target_layers;
-    engine.spec_tap_request.window = dc.swa;
+    // With a second host that one publishes the hidden states (run_net_master asks for them in the handshake).
+    const bool two_hosts = !config.cluster_connect.empty() || !config.cluster_serve.empty();
+    if (!two_hosts) {
+      engine.spec_tap_request.layers = dc.target_layers;
+      engine.spec_tap_request.window = dc.swa;
+    }
     if (!config.dspark_dump_path.empty()) {
       // Header: "DSPK" magic, int32 version 1, int32 n_taps, int32 n_embd; then per decoded
       // token: int32 position, int32 input token id, float32 features[n_taps * n_embd].
@@ -157,7 +161,9 @@ std::expected<void, std::string> EngineRunner::load_model() {
     LOG_STREAM_INFO() << "[DSPARK] draft validated: " << dc.n_layer << " stages, block_size "
                       << dc.block_size << ", taps on target layers";
     for (int l : dc.target_layers) LOG_STREAM_INFO() << " " << l;
-    LOG_STREAM_INFO() << ", Markov rank " << dc.markov_rank << " (taps only; speculation not enabled)\n";
+    LOG_STREAM_INFO() << ", Markov rank " << dc.markov_rank << "\n";
+    if (!two_hosts)
+      LOG_WARN("[DSPARK] DeepSeek V4.1 drafts only with a second host (cluster_connect); this run decodes without the draft\n");
   }
   {
     using namespace zeromoe::graphsettings;
@@ -352,8 +358,6 @@ std::expected<void, std::string> EngineRunner::load_model() {
 
   // After build_model_graph for the same reason: the pack is checked against the model's expert count and per-layer
   // tensor sizes. Before anything below loads an expert.
-  if (config.expert_pack_gate_up.empty() != config.expert_pack_down.empty())
-    return std::unexpected("expert_pack_gate_up and expert_pack_down must be set together");
   if (!config.expert_pack_gate_up.empty())
     if (std::string err = engine.open_expert_pack(config.expert_pack_gate_up, config.expert_pack_down,
                                                   config.direct_io);

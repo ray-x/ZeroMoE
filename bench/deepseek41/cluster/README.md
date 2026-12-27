@@ -17,9 +17,8 @@ two-host splits are 20/20 or ones that give host B more layers.
 - `FORCED=1` replays `forced-tokens.txt` (tracked: 1,536 decode token ids of the long document after
   `long-prompt-tokens.txt`, one per line) as the decode tokens: use it to compare cache policies
   on identical text (free-running text loops at different points and changes misses).
-- Host A's configs load the model from a directory holding symlinks to shards 1-5 only:
-  `build_mtp_results/2026-11-21-dsv41-verify-cluster/dsv41-5shard/` (ln -s each
-  `.../GSQ-RCO-IQ2_XXS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-0000{1..5}-of-00006.gguf`).
+- Host A's configs load the model from a directory holding symlinks to shards 1-5:
+  `/home/ray/vllm-workspace/gsq-model-shards/`.
 - Prompts: `prompt-tokens.txt` (benchmark, 959 tokens), `long-prompt-tokens.txt` (1,338 tokens of
   docs/design/expert-promotion.md), `long2-prompt-tokens.txt` (2,406 tokens of the same document).
 - Check that the GPUs on both hosts are idle first. Results go to `$OUT_ROOT/<name>` (gitignored build_mtp_results).
@@ -34,7 +33,10 @@ copy between passes: forced long-document plain decode 26.7 -> 28.9 tok/s. Prefi
 Lossless pipelined DSpark decode (fastest; same tokens as plain decode):
 
     CFG_A=deepseek41_split20_best_a_dspark.toml CFG_B=deepseek41_split20_best_b.toml \
-    DSPARK=0.55 MDRAFT=1 PIPE=1 LIVE=512 <common> ./run-pair.sh <name>
+    LIVE=512 <common> ./run-pair.sh <name>
+
+The draft is `spec_draft_model` in host A's config. Host A runs it on its second GPU and tells host B at connection which
+hidden states to send back, so host B's config is the same for both kinds of run.
 
 Plain decode: `CFG_A=deepseek41_split20_best_a_plain.toml CFG_B=deepseek41_split20_best_b.toml LIVE=512 <common>`.
 Long document: add `PROMPT=long-prompt-tokens.txt LIVE=1536`.

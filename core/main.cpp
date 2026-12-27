@@ -487,17 +487,7 @@ int cluster_live_steps_cli = 0;
       std::cerr << "Error: --cluster-split-layer requires a value\n";
       return 1;
     } else if (arg == "--cluster-layer-range" && i + 1 < argc) {
-      const std::string value = argv[++i];
-      const auto colon = value.find(':');
-      try {
-        size_t e1 = 0, e2 = 0;
-        if (colon == std::string::npos) throw std::invalid_argument("range");
-        cluster_layer_lo_cli = std::stoi(value.substr(0, colon), &e1);
-        cluster_layer_hi_cli = std::stoi(value.substr(colon + 1), &e2);
-        if (e1 != colon || e2 != value.size() - colon - 1 || cluster_layer_lo_cli < 0 ||
-            cluster_layer_hi_cli <= cluster_layer_lo_cli)
-          throw std::invalid_argument("range");
-      } catch (const std::exception &) {
+      if (!parse_layer_range(argv[++i], cluster_layer_lo_cli, cluster_layer_hi_cli)) {
         std::cerr << "Error: --cluster-layer-range must be LO:HI with 0 <= LO < HI\n";
         return 1;
       }

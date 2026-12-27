@@ -144,7 +144,7 @@ A model can be split by layers across two machines, so that each holds only its 
 
 | Model | Split | Prefill | Decode | Configs |
 |---|---|---|---|---|
-| **DeepSeek V4.1 Flash** GSQ-RCO IQ2_XXS | layers 0-19 / 20-39 | **166 tok/s** (1,338 tokens) | **29.7 tok/s** plain, **41.1 tok/s** with DSpark (2026-12-14) | [`deepseek41_split20_best_*`](configs/cluster/), [driver](bench/deepseek41/cluster/README.md) |
+| **DeepSeek V4.1 Flash** GSQ-RCO IQ2_XXS | layers 0-19 / 20-39 | **169 tok/s** (1,338 tokens) | **32.8 tok/s** plain, **40.8 tok/s** with DSpark (2026-12-16, both GPUs of host B, Engram table on NVMe) | [`deepseek41_split20_best_*`](configs/cluster/), [driver](bench/deepseek41/cluster/README.md) |
 | **GLM 5.3** UD-IQ2_M | layers 0-38 / 39-77 | - | **9.0 tok/s** with the model's NextN draft (2026-11-27) | [`glm53_split39_*`](configs/cluster/), [notes](docs/models/glm53.md) |
 
 These runs measured speed only; their output was not validated against llama.cpp. The connection between the hosts has no authentication or encryption, so use a direct cable or a private network.

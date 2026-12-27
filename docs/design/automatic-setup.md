@@ -2,7 +2,7 @@
 
 Status (2026-12-27): **DeepSeek V4.1 Flash, Qwen 3.8 Flash, GLM-5.3 Flash, GLM-5.3, Ling 3.1 Flash, MiMo V2.6 Flash
 and NemoChonk Flash set themselves up from the model path; MiniCPM5, Inkling 2 Mini, Qwen4-35B, Qwen 3.6 and Ornith start from it too.** Root keys went from 287
-to 96, of which 29 are for users and 67 advanced, `graph_*` settings from 146 to 73. Open: steps 4 and 6 and the other model families (section 8). It continues
+to 78, of which 29 are for users and 49 advanced, `graph_*` settings from 146 to 65. Open: steps 4 and 6 and the other model families (section 8). It continues
 [config-simplification.md](config-simplification.md) (phases 0 to 2b are done) and replaces its sections 2, 3 and 6.
 
 Goal: `zeromoe --model <file>` runs well on any supported machine. A config file is optional. The user states what only the user can

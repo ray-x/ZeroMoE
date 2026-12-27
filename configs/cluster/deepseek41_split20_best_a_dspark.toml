@@ -1,9 +1,11 @@
 # DeepSeek V4.1 two-host verify profile, host A (RTX 3090 + RTX 5060 Ti), layers [0,20).
 # Root keys from the 31 tok/s single-host profile (2026-11-21-dsv41-verify/single-host.toml); range, caches and
 # pins from the 2026-11-20 pair profile.
-model_path = "/home/ray/Projects/ZeroMoE/build_mtp_results/2026-11-21-dsv41-verify-cluster/dsv41-5shard/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf"
+model_path = "/home/ray/vllm-workspace/gsq-model-shards/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf"
 deepseek_miss_upload_device = 0
 engram_model_path = "/home/ray/vllm-workspace/DeepSeek-V41-Flash/GSQ-RCO-IQ2_XXS/DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf"
+# The DSpark draft: this host runs it (on its second GPU) and tells host B what to send back; host B needs no setting.
+spec_draft_model = "/home/ray/vllm-workspace/DeepSeek-V41-Flash/Lucebox-DSpark-draft-Q2K-Q4K.dflash.sp.gguf"
 graph_gpu_prefill = true
 graph_cache_moe_graph = true
 graph_cache_moe_decode = true
@@ -31,8 +33,6 @@ direct_io = false
 host_ram_gb = 100.0
 host_ram_startup_margin_gib = 8.0
 graph_mem_guard_floor_mb = 8192
-mem_guard_warn_mb = 16384
-mem_guard_stop_mb = 8192
 mem_guard_swapout_mib_s = 128.0
 ram_cache_total_experts = 0
 ram_preload_all_experts = true
@@ -50,8 +50,7 @@ pin_ram_fraction = 1.0
 pinned_vram_capacity = 4000
 use_active_layer_area = false
 decode_async_prewarm_mode = "off"
-cluster_layer_lo = 0
-cluster_layer_hi = 20
+cluster_layer_range = "0:20"
 
 # Gradual decode-time re-pinning (DDR keeps every expert of this host's range) and the long-session eviction bonus:
 # forced long-document plain decode 26.7 -> 28.9 tok/s (2026-11-24). Were ZEROMOE_REPIN*/ZEROMOE_EVICT_FREQ_BONUS.

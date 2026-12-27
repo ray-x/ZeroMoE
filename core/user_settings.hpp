@@ -31,7 +31,7 @@ inline bool is_user_setting(const std::string &name) {
 // Earlier names of user settings; they still work.
 inline bool is_old_name(const std::string &name) {
   for (const char *key : {"mtp_draft_device", "dspark_device", "graph_mtp_cpu_experts", "spec_mtp_gate", "spec_dflash2_gate", "dspark_model_path",
-                          "inkling_draft_checkpoint", "dspark_draft_vocab"})
+                          "inkling_draft_checkpoint", "dspark_draft_vocab", "dspark_master_draft", "cluster_layer_lo", "cluster_layer_hi"})
     if (name == key) return true;
   return false;
 }

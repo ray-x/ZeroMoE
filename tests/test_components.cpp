@@ -2790,6 +2790,7 @@ void test_host_budget_admission() {
   std::cout << "[TEST] host-memory budget admission..." << std::flush;
   assert(MemoryGuard::effective_stop_limit_mb(4096) == 10240);
   assert(MemoryGuard::effective_stop_limit_mb(32768) == 32768);
+  assert(MemoryGuard::warn_limit_mb(10240) == 15360 && MemoryGuard::warn_limit_mb(4608) == 6912);
   assert(host_budget_allows(0, 1000, 1000, 1000));
   assert(host_budget_allows(1000, 400, 500, 100));
   assert(!host_budget_allows(1000, 400, 601, 0));

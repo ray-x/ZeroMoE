@@ -111,27 +111,14 @@ struct EngineConfig {
   // sidecar metadata cannot replace the base model architecture.
   std::string engram_model_path;
   // DSpark (DFlash) speculative-decoding draft GGUF for DeepSeek-V4.1 Flash. Parsed and
-  // validated at load (docs/design/dspark-support.md); the target taps its hidden states.
+  // validated at load (docs/design/dspark-support.md). It drafts on two hosts: set it on the host with cluster_connect,
+  // which runs the draft and asks the other host for the hidden states it reads (core/cluster_range_net.cpp).
   // For inkling2_loop (Inkling 2 Mini) it is a dflash GGUF and greedy requests decode speculatively.
   std::string spec_type;  // none, draft-mtp, dflash2, dspark; empty = what spec_draft_model is
   std::string dspark_model_path;
   // Inkling 2 DSpark: token ids the draft head scores (whitespace-separated text, '#' comments; or a little-endian u32
   // .bin list). Lossless: the target verifies every token, only acceptance can change. Empty: the list shipped in configs/spec/inkling2_draft_vocab.txt (found from the binary); "none": the whole vocabulary.
   std::string dspark_draft_vocab;
-  // DSpark speculative decoding on the two-host DeepSeek-V4.1 cluster (docs/models/deepseek41-flash.md). Worker config:
-  // dspark_draft = a draft GGUF run on the worker (it decides acceptance and returns the next drafts), or
-  // dspark_send_taps = true when the master drafts (the worker returns the committed rows' taps). Master config:
-  // dspark_master_draft = the draft run on the master; dspark_threshold >= 0 turns speculation on (a draft goes out when its
-  // confidence is >= the threshold, at most dspark_max_drafts per pass; dspark_cost / dspark_draft_ms switch to the
-  // expected-rate policy); dspark_pipe = true runs the pipelined one-token decode. dspark_target = the target shard holding
-  // token_embd/output (the draft's embedding and head); spec_draft_device = its GPU.
-  std::string dspark_draft, dspark_master_draft, dspark_target, dspark_cost, dspark_resident_experts;
-  int dspark_max_drafts = 5;
-  double dspark_threshold = -1.0;  // < 0: off
-  static constexpr double dspark_draft_ms = 6.0;    // the draft's time per pass, for the expected-rate policy
-  bool dspark_send_taps = false;
-  bool dspark_pipe = false;
-  static constexpr bool dspark_expert_stats = false;
   // Optional: append one record per decoded token (position, input token, feature taps) to this
   // binary file, for the offline draft acceptance study (tools/dspark_study/).
   std::string dspark_dump_path;
@@ -493,11 +480,6 @@ struct EngineConfig {
   // llama.cpp --spec-draft-cpu-moe: the routed experts of the MTP draft run on the CPU, which leaves their VRAM to the
   // model's own experts. -1 = automatic (autosetup::draft_experts_on_cpu), 0 = GPU, 1 = CPU.
   int spec_draft_cpu_moe = -1;
-  // Benchmark aids for every speculative path (greedy only). spec_follow_tokens names a file of token ids
-  // (whitespace or comma separated) that the target emits instead of its own choice, so configurations are compared
-  // on identical text; spec_follow_dump writes the emitted ids of a run in that format.
-  std::string spec_follow_tokens;
-  std::string spec_follow_dump;
 
   // moe_gpu_accum: accumulate routed-expert outputs on the DEVICE and download
   // one [S,D] per layer, instead of downloading every expert's [n,D] output so
@@ -541,8 +523,6 @@ struct EngineConfig {
   static constexpr long vram_min_free_mb = 256;
 
   static constexpr bool mem_guard = true;
-  long mem_guard_warn_mb = 32768;  // warn with 32 GiB left
-  long mem_guard_stop_mb = 10240;  // retain at least 10 GiB for the host
   static constexpr int mem_guard_poll_ms = 500;
   double mem_guard_swapout_mib_s = 64.0; // sustained swap-out rate that blocks new host allocations
 
@@ -718,7 +698,7 @@ struct EngineConfig {
   // build or execute.
   static constexpr bool qwen4exp_full_graph = true;
   static constexpr bool qwen4exp_full_graph_decode = true;
-  bool qwen4exp_prefill_state_handoff = false;
+  static constexpr bool qwen4exp_prefill_state_handoff = false;  // same speed, 0.8-1.5 GiB more VRAM (Qwen4-35B, 2026-12-27)
   // Qwen4 sparse attention over the indexer-picked blocks, as llama.cpp runs it. Off: dense attention.
   bool qwen4exp_sparse_attention = false;
 
@@ -2541,6 +2521,15 @@ inline Document parse_file(const std::string &path) {
 
 } // namespace toml
 
+// "LO:HI" with 0 <= LO < HI: the layers [LO, HI) of a two-host run.
+inline bool parse_layer_range(const std::string &text, int &lo, int &hi) {
+  int a = -1, b = -1, end = 0;
+  if (std::sscanf(text.c_str(), "%d:%d%n", &a, &b, &end) != 2 || (size_t)end != text.size() || a < 0 || b <= a) return false;
+  lo = a;
+  hi = b;
+  return true;
+}
+
 // ============================================================
 // EngineConfig implementation
 // ============================================================
@@ -2552,6 +2541,8 @@ inline bool EngineConfig::load(const std::string &path, const std::function<void
       {"mtp_model_path", "spec_draft_model"},
       {"mtp_draft_tokens", "spec_draft_n_max"},
       {"qwen4exp_expert_promotion", "expert_promotion"},
+      {"expert_pack_gate_up", "expert_pack = \"gate_up.zmx, down.zmx\""},
+      {"expert_pack_down", "expert_pack = \"gate_up.zmx, down.zmx\""},
   };
   for (const auto &[old_key, new_key] : removed_spec_keys) {
     if (doc.root.has(old_key)) {
@@ -2560,6 +2551,8 @@ inline bool EngineConfig::load(const std::string &path, const std::function<void
       return false;
     }
   }
+  if (doc.root.has("mem_guard_stop_mb"))
+    LOG_WARN("[CONFIG] mem_guard_stop_mb never had an effect: ZeroMoE keeps 10 GiB of host RAM free, or graph_mem_guard_floor_mb (4608 or more)\n");
   if (const std::string names = zeromoe::retired_settings_in(doc.root); !names.empty())
     LOG_WARN("[CONFIG] ignored, these settings were removed and ZeroMoE always uses its built-in value: %s\n", names.c_str());
   std::string settings_error;
@@ -2605,15 +2598,7 @@ inline bool EngineConfig::load(const std::string &path, const std::function<void
   dspark_model_path = renamed("dspark_model_path", "spec_draft_model");
   dspark_draft_vocab = doc.root.has("spec_draft_vocab") ? doc.root.get_str("spec_draft_vocab") : renamed("dspark_draft_vocab", "spec_draft_vocab");
   dspark_dump_path = doc.root.get_str("dspark_dump_path");
-  dspark_draft = doc.root.get_str("dspark_draft");
-  dspark_master_draft = doc.root.get_str("dspark_master_draft");
-  dspark_target = doc.root.get_str("dspark_target");
-  dspark_cost = doc.root.get_str("dspark_cost");
-  dspark_resident_experts = doc.root.get_str("dspark_resident_experts");
-  dspark_max_drafts = doc.root.get_int("dspark_max_drafts", dspark_max_drafts);
-  dspark_threshold = doc.root.get_double("dspark_threshold", dspark_threshold);
-  dspark_send_taps = doc.root.get_bool("dspark_send_taps", dspark_send_taps);
-  dspark_pipe = doc.root.get_bool("dspark_pipe", dspark_pipe);
+  if (dspark_model_path.empty()) dspark_model_path = renamed("dspark_master_draft", "spec_draft_model");
   mtp_model_path = doc.root.get_str("spec_draft_model");
   context_size = doc.root.get_int("context_size", context_size);
   max_new_tokens = doc.root.get_int("max_new_tokens", max_new_tokens);
@@ -2627,26 +2612,19 @@ inline bool EngineConfig::load(const std::string &path, const std::function<void
   qwen4exp_graph_expert_vram_budget_gb = doc.root.get_double(
       "qwen4exp_graph_expert_vram_budget_gb",
       qwen4exp_graph_expert_vram_budget_gb);
-  qwen4exp_option_b_top_n = (int)doc.root.get_int(
-      "qwen4exp_option_b_top_n", qwen4exp_option_b_top_n);
   qwen4exp_option_b_global_top_k = doc.root.get_int(
       "qwen4exp_option_b_global_top_k", qwen4exp_option_b_global_top_k);
   if (qwen4exp_option_b_global_top_k < 0)
     qwen4exp_option_b_global_top_k = 0;
-  if (doc.root.has("qwen4exp_option_b_selected_layers"))  // else the automatic setup's layers stay
-    qwen4exp_option_b_selected_layers = doc.root.get_int_array("qwen4exp_option_b_selected_layers");
-  qwen4exp_prefill_state_handoff = doc.root.get_bool(
-      "qwen4exp_prefill_state_handoff", qwen4exp_prefill_state_handoff);
   qwen4exp_sparse_attention = doc.root.get_bool("qwen4exp_sparse_attention", qwen4exp_sparse_attention);
-  if (qwen4exp_option_b_top_n < 0) {
-    LOG_WARN("[CONFIG] qwen4exp_option_b_top_n=%d is invalid -- disabling\n",
-             qwen4exp_option_b_top_n);
-    qwen4exp_option_b_top_n = 0;
-  }
   prefill_batch_tokens =
       doc.root.get_int("prefill_batch_tokens", prefill_batch_tokens);
-  cluster_layer_lo = doc.root.get_int("cluster_layer_lo", cluster_layer_lo);
+  cluster_layer_lo = doc.root.get_int("cluster_layer_lo", cluster_layer_lo);  // earlier names of cluster_layer_range
   cluster_layer_hi = doc.root.get_int("cluster_layer_hi", cluster_layer_hi);
+  if (const std::string range = doc.root.get_str("cluster_layer_range"); !range.empty() && !parse_layer_range(range, cluster_layer_lo, cluster_layer_hi)) {
+    std::cerr << "[CONFIG] cluster_layer_range must be \"LO:HI\" with 0 <= LO < HI, as in --cluster-layer-range\n";
+    return false;
+  }
   cluster_serve = doc.root.get_str("cluster_serve", cluster_serve);
   cluster_connect = doc.root.get_str("cluster_connect", cluster_connect);
   direct_io = doc.root.get_bool("direct_io", direct_io);
@@ -2688,8 +2666,6 @@ inline bool EngineConfig::load(const std::string &path, const std::function<void
       return false;
     }
   }
-  spec_follow_tokens = doc.root.get_str("spec_follow_tokens");
-  spec_follow_dump = doc.root.get_str("spec_follow_dump");
   if (doc.root.has("graph_mtp_cpu_experts") && !doc.root.has("spec_draft_cpu_moe")) {
     LOG_WARN("[CONFIG] graph_mtp_cpu_experts is now spec_draft_cpu_moe\n");
     spec_draft_cpu_moe = doc.root.get_bool("graph_mtp_cpu_experts", false);
@@ -2729,8 +2705,6 @@ inline bool EngineConfig::load(const std::string &path, const std::function<void
              "bridge -- clamping to 8\n", mtp_draft_tokens);
     mtp_draft_tokens = 8;
   }
-  mem_guard_warn_mb = (long)doc.root.get_int("mem_guard_warn_mb", (int64_t)mem_guard_warn_mb);
-  mem_guard_stop_mb = (long)doc.root.get_int("mem_guard_stop_mb", (int64_t)mem_guard_stop_mb);
   mem_guard_swapout_mib_s = doc.root.get_double(
       "mem_guard_swapout_mib_s", mem_guard_swapout_mib_s);
   host_ram_gb = doc.root.get_double("host_ram_gb", host_ram_gb);
@@ -2763,8 +2737,15 @@ inline bool EngineConfig::load(const std::string &path, const std::function<void
   full_moe_host_headroom_gb_explicit = doc.root.has("full_moe_host_headroom_gb");
   mirror_model_path = doc.root.get_str("mirror_model_path", mirror_model_path);
   mirror_coverage_file = doc.root.get_str("mirror_coverage_file", mirror_coverage_file);
-  expert_pack_gate_up = doc.root.get_str("expert_pack_gate_up", expert_pack_gate_up);
-  expert_pack_down = doc.root.get_str("expert_pack_down", expert_pack_down);
+  if (const std::string pack = doc.root.get_str("expert_pack"); !pack.empty()) {
+    const size_t comma = pack.find(',');
+    expert_pack_gate_up = pack.substr(0, comma);
+    expert_pack_down = comma == std::string::npos ? std::string() : pack.substr(pack.find_first_not_of(' ', comma + 1));
+    if (expert_pack_gate_up.empty() || expert_pack_down.empty()) {
+      std::cerr << "[CONFIG] expert_pack needs both files: \"gate_up.zmx, down.zmx\"\n";
+      return false;
+    }
+  }
   ram_pinned_budget_gb = doc.root.get_double("ram_pinned_budget_gb", ram_pinned_budget_gb);
   ram_pinned_budget_gb_explicit = doc.root.has("ram_pinned_budget_gb");
   pin_file = doc.root.get_str("pin_file", pin_file);
@@ -3053,9 +3034,6 @@ inline bool EngineConfig::validate() {
 
 inline void EngineConfig::print() const {
   LOG_STREAM_INFO() << "[CONFIG] ========== Engine Configuration ==========\n";
-  LOG_STREAM_INFO() << "[CONFIG] Qwen prefill device-state handoff: "
-                    << (qwen4exp_prefill_state_handoff ? "ON" : "off")
-                    << " (retains prefill workspace when enabled)\n";
   LOG_STREAM_INFO() << "[CONFIG] Model: " << model_path << "\n";
   if (!dense_model_path.empty() && dense_model_path != model_path)
     LOG_STREAM_INFO() << "[CONFIG] Dense model: " << dense_model_path << "\n";
@@ -3069,11 +3047,6 @@ inline void EngineConfig::print() const {
     LOG_STREAM_INFO() << "[CONFIG] DSpark draft: " << dspark_model_path << "\n";
   if (!dspark_draft_vocab.empty())
     LOG_STREAM_INFO() << "[CONFIG] DSpark draft vocabulary: " << dspark_draft_vocab << "\n";
-  if (!dspark_draft.empty() || !dspark_master_draft.empty() || dspark_send_taps || dspark_threshold >= 0.0 || dspark_pipe)
-    LOG_STREAM_INFO() << "[CONFIG] DSpark speculation: worker draft=" << (dspark_draft.empty() ? "-" : dspark_draft)
-                      << " master draft=" << (dspark_master_draft.empty() ? "-" : dspark_master_draft)
-                      << " send_taps=" << dspark_send_taps << " threshold=" << dspark_threshold
-                      << " max_drafts=" << dspark_max_drafts << " pipe=" << dspark_pipe << "\n";
   if (!mtp_model_path.empty())
     LOG_STREAM_INFO() << "[CONFIG] MTP model (shared draft-block checkpoint): "
                       << mtp_model_path << "\n";

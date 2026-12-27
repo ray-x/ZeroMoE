@@ -32,8 +32,6 @@ host_ram_gb = 118.0
 host_ram_startup_margin_gib = 4.0
 graph_mem_guard_floor_mb = 4608
 # Separate emergency floor used only by host-pressure watchdog.
-mem_guard_warn_mb = 16384
-mem_guard_stop_mb = 4608
 mem_guard_swapout_mib_s = 128.0
 ram_cache_total_experts = 0
 ram_preload_all_experts = true

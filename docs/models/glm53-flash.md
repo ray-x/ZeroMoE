@@ -267,11 +267,11 @@ differ at near-tie tokens, because ggml's S > 1 kernels round differently from S
 
 | | MTP | DFlash2 |
 |---|---|---|
-| config | `spec_type = "draft-mtp"`, `spec_draft_model = <MTP GGUF>`, `mtp_graph = true` | `spec_type = "dflash2"`, `spec_draft_model = <.safetensors>`, optional a `config.json` in its folder |
+| config | `spec_type = "draft-mtp"`, `spec_draft_model = <MTP GGUF>` | `spec_type = "dflash2"`, `spec_draft_model = <.safetensors>`, optional a `config.json` in its folder |
 | draft | `models/glm/glm5next_mtp_graph.cpp` (NextN block, dense latent attention, own F16 K/V) | `models/glm/glm_dflash2_graph.cpp` (5 layers, grouped convs, injected target features, candidate selector) |
 | driver | `core/glm_graph_mtp.cpp` -> `speculate()` | `core/glm_graph_dflash2.cpp` -> `speculate_block()` (`models/graph/block_speculation.hpp`) |
 | draft device | `spec_draft_device` (default: trunk device); budget computed from the loaded draft (`glm5next_mtp::draft_budget_bytes`: ~5 GiB, ~0.8 GiB with `spec_draft_cpu_moe`) | same; ~2.7 GiB + LM-head copy |
-| identical-text benchmarks | `spec_follow_tokens = <ids file>` (greedy: emit these ids), `spec_follow_dump = <path>` (write a run's ids) | `spec_follow_dump` only |
+| identical-text benchmarks | `ZEROMOE_TEACHER_FORCE_TOKEN_FILE=<ids file>` (greedy: emit these ids), `ZEROMOE_GENERATED_TOKEN_FILE=<path>` (write a run's ids) | writing only |
 | acceptance (palindrome prompt, 96-192 greedy tokens, k = 7) | d1 71-77%, d2 63-71%, d3 59-71%; 2.8 tokens per cycle | d1 76%, d2 69%, d3 71%, d4 77%; 3.25 tokens per cycle |
 
 Per-position acceptance is `accepted/judged` (the `[MTP-GRAPH-POS]` log line); deeper drafts are not judged after a

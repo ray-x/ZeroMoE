@@ -1341,7 +1341,7 @@ class Ling31FlashGraphModel final : public FullGraphModelBase<Ling31FlashGraphMo
     const auto &chunk = settings().tun.prefill_chunk;
     return int(zeromoe::graphsettings::prefill_chunk_value(chunk, e.prefill_batch_tokens, 2048));
   }
-  int min_prefill_batch() const override { return int(settings().tun.prefill_min_batch.value); }
+  int min_prefill_batch() const override { return zeromoe::graphsettings::min_prefill_batch(zeromoe::graphsettings::Family::Ling); }
   bool supports_prefill_continuation(const StreamingEngine &) const override {
     return true;
   }
@@ -1771,7 +1771,7 @@ class MiMo2GraphModel final : public FullGraphModelBase<MiMo2GraphModel> {
   bool supports_cpu_lane() const override { return true; }
   // Later prompt chunks must run as batches too; the default minimum (64) made every chunk
   // after the first fall back to one-token steps.
-  int min_prefill_batch() const override { return int(settings().tun.prefill_min_batch.value); }
+  int min_prefill_batch() const override { return zeromoe::graphsettings::min_prefill_batch(zeromoe::graphsettings::Family::MiMo2); }
   bool graph_only() const override { return true; }
   void bind_runtime(StreamingEngine &e, RAMSafetyManager &r,
                       LockFreePrefetcher &p, LayerScratch &s) const override {

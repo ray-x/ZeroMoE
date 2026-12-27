@@ -53,7 +53,6 @@ pin_file           = "/path/to/ZeroMoE/tests/moe_usage_survey/zeromoe_usage_surv
 prefill_pin_file   = "/path/to/ZeroMoE/tests/moe_usage_survey/zeromoe_usage_survey_qwen4exp_option_b_layer13_prefill"
 freeze_usage_stats = false
 
-qwen4exp_option_b_top_n = 256
 
 
 moe_ggml_device = 0

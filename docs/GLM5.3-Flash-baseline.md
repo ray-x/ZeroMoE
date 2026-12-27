@@ -74,7 +74,7 @@ Keys that define this baseline:
 | `pin_strategy` | `global_topn` | usage-ranked preload for the RAM tier (unused for GPU layers here) |
 | `freeze_usage_stats` | true | usage files are read, never updated |
 | `pin_file` / `prefill_pin_file` | `.zeromoe_usage_glm53flash` / `.zeromoe_usage_prefill_glm53flash` | routing counts, last written 2026-09-08 |
-| `host_ram_gb` | 106 | do not reduce; tied to a 2026-09-09 crash (also keep `mem_guard_stop_mb = 10240`) |
+| `host_ram_gb` | 106 | do not reduce; tied to a 2026-09-09 crash (the memory guard keeps 10 GiB of host RAM free by itself) |
 | `ram_preload_all_experts` | true | ~80 GB of experts resident in RAM |
 | `spec_type` | `none` | The reusable full graph is disabled when `draft-mtp` is selected |
 | `context_size` | 4096 | |

@@ -26,7 +26,7 @@ bool spec_load_follow(const std::string &path, int min_tokens, std::vector<int> 
   if (path.empty()) return true;
   std::ifstream in(path);
   if (!in) {
-    error = "spec_follow_tokens: cannot read " + path;
+    error = "ZEROMOE_TEACHER_FORCE_TOKEN_FILE: cannot read " + path;
     return false;
   }
   int id = 0;
@@ -35,7 +35,7 @@ bool spec_load_follow(const std::string &path, int min_tokens, std::vector<int> 
     if (in.peek() == ',') in.get();
   }
   if (int(out.size()) < min_tokens) {
-    error = "spec_follow_tokens: " + path + " holds " + std::to_string(out.size()) + " ids, fewer than the " +
+    error = "ZEROMOE_TEACHER_FORCE_TOKEN_FILE: " + path + " holds " + std::to_string(out.size()) + " ids, fewer than the " +
             std::to_string(min_tokens) + " requested";
     return false;
   }
@@ -45,5 +45,5 @@ bool spec_load_follow(const std::string &path, int min_tokens, std::vector<int> 
 void spec_dump_tokens(const std::string &path, const std::vector<int> &tokens) {
   if (path.empty()) return;
   std::ofstream out(path, std::ios::trunc);
-  for (int id : tokens) out << id << ' ';
+  for (int id : tokens) out << id << '\n';
 }

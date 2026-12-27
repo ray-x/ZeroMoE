@@ -6,8 +6,7 @@
 model_path = "/home/ray/models/GLM-5.3-UD-IQ2_M"
 ram_preload_all_experts = false  # keeps the setup these numbers were measured with; the default is now true
 log_path = "logs/glm53_split39_b.log"
-cluster_layer_lo = 39
-cluster_layer_hi = 78
+cluster_layer_range = "39:78"
 graph_dsa_cpu_lane = true
 graph_pilot_stage = 3
 graph_pilot_prefetch = 3
@@ -44,8 +43,6 @@ prefill_pin_file = "/home/ray/zeromoe-glm53/.zeromoe_usage_glm53_ud_iq2m_prefill
 pinned_vram_capacity = 1000
 use_active_layer_area = true
 attn_qabsorb_gpu = false
-mem_guard_warn_mb  = 4096
-mem_guard_stop_mb  = 200
 
 [[gpus]]
 device_id    = 0

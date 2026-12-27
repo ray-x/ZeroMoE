@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# WDRAFT=1: draft on the worker (2080 Ti); MDRAFT=1: draft on the master (5060 Ti), worker sends taps.
+# Speculative decoding: spec_draft_model in host A's config (deepseek41_split20_best_a_dspark.toml).
 # Usage: VERIFY_N=<0|2..8> VERIFY_ACCEPT=<greedy|all|cycle> run-pair.sh <name>
 # Two-host DeepSeek V4.1 split 20: 959 prompt IDs + 64 forced decode IDs. VERIFY_N=0 (default): plain decode steps.
 # Host A = this box (RTX 3090 + 5060 Ti), layers [0,20); host B (RTX 3090 + 2080 Ti), layers [20,40).
@@ -28,26 +28,6 @@ mkdir -p "$OUT"; CFG_B="${CFG_B:-node-b.toml}"
 CFG_A="${CFG_A:-node-a.toml}"
 CFG_A="$(resolve "$CFG_A")"; CFG_B="$(resolve "$CFG_B")"
 cp "$CFG_A" "$OUT/node-a.toml"; cp "$CFG_B" "$OUT/node-b.toml"
-# DSpark speculation settings are config keys (core/engine_config.hpp), written as root keys at the top of each node config.
-add_lines() {  # <lines> <toml>: a key already in the config is replaced
-  [ -n "$1" ] || return 0
-  local k; for k in $(printf '%s\n' "$1" | sed -n 's/^\([a-z0-9_]*\) *=.*/\1/p'); do sed -i "/^$k *=/d" "$2"; done
-  printf '%s\n' "$1" | cat - "$2" > "$2.tmp" && mv "$2.tmp" "$2"
-}
-DRAFT_B="${DRAFT_B:-/home/ray/models/Lucebox-DSpark-draft-Q2K-Q4K.dflash.sp.gguf}"
-TARGET_B="${TARGET_B:-/home/ray/models/DeepSeek-V4.1-Flash-1017-GSQ-RCO/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00002-of-00006.gguf}"
-DRAFT_A="${DRAFT_A:-/home/ray/vllm-workspace/DeepSeek-V41-Flash/Lucebox-DSpark-draft-Q2K-Q4K.dflash.sp.gguf}"
-TARGET_A="${TARGET_A:-/home/ray/vllm-workspace/DeepSeek-V41-Flash/GSQ-RCO-IQ2_XXS/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00002-of-00006.gguf}"
-LINES_B=""; LINES_A=""
-[ -n "${WDRAFT:-}" ] && LINES_B+=$'dspark_draft = "'$DRAFT_B$'"\ndspark_target = "'$TARGET_B$'"\nspec_draft_device = '${MDEV:-1}$'\n'
-[ -n "${MDRAFT:-}" ] && LINES_B+=$'dspark_send_taps = true\n'
-[ -n "${MDRAFT:-}" ] && LINES_A+=$'dspark_master_draft = "'$DRAFT_A$'"\ndspark_target = "'$TARGET_A$'"\nspec_draft_device = '${MDEV:-1}$'\n'
-[ -n "${PIPE:-}" ] && LINES_A+=$'dspark_pipe = true\n'
-[ -n "${RESX:-}" ] && LINES_A+=$'dspark_resident_experts = "'$RESX$'"\n'
-[ -n "${COST:-}" ] && LINES_A+=$'dspark_cost = "'$COST$'"\n'
-[ -n "${DSPARK:-}" ] && LINES_A+=$'dspark_threshold = '$DSPARK$'\n'
-[ -n "${MAXD:-}" ] && LINES_A+=$'dspark_max_drafts = '$MAXD$'\n'
-add_lines "$LINES_A" "$OUT/node-a.toml"; add_lines "$LINES_B" "$OUT/node-b.toml"
 $SSH "mkdir -p $OUT_B"; scp -F /dev/null -q -o BatchMode=yes "$OUT/node-b.toml" ray@10.0.0.2:"$OUT_B/node-b.toml"
 {
   date -Is; echo "VERIFY_N=${VERIFY_N:-0} VERIFY_ACCEPT=${VERIFY_ACCEPT:-greedy}"

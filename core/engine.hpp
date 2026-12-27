@@ -1027,7 +1027,7 @@ public:
     std::vector<float> glm_feature_rows;
     std::vector<float> glm_feature_last;
     std::string dflash2_config_path;  // GLM5NEXT: optional HF config.json of the safetensors drafter
-    std::string spec_follow_tokens;   // see EngineConfig::spec_follow_tokens
+    std::string spec_follow_tokens;   // ZEROMOE_TEACHER_FORCE_TOKEN_FILE
     std::string spec_follow_dump;
  // Request-scoped hook for preparing the Qwen4Exp draft graph after the target
  // decode graph is admitted but before full-graph prefill executes.
@@ -2317,7 +2317,7 @@ public:
     // or empty list means "nothing covered", never "complete": the set is
     // keyed by (layer, expert) so it needs no model dimensions (they are not
     // populated yet when the mirror is opened).
-    // Expert pack files (expert_pack_gate_up / expert_pack_down, memory/expert_pack.hpp): 4 KiB-aligned gate+up and
+    // Expert pack files (expert_pack, memory/expert_pack.hpp): 4 KiB-aligned gate+up and
     // down records per expert, read with one direct read each straight into the slab. pack_layer_ok marks the layers
     // both files hold with the model's own geometry; every other layer reads the GGUF as before.
     zeromoe::ExpertPackFile pack_gate_up, pack_down;
@@ -3233,18 +3233,16 @@ public:
                 }
             }
 
-            // Register the Qwen graph-RAM expert arena by default; other
-            // families keep it opt-in (ZEROMOE_QWEN_GRAPH_REGISTER=1).  The
+            // Register the Qwen graph-RAM expert arena, only for this family.  The
             // CPU MUL_MAT_ID does not read faster from pinned memory, but the
             // decode split arena is re-uploaded from these arenas after every
             // prefill that needs its VRAM, and a pageable source copies at
             // about 4.9 GB/s against 10.6 GB/s pinned (RTX 3090, PCIe 3.0
             // x16: 3.8 s -> 1.9 s per request, steady decode unchanged).  The
             // arenas (31.6 GiB for Qwen 3.8 Flash Q2_0) must fit the pinned
-            // budget or the layer stays pageable.  ZEROMOE_QWEN_GRAPH_REGISTER=0
-            // and the older ZEROMOE_QWEN_GRAPH_NO_REGISTER=1 turn it off.
+            // budget or the layer stays pageable.
             const bool graph_register_enabled =
-                zeromoe::graphsettings::active_settings().tun.graph_register.value != 0;
+                zeromoe::graphsettings::active_settings().family == zeromoe::graphsettings::Family::Qwen;
             if (ram_pinned_budget_bytes > 0 && graph_register_enabled) {
                 const size_t previous =
                     ram_pinned_bytes_used.fetch_add(bytes, std::memory_order_relaxed);
@@ -3264,12 +3262,6 @@ public:
                     ram_pinned_bytes_used.fetch_sub(bytes,
                                                     std::memory_order_relaxed);
                 }
-            }
-            if (!graph_register_enabled && layer == 0) {
-                LOG_STREAM_INFO()
-                    << "[GRAPH-RAM] expert-arena cudaHostRegister off; set "
-                       "ZEROMOE_QWEN_GRAPH_REGISTER=1 to pin it (default "
-                       "for Qwen)\n";
             }
 
             for (int expert = 0; expert < n_experts; ++expert) {

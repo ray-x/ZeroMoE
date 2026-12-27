@@ -1101,36 +1101,12 @@ public:
             // (llama.cpp's own reference: ~25.2 tok/s), reproduced twice.
             // llama.cpp itself never overrides CUDA scheduling mode at all,
             // i.e. its equivalent is already cudaDeviceScheduleAuto.
-            // Defaulting to Auto here matches that and wins on the now-
-            // primary full-graph path; ZEROMOE_CUDA_SCHEDULE=blocking
-            // remains available for anyone who needs to A/B the legacy path
-            // against the old default.
-            const char * schedule_env = zeromoe::graphsettings::active_settings().tun.cuda_schedule.value.c_str();
-            // Host-node mode (ZEROMOE_QWEN4EXP_HOST_NODE=1) runs the CPU MoE from a CUDA host callback while the
-            // generation thread waits in cudaStreamSynchronize. With the Auto (spin) schedule that waiting thread
-            // burns a logical CPU the 12-thread OpenMP team needs, stalling every barrier: measured 18.2 vs 22.6
-            // tok/s (+24%) with a blocking wait (see tests/option_b_split_reverify_howto.md section 16). An explicit
-            // ZEROMOE_CUDA_SCHEDULE still wins; every other mode keeps Auto.
-            const bool host_node_enabled =
-                zeromoe::graphsettings::active_settings().tun.host_node.value != 0;
-            if ((!schedule_env || !schedule_env[0]) && host_node_enabled)
-                schedule_env = "blocking";
-            unsigned schedule_flags = cudaDeviceScheduleAuto;
-            const char * schedule_name = "auto";
-            if (schedule_env && std::strcmp(schedule_env, "blocking") == 0) {
-                schedule_flags = cudaDeviceScheduleBlockingSync;
-                schedule_name = "blocking";
-            } else if (schedule_env && std::strcmp(schedule_env, "spin") == 0) {
-                schedule_flags = cudaDeviceScheduleSpin;
-                schedule_name = "spin";
-            }
-            const cudaError_t schedule_err = cudaSetDeviceFlags(schedule_flags);
-            if (schedule_err != cudaSuccess) {
-                LOG_WARN("[CUDA-SCHEDULE] device=%d mode=%s set failed: %s\n",
-                         dev.id, schedule_name, cudaGetErrorString(schedule_err));
-            } else {
-                LOG_INFO("[CUDA-SCHEDULE] device=%d mode=%s\n", dev.id, schedule_name);
-            }
+            // Auto here matches that. Blocking was measured again on DeepSeek V4.1: decode the same, prefill 3-8% slower.
+            const cudaError_t schedule_err = cudaSetDeviceFlags(cudaDeviceScheduleAuto);
+            if (schedule_err != cudaSuccess)
+                LOG_WARN("[CUDA-SCHEDULE] device=%d mode=auto set failed: %s\n", dev.id, cudaGetErrorString(schedule_err));
+            else
+                LOG_INFO("[CUDA-SCHEDULE] device=%d mode=auto\n", dev.id);
             cudaStreamCreate(&dev.compute_stream);
             cudaStreamCreate(&dev.copy_stream);
             cudaStreamCreate(&dev.active_layer_stream);

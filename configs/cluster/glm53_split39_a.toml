@@ -6,8 +6,7 @@
 model_path = "/home/ray/vllm-workspace/GLM-5.3-GGUF-align"
 ram_preload_all_experts = false  # keeps the setup these numbers were measured with; the default is now true
 log_path = "logs/glm53_split39_a.log"
-cluster_layer_lo = 0
-cluster_layer_hi = 39
+cluster_layer_range = "0:39"
 graph_dsa_cpu_lane = true
 # Pilot N+1 prefetch: the 2 most likely cold experts of the next layer are copied to the 3090 while this layer runs and
 # the CPU lane computes them there (helps this 6-core host; host B's 10 cores are faster than the copy round trip).
@@ -47,8 +46,6 @@ prefill_pin_file = "/home/ray/Projects/ZeroMoE/.zeromoe_usage_glm53_ud_iq2m_pref
 pinned_vram_capacity = 1000
 use_active_layer_area = true
 attn_qabsorb_gpu = false
-mem_guard_warn_mb  = 4096
-mem_guard_stop_mb  = 200
 
 [[gpus]]
 device_id    = 0

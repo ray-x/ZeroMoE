@@ -1443,7 +1443,6 @@ dense_bf16_kquant = false
 # Uses /proc/meminfo MemAvailable, NOT MemFree -- MemFree excludes reclaimable
 # page cache and reads near-zero on a healthy machine.
 mem_guard          = true
-mem_guard_warn_mb  = 4096   # log a warning below this
 mem_guard_stop_mb  = 200    # refuse new host allocations below this
 mem_guard_poll_ms  = 500
 

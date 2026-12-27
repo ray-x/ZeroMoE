@@ -512,8 +512,9 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
     const std::string text((std::istreambuf_iterator<char>(in)), {});
     if (text.find("target_layer_ids") != std::string::npos) engine.dflash2_config_path = path.string();
   }
-  engine.spec_follow_tokens = config.spec_follow_tokens;
-  engine.spec_follow_dump = config.spec_follow_dump;
+  // Token files for comparing runs on the same text, as in normal decoding: a draft run emits the given tokens (greedy only).
+  if (const char *path = zeromoe::graphcfg::env("ZEROMOE_TEACHER_FORCE_TOKEN_FILE")) engine.spec_follow_tokens = path;
+  if (const char *path = zeromoe::graphcfg::env("ZEROMOE_GENERATED_TOKEN_FILE")) engine.spec_follow_dump = path;
   engine.mtp_draft_tokens = config.mtp_draft_tokens;
   engine.dflash2_enabled = config.dflash2_enabled;
   engine.dflash2_model_path = config.dflash2_model_path;
@@ -528,9 +529,7 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
 std::expected<void, std::string> EngineRunner::init_host_and_gpu() {
   static MemoryGuard g_mem_guard;
   if (config.mem_guard)
-    g_mem_guard.start(config.mem_guard_warn_mb, config.mem_guard_stop_mb,
-                    config.mem_guard_poll_ms,
-                    config.mem_guard_swapout_mib_s);
+    g_mem_guard.start(config.mem_guard_poll_ms, config.mem_guard_swapout_mib_s);
   // Graph-owned expert arenas and the legacy RAM-tier slabs are allocated by
   // different subsystems.  Configure one process-wide admission ceiling so
   // a graph source allocation cannot silently sit outside host_ram_gb.  For

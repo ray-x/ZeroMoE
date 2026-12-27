@@ -69,10 +69,9 @@ int main(int argc, char **argv) {
     }
   }
   {
-    ConfigValues config{{"prefill_chunk", "256"},
-                        {"early_ready_skip_all_hot", "true"}, {"offload_ddr_gib", "24.5"}};
+    ConfigValues config{{"prefill_chunk", "256"}, {"offload_ddr_gib", "24.5"}};
     auto r = resolve_settings(Family::MiMo2, env_of({}), nullptr, config);
-    CHECK(r.tun.prefill_chunk.value == 256 && r.tun.early_ready_skip_all_hot.value == 1);
+    CHECK(r.tun.prefill_chunk.value == 256);
     CHECK(r.tun.offload_ddr_gib.value == 24.5);
     CHECK(r.warnings.empty());
     for (const auto &value : {"nan", "inf", "0.5x", "-5"}) {
@@ -123,7 +122,7 @@ int main(int argc, char **argv) {
     for (const auto &contents : {
         "graph_device_expert_layers = 49", "graph_device_expert_layers = 1",
         "graph_device_expert_trailing = 1",
-        "graph_early_ready_skip_all_hot = \"false\"", "graph_prefill_op_offload = 1",
+        "graph_lane_with_gpu1 = \"false\"", "graph_prefill_op_offload = 1",
         "graph_typo = 1", "graph_offload_pin_dma = 1",
         "graph_offload_pin_dma = \"true\""}) {
       ConfigValues values;
@@ -145,12 +144,11 @@ int main(int argc, char **argv) {
     ConfigValues values;
     error.clear();
     CHECK(collect_config(cpu_toml::parse(
-        "graph_early_ready_skip_all_hot = true\ngraph_offload_pin = false\n"  // the second one was removed: skipped with a warning
+        "graph_early_ready_skip_all_hot = true\ngraph_offload_pin = false\n"  // both were removed: skipped with a warning
 
         "graph_prefill_op_offload = \"auto\"\ngraph_offload_ddr_gib = \"auto\"\n"
         "graph_offload_usage_file = \"/tmp/usage\"\n"), values, error));
     r = resolve_settings(Family::MiMo2, env_of({}), nullptr, values);
-    CHECK(r.tun.early_ready_skip_all_hot.value == 1);
     CHECK(r.tun.prefill_op_offload.value == -1 && r.tun.offload_ddr_gib.value == -1);
     CHECK(r.tun.offload_usage_file.value == "/tmp/usage");
   }
@@ -178,30 +176,25 @@ int main(int argc, char **argv) {
     auto m = resolve_settings(Family::MiMo2, env_of({}), &err);
     CHECK(err.empty());
     CHECK(m.tun.prefill_chunk.value == 512);
-    CHECK(m.tun.prefill_min_batch.value == 8);
     CHECK(m.tun.prefill_op_offload.value == -1);
-    CHECK(m.tun.prefill_moe_sub.value == 1024);
     CHECK(m.tun.gpu_assist_slots.value == 0);
     CHECK(m.tun.offload_ddr_gib.value < 0);
     CHECK(m.tun.offload_usage_file.value.empty());
     auto l = resolve_settings(Family::Ling, env_of({}), &err);
-    CHECK(l.tun.prefill_min_batch.value == 2);
     CHECK(l.tun.prefill_chunk.value == 0);       // engine decides
     CHECK(l.tun.offload_first_layer.value == -1);
     CHECK(l.tun.offload_async.value == 0);
     CHECK(l.tun.gpu_assist_slots.value == 3);    // inherited from the Glm row
     CHECK(l.tun.gpu_assist_slots.src == Source::Family);
     auto o = resolve_settings(Family::Other, env_of({}), &err);
-    CHECK(o.tun.prefill_min_batch.value == 64);  // the FullGraphModel default
     CHECK(o.tun.prefill_chunk.src == Source::Default);
   }
   // 2. Legacy env semantics and family scoping.
   {
     auto m = resolve_settings(Family::MiMo2, env_of({}), nullptr, {},
-        {{"prefill_chunk", "128"}, {"early_ready_skip_all_hot", "true"},
+        {{"prefill_chunk", "128"},
          {"offload_ddr_gib", "60"}});
     CHECK(m.tun.prefill_chunk.value == 128 && m.tun.prefill_chunk.src == Source::Cli);
-    CHECK(m.tun.early_ready_skip_all_hot.value == 1);
     CHECK(m.tun.offload_ddr_gib.value == 60.0);
     auto l2 = resolve_settings(Family::Ling, env_of({}), nullptr, {},
                                {{"prefill_chunk", "1024"}});
@@ -270,7 +263,7 @@ int main(int argc, char **argv) {
   // 3. Overrides: layer order and provenance.
   {
     auto m = resolve_settings(Family::MiMo2, env_of({}));
-    CHECK(m.tun.prefill_min_batch.src == Source::Family && !m.tun.prefill_min_batch.reason.empty());
+    CHECK(m.tun.prefill_chunk.src == Source::Family && !m.tun.prefill_chunk.reason.empty());
     auto e = resolve_settings(Family::MiMo2, env_of({}));
   }
   // 4. Every override has a reason, differs from the default and names a real field.
@@ -289,6 +282,8 @@ int main(int argc, char **argv) {
     auto c = resolve_settings(Family::MiMo2, env_of({}), nullptr, {},
                               {{"prefill_chunk", "4"}});
     CHECK(settings_findings(c).size() == 1);
+    CHECK(min_prefill_batch(Family::MiMo2) == 8 && min_prefill_batch(Family::Ling) == 2 && min_prefill_batch(Family::Glm) == 64);
+    CHECK(settings_findings(resolve_settings(Family::Ling, env_of({}), nullptr, {}, {{"prefill_chunk", "4"}})).empty());
     auto st = resolve_settings(Family::Other, env_of({}), nullptr, {},
                                {{"preflight_strict", "true"}});
     CHECK(st.diag.preflight_strict.value == 1);

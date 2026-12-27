@@ -4,8 +4,7 @@
 # Each host preloads only its 20 layers; no model files are generated or copied.
 model_path = "/home/ray/models/DeepSeek-V4.1-Flash-1017-GSQ-RCO/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf"
 engram_model_path = "/home/ray/models/DeepSeek-V4.1-Flash-1017-GSQ-RCO/DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf"
-cluster_layer_lo = 20
-cluster_layer_hi = 40
+cluster_layer_range = "20:40"
 graph_gpu_prefill = true
 graph_cache_moe_graph = true
 graph_cache_moe_decode = true
@@ -23,8 +22,6 @@ direct_io = false
 host_ram_gb = 100.0
 host_ram_startup_margin_gib = 8.0
 graph_mem_guard_floor_mb = 8192
-mem_guard_warn_mb = 16384
-mem_guard_stop_mb = 8192
 ram_cache_total_experts = 7680
 ram_preload_all_experts = true
 require_full_moe_residency = true

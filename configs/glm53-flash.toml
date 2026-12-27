@@ -17,8 +17,6 @@ drop_pages = true
 host_ram_gb = 16.0                 # legacy expert cache; the offload pool below is separate
 ram_preload_all_experts = true
 ram_pinned_budget_gb = 16.0
-mem_guard_warn_mb = 16384
-mem_guard_stop_mb = 10240
 
 freeze_usage_stats = true
 pin_file = "docs/ssd-offload/data/glm53flash_usage_base_plus_decode100.txt"
