@@ -163,6 +163,12 @@ if(NOT MSVC)
 endif()
 add_test(NAME top_p COMMAND top_p_test)
 
+find_package(Threads REQUIRED)
+add_executable(graph_launcher_test EXCLUDE_FROM_ALL tests/test_graph_launcher.cpp)
+target_include_directories(graph_launcher_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/models/graph)
+target_link_libraries(graph_launcher_test PRIVATE Threads::Threads)
+add_test(NAME graph_launcher COMMAND graph_launcher_test)
+
 add_executable(block_speculation_test EXCLUDE_FROM_ALL
     tests/test_block_speculation.cpp)
 target_include_directories(block_speculation_test PRIVATE

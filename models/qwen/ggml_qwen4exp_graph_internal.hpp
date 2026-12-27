@@ -526,6 +526,7 @@ struct FullGraph : zeromoe::graph::GraphCore {
   ggml_threadpool_t cpu_threadpool = nullptr;
   int cpu_threads = 0;
   bool early_ready_route_masks_logged = false;
+  bool one_launch = false;  // the lanes end inside one CUDA graph (EarlyReadyLane::join); set by build_graph
   std::unique_ptr<Qwen4ExpStageShapeClassPool> early_stage_shapes;
   std::vector<std::unique_ptr<Qwen4ExpStagePool>> early_stage_pools;
   // Scratch of the fused cold-expert ops (one per layer); the graph nodes hold raw pointers into these.
@@ -920,6 +921,7 @@ struct CompletionPayloadBinding {
     early_stage_shapes.reset();
     early_ready.clear();
     early_ready_route_masks_logged = false;
+    one_launch = false;
     // Host-node CPU runners borrow this graph-owned pool.  Detach them after
     // the scheduler is gone, but before the pool itself is destroyed.  The
     // runner's graph plan is synchronous, so no callback can still be using
@@ -1148,6 +1150,10 @@ struct ExpertSplitTables {
 
 } // namespace qwen4exp_graph
 
+// Runs a built decode graph including the CPU work of its lanes, up to the point where only the GPU is still busy.
+bool qwen4exp_decode_compute(qwen4exp_graph::FullGraph &g);
+// After the graph has finished: false when a layer went on without its CPU experts.
+bool qwen4exp_lanes_ok(const qwen4exp_graph::FullGraph &g);
 void qwen4exp_promotion_step(qwen4exp_graph::FullGraph &g, int tokens);
 // `from` stops running and `to` (another window width on the same expert slots) takes over: carry the swaps across.
 void qwen4exp_promotion_handover(qwen4exp_graph::FullGraph &from, qwen4exp_graph::FullGraph &to);

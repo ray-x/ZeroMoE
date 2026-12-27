@@ -109,13 +109,13 @@ bool qwen4exp_full_graph_window_run(StreamingEngine &engine, int S, int pos_base
   const auto start = std::chrono::steady_clock::now();
   {
     ZE_NVTX("win.submit");  // includes every CPU-split compute the scheduler runs inline
-    if (ggml_backend_sched_graph_compute_async(g.sched, g.graph) != GGML_STATUS_SUCCESS)
-      return false;
+    if (!qwen4exp_decode_compute(g)) return false;
   }
   {
     ZE_NVTX("win.sync");
     ggml_backend_sched_synchronize(g.sched);
   }
+  if (!qwen4exp_lanes_ok(g)) return false;
   const int vocab = engine.model_file.architecture_config.vocab;
   {
     ZE_NVTX("win.readback");

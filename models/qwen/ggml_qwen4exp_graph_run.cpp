@@ -13,10 +13,32 @@ extern "C" void ggml_backend_sched_ring_release(void) ZM_WEAK;
 #include "full_graph_boundary_probe.hpp"
 #include "tensor_trace.hpp"
 #include "nvtx_range.hpp"
+#include "graph_launcher.hpp"
 
 #if defined(ZEROMOE_USE_GGML_CUDA)
 
 using namespace qwen4exp_graph;
+
+bool qwen4exp_decode_compute(FullGraph &g) {
+  const auto submit = [&g] { return ggml_backend_sched_graph_compute_async(g.sched, g.graph) == GGML_STATUS_SUCCESS; };
+  if (!g.one_launch) return submit();
+  static zeromoe::graph::GraphLauncher launcher;
+  launcher.start([&g, submit] { return cudaSetDevice(g.device) == cudaSuccess && submit(); });
+  // In layer order: the GPU does not reach a later layer before this thread has answered the earlier ones.
+  for (int layer = 0; layer < g.n_layers; ++layer)
+    if (const auto lane = g.early_ready.find(layer); lane != g.early_ready.end()) lane->second->run_joined();
+  return launcher.wait();
+}
+
+bool qwen4exp_lanes_ok(const FullGraph &g) {
+  if (!g.one_launch) return true;
+  for (const auto &[layer, lane] : g.early_ready)
+    if (__atomic_load_n(&lane->flags->failed, __ATOMIC_ACQUIRE)) {
+      LOG_ERROR("[GGML-QWEN-FULL] layer %d: the GPU gave up waiting for the experts on the CPU\n", layer);
+      return false;
+    }
+  return true;
+}
 
 bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
                                     float *hidden_states, int pos_base,
@@ -94,9 +116,7 @@ bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
   const auto submit_start = start;
   {
     ZE_NVTX("dec.submit");
-    if (ggml_backend_sched_graph_compute_async(g.sched, g.graph) !=
-        GGML_STATUS_SUCCESS)
-      return false;
+    if (!qwen4exp_decode_compute(g)) return false;
   }
   const auto submit_end = std::chrono::steady_clock::now();
   if (g.stage_enabled && g.stage_compute_end_event) {
@@ -112,6 +132,7 @@ bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
     ggml_backend_sched_synchronize(g.sched);
   }
   const auto sync_end = std::chrono::steady_clock::now();
+  if (!qwen4exp_lanes_ok(g)) return false;
   // Profiler-free split of the decode forward: submit (host) against sync
   // (device drain). Logged as medians every 32 tokens.
   {
