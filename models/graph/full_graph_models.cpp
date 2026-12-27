@@ -399,8 +399,7 @@ class Qwen4ExpGraphModel final : public FullGraphModelBase<Qwen4ExpGraphModel> {
     // a mandatory reservation too.
     constexpr size_t kDecodeWorkspaceBytes = 256ull * 1024ull * 1024ull;
     constexpr size_t kConstructionReserveBytes = 1ull * 1024ull * 1024ull * 1024ull;
-    const size_t mtp_reserve_bytes_raw =
-        engine.mtp_enabled ? qwen4exp_mtp_draft_budget_bytes(engine, engine.max_t) : 0;
+    const size_t mtp_reserve_bytes_raw = qwen4exp_mtp_reserve_bytes(engine);
     const size_t mtp_reserve_bytes = mtp_reserve_bytes_raw > qwen4exp_decode_reserve_trim_bytes() ? mtp_reserve_bytes_raw - qwen4exp_decode_reserve_trim_bytes() : 0;
 
     plan.required_device_bytes = add_sat(
@@ -543,16 +542,14 @@ public:
     const int n_layers =
         std::max(0, engine.model_file.architecture_config.n_layers);
     // A usage-ranked expert byte budget is an alternative to a complete-layer
-    // block. Do not combine it with the model-default 22-layer request unless
+    // block. Do not combine it with the automatic layer count unless
     // the caller explicitly asks for a hybrid of both placement strategies.
     if (engine.qwen4exp_graph_expert_vram_budget_gb > 0.0 &&
         setting.src == zeromoe::graphsettings::Source::Default)
       return 0;
-    // The generic Qwen default (2) predates full-graph offload tuning and
-    // leaves nearly all 122B experts on the CPU. Start from a measured split
-    // request; the memory planner below fits it to currently free VRAM.
+    // Automatic: as many complete layers as the memory planner below fits.
     if (setting.src == zeromoe::graphsettings::Source::Default)
-      return std::min(22, n_layers);
+      return n_layers;
     // Zero deliberately keeps all routed experts in DDR. Positive counts are
     // upper bounds; the memory planner reduces them to the largest block that
     // fits. Full-fit recipes set the target layer count explicitly.
@@ -938,6 +935,10 @@ public:
       return plan;
     }
 
+    // An automatic layer count also leaves room for the prompt batches.
+    constexpr size_t kAutomaticPrefillBytes = 1536ull * 1024ull * 1024ull;
+    const size_t prefill_bytes =
+        layer_setting.src == zeromoe::graphsettings::Source::Default ? kAutomaticPrefillBytes : 0;
     int selected_layers = -1;
     size_t selected_required_bytes = 0;
     for (int count = requested_layers; count >= 0; --count) {
@@ -978,7 +979,7 @@ public:
           add_saturating(device_weights, alignment_bytes),
           add_saturating(add_saturating(kv_bytes, gdn_bytes),
                          kDecodeWorkspaceBytes));
-      if (required > 0 && required <= free_bytes) {
+      if (required > 0 && add_saturating(required, count > 0 ? prefill_bytes : 0) <= free_bytes) {
         selected_layers = count;
         selected_required_bytes = required;
         break;
@@ -1000,7 +1001,7 @@ public:
           usage_hotset_only
               ? "usage-hotset-only"
               : layer_setting.src == zeromoe::graphsettings::Source::Default
-              ? "22(model-default)"
+              ? "auto"
               : automatic_request
                     ? "auto-fit"
                     : std::to_string(layer_setting.value);
@@ -1083,11 +1084,8 @@ public:
   }
   bool supports_cpu_lane() const override { return true; }
   int max_prefill_tokens(const StreamingEngine &engine) const override {
-    if (const char *value =
-            zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PREFILL_CHUNK");
-        value && value[0])
-      return std::atoi(value);
-    return engine.prefill_batch_tokens > 0 ? engine.prefill_batch_tokens : 16;
+    // Every batch builds its graph again (about 1.2 s): 16 tokens at a time read 1,569 tokens in 147 s.
+    return engine.prefill_batch_tokens > 0 ? engine.prefill_batch_tokens : 2048;
   }
   int suggested_prefill_batch(const StreamingEngine &) const override {
     return qwen4exp_full_graph_suggested_batch();
@@ -1343,7 +1341,7 @@ class Ling31FlashGraphModel final : public FullGraphModelBase<Ling31FlashGraphMo
     const auto &chunk = settings().tun.prefill_chunk;
     return int(zeromoe::graphsettings::prefill_chunk_value(chunk, e.prefill_batch_tokens, 2048));
   }
-  int min_prefill_batch() const override { return int(settings().tun.prefill_min_batch.value); }
+  int min_prefill_batch() const override { return zeromoe::graphsettings::min_prefill_batch(zeromoe::graphsettings::Family::Ling); }
   bool supports_prefill_continuation(const StreamingEngine &) const override {
     return true;
   }
@@ -1773,7 +1771,7 @@ class MiMo2GraphModel final : public FullGraphModelBase<MiMo2GraphModel> {
   bool supports_cpu_lane() const override { return true; }
   // Later prompt chunks must run as batches too; the default minimum (64) made every chunk
   // after the first fall back to one-token steps.
-  int min_prefill_batch() const override { return int(settings().tun.prefill_min_batch.value); }
+  int min_prefill_batch() const override { return zeromoe::graphsettings::min_prefill_batch(zeromoe::graphsettings::Family::MiMo2); }
   bool graph_only() const override { return true; }
   void bind_runtime(StreamingEngine &e, RAMSafetyManager &r,
                       LockFreePrefetcher &p, LayerScratch &s) const override {

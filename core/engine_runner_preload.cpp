@@ -1206,6 +1206,7 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
         struct GlobalCand {
           int layer;
           uint64_t count;
+          int rank;  // position in the layer's own ranking
         };
         std::vector<GlobalCand> remainder;
         for (auto &[layer, v] : by_layer) {
@@ -1213,24 +1214,14 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
             continue;
           int f = layer_pin_count[layer];
           for (int i = f; i < (int)v.size(); ++i)
-            remainder.push_back({layer, v[i].count});
+            remainder.push_back({layer, v[i].count, i});
         }
-        // stable_sort for the same reason as the merge block above.
-        // Residual, NOT fixed here (separate, smaller-impact issue,
-        // out of scope for the regression this fix targets): `by_layer`
-        // is an unordered_map, so the for-loop feeding `remainder`
-        // above already iterates layers in hash-bucket order, not a
-        // deterministic one -- stable_sort preserves whatever that
-        // input order was for count-ties, but doesn't make the input
-        // order itself reproducible run-to-run. A fully deterministic
-        // global ranking would need GlobalCand to also carry
-        // `expert` and use (layer,expert) as an explicit tie-break
-        // key, not just rely on input order -- a real, if lower-
-        // priority, follow-up.
-        std::stable_sort(remainder.begin(), remainder.end(),
-                         [](const GlobalCand &a, const GlobalCand &b) {
-                           return a.count > b.count;
-                         });
+        // Equal counts are spread over the layers: without a survey every count is 0, and pins that pile up in a few
+        // layers leave the others with none.
+        std::sort(remainder.begin(), remainder.end(), [](const GlobalCand &a, const GlobalCand &b) {
+          if (a.count != b.count) return a.count > b.count;
+          return a.rank != b.rank ? a.rank < b.rank : a.layer < b.layer;
+        });
         // If pinned_vram_capacity isn't set, fall back to the REAL VRAM
         // pool size (same quantity the per_layer_topk path's own "auto"
         // topk sizing uses: avg_vram_slots_per_layer * moe_layers) --

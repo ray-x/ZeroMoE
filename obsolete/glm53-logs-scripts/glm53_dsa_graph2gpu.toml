@@ -44,7 +44,6 @@ freeze_usage_stats = true
 # tok/s baseline) -- the isolated ~1.7-1.9x per-dot speedup doesn't survive
 # contact with the real per-call Q8_K activation-quantization cost at this
 # call pattern. Reverted to off. See CLAUDE.md for the full writeup.
-cpu_offload_max_experts = 0
 cpu_dot_ggml_avx2 = false
 # ATTN-PILOT real hint wiring (2026-08-25) -- real A/B (3 runs each): OFF
 # avg 0.84 tok/s decode (0.86/0.80/0.86), ON avg 0.86 (0.87/0.85/0.86) --
@@ -205,7 +204,6 @@ top_p          = 0.95
 # See memory: btrfs-odirect-page-cache-leak.
 drop_pages     = true
 direct_io      = true
-io_uring       = true
 
 disk_batch_padding = false  # 2026-08-18: A/B test -- a real per-request [REQUEST] line
 # showed disk=11.76s (2.63 GB/s real-only / 3.67 GB/s incl. padding, 30.96 GB
@@ -284,7 +282,6 @@ prefetch_pilot_depth = 1  # 1: layer + 1 only, 2: layer + 1 and 2
 # prewarm_max_batch were both tried and found not to help (genuinely
 # bytes-bound, not contention- or call-count-bound).
 prefetch_pilot_k = 8
-prefetch_pilot_k_depth2 = 1
 # unpacked_expert_format = false
 # Was 55.0 (86% of a 64GB machine) -- cut to 45.0 after a real run showed the
 # workstation freezing on larger prompts (fine on a trivial "hi" prompt,
@@ -547,7 +544,6 @@ host_ram_gb = 82.0
 # concern, not this one. See pinned_vram_capacity's own comment.
 ram_pinned_budget_gb = 64.0
 verbose_moe_log      = false
-promote_hit_threshold = 6
 promote_h2d_threshold = 6
 
 
@@ -590,7 +586,6 @@ prefetch_worker_threads = 6
 pin_vram_lru_fraction = 0.1
 pin_ram_fraction = 0.5
 ram_cache_layer_adaptive = true
-vram_evict_demote_to_ram = true
 # OMP threads for parallel disk reads of a layer's topk cache misses.
 # Was the default (4)
 # UNCAPPED omp parallel-for (bounded only by core count, 12 on this Xeon
@@ -641,7 +636,6 @@ omp_max_threads = 10
 # glm52_dual.toml's history for why it had been turned off, and re-verify
 # hit rate before/after on this checkpoint given that prior result).
 pin_file = "/path/to/ZeroMoE/.zeromoe_usage_glm53_ud_iq2m"
-pin_threshold = 6
 # prefill_pin_file: NEVER set in this config until now -- confirmed via a
 # filesystem-wide search that .zeromoe_usage_prefill has never existed
 # anywhere on this box, for GLM or DeepSeek, in this tree OR the 8.2/8.3_pb
@@ -680,7 +674,6 @@ prefill_pin_file = "/path/to/ZeroMoE/.zeromoe_usage_glm53_ud_iq2m_prefill"
 # this model -- real A/B needed (freeze_usage_stats=true above keeps this
 # a clean single-variable test against the current 0.70 decode / ~0.55
 # prefill baseline).
-prefill_warm_via_prefetcher = true
 # 2026-08-12: SETTLED, false, two real attempts tried. Original placement:
 # 420 hints pushed (vs ~930 baseline), prefill 0.56. Reordered (follow-up
 # runs after the per-layer candidate loop instead of before): only a
@@ -797,7 +790,6 @@ prefill_opportunistic_promote = false
 # (layer,expert,count) triple across ALL layers together. Left here,
 # unused, as the per_layer_topk fallback value in case pin_strategy is
 # ever reverted -- see that field's own comment.
-pin_topk_per_layer = 12
 
 # pin_strategy: CONFIRMED via a real same-budget A/B against the 900/12
 # per_layer_topk baseline (0.21 tok/s, 34.9% hit, 1500 promotions,
@@ -813,7 +805,6 @@ pin_topk_per_layer = 12
 # aggregate numbers. Kept as the active strategy. If ever reverting to
 # per_layer_topk, pin_topk_per_layer=12 above is the proven fallback. See
 # CLAUDE.md's Pin Strategy entry.
-pin_strategy = "global_topn"
 # Every layer gets at least this many pinned slots (75 layers x 1 = 75,
 # taken off the top of pinned_vram_capacity) before the remaining budget
 # is spent on the global ranking -- confirmed this is enough to keep even
@@ -821,7 +812,6 @@ pin_strategy = "global_topn"
 # from losing protection entirely; a real run never showed it at 0 hits
 # skyrocketing or otherwise misbehaving. No evidence yet that raising this
 # would help -- untested past 1.
-pin_global_floor_per_layer = 1
 
 # Three-tier VRAM caching configuration
 # Sized for the REAL ~1322-slot pool (moe_cache_gb=19.5 on the 3090
@@ -859,7 +849,6 @@ pinned_vram_capacity = 1000        # 2026-08-29 SETTLED: real 3-way A/B (900/100
 # short (40-token) test prompt shouldn't be trusted to generalize a smaller
 # active-layer safety margin to longer/different prompts with more diverse
 # per-token miss patterns. See CLAUDE.md's 2026-08-19 entry.
-active_layer_capacity = 256        # Active layer workspace size for current-layer experts
 use_active_layer_area = true       # Enable temporary layer area (prevents LRU eviction)
 # Promote an active-layer expert into the real VRAM LRU cache (D2D copy)
 # once it's re-accessed this many times while resident, instead of just
@@ -926,7 +915,6 @@ active_layer_promote_hit_threshold = 1
 # a follow-up check, matching/slightly exceeding the historical 0.86-0.88
 # band.
 active_layer_upload_worker_threads = 2
-speculative_promote_to_active_layer = true
 # 2026-08-27 RE-SWEPT after the ram_pinned_budget_gb 30->45 fix above --
 # the old "narrower is better" conclusion (max_k=1/2 tied, kept at 2) was
 # measured BEFORE that fix, when wider promotion just meant more slow,
@@ -1015,7 +1003,6 @@ speculative_active_layer_promote_on_confirm = false
 # a "tombstone/resurrect promoted slots" design was evaluated and REJECTED
 # -- only ~65 demote events per request caps any such scheme at ~1% of
 # request time, regardless of implementation.
-move_on_promotion = false
 # ram_copy_reclaim_threshold's own proactive threshold-based reclaim IS
 # gated !move_on_promotion (ram_manager.hpp), so it's correctly a no-op
 # here. BUT the comment that used to sit here ("moot while move_on_
@@ -1091,7 +1078,6 @@ move_on_promotion = false
 # (decode 0.88/0.88/0.83 across 3 runs), but within/at the established
 # baseline band, not clearly above it -- see attn_pilot_vram_promote_top_k's
 # own comment for the full numbers.
-ram_vram_promote_top_k = 0  # 0 because ram_vram_promote_dynamic_layer below
     # is now the live mode (mutually exclusive with top_k>0) -- this value
     # was the settled flat baseline before that; restore to 2 if reverting
     # ram_vram_promote_dynamic_layer to off.
@@ -1457,7 +1443,6 @@ dense_bf16_kquant = false
 # Uses /proc/meminfo MemAvailable, NOT MemFree -- MemFree excludes reclaimable
 # page cache and reads near-zero on a healthy machine.
 mem_guard          = true
-mem_guard_warn_mb  = 4096   # log a warning below this
 mem_guard_stop_mb  = 200    # refuse new host allocations below this
 mem_guard_poll_ms  = 500
 

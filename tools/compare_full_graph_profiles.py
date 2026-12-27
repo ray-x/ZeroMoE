@@ -28,8 +28,6 @@ PROFILE_KEYS = (
     "ram_preload_all_experts",
     "ram_pinned_budget_gb",
     "pin_ram_fraction",
-    "expert_fetch_threads",
-    "prefetch_worker_threads",
     "pin_file",
     "prefill_pin_file",
     "qwen4exp_graph_expert_vram_budget_gb",

@@ -301,34 +301,6 @@ bool bind_device_expert_gather(FullGraph &g, ggml_tensor *t,
   if (!new_allocation)
     return true;
   const auto started = std::chrono::steady_clock::now();
-#if CUDART_VERSION >= 13000
-  if (!g.expert_bind_gpu1 &&
-      zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_EXPERIMENT_BATCH_EXPERT_UPLOAD")) {
-    auto *base = static_cast<uint8_t *>(addr);
-    std::vector<void *> destinations(src_ptrs.size());
-    std::vector<size_t> sizes(src_ptrs.size(), per_expert_bytes);
-    for (size_t i = 0; i < destinations.size(); ++i)
-      destinations[i] = base + i * per_expert_bytes;
-    cudaMemcpyAttributes attributes{};
-    attributes.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
-    size_t attribute_index = 0;
-    if (cudaMemcpyBatchAsync(destinations.data(), src_ptrs.data(), sizes.data(),
-                             sizes.size(), &attributes, &attribute_index, 1,
-                             cudaStreamPerThread) == cudaSuccess) {
-      const cudaError_t status = cudaStreamSynchronize(cudaStreamPerThread);
-      g.expert_upload_ms_total += std::chrono::duration<double, std::milli>(
-          std::chrono::steady_clock::now() - started).count();
-      ++g.expert_upload_calls;
-      if (status != cudaSuccess) {
-        FullGraph &owner = g.expert_source_graph ? *g.expert_source_graph : g;
-        owner.expert_addrs.erase(key);
-        LOG_ERROR("[GGML-QWEN-FULL-SPLIT] batched expert upload failed: %s\n",
-                  cudaGetErrorString(status));
-      }
-      return status == cudaSuccess;
-    }
-  }
-#endif
   for (size_t k = 0; k < src_ptrs.size(); ++k) {
     void *dst = static_cast<uint8_t *>(addr) + k * per_expert_bytes;
     const cudaError_t err =

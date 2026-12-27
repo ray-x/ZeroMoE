@@ -47,7 +47,28 @@ ZeroMoE does not include or download model weights. Put a supported GGUF outside
 echo "Hello" | ./build/zeromoe --model /path/to/model.gguf
 ```
 
-For repeatable runs, copy the starter profile and set `model_path`:
+ZeroMoE reads the model file, measures the GPUs, PCIe links, CPU and free RAM, and sets itself up. Add `--plan` to see the result without running it. These options change it: `-c` (context), `--ram` (RAM limit), `--main-gpu` (use only this GPU), `--device` (the GPUs to use) and `-t` (CPU threads). The [configuration guide](docs/configuration.md) lists the others, with their llama.cpp names.
+
+Started like this, with no config file (2026-12-27, about 1,500 prompt tokens unless noted, mostly single runs):
+
+| Model file | GPU | Prefill | Decode |
+|---|---|---|---|
+| DeepSeek V4.1 Flash 1214 GSQ-RCO IQ1_S | 3090 + 5060 Ti | 544 tok/s (11,045 tokens) | 25.5 tok/s (105-token prompt) |
+| GLM 5.3 Flash AJ-IQ2_XXS | 3090 + 5060 Ti | 267 tok/s | 12.9 tok/s, 15.0 with MTP |
+| Qwen 3.8 Flash UD-Q2_0 | 3090 | 416 tok/s | 50-52 tok/s, 58 with MTP |
+| Qwen4-35B-A3B UD-IQ1_S | 3090 | 1,525 tok/s | 117 tok/s |
+| Qwen 3.6 35B-A3B UD-IQ4_XS | 3090 | 2,726 tok/s | 136 tok/s |
+| MiniCPM5 15B-A2.5B IQ2_M | 3090 | 2,833 tok/s | 198 tok/s |
+| Inkling 2 Mini UD-IQ4_XS | 3090 | 1,392 tok/s | 84 tok/s |
+| Ornith 1.5 122B UD-IQ3_XXS | 3090 (second host) | 514-535 tok/s | 25.5-25.8 tok/s |
+| MiMo V2.6 Flash GSQ-RCO 3-bit | 3090 (second host) | 164-171 tok/s | 14.0-14.3 tok/s |
+| NemoChonk Flash 422B GSQ-RCO IQ2_XXS | 3090 + 5060 Ti | 159 tok/s | 19.5 tok/s |
+| Ling 3.1 Flash AD-IQ1_S | 3090 + 5060 Ti | 80-82 tok/s | 6.3-6.4 tok/s |
+| GLM 5.3 UD-IQ2_M (239 GB, partly read from the SSD) | 3090 + 5060 Ti | 11.7 tok/s | 1.3-1.7 tok/s (22-token prompt) |
+
+Inkling 2 Small and two-host runs still need a profile from `configs/`.
+
+To keep settings in a file, copy the starter and set `model_path`:
 
 ```bash
 cp configs/starter.toml my-model.toml
@@ -69,7 +90,7 @@ This serves OpenAI Chat Completions and Anthropic Messages on `http://127.0.0.1:
 Qwen 3.8 Flash, Qwen4-35B and GLM 5.3 Flash can decode faster with a separate MTP draft GGUF:
 
 ```bash
-./build/zeromoe --config my-model.toml --spec-type draft-mtp --spec-draft-model /path/to/mtp-draft.gguf --spec-draft-n-max 2
+./build/zeromoe --config my-model.toml --spec-draft-model /path/to/mtp-draft.gguf --spec-draft-n-max 2
 ```
 
 The gain depends on the model and the text. Tuned examples are [Qwen 3.8 Flash](configs/bench/qwen38-flash-q2_0exps-mtp.toml) and [GLM 5.3 Flash](configs/bench/glm53flash_mtp_offload_pool.toml). [DeepSeek V4.1 Flash](docs/models/deepseek41-flash.md) and [Inkling 2](docs/models/inkling2-loop.md) use DSpark drafts instead.
@@ -110,7 +131,7 @@ CUDA MoE models run through the shared full-graph runtime. Each supported GGUF a
 | **Ling 3.1 Flash** | AD-IQ1_S, see [bench config](configs/bench/ling/) | 3090 + 5060 Ti | **74.4 tok/s** (2,048 tokens, 2K chunk, 2026-12-25; 24.6 tok/s CPU path) | **10.1 tok/s** (32-token check prompt); **7.7 tok/s** on 6 varied prompts x 128 tokens with a 100 GiB DDR pool | Full-graph prefill. Host RAM is the limit: see [ling31-flash.md](docs/models/ling31-flash.md). |
 | **Inkling 2 Mini** | UD-IQ3_XXS (+ DSpark draft Q8_0) | 3090 only; 5060 Ti only | - | 3090: **80-87 tok/s** plain. 5060 Ti: ~75 plain; DSpark **88.5-92.2 tok/s** on conversation, 72-73 on prose (2026-12-13) | DSpark uses the shipped 32,768-id draft vocabulary by default (`configs/spec/inkling2_draft_vocab.txt`, +14% on conversation). See [inkling2-loop.md](docs/models/inkling2-loop.md). |
 | **Inkling 2 Small** | IQ2_XXS (split GGUF) | 3090 + 2080 Ti (second host) | **50.5 tok/s** (1,024 tokens) | **13.0 tok/s** (2.2x llama.cpp) | See [inkling2-small.md](docs/models/inkling2-small.md). |
-| **Qwen 3.6 35B-A3B** | UD-IQ2_M (`qwen35moe`) | 5060 Ti only | - | **115 tok/s** (95.9% of llama.cpp) | Full-fit; passed the graph, parity and decode gates. See [qwen36-35b-a3b.md](docs/models/qwen36-35b-a3b.md). |
+| **Qwen 3.6 35B-A3B** | UD-IQ2_M (`qwen35moe`) | 5060 Ti only; 3090 only | 3090: **2,726 tok/s** (1,569 tokens, UD-IQ4_XS, no config, 2026-12-27) | 5060 Ti: **115 tok/s** (95.9% of llama.cpp); 3090: **136 tok/s** (UD-IQ4_XS) | Full-fit; passed the graph, parity and decode gates. See [qwen36-35b-a3b.md](docs/models/qwen36-35b-a3b.md). |
 | **Ornith 1.5 122B** | `qwen35moe` GGUF (IQ3_XXS) | 3090 only | **~103 tok/s** (1024-token batches) | **23.5-30.9 tok/s** (full-graph, usage hotset) | **Supported, untuned, unoptimized**; See [ornith-1.5-122b.md](docs/models/ornith-1.5-122b.md). |
 | **MiniCPM5 15B-A2.5B** | IQ2_M (`minicpm5_moe`) | 3090 only; 5060 Ti only | 3090: **6,662 tok/s**; 5060 Ti: **4,680 tok/s** (512 tokens) | 3090: **204 tok/s** (99% of llama.cpp); 5060 Ti: **150 tok/s** (101%) | Full-fit; logits bitwise equal to llama.cpp. CLI only, no API chat template yet. See [minicpm5-15b.md](docs/models/minicpm5-15b.md). |
 | **NemoChonk Flash 422B-A24B** (Mistral 5 Flash Preview) | GSQ-RCO IQ2_XXS (`nemochonk`), see [config](configs/nemochonk-flash.toml) | 3090 + 2080 Ti (second host) | **43 tok/s** (263 tokens); **145 tok/s** (2,663 tokens) | **19.9 tok/s**; 3090 + 5060 Ti: **19.5 tok/s**; 3090 only: **18.5 tok/s** (with expert swapping; matched run without it: 1.58x llama.cpp) | Needs about 105 GiB of RAM for experts. CLI only. MTP works but brings no reliable gain, off by default. See [nemochonk-flash.md](docs/models/nemochonk-flash.md). |
@@ -123,7 +144,7 @@ A model can be split by layers across two machines, so that each holds only its 
 
 | Model | Split | Prefill | Decode | Configs |
 |---|---|---|---|---|
-| **DeepSeek V4.1 Flash** GSQ-RCO IQ2_XXS | layers 0-19 / 20-39 | **166 tok/s** (1,338 tokens) | **29.7 tok/s** plain, **41.1 tok/s** with DSpark (2026-12-14) | [`deepseek41_split20_best_*`](configs/cluster/), [driver](bench/deepseek41/cluster/README.md) |
+| **DeepSeek V4.1 Flash** GSQ-RCO IQ2_XXS | layers 0-19 / 20-39 | **169 tok/s** (1,338 tokens) | **32.8 tok/s** plain, **40.8 tok/s** with DSpark (2026-12-16, both GPUs of host B, Engram table on NVMe) | [`deepseek41_split20_best_*`](configs/cluster/), [driver](bench/deepseek41/cluster/README.md) |
 | **GLM 5.3** UD-IQ2_M | layers 0-38 / 39-77 | - | **9.0 tok/s** with the model's NextN draft (2026-11-27) | [`glm53_split39_*`](configs/cluster/), [notes](docs/models/glm53.md) |
 
 These runs measured speed only; their output was not validated against llama.cpp. The connection between the hosts has no authentication or encryption, so use a direct cable or a private network.

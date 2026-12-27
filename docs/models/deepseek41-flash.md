@@ -1,9 +1,48 @@
 # DeepSeek V4.1 Flash (DeepSeek_V41)
 
+## Starting without a config
+
+```
+zeromoe --model <first .gguf file> [--engram-model <file>] [--ram <GB>] [--main-gpu <n>]
+```
+
+ZeroMoE measures the GPUs, the CPU and the free RAM, and prints what it chose in `[PLAN]` lines; `--plan` stops after them. The Engram file is
+found by itself when it is in the model's folder or the one above. Design: docs/design/automatic-setup.md.
+
+RTX 3090 + RTX 5060 Ti (host A, PCIe gen 3), 1214 files, 16K context, 105-token prompt, the same 600 forced tokens, one run per cell,
+2026-12-26, branch `feat/automatic-setup` on `31606044`, every expert byte checked at the end:
+
+| Model | hand-written config (110 lines) | model and Engram path only, no survey |
+|---|---|---|
+| GSQ-RCO IQ1_S | 25.71 tok/s, 29.30 misses per token | 25.52 tok/s, 29.85 |
+| UD-IQ1_M | 19.04 tok/s, 38.13 | 18.81 tok/s, 37.93 |
+
+UD-IQ1_M with `--ram 95` (2,446 of 15,360 experts stay on storage): 10.57 tok/s over 150 tokens.
+
+Two bugs found on the way: without a survey all pins landed in a few layers, because equal counts were ranked in hash order (17.2 tok/s on
+UD-IQ1_M); and `Q1_0` experts got no extra prefill rounds, so IQ1_S stopped with "could not hold uploaded expert" as soon as a prompt used more
+experts of a layer than fit. `Q1_0` with masked experts matches float64 on both GPUs (`iq1m_mmq_numerics_test q1_0`).
+
+Checked again on 2026-12-27 after more settings became automatic (IQ1_S, the same 600 tokens): 25.48, 25.48 and 24.53 tok/s, every expert byte correct.
+
+One RTX 3090 (`--main-gpu 0`, 2026-12-27, GSQ-RCO IQ1_S): 23.01 tok/s on the 600 tokens above and 23.03 on 1,024 tokens of a document, with
+the CPU computing about 16 of 49 missed experts per token (20.67 and 19.83 when every miss is copied). ZeroMoE turns this on by itself when
+the CPU would finish the second miss of a layer before the link does; docs/design/automatic-setup.md, section 4.
+
+Two faults fixed for this: on one GPU the expert cache took the space of the dense layers, which load after it, so the start failed; and an
+expert format without a CPU kernel (`Q1_0`, `IQ1_S` as the down projection) was computed as zeros or slowly. Every format ggml knows now has
+a CPU path, and an unknown one stops the request. Hand-written configs that had the CPU lane on with GSQ-RCO IQ1_S computed those
+experts wrongly before; no such run is in the recorded results.
+
+Long prompts: 11,045 tokens at 544 tok/s on both GPUs and 528 on the RTX 3090 alone (IQ1_S), 467 with UD-IQ1_M on both;
+docs/design/automatic-setup.md, "Prompt batches".
+
+Not tested: prompts above 11,045 tokens, contexts above 16K, UD-IQ1_M on one GPU, other GPU pairs.
+
 ## Experimental per-layer prefill closure
 
 `deepseek_prompt_skip_closure = true` is a root-level TOML setting, off by
-default. It implies `deepseek_prompt_skip` for prompt-end transmission but
+default. It includes the prompt-end transmission but
 uses a single graph instead of the uniform head/tail split. It requires
 GPU prefill, graph cache MoE, a known prompt end, a ratio-1 final KV owner shared by all
 later layers, and no Engram layers at or above that owner.
@@ -103,13 +142,13 @@ UD-IQ1_M writes 13.6 experts per token back to DDR instead of 4.6; the rate incl
 
 ## Update 2026-12-26: attention keys in the model's own formats (no memory saved yet)
 
-Three root-level TOML keys. The defaults are the formats V4.1 was trained with; `native` keeps F16 window and compressed keys and F32
+One root-level TOML key (three until 2026-12-27). The defaults are the formats V4.1 was trained with; `native` keeps F16 window and compressed keys and F32
 index keys:
 
 ```
-dsv41_kv_window_format = "f8_e4m3"       # last 128 tokens of every layer
-dsv41_kv_compressed_format = "fp4_e4m3"  # pooled keys of the whole context, 512 values per row
-dsv41_kv_index_format = "mxfp4"          # search keys of those rows, 128 values per row, and the index queries
+# window: last 128 tokens of every layer / compressed: pooled keys of the whole context, 512 values per row /
+# index: search keys of those rows, 128 values per row, and the index queries. One format alone is used for all three.
+kv_cache_type = "f8_e4m3/fp4_e4m3/mxfp4"   # the same as "auto"
 ```
 
 **Why FP4**, although `turboquant5` and `iq4_nl` have a lower error on random data: the V4.1 report (arXiv 2609.19969, section 2.4.4)
@@ -181,7 +220,8 @@ per-layer copies add about 29 MiB (native) at any context.
 RTX 3090 + RTX 5060 Ti, PCIe gen3, 124.5 GiB host RAM, `DeepSeek-V4.1-Flash-1214-UD-IQ1_M`
 with the 1017 Engram IQ4_NL sidecar. Eight-turn session (prompts 1,680-2,287 tokens,
 640 generated tokens per turn, 4,766 total): **decode 18.68 tok/s, prefill 200.9 tok/s**,
-46.78 decode misses/token and 11.04 decode D2H/token. Settings:
+46.78 decode misses/token and 11.04 decode D2H/token. Settings at the time (the second to fourth were removed since; the automatic setup
+replaces them):
 `full_moe_vram_dynamic_slots = 1662`, `full_moe_ddr_backup_slots = 735`,
 `expert_hit_decay_interval = 8192`, `expert_evict_freq_bonus = 4096`, and
 `deepseek_decode_upload_eft = true` (default off; each decode miss uploads to the GPU
@@ -206,7 +246,7 @@ build_dsv41/zeromoe bench --config configs/bench/deepseek_v41_ud_iq1m_prefill_ho
 
 Needs ggml rebuilt with the current `patches/ggml` (patch 0050 planner, [`build-ggml.md`](../build-ggml.md)). Keys specific to this path:
 
-- `deepseek_prefill_graph_attn_sub`, `deepseek_prefill_graph_moe_sub` (2048; 0 = off): attention and expert FFN slice sizes. Without them
+- Attention and expert FFN slices of 2,048 rows, automatic for batches above 2,048 (keys until 2026-12-27). Without them
   the 8K graph does not fit the 5060 Ti and prefill falls back to 4K chunks.
 - `deepseek_prefill_graph_staging_slots` (288): overflow experts copied to the 3090 while the first pass runs. 320 or more do not fit.
 
@@ -327,8 +367,8 @@ Host A RTX 3090 + RTX 5060 Ti (layers [0,20), DSpark draft on the 5060 Ti), host
 [20,40)), 1 GbE. Recipe, configs and driver: `bench/deepseek41/cluster/README.md`, `configs/cluster/deepseek41_split20_best_*`.
 - Deterministic decode: the indexer's multi-row radix `top_k` wrote indices through atomics; `ggml_argsort_top_k`
   (bitonic) gives a fixed order (6353826).
-- Pipelined speculative decode (`dspark_pipe = true` in host A's config, with `dspark_master_draft` there and `dspark_send_taps = true` on host B; the
-  DSpark settings are config keys, see the starter config): host A computes its range for the draft's guess while host B
+- Pipelined speculative decode (`spec_draft_model` in host A's config, nothing on host B; until 2026-12-27 this took six
+  `dspark_*` settings on two hosts): host A computes its range for the draft's guess while host B
   computes the current token; a miss restores the Engram history and rewinds. Same tokens as plain decode. The draft
   chain (default, confidence gate 0.5) reuses the draft block's next slot instead of a new draft pass.
 - Long sessions: eviction frequency bonus 4,096 (config `expert_evict_freq_bonus`) stops host B's LRU
@@ -468,7 +508,7 @@ python3 tools/check_full_graph_moe_run.py <server.log> --full-fit --require-full
 
 Startup takes minutes (preloads ~12.8k experts into DDR, pins the rest in VRAM). Prefer the guarded harness
 (`systemd-run` scope with `MemorySwapMax=0`, memory gate, host-pressure watchdog `tools/host_pressure_watchdog.py`).
-Key config values: `full_moe_vram_dynamic_slots = 160`, `graph_engram_cache_mb = 128`, `attn_score_threads = 8`,
+Key config values then (`attn_score_threads` now follows `-t`): `full_moe_vram_dynamic_slots = 160`, `graph_engram_cache_mb = 128`, `attn_score_threads = 8`,
 `full_moe_host_headroom_gb = 5.0`, `host_ram_startup_margin_gib = 4.0`, `prefill_pin_file = ""`, and the
 decode pin file `configs/bench/deepseek_v41_iq2xxs_decode_pins.txt` (observed decode routes of this workload;
 regenerate for other workloads). Rejected settings: `OMP_WAIT_POLICY=active`, global `OMP_NUM_THREADS=6`,

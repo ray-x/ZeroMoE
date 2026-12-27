@@ -111,3 +111,17 @@ The 122B also cannot fit the validated full-fit policy on a 24 GiB + 16 GiB
 machine: its smallest published quantization is 40.4 GB (UD-IQ1_M), already
 larger than the 40 GiB of total VRAM before dense weights, KV/GDN state and
 workspace, and this adapter requires every expert layer to be device-resident.
+
+## Starting without a config (2026-12-27)
+
+`zeromoe --model <file>` is enough. Until 2026-12-27 the defaults were at most 22 of the 40 expert layers on the GPU and prompt batches of
+16 tokens, each of which builds the graph again. Now as many layers as fit (1.5 GiB stays free for the prompt) and batches of 2,048 tokens.
+Qwen3.6-35B-A3B-UD-IQ4_XS (17.7 GB), RTX 3090, 1,569-token prompt, 200 tokens, one run each:
+
+| | prefill | decode |
+|---|---|---|
+| before | 147 s (10.7 tok/s) | 48.8 tok/s |
+| now | 0.58 s (2,726 tok/s) | 136 tok/s |
+
+Batch size check on 200 forced tokens (logits): mean loss 0.1163, 0.1151, 0.1172 and 0.1197 with batches of 2,048, 1,024, 128 and 64; the same
+top token in 98.5 to 99% of the steps between any two; mean cosine 0.997 to 0.998, lowest single step 0.858. Not compared with llama.cpp at these sizes.

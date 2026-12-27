@@ -63,7 +63,7 @@ bool test_glm5next_kda_gpu();
 bool test_glm5next_router_gpu();
 // ---- tests_config.cpp ----
 bool test_gpu_device_allowlist();
-bool test_qwen_prefill_state_handoff_config();
+bool test_config_file();
 bool test_graph_config();
 
 // ---- helpers shared across test files (were file-local statics in main_test.cpp) ----

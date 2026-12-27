@@ -617,6 +617,7 @@ public:
     // layer during prompt prefill; per-layer compact slots keep the static
     // hot set byte-efficient.
     int expert_compact_shared_dynamic_slots = 0;
+    bool dual_role_cache_pending = false;  // a dense+moe GPU has yet to add its expert cache
     int expert_compact_shared_dynamic_gpu_id = -1;
     // Weight of the primary (decode upload) GPU in dividing the dynamic reserve; 1 = proportional to physical slots.
     double expert_compact_dynamic_primary_weight = 1.0;
@@ -1100,36 +1101,12 @@ public:
             // (llama.cpp's own reference: ~25.2 tok/s), reproduced twice.
             // llama.cpp itself never overrides CUDA scheduling mode at all,
             // i.e. its equivalent is already cudaDeviceScheduleAuto.
-            // Defaulting to Auto here matches that and wins on the now-
-            // primary full-graph path; ZEROMOE_CUDA_SCHEDULE=blocking
-            // remains available for anyone who needs to A/B the legacy path
-            // against the old default.
-            const char * schedule_env = zeromoe::graphsettings::active_settings().tun.cuda_schedule.value.c_str();
-            // Host-node mode (ZEROMOE_QWEN4EXP_HOST_NODE=1) runs the CPU MoE from a CUDA host callback while the
-            // generation thread waits in cudaStreamSynchronize. With the Auto (spin) schedule that waiting thread
-            // burns a logical CPU the 12-thread OpenMP team needs, stalling every barrier: measured 18.2 vs 22.6
-            // tok/s (+24%) with a blocking wait (see tests/option_b_split_reverify_howto.md section 16). An explicit
-            // ZEROMOE_CUDA_SCHEDULE still wins; every other mode keeps Auto.
-            const bool host_node_enabled =
-                zeromoe::graphsettings::active_settings().tun.host_node.value != 0;
-            if ((!schedule_env || !schedule_env[0]) && host_node_enabled)
-                schedule_env = "blocking";
-            unsigned schedule_flags = cudaDeviceScheduleAuto;
-            const char * schedule_name = "auto";
-            if (schedule_env && std::strcmp(schedule_env, "blocking") == 0) {
-                schedule_flags = cudaDeviceScheduleBlockingSync;
-                schedule_name = "blocking";
-            } else if (schedule_env && std::strcmp(schedule_env, "spin") == 0) {
-                schedule_flags = cudaDeviceScheduleSpin;
-                schedule_name = "spin";
-            }
-            const cudaError_t schedule_err = cudaSetDeviceFlags(schedule_flags);
-            if (schedule_err != cudaSuccess) {
-                LOG_WARN("[CUDA-SCHEDULE] device=%d mode=%s set failed: %s\n",
-                         dev.id, schedule_name, cudaGetErrorString(schedule_err));
-            } else {
-                LOG_INFO("[CUDA-SCHEDULE] device=%d mode=%s\n", dev.id, schedule_name);
-            }
+            // Auto here matches that. Blocking was measured again on DeepSeek V4.1: decode the same, prefill 3-8% slower.
+            const cudaError_t schedule_err = cudaSetDeviceFlags(cudaDeviceScheduleAuto);
+            if (schedule_err != cudaSuccess)
+                LOG_WARN("[CUDA-SCHEDULE] device=%d mode=auto set failed: %s\n", dev.id, cudaGetErrorString(schedule_err));
+            else
+                LOG_INFO("[CUDA-SCHEDULE] device=%d mode=auto\n", dev.id);
             cudaStreamCreate(&dev.compute_stream);
             cudaStreamCreate(&dev.copy_stream);
             cudaStreamCreate(&dev.active_layer_stream);
@@ -1954,11 +1931,13 @@ public:
                             requested_bytes = (size_t)(gc.moe_cache_gb * 1e9);
                         if (gc.moe_cache_reserve_gb > 0) {
                             fit_cache = true;
-                            // Auto-fit: cache = total VRAM - reserve (which includes the driver's ~1 GB).
-                            const size_t reserve_bytes = (size_t)(gc.moe_cache_reserve_gb * 1e9);
+                            // Auto-fit: cache = total VRAM - reserve (which includes the driver's ~1 GB). On a GPU that
+                            // also holds the dense weights, those load after this cache: keep their space too.
+                            const double dense_gb = gc.role == "dense+moe" ? std::max(0.0, gc.dense_gb) : 0.0;
+                            const size_t reserve_bytes = (size_t)((gc.moe_cache_reserve_gb + dense_gb) * 1e9);
                             const size_t fit = dev.total_vram > reserve_bytes ? dev.total_vram - reserve_bytes : 0;
                             LOG_STREAM_INFO() << "[VRAM-FIT] device " << dev.id << ": total " << dev.total_vram / 1e9
-                                              << " GB, reserve " << gc.moe_cache_reserve_gb << " GB -> expert cache "
+                                              << " GB, reserve " << gc.moe_cache_reserve_gb << " GB + dense " << dense_gb << " GB -> expert cache "
                                               << fit / 1e9 << " GB (moe_cache_gb=" << gc.moe_cache_gb << " ignored)\n";
                             reserve = reserve_bytes;
                             requested_bytes = fit;
@@ -2031,7 +2010,10 @@ public:
                       << "\n";
         }
 
+        dual_role_cache_pending = config && vault_gpus.size() < (size_t)std::count_if(
+            config->gpus.begin(), config->gpus.end(), [](const auto &g) { return g.role.find("moe") != std::string::npos; });
         reindex_expert_vram_cache(expert_slab_bytes);
+        dual_role_cache_pending = false;
     }
 
     // Slot-index layout ONLY (device_ptr/offset/size per slot) -- no
@@ -2175,8 +2157,12 @@ public:
                         dynamic[i].begin(), dynamic[i].end(), 0);
                 }
                 if (assigned_dynamic != requested) {
-                    LOG_STREAM_ERROR() << "[GPU] Size-class dynamic reserve requested "
-                        << requested << " slot(s), but only " << assigned_dynamic << " fit\n";
+                    // The first pass sizes the expert-only GPUs; the GPU with the dense layers adds its cache later.
+                    if (dual_role_cache_pending)
+                        LOG_STREAM_INFO() << "[GPU] Expert cache sizing waits for the GPU with the dense layers\n";
+                    else
+                        LOG_STREAM_ERROR() << "[GPU] Size-class dynamic reserve requested "
+                            << requested << " slot(s), but only " << assigned_dynamic << " fit\n";
                     expert_vram_cache_cap = 0;
                     expert_vram_cache.clear();
                     clear_unpinned_indices_locked();

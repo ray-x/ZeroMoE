@@ -534,7 +534,8 @@ bool test_cpu_iq_matmul_paths() {
 
     bool ok = true;
     for (GGUFType type : {GGUFType::IQ1_M, GGUFType::IQ2_XXS,
-                          GGUFType::IQ3_XXS, GGUFType::Q2_0}) {
+                          GGUFType::IQ3_XXS, GGUFType::Q2_0,
+                          GGUFType::Q1_0}) {
         const int rb = row_bytes(type, I);
         std::vector<float> wf((size_t)O * I);
         for (float &v : wf) v = dist(rng);
@@ -565,6 +566,19 @@ bool test_cpu_iq_matmul_paths() {
         ok = compare_iq_outputs(gpu_type_name(type), actual.data(),
                                 reference.data(), actual.size(), 2e-3f,
                                 2e-3f) && ok;
+
+        // The kernel for every format without its own: ggml's CPU dot, with activations rounded to 8 bits.
+        {
+            std::vector<float> any((size_t)O, 0.0f), own((size_t)O, 0.0f);
+            float *any_out = any.data(), *own_out = own.data();
+            const float *in = x.data();
+            const uint8_t *rows = w.data();
+            ok = ggml_matmul_grouped((uint32_t)type, &any_out, &in, &rows, 1, I, O) &&
+                 compare_iq_outputs("ggml matmul vs exact", any.data(), reference.data(), any.size(), 0.15f, 0.08f) && ok;
+            if (type == GGUFType::IQ2_XXS)
+                ok = matmul_iq2_xxs_ggml_q8k_grouped(&own_out, x.data(), &rows, 1, 1, I, O) &&
+                     compare_iq_outputs("ggml matmul vs own kernel", any.data(), own.data(), any.size(), 1e-5f, 1e-5f) && ok;
+        }
 
         if (type == GGUFType::IQ1_M) {
             std::vector<float> q8k((size_t)S * O, 0.0f);
@@ -600,6 +614,21 @@ bool test_cpu_iq_matmul_paths() {
                 std::cout << "  -> IQ1_M AVX-512 Q8_K: SKIPPED (ISA/build unavailable)\n";
             }
         }
+    }
+
+    // An expert format without a CPU kernel must stop the request, not leave zeros.
+    {
+        GGUFTensor unknown;
+        unknown.type = static_cast<GGUFType>(9999);
+        std::vector<uint8_t> none(64);
+        std::vector<float> in(I, 1.0f), out(I), gate(I), up(I);
+        bool stopped = false;
+        try {
+            expert_ffn_cpu(in.data(), out.data(), none.data(), unknown, none.data(), unknown, none.data(), unknown,
+                           gate.data(), up.data(), 1, I, I, 0.0f, 0, 0);
+        } catch (const std::runtime_error &) { stopped = true; }
+        if (!stopped) std::cout << "  -> unknown expert format was not rejected: FAILED\n";
+        ok = stopped && ok;
     }
 
     // Grouped production wrappers: compare n=3 against three n=1 calls.

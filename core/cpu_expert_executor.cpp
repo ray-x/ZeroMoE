@@ -11,6 +11,8 @@
 #include <chrono>
 #include <cmath>
 #include <ctime>
+#include <stdexcept>
+#include <string>
 
 // The stage profile storage and the zeromoe_cpu_stage_* hooks it backs live in
 // core/cpu_stage_profile.cpp, so the CPU kernel backend can link without this file
@@ -29,8 +31,14 @@ void expert_ffn_cpu(const float *input, float *output,
                     int moe_inter, float swiglu_clamp, int layer_idx,
                     int expert_id) {
   PERF_START(cexp);
-  cpu_quant_matmul(gate_meta.type, gate_data, input, gate_buf, S, D, moe_inter);
-  cpu_quant_matmul(up_meta.type, up_data, input, up_buf, S, D, moe_inter);
+  // A format without a kernel would leave zeros here and the answer would be silently wrong.
+  const auto matmul = [&](const GGUFTensor &meta, const uint8_t *w, const float *x, float *y, int in, int out) {
+    if (!cpu_quant_matmul(meta.type, w, x, y, S, in, out))
+      throw std::runtime_error("no CPU kernel for expert format " + std::to_string((unsigned)meta.type) + " (layer " +
+                               std::to_string(layer_idx) + ", expert " + std::to_string(expert_id) + ")");
+  };
+  matmul(gate_meta, gate_data, input, gate_buf, D, moe_inter);
+  matmul(up_meta, up_data, input, up_buf, D, moe_inter);
 
   float pre_min = 0.0f;
   float pre_max = 0.0f;
@@ -69,8 +77,7 @@ void expert_ffn_cpu(const float *input, float *output,
                          << "] post-mul+clamp product zeros=" << n_zero << "/"
                          << (S * moe_inter) << "\n";
   }
-  cpu_quant_matmul(down_meta.type, down_data, gate_buf, output, S, moe_inter,
-                   D);
+  matmul(down_meta, down_data, gate_buf, output, moe_inter, D);
   PERF_END(cexp, t_cpu_expert);
   perf().n_expert_cpu_calls.fetch_add(1, std::memory_order_relaxed);
 }
@@ -136,8 +143,10 @@ bool expert_ffn_cpu_grouped_ddr(
     case GGUFType::IQ1_S:
       return matmul_iq1_s_ggml_q8k_grouped(dst, input, w, n, 1, D,
                                             moe_inter);
-    default:
-      return false;
+    default: {
+      const std::vector<const float *> same_input((size_t)n, input);
+      return ggml_matmul_grouped((uint32_t)type, dst, same_input.data(), w, n, D, moe_inter);
+    }
     }
   };
   // One down projection (this expert's own activation row) through the same multi-threaded ggml dots; false = type not covered.
@@ -149,7 +158,7 @@ bool expert_ffn_cpu_grouped_ddr(
     case GGUFType::IQ2_XS:  return matmul_iq2_xs_ggml_q8k_grouped(ys, x, ws, 1, 1, moe_inter, D);
     case GGUFType::IQ3_XXS: return matmul_iq3_xxs_ggml_q8k_grouped(ys, x, ws, 1, 1, moe_inter, D);
     case GGUFType::IQ2_S:   return matmul_iq2_s_ggml_q8k_grouped(ys, x, ws, 1, 1, moe_inter, D);
-    default: return false;
+    default: return ggml_matmul_grouped((uint32_t)type, ys, &x, ws, 1, moe_inter, D);
     }
   };
   const bool iq1m_gate_up_pair = gate_type == GGUFType::IQ1_M &&

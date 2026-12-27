@@ -3,6 +3,8 @@
 // layout.
 #pragma once
 #include "dsv41_kv_codec.hpp"
+#include "retired_settings.hpp"
+#include "user_settings.hpp"
 #include "logger.hpp"
 #include "memory_reserve.hpp"
 #include "resident_memory_policy.hpp"
@@ -18,6 +20,8 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <unordered_set>
+#include <functional>
 #include <unordered_map>
 #include <vector>
 
@@ -90,6 +94,7 @@ struct EngineConfig {
   // In API mode, only this key may be re-read from source_config_path at a
   // request boundary; it never reconstructs the engine or resident pools.
   // "auto" (default): "split" when the decode CPU lane is on (graph_cache_moe_cpu_cold_decode, default on), else "h2d".
+  // "balance": the CPU or the GPU link that would finish the expert first; the automatic setup uses it.
   std::string deepseek_v41_decode_moe_strategy = "auto";
   // DeepSeek V4.1 attention-state formats, each one of DSV41_KV_FORMAT_NAMES (models/deepseek/dsv41_kv_codec.hpp).
   // The defaults are the formats the model was trained with (arXiv 2609.19969, 2.4.4); "native" keeps F16 window and
@@ -106,27 +111,14 @@ struct EngineConfig {
   // sidecar metadata cannot replace the base model architecture.
   std::string engram_model_path;
   // DSpark (DFlash) speculative-decoding draft GGUF for DeepSeek-V4.1 Flash. Parsed and
-  // validated at load (docs/design/dspark-support.md); the target taps its hidden states.
+  // validated at load (docs/design/dspark-support.md). It drafts on two hosts: set it on the host with cluster_connect,
+  // which runs the draft and asks the other host for the hidden states it reads (core/cluster_range_net.cpp).
   // For inkling2_loop (Inkling 2 Mini) it is a dflash GGUF and greedy requests decode speculatively.
+  std::string spec_type;  // none, draft-mtp, dflash2, dspark; empty = what spec_draft_model is
   std::string dspark_model_path;
   // Inkling 2 DSpark: token ids the draft head scores (whitespace-separated text, '#' comments; or a little-endian u32
   // .bin list). Lossless: the target verifies every token, only acceptance can change. Empty: the list shipped in configs/spec/inkling2_draft_vocab.txt (found from the binary); "none": the whole vocabulary.
   std::string dspark_draft_vocab;
-  // DSpark speculative decoding on the two-host DeepSeek-V4.1 cluster (docs/models/deepseek41-flash.md). Worker config:
-  // dspark_draft = a draft GGUF run on the worker (it decides acceptance and returns the next drafts), or
-  // dspark_send_taps = true when the master drafts (the worker returns the committed rows' taps). Master config:
-  // dspark_master_draft = the draft run on the master; dspark_threshold >= 0 turns speculation on (a draft goes out when its
-  // confidence is >= the threshold, at most dspark_max_drafts per pass; dspark_cost / dspark_draft_ms switch to the
-  // expected-rate policy); dspark_pipe = true runs the pipelined one-token decode. dspark_target = the target shard holding
-  // token_embd/output (the draft's embedding and head), dspark_device = the CUDA ordinal of the draft.
-  std::string dspark_draft, dspark_master_draft, dspark_target, dspark_cost, dspark_resident_experts;
-  int dspark_device = 1;
-  int dspark_max_drafts = 5;
-  double dspark_threshold = -1.0;  // < 0: off
-  double dspark_draft_ms = 6.0;    // the draft's time per pass, for the expected-rate policy
-  bool dspark_send_taps = false;
-  bool dspark_pipe = false;
-  bool dspark_expert_stats = false;
   // Optional: append one record per decoded token (position, input token, feature taps) to this
   // binary file, for the offline draft acceptance study (tools/dspark_study/).
   std::string dspark_dump_path;
@@ -147,7 +139,7 @@ struct EngineConfig {
   int top_k = 0; // 0 = no top-k limit
   float repeat_penalty = 1.0f;
   bool drop_pages = false; // fadvise DONTNEED after expert read
-  bool cpu_only = false;   // force ALL compute to CPU (no GPU dispatch)
+  static constexpr bool cpu_only = false;   // force ALL compute to CPU (no GPU dispatch)
 
   // Phase 2 (moe_forward_gguf's S>1 cold-start VRAM warm-up) currently
   // loads each candidate expert SYNCHRONOUSLY, one at a time, inside the
@@ -229,7 +221,7 @@ struct EngineConfig {
   // (closest tested value that's still conservatively smaller), not
   // derived from any real per-layer-miss-count data on this specific
   // knob -- a reasonable starting guess, not a tuned value.
-  int decode_async_prewarm_max_batch = 3;
+  static constexpr int decode_async_prewarm_max_batch = 3;
 
   // 2026-08-28: removes the ONE remaining blocking wait left in the whole
   // active-layer pre-warm system -- decode_async_prewarm's own per-chunk
@@ -335,13 +327,13 @@ struct EngineConfig {
   // checkpoint semantics remain unchanged. Falls back to the CPU reference
   // on any CUDA allocation/copy/launch failure. Default ON for GLM5NEXT;
   // other model families never read this flag.
-  bool glm5next_kda_gpu = true;
+  static constexpr bool glm5next_kda_gpu = true;
 
   // glm5next_router_gpu: run GLM5NEXT's learned router matmul, gating,
   // bias-aware top-k, and weight preparation on CUDA. The compact route table
   // is copied back for the existing expert-cache bookkeeping. Falls back to
   // the CPU router when the weight is not device-resident or CUDA fails.
-  bool glm5next_router_gpu = true;
+  static constexpr bool glm5next_router_gpu = true;
 
   // GLM5NEXT-only grouped GPU expert prefill. Unlike the generic
   // moe_prefill_batched switch, this is explicitly family-gated and keeps
@@ -371,43 +363,6 @@ struct EngineConfig {
   // failure. Also used by the GLM5Next KDA path.
   bool qwen4exp_gdn_conv_gpu = false;
 
-  // Qwen4Exp-only router pilot. The pilot projects the current layer's
-  // device-authoritative HC stream-0 snapshot through the next layer's gate
-  // and records the predicted expert set against the real next-layer route.
-  // This is deliberately separate from the conventional hidden->norm->gate
-  // pilot used by GLM/DeepSeek, whose inputs and routing semantics differ.
-  // Default off so every other model, and Qwen configs that do not opt in,
-  // retain their existing behavior.
-  bool qwen4exp_router_pilot = false;
-  int qwen4exp_router_pilot_k = 10;
-  // Optional next-layer prefetch from the Qwen pilot. When enabled, ranks
-  // that are already resident in RAM are copied into the next layer's
-  // temporary active-layer area with cudaMemcpyAsync; colder predictions are
-  // sent as ordinary disk/RAM hints. The active-layer copy is event-tracked
-  // and the target-layer dispatch waits on that exact expert if necessary.
-  bool qwen4exp_router_pilot_prefetch = false;
-  // Keep prediction/accuracy K independent from the number of experts loaded
-  // speculatively. 0 means use qwen4exp_router_pilot_k for compatibility.
-  int qwen4exp_router_pilot_prefetch_k = 0;
-  // Qwen layer indices for which estimation-based prefetch is disabled.
-  // Prediction and accuracy collection still run for these layers.
-  std::vector<int> qwen4exp_router_pilot_prefetch_exclude_layers;
-  // Optional Qwen-only prediction allow-list. When non-empty, the pilot runs
-  // only for these target layers. This is independent of production routing,
-  // usage-file pinning, and all other model families.
-  std::vector<int> qwen4exp_router_pilot_predict_layers;
-  // Decode-only Qwen optimization: skip the advisory pilot snapshot/router
-  // pass when the target layer's complete expert set is resident OR the
-  // actual routed top-k hot set has stayed resident for two tokens. The
-  // latter avoids scanning all experts and is reset by an exact-route miss.
-  // Other model families do not read this option.
-  bool qwen4exp_router_pilot_skip_fully_cached = false;
-  // Decode-only optimization: when a target layer is explicitly excluded
-  // from estimation-based prefetch, skip the pilot itself as well. This keeps
-  // the exclusion list useful for performance; set false during an accuracy-
-  // collection run when excluded layers should still be measured.
-  bool qwen4exp_router_pilot_skip_prefetch_excluded_layers = false;
-
   // Qwen4Exp-only decode path: use the grouped GGML/CUDA MUL_MAT_ID routed
   // FFN for S==1, collapsing the per-token/per-expert cache and dispatch
   // loop into one graph submission per MoE layer. Default off for all models.
@@ -426,7 +381,7 @@ struct EngineConfig {
   // memcpy/unpack submission count. Prefill and every other model family
   // retain the existing direct-slab path unless the diagnostic environment
   // override is used.
-  bool qwen4exp_decode_batch_stage = false;
+  static constexpr bool qwen4exp_decode_batch_stage = false;
   // Qwen-only HC [D,S] result readback for CPU-routed layers. When enabled,
   // the producer event is waited on by a reusable nonblocking CUDA copy
   // stream and the D2H copy lands in pinned staging memory before the CPU
@@ -465,32 +420,9 @@ struct EngineConfig {
   // without adding a shared-only launch or a second device add graph.
   bool qwen4exp_cpu_shared_device = false;
 
-  // CPUOffload branch Milestone A: split selected decode layers into the
-  // existing VRAM expert path and a persistent DDR-backed CPU worker. This is
-  // deliberately separate from Option B's static pinning switch so the
-  // experiment can be enabled without changing the baseline configuration.
-  bool qwen4exp_cpu_offload = false;
-  std::vector<int> qwen4exp_cpu_offload_layers;
-  // Milestone B: queue the CPU result through a pinned host/device ring and
-  // fence the shared CUDA stream on the copy event.  Milestone A remains the
-  // default until the event protocol has been A/B validated.
-  int qwen4exp_cpu_offload_ring_slots = 2;
-
-  // GPU staging for host-resident decode layers: reuses the CUDA-graph
-  // host-node bridge (same technique as qwen4exp_cpu_offload above) to
-  // gather a listed layer's real per-token top-k routed experts from the
-  // preloaded DDR arena into a small, fixed, topk-sized compact VRAM buffer
-  // each decode token, so its MoE FFN compute can run as ordinary GPU
-  // MUL_MAT_ID nodes instead of always falling to CPU AVX-512. Decode
-  // (S==1) only -- see qwen4exp_full_graph_decode_run/build_gpu_stage_node
-  // in ggml_qwen4exp_graph.cpp for why prefill is out of scope. Independent
-  // of qwen4exp_cpu_offload: a layer should be listed in at most one of the
-  // two lists (build_moe checks staging first).
-  bool qwen4exp_gpu_stage_enabled = false;
   // Qwen-only cold-expert GPU assist slots (0 = off). Keeps the fused cold
   // node; the assist takes the experts it can stage concurrently.
-  int qwen4exp_cold_gpu_assist_slots = 0;
-  std::vector<int> qwen4exp_gpu_stage_layers;
+  static constexpr int qwen4exp_cold_gpu_assist_slots = 0;
 
   // Decode-only router-usage tap -- see StreamingEngine::
   // qwen4exp_track_router_usage's own comment. Real per-token overhead
@@ -527,32 +459,27 @@ struct EngineConfig {
   // on upload: q8_0 (default), q6_k, q5_k, q4_k or q4_0. q4_k drafts 0.25 ms
   // faster per round but, sampled, emitted 5% fewer tokens per round (2.72 vs
   // 2.86, gate 0.38, seeds 777-780), a net loss.
-  std::string dflash2_weights = "q8_0";
-  // spec_dflash2_gate > 0: adaptive verify width. Each round proposes slots while
-  // the product of the drafter's slot confidences stays >= the gate and verifies
-  // them in the smallest resident window graph (widths 2, 4 and n_max+1) that
-  // holds them. 0 keeps the fixed n_max+1 window.
-  double dflash2_gate = 0.0;
-  // spec_mtp_gate > 0 (sampled MTP): stop drafting once the product of the
-  // draft's proposal probabilities falls below the gate, and verify the shorter
-  // window in a narrower resident graph. 0 always drafts spec_draft_n_max.
-  double mtp_gate = 0.0;
+  static constexpr const char *dflash2_weights = "q8_0";
+  // llama.cpp --spec-draft-p-min, for Qwen (earlier spec_dflash2_gate and spec_mtp_gate): a round drafts only while the
+  // product of the draft's probabilities stays at or above this, and verifies the shorter window in a narrower resident
+  // graph (DFlash2: widths 2, 4 and n_max+1; MTP: with sampling only). 0 always drafts spec_draft_n_max tokens.
+  double spec_draft_p_min = 0.0;
+  // llama.cpp --moe-cache-cpu-share: the part of the missed experts that the CPU computes, 0 to 1. -1 = automatic.
+  double moe_cache_cpu_share = -1.0;
   // Qwen4Exp MTP runs on the full-graph target with a graph-native draft (spec_type="draft-mtp"); the layered
   // speculators were removed, so false is refused at startup. Kept as a key for old configs.
-  bool mtp_graph = true;
+  static constexpr bool mtp_graph = true;
   // GLM5NEXT only: the DFlash2 drafter is a .safetensors file (spec_draft_model) without GGUF metadata;
-  // spec_dflash2_config optionally names its HF config.json (block size, mask token, target layer ids,
+  // a config.json beside it is read too (block size, mask token, target layer ids,
   // rope, selector width). Qwen4Exp's GGUF drafter ignores it.
   std::string dflash2_config_path;
-  // CUDA device for the graph-native GLM NextN draft (weights, K/V, workspace).
-  // -1 = the trunk's device. A second GPU keeps the draft out of the trunk's VRAM
-  // budget; only the hidden row and logits cross between devices.
+  // spec_draft_device, llama.cpp --spec-draft-device: the GPU of the draft (weights, KV, workspace), whatever its kind.
+  // -1 = automatic: the model's GPU; NemoChonk and DSpark take a second GPU when there is one. A second GPU keeps the
+  // draft out of the model's VRAM budget; only the hidden row and logits cross between devices.
   int mtp_draft_device = -1;
-  // Benchmark aids for every speculative path (greedy only). spec_follow_tokens names a file of token ids
-  // (whitespace or comma separated) that the target emits instead of its own choice, so configurations are compared
-  // on identical text; spec_follow_dump writes the emitted ids of a run in that format.
-  std::string spec_follow_tokens;
-  std::string spec_follow_dump;
+  // llama.cpp --spec-draft-cpu-moe: the routed experts of the MTP draft run on the CPU, which leaves their VRAM to the
+  // model's own experts. -1 = automatic (autosetup::draft_experts_on_cpu), 0 = GPU, 1 = CPU.
+  int spec_draft_cpu_moe = -1;
 
   // moe_gpu_accum: accumulate routed-expert outputs on the DEVICE and download
   // one [S,D] per layer, instead of downloading every expert's [n,D] output so
@@ -593,12 +520,10 @@ struct EngineConfig {
   // was measured at 11,632 refusals and a 2.6x slowdown. A free-memory floor
   // leaves room for CUDA contexts / cuBLAS workspaces / driver staging, which
   // allocate outside our budgets.
-  long vram_min_free_mb = 256;
+  static constexpr long vram_min_free_mb = 256;
 
-  bool mem_guard = true;
-  long mem_guard_warn_mb = 32768;  // warn with 32 GiB left
-  long mem_guard_stop_mb = 10240;  // retain at least 10 GiB for the host
-  int  mem_guard_poll_ms = 500;
+  static constexpr bool mem_guard = true;
+  static constexpr int mem_guard_poll_ms = 500;
   double mem_guard_swapout_mib_s = 64.0; // sustained swap-out rate that blocks new host allocations
 
   // Per-layer VRAM budget cap for attn_score_gpu's persistent KV latent
@@ -612,7 +537,7 @@ struct EngineConfig {
   // than qabsorb's own (the mirror holds the WHOLE context, not one
   // layer's static weights) -- e.g. at context_size=4096, kv_lora=512:
   // 4096*512*4 bytes = 8.4MB just for Lc per layer, before Rc.
-  double attn_score_gpu_max_vram_gb = 2.0;
+  static constexpr double attn_score_gpu_max_vram_gb = 2.0;
 
   // Caps the KV latent cache GPU mirror's ALLOCATED size independently of
   // context_size/engine.max_t -- 0 (default) means "no cap, size to the
@@ -660,7 +585,7 @@ struct EngineConfig {
   // tests/bench_dsv4_score_cpu_vs_gpu.cu for the bench to run before
   // flipping this on, matching this project's standing convention for
   // anything not yet real-hardware-verified end-to-end.
-  bool dsv4_score_gpu = false;
+  static constexpr bool dsv4_score_gpu = false;
 
   // Per-layer VRAM budget cap for dsv4_score_gpu's two persistent GPU
   // mirrors (d_dsv4_kvc_by_layer + d_dsv4_hca_by_layer, cuda_manager.hpp),
@@ -672,7 +597,7 @@ struct EngineConfig {
   // not context_size-scaled) and the HCA cache is already 128x smaller
   // than an equivalent full-context mirror (cache_capacity =
   // context_size/128).
-  double dsv4_score_gpu_max_vram_gb = 1.0;
+  static constexpr double dsv4_score_gpu_max_vram_gb = 1.0;
 
   // Per-layer version of cpu_only: these specific MoE layers never
   // dispatch on GPU and their routed experts are never uploaded/promoted
@@ -711,9 +636,9 @@ struct EngineConfig {
   // value below zero disables the option; this is deliberately separate
   // from the older partial-layer environment experiment, whose GPU-only
   // path has different correctness semantics.
- int qwen4exp_option_b_layer = -1;
+  static constexpr int qwen4exp_option_b_layer = -1;
   int qwen4exp_option_b_top_n = 0;
-  float qwen4exp_option_b_min_coverage = 0.80f;
+  static constexpr float qwen4exp_option_b_min_coverage = 0.80f;
   // When true, top_n is only a ceiling: each selected layer's real hot-set
   // size shrinks to the smallest N (per that layer's own real usage ranking)
   // that still reaches qwen4exp_option_b_min_coverage, instead of every
@@ -721,7 +646,7 @@ struct EngineConfig {
   // concentrated its own routing is. Off by default -- existing configs
   // that rely on a fixed, deterministic per-layer VRAM cost keep that
   // behavior unchanged.
-  bool qwen4exp_option_b_right_size_top_n = false;
+  static constexpr bool qwen4exp_option_b_right_size_top_n = false;
   // Global pool mode (0 = off, the per-layer behaviour above). When > 0 the
   // selected layers' (layer, expert) pairs are ranked together by usage and
   // the top K of the whole pool become the static hot sets, so concentrated
@@ -736,34 +661,34 @@ struct EngineConfig {
   // Size the global top-K from the current context, decode batch and free
   // device memory (global_top_k is then only an upper bound; 0 means no
   // user cap). Logged as [OPTION-B] auto K.
-  bool qwen4exp_option_b_global_top_k_auto = false;
-  int qwen4exp_option_b_global_floor_per_layer = 1;
+  static constexpr bool qwen4exp_option_b_global_top_k_auto = false;
+  static constexpr int qwen4exp_option_b_global_floor_per_layer = 1;
   // Optional explicit layer allow-list for the multi-layer Option B test.
   // When non-empty, only these CPU-side layers receive the static hot set;
   // expert ranking within each selected layer still comes from pin_file.
   std::vector<int> qwen4exp_option_b_selected_layers;
   // In concentrated-only mode, cap the number of automatically selected
   // layers after ranking them by top-N historical traffic coverage.
-  int qwen4exp_option_b_max_layers = 0;
+  static constexpr int qwen4exp_option_b_max_layers = 0;
   // Start selected layers at top_n and use remaining graph-arena capacity for
   // additional lower-ranked experts, subject to the VRAM safety floor.
-  bool qwen4exp_option_b_fill_vram = false;
+  static constexpr bool qwen4exp_option_b_fill_vram = false;
   // Explicitly omit the legacy GPU LRU for Option-B full-graph runs. This
   // preserves a configured zero cache instead of treating it as auto-size;
   // if graph execution is declined, the legacy fallback has no GPU cache.
-  bool qwen4exp_option_b_disable_legacy_cache = false;
+  static constexpr bool qwen4exp_option_b_disable_legacy_cache = false;
   // When true and qwen4exp_option_b_layer is -1, rank every layer from
   // pin_file and apply Option B only where top_n experts cover at least the
   // requested historical route share. Flat layers remain on the CPU path.
-  bool qwen4exp_option_b_concentrated_only = false;
+  static constexpr bool qwen4exp_option_b_concentrated_only = false;
   // Layer-13 single-slot staging proof.  -1 keeps Option B byte-identical;
   // a non-negative expert is appended to the static GPU split and refreshed
   // from the pinned DDR arena before each decode graph replay.
-  int qwen4exp_option_b_stage_expert = -1;
+  static constexpr int qwen4exp_option_b_stage_expert = -1;
   // Number of cold experts to force into the active-layer proof.  The
   // default preserves the original one-slot laboratory; values up to the
   // model top-k are useful for stressing concurrent H2D staging.
-  int qwen4exp_option_b_stage_count = 1;
+  static constexpr int qwen4exp_option_b_stage_count = 1;
 
   // Qwen4Exp execution policy: full-graph prefill/decode are the defaults.
   // These TOML fields are the only opt-out: a config may explicitly disable
@@ -771,9 +696,9 @@ struct EngineConfig {
   // environment overrides; an unset key keeps the graph.  The runtime must
   // not silently select layered decode after a requested full graph fails to
   // build or execute.
-  bool qwen4exp_full_graph = true;
-  bool qwen4exp_full_graph_decode = true;
-  bool qwen4exp_prefill_state_handoff = false;
+  static constexpr bool qwen4exp_full_graph = true;
+  static constexpr bool qwen4exp_full_graph_decode = true;
+  static constexpr bool qwen4exp_prefill_state_handoff = false;  // same speed, 0.8-1.5 GiB more VRAM (Qwen4-35B, 2026-12-27)
   // Qwen4 sparse attention over the indexer-picked blocks, as llama.cpp runs it. Off: dense attention.
   bool qwen4exp_sparse_attention = false;
 
@@ -857,7 +782,7 @@ struct EngineConfig {
   // double-counting or a reduction in total bytes moved.) No observed
   // downside on this test. Single short prompt though -- re-verify at a
   // longer prompt length before assuming the magnitude holds at scale.
-  bool prefill_hint_order_by_earliest_token = true;
+  static constexpr bool prefill_hint_order_by_earliest_token = true;
 
   // Prefill-only (S>1). Computes the widened (all-tokens) prediction this
   // field's own real-hint-push sibling below (prefetch_widen_all_tokens)
@@ -900,7 +825,7 @@ struct EngineConfig {
   // pilot_wide_pred_ids's own comment for the recall/coverage
   // measurement this feeds. Default off (real compute cost every layer
   // transition when on).
-  bool pilot_widen_all_tokens = false;
+  static constexpr bool pilot_widen_all_tokens = false;
 
   // Prefill-only (S>1), requires pilot_widen_all_tokens=true (a no-op
   // otherwise -- the whole widened-prediction block above is skipped
@@ -921,7 +846,7 @@ struct EngineConfig {
   // field's own real-hardware note once tested; n_pilot_wide_hints_
   // pushed/skipped_resident (perf_timer.hpp) and the "real hint push"
   // suffix on the [PILOT-WIDE] report line are the counters to check.
-  bool prefetch_widen_all_tokens = false;
+  static constexpr bool prefetch_widen_all_tokens = false;
 
   // Prefill sliding-window RAM capacity (2026-08-30, P1+P2 of a scoped
   // plan -- P3 "trim on window exit" deliberately NOT built yet). See
@@ -988,7 +913,7 @@ struct EngineConfig {
   // budget). Sized in GB and converted to a slot count against the
   // model's own largest expert slab, so it stays denominated the same way
   // calculate_safe_cache_capacity's budget is.
-  double prefill_window_extra_gb = 8.0;
+  static constexpr double prefill_window_extra_gb = 12.0;
 
   // prefill->decode retention handoff (2026-08-31). Weight added to a RAM
   // slot's eviction_score per unit of THIS REQUEST's prefill demand, so
@@ -1010,7 +935,7 @@ struct EngineConfig {
   // selection worth about one real cache hit. Additive bias, NOT a hard pin
   // -- a hard priority here could starve the reactive path the way this
   // project's own over-pinning regressions already have.
-  int prefill_retention_weight = 0;
+  static constexpr int prefill_retention_weight = 0;
 
   // Tiered retention width. 0 = keep every stamped expert (no per-layer cap).
   // A layer's width scales with its OWN routing concentration, measured at
@@ -1018,17 +943,17 @@ struct EngineConfig {
   // run): flat layer -> N/3, median -> 2N/3, peaky -> N. Measured payoff at
   // equal N on real data: 9.72 vs 8.17 units of decode traffic per RAM slot
   // (~19% better use of the same memory) versus a flat N everywhere.
-  int prefill_retention_top_n = 0;
+  static constexpr int prefill_retention_top_n = 0;
   // Minimum prefill demand to be stamped at all. A threshold is comparable
   // ACROSS layers in a way a per-layer count is not, which is what stops a
   // flat layer from hoarding slots on near-one-off picks.
-  int prefill_retention_min_demand = 1;
+  static constexpr int prefill_retention_min_demand = 1;
   // Tercile cut-points on a layer's top-20 share, from real-data analysis.
-  double prefill_retention_flat_cut = 0.636;
-  double prefill_retention_peaky_cut = 0.693;
+  static constexpr double prefill_retention_flat_cut = 0.636;
+  static constexpr double prefill_retention_peaky_cut = 0.693;
   // Halve every stamp when a request ends, so a later prompt's real demand
   // can outrank an earlier prompt's stale stamps without a bulk purge.
-  bool prefill_retention_decay = true;
+  static constexpr bool prefill_retention_decay = true;
 
   // How many candidate experts the Phase 1 pilot router pushes as
   // speculative prefetch hints per layer transition (execution_layer.cpp's
@@ -1055,7 +980,7 @@ struct EngineConfig {
   // staging-slot and worker-thread bandwidth for layers where prefetch
   // actually pays off, without needing a single global value that fits
   // every layer's very different routing concentration equally badly.
-  std::vector<int> prefetch_pilot_k_per_layer;
+  inline static const std::vector<int> prefetch_pilot_k_per_layer{};
 
   // prefetch_pilot_k_adaptive (2026-09-13): user request -- "test the most
   // confident numbers, not a guessed flat cut". Real data motivating this
@@ -1084,11 +1009,11 @@ struct EngineConfig {
   // default (false); every existing config/model that doesn't set this
   // keeps its exact current fetch-width behavior.
   bool prefetch_pilot_k_adaptive = false;
-  double prefetch_pilot_k_adaptive_threshold =
+  static constexpr double prefetch_pilot_k_adaptive_threshold =
       0.50; // roughly the
             // k2/k3 boundary in the real fetch-worthy decay curve above --
             // keeps the ranks that clear "more likely right than wrong".
-  int prefetch_pilot_k_adaptive_min_samples =
+  static constexpr int prefetch_pilot_k_adaptive_min_samples =
       30; // per (layer,rank)
           // floor before that rank's own accuracy is trusted -- below
           // this, cold-start falls back to the existing static width
@@ -1118,7 +1043,7 @@ struct EngineConfig {
   // enabling this actually improves throughput -- versus adding queue
   // contention or spending prefetch bandwidth on the ~45% wrong
   // guesses -- has not been A/B'd on a real run yet.
-  int prefetch_pilot_depth = 1;
+  static constexpr int prefetch_pilot_depth = 1;
 
   // How many of l+2's predicted top-K (ranked by the pilot's own
   // confidence score -- rank 0 is the single highest-confidence pick,
@@ -1132,7 +1057,7 @@ struct EngineConfig {
   // when prefetch_pilot_depth = 2. Defaults to 8 (same ceiling as
   // prefetch_pilot_k) -- lower it once the per-rank report shows where
   // your model's own curve drops off.
-  int prefetch_pilot_k_depth2 = 8;
+  static constexpr int prefetch_pilot_k_depth2 = 8;
 
   // prefetch_attn_pilot / prefetch_attn_pilot_k (2026-08-25): real hint
   // wiring for ATTN-PILOT -- predicts a layer from the PREVIOUS layer's
@@ -1145,8 +1070,8 @@ struct EngineConfig {
   // investigation for the full writeup and the real recall table.
   // Default off. prefetch_attn_pilot_k caps how many of the top-ranked
   // picks get a real hint pushed, same shape as prefetch_pilot_k_depth2.
-  bool prefetch_attn_pilot = false;
-  int prefetch_attn_pilot_k = 8;
+  static constexpr bool prefetch_attn_pilot = false;
+  static constexpr int prefetch_attn_pilot_k = 8;
 
   // attn_pilot_vram_promote_top_k (2026-08-25): SEPARATE, independent of
   // prefetch_attn_pilot/_k above -- of ATTN-PILOT's own already-RAM-
@@ -1162,7 +1087,7 @@ struct EngineConfig {
   // top_k=3 caused a real over-aggressive-promotion regression for
   // DEPTH-1 once before (VRAM churn -> lower cache-hit), the same risk
   // class applies here.
-  int attn_pilot_vram_promote_top_k = 0;
+  static constexpr int attn_pilot_vram_promote_top_k = 0;
 
   // attn_pilot_vram_promote_dynamic (2026-08-26): opts ATTN-PILOT's own
   // promotion decision INTO the shared ram_vram_promote_dynamic_layer
@@ -1174,7 +1099,7 @@ struct EngineConfig {
   // the shared mode is also on" flag in this project. Default false --
   // opt in explicitly rather than silently changing ATTN-PILOT's
   // behavior the moment dynamic_layer is turned on for DEPTH-1.
-  bool attn_pilot_vram_promote_dynamic = false;
+  static constexpr bool attn_pilot_vram_promote_dynamic = false;
 
   // O_DIRECT expert-slab reads (Linux only). Opt-in, requires the model
   // to have been repacked with tools/gguf_tool pack (or otherwise have
@@ -1208,7 +1133,6 @@ struct EngineConfig {
   // without this flag, previously made performance WORSE rather than
   // better (it silently disabled both the VRAM-shadow fast path and
   // io_uring batching, which are gated by the packed _exps tensor name).
-  bool unpacked_expert_format = false;
 
   // Batch the async prefetcher's per-expert reads (up to 3: gate/up/down)
   // through io_uring instead of sequential blocking preads (Linux only,
@@ -1243,7 +1167,7 @@ struct EngineConfig {
   // showed zero blended-throughput change and a real phase_c regression
   // (head-of-line blocking). See async_prefetcher.hpp's top-of-file
   // comment for the full finding before re-attempting this.
-  int io_uring_workers = 8;
+  static constexpr int io_uring_workers = 8;
 
   // Pad Phase B's real cache-miss submission (RAMSafetyManager::
   // get_experts_batch) with speculative reads of historically-hot but
@@ -1264,7 +1188,7 @@ struct EngineConfig {
   // engaging mostly during a run's early ramp-up window before the RAM
   // tier saturates (see n_pad_no_free_slot in the shutdown report).
   // Default false (opt-in, unverified on real hardware).
-  bool disk_batch_padding = false;
+  static constexpr bool disk_batch_padding = false;
 
   // Target TOTAL experts (real+speculative) per Phase B submission.
   // Clamped in validate() to [1,21] -- 21 = floor(io_uring_backend::
@@ -1273,7 +1197,7 @@ struct EngineConfig {
   // capacity regardless of packed/unpacked format -- the same constant
   // tools/gguf_dma.cpp's own --experts sweep clamp uses, for the
   // identical reason.
-  int disk_batch_padding_target = 8;
+  static constexpr int disk_batch_padding_target = 8;
 
   // V1 of disk_batch_padding (above) only ever claims genuinely FREE RAM
   // slots -- a real, confirmed limitation once the RAM tier saturates: a
@@ -1298,7 +1222,7 @@ struct EngineConfig {
   // new risk class. Default false (opt-in, unverified on real hardware --
   // needs a real A/B against disk_batch_padding_evict_dup=false on the
   // same prompt/config before treating this as a default-on win).
-  bool disk_batch_padding_evict_dup = false;
+  static constexpr bool disk_batch_padding_evict_dup = false;
 
   // Number of concurrent async prefetcher worker threads pulling hints
   // off the SPSC queue and servicing them (disk read + optional async
@@ -1349,6 +1273,7 @@ struct EngineConfig {
   // and no moe_cache_reserve_gb, its expert cache fills the VRAM left after the dense weights minus this. Unset keeps today's
   // derivation. Replaces [[gpus]] dense_gb, kv_cache_gb, moe_cache_gb and moe_cache_reserve_gb (docs/design/config-simplification.md).
   std::string vram_reserve;
+  bool plan_only = false;  // --plan: print the [PLAN] lines and exit
 
   // Optional hard limit for the logical number of MoE expert slots in the
   // host-RAM tier, counted across all MoE layers.  0 = let the byte-aware
@@ -1383,8 +1308,8 @@ struct EngineConfig {
   // Not set in the config: on for DeepSeek V4.1 with require_full_moe_residency (EngineRunner::choose_repin_mode).
   bool expert_repin = false;
   bool expert_repin_explicit = false;
-  int expert_repin_swaps = 4;
-  int expert_repin_min_hits = 2;
+  static constexpr int expert_repin_swaps = 4;
+  static constexpr int expert_repin_min_hits = 2;
   // Per-hit bonus in the VRAM expert cache's eviction score (last_used_clock + hits * bonus); 64 = one hit is worth
   // 64 accesses of recency. The DeepSeek two-host long-session recipe uses 4096.
   int expert_evict_freq_bonus = 64;
@@ -1393,36 +1318,36 @@ struct EngineConfig {
   int expert_hit_decay_interval = 4096;
   // Pre-warm LRFU hit counts from the pin-file usage counts on upload: released startup pins keep their
   // historical frequency score instead of starting at zero, so full decode pin release remains protected.
-  bool expert_pin_release_prewarm = false;
+  static constexpr bool expert_pin_release_prewarm = false;
   // DeepSeek size-class decode-demand victim ranking (default current keeps
   // eviction_score unchanged): "current", "bounded" (last_used_clock +
   // min(hits, cap) * bonus), or "lru" (last_used_clock only). Scoped to
   // decode demand uploads; re-pin and speculative/prefetch keep eviction_score.
-  std::string deepseek_decode_evict_policy = "current";
-  int deepseek_decode_evict_freq_cap = 8;
-  int deepseek_decode_evict_freq_bonus = 64;
+  inline static const std::string deepseek_decode_evict_policy = "current";
+  static constexpr int deepseek_decode_evict_freq_cap = 8;
+  static constexpr int deepseek_decode_evict_freq_bonus = 64;
   // Aging window (decode tokens) for the per-(layer, expert) CPU-served
   // decode-miss reuse counter used by the admission experiment logs.
-  int deepseek_decode_cpu_reuse_window = 64;
+  static constexpr int deepseek_decode_cpu_reuse_window = 64;
   // Opt-in decode CPU-miss admission: after a CPU-served DDR expert repeats
   // within the reuse window, try a normal demand upload when an eligible
   // victim on the destination GPU is no hotter than the observed reuse
   // count. Failed admission falls back to the CPU lane.
-  bool deepseek_decode_cpu_admission = false;
-  int deepseek_decode_cpu_admission_min_misses = 2;
-  int deepseek_decode_cpu_admission_copies_per_token = 1;
+  static constexpr bool deepseek_decode_cpu_admission = false;
+  static constexpr int deepseek_decode_cpu_admission_min_misses = 2;
+  static constexpr int deepseek_decode_cpu_admission_copies_per_token = 1;
   // Opt-in diagnostic tags for upload attribution and merge readiness A/Bs:
   // logs each demand/speculative/prefill/repin copy with layer/pos/destination
   // and per-layer CPU submit/worker/ready timestamps.
-  bool deepseek_decode_profile_tags = false;
+  static constexpr bool deepseek_decode_profile_tags = false;
   // Opt-in merge-readiness A/B: classify CPU misses and submit the CPU lane
   // job before dispatching demand uploads, instead of after the upload loop.
-  bool deepseek_decode_cpu_early_submit = false;
+  static constexpr bool deepseek_decode_cpu_early_submit = false;
   // Prediction-only next-layer prefetch trial on the active GPU-HC decode
   // graph. Computes one predicted next-layer expert per listed target layer
   // (default 35..39) on the GPU, reads it back and logs it without transfers.
-  bool deepseek_decode_prefetch_predict = false;
-  std::vector<int> deepseek_decode_prefetch_layers;
+  static constexpr bool deepseek_decode_prefetch_predict = false;
+  inline static const std::vector<int> deepseek_decode_prefetch_layers{};
   // Leave this many VRAM cache slots unfilled and evictable for graph-time
   // staging. Strict residency places the corresponding source experts in
   // DDR so a graph upload cannot evict the only resident copy.
@@ -1434,7 +1359,7 @@ struct EngineConfig {
   // class to recover the host buffer, so DDR use does not grow with full_moe_vram_dynamic_slots.
   // Not set in the config: re-pinning picks it at startup so that DDR stays under host_ram_gb.
   int full_moe_ddr_backup_slots = 0;
-  bool full_moe_ddr_backup_slots_explicit = false;
+  static constexpr bool full_moe_ddr_backup_slots_explicit = false;
   // Two vault GPUs, size-class pools: how much more of the dynamic reserve GPU 0 takes than its share of the slots
   // (1 = proportional). Prefill stages a layer's misses in these slots on both cards; the 3090 uploads and computes
   // them faster than the x8 5060 Ti, so the balance matters (DeepSeek V4.1 IQ1_M, host A, 16K prefill: 1 -> 487.6,
@@ -1511,7 +1436,7 @@ struct EngineConfig {
   // budget, same startup timing, same real ranking data the preload
   // already has -- just doesn't stop using it as early. No effect if
   // false or ram_pinned_budget_gb<=0.
-  bool ram_pin_eager_preregister = false;
+  static constexpr bool ram_pin_eager_preregister = false;
 
   // Optional SECOND physical copy of the same model, on a DIFFERENT drive
   // (e.g. "/data/models/UD-IQ2_M_align" while model_path is on another
@@ -1594,7 +1519,7 @@ struct EngineConfig {
   // (embed_token, MTP, the CPU fallbacks), so a VRAM copy is only dead weight unless the family's graph embeds on the
   // GPU. "auto" = CPU/DDR for every model unless its graph says otherwise (frees ~0.7 GB on a 150k-vocab Q8_0 model);
   // "gpu" forces the device copy; "cpu" forces the host-only placement.
-  std::string embedding_device = "auto";
+  static constexpr const char *embedding_device = "auto";
 
   // How the pinned_vram_capacity budget gets DISTRIBUTED across layers at
   // startup preload. Two options, both driven by the same pin_file usage
@@ -1631,7 +1556,7 @@ struct EngineConfig {
   // layer never drops to fully-zero protection just because none of its
   // experts out-rank other layers' hottest ones. 0 disables the floor
   // (a pure global ranking, some layers may get zero pins).
-  int pin_global_floor_per_layer = 1;
+  static constexpr int pin_global_floor_per_layer = 1;
 
   // Experimental llama.cpp-style placement: fill the VRAM expert cache in
   // ascending layer order, starting at layer 0, until the cache is full.
@@ -1677,7 +1602,7 @@ struct EngineConfig {
   // some of it. 0 (default) disables this -- unchanged, exactly the old
   // behavior. UNVERIFIED -- see CLAUDE.md for the real A/B this needs
   // before trusting it beyond "doesn't regress correctness".
-  int pin_core_gpu_top_n = 0;
+  static constexpr int pin_core_gpu_top_n = 0;
 
   // Multi-tier startup preload, extending the single top-K-pinned tier
   // above into a graduated scheme driven by the SAME usage file (which
@@ -1729,7 +1654,7 @@ struct EngineConfig {
   // this fires) -- deliberately NOT applied to do_promote_ram_slot_to_vram's
   // own COPY branches, which are reached from a different, NOT
   // confirmed-safe context (see CLAUDE.md for the correctness reasoning).
-  double ram_copy_reclaim_threshold = 0.0;
+  static constexpr double ram_copy_reclaim_threshold = 0.0;
   // Maximum number of permanently pinned experts (was ~600, targeting 1024)
   int pinned_vram_capacity = 1024;
   // Active layer area: temporary workspace for current-layer experts
@@ -1749,7 +1674,7 @@ struct EngineConfig {
   // the active layer area's window (one layer, current token) is far
   // narrower than the RAM tier's whole-conversation lifetime, so a repeat
   // hit here is already a comparatively strong signal.
-  int active_layer_promote_hit_threshold = 1;
+  static constexpr int active_layer_promote_hit_threshold = 1;
   // Decode only: promote every real active-layer miss into the main VRAM cache
   // when its layer window closes (COPY-style, same-GPU victim), instead of only
   // those with a repeat hit -- which never happens in decode, leaving the main
@@ -1827,7 +1752,7 @@ struct EngineConfig {
   // round-robins the higher-priority majority across the strong tier
   // (GPUs of equal/near-equal weight share that majority evenly, rather
   // than one always getting better ranks than an equally-capable sibling).
-  std::string active_layer_routing_policy = "tiered";
+  inline static const std::string active_layer_routing_policy = "tiered";
 
   // 2026-08-28, default 0 (off, zero cost/risk when unset): number of
   // background worker threads in ActiveLayerUploadWorkers (active_layer_
@@ -1893,7 +1818,7 @@ struct EngineConfig {
   // without first hardening whatever surfaced that error, and even
   // then expect a real throughput cost from reopened eviction damage,
   // not a win.
-  bool speculative_active_layer_promote_on_confirm = false;
+  static constexpr bool speculative_active_layer_promote_on_confirm = false;
 
   // When a VRAM cache slot is evicted (GpuTopology::evict_lru, via
   // upload_expert), salvage the outgoing expert's bytes into the RAM
@@ -1940,7 +1865,7 @@ struct EngineConfig {
   // budget (see this file's own dense_gb/kv_cache_gb sizing) this could
   // starve something else rather than helping. Falls back to the existing
   // CPU path per-layer (not a hard failure) if the VRAM upload fails.
-  bool dsv4_outproj_gpu = false;
+  static constexpr bool dsv4_outproj_gpu = false;
 
 
   // Group a prefill batch's tokens BY EXPERT before dispatch (one call per
@@ -1957,11 +1882,11 @@ struct EngineConfig {
   // shard mmap through a pinned, double-buffered GPU chunk instead of the RAM
   // tier + VRAM LRU. Leave false when MoE weights must come from resident
   // system RAM. See dense_dispatch.hpp's accessor.
-  bool moe_prefill_stream = false;
+  static constexpr bool moe_prefill_stream = false;
   // Experts staged per chunk. Larger = fewer, bigger H2D transfers and more
   // parallel memcpy per OMP region, at 2 x chunk x slab_bytes of pinned host
   // AND VRAM. 64 x ~1.3 MB x 2 buffers is ~170 MB of each on qwen4exp.
-  int moe_prefill_stream_chunk = 32;
+  static constexpr int moe_prefill_stream_chunk = 32;
 
   // Run the routed-expert FFN through ggml's MUL_MAT_ID CUDA backend instead
   // of Phase 3b's per-expert-bucket loop. Requires moe_prefill_batched and a
@@ -2000,7 +1925,7 @@ struct EngineConfig {
   bool gdn_full_ggml = false;
   // Routed-expert matmuls via dequant->BF16 + cuBLAS for S>1. Real speed
   // win, real precision change -- see dense_dispatch.hpp's own comment.
-  bool moe_expert_bf16_gemm = false;
+  static constexpr bool moe_expert_bf16_gemm = false;
 
   // Route S>1 dense projections through dequantise-to-BF16 + cuBLAS instead
   // of the fused GEMV-shaped kernels. DEFAULT ON as of 2026-09-04: measured
@@ -2015,7 +1940,7 @@ struct EngineConfig {
   // projections.  The default remains off because older model paths rely on
   // the legacy stream's implicit ordering; Qwen4Exp enables it after the
   // event-ordered path is validated on that model.
-  bool dense_async_copies = false;
+  static constexpr bool dense_async_copies = false;
 
   // Pilot-driven RAM->VRAM speculative promotion. Calibrated against the
   // "ram-only" per-rank metric (PerfCounters::n_pilot_ram_only_hits_by_
@@ -2043,9 +1968,9 @@ struct EngineConfig {
   // full design -- deliberately separate from ram_vram_promote_top_k
   // above, targets weaker ranks (4+) but ONLY the isolated dual-role
   // slice, never the shared vault pool. Off by default (rank_start=-1).
-  int predict_gpu1_rank_start = -1;
+  static constexpr int predict_gpu1_rank_start = -1;
   int predict_gpu1_rank_end = -1;
-  int predict_gpu1_cap_per_layer = 1;
+  static constexpr int predict_gpu1_cap_per_layer = 1;
 
   // "Direction 1" (2026-08-16, follow-up to the reverted predict_gpu1_*
   // speculative mechanism above): route every Nth REACTIVE (proven-hot,
@@ -2053,7 +1978,7 @@ struct EngineConfig {
   // GPU1's dual-role slice instead of the general pool. See
   // RAMSafetyManager::reactive_promote_gpu1_every_n's own comment
   // (ram_manager.hpp) for the full rationale. 0 (default) = off.
-  int reactive_promote_gpu1_every_n = 0;
+  static constexpr int reactive_promote_gpu1_every_n = 0;
 
   // Adaptive mode: self-calibrating from the session's OWN live "ram-
   // only" counters (no static per-model tuning needed -- these counters
@@ -2069,14 +1994,14 @@ struct EngineConfig {
   // the "already_ram" bucket rarely reaches, there's no separate branch
   // -- it just fails the same floor check an established-but-inaccurate
   // rank would fail, and the cutoff stops there until more data arrives.
-  bool ram_vram_promote_adaptive = false;
-  double ram_vram_promote_adaptive_threshold =
+  static constexpr bool ram_vram_promote_adaptive = false;
+  static constexpr double ram_vram_promote_adaptive_threshold =
       0.30; // 30%, provisional --
             // re-tune once more than one real capture exists (single-run data
             // so far: k0=44.2% k1=43.0% k2=30.5% k3=25.3% k4=22.8% k5=16.7%,
             // GLM-... see CLAUDE.md; NOT yet validated across a fresh-vs-repeat
             // prompt spread the way the fetch-worthy metric was).
-  int ram_vram_promote_min_samples =
+  static constexpr int ram_vram_promote_min_samples =
       30; // per-rank floor before that
           // rank's own accuracy is trusted enough to act on.
 
@@ -2106,13 +2031,13 @@ struct EngineConfig {
   // regression was caused by too MUCH speculative promotion, never too
   // little. Off by default; real A/B pending.
   bool ram_vram_promote_layer_gate = false;
-  double ram_vram_promote_layer_gate_threshold =
+  static constexpr double ram_vram_promote_layer_gate_threshold =
       0.65; // roughly the
             // dividing line between the two real per-layer accuracy clusters
             // observed (low band up to ~69%, high band from ~80%) -- see
             // CLAUDE.md's [PILOT-BY-LAYER] entry for the real numbers this
             // was picked from.
-  int ram_vram_promote_layer_gate_min_samples =
+  static constexpr int ram_vram_promote_layer_gate_min_samples =
       30; // per-layer floor,
           // same role/value as ram_vram_promote_min_samples above but scoped
           // per layer instead of per rank -- below this many live checks for
@@ -2135,7 +2060,7 @@ struct EngineConfig {
   // effect when ram_vram_promote_layer_gate is also true. Same per-
   // pilot-type independence as the flat mode (DEPTH-1 and ATTN-PILOT
   // ranked separately, never pooled).
-  double ram_vram_promote_layer_gate_top_fraction = 0.0;
+  static constexpr double ram_vram_promote_layer_gate_top_fraction = 0.3;
 
   // ram_vram_promote_dynamic_layer (2026-08-26): a THIRD mode, mutually
   // exclusive with static top_k and adaptive above (same "setting more
@@ -2180,17 +2105,17 @@ struct EngineConfig {
   // exact same per-layer-only blind spot in principle, so watch the SAME
   // risk when raising any k_tier* past an already-validated value).
   bool ram_vram_promote_dynamic_layer = false;
-  double ram_vram_promote_dynamic_threshold_4 = 0.90;
-  double ram_vram_promote_dynamic_threshold_3 = 0.80;
-  double ram_vram_promote_dynamic_threshold_2 = 0.70;
-  double ram_vram_promote_dynamic_threshold_1 = 0.50;
-  int ram_vram_promote_dynamic_k_tier4 = 4;
-  int ram_vram_promote_dynamic_k_tier3 = 3;
-  int ram_vram_promote_dynamic_k_tier2 = 2;
-  int ram_vram_promote_dynamic_k_tier1 = 1;
-  int ram_vram_promote_dynamic_k_floor = 0;
-  int ram_vram_promote_dynamic_cold_start_k = 2;
-  int ram_vram_promote_dynamic_min_samples = 30;
+  static constexpr double ram_vram_promote_dynamic_threshold_4 = 0.90;
+  static constexpr double ram_vram_promote_dynamic_threshold_3 = 0.70;
+  static constexpr double ram_vram_promote_dynamic_threshold_2 = 0.60;
+  static constexpr double ram_vram_promote_dynamic_threshold_1 = 0.50;
+  static constexpr int ram_vram_promote_dynamic_k_tier4 = 5;
+  static constexpr int ram_vram_promote_dynamic_k_tier3 = 4;
+  static constexpr int ram_vram_promote_dynamic_k_tier2 = 3;
+  static constexpr int ram_vram_promote_dynamic_k_tier1 = 2;
+  static constexpr int ram_vram_promote_dynamic_k_floor = 1;
+  static constexpr int ram_vram_promote_dynamic_cold_start_k = 2;
+  static constexpr int ram_vram_promote_dynamic_min_samples = 30;
 
   // Redistributes RAMSafetyManager's fixed total RAM-tier budget
   // (uniform slots_per_layer * n_layers) across layers proportional to
@@ -2257,7 +2182,7 @@ struct EngineConfig {
 
   // CPU threadpool size of the Qwen4Exp decode graph (cold experts run in
   // its host node). 0 = auto: logical CPUs - 2.
-  int qwen4exp_decode_cpu_threads = 0;
+  static constexpr int qwen4exp_decode_cpu_threads = 0;
 
   // Dedicated OMP team size for JUST attention_layer.cpp's causal
   // score/softmax/value-aggregate loop (mla_attention_absorbed_gguf's
@@ -2333,20 +2258,20 @@ struct EngineConfig {
 std::string log_prompts_dir;
 // DeepSeek numerical trace controls are CLI-only and do not enter TOML.
 std::string deepseek_trace_dir;
-bool free_dense_host_copies = true;  // keep one copy of each dense weight: free the host copy once a GPU holds it (except tensors host paths read); see core/dense_host_copies.hpp
+static constexpr bool free_dense_host_copies = true;  // keep one copy of each dense weight: free the host copy once a GPU holds it (except tensors host paths read); see core/dense_host_copies.hpp
 int deepseek_miss_upload_device = -1;  // DeepSeek decode: preferred CUDA device for expert uploads on a VRAM miss (-1: round robin over the GPUs)
 bool deepseek_decode_upload_eft = false;  // DeepSeek decode: pick the GPU whose copy_stream finishes the H2D earliest (overrides 1-in-5 / preferred device)
 bool deepseek_shared_dynamic_split = false;  // DeepSeek size-class cache: spread the shared evictable reserve across GPUs instead of putting it all on the core GPU
   // Opt-in long-prefill row pruning (Basalt prompt skip). Requires the
   // worker to receive the absolute prompt end with each chunk; zero keeps
   // the legacy protocol and full-row graph.
-  bool deepseek_prompt_skip = false;
+  static constexpr bool deepseek_prompt_skip = false;
   bool deepseek_prompt_skip_closure = false;
 int deepseek_pin_device = -1;  // DeepSeek startup pins fill this CUDA device's slots first (-1: no preference); when it equals
                                // deepseek_miss_upload_device, each layer's hottest pins go there but its evictable slots stay
                                // there too, and the cooler pins fill the other GPU
 int deepseek_prefill_expert_rounds = 7;  // DeepSeek prefill: extra GPU rounds per layer for experts without a VRAM slot (0: CPU lane); raised when the free slots need more, up to 32
-int deepseek_cpu_lane_threads = 0;  // decode CPU lane threads; 0 = physical cores - 1
+static constexpr int deepseek_cpu_lane_threads = 0;  // decode CPU lane threads; 0 = physical cores - 1
 std::string inkling_draft_checkpoint;  // Inkling-2-Small DSpark draft (safetensors): exact draft-follow; empty: off
 std::string inkling_expert_placement;  // Inkling static resident-expert map (TSV); empty: experts stay on the CPU
 int deepseek_prefill_read_ahead = 0;  // DeepSeek prefill: read next-layer experts the router pilot names this often (0: off)
@@ -2365,7 +2290,7 @@ int deepseek_prefill_graph_moe_sub = 0;
 // layers merge into a larger class whose stride is row-aligned for every
 // member (1 disables merging; default 2 merges single-layer classes while
 // preserving multi-layer size classes and minimizing stride padding).
-int deepseek_size_class_merge_min_layers = 2;
+static constexpr int deepseek_size_class_merge_min_layers = 2;
 int deepseek_trace_layer = -1;
 int deepseek_trace_pos = -1;
 
@@ -2375,9 +2300,9 @@ int deepseek_trace_pos = -1;
   // Derived: which GPU index serves each role (set by validate())
   int dense_gpu_idx = -1;
 
-  bool load(const std::string &path);
+  // before_keys runs when the config lists no [[gpus]], after model_path is known and before the other keys are read.
+  bool load(const std::string &path, const std::function<void(EngineConfig &)> &before_keys = {});
   bool validate();
-  static void write_sample(const std::string &path);
   static void write_starter(const std::string &path);
   void print() const;
 };
@@ -2422,7 +2347,12 @@ struct Value {
 struct Table {
   std::unordered_map<std::string, Value> values;
 
-  bool has(const std::string &key) const { return values.count(key) > 0; }
+  mutable std::unordered_set<std::string> asked;  // every key the engine looked for: any other key is a mistake
+
+  bool has(const std::string &key) const {
+    asked.insert(key);
+    return values.count(key) > 0;
+  }
 
   // Every get_*() above silently falls back to `def` on a type mismatch,
   // by design (same "def" spirit noted on get_int_array) -- but that
@@ -2434,6 +2364,7 @@ struct Table {
   // existing get_*()'s own default-on-mismatch behavior (many call sites
   // rely on that leniency and shouldn't need to change).
   std::optional<Value::Type> get_type(const std::string &key) const {
+    asked.insert(key);
     auto it = values.find(key);
     return (it != values.end()) ? std::optional<Value::Type>(it->second.type)
                                 : std::nullopt;
@@ -2441,16 +2372,19 @@ struct Table {
 
   std::string get_str(const std::string &key,
                       const std::string &def = "") const {
+    asked.insert(key);
     auto it = values.find(key);
     return (it != values.end()) ? it->second.str : def;
   }
   int get_int(const std::string &key, int def = 0) const {
+    asked.insert(key);
     auto it = values.find(key);
     return (it != values.end() && it->second.type == Value::Number)
                ? (int)it->second.num
                : def;
   }
   double get_double(const std::string &key, double def = 0.0) const {
+    asked.insert(key);
     auto it = values.find(key);
     return (it != values.end() && it->second.type == Value::Number)
                ? it->second.num
@@ -2460,6 +2394,7 @@ struct Table {
     return (float)get_double(key, def);
   }
   bool get_bool(const std::string &key, bool def = false) const {
+    asked.insert(key);
     auto it = values.find(key);
     return (it != values.end() && it->second.type == Value::Bool)
                ? it->second.boolean
@@ -2469,6 +2404,7 @@ struct Table {
   // (not a bracketed array) returns an empty vector, same "def" spirit
   // as the other get_*'s -- callers treat empty as "no layers affected".
   std::vector<int> get_int_array(const std::string &key) const {
+    asked.insert(key);
     auto it = values.find(key);
     return (it != values.end() && it->second.type == Value::IntArray)
                ? it->second.int_array
@@ -2585,10 +2521,19 @@ inline Document parse_file(const std::string &path) {
 
 } // namespace toml
 
+// "LO:HI" with 0 <= LO < HI: the layers [LO, HI) of a two-host run.
+inline bool parse_layer_range(const std::string &text, int &lo, int &hi) {
+  int a = -1, b = -1, end = 0;
+  if (std::sscanf(text.c_str(), "%d:%d%n", &a, &b, &end) != 2 || (size_t)end != text.size() || a < 0 || b <= a) return false;
+  lo = a;
+  hi = b;
+  return true;
+}
+
 // ============================================================
 // EngineConfig implementation
 // ============================================================
-inline bool EngineConfig::load(const std::string &path) {
+inline bool EngineConfig::load(const std::string &path, const std::function<void(EngineConfig &)> &before_keys) {
   source_config_path = path;
   auto doc = toml::parse_file(path);
   const std::pair<const char *, const char *> removed_spec_keys[] = {
@@ -2596,6 +2541,8 @@ inline bool EngineConfig::load(const std::string &path) {
       {"mtp_model_path", "spec_draft_model"},
       {"mtp_draft_tokens", "spec_draft_n_max"},
       {"qwen4exp_expert_promotion", "expert_promotion"},
+      {"expert_pack_gate_up", "expert_pack = \"gate_up.zmx, down.zmx\""},
+      {"expert_pack_down", "expert_pack = \"gate_up.zmx, down.zmx\""},
   };
   for (const auto &[old_key, new_key] : removed_spec_keys) {
     if (doc.root.has(old_key)) {
@@ -2604,6 +2551,10 @@ inline bool EngineConfig::load(const std::string &path) {
       return false;
     }
   }
+  if (doc.root.has("mem_guard_stop_mb"))
+    LOG_WARN("[CONFIG] mem_guard_stop_mb never had an effect: ZeroMoE keeps 10 GiB of host RAM free, or graph_mem_guard_floor_mb (4608 or more)\n");
+  if (const std::string names = zeromoe::retired_settings_in(doc.root); !names.empty())
+    LOG_WARN("[CONFIG] ignored, these settings were removed and ZeroMoE always uses its built-in value: %s\n", names.c_str());
   std::string settings_error;
   if (!zeromoe::graphsettings::collect_config(doc, graph_settings, settings_error)) {
     std::cerr << "[CONFIG] " << settings_error;
@@ -2611,51 +2562,43 @@ inline bool EngineConfig::load(const std::string &path) {
   }
 
   model_path = doc.root.get_str("model_path");
+  if (before_keys && doc.gpu_tables.empty()) before_keys(*this);
   deepseek_v41_decode_moe_strategy = doc.root.get_str(
       "deepseek_v41_decode_moe_strategy", deepseek_v41_decode_moe_strategy);
-  dsv41_kv_window_format = doc.root.get_str("dsv41_kv_window_format", dsv41_kv_window_format);
-  dsv41_kv_compressed_format = doc.root.get_str("dsv41_kv_compressed_format", dsv41_kv_compressed_format);
-  dsv41_kv_index_format = doc.root.get_str("dsv41_kv_index_format", dsv41_kv_index_format);
+  // "auto" = what the model was trained with; one format for all parts, or "window/compressed/index".
+  if (const std::string type = doc.root.get_str("kv_cache_type", "auto"); type != "auto") {
+    const size_t a = type.find('/'), b = a == std::string::npos ? a : type.find('/', a + 1);
+    if (a != std::string::npos && b == std::string::npos) {
+      std::cerr << "[CONFIG] kv_cache_type is \"auto\", one format, or three as \"window/compressed/index\"\n";
+      return false;
+    }
+    dsv41_kv_window_format = type.substr(0, a);
+    dsv41_kv_compressed_format = a == std::string::npos ? type : type.substr(a + 1, b - a - 1);
+    dsv41_kv_index_format = b == std::string::npos ? type : type.substr(b + 1);
+  }
   deepseek_v41_strategy_test_isolation = doc.root.get_bool(
       "deepseek_v41_strategy_test_isolation", deepseek_v41_strategy_test_isolation);
   engram_model_path = doc.root.get_str("engram_model_path");
-  inkling_draft_checkpoint = doc.root.get_str("inkling_draft_checkpoint");
+  const auto renamed = [&](const char *old_name, const char *new_name) {
+    if (!doc.root.has(old_name)) return std::string{};
+    LOG_WARN("[CONFIG] %s is now %s\n", old_name, new_name);
+    return doc.root.get_str(old_name);
+  };
+  inkling_draft_checkpoint = renamed("inkling_draft_checkpoint", "spec_draft_model");
   inkling_expert_placement = doc.root.get_str("inkling_expert_placement");
-  deepseek_pin_device = (int)doc.root.get_int("deepseek_pin_device", -1);
-  deepseek_prefill_expert_rounds = (int)std::clamp<long long>(doc.root.get_int("deepseek_prefill_expert_rounds", 7), 0, 32);
-  deepseek_cpu_lane_threads = (int)std::clamp<long long>(doc.root.get_int("deepseek_cpu_lane_threads", 0), 0, 64);
-  deepseek_prefill_read_ahead = (int)std::max<long long>(doc.root.get_int("deepseek_prefill_read_ahead", 0), 0);
-  deepseek_prefill_helper_slots = (int)std::clamp<long long>(doc.root.get_int("deepseek_prefill_helper_slots", 18), 0, 256);
+  deepseek_pin_device = (int)doc.root.get_int("deepseek_pin_device", deepseek_pin_device);
+  deepseek_prefill_expert_rounds = (int)std::clamp<long long>(doc.root.get_int("deepseek_prefill_expert_rounds", deepseek_prefill_expert_rounds), 0, 32);
+  deepseek_prefill_read_ahead = (int)std::max<long long>(doc.root.get_int("deepseek_prefill_read_ahead", deepseek_prefill_read_ahead), 0);
+  deepseek_prefill_helper_slots = (int)std::clamp<long long>(doc.root.get_int("deepseek_prefill_helper_slots", deepseek_prefill_helper_slots), 0, 256);
   deepseek_prefill_graph_staging_slots = (int)std::clamp<long long>(
       doc.root.get_int("deepseek_prefill_graph_staging_slots", 0), 0, 512);
-  deepseek_prefill_graph_attn_sub = (int)std::clamp<long long>(
-      doc.root.get_int("deepseek_prefill_graph_attn_sub", 0), 0, 65536);
-  deepseek_prefill_graph_moe_sub = (int)std::clamp<long long>(
-      doc.root.get_int("deepseek_prefill_graph_moe_sub", 0), 0, 65536);
-  deepseek_size_class_merge_min_layers = (int)std::clamp<long long>(
-      doc.root.get_int("deepseek_size_class_merge_min_layers", 2), 1, 64);
-  deepseek_miss_upload_device = (int)doc.root.get_int("deepseek_miss_upload_device", -1);
-  deepseek_decode_upload_eft = doc.root.get_bool("deepseek_decode_upload_eft", false);
-  deepseek_shared_dynamic_split = doc.root.get_bool("deepseek_shared_dynamic_split", false);
-  deepseek_prompt_skip = doc.root.get_bool("deepseek_prompt_skip", false);
+  deepseek_miss_upload_device = (int)doc.root.get_int("deepseek_miss_upload_device", deepseek_miss_upload_device);
+  deepseek_shared_dynamic_split = doc.root.get_bool("deepseek_shared_dynamic_split", deepseek_shared_dynamic_split);
   deepseek_prompt_skip_closure = doc.root.get_bool("deepseek_prompt_skip_closure", false);
-  free_dense_host_copies = doc.root.get_bool("free_dense_host_copies", true);
-  dspark_model_path = doc.root.get_str("dspark_model_path");
-  dspark_draft_vocab = doc.root.get_str("dspark_draft_vocab");
+  dspark_model_path = renamed("dspark_model_path", "spec_draft_model");
+  dspark_draft_vocab = doc.root.has("spec_draft_vocab") ? doc.root.get_str("spec_draft_vocab") : renamed("dspark_draft_vocab", "spec_draft_vocab");
   dspark_dump_path = doc.root.get_str("dspark_dump_path");
-  dspark_draft = doc.root.get_str("dspark_draft");
-  dspark_master_draft = doc.root.get_str("dspark_master_draft");
-  dspark_target = doc.root.get_str("dspark_target");
-  dspark_cost = doc.root.get_str("dspark_cost");
-  dspark_resident_experts = doc.root.get_str("dspark_resident_experts");
-  dspark_device = doc.root.get_int("dspark_device", dspark_device);
-  dspark_max_drafts = doc.root.get_int("dspark_max_drafts", dspark_max_drafts);
-  dspark_threshold = doc.root.get_double("dspark_threshold", dspark_threshold);
-  dspark_draft_ms = doc.root.get_double("dspark_draft_ms", dspark_draft_ms);
-  dspark_send_taps = doc.root.get_bool("dspark_send_taps", dspark_send_taps);
-  dspark_pipe = doc.root.get_bool("dspark_pipe", dspark_pipe);
-  dspark_expert_stats = doc.root.get_bool("dspark_expert_stats", dspark_expert_stats);
-  dense_model_path = doc.root.get_str("dense_model_path");
+  if (dspark_model_path.empty()) dspark_model_path = renamed("dspark_master_draft", "spec_draft_model");
   mtp_model_path = doc.root.get_str("spec_draft_model");
   context_size = doc.root.get_int("context_size", context_size);
   max_new_tokens = doc.root.get_int("max_new_tokens", max_new_tokens);
@@ -2665,218 +2608,28 @@ inline bool EngineConfig::load(const std::string &path) {
   if (top_k < 0) top_k = 0;
   repeat_penalty = doc.root.get_float("repeat_penalty", repeat_penalty);
   drop_pages = doc.root.get_bool("drop_pages", drop_pages);
-  cpu_only = doc.root.get_bool("cpu_only", cpu_only);
   cpu_affinity_layers = doc.root.get_int_array("cpu_affinity_layers");
   qwen4exp_graph_expert_vram_budget_gb = doc.root.get_double(
       "qwen4exp_graph_expert_vram_budget_gb",
       qwen4exp_graph_expert_vram_budget_gb);
-  qwen4exp_option_b_layer = (int)doc.root.get_int(
-      "qwen4exp_option_b_layer", qwen4exp_option_b_layer);
-  qwen4exp_option_b_top_n = (int)doc.root.get_int(
-      "qwen4exp_option_b_top_n", qwen4exp_option_b_top_n);
-  qwen4exp_option_b_min_coverage = doc.root.get_float(
-      "qwen4exp_option_b_min_coverage", qwen4exp_option_b_min_coverage);
-  qwen4exp_option_b_right_size_top_n = doc.root.get_bool(
-      "qwen4exp_option_b_right_size_top_n",
-      qwen4exp_option_b_right_size_top_n);
   qwen4exp_option_b_global_top_k = doc.root.get_int(
       "qwen4exp_option_b_global_top_k", qwen4exp_option_b_global_top_k);
-  qwen4exp_option_b_global_top_k_auto = doc.root.get_bool(
-      "qwen4exp_option_b_global_top_k_auto",
-      qwen4exp_option_b_global_top_k_auto);
-  qwen4exp_option_b_global_floor_per_layer = doc.root.get_int(
-      "qwen4exp_option_b_global_floor_per_layer",
-      qwen4exp_option_b_global_floor_per_layer);
   if (qwen4exp_option_b_global_top_k < 0)
     qwen4exp_option_b_global_top_k = 0;
-  if (qwen4exp_option_b_global_floor_per_layer < 0)
-    qwen4exp_option_b_global_floor_per_layer = 0;
-  qwen4exp_option_b_selected_layers = doc.root.get_int_array(
-      "qwen4exp_option_b_selected_layers");
-  qwen4exp_option_b_max_layers = (int)doc.root.get_int(
-      "qwen4exp_option_b_max_layers", qwen4exp_option_b_max_layers);
-  qwen4exp_option_b_fill_vram = doc.root.get_bool(
-      "qwen4exp_option_b_fill_vram", qwen4exp_option_b_fill_vram);
-  qwen4exp_option_b_disable_legacy_cache = doc.root.get_bool(
-      "qwen4exp_option_b_disable_legacy_cache",
-      qwen4exp_option_b_disable_legacy_cache);
-  qwen4exp_option_b_concentrated_only = doc.root.get_bool(
-      "qwen4exp_option_b_concentrated_only",
-      qwen4exp_option_b_concentrated_only);
-  qwen4exp_option_b_stage_expert = (int)doc.root.get_int(
-      "qwen4exp_option_b_stage_expert", qwen4exp_option_b_stage_expert);
-  qwen4exp_option_b_stage_count = (int)doc.root.get_int(
-      "qwen4exp_option_b_stage_count", qwen4exp_option_b_stage_count);
-  qwen4exp_full_graph =
-      doc.root.get_bool("qwen4exp_full_graph", qwen4exp_full_graph);
-  qwen4exp_full_graph_decode = doc.root.get_bool(
-      "qwen4exp_full_graph_decode", qwen4exp_full_graph_decode);
-  qwen4exp_prefill_state_handoff = doc.root.get_bool(
-      "qwen4exp_prefill_state_handoff", qwen4exp_prefill_state_handoff);
   qwen4exp_sparse_attention = doc.root.get_bool("qwen4exp_sparse_attention", qwen4exp_sparse_attention);
-  if (qwen4exp_option_b_layer < -1) {
-    LOG_WARN("[CONFIG] qwen4exp_option_b_layer=%d is invalid -- disabling\n",
-             qwen4exp_option_b_layer);
-    qwen4exp_option_b_layer = -1;
-  }
-  if (qwen4exp_option_b_top_n < 0) {
-    LOG_WARN("[CONFIG] qwen4exp_option_b_top_n=%d is invalid -- disabling\n",
-             qwen4exp_option_b_top_n);
-    qwen4exp_option_b_top_n = 0;
-  }
-  if (qwen4exp_option_b_max_layers < 0) {
-    LOG_WARN("[CONFIG] qwen4exp_option_b_max_layers=%d is invalid -- "
-             "disabling the layer cap\n",
-             qwen4exp_option_b_max_layers);
-    qwen4exp_option_b_max_layers = 0;
-  }
-  if (qwen4exp_option_b_min_coverage < 0.0f ||
-      qwen4exp_option_b_min_coverage > 1.0f) {
-    LOG_WARN("[CONFIG] qwen4exp_option_b_min_coverage=%.3f is invalid -- "
-             "using 0.80\n",
-             qwen4exp_option_b_min_coverage);
-    qwen4exp_option_b_min_coverage = 0.80f;
-  }
-  if (qwen4exp_option_b_stage_expert < -1) {
-    LOG_WARN("[CONFIG] qwen4exp_option_b_stage_expert=%d is invalid -- "
-             "disabling single-slot staging proof\n",
-             qwen4exp_option_b_stage_expert);
-    qwen4exp_option_b_stage_expert = -1;
-  }
-  if (qwen4exp_option_b_stage_count < 1) {
-    LOG_WARN("[CONFIG] qwen4exp_option_b_stage_count=%d is invalid -- "
-             "using one staged expert\n",
-             qwen4exp_option_b_stage_count);
-    qwen4exp_option_b_stage_count = 1;
-  }
-  cpu_offload_max_experts =
-      doc.root.get_int("cpu_offload_max_experts", cpu_offload_max_experts);
-  if (cpu_offload_max_experts < 0 || cpu_offload_max_experts > 8) {
-    LOG_WARN(
-        "[CONFIG] cpu_offload_max_experts must be 0-8 (got %d) -- clamping\n",
-        cpu_offload_max_experts);
-    cpu_offload_max_experts = std::max(0, std::min(8, cpu_offload_max_experts));
-  }
-  prefill_hint_order_by_earliest_token =
-      doc.root.get_bool("prefill_hint_order_by_earliest_token",
-                        prefill_hint_order_by_earliest_token);
-  pilot_widen_all_tokens =
-      doc.root.get_bool("pilot_widen_all_tokens", pilot_widen_all_tokens);
-  prefetch_widen_all_tokens =
-      doc.root.get_bool("prefetch_widen_all_tokens", prefetch_widen_all_tokens);
-  prefill_window_cap =
-      doc.root.get_bool("prefill_window_cap", prefill_window_cap);
   prefill_batch_tokens =
       doc.root.get_int("prefill_batch_tokens", prefill_batch_tokens);
-  cluster_split_layer =
-      doc.root.get_int("cluster_split_layer", cluster_split_layer);
-  cluster_layer_lo = doc.root.get_int("cluster_layer_lo", cluster_layer_lo);
+  cluster_layer_lo = doc.root.get_int("cluster_layer_lo", cluster_layer_lo);  // earlier names of cluster_layer_range
   cluster_layer_hi = doc.root.get_int("cluster_layer_hi", cluster_layer_hi);
-  cluster_boundary_in = doc.root.get_str("cluster_boundary_in", cluster_boundary_in);
-  cluster_boundary_out = doc.root.get_str("cluster_boundary_out", cluster_boundary_out);
-  cluster_prompt_tokens = doc.root.get_str("cluster_prompt_tokens", cluster_prompt_tokens);
-  cluster_decode_tokens = doc.root.get_str("cluster_decode_tokens", cluster_decode_tokens);
-  cluster_live_steps = static_cast<int>(doc.root.get_int("cluster_live_steps", cluster_live_steps));
-  cluster_token_dir = doc.root.get_str("cluster_token_dir", cluster_token_dir);
+  if (const std::string range = doc.root.get_str("cluster_layer_range"); !range.empty() && !parse_layer_range(range, cluster_layer_lo, cluster_layer_hi)) {
+    std::cerr << "[CONFIG] cluster_layer_range must be \"LO:HI\" with 0 <= LO < HI, as in --cluster-layer-range\n";
+    return false;
+  }
   cluster_serve = doc.root.get_str("cluster_serve", cluster_serve);
-  cluster_sim_latency_us = doc.root.get_int("cluster_sim_latency_us", cluster_sim_latency_us);
-  cluster_sim_mbps = doc.root.get_double("cluster_sim_mbps", cluster_sim_mbps);
   cluster_connect = doc.root.get_str("cluster_connect", cluster_connect);
-  prefill_window_extra_gb =
-      doc.root.get_double("prefill_window_extra_gb", prefill_window_extra_gb);
-  prefill_retention_weight =
-      doc.root.get_int("prefill_retention_weight", prefill_retention_weight);
-  prefill_retention_top_n = doc.root.get_int("prefill_retention_top_n", prefill_retention_top_n);
-  prefill_retention_min_demand =
-      doc.root.get_int("prefill_retention_min_demand", prefill_retention_min_demand);
-  prefill_retention_flat_cut =
-      doc.root.get_double("prefill_retention_flat_cut", prefill_retention_flat_cut);
-  prefill_retention_peaky_cut =
-      doc.root.get_double("prefill_retention_peaky_cut", prefill_retention_peaky_cut);
-  prefill_retention_decay =
-      doc.root.get_bool("prefill_retention_decay", prefill_retention_decay);
-  if (prefill_retention_weight < 0) {
-    LOG_WARN("[CONFIG] prefill_retention_weight must be >= 0 (got %d) -- clamping to 0 "
-             "(feature off)\n", prefill_retention_weight);
-    prefill_retention_weight = 0;
-  }
-  if (prefill_window_extra_gb < 0.0) {
-    LOG_WARN("[CONFIG] prefill_window_extra_gb must be >= 0 (got %.2f) -- "
-             "clamping to 0 (window\n"
-             "         effectively disabled: no extra slots can be granted)\n",
-             prefill_window_extra_gb);
-    prefill_window_extra_gb = 0.0;
-  }
-  if (prefetch_widen_all_tokens && !pilot_widen_all_tokens) {
-    LOG_WARN("[CONFIG] prefetch_widen_all_tokens=true but "
-             "pilot_widen_all_tokens=false -- the "
-             "widened prediction is never computed, so there is nothing to "
-             "push as a real hint. "
-             "This is a silent no-op, not an error -- set "
-             "pilot_widen_all_tokens=true too if real "
-             "hint-push is intended.\n");
-  }
-  prefetch_pilot_k = doc.root.get_int("prefetch_pilot_k", prefetch_pilot_k);
-  prefetch_pilot_k_per_layer =
-      doc.root.get_int_array("prefetch_pilot_k_per_layer");
-  prefetch_pilot_k_adaptive = doc.root.get_bool("prefetch_pilot_k_adaptive",
-                                                 prefetch_pilot_k_adaptive);
-  prefetch_pilot_k_adaptive_threshold =
-      doc.root.get_double("prefetch_pilot_k_adaptive_threshold",
-                          prefetch_pilot_k_adaptive_threshold);
-  prefetch_pilot_k_adaptive_min_samples =
-      doc.root.get_int("prefetch_pilot_k_adaptive_min_samples",
-                       prefetch_pilot_k_adaptive_min_samples);
-  // Real incident this caught: a config had `prefetch_pilot_depth = true`
-  // (a boolean, presumably intended as an enable/disable toggle -- an easy
-  // mistake given how many OTHER flags in this same config format ARE
-  // plain booleans, e.g. io_uring/direct_io/disk_batch_padding). get_int()
-  // silently ignores a non-Number value and falls back to its default
-  // (1), so that config had been silently running DEPTH-1-only the whole
-  // time with zero indication anything was wrong -- caught only by
-  // manually reading the raw TOML, not by any startup log. Closed via
-  // get_type(): a present-but-wrong-type key is now distinguishable from
-  // an absent one and warned about explicitly, before get_int()'s own
-  // silent fallback ever runs.
-  if (auto t = doc.root.get_type("prefetch_pilot_depth");
-      t && *t != toml::Value::Number) {
-    LOG_WARN("[CONFIG] prefetch_pilot_depth is set but is not a number (e.g. a "
-             "boolean like "
-             "`true` was found) -- this key takes an integer, 1 or 2 (e.g. "
-             "prefetch_pilot_depth = 2), not a toggle -- ignoring, falling "
-             "back to 1\n");
-  }
-  prefetch_pilot_depth =
-      doc.root.get_int("prefetch_pilot_depth", prefetch_pilot_depth);
-  if (prefetch_pilot_depth != 1 && prefetch_pilot_depth != 2) {
-    LOG_WARN("[CONFIG] prefetch_pilot_depth=%d is invalid (must be 1 or 2) -- "
-             "falling back to 1\n",
-             prefetch_pilot_depth);
-    prefetch_pilot_depth = 1;
-  }
-  prefetch_pilot_k_depth2 =
-      doc.root.get_int("prefetch_pilot_k_depth2", prefetch_pilot_k_depth2);
-  prefetch_attn_pilot =
-      doc.root.get_bool("prefetch_attn_pilot", prefetch_attn_pilot);
-  prefetch_attn_pilot_k =
-      doc.root.get_int("prefetch_attn_pilot_k", prefetch_attn_pilot_k);
-  attn_pilot_vram_promote_top_k = doc.root.get_int(
-      "attn_pilot_vram_promote_top_k", attn_pilot_vram_promote_top_k);
-  attn_pilot_vram_promote_dynamic = doc.root.get_bool(
-      "attn_pilot_vram_promote_dynamic", attn_pilot_vram_promote_dynamic);
   direct_io = doc.root.get_bool("direct_io", direct_io);
-  prefill_warm_via_prefetcher = doc.root.get_bool("prefill_warm_via_prefetcher",
-                                                  prefill_warm_via_prefetcher);
   decode_async_prewarm_mode = doc.root.get_str("decode_async_prewarm_mode",
                                               decode_async_prewarm_mode);
-  decode_async_prewarm_max_batch = doc.root.get_int(
-      "decode_async_prewarm_max_batch", decode_async_prewarm_max_batch);
-  if (decode_async_prewarm_max_batch < 1) {
-    LOG_WARN("[CONFIG] decode_async_prewarm_max_batch must be >= 1 (got %d) -- "
-             "clamping to 1\n",
-             decode_async_prewarm_max_batch);
-    decode_async_prewarm_max_batch = 1;
-  }
   if (decode_async_prewarm_mode != "off" && decode_async_prewarm_mode != "sync" &&
       decode_async_prewarm_mode != "async") {
     LOG_WARN("[CONFIG] decode_async_prewarm_mode=%s invalid -- using off\n",
@@ -2884,97 +2637,6 @@ inline bool EngineConfig::load(const std::string &path) {
     decode_async_prewarm_mode = "off";
   }
   attn_qabsorb_gpu = doc.root.get_bool("attn_qabsorb_gpu", attn_qabsorb_gpu);
-  attn_qabsorb_gpu_max_vram_gb = doc.root.get_double(
-      "attn_qabsorb_gpu_max_vram_gb", attn_qabsorb_gpu_max_vram_gb);
-  if (attn_qabsorb_gpu_max_vram_gb < 0.0) {
-    LOG_WARN("[CONFIG] attn_qabsorb_gpu_max_vram_gb must be >= 0 (got %.2f) -- "
-             "clamping to 0\n",
-             attn_qabsorb_gpu_max_vram_gb);
-    attn_qabsorb_gpu_max_vram_gb = 0.0;
-  }
-  attn_score_gpu = doc.root.get_bool("attn_score_gpu", attn_score_gpu);
-  glm5next_kda_gpu = doc.root.get_bool("glm5next_kda_gpu", glm5next_kda_gpu);
-  glm5next_router_gpu = doc.root.get_bool("glm5next_router_gpu", glm5next_router_gpu);
-  glm5next_moe_prefill_gpu = doc.root.get_bool(
-      "glm5next_moe_prefill_gpu", glm5next_moe_prefill_gpu);
-  glm5next_dense_prefill_fusion = doc.root.get_bool(
-      "glm5next_dense_prefill_fusion", glm5next_dense_prefill_fusion);
-    qwen4exp_gdn_conv_gpu = doc.root.get_bool("qwen4exp_gdn_conv_gpu", qwen4exp_gdn_conv_gpu);
-  qwen4exp_router_pilot =
-      doc.root.get_bool("qwen4exp_router_pilot", qwen4exp_router_pilot);
-  qwen4exp_router_pilot_k = (int)doc.root.get_int(
-      "qwen4exp_router_pilot_k", qwen4exp_router_pilot_k);
-  if (qwen4exp_router_pilot_k < 1) {
-    LOG_WARN("[CONFIG] qwen4exp_router_pilot_k=%d is invalid -- clamping to 1\n",
-             qwen4exp_router_pilot_k);
-    qwen4exp_router_pilot_k = 1;
-  } else if (qwen4exp_router_pilot_k > 16) {
-    LOG_WARN("[CONFIG] qwen4exp_router_pilot_k=%d exceeds the bounded Qwen "
-             "pilot capacity -- clamping to 16\n",
-             qwen4exp_router_pilot_k);
-    qwen4exp_router_pilot_k = 16;
-  }
-  qwen4exp_router_pilot_prefetch = doc.root.get_bool(
-      "qwen4exp_router_pilot_prefetch", qwen4exp_router_pilot_prefetch);
-  qwen4exp_router_pilot_prefetch_k = (int)doc.root.get_int(
-      "qwen4exp_router_pilot_prefetch_k",
-      qwen4exp_router_pilot_prefetch_k);
-  if (qwen4exp_router_pilot_prefetch_k < 0) {
-    LOG_WARN("[CONFIG] qwen4exp_router_pilot_prefetch_k=%d is invalid -- "
-             "clamping to 0 (use prediction K)\n",
-             qwen4exp_router_pilot_prefetch_k);
-    qwen4exp_router_pilot_prefetch_k = 0;
-  } else if (qwen4exp_router_pilot_prefetch_k > 16) {
-    LOG_WARN("[CONFIG] qwen4exp_router_pilot_prefetch_k=%d exceeds the bounded "
-             "Qwen pilot capacity -- clamping to 16\n",
-             qwen4exp_router_pilot_prefetch_k);
-    qwen4exp_router_pilot_prefetch_k = 16;
-  }
-  qwen4exp_router_pilot_prefetch_exclude_layers =
-      doc.root.get_int_array("qwen4exp_router_pilot_prefetch_exclude_layers");
-  qwen4exp_router_pilot_predict_layers =
-      doc.root.get_int_array("qwen4exp_router_pilot_predict_layers");
-  qwen4exp_router_pilot_skip_fully_cached = doc.root.get_bool(
-      "qwen4exp_router_pilot_skip_fully_cached",
-      qwen4exp_router_pilot_skip_fully_cached);
-  qwen4exp_router_pilot_skip_prefetch_excluded_layers = doc.root.get_bool(
-      "qwen4exp_router_pilot_skip_prefetch_excluded_layers",
-      qwen4exp_router_pilot_skip_prefetch_excluded_layers);
-  qwen4exp_decode_ggml_moe =
-      doc.root.get_bool("qwen4exp_decode_ggml_moe", qwen4exp_decode_ggml_moe);
-  qwen4exp_decode_device_hc = doc.root.get_bool(
-      "qwen4exp_decode_device_hc", qwen4exp_decode_device_hc);
-  qwen4exp_decode_batch_stage = doc.root.get_bool(
-      "qwen4exp_decode_batch_stage", qwen4exp_decode_batch_stage);
-  qwen4exp_cpu_ggml_moe =
-      doc.root.get_bool("qwen4exp_cpu_ggml_moe", qwen4exp_cpu_ggml_moe);
-  qwen4exp_cpu_strided_grouped = doc.root.get_bool(
-      "qwen4exp_cpu_strided_grouped", qwen4exp_cpu_strided_grouped);
-  qwen4exp_cpu_fused_grouped = doc.root.get_bool(
-      "qwen4exp_cpu_fused_grouped", qwen4exp_cpu_fused_grouped);
-  qwen4exp_cpu_gpu_overlap = doc.root.get_bool(
-      "qwen4exp_cpu_gpu_overlap", qwen4exp_cpu_gpu_overlap);
-  qwen4exp_cpu_gpu_overlap_max_layers = (int)doc.root.get_int(
-      "qwen4exp_cpu_gpu_overlap_max_layers",
-      qwen4exp_cpu_gpu_overlap_max_layers);
-  if (qwen4exp_cpu_gpu_overlap_max_layers < 0) {
-    LOG_WARN("[CONFIG] qwen4exp_cpu_gpu_overlap_max_layers=%d is invalid -- "
-             "clamping to 0 (disabled)\n",
-             qwen4exp_cpu_gpu_overlap_max_layers);
-    qwen4exp_cpu_gpu_overlap_max_layers = 0;
-  }
-  qwen4exp_cpu_shared_device = doc.root.get_bool(
-      "qwen4exp_cpu_shared_device", qwen4exp_cpu_shared_device);
-  qwen4exp_cpu_offload =
-      doc.root.get_bool("qwen4exp_cpu_offload", qwen4exp_cpu_offload);
-  qwen4exp_cpu_offload_layers =
-      doc.root.get_int_array("qwen4exp_cpu_offload_layers");
-  qwen4exp_gpu_stage_enabled = doc.root.get_bool(
-      "qwen4exp_gpu_stage_enabled", qwen4exp_gpu_stage_enabled);
-  qwen4exp_cold_gpu_assist_slots = (int)doc.root.get_int(
-      "qwen4exp_cold_gpu_assist_slots", qwen4exp_cold_gpu_assist_slots);
-  qwen4exp_gpu_stage_layers =
-      doc.root.get_int_array("qwen4exp_gpu_stage_layers");
   qwen4exp_track_router_usage = doc.root.get_bool(
       "qwen4exp_track_router_usage", qwen4exp_track_router_usage);
   expert_promotion =
@@ -2984,20 +2646,13 @@ inline bool EngineConfig::load(const std::string &path) {
               << expert_promotion << "\")\n";
     return false;
   }
-  qwen4exp_cpu_offload_ring_slots = (int)doc.root.get_int(
-      "qwen4exp_cpu_offload_ring_slots", qwen4exp_cpu_offload_ring_slots);
-  if (qwen4exp_cpu_offload_ring_slots < 1)
-    qwen4exp_cpu_offload_ring_slots = 1;
-  if (qwen4exp_cpu_offload_ring_slots > 4)
-    qwen4exp_cpu_offload_ring_slots = 4;
   prompt_cache = doc.root.get_bool("prompt_cache", prompt_cache);
   {
-    const std::string spec_type = doc.root.get_str("spec_type", "none");
-    if (spec_type == "none")
+    spec_type = doc.root.get_str("spec_type");  // empty: autosetup::choose_draft() reads it from the draft file
+    if (spec_type.empty() || spec_type == "none" || spec_type == "dspark")
       mtp_enabled = false;
     else if (spec_type == "draft-mtp") {
       mtp_enabled = true;
-      mtp_gate = doc.root.get_double("spec_mtp_gate", mtp_gate);
     }
     else if (spec_type == "dflash2") {
       // The draft GGUF is not an MTP checkpoint: keep it out of mtp_model_path.
@@ -3006,18 +2661,41 @@ inline bool EngineConfig::load(const std::string &path) {
       dflash2_model_path = mtp_model_path;
       mtp_model_path.clear();
       dflash2_vocab = doc.root.get_str("spec_draft_vocab");
-      dflash2_weights = doc.root.get_str("spec_dflash2_weights", dflash2_weights);
-      dflash2_gate = doc.root.get_double("spec_dflash2_gate", dflash2_gate);
     } else {
-      std::cerr << "[CONFIG] spec_type must be \"none\", \"draft-mtp\" or \"dflash2\" for this runtime\n";
+      std::cerr << "[CONFIG] spec_type must be \"none\", \"draft-mtp\", \"dflash2\" or \"dspark\"\n";
       return false;
     }
   }
-  dflash2_config_path = doc.root.get_str("spec_dflash2_config");
-  spec_follow_tokens = doc.root.get_str("spec_follow_tokens");
-  spec_follow_dump = doc.root.get_str("spec_follow_dump");
-  mtp_graph = doc.root.get_bool("mtp_graph", mtp_graph);
-  mtp_draft_device = (int)doc.root.get_int("mtp_draft_device", mtp_draft_device);
+  if (doc.root.has("graph_mtp_cpu_experts") && !doc.root.has("spec_draft_cpu_moe")) {
+    LOG_WARN("[CONFIG] graph_mtp_cpu_experts is now spec_draft_cpu_moe\n");
+    spec_draft_cpu_moe = doc.root.get_bool("graph_mtp_cpu_experts", false);
+  }
+  if (const std::string where = doc.root.get_str("spec_draft_cpu_moe", "auto"); where == "true" || where == "on")
+    spec_draft_cpu_moe = 1;
+  else if (where == "false" || where == "off")
+    spec_draft_cpu_moe = 0;
+  else if (where != "auto") {
+    std::cerr << "[CONFIG] spec_draft_cpu_moe must be \"auto\", true or false\n";
+    return false;
+  }
+  for (const char *name : {"spec_draft_p_min", "spec_mtp_gate", "spec_dflash2_gate"})
+    if (doc.root.has(name)) {
+      spec_draft_p_min = doc.root.get_double(name, 0.0);
+      if (std::string_view(name) != "spec_draft_p_min") LOG_WARN("[CONFIG] %s is now spec_draft_p_min\n", name);
+      break;
+    }
+  if (!(spec_draft_p_min >= 0.0 && spec_draft_p_min < 1.0)) {
+    std::cerr << "[CONFIG] spec_draft_p_min must be at least 0 and below 1\n";
+    return false;
+  }
+  if (doc.root.get_str("moe_cache_cpu_share", "auto") != "auto") {
+    moe_cache_cpu_share = doc.root.get_double("moe_cache_cpu_share", -1.0);
+    if (!(moe_cache_cpu_share >= 0.0 && moe_cache_cpu_share <= 1.0)) {
+      std::cerr << "[CONFIG] moe_cache_cpu_share must be \"auto\" or a number from 0 to 1\n";
+      return false;
+    }
+  }
+  mtp_draft_device = (int)doc.root.get_int(doc.root.has("spec_draft_device") ? "spec_draft_device" : doc.root.has("dspark_device") ? "dspark_device" : "mtp_draft_device", mtp_draft_device);
   if (mtp_draft_device < -1) mtp_draft_device = -1;
   mtp_draft_tokens =
       (int)doc.root.get_int("spec_draft_n_max", mtp_draft_tokens);
@@ -3027,56 +2705,8 @@ inline bool EngineConfig::load(const std::string &path) {
              "bridge -- clamping to 8\n", mtp_draft_tokens);
     mtp_draft_tokens = 8;
   }
-  moe_gpu_accum = doc.root.get_bool("moe_gpu_accum", moe_gpu_accum);
-  dense_bf16_kquant = doc.root.get_bool("dense_bf16_kquant", dense_bf16_kquant);
-  expert_gpu_activation = doc.root.get_bool("expert_gpu_activation", expert_gpu_activation);
-  vram_min_free_mb = (long)doc.root.get_int("vram_min_free_mb", (int64_t)vram_min_free_mb);
-  if (doc.root.has("vram_min_free_mb"))
-    LOG_WARN("[CONFIG] vram_min_free_mb is deprecated: it becomes an internal constant (256 MB, the floor for runtime allocations); "
-             "still honoured this release\n");
-  mem_guard = doc.root.get_bool("mem_guard", mem_guard);
-  mem_guard_warn_mb = (long)doc.root.get_int("mem_guard_warn_mb", (int64_t)mem_guard_warn_mb);
-  mem_guard_stop_mb = (long)doc.root.get_int("mem_guard_stop_mb", (int64_t)mem_guard_stop_mb);
-  mem_guard_poll_ms = (int)doc.root.get_int("mem_guard_poll_ms", mem_guard_poll_ms);
   mem_guard_swapout_mib_s = doc.root.get_double(
       "mem_guard_swapout_mib_s", mem_guard_swapout_mib_s);
-  attn_score_gpu_max_vram_gb = doc.root.get_double("attn_score_gpu_max_vram_gb",
-                                                   attn_score_gpu_max_vram_gb);
-  if (attn_score_gpu_max_vram_gb < 0.0) {
-    LOG_WARN("[CONFIG] attn_score_gpu_max_vram_gb must be >= 0 (got %.2f) -- "
-             "clamping to 0\n",
-             attn_score_gpu_max_vram_gb);
-    attn_score_gpu_max_vram_gb = 0.0;
-  }
-  attn_score_gpu_max_context = doc.root.get_int("attn_score_gpu_max_context",
-                                                attn_score_gpu_max_context);
-  if (attn_score_gpu_max_context < 0) {
-    LOG_WARN("[CONFIG] attn_score_gpu_max_context must be >= 0 (got %d) -- "
-             "clamping to 0 (no cap)\n",
-             attn_score_gpu_max_context);
-    attn_score_gpu_max_context = 0;
-  }
-  dsv4_score_gpu = doc.root.get_bool("dsv4_score_gpu", dsv4_score_gpu);
-  dsv4_score_gpu_max_vram_gb = doc.root.get_double("dsv4_score_gpu_max_vram_gb",
-                                                    dsv4_score_gpu_max_vram_gb);
-  if (dsv4_score_gpu_max_vram_gb < 0.0) {
-    LOG_WARN("[CONFIG] dsv4_score_gpu_max_vram_gb must be >= 0 (got %.2f) -- "
-             "clamping to 0\n",
-             dsv4_score_gpu_max_vram_gb);
-    dsv4_score_gpu_max_vram_gb = 0.0;
-  }
-  unpacked_expert_format =
-      doc.root.get_bool("unpacked_expert_format", unpacked_expert_format);
-  io_uring = doc.root.get_bool("io_uring", io_uring);
-  io_uring_workers = doc.root.get_int("io_uring_workers", io_uring_workers);
-  disk_batch_padding =
-      doc.root.get_bool("disk_batch_padding", disk_batch_padding);
-  disk_batch_padding_target =
-      doc.root.get_int("disk_batch_padding_target", disk_batch_padding_target);
-  disk_batch_padding_evict_dup = doc.root.get_bool(
-      "disk_batch_padding_evict_dup", disk_batch_padding_evict_dup);
-  prefetch_worker_threads =
-      doc.root.get_int("prefetch_worker_threads", prefetch_worker_threads);
   host_ram_gb = doc.root.get_double("host_ram_gb", host_ram_gb);
   host_ram_startup_margin_gib =
       doc.root.get_double("host_ram_startup_margin_gib", host_ram_startup_margin_gib);
@@ -3090,54 +2720,10 @@ inline bool EngineConfig::load(const std::string &path) {
   require_full_moe_residency_explicit = doc.root.has("require_full_moe_residency");
   expert_repin = doc.root.get_bool("expert_repin", expert_repin);
   expert_repin_explicit = doc.root.has("expert_repin");
-  expert_repin_swaps = (int)doc.root.get_int("expert_repin_swaps", expert_repin_swaps);
-  expert_repin_min_hits = (int)doc.root.get_int("expert_repin_min_hits", expert_repin_min_hits);
   expert_evict_freq_bonus = (int)doc.root.get_int("expert_evict_freq_bonus", expert_evict_freq_bonus);
-  expert_hit_decay_interval = (int)std::clamp<long long>(
-      doc.root.get_int("expert_hit_decay_interval", expert_hit_decay_interval),
-      0, 1000000000);
-  expert_pin_release_prewarm = doc.root.get_bool(
-      "expert_pin_release_prewarm", expert_pin_release_prewarm);
-  deepseek_decode_evict_policy = doc.root.get_str(
-      "deepseek_decode_evict_policy", deepseek_decode_evict_policy);
-  deepseek_decode_evict_freq_cap = (int)std::clamp<long long>(
-      doc.root.get_int("deepseek_decode_evict_freq_cap", deepseek_decode_evict_freq_cap),
-      0, 1024);
-  deepseek_decode_evict_freq_bonus = (int)std::clamp<long long>(
-      doc.root.get_int("deepseek_decode_evict_freq_bonus", deepseek_decode_evict_freq_bonus),
-      0, 1000000);
-  deepseek_decode_cpu_reuse_window = (int)std::clamp<long long>(
-      doc.root.get_int("deepseek_decode_cpu_reuse_window",
-                       deepseek_decode_cpu_reuse_window),
-      0, 65535);
-  deepseek_decode_cpu_admission = doc.root.get_bool(
-      "deepseek_decode_cpu_admission", deepseek_decode_cpu_admission);
-  deepseek_decode_cpu_admission_min_misses = (int)std::clamp<long long>(
-      doc.root.get_int("deepseek_decode_cpu_admission_min_misses",
-                       deepseek_decode_cpu_admission_min_misses),
-      1, 65535);
-  deepseek_decode_cpu_admission_copies_per_token =
-      (int)std::clamp<long long>(
-          doc.root.get_int("deepseek_decode_cpu_admission_copies_per_token",
-                           deepseek_decode_cpu_admission_copies_per_token),
-          0, 1024);
-  deepseek_decode_profile_tags = doc.root.get_bool(
-      "deepseek_decode_profile_tags", deepseek_decode_profile_tags);
-  deepseek_decode_cpu_early_submit = doc.root.get_bool(
-      "deepseek_decode_cpu_early_submit", deepseek_decode_cpu_early_submit);
-  deepseek_decode_prefetch_predict = doc.root.get_bool(
-      "deepseek_decode_prefetch_predict", deepseek_decode_prefetch_predict);
-  deepseek_decode_prefetch_layers =
-      doc.root.get_int_array("deepseek_decode_prefetch_layers");
-  if (deepseek_decode_prefetch_predict &&
-      deepseek_decode_prefetch_layers.empty())
-    deepseek_decode_prefetch_layers = {35, 36, 37, 38, 39};
   full_moe_vram_dynamic_slots =
       (int)doc.root.get_int("full_moe_vram_dynamic_slots", full_moe_vram_dynamic_slots);
   full_moe_vram_dynamic_slots_explicit = doc.root.has("full_moe_vram_dynamic_slots");
-  full_moe_ddr_backup_slots =
-      (int)doc.root.get_int("full_moe_ddr_backup_slots", full_moe_ddr_backup_slots);
-  full_moe_ddr_backup_slots_explicit = doc.root.has("full_moe_ddr_backup_slots");
   full_moe_vram_dynamic_primary_weight =
       doc.root.get_double("full_moe_vram_dynamic_primary_weight", full_moe_vram_dynamic_primary_weight);
   if (!(full_moe_vram_dynamic_primary_weight > 0.0) || full_moe_vram_dynamic_primary_weight > 1000.0) {
@@ -3151,124 +2737,29 @@ inline bool EngineConfig::load(const std::string &path) {
   full_moe_host_headroom_gb_explicit = doc.root.has("full_moe_host_headroom_gb");
   mirror_model_path = doc.root.get_str("mirror_model_path", mirror_model_path);
   mirror_coverage_file = doc.root.get_str("mirror_coverage_file", mirror_coverage_file);
-  expert_pack_gate_up = doc.root.get_str("expert_pack_gate_up", expert_pack_gate_up);
-  expert_pack_down = doc.root.get_str("expert_pack_down", expert_pack_down);
+  if (const std::string pack = doc.root.get_str("expert_pack"); !pack.empty()) {
+    const size_t comma = pack.find(',');
+    expert_pack_gate_up = pack.substr(0, comma);
+    expert_pack_down = comma == std::string::npos ? std::string() : pack.substr(pack.find_first_not_of(' ', comma + 1));
+    if (expert_pack_gate_up.empty() || expert_pack_down.empty()) {
+      std::cerr << "[CONFIG] expert_pack needs both files: \"gate_up.zmx, down.zmx\"\n";
+      return false;
+    }
+  }
   ram_pinned_budget_gb = doc.root.get_double("ram_pinned_budget_gb", ram_pinned_budget_gb);
   ram_pinned_budget_gb_explicit = doc.root.has("ram_pinned_budget_gb");
-  ram_pin_eager_preregister =
-      doc.root.get_bool("ram_pin_eager_preregister", ram_pin_eager_preregister);
-  promote_hit_threshold = doc.root.get_int("promote_hit_threshold", promote_hit_threshold);
-  pin_threshold = doc.root.get_int("pin_threshold", pin_threshold);
   pin_file = doc.root.get_str("pin_file", pin_file);
   prefill_pin_file = doc.root.get_str("prefill_pin_file", prefill_pin_file);
   freeze_usage_stats =
       doc.root.get_bool("freeze_usage_stats", freeze_usage_stats);
-  embedding_device = doc.root.get_str("embedding_device", embedding_device);
-  pin_topk_per_layer =
-      doc.root.get_int("pin_topk_per_layer", pin_topk_per_layer);
-  pin_strategy = doc.root.get_str("pin_strategy", pin_strategy);
-  pin_global_floor_per_layer = doc.root.get_int("pin_global_floor_per_layer",
-                                                pin_global_floor_per_layer);
-  vram_preload_prefix_layers = doc.root.get_int(
-      "vram_preload_prefix_layers", vram_preload_prefix_layers);
   vram_cache_full_layer_prefix = doc.root.get_int(
       "vram_cache_full_layer_prefix", vram_cache_full_layer_prefix);
-  pin_core_gpu_top_n = doc.root.get_int("pin_core_gpu_top_n", pin_core_gpu_top_n);
   pin_vram_lru_fraction =
       doc.root.get_double("pin_vram_lru_fraction", pin_vram_lru_fraction);
   pin_ram_fraction = doc.root.get_double("pin_ram_fraction", pin_ram_fraction);
   pin_ram_fraction_explicit = doc.root.has("pin_ram_fraction");
-  pin_global_tiers = doc.root.get_bool("pin_global_tiers", pin_global_tiers);
-  vram_evict_demote_to_ram =
-      doc.root.get_bool("vram_evict_demote_to_ram", vram_evict_demote_to_ram);
-  dsv4_outproj_gpu = doc.root.get_bool("dsv4_outproj_gpu", dsv4_outproj_gpu);
-  moe_prefill_batched = doc.root.get_bool("moe_prefill_batched", moe_prefill_batched);
-  moe_prefill_stream = doc.root.get_bool("moe_prefill_stream", moe_prefill_stream);
-  moe_prefill_stream_chunk = (int)doc.root.get_int("moe_prefill_stream_chunk", moe_prefill_stream_chunk);
-  moe_ggml_mul_mat_id = doc.root.get_bool("moe_ggml_mul_mat_id", moe_ggml_mul_mat_id);
-  moe_ggml_shared_expert = doc.root.get_bool("moe_ggml_shared_expert", moe_ggml_shared_expert);
-  moe_ggml_planar_copies =
-      doc.root.get_bool("moe_ggml_planar_copies", moe_ggml_planar_copies);
-  moe_ggml_gpu_router =
-      doc.root.get_bool("moe_ggml_gpu_router", moe_ggml_gpu_router);
   moe_ggml_device = (int)doc.root.get_int("moe_ggml_device", moe_ggml_device);
-  hc_ggml = doc.root.get_bool("hc_ggml", hc_ggml);
-gdn_proj_ggml = doc.root.get_bool("gdn_proj_ggml", gdn_proj_ggml);
-  gdn_full_ggml = doc.root.get_bool("gdn_full_ggml", gdn_full_ggml);
-  moe_expert_bf16_gemm = doc.root.get_bool("moe_expert_bf16_gemm", moe_expert_bf16_gemm);
-  dense_bf16_prefill_gemm = doc.root.get_bool("dense_bf16_prefill_gemm", dense_bf16_prefill_gemm);
-  dense_async_copies = doc.root.get_bool("dense_async_copies", dense_async_copies);
-  ram_vram_promote_top_k =
-      doc.root.get_int("ram_vram_promote_top_k", ram_vram_promote_top_k);
-  ram_vram_promote_adaptive =
-      doc.root.get_bool("ram_vram_promote_adaptive", ram_vram_promote_adaptive);
-  ram_vram_promote_adaptive_threshold =
-      doc.root.get_double("ram_vram_promote_adaptive_threshold",
-                          ram_vram_promote_adaptive_threshold);
-  ram_vram_promote_min_samples = doc.root.get_int(
-      "ram_vram_promote_min_samples", ram_vram_promote_min_samples);
-  ram_vram_promote_layer_gate = doc.root.get_bool("ram_vram_promote_layer_gate",
-                                                  ram_vram_promote_layer_gate);
-  ram_vram_promote_layer_gate_threshold =
-      doc.root.get_double("ram_vram_promote_layer_gate_threshold",
-                          ram_vram_promote_layer_gate_threshold);
-  ram_vram_promote_layer_gate_min_samples =
-      doc.root.get_int("ram_vram_promote_layer_gate_min_samples",
-                       ram_vram_promote_layer_gate_min_samples);
-  ram_vram_promote_layer_gate_top_fraction =
-      doc.root.get_double("ram_vram_promote_layer_gate_top_fraction",
-                          ram_vram_promote_layer_gate_top_fraction);
-  ram_vram_promote_dynamic_layer = doc.root.get_bool(
-      "ram_vram_promote_dynamic_layer", ram_vram_promote_dynamic_layer);
-  ram_vram_promote_dynamic_threshold_4 =
-      doc.root.get_double("ram_vram_promote_dynamic_threshold_4",
-                          ram_vram_promote_dynamic_threshold_4);
-  ram_vram_promote_dynamic_threshold_3 =
-      doc.root.get_double("ram_vram_promote_dynamic_threshold_3",
-                          ram_vram_promote_dynamic_threshold_3);
-  ram_vram_promote_dynamic_threshold_2 =
-      doc.root.get_double("ram_vram_promote_dynamic_threshold_2",
-                          ram_vram_promote_dynamic_threshold_2);
-  ram_vram_promote_dynamic_threshold_1 =
-      doc.root.get_double("ram_vram_promote_dynamic_threshold_1",
-                          ram_vram_promote_dynamic_threshold_1);
-  ram_vram_promote_dynamic_k_tier4 = doc.root.get_int(
-      "ram_vram_promote_dynamic_k_tier4", ram_vram_promote_dynamic_k_tier4);
-  ram_vram_promote_dynamic_k_tier3 = doc.root.get_int(
-      "ram_vram_promote_dynamic_k_tier3", ram_vram_promote_dynamic_k_tier3);
-  ram_vram_promote_dynamic_k_tier2 = doc.root.get_int(
-      "ram_vram_promote_dynamic_k_tier2", ram_vram_promote_dynamic_k_tier2);
-  ram_vram_promote_dynamic_k_tier1 = doc.root.get_int(
-      "ram_vram_promote_dynamic_k_tier1", ram_vram_promote_dynamic_k_tier1);
-  ram_vram_promote_dynamic_k_floor = doc.root.get_int(
-      "ram_vram_promote_dynamic_k_floor", ram_vram_promote_dynamic_k_floor);
-  ram_vram_promote_dynamic_cold_start_k =
-      doc.root.get_int("ram_vram_promote_dynamic_cold_start_k",
-                       ram_vram_promote_dynamic_cold_start_k);
-  ram_vram_promote_dynamic_min_samples =
-      doc.root.get_int("ram_vram_promote_dynamic_min_samples",
-                       ram_vram_promote_dynamic_min_samples);
-  predict_gpu1_rank_start =
-      doc.root.get_int("predict_gpu1_rank_start", predict_gpu1_rank_start);
-  predict_gpu1_rank_end =
-      doc.root.get_int("predict_gpu1_rank_end", predict_gpu1_rank_end);
-  predict_gpu1_cap_per_layer = doc.root.get_int("predict_gpu1_cap_per_layer",
-                                                predict_gpu1_cap_per_layer);
-  reactive_promote_gpu1_every_n = doc.root.get_int(
-      "reactive_promote_gpu1_every_n", reactive_promote_gpu1_every_n);
-  ram_cache_layer_adaptive =
-      doc.root.get_bool("ram_cache_layer_adaptive", ram_cache_layer_adaptive);
-  expert_fetch_threads =
-      doc.root.get_int("expert_fetch_threads", expert_fetch_threads);
   omp_max_threads = doc.root.get_int("omp_max_threads", omp_max_threads);
-  qwen4exp_decode_cpu_threads =
-      doc.root.get_int("qwen4exp_decode_cpu_threads", qwen4exp_decode_cpu_threads);
-  if (qwen4exp_decode_cpu_threads < 0) {
-    std::cerr << "[CONFIG] qwen4exp_decode_cpu_threads must be >= 0\n";
-    return false;
-  }
-  attn_score_threads =
-      doc.root.get_int("attn_score_threads", attn_score_threads);
   // NOTE: these four were previously missing from parsing entirely --
   // every configs/*.toml's `pinned_vram_capacity`/`move_on_promotion`/
   // `active_layer_capacity`/`use_active_layer_area` lines were silently
@@ -3278,33 +2769,8 @@ gdn_proj_ggml = doc.root.get_bool("gdn_proj_ggml", gdn_proj_ggml);
   // no warning.
   pinned_vram_capacity =
       doc.root.get_int("pinned_vram_capacity", pinned_vram_capacity);
-  move_on_promotion = doc.root.get_bool("move_on_promotion", move_on_promotion);
-  ram_copy_reclaim_threshold = doc.root.get_double("ram_copy_reclaim_threshold",
-                                                   ram_copy_reclaim_threshold);
-  active_layer_capacity =
-      doc.root.get_int("active_layer_capacity", active_layer_capacity);
   use_active_layer_area =
       doc.root.get_bool("use_active_layer_area", use_active_layer_area);
-  active_layer_promote_hit_threshold = doc.root.get_int(
-      "active_layer_promote_hit_threshold", active_layer_promote_hit_threshold);
-  speculative_promote_to_active_layer =
-      doc.root.get_bool("speculative_promote_to_active_layer",
-                        speculative_promote_to_active_layer);
-  speculative_active_layer_max_k = doc.root.get_int(
-      "speculative_active_layer_max_k", speculative_active_layer_max_k);
-  speculative_active_layer_promote_on_confirm =
-      doc.root.get_bool("speculative_active_layer_promote_on_confirm",
-                        speculative_active_layer_promote_on_confirm);
-  active_layer_routing_policy = doc.root.get_str("active_layer_routing_policy",
-                                                 active_layer_routing_policy);
-  active_layer_upload_worker_threads = doc.root.get_int(
-      "active_layer_upload_worker_threads", active_layer_upload_worker_threads);
-  if (active_layer_upload_worker_threads < 0) {
-    LOG_WARN("[CONFIG] active_layer_upload_worker_threads must be >= 0 (got "
-             "%d) -- clamping to 0\n",
-             active_layer_upload_worker_threads);
-    active_layer_upload_worker_threads = 0;
-  }
   raw_prompt = doc.root.get_bool("raw_prompt", raw_prompt);
   system_prompt = doc.root.get_str("system_prompt", system_prompt);
   enable_thinking = doc.root.get_bool("enable_thinking", enable_thinking);
@@ -3354,6 +2820,15 @@ gdn_proj_ggml = doc.root.get_bool("gdn_proj_ggml", gdn_proj_ggml);
     return false;
   }
 
+  if (before_keys && doc.gpu_tables.empty())
+    if (const std::string names = zeromoe::advanced_settings_in(doc.root); !names.empty())
+      LOG_WARN("[CONFIG] advanced settings in this file replace what ZeroMoE works out itself; leave them out unless you measured them: %s\n", names.c_str());
+  std::string unknown;
+  for (const auto &[key, value] : doc.root.values)
+    if (!key.starts_with("graph_") && !doc.root.asked.count(key) && !zeromoe::is_retired_setting(key))
+      unknown += (unknown.empty() ? "" : ", ") + key;
+  if (!unknown.empty())
+    LOG_WARN("[CONFIG] ignored, ZeroMoE has no setting with this name: %s\n", unknown.c_str());
   std::cerr << "[CONFIG] Loaded from " << path << " (" << gpus.size() << " GPU entries)\n";
   return true;
 }
@@ -3367,14 +2842,14 @@ inline bool EngineConfig::validate() {
   }
   if (deepseek_v41_decode_moe_strategy != "auto" && deepseek_v41_decode_moe_strategy != "h2d" &&
       deepseek_v41_decode_moe_strategy != "cpu" &&
-      deepseek_v41_decode_moe_strategy != "split") {
-    std::cerr << "[CONFIG] deepseek_v41_decode_moe_strategy must be auto, h2d, cpu, or split\n";
+      deepseek_v41_decode_moe_strategy != "split" && deepseek_v41_decode_moe_strategy != "balance") {
+    std::cerr << "[CONFIG] deepseek_v41_decode_moe_strategy must be auto, h2d, cpu, split, or balance\n";
     return false;
   }
   for (const auto &[key, value] : {std::pair<const char *, const std::string &>{"window", dsv41_kv_window_format},
                                    {"compressed", dsv41_kv_compressed_format}, {"index", dsv41_kv_index_format}})
     if (zeromoe::dsv41::kv_format_from_name(value.c_str()) < 0) {
-      std::cerr << "[CONFIG] dsv41_kv_" << key << "_format = \"" << value << "\": use one of " DSV41_KV_FORMAT_NAMES "\n";
+      std::cerr << "[CONFIG] kv_cache_type: \"" << value << "\" for the " << key << " part: use one of " DSV41_KV_FORMAT_NAMES "\n";
       return false;
     }
   if (deepseek_v41_strategy_test_isolation &&
@@ -3444,10 +2919,6 @@ inline bool EngineConfig::validate() {
     const double gib = zeromoe::reserve_gib(*reserve, total_gib);
     zeromoe::host_ram_reserve_gib_override() = gib;  // read by the families' automatic pool sizing
     std::cerr << "[CONFIG] host_ram_reserve = " << zeromoe::describe_reserve(*reserve, total_gib) << "\n";
-  }
-  if (!zeromoe::memory::valid_embedding_device(embedding_device)) {
-    std::cerr << "[CONFIG] embedding_device must be auto, cpu or gpu\n";
-    return false;
   }
   for (const auto& gc : gpus) {
     if (!std::isfinite(gc.moe_cache_reserve_gb) || gc.moe_cache_reserve_gb < 0.0 ||
@@ -3549,95 +3020,20 @@ inline bool EngineConfig::validate() {
     }
   }
 
-  if (pin_strategy != "per_layer_topk" && pin_strategy != "global_topn") {
-    std::cerr << "[CONFIG] Unknown pin_strategy '" << pin_strategy
-              << "' (expected \"per_layer_topk\" or \"global_topn\") -- "
-              << "falling back to \"per_layer_topk\".\n";
-    pin_strategy = "per_layer_topk";
-  }
-  if (vram_preload_prefix_layers < 0) {
-    std::cerr << "[CONFIG] vram_preload_prefix_layers cannot be negative -- "
-                 "using 0 (disabled).\n";
-    vram_preload_prefix_layers = 0;
-  }
-  if (gdn_full_ggml && !gdn_proj_ggml) {
-    std::cerr
-        << "[CONFIG] gdn_full_ggml=true requires gdn_proj_ggml=true (see "
-           "gdn_full_ggml's own comment) -- with gdn_proj_ggml=false, "
-           "every GDN layer falls back to the per-layer CPU/dense_proj path "
-           "at runtime (hyper_connections.cpp's device_gdn_input now checks "
-           "gdn_proj_ggml() too, so this falls back safely rather than "
-           "corrupting decode as it silently did before that fix) -- but "
-           "you get none of gdn_full_ggml's intended speedup. Set "
-           "gdn_proj_ggml=true as well to actually use it.\n";
-  }
   if (vram_cache_full_layer_prefix < 0) {
     std::cerr << "[CONFIG] vram_cache_full_layer_prefix cannot be negative -- "
                  "using 0 (disabled).\n";
     vram_cache_full_layer_prefix = 0;
   }
 
-  {
-    int promote_modes_set = (ram_vram_promote_top_k > 0 ? 1 : 0) +
-                            (ram_vram_promote_adaptive ? 1 : 0) +
-                            (ram_vram_promote_dynamic_layer ? 1 : 0);
-    if (promote_modes_set > 1) {
-      std::cerr
-          << "[CONFIG] ram_vram_promote_top_k / ram_vram_promote_adaptive / "
-          << "ram_vram_promote_dynamic_layer are mutually exclusive but more "
-             "than "
-          << "one was set -- disabling ALL rather than guessing which one you "
-          << "meant. Set exactly one.\n";
-      ram_vram_promote_top_k = 0;
-      ram_vram_promote_adaptive = false;
-      ram_vram_promote_dynamic_layer = false;
-    }
-  }
 
-  if (predict_gpu1_rank_start >= 0) {
-    if (predict_gpu1_rank_end < predict_gpu1_rank_start ||
-        predict_gpu1_rank_end > 7 || predict_gpu1_rank_start > 7) {
-      std::cerr << "[CONFIG] predict_gpu1_rank_start/end ("
-                << predict_gpu1_rank_start << ".." << predict_gpu1_rank_end
-                << ") invalid -- both must be in [0,7] "
-                << "(pilot_pred_ids only ever covers 8 ranks) with start <= "
-                   "end. Disabling.\n";
-      predict_gpu1_rank_start = -1;
-      predict_gpu1_rank_end = -1;
-    } else if (predict_gpu1_cap_per_layer < 1) {
-      std::cerr << "[CONFIG] predict_gpu1_cap_per_layer="
-                << predict_gpu1_cap_per_layer
-                << " must be >= 1 -- forcing 1.\n";
-      predict_gpu1_cap_per_layer = 1;
-    }
-  }
 
-  if (reactive_promote_gpu1_every_n < 0) {
-    std::cerr << "[CONFIG] reactive_promote_gpu1_every_n="
-              << reactive_promote_gpu1_every_n
-              << " must be >= 0 -- forcing 0 (off).\n";
-    reactive_promote_gpu1_every_n = 0;
-  }
-
-  if (disk_batch_padding && !io_uring) {
-    std::cerr << "[CONFIG] disk_batch_padding=true requires io_uring=true "
-                 "(padding rides the "
-              << "decode thread's own io_uring ring, "
-                 "RAMSafetyManager::decode_uring_ring) -- "
-              << "disabling disk_batch_padding for this run.\n";
-    disk_batch_padding = false;
-  }
-  disk_batch_padding_target =
-      std::max(1, std::min(21, disk_batch_padding_target));
 
   return true;
 }
 
 inline void EngineConfig::print() const {
   LOG_STREAM_INFO() << "[CONFIG] ========== Engine Configuration ==========\n";
-  LOG_STREAM_INFO() << "[CONFIG] Qwen prefill device-state handoff: "
-                    << (qwen4exp_prefill_state_handoff ? "ON" : "off")
-                    << " (retains prefill workspace when enabled)\n";
   LOG_STREAM_INFO() << "[CONFIG] Model: " << model_path << "\n";
   if (!dense_model_path.empty() && dense_model_path != model_path)
     LOG_STREAM_INFO() << "[CONFIG] Dense model: " << dense_model_path << "\n";
@@ -3651,11 +3047,6 @@ inline void EngineConfig::print() const {
     LOG_STREAM_INFO() << "[CONFIG] DSpark draft: " << dspark_model_path << "\n";
   if (!dspark_draft_vocab.empty())
     LOG_STREAM_INFO() << "[CONFIG] DSpark draft vocabulary: " << dspark_draft_vocab << "\n";
-  if (!dspark_draft.empty() || !dspark_master_draft.empty() || dspark_send_taps || dspark_threshold >= 0.0 || dspark_pipe)
-    LOG_STREAM_INFO() << "[CONFIG] DSpark speculation: worker draft=" << (dspark_draft.empty() ? "-" : dspark_draft)
-                      << " master draft=" << (dspark_master_draft.empty() ? "-" : dspark_master_draft)
-                      << " send_taps=" << dspark_send_taps << " threshold=" << dspark_threshold
-                      << " max_drafts=" << dspark_max_drafts << " pipe=" << dspark_pipe << " device=" << dspark_device << "\n";
   if (!mtp_model_path.empty())
     LOG_STREAM_INFO() << "[CONFIG] MTP model (shared draft-block checkpoint): "
                       << mtp_model_path << "\n";
@@ -3673,11 +3064,6 @@ inline void EngineConfig::print() const {
                               "unsupported/unaligned -- see [DIRECT-IO] log)"
                             : "")
                     << "\n";
-  if (unpacked_expert_format)
-    LOG_STREAM_INFO() << "[CONFIG] Unpacked expert format: ON (single combined "
-                         "DMA per expert; "
-                         "startup sanity check will FATAL if the model isn't "
-                         "actually tight/aligned)\n";
   LOG_STREAM_INFO() << "[CONFIG] Prefill warm-up via prefetcher: "
                     << (prefill_warm_via_prefetcher
                             ? "ON"
@@ -3786,12 +3172,6 @@ inline void EngineConfig::print() const {
                               "(ATTN-PILOT...' in the shutdown report "
                               "before enabling")
                     << "\n";
-  if (attn_pilot_vram_promote_top_k > 0) {
-    LOG_STREAM_INFO()
-        << "[CONFIG] ATTN-PILOT RAM->VRAM speculative promotion: top-"
-        << attn_pilot_vram_promote_top_k
-        << " (independent of prefetch_attn_pilot above)\n";
-  }
   if (ram_vram_promote_dynamic_layer && attn_pilot_vram_promote_dynamic) {
     LOG_STREAM_INFO()
         << "[CONFIG] ATTN-PILOT RAM->VRAM speculative promotion: dynamic "
@@ -4115,770 +3495,17 @@ inline void EngineConfig::print() const {
 
 inline void EngineConfig::write_starter(const std::string &path) {
   std::ofstream f(path);
-  f << R"(# ZeroMoE starter configuration.
+  f << R"(# ZeroMoE starter configuration: set model_path, then run
+#   echo "Hello" | zeromoe --config <this file>
 #
-# Set model_path, then run:
-#   zeromoe --config zeromoe.toml --prompt "Hello"
-#
-# Every other value is left at the engine default: one GPU, automatic VRAM and
-# host-RAM sizing, and the default sampling settings. Hardware-tuned profiles
-# live in configs/; every key is documented in docs/configuration.md.
+# ZeroMoE reads the model file, measures this machine and sets up the rest (see it with --plan).
+# A key written here always wins. All keys are optional: docs/configuration.md
 
 model_path = "/path/to/model.gguf"
 
-context_size   = 4096
-max_new_tokens = 256
-temperature    = 0.0    # 0 = greedy; raise for sampling
-
-[[gpus]]
-device_id = 0
-role      = "dense+moe"
+# context_size   = 16384   # tokens of prompt and reply together
+# max_new_tokens = 1024
+# host_ram_gb    = 64      # use at most this much RAM
+# temperature    = 0.7     # 0 = always the most likely token
 )";
-}
-
-inline void EngineConfig::write_sample(const std::string &path) {
-  std::ofstream f(path);
-  f << R"(# ZeroMoE Engine Configuration
-# Full annotated reference. Most runs only need model_path, context_size and
-# max_new_tokens; start from configs/starter.toml or run --gen-config.
-# Hardware-tuned profiles live in configs/.
-
-model_path = "/path/to/model.gguf"
-# engram_model_path = "/path/to/DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf" # DSV4.1 table sidecar
-# dspark_model_path = "/path/to/dspark-DeepSeek-V4.1-Flash-1017-BF16.gguf" # DSpark draft (config check + feature taps)
-# dspark_draft_vocab = "/path/to/draft-vocab.txt" # Inkling 2 DSpark: ids the draft head scores (lossless)
-# DSpark speculation, two-host DeepSeek-V4.1 (see docs/models/deepseek41-flash.md): worker side
-# dspark_draft = "/path/to/draft.gguf"  # draft run on the worker; or dspark_send_taps = true when the master drafts
-# master side: dspark_master_draft = "/path/to/draft.gguf", dspark_threshold = 0.5 (>= 0 turns it on), dspark_pipe = true
-# both: dspark_target = "/path/to/target-shard-with-token_embd.gguf", dspark_device = 1 (CUDA ordinal of the draft)
-# dense_model_path = "/path/to/dense-weights"  # optional: separate dense weights
-# spec_type = "none"           # or "draft-mtp"
-# spec_draft_model = "/path/to/mtp-draft.gguf"  # optional: a standalone
-#   "shared" MTP/NextN checkpoint (Qwen4Exp convention) -- omits
-#   token_embd.weight/output.weight, which are reused from model_path.
-# spec_draft_n_max = 3         # llama.cpp-compatible speculative draft length
-
-context_size   = 131072   # max context window (tokens)
-max_new_tokens = 4096
-temperature    = 0.7
-top_p          = 0.95
-top_k          = 0       # 0 = no top-k limit
-repeat_penalty = 1.0
-drop_pages     = false    # true = evict expert pages from OS cache after use
-
-# cpu_affinity_layers: MoE layer indices that should NEVER dispatch on GPU
-# or have their experts uploaded/promoted into VRAM -- experts for these
-# layers load into host RAM only and always compute on CPU. Use this for
-# layers whose I/O time dominates their compute time (a real run's own
-# per-layer expert=/disk= breakdown tells you which -- a layer where disk
-# read time already exceeds what a GPU matmul would save isn't worth a VRAM
-# upload, and that upload just steals cache capacity from layers where it
-# DOES help). Empty (default) = no layers affected.
-# cpu_affinity_layers = [4, 5, 7]
-
-# Qwen full-graph prefill/decode may hand recurrent state directly to CUDA
-# decode instead of exporting it to host RAM. This retains the prefill
-# workspace during decode; prompt caching and MTP keep host snapshots.
-# qwen4exp_full_graph = true
-# qwen4exp_full_graph_decode = true
-qwen4exp_prefill_state_handoff = false
-# Qwen4 sparse attention (indexer-picked blocks past top_k tokens of context)
-qwen4exp_sparse_attention = false
-
-# qwen4exp_graph_expert_vram_budget_gb: full-graph decode only. Generalizes
-# cpu_affinity_layers/device_expert_layers' whole-layer choice into a real
-# per-expert split: spends this many GB of VRAM on the globally hottest
-# routed experts (ranked from pin_file's usage histogram), across any layer
-# not already claimed by cpu_affinity_layers or device_expert_layers. 0.0
-# (default) = off, identical to today's behavior.
-# qwen4exp_graph_expert_vram_budget_gb = 2.0
-
-# qwen4exp_cpu_gpu_overlap: optional Qwen-only overlap of the CPU routed
-# expert graph with the GPU shared expert. The implementation submits a
-# shared-only graph and a second host-routed-add graph per CPU layer, so it is
-# only useful for a small CPU-affinity set. The default limit of 16 disables
-# that overlap automatically for larger CPU splits; set to 0 to remove the
-# limit for an explicit experiment.
-# qwen4exp_cpu_gpu_overlap = false
-# qwen4exp_cpu_gpu_overlap_max_layers = 16
-# qwen4exp_cpu_shared_device: after a Qwen CPU-affinity routed graph finishes,
-# hand its result directly to the device shared-expert graph. This avoids the
-# host-facing shared-expert path's extra device-to-host/device transfers, but
-# does not overlap the CPU graph with a shared-only GPU graph. It is Qwen-only
-# and disabled by default until an end-to-end A/B confirms the hardware win.
-# qwen4exp_cpu_shared_device = false
-
-# cpu_offload_max_experts: decode-time cap on how many of a single token/
-# layer's GENUINE disk-cold misses (not RAM- nor VRAM-resident) skip the
-# VRAM upload and compute directly on CPU instead, once their bytes land in
-# the RAM tier via the normal SSD->DDR read (that read itself still happens
-# either way -- only the DDR->VRAM DMA is skipped). 0 (default) = off. Real
-# GLM-5.2 data (see CLAUDE.md "CPU-offload feasibility") showed decode-time
-# misses per layer/token distributed 74.4%/21.9%/3.3%/0.4% at 0/1/2/3
-# simultaneous misses (never 4+ on that run) -- cap=1 covers 96.3% of real
-# miss events, cap=2 covers 99.6%. Valid range 0-8 (8 = CPU-only for cold
-# misses specifically, not the same as cpu_only). See CLAUDE.md.
-cpu_offload_max_experts = 0
-
-# direct_io: read routed-expert slabs with O_DIRECT instead of buffered
-# reads (Linux only). Requires the model to have been repacked with
-# tools/gguf_tool pack (general.alignment >= 4096) -- a plain/un-repacked
-# GGUF logs a warning and falls back to buffered reads automatically,
-# never a hard failure. See tools/README.md for the repack workflow.
-direct_io      = false
-
-# prefill_warm_via_prefetcher: Phase 2 (prefill's cold-start VRAM warm-up)
-# normally loads candidates synchronously, one at a time, blocking inside
-# the per-layer critical path (a real run showed 325 such warm-ups for an
-# 11-token prompt, entirely serialized into the reported prefill time).
-# When true, it instead pushes hints to the same background prefetcher
-# decode's own PILOT prediction already uses, so the actual read+promote
-# work happens on a worker thread instead of blocking here. Trade-off, not
-# a strict win -- see EngineConfig's own comment. Default false (unchanged
-# legacy behavior); A/B via t_prefill_warm_time / overall Prefill wall time
-# before trusting it.
-prefill_warm_via_prefetcher = false
-# decode_async_prewarm: decode-time analogue of prefill's own
-# upload_expert_active_async batch pre-warm -- batches a token's own real
-# active-layer VRAM misses into small async-issue-then-sync groups (size
-# capped by decode_async_prewarm_max_batch below) instead of dispatch_expert_
-# k's existing fully-sequential blocking cudaMemcpy per miss. DEFAULT OFF:
-# an earlier, UNBOUNDED version of this (batch the whole token's ~8
-# candidates in one shot) caused a real production incident -- host RAM
-# exhaustion, swap thrashing, eventual freeze -- on a config running
-# host_ram_gb close to physical RAM. UNVERIFIED ON REAL HARDWARE as of this
-# writing even in this capped form; enable deliberately, with real host_ram_gb
-# headroom, and watch [SLOW-HOST-ALLOC]/[SLOW-PICKUP] for signs of memory
-# pressure before trusting it for a real run. See CLAUDE.md and
-# tests/bench_dma_sync_vs_async.cu.
-decode_async_prewarm_mode = "off"  # off | sync | async
-# decode_async_prewarm_max_batch: caps how many misses get batched into one
-# async-issue-then-sync group at a time when decode_async_prewarm=true --
-# bounds peak simultaneous in-flight footprint (RAM slots pinned + active-
-# layer slots mid-DMA at once), at the cost of losing some batching benefit
-# for tokens with more misses than this. A starting guess (roughly matches
-# the bench file's own tested n=4), not a tuned value.
-decode_async_prewarm_max_batch = 3
-# decode_async_prewarm_nonblocking: removes decode_async_prewarm's own last
-# blocking cudaStreamSynchronize -- lets find_active_expert's already-proven
-# poll-before-trust check (0.0% "not ready" across dozens of real runs on
-# the speculative-fill path) resolve completion instead. Protection for the
-# RAM-tier source slot moves from ram_pin/ram_unpin to pending_copy_event
-# (self-healing, same mechanism main-cache COPY-mode promotions already
-# use). Only takes effect when decode_async_prewarm=true. Default off
-# (unchanged blocking behavior). UNVERIFIED ON REAL HARDWARE.
-# (decode_async_prewarm_nonblocking merged into decode_async_prewarm_mode)
-
-# attn_qabsorb_gpu: batched BF16 GPU GEMM (cublasGemmStridedBatchedEx, all
-# attention heads in one call) for MLA's absorbed-query step (Q_absorbed =
-# q_nope @ WUK), replacing the CPU per-head matmul() loop. Real measured cost
-# on GLM-5.2: ~60ms/decode-token, 100% CPU today. No effect on DeepSeek-V4
-# (dsv4_attention_gguf has no absorption/WUK at all -- structurally separate
-# path). Per-model/hardware configurable rather than a blanket default:
-# DeepSeek-V4's own CPU attention path already runs much faster relative to
-# GLM-5.2's absorbed path on this hardware, so a win measured on one
-# model+GPU pairing should not be assumed to generalize -- always re-verify
-# with a real same-prompt A/B, watching the "MLA qabsorb BF16 batched GPU
-# path" shutdown report line for real call counts / CPU-fallback rate.
-attn_qabsorb_gpu = false
-# attn_qabsorb_gpu_max_vram_gb: hard ceiling on the one-time startup WUK BF16
-# upload (warm_mla_absorb_cache), on top of a real cudaMemGetInfo headroom
-# check -- a layer whose WUK doesn't fit under this budget just stays on the
-# CPU qabsorb path (see n_qabsorb_gpu_fallback_cpu in the shutdown report),
-# never a hard failure.
-attn_qabsorb_gpu_max_vram_gb = 2.0
-
-# attn_score_gpu: 3-GEMM + softmax GPU path for MLA's score phase (decode
-# only), replacing the CPU AVX-512 per-head loop -- real isolated bench at
-# GLM-5.2's actual dims showed 5x-51x speedup, GROWING with context length
-# (unlike qabsorb, this phase's CPU cost is unbounded with context for
-# GLM-5.2), see tests/bench_score_cpu_vs_gpu.cu and CLAUDE.md for the full
-# writeup. Same per-model caveat as attn_qabsorb_gpu: DeepSeek-V4 bounds
-# this phase with a sliding window, so it's already cheap there -- always
-# re-verify with a real same-prompt A/B, watching the "MLA score GPU path"
-# shutdown report line for real call counts / CPU-fallback rate.
-attn_score_gpu = false
-# glm5next_moe_prefill_gpu: GLM5NEXT-only grouped GPU expert prefill. This
-# is intentionally separate from moe_prefill_batched because GLM's mixed
-# expert tensor geometry needs its own family-gated validation. The host
-# still owns cache residency decisions; grouped expert FFNs run on CUDA.
-glm5next_moe_prefill_gpu = false
-# glm5next_dense_prefill_fusion: GLM5NEXT-only fusion of the eight KDA dense
-# projections into one GGML CUDA graph for S>1. Any unsupported shape or
-# allocation falls back to the existing dense_proj calls.
-glm5next_dense_prefill_fusion = false
-# attn_score_gpu_max_vram_gb: hard ceiling on the persistent per-layer KV
-# latent cache GPU mirror (d_lc_by_layer/d_rc_by_layer), allocated once at
-# startup sized to context_size so it never needs a mid-generation realloc
-# -- on top of a real cudaMemGetInfo headroom check. A layer whose mirror
-# doesn't fit under this budget just stays on the CPU score path (see
-# n_score_gpu_fallback_cpu in the shutdown report), never a hard failure.
-attn_score_gpu_max_vram_gb = 2.0
-# attn_score_gpu_max_context: caps the KV latent cache GPU mirror's
-# ALLOCATED size independently of context_size -- 0 (default) means no cap
-# (mirror sized to the full context_size). On a VRAM-scarce GPU, lowering
-# this frees room for WUV's own BF16 upload (which competes for the SAME
-# attn_score_gpu_max_vram_gb budget) WITHOUT reducing the model's real
-# context_size -- the score GPU path just falls back to CPU for any decode
-# position beyond this cap, a correctness-safe, already-tested fallback.
-# See attn_score_gpu_max_context's own comment (engine_config.hpp) for the
-# real VRAM math this was added to solve.
-attn_score_gpu_max_context = 0
-
-# dsv4_score_gpu: cuBLAS GPU path for DeepSeek-V4's raw-SWA + HCA attention
-# score phase (decode only), replacing the CPU AVX-512 per-head loop --
-# scoped to ratio==0 (raw-SWA) and ratio==128 (HCA) layers only. CSA
-# (ratio==4) layers always stay on CPU regardless of this flag -- their
-# Lightning-Indexer-selected blocks are a small, data-dependent gather that
-# would need a second softmax merged back into this one, deliberately out of
-# scope. Unlike attn_qabsorb_gpu/attn_score_gpu's DeepSeek-V4 caveat ("the
-# sliding window already makes this cheap"), HCA's compressed-block count
-# grows with total context (capacity = context_size/128) the same unbounded
-# way GLM-5.2's MLA score does, and shares one joint softmax with the raw
-# window regardless -- so this is worth having once a checkpoint actually
-# uses HCA layers. UNVERIFIED ON REAL HARDWARE (this Mac has no CUDA
-# toolchain) -- see tests/bench_dsv4_score_cpu_vs_gpu.cu for the bench to
-# run before enabling this, and the "DSV4 raw-SWA/HCA score GPU path"
-# shutdown report line for real call counts / CPU-fallback rate once you do.
-dsv4_score_gpu = false
-# dsv4_score_gpu_max_vram_gb: hard ceiling on the two persistent per-layer
-# GPU mirrors (KVc ring + HCA compressed-block cache), checked independently
-# per mirror -- on top of a real cudaMemGetInfo headroom check. A layer
-# whose mirror doesn't fit under this budget just stays on the CPU score
-# path (see n_dsv4_score_gpu_fallback_cpu in the shutdown report), never a
-# hard failure.
-dsv4_score_gpu_max_vram_gb = 1.0
-
-# unpacked_expert_format: set true ONLY for a model directory produced by
-# `gguf_tool pack --unpack` (per-expert tensors, gate/up/down laid out
-# physically tight and contiguous per expert -- NOT the default
-# --align-only packed format). Enables a single combined DMA read per
-# expert (gate+up+down in one request) on both the decode thread's
-# io_uring batching AND the VRAM-shadow bypass fast path -- without this
-# flag, an --unpack'd model silently loses BOTH of those (they're gated by
-# the packed _exps tensor name, which --unpack removes) and runs slower
-# than the default format, not faster. A startup sanity check validates
-# every layer's every expert is complete, uniformly sized, and physically
-# tight before any generation starts -- any violation is a FATAL error to
-# stderr and the run refuses to start (never a silent slow fallback for
-# this specific flag). Leave false for the default/recommended
-# --align-only packed format.
-unpacked_expert_format = false
-
-# io_uring: batch the async prefetcher's per-expert reads (up to 3:
-# gate/up/down) through one io_uring submission instead of sequential
-# blocking preads (Linux only, kernel >= 5.6). Opt-in, independent of
-# direct_io -- combine both for O_DIRECT reads batched via io_uring, or use
-# either alone. Falls back to sequential preads automatically on any
-# failure (old kernel, sandboxed/container environment, etc.), never a hard
-# failure. Only affects the background prefetcher, not the synchronous
-# decode-thread miss path.
-io_uring       = false
-
-# io_uring_workers: caps the io-wq kernel worker pool the decode thread's
-# own io_uring ring registers (IORING_REGISTER_IOWQ_MAX_WORKERS) -- only
-# meaningful together with io_uring=true. This is a real OS thread count,
-# not free: default 8 matches where most consumer/prosumer NVMe drives
-# reach near-peak throughput for reads this size (~4-13MB); going much
-# higher rarely helps further and starts competing for CPU with everything
-# else this process runs (omp_max_threads, expert_fetch_threads,
-# prefetch_worker_threads), since io-wq workers are a separate kernel-
-# managed pool not counted against omp_max_threads' own budget. No-op
-# (falls back to kernel default sizing) on kernels whose headers predate
-# this opcode, never a hard failure.
-io_uring_workers = 8
-
-# disk_batch_padding: pad Phase B's real cache-miss submission
-# (RAMSafetyManager::get_experts_batch) with speculative reads of
-# historically-hot but not-currently-resident experts for the SAME layer,
-# riding the SAME already-necessary io_uring submission real misses
-# trigger. Requires io_uring=true. A real benchmark (tools/gguf_dma.cpp)
-# measured disk throughput climbing from ~2.1 GB/s at 1 concurrent
-# request-group to ~2.5-2.6 GB/s at 8-16, while production's real Phase B
-# batch size averages only ~2.7 experts/call -- this tries to close that
-# gap without the bandwidth contention a separate competing prefetcher
-# thread already caused (see CLAUDE.md). V1 only ever claims genuinely
-# FREE RAM slots -- it never evicts a real resident, so it's zero risk to
-# cache quality, at the cost of likely engaging mostly during a run's
-# early ramp-up window before the RAM tier saturates (watch
-# n_pad_no_free_slot in the shutdown report). Default false, unverified on
-# real hardware -- A/B against disk_batch_padding=false before trusting it.
-disk_batch_padding = false
-
-# disk_batch_padding_target: target TOTAL experts (real+speculative) per
-# Phase B submission. Clamped to [1,21] -- 21 = floor(Ring::CAPACITY(64)/3),
-# the worst-case (packed-format, 3 requests/expert) bound that keeps total
-# requests within the ring's hard capacity regardless of format.
-disk_batch_padding_target = 8
-
-# disk_batch_padding_evict_dup: V1 of disk_batch_padding above only ever
-# claims genuinely FREE RAM slots -- once the RAM tier saturates (the normal
-# steady state under any fixed host_ram_gb budget, not just early ramp-up)
-# it can barely engage at all (watch n_pad_no_free_slot vs n_pad_reads_issued
-# in the shutdown report). This lets padding ALSO reclaim a RAM slot whose
-# expert is already VRAM-resident (a provably redundant RAM copy -- decode's
-# real dispatch resolves VRAM residency first and never touches this RAM
-# slot while it stays VRAM-resident) once free slots run out. Default false,
-# unverified on real hardware -- A/B against disk_batch_padding_evict_dup=
-# false (same disk_batch_padding=true baseline) before trusting it.
-disk_batch_padding_evict_dup = false
-
-# prefetch_worker_threads: number of concurrent worker threads servicing
-# the async prefetcher's hint queue (disk read + optional async H2D
-# promotion). Default 2. Each gets its own io_uring ring when io_uring=true.
-# More threads means hints get STARTED sooner (fixes a real "worker hadn't
-# even begun this read yet" gap seen in prefetch instrumentation), at the cost
-# of more concurrent contention on ram_mutex/cache_mutex. (There used to
-# also be a prefetch_staging_slots knob here, sizing a separate pinned-host
-# staging pool the prefetcher held prefetched-but-not-yet-consumed slabs
-# in -- removed when the prefetcher was unified with the RAM-tier cache: a
-# worker now writes straight into a real cache slot via
-# RAMSafetyManager::claim_or_wait, the same structure the decode thread's
-# own cache hits read from, so there is no second pool left to size.)
-prefetch_worker_threads = 2
-
-# prefetch_pilot_k: how many candidate experts the pilot router pushes as
-# speculative prefetch hints per layer transition. Default 8 (was a
-# hardcoded std::min(8, topk)). Lower this (globally or per-layer, see
-# prefetch_pilot_k_per_layer below) if the [PREFETCH-LAYER] shutdown report
-# shows a layer's hints are rarely "really required" -- each unneeded hint
-# still costs a worker-thread read and a staging slot that a genuinely
-# useful hint (this layer's or another's) could have used instead.
-prefetch_pilot_k = 8
-
-# prefetch_pilot_k_per_layer: per-layer override for prefetch_pilot_k, one
-# value per layer index (e.g. [8,8,8,0,0,4] disables prefetch for layers 3
-# and 4 and halves it for layer 5). Missing/negative entries fall back to
-# prefetch_pilot_k. Default empty = every layer uses prefetch_pilot_k
-# uniformly. Different layers have very different routing concentration
-# (see [PIN-CONCENTRATION] at startup) -- a flat layer's pilot prediction
-# is little better than a guess, so hints there are disproportionately
-# likely to be wasted; this lets you turn those down without touching
-# layers where prediction is genuinely good.
-# prefetch_pilot_k_per_layer = [8, 8, 8, 0, 0, 4]
-
-# prefetch_pilot_k_adaptive (2026-09-13): data-driven per-layer fetch width
-# instead of a flat/guessed number -- for each layer, walks ranks 0,1,2...
-# using the live [PILOT-BY-LAYER-RANK] accuracy for THAT layer, stopping at
-# the first rank whose own accuracy drops below the threshold below. Only
-# ever narrows prefetch_pilot_k/prefetch_pilot_k_per_layer's ceiling for
-# that layer, never widens past it. Off by default -- every model/config
-# that doesn't set this keeps its current fetch-width behavior exactly.
-prefetch_pilot_k_adaptive = false
-prefetch_pilot_k_adaptive_threshold = 0.50
-prefetch_pilot_k_adaptive_min_samples = 30
-
-# prefetch_pilot_depth: how many layers ahead the pilot predicts AND pushes
-# real prefetch hints for. 1 (default) = only l+1, the original pilot. 2 =
-# ALSO predicts and hints l+2 (free -- reuses l+1's own input vector, no
-# extra compute). l+2's measurement (recall counters, "Pilot recall by
-# rank" report) always runs regardless of this setting, so you can check
-# whether depth-2 looks worth it BEFORE flipping this to 2. On GLM-5.2,
-# l+2's own fetch-worthy recall measured ~55% vs l+1's ~74% -- meaningfully
-# worse, real, not free of cost once wired into real dispatch (queue
-# contention, wrong-guess bandwidth). UNVERIFIED ON REAL HARDWARE for
-# wall-clock impact -- only the recall numbers are measured so far.
-prefetch_pilot_depth = 1
-
-# prefetch_pilot_k_depth2: how many of l+2's predicted top-K (ranked by the
-# pilot's own confidence, rank 0 = highest) are actually pushed as real
-# hints. Independent of prefetch_pilot_k. Only takes effect when
-# prefetch_pilot_depth = 2. Check the fetch-worthy 'Pilot recall by rank
-# (DEPTH-2...' shutdown-report line first -- if accuracy drops off
-# sharply past rank 2-3, there's little point pushing ranks 4-7 too.
-prefetch_pilot_k_depth2 = 8
-
-# prefetch_attn_pilot / prefetch_attn_pilot_k: ATTN-PILOT real hint wiring
-# (2026-08-25) -- predicts a layer from the PREVIOUS layer's post-attention/
-# pre-FFN state (not DEPTH-1's post-FFN state, not DEPTH-2's naive 2-layer
-# reuse). Measurement (recall counters, "Pilot recall (ATTN-PILOT..." report)
-# always runs regardless of this setting. Real GLM-5.2 data: 75.8% overall
-# recall for the SAME target layer DEPTH-1 predicts (84.8%), or 75.8% when
-# read as reaching 2 layers past the last known-complete layer the way
-# DEPTH-2 does (72.1%) -- see CLAUDE.md for the full table. UNVERIFIED ON
-# REAL HARDWARE for wall-clock decode impact -- only the recall numbers and
-# the real-hardware bug-fixed measurement pipeline are verified so far.
-prefetch_attn_pilot = false
-prefetch_attn_pilot_k = 8
-
-# attn_pilot_vram_promote_top_k: SEPARATE from prefetch_attn_pilot_k above
-# -- of ATTN-PILOT's own already-RAM-resident top-ranked picks, how many
-# get speculatively promoted straight to VRAM (same proven COPY-only
-# mechanism DEPTH-1's own ram_vram_promote_top_k already uses, a SEPARATE
-# cutoff not shared with it). 0 (default) = off. Watch cache-hit rate
-# alongside decode throughput when raising -- over-aggressive speculative
-# promotion has caused real regressions before (see CLAUDE.md).
-attn_pilot_vram_promote_top_k = 0
-# Opts ATTN-PILOT into the shared ram_vram_promote_dynamic_* policy below
-# instead of the fixed cutoff above -- only takes effect when
-# ram_vram_promote_dynamic_layer is ALSO true. Off by default.
-attn_pilot_vram_promote_dynamic = false
-
-# Host RAM (DDR) budget for the MoE expert LRU cache, in GB.
-# 0 = auto-detect (88% of currently-available system memory).
-host_ram_gb    = 0
-# Optional total number of MoE experts resident in the host-RAM tier across
-# all MoE layers. 0 = automatic byte-aware capacity; host_ram_gb remains the
-# hard safety limit.
-ram_cache_total_experts = 0
-promote_hit_threshold = 1
-
-# Phase A VRAM expert residency, not reactive-only eviction.
-# pin_threshold: once a VRAM-resident expert's host-cache hit_count crosses
-# this, it's pinned (never evicted) for the rest of the process -- stops
-# thrashing hot experts out within one conversation. 0 disables pinning.
-pin_threshold = 8
-# pin_file: usage-frequency file (written at shutdown, read at next startup)
-# used to preload the measured hot set into VRAM before the first prompt.
-# Empty string disables preload (a usage file is still written at shutdown).
-pin_file = ".zeromoe_usage"
-# prefill_pin_file: separate usage file tracking ONLY prefill-phase routing
-# selections, not decode's. Decode contributes far more routing volume per
-# request than prefill does, so in the combined pin_file histogram a
-# decode-favored expert can outrank one prefill genuinely needs every run --
-# this file, when set, is preferred for prefill's own preload ranking
-# (falling back to pin_file per-layer where this file has no data yet).
-# Empty (default) = not used, falls back entirely to pin_file.
-# prefill_pin_file = ".zeromoe_usage_prefill"
-# freeze_usage_stats: debug/A-B-testing aid. When true, pin_file and
-# prefill_pin_file are both still READ at startup exactly as configured,
-# but NEITHER is overwritten at shutdown -- stops the additive
-# accumulate-forever behavior from shifting the startup pin/preload
-# ranking underneath you between runs. Real drift was confirmed on
-# hardware even under a literally identical, temperature=0 prompt (GPU
-# reduction order isn't bit-exact call-to-call, and this model's IQ2_XXS
-# routing margins are thin enough for that jitter to occasionally flip a
-# close top-8 tie) -- turn this on whenever comparing two configs/code
-# paths against each other, so only the thing actually under test can
-# explain the result. Leave off (default) for normal use, where that
-# accumulation across genuinely different sessions is the whole point.
-freeze_usage_stats = false
-# pin_topk_per_layer: how many of each layer's hottest experts to preload.
-# 0 = auto-size to fill available VRAM expert-cache capacity. Only used when
-# pin_strategy="per_layer_topk" below.
-pin_topk_per_layer = 0
-# pin_strategy: how pinned_vram_capacity gets DISTRIBUTED across layers.
-#   "per_layer_topk" (default): every layer gets the same topk count
-#     (pin_topk_per_layer above). Safe -- no layer ever gets zero pins --
-#     but wastes budget on layers whose routing is close to uniform (see
-#     the [PIN-CONCENTRATION] log line for whether that's actually your
-#     model/workload).
-#   "global_topn": pool every (layer,expert,count) triple across ALL layers
-#     and pin the globally-hottest ones first, until pinned_vram_capacity is
-#     spent -- concentrates the budget where concentration is real, at the
-#     cost of a flat layer possibly getting fewer than
-#     pin_global_floor_per_layer pins. Valid because every layer sees the
-#     same number of routing decisions per token in this engine, so raw
-#     counts ARE comparable across layers.
-# Switchable, not a hard replacement -- a different model or a very
-# different prompt distribution than whatever wrote pin_file could have a
-# flatter or more skewed profile than whichever strategy was tuned for. See
-# CLAUDE.md.
-pin_strategy = "per_layer_topk"
-# pin_global_floor_per_layer: only used when pin_strategy="global_topn".
-# Every layer with known usage history is guaranteed at least this many
-# pinned slots (taken off the top of pinned_vram_capacity) before the
-# remainder is spent on the global ranking -- prevents a flat layer from
-# dropping to fully-zero protection. 0 = pure global ranking, no floor.
-# pin_core_gpu_top_n: only used when pin_strategy="global_topn". Of the
-# experts already selected for pinning, the top N by real global count are
-# placed specifically on the CoreEngine/dual-role GPU's own small expert-
-# cache slice instead of the default (unrestricted, which in practice
-# always lands on the much bigger primary vault GPU). Doesn't add a new
-# VRAM reservation or change WHICH experts get pinned -- only WHERE some of
-# them physically land; falls back to the old placement if the CoreEngine
-# GPU's own slice is too small to fit all N. 0 = disabled (old behavior).
-pin_global_floor_per_layer = 1
-# pin_vram_lru_fraction: preload the next-hottest experts (ranked just below
-# pin_topk_per_layer) into VRAM but leave UNPINNED -- a normal reactively-
-# evictable slot, just pre-warmed instead of starting cold. Fraction of the
-# VRAM tier's own real per-layer capacity, e.g. 0.1 = 10%, 0.3 = 30%.
-# 0.0 = disabled (default -- real testing found nonzero defaults here made
-# a short benchmark run SLOWER, more disk read, not less; A/B test your
-# own workload before enabling
-pin_vram_lru_fraction = 0.0
-# pin_ram_fraction: same idea, next tier down, preloaded into the host RAM
-# tier (previously always started completely cold). Fraction of
-# ram_mgr.slots_per_layer. 0.0 = disabled (default, same reasoning as above).
-pin_ram_fraction = 0.0
-
-# vram_evict_demote_to_ram: when a VRAM cache slot is evicted, salvage its
-# bytes into the RAM tier via a D2H copy instead of dropping them (so a
-# later re-request serves from RAM instead of paying a full disk read
-# again). New, untested on real hardware, opt-in only -- default false.
-vram_evict_demote_to_ram = false
-
-# dsv4_outproj_gpu: run DeepSeek-V4 attention's grouped output projection
-# (attn_output_a) on GPU via cuBLAS instead of CPU -- the weight is
-# memory-bandwidth-bound on CPU (re-read from host RAM every decode token),
-# measured 12x+ faster once VRAM-resident. Costs ~5.8GB VRAM, committed
-# permanently once each layer's weight is first used (not reclaimable like
-# the expert caches) -- only enable if you have real headroom on the
-# CoreEngine GPU (see dense_gb/kv_cache_gb sizing above). Default false.
-dsv4_outproj_gpu = false
-
-# ram_vram_promote_top_k / ram_vram_promote_adaptive: pilot-driven RAM->VRAM
-# speculative promotion, calibrated against the "ram-only" per-rank metric
-# (see the "Pilot recall by rank (DEPTH-1, ram-only" line in the run log) -- NOT the
-# overall or fetch-worthy metrics printed next to it, which measure
-# different populations. Mutually exclusive: setting both disables both
-# (with a startup warning). Both default off/0 -- no behavior change from
-# the pre-existing reactive-hit-count promotion until one is set.
-#
-# Static: unconditionally promote pilot's rank [0, top_k) "already_ram"
-# picks. 0 = off.
-ram_vram_promote_top_k = 0
-# Adaptive: self-calibrate from this session's own live counters -- promote
-# rank 0, 1, 2... while that rank's accuracy >= adaptive_threshold AND its
-# sample count >= min_samples, stopping at the first rank that fails either
-# (contiguous-prefix cutoff, doubles as the cold-start guard).
-ram_vram_promote_adaptive = false
-ram_vram_promote_adaptive_threshold = 0.30
-ram_vram_promote_min_samples = 30
-
-# ram_vram_promote_layer_gate (2026-08-26): an ADDITIONAL veto on top of
-# whichever mode above (static/adaptive, plus attn_pilot_vram_promote_top_k
-# below) already picked a promotion candidate -- vetoes it if THIS LAYER's
-# own live-measured prediction accuracy (same data the [PILOT-BY-LAYER] run
-# log line reports) is below threshold. Real per-layer data shows a genuine
-# 33-44pp accuracy spread by layer (early layers much less predictable than
-# mid/late ones, see CLAUDE.md) that a flat top_k/adaptive cutoff can't see.
-# Self-calibrating per session, like the adaptive mode above. Only ever
-# NARROWS what the layer above already allowed, never widens past it. Off
-# by default; real A/B pending.
-ram_vram_promote_layer_gate = false
-ram_vram_promote_layer_gate_threshold = 0.65
-ram_vram_promote_layer_gate_min_samples = 30
-# ram_vram_promote_layer_gate_top_fraction (2026-09-13): rank-based mode --
-# "most confident layers only" instead of the flat threshold above. 0.0
-# (default) = disabled, uses the flat threshold unchanged. e.g. 0.3 = only
-# the top 30% of tracked layers by their OWN live accuracy pass the gate,
-# regardless of the absolute number. Every existing config that doesn't
-# set this keeps its current flat-threshold behavior exactly.
-ram_vram_promote_layer_gate_top_fraction = 0.0
-
-# ram_vram_promote_dynamic_layer (2026-08-26): a graduation of the veto-only
-# gate above -- mutually exclusive with ram_vram_promote_top_k/adaptive
-# (setting more than one of the three disables all, with a warning). Per
-# layer, picks a width from FIVE bands based on that layer's OWN live
-# accuracy (same counters the [PILOT-BY-LAYER] report reads):
-#   accuracy >= threshold_4 (0.90) -> k_tier4 (4)
-#   accuracy >= threshold_3 (0.80) -> k_tier3 (3)
-#   accuracy >= threshold_2 (0.70) -> k_tier2 (2, the settled flat baseline)
-#   accuracy >= threshold_1 (0.50) -> k_tier1 (1)
-#   accuracy <  threshold_1        -> k_floor (0)
-#   not enough live data yet (< min_samples checks) -> cold_start_k (2)
-# attn_pilot_vram_promote_dynamic (above) opts ATTN-PILOT into the SAME
-# tiers, judged against its own per-layer accuracy. Off by default; real
-# A/B pending.
-ram_vram_promote_dynamic_layer = false
-ram_vram_promote_dynamic_threshold_4 = 0.90
-ram_vram_promote_dynamic_threshold_3 = 0.80
-ram_vram_promote_dynamic_threshold_2 = 0.70
-ram_vram_promote_dynamic_threshold_1 = 0.50
-ram_vram_promote_dynamic_k_tier4 = 4
-ram_vram_promote_dynamic_k_tier3 = 3
-ram_vram_promote_dynamic_k_tier2 = 2
-ram_vram_promote_dynamic_k_tier1 = 1
-ram_vram_promote_dynamic_k_floor = 0
-ram_vram_promote_dynamic_cold_start_k = 2
-ram_vram_promote_dynamic_min_samples = 30
-
-# ram_cache_layer_adaptive: give layers with flatter/less-predictable
-# routing more RAM-tier cache slots and concentrated layers fewer, instead
-# of splitting the total budget evenly -- uses the same pin_file usage
-# history as the [PIN] preload above. No-op until that history exists.
-# New, untested on real hardware, opt-in only -- default false.
-ram_cache_layer_adaptive = false
-
-# expert_fetch_threads: OMP threads used to parallelize disk reads for one
-# token's genuine (non-prefetch-served) cache misses within a layer's topk
-# selection. Default 4
-# against your own model file/drive (buffered reads, increasing thread
-# count until throughput stops scaling) rather than assuming this value.
-expert_fetch_threads = 4
-
-# omp_max_threads: process-wide default OpenMP team size for every
-# parallel region that doesn't set its OWN num_threads(...) -- previously
-# unset entirely, so attention/dense matmuls, the CPU expert-fallback
-# dequant+dot path, and the reference dequant path all defaulted to
-# OpenMP's own runtime default (every available core), with nothing
-# stopping several of them running concurrently and oversubscribing the
-# machine. A real run showed the OS itself become unresponsive to other
-# commands from exactly this -- the CPU expert-fallback path alone can
-# fire thousands of times per run, each call spinning up to every core,
-# three times (gate/up/down), fully uncoordinated with anything else
-# running. 0 = auto (hardware_concurrency() - 2, floor 1) -- leaves
-# headroom for the OS/other processes by default; set explicitly to
-# override. expert_fetch_threads above still applies to its own one
-# region regardless of this value (explicit num_threads() always wins
-# over the process default).
-omp_max_threads = 0
-
-# attn_score_threads: dedicated OMP team size for JUST attention_layer.cpp's
-# causal score/softmax/value-aggregate loop -- separate from omp_max_threads
-# above, which this region would otherwise share with every other parallel
-# region. Motivated by a real-hardware finding (2026-08-13): raising
-# expert_fetch_threads/omp_max_threads 8->10 for a real, measured disk-I/O
-# win (decode 0.68->0.70 tok/s) simultaneously raised this loop's own
-# per-token cost ~74.8->83.5ms/token in the SAME real run -- this is the one
-# attention sub-step with no GPU path at all, so it directly competes with
-# expert_fetch_threads' background disk-read threads for the same physical
-# cores once omp_max_threads is raised alongside it. 0 = no override, falls
-# back to whatever omp_max_threads' own effective value already is. Set
-# LOWER than omp_max_threads to trade some of this loop's own parallelism
-# back for less contention -- UNVERIFIED which value (if any) is a net win,
-# a real, previously-uninvestigated lever, not yet A/B tested.
-attn_score_threads = 0
-
-# Three-tier VRAM caching. pinned_vram_capacity is a global ceiling on
-# permanently-pinned experts (see pin_topk_per_layer above -- the effective
-# per-layer pin count is min(pin_topk_per_layer, floor(pinned_vram_capacity
-# / total_layers)), uniform across layers with no remainder distribution,
-# so exact round numbers aren't always reachable). move_on_promotion frees
-# the RAM slot immediately on a RAM->VRAM promotion instead of leaving the
-# expert double-resident in both tiers (see [TIER-OVERLAP] in the perf
-# report if this regresses).
-pinned_vram_capacity = 1024
-move_on_promotion = true
-
-# Only consulted when move_on_promotion=false (COPY semantics). Real A/B on
-# real hardware (see CLAUDE.md) showed COPY can be a genuine throughput win
-# over MOVE when host_ram_gb has enough headroom for the model -- but on a
-# tighter budget (bigger model, less RAM), COPY-mode RAM slots only get
-# reclaimed reactively (whenever some OTHER expert's miss needs the exact
-# same slot), which can leave redundant RAM+VRAM copies sitting unreclaimed
-# for a whole session on a lightly-trafficked layer. Set to e.g. 0.9 to
-# proactively reclaim a layer's redundant slots once that layer's RAM
-# occupancy crosses 90%, instead of relying purely on reactive pressure.
-# 0.0 (default) preserves plain COPY behavior, no threshold applied.
-ram_copy_reclaim_threshold = 0.0
-
-# Active layer area: a small dedicated VRAM buffer holding the CURRENT
-# layer's decode-time cold-miss experts, so a not-yet-proven-hot expert can
-# still get a GPU dispatch without evicting a real LRU resident for it.
-# active_layer_capacity slots, each sized to one expert slab -- costs
-# roughly active_layer_capacity x largest-expert-slab-size of VRAM,
-# additional to and separate from each GPU's own moe_cache_gb; make sure
-# the vault GPU has that much genuinely free or allocation silently fails
-# and this whole feature falls back to plain LRU behavior (see the
-# "[GPU] Active layer area allocation failed" log line -- also check
-# [GPU] Active layer area allocated for the actual GB requested).
-# active_layer_promote_hit_threshold: hit count (repeat access from a LATER
-# token while still resident) at which an active-layer expert is promoted
-# into the real VRAM LRU cache instead of being freed once its layer's
-# window closes -- default 1 since this window is much narrower than the
-# RAM tier's whole-conversation lifetime.
-use_active_layer_area = true
-active_layer_capacity = 256
-active_layer_promote_hit_threshold = 1
-
-# 2026-08-26, default off, UNVERIFIED ON REAL HARDWARE: redirect DEPTH-1/
-# ATTN-PILOT's speculative one-layer-ahead RAM->VRAM promotion into this
-# active-layer pool instead of the main VRAM LRU cache -- see
-# EngineConfig::speculative_promote_to_active_layer's own comment
-# (engine_config.hpp) for the full motivation and design. Requires
-# use_active_layer_area=true above (a no-op otherwise -- there's no active
-# layer pool to redirect into). Check the "Pilot speculative active-layer
-# fill" shutdown report line for the real used/wasted rate.
-speculative_promote_to_active_layer = false
-
-# Separate, narrower rank cutoff for the redirect above, independent of
-# ram_vram_promote_top_k/dynamic_layer's own width -- see dense_dispatch.
-# hpp's speculative_active_layer_max_k_value's own comment for the real A/B
-# that motivated this (real cache-hit gain, but net-negative decode
-# throughput at the full dynamic-tier width, since the added DMA volume
-# competes for the same bandwidth-bound pipe decode_async_prewarm also
-# uses). Only has any effect when speculative_promote_to_active_layer=true.
-speculative_active_layer_max_k = 2
-# Default false. See EngineConfig::speculative_active_layer_promote_on_
-# confirm's own comment for the real data motivating this: a speculative
-# fill's first real touch confirms the pilot's guess (~94-95% correct)
-# but is currently skipped for promotion, making promotion to the
-# persistent main cache effectively impossible for this path -- real
-# measured cost, 30-39% more promotion-ATTEMPT volume than V1's own
-# persistent main-cache promotion for the same real underlying need.
-# When true, count that first confirming touch -- known, real risk of
-# reopening the main-cache eviction damage this whole feature was built
-# to avoid, just at a much lower wrong-guess rate. UNVERIFIED ON REAL
-# HARDWARE as of this writing -- needs a real A/B before trusting it.
-speculative_active_layer_promote_on_confirm = false
-
-# Multi-GPU active-layer pool routing (2026-08-28). Opt-in and additive --
-# with no [[gpus]] entry setting active_layer_weight, this is completely
-# inert and behavior matches the legacy single-GPU pool exactly. To enable,
-# set active_layer_weight (relative routing weight, any positive int scale
-# -- only ratios between participating GPUs matter) and
-# active_layer_capacity_slots (this GPU's own pool size, same unit as the
-# legacy active_layer_capacity above) on 2+ [[gpus]] entries below, e.g.:
-#   [[gpus]]
-#   device_id = 0
-#   ...
-#   active_layer_weight = 4
-#   active_layer_capacity_slots = 224
-#   [[gpus]]
-#   device_id = 1
-#   ...
-#   active_layer_weight = 1
-#   active_layer_capacity_slots = 32
-# active_layer_routing_policy selects which pluggable policy (dense_
-# dispatch.hpp's route_active_layer_gpu) decides, per candidate, which
-# participating GPU to target -- "tiered" (only policy implemented so far)
-# reserves the lowest-priority tail of each layer transition's candidates
-# for the weakest weight-tier, round-robining the higher-priority majority
-# evenly across GPUs of equal/near-equal weight. UNVERIFIED ON REAL
-# HARDWARE as of this writing.
-active_layer_routing_policy = "tiered"
-
-# active_layer_upload_worker_threads: 0 = off (default, all active-layer
-# uploads issued inline on the decode thread, unchanged prior behavior).
-# When > 0, that many background worker threads take over the register+
-# copy+event sequence for UNPINNED-source uploads specifically (a pinned
-# source's inline call is already near-free and is left untouched). Real,
-# isolated microbenchmark (tests/bench_register_parallel.cu) confirmed
-# genuine concurrency across simultaneous cudaHostRegister/cudaMemcpyAsync
-# calls on this hardware before this feature was built -- start small (2-4).
-# UNVERIFIED ON REAL HARDWARE as of this writing.
-active_layer_upload_worker_threads = 0
-
-# Logging. Empty log_path (default) keeps everything on stderr.
-# log_level: "VERBOSE" | "DEBUG" | "INFO" (default) | "WARN" | "ERROR"
-# VERBOSE adds high-volume structural traces (per-layer hidden-state norms
-# across the full model depth) on top of DEBUG's per-token/per-expert
-# diagnostics (cache hits/misses, VRAM promotions, CPU dequant fallback
-# notices) -- both are very high volume, intended for active debugging only.
-# log_path = "output.log"
-log_level = "INFO"
-
-# Tensor-trace debugging (a llama.cpp eval-callback analog for this engine's
-# imperative forward pass). Enable all registered trace tags with --verbosity 4.
-
-# GPU 0: Core Engine — Dense layers + KV cache
-[[gpus]]
-device_id    = 0
-name         = "NVIDIA GeForce RTX 5060 Ti"
-role         = "dense"          # "dense", "moe", or "dense+moe"
-vram_gb      = 16.0             # 0 = auto-detect
-dense_gb     = 7.5              # GB for dense layers (attn, norms, embed, lm_head)
-kv_cache_gb  = 4.5              # GB for KV cache
-moe_cache_gb = -1               # < 0: no expert cache on this GPU (0 = auto-fill, > 0 = that many GB)
-
-# GPU 1: Expert Vault — MoE LRU cache
-[[gpus]]
-device_id    = 1
-name         = "NVIDIA GeForce RTX 3090"
-role         = "moe"
-vram_gb      = 24.0
-moe_cache_gb = 23.0
-
-# GPU 2: Expert Vault (optional — skipped if not present)
-[[gpus]]
-device_id    = 2
-name         = "NVIDIA GeForce RTX 3090"
-role         = "moe"
-vram_gb      = 24.0
-moe_cache_gb = 23.0
-)";
-  f.close();
-  std::cerr << "[CONFIG] Sample config written to " << path << "\n";
 }

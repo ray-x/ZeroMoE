@@ -23,11 +23,9 @@ namespace zeromoe::dspark {
 
 using DraftResult = zeromoe::spec::DraftBlock;  // tokens, confidence head per slot (sigmoid), graph wall time of draft()
 
-// Load-time options (the engine's dspark_* config keys; the offline replay tool sets them from its command line).
+// Load-time options.
 struct DraftOptions {
-  // File of "stage expert" lines: only those experts are kept on the device; others are fetched when routed.
-  std::string resident_experts_file;
-  // Count the routed experts per stage (Draft::expert_histogram()).
+  // Count the routed experts per stage (Draft::expert_histogram()); the offline replay tool uses it.
   bool expert_stats = false;
   // Read tensor data with O_DIRECT (the engine's direct_io).
   bool direct_io = false;
@@ -56,7 +54,7 @@ class Draft final : public zeromoe::spec::Drafter {
   // Keep the draft GPU at working clocks for about `microseconds` (one spinning thread on a side stream), so the
   // next draft() after an idle gap does not start at idle clocks. Cheap; call when the target pass starts.
   void keep_warm(int microseconds) override;
-  // Per-stage routed-expert counts (only with DraftOptions::expert_stats / dspark_expert_stats).
+  // Per-stage routed-expert counts (only with DraftOptions::expert_stats).
   std::vector<std::vector<long>> expert_histogram() const;
 
   struct Impl;

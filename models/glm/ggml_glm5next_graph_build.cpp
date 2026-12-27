@@ -1092,8 +1092,8 @@ bool build_graph(FullGraph &g) {
                                   "glm5next_full_decode_kv_index");
   if (!g.input || !g.attn_mask || (g.decode_mode && !g.decode_indices))
     return false;
-  if (const int slice = (int)zeromoe::graphsettings::active_settings().tun.prefill_moe_sub.value;
-      !g.decode_mode && slice > 0 && g.S > slice) {
+  constexpr int slice = 2048;  // longer prompt batches run their GPU expert branches in slices, which bounds the workspace
+  if (!g.decode_mode && g.S > slice) {
     g.prefill_row_index = host_input(g, g.ctx, GGML_TYPE_I32, {g.S}, (size_t)g.S * sizeof(int32_t), "glm_prefill_row_index");
     if (!g.prefill_row_index) return false;
     for (int i = 0; i < g.S; ++i) static_cast<int32_t *>(g.prefill_row_index->data)[i] = i;

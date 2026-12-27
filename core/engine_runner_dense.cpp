@@ -366,7 +366,7 @@ std::expected<void, std::string> EngineRunner::offload_dense_tensors() {
     // this session's own GPU1 investigation. Fires on EITHER a real
     // >=5% relative miss or a >=0.5GB absolute one, so it still catches
     // a small-percentage-but-large-absolute miss on a big card too.
-    if (diff_pct >= 5.0 || diff_gb >= 0.5) {
+    if (!graph_owns_dense && (diff_pct >= 5.0 || diff_gb >= 0.5)) {
       LOG_STREAM_WARN()
           << "[CONFIG] dense_gb=" << configured_gb << " GB (device "
           << gc.device_id << ") looks stale -- this "

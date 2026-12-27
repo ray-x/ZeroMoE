@@ -74,7 +74,7 @@ void stage_worker_main(StageRuntime *st) {
         size_t pb[3];
         for (int k = 0; k < 3; ++k)
           pb[k] = (size_t)o->arena->plane_bytes(job.layer, k);
-        st->run_pieces(staged * 3, [&](int piece) {
+        st->copies->run(staged * 3, [&](int piece) {
           const int slot = piece / 3, k = piece % 3;
           char *src = static_cast<char *>(o->arena->ptr(job.layer, chosen[slot], k));
           if (o->is_pinned(job.layer, chosen[slot])) {
@@ -165,9 +165,8 @@ StageRuntime *get_stage_impl(FullGraph &g) {
       }
     }
   }
+  st->copies = std::make_unique<zeromoe::graph::CopyPool>(3);
   st->worker = std::thread(stage_worker_main, st.get());
-  for (int h = 0; h < StageRuntime::kCopyHelpers; ++h)
-    st->helpers.emplace_back([p = st.get()] { p->helper_main(); });
   LOG_INFO("[GGML-GLM5NEXT-STAGE] ring ready on device %d: K=%d, %d sets, expert planes %llu/%llu/%llu bytes\n", st->device, K, StageRuntime::kSets,
            (unsigned long long)st->plane_bytes[0], (unsigned long long)st->plane_bytes[1], (unsigned long long)st->plane_bytes[2]);
   g_stage = std::move(st);

@@ -48,6 +48,8 @@ size_t qwen35moe_full_graph_dense_weight_bytes(const StreamingEngine &engine);
 // Qwen4-35B Q8_0 draft), which refused larger drafts such as Qwen3.8 Flash's Q4_K_M (2.25 GiB). 0 when the draft
 // metadata cannot be read (the loader then reports why). Defined in qwen4exp_mtp_graph.cpp.
 size_t qwen4exp_mtp_draft_budget_bytes(const StreamingEngine &engine, int capacity);
+// What the MTP draft needs on the model's own GPU: that budget, or 0 without a draft or with one on another GPU.
+size_t qwen4exp_mtp_reserve_bytes(const StreamingEngine &engine);
 
 // graph_decode_reserve_trim_mib: bytes taken off the decode reserves (planner, admission, arena margin). The draft's hard cap
 // (qwen4exp_mtp_draft_budget_bytes) is unchanged. 0 by default.

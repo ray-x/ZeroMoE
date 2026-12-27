@@ -364,7 +364,7 @@ void create_draft(StreamingEngine &engine, ModelState &m, int device) {
   // By default on the second GPU, whose VRAM is worth less: it only holds the experts that rank below the core GPU's.
   options.device = engine.mtp_draft_device >= 0 ? engine.mtp_draft_device : devices > 1 ? (device == 0 ? 1 : 0) : device;
   options.capacity = m.capacity;
-  options.cpu_experts = settings().tun.mtp_cpu_experts.value != 0;
+  options.cpu_experts = engine.draft_cpu_experts;
   options.cpu_threads = engine.omp_max_threads;
   if (options.device == device) options.trunk_head = m.weights.at("output.weight");
   std::string error;

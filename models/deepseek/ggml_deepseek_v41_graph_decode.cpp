@@ -1665,7 +1665,6 @@ bool build(DecodeGraph &g) {
     g.hc_sites.push_back({&g, l, 0});
     g.hc_sites.push_back({&g, l, 1});
   }
-  // Default on; ZEROMOE_DEEPSEEK_V41_DECODE_GPU_HC=0 selects the host nodes.
   const bool gpu_hc_decode =
       zeromoe::graphsettings::active_settings().tun.decode_gpu_hc.value != 0;
   ggml_tensor *carry = nullptr;

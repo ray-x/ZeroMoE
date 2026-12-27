@@ -75,25 +75,15 @@ struct EngramRowKeyHash {
 
 class EngramRowCache {
 public:
-  // Runtime capacity (rows). Configurable via
-  // ZEROMOE_DSV41_ENGRAM_CACHE_ROWS or ZEROMOE_DSV41_ENGRAM_CACHE_MB.
-  // Defaults to 8192 rows.
+  // Runtime capacity in rows: graph_engram_cache_mb, or 8192 rows without it.
   size_t capacity(int head_dim = 0) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (capacity_rows_ == 0) {
       long cache_mb = 0;
       try { cache_mb = zeromoe::graphsettings::active_settings().tun.engram_cache_mb.value; } catch (...) { cache_mb = 0; }
-      const char *rows_env = std::getenv("ZEROMOE_DSV41_ENGRAM_CACHE_ROWS");
-      const char *mb_env = std::getenv("ZEROMOE_DSV41_ENGRAM_CACHE_MB");
-      if (rows_env && rows_env[0]) {
-        capacity_rows_ = (size_t)std::strtoull(rows_env, nullptr, 10);
-      } else if (cache_mb > 0 && head_dim > 0) {
+      if (cache_mb > 0 && head_dim > 0) {
         const size_t row_bytes = (size_t)head_dim * sizeof(float);
         if (row_bytes > 0) capacity_rows_ = ((size_t)cache_mb * 1024ULL * 1024ULL) / row_bytes;
-      } else if (mb_env && mb_env[0] && head_dim > 0) {
-        const size_t mb = (size_t)std::strtoull(mb_env, nullptr, 10);
-        const size_t row_bytes = (size_t)head_dim * sizeof(float);
-        if (row_bytes > 0) capacity_rows_ = (mb * 1024ULL * 1024ULL) / row_bytes;
       }
       if (capacity_rows_ == 0) capacity_rows_ = 8192;
     }

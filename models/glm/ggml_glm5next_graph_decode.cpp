@@ -570,7 +570,7 @@ static bool decode_run_impl(StreamingEngine &engine, float *hidden_states, int p
     return false;
   }
   ggml_backend_sched_synchronize(g.sched);
-  // Decode route statistics: the graph_route_tap usage file (and the dynamic cache's per-slot recency).
+  // Decode route statistics: the route tap (and the dynamic cache's per-slot recency).
   update_partial_routes(g, pos_base, 0.0);
   if (!dump_full_graph_boundary_taps(g)) {
     release_graph_vram_experts(g);

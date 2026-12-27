@@ -93,7 +93,7 @@ public:
   // (a system turn with the reasoning-effort instructions precedes it; see
   // the model's tokenizer_config.json chat_template).
   int im_start_id = -1, im_end_id = -1;
-  int bailing_role_end_id = -1;
+  int bailing_role_open_id = -1, bailing_role_close_id = -1, bailing_role_end_id = -1;  // <role> </role> <|role_end|>
   // Inkling: each message is <|message_{role}|><|content_text|>...<|end_message|>
   int ink_system_id = -1, ink_user_id = -1, ink_text_id = -1, ink_end_id = -1;
 
@@ -107,7 +107,7 @@ public:
   // roles are plain text after <|im_start|>.
   bool has_chatml_template() const { return im_start_id >= 0 && im_end_id >= 0;
   }
-  bool has_bailing_template() const { return bailing_role_end_id >= 0; }
+  bool has_bailing_template() const { return bailing_role_open_id >= 0 && bailing_role_close_id >= 0 && bailing_role_end_id >= 0; }
   // The GGUF's own chat template asks for Qwen4's XML tool calls (<function=NAME>) and its effort line; the older
   // Qwen ChatML templates ask for JSON tool calls.
   bool has_qwen4_template() const {
@@ -284,6 +284,8 @@ public:
     ds_think_end_id = find("</think>");
     im_start_id = find("<|im_start|>");
     im_end_id = find("<|im_end|>");
+    bailing_role_open_id = find("<role>");
+    bailing_role_close_id = find("</role>");
     bailing_role_end_id = find("<|role_end|>");
     ink_system_id = find("<|message_system|>");
     ink_user_id = find("<|message_user|>");

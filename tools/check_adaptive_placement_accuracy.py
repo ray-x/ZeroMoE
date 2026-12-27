@@ -85,8 +85,6 @@ def make_config(base: str, name: str, log_path: Path, tokens: int,
     text = set_root_key(text, "max_new_tokens", str(tokens))
     text = set_root_key(text, "temperature", "0.0")
     text = set_root_key(text, "freeze_usage_stats", "true")
-    text = set_root_key(text, "qwen4exp_full_graph", "true")
-    text = set_root_key(text, "qwen4exp_full_graph_decode", "true")
     if top_k is not None:
         text = set_root_key(text, "qwen4exp_option_b_global_top_k", str(top_k))
     if usage_file is not None:

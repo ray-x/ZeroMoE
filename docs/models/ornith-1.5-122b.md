@@ -23,6 +23,11 @@ The inspected reference is llama.cpp
 4. `build_qwen35moe_graph_layer()` builds Qwen35 residual/block order while
    reusing the shared full-attention, GDN, routed-MoE, cache, and offload code.
 
+## Starting without a config (2026-12-27)
+
+`zeromoe --model <file>` is enough. Ornith-1.5-122B UD-IQ3_XXS, host B, RTX 3090, 1,569-token prompt, 100 tokens, one run each: 535 and 514 tok/s
+prefill, 25.8 and 25.5 tok/s decode, the same output. The output was not compared with llama.cpp at these settings.
+
 ## Measured on the RTX 3090 (2026-11-03)
 
 Workload: 1088-token prompt, 100 generated tokens, context 4096, 10 threads,

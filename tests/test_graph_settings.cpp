@@ -69,10 +69,9 @@ int main(int argc, char **argv) {
     }
   }
   {
-    ConfigValues config{{"prefill_chunk", "256"},
-                        {"offload_pin", "false"}, {"offload_ddr_gib", "24.5"}};
+    ConfigValues config{{"prefill_chunk", "256"}, {"offload_ddr_gib", "24.5"}};
     auto r = resolve_settings(Family::MiMo2, env_of({}), nullptr, config);
-    CHECK(r.tun.prefill_chunk.value == 256 && r.tun.offload_pin.value == 0);
+    CHECK(r.tun.prefill_chunk.value == 256);
     CHECK(r.tun.offload_ddr_gib.value == 24.5);
     CHECK(r.warnings.empty());
     for (const auto &value : {"nan", "inf", "0.5x", "-5"}) {
@@ -95,9 +94,9 @@ int main(int argc, char **argv) {
     error.clear();
     CHECK(!validate_config({{"device_expert_layers", "3"}}, {Family::MiMo2}, error));
     error.clear();
-    CHECK(!validate_config({{"offload_policy", "seg"}}, {Family::Other, Family::Ling}, error));
+    CHECK(!validate_config({{"offload_store", "pool.gguf"}}, {Family::Other, Family::Ling}, error));
     error.clear();
-    CHECK(validate_config({{"offload_policy", "seg"}}, {Family::Other, Family::Ling, Family::Glm}, error));
+    CHECK(validate_config({{"offload_store", "pool.gguf"}}, {Family::Other, Family::Ling, Family::Glm}, error));
     error.clear();
     CHECK(validate_config(config, {Family::MiMo2}, error));
     auto q = resolve_settings(Family::Qwen, env_of({}));
@@ -123,7 +122,7 @@ int main(int argc, char **argv) {
     for (const auto &contents : {
         "graph_device_expert_layers = 49", "graph_device_expert_layers = 1",
         "graph_device_expert_trailing = 1",
-        "graph_offload_pin = \"false\"", "graph_prefill_op_offload = 1",
+        "graph_lane_with_gpu1 = \"false\"", "graph_prefill_op_offload = 1",
         "graph_typo = 1", "graph_offload_pin_dma = 1",
         "graph_offload_pin_dma = \"true\""}) {
       ConfigValues values;
@@ -145,11 +144,11 @@ int main(int argc, char **argv) {
     ConfigValues values;
     error.clear();
     CHECK(collect_config(cpu_toml::parse(
-        "graph_offload_pin = false\n"
+        "graph_early_ready_skip_all_hot = true\ngraph_offload_pin = false\n"  // both were removed: skipped with a warning
+
         "graph_prefill_op_offload = \"auto\"\ngraph_offload_ddr_gib = \"auto\"\n"
         "graph_offload_usage_file = \"/tmp/usage\"\n"), values, error));
     r = resolve_settings(Family::MiMo2, env_of({}), nullptr, values);
-    CHECK(r.tun.offload_pin.value == 0);
     CHECK(r.tun.prefill_op_offload.value == -1 && r.tun.offload_ddr_gib.value == -1);
     CHECK(r.tun.offload_usage_file.value == "/tmp/usage");
   }
@@ -177,34 +176,25 @@ int main(int argc, char **argv) {
     auto m = resolve_settings(Family::MiMo2, env_of({}), &err);
     CHECK(err.empty());
     CHECK(m.tun.prefill_chunk.value == 512);
-    CHECK(m.tun.prefill_min_batch.value == 8);
     CHECK(m.tun.prefill_op_offload.value == -1);
-    CHECK(m.tun.prefill_offload_min_tokens.value == 256);
-    CHECK(m.tun.prefill_moe_sub.value == 1024);
-    CHECK(m.tun.offload_pinned_pct.value == 50);
-    CHECK(m.tun.offload_pin.value == 1);
-    CHECK(m.tun.use_gpu1.value == 1);
     CHECK(m.tun.gpu_assist_slots.value == 0);
     CHECK(m.tun.offload_ddr_gib.value < 0);
     CHECK(m.tun.offload_usage_file.value.empty());
     auto l = resolve_settings(Family::Ling, env_of({}), &err);
-    CHECK(l.tun.prefill_min_batch.value == 2);
     CHECK(l.tun.prefill_chunk.value == 0);       // engine decides
     CHECK(l.tun.offload_first_layer.value == -1);
     CHECK(l.tun.offload_async.value == 0);
     CHECK(l.tun.gpu_assist_slots.value == 3);    // inherited from the Glm row
     CHECK(l.tun.gpu_assist_slots.src == Source::Family);
     auto o = resolve_settings(Family::Other, env_of({}), &err);
-    CHECK(o.tun.prefill_min_batch.value == 64);  // the FullGraphModel default
     CHECK(o.tun.prefill_chunk.src == Source::Default);
   }
   // 2. Legacy env semantics and family scoping.
   {
     auto m = resolve_settings(Family::MiMo2, env_of({}), nullptr, {},
-        {{"prefill_chunk", "128"}, {"offload_pin", "false"},
+        {{"prefill_chunk", "128"},
          {"offload_ddr_gib", "60"}});
     CHECK(m.tun.prefill_chunk.value == 128 && m.tun.prefill_chunk.src == Source::Cli);
-    CHECK(m.tun.offload_pin.value == 0);
     CHECK(m.tun.offload_ddr_gib.value == 60.0);
     auto l2 = resolve_settings(Family::Ling, env_of({}), nullptr, {},
                                {{"prefill_chunk", "1024"}});
@@ -228,22 +218,21 @@ int main(int argc, char **argv) {
   {
     auto g = resolve_settings(Family::Glm, env_of({}));
     CHECK(g.tun.gpu_assist_slots.value == 3 && g.tun.gpu_assist_slots.src == Source::Family);
-    CHECK(g.tun.offload_pinned_fraction.value == 0.5 && g.tun.offload_probation_fraction.value == 0.25);
-    CHECK(g.tun.offload_policy.value == "lru" && g.tun.offload_pin_dma.value == -1);
-    CHECK(g.tun.offload_seed_gpu1_hot.value == 1 && g.tun.offload_thp.value == 0);
+    CHECK(g.tun.offload_pinned_fraction.value == 0.5);
+    CHECK(g.tun.offload_pin_dma.value == -1);
     const CliValues overrides{
-        {"offload_pinned_fraction", "0.2"}, {"offload_policy", "seg"},
+        {"offload_pinned_fraction", "0.2"}, {"offload_store", "pool.gguf"},
         {"offload_pin_dma", "false"}, {"gpu_assist_slots", "0"},
         {"offload_ddr_gib", "auto"}};
     auto e = resolve_settings(Family::Glm, env_of({}), nullptr, {}, overrides);
     CHECK(e.tun.offload_pinned_fraction.value == 0.2);
-    CHECK(e.tun.offload_policy.value == "seg");
+    CHECK(e.tun.offload_store.value == "pool.gguf");
     CHECK(e.tun.offload_pin_dma.value == 0); // false disables pinning
     CHECK(e.tun.gpu_assist_slots.value == 0 && e.tun.gpu_assist_slots.src == Source::Cli);
     CHECK(e.tun.offload_ddr_gib.value < 0 && e.tun.offload_ddr_gib.src == Source::Cli);
     auto le = resolve_settings(Family::Ling, env_of({}), nullptr, {}, overrides);
     CHECK(le.tun.offload_pinned_fraction.value == 0.2);
-    CHECK(le.tun.offload_policy.value == "seg");
+    CHECK(le.tun.offload_store.value == "pool.gguf");
     CHECK(le.tun.offload_pin_dma.value == 0);
     CHECK(le.tun.gpu_assist_slots.value == 0 && le.tun.gpu_assist_slots.src == Source::Cli);
     CHECK(le.tun.offload_ddr_gib.value < 0 && le.tun.offload_ddr_gib.src == Source::Cli);
@@ -274,7 +263,7 @@ int main(int argc, char **argv) {
   // 3. Overrides: layer order and provenance.
   {
     auto m = resolve_settings(Family::MiMo2, env_of({}));
-    CHECK(m.tun.prefill_min_batch.src == Source::Family && !m.tun.prefill_min_batch.reason.empty());
+    CHECK(m.tun.prefill_chunk.src == Source::Family && !m.tun.prefill_chunk.reason.empty());
     auto e = resolve_settings(Family::MiMo2, env_of({}));
   }
   // 4. Every override has a reason, differs from the default and names a real field.
@@ -290,16 +279,11 @@ int main(int argc, char **argv) {
   {
     for (Family f : {Family::MiMo2, Family::Ling, Family::Other, Family::Glm})
       CHECK(settings_findings(resolve_settings(f, env_of({}))).empty());
-    auto p = resolve_settings(Family::MiMo2, env_of({}), nullptr, {},
-                              {{"offload_pin", "false"}});
-    CHECK(settings_findings(p).size() == 1);
-    auto p2 = resolve_settings(Family::MiMo2, env_of({}), nullptr, {},
-                               {{"offload_pin", "false"},
-                                {"prefill_op_offload", "false"}});
-    CHECK(settings_findings(p2).empty());        // op-offload off: an unpinned arena is fine
     auto c = resolve_settings(Family::MiMo2, env_of({}), nullptr, {},
                               {{"prefill_chunk", "4"}});
     CHECK(settings_findings(c).size() == 1);
+    CHECK(min_prefill_batch(Family::MiMo2) == 8 && min_prefill_batch(Family::Ling) == 2 && min_prefill_batch(Family::Glm) == 64);
+    CHECK(settings_findings(resolve_settings(Family::Ling, env_of({}), nullptr, {}, {{"prefill_chunk", "4"}})).empty());
     auto st = resolve_settings(Family::Other, env_of({}), nullptr, {},
                                {{"preflight_strict", "true"}});
     CHECK(st.diag.preflight_strict.value == 1);
@@ -388,10 +372,12 @@ int main(int argc, char **argv) {
       });
     }
     std::string error;
-    CHECK(!validate_config({{"offload_policy", "seg"}}, {Family::Other, Family::Ling}, error));
+    CHECK(!validate_config({{"offload_store", "pool.gguf"}}, {Family::Other, Family::Ling}, error));
     error.clear();
-    CHECK(validate_config({{"offload_policy", "seg"}}, {Family::Other, Family::Ling, Family::Glm}, error));
+    CHECK(validate_config({{"offload_store", "pool.gguf"}}, {Family::Other, Family::Ling, Family::Glm}, error));
   }
+  for (const char *name : retired_graph_settings())
+    each_field([&](const auto &f) { CHECK(std::string(name) != f.name); });
   // 5. Defaults table vs the checked-in snapshot (a default change shows up in review).
   if (argc > 1) {
     std::ifstream in(argv[1]);

@@ -74,7 +74,7 @@ bool glm_dflash2_prepare(StreamingEngine &engine, std::string &error) {
     for (const auto &a : config.assumed) list += (list.empty() ? "" : "; ") + a;
     LOG_WARN("[DFLASH2] no config supplied for: %s -- the verified output is unaffected, "
              "but draft acceptance depends on these matching the checkpoint "
-             "(spec_dflash2_config = <config.json> sets them)\n", list.c_str());
+             "(a config.json beside the draft sets them)\n", list.c_str());
   }
   return true;
 }
@@ -149,9 +149,7 @@ bool glm_graph_dflash2_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
   }
 
   glm_dflash2::Options options;
-  options.device = engine.mtp_draft_device >= 0
-                       ? engine.mtp_draft_device
-                       : (engine.gpu_device_id >= 0 ? engine.gpu_device_id : 0);
+  options.device = engine.draft_device();
   options.capacity = max_position;
   options.device_budget = kDraftBudgetBytes;
   std::shared_ptr<StreamingEngine> borrowed(std::shared_ptr<void>(), &engine);

@@ -56,19 +56,19 @@ decode default to the graph; placement uses TOML `graph_device_expert_layers` /
 
 | Variable | Set to | Effect |
 | --- | --- | --- |
-| ~~`ZEROMOE_QWEN4EXP_FULL_GRAPH`~~ | removed | Full-graph prefill is the default. TOML `qwen4exp_full_graph = false` is the only opt-out; set the decode key false too for a fully layered fallback. |
-| ~~`ZEROMOE_QWEN4EXP_FULL_GRAPH_DECODE`~~ | removed | Full-graph decode is the default. TOML `qwen4exp_full_graph_decode = false` keeps graph prefill and selects layered decode. |
+| ~~`ZEROMOE_QWEN4EXP_FULL_GRAPH`~~ | removed | The full graph is always used for prefill. |
+| ~~`ZEROMOE_QWEN4EXP_FULL_GRAPH_DECODE`~~ | removed | The full graph is always used for decode. |
 | `ZEROMOE_QWEN4EXP_PREFILL_CHUNK` | Removed 2026-10-30 | Use llama.cpp-compatible `-ub/--ubatch-size` or TOML `prefill_batch_tokens`; the default remains whole-prompt prefill. |
-| `ZEROMOE_QWEN4EXP_PREFILL_OP_OFFLOAD` | Removed 2026-10-30 | Use shared TOML `graph_prefill_op_offload` or `--graph-prefill-op-offload`; the Qwen family default remains on. |
-| `ZEROMOE_QWEN4EXP_PREFILL_DEVICE_STATE` | unset | With TOML `qwen4exp_prefill_state_handoff = true`, set to `0` to keep zero-state inputs on host and upload them for prefill. This lower-VRAM fallback is disabled for prompt-cache/MTP and incompatible staging paths. |
-| `ZEROMOE_GGML_GPU_ROUTER` | Removed 2026-10-30 | Use TOML `moe_ggml_gpu_router`; this Qwen4Exp-only switch selects GPU router/top-k, while `false` keeps the host router. |
-| `ZEROMOE_GDN_PROJ_GGML` | Removed 2026-10-30 | Use TOML `gdn_proj_ggml = true` to enable fused GDN projections. The per-call CPU/GGML fallback remains. |
-| `ZEROMOE_GDN_FULL_GGML` | Removed 2026-10-30 | Use TOML `gdn_full_ggml = true` for the full GDN GGML graph; it requires `gdn_proj_ggml = true`. |
-| `ZEROMOE_HC_GGML` | Removed 2026-10-30 | Use TOML `hc_ggml = true` to select the Qwen4Exp GGML HC path; the CPU implementation remains the default and fallback. |
+| `ZEROMOE_QWEN4EXP_PREFILL_OP_OFFLOAD` | Removed 2026-10-30 | Use shared TOML `graph_prefill_op_offload` or `--graph-prefill-op-offload`; unset, Qwen copies experts to the GPU for prompt batches of 256 tokens or more. |
+| `ZEROMOE_QWEN4EXP_PREFILL_DEVICE_STATE` | Removed 2026-12-27 | It needed the state handoff, which is always off now. |
+| `ZEROMOE_GGML_GPU_ROUTER` | Removed 2026-10-30 | Always on for Qwen 3.8. |
+| `ZEROMOE_GDN_PROJ_GGML` | Removed 2026-10-30 | Always on for Qwen 3.8. |
+| `ZEROMOE_GDN_FULL_GGML` | Removed 2026-10-30 | Always on for Qwen 3.8. |
+| `ZEROMOE_HC_GGML` | Removed 2026-10-30 | Always on for Qwen 3.8. |
 | `ZEROMOE_QWEN_CPU_THREADS` | Removed 2026-10-29 | Use the shared `-t/--threads` option for CPU work across models. |
-| `ZEROMOE_QWEN4EXP_HOST_NODE` | off | Use the host-node CPU/GPU schedule (`flag_on`). Measured in [runtime-settings.md](runtime-settings.md). |
+| `ZEROMOE_QWEN4EXP_HOST_NODE` | off | Has no effect since `qwen4exp_cpu_offload` was removed (it was slower: [runtime-settings.md](runtime-settings.md)). |
 | `ZEROMOE_QWEN_HOST_NODE_THREADS` | Removed 2026-10-29 | Host-node CPU workers now share the global `-t/--threads` limit. |
-| `ZEROMOE_CUDA_SCHEDULE` | `auto` (`blocking` when `ZEROMOE_QWEN4EXP_HOST_NODE=1`) | CUDA synchronisation: `auto`, `blocking` or `spin`. Other values select the default. |
+| `ZEROMOE_CUDA_SCHEDULE` | Removed 2026-12-27 | Always CUDA's automatic mode, as in llama.cpp. |
 | `ZEROMOE_QWEN4EXP_EXPERT_PROMOTION` | Removed 2026-10-30 | Use TOML `expert_promotion` (`off`/`observe`/`on`); graph-native MTP enables promotion automatically. |
 | `ZEROMOE_PROMO_CAP`, `ZEROMOE_PROMO_BURST`, `ZEROMOE_PROMO_MIN_MISSES`, `ZEROMOE_PROMO_FREQ_WEIGHT`, `ZEROMOE_PROMO_DECAY_EVERY` | Removed 2026-10-30 | Use TOML `graph_promo_cap`, `graph_promo_burst`, `graph_promo_min_misses`, `graph_promo_freq_weight`, `graph_promo_decay_every` or the matching `--graph-promo-*` flags. Defaults 12, 20, 2, 4096, 16000000. |
 | `ZEROMOE_MTP_PREFILL_OVERLAP` | Removed 2026-10-30 | Use TOML `graph_mtp_prefill_overlap` or `--graph-mtp-prefill-overlap`; default off. |
@@ -79,7 +79,7 @@ decode default to the graph; placement uses TOML `graph_device_expert_layers` /
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `ZEROMOE_QWEN_GRAPH_REGISTER` | on for Qwen | Pin (register) the host expert arenas. Pinned copies run at about 10.6 GB/s against about 4.9 GB/s pageable, which cuts the per-request decode setup from about 3.9 s to 2.0 s. Set `0` to keep the arenas pageable, for machines where the pinned budget is too small. `ZEROMOE_QWEN_GRAPH_NO_REGISTER=1` also disables it. |
+| `ZEROMOE_QWEN_GRAPH_REGISTER` | Removed 2026-12-27 | Always on for Qwen, within the pinned-memory budget. Pin (register) the host expert arenas. Pinned copies run at about 10.6 GB/s against about 4.9 GB/s pageable, which cuts the per-request decode setup from about 3.9 s to 2.0 s. |
 | `ZEROMOE_QWEN4EXP_PHASE2_ALLOW_RISKY_ALLOC` | Removed 2026-10-30 | Phase-2 decode now always enforces the free-VRAM estimate plus 768 MiB margin before compact-arena allocation. |
 | `ZEROMOE_QWEN_SOFT_PIN_GIB` | Removed 2026-10-30 | Use TOML `graph_soft_pin_gib` or `--graph-soft-pin-gib`; default 6 GiB. Size of the expert tier that a prefill can release; `0` disables it. Currently Qwen full-graph decode, intended to generalize. |
 | `ZEROMOE_MEM_GUARD_FLOOR_MB` | 10240 | Experiment-only override for the MemAvailable stop floor (in MB); explicit values may lower it to 4608 MiB (4.5 GiB), but not below. The shipped long-prompt GLM recipe sets 16384, which raises the current 10 GiB default. |
@@ -96,7 +96,7 @@ The default Qwen recipe (`configs/qwen38-flash.toml`) does not set any of these.
 | `ZEROMOE_QWEN_EARLY_READY_RIDGE` | Path to a pilot ridge table. A missing or invalid file leaves the plain pilot. |
 | `ZEROMOE_QWEN_EARLY_READY_STAGE_LAYER`, `ZEROMOE_QWEN_EARLY_READY_STAGE_VERIFY` | Select stage layer (`all` or an integer) and enable output verification for the active staging checks. |
 | Retired: `ZEROMOE_QWEN_EARLY_READY_ROUTE_TRACE` | Route records now use `[EARLY-READY-ROUTE]` DEBUG log lines; `bench/option_b_topic_check.py` extracts them into route JSONL artifacts. |
-| `ZEROMOE_QWEN4EXP_PREFILL_STATE_HANDOFF` | Removed 2026-10-30 | Use TOML `qwen4exp_prefill_state_handoff`; the A/B script writes the key in a temporary config for each run. |
+| `ZEROMOE_QWEN4EXP_PREFILL_STATE_HANDOFF` | Removed 2026-10-30 | The handoff is always off (its TOML key was removed on 2026-12-27). |
 
 ## Expert offload (SSD and host memory)
 
@@ -143,7 +143,8 @@ These are model-specific. The model's own document (`docs/models/<model>.md`) is
 | `ZEROMOE_GDN_CHUNKED` | Removed 2026-10-30 | The unbenchmarked runtime chunked A/B path was retired; GDN uses its sequential recurrent path. The standalone chunk-form CPU helper remains covered by the mathematical reference test. |
 | `ZEROMOE_BENCH_SILENT` | Suppress per-token printing and per-token VRAM sampling in the timed path. |
 | `ZEROMOE_QWEN4EXP_MTP_WINDOW=0` | Force the graph-native Qwen MTP target to verify drafted tokens stepwise instead of in a multi-token window. ZeroMoE-specific correctness comparison; default uses the window derived from `spec_draft_n_max`. |
-| `ZEROMOE_GENERATED_TOKEN_FILE` | Write each generated token id to this file, one per line (truncated at step 0). For numerical comparisons. |
+| `ZEROMOE_GENERATED_TOKEN_FILE` | Write each generated token id to this file, one per line (truncated at step 0). For numerical comparisons. Works with a draft too (written at the end of the reply). |
+| `ZEROMOE_TEACHER_FORCE_TOKEN_FILE` | Decode these token ids instead of the model's own choice, to compare runs on the same text. With an MTP draft: greedy only, and the file must hold at least as many ids as requested. |
 | `ZEROMOE_DECODE_LOGITS_DUMP` | Dump decode logits to this file. Diagnostic. |
 | `ZEROMOE_PROBE_DUMP` | Tool-local offline predictor study: writes per-layer post-attention residuals and router scores for `bench/next_layer_probe_fit.py`; it is not a runtime predictor setting. |
 | `ZEROMOE_DUMP_ACTIVATION_LAYER`, `ZEROMOE_DUMP_ACTIVATION_EXPERT`, `ZEROMOE_DUMP_ACTIVATION_OUT` | Tool-local real-activation capture for the optional CPU quantization check. Selects one layer/expert and writes its input as raw float32; the output path defaults to `/tmp/real_activation.bin`. |

@@ -15,13 +15,8 @@ ram_preload_all_experts = false
 freeze_usage_stats = true
 pin_file = "ling-fullgraph-unused.pin"
 prefill_pin_file = "ling-fullgraph-unused-prefill.pin"
-pin_threshold = 0
-expert_fetch_threads = 2
-prefetch_worker_threads = 2
 omp_max_threads = 8
 drop_pages = true
-io_uring = false
-active_layer_capacity = 16
 
 [[gpus]]
 device_id = 0

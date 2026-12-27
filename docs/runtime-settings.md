@@ -7,6 +7,8 @@ interleaved repetitions. Methodology and raw results: `tests/option_b_split_reve
 
 ## `ZEROMOE_QWEN4EXP_HOST_NODE`
 
+**History only:** the settings it needs (`qwen4exp_cpu_offload*`) were removed on 2026-12-26 because it was slower. The variable has no effect.
+
 | | |
 |---|---|
 | Values | `1` enables. Unset or anything else = off (only the first character `1` counts). |
@@ -63,6 +65,8 @@ variables and `ZEROMOE_QWEN_HOST_NODE_THREADS` were removed.
 
 ## `ZEROMOE_CUDA_SCHEDULE`
 
+**History only:** removed on 2026-12-27; ZeroMoE always uses `auto`.
+
 | | |
 |---|---|
 | Values | `auto`, `blocking`, `spin`. Anything else, including unset or empty, selects the default. |
@@ -108,6 +112,8 @@ See `tests/option_b_split_reverify_howto.md` section 18 for measurements.
 
 A chunked prompt keeps the state at the end of each chunk in a device buffer, which the next chunk loads. Before
 2026-12-06 every chunk after the first started from zero state with this setting on.
+
+**History only:** `qwen4exp_prefill_state_handoff` was removed on 2026-12-27 and the handoff is always off (same speed, 0.8-1.5 GiB more VRAM).
 
 For Qwen full-graph inference, `qwen4exp_prefill_state_handoff = true` keeps
 prefill GDN state on the GPU for decode and defers host readback until a layered

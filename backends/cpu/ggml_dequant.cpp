@@ -8,6 +8,7 @@
 //
 // Type ids are ggml's GGML_TYPE_* values (identical to our GGUFType enum).
 #include "ggml-quants.h" // GGML_COMMON_DECL_C -> ggml-common.h + ggml.h
+#include "ggml-cpu.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -101,6 +102,9 @@ extern "C" int ggml_dequant_row(uint32_t type, const void *src, float *out,
   case 40:
     dequantize_row_nvfp4((const block_nvfp4 *)src, out, n);
     return 1;
+  case 41:
+    dequantize_row_q1_0((const block_q1_0 *)src, out, n);
+    return 1;
   case 42:
     dequantize_row_q2_0((const block_q2_0 *)src, out, n);
     return 1;
@@ -139,6 +143,9 @@ extern "C" int ggml_dequant_row(uint32_t type, const void *src, float *out,
 extern "C" int ggml_quantize_row_ref(uint32_t type, const float *src, void *dst,
                                      int64_t n) {
   switch (type) {
+  case 41:
+    quantize_row_q1_0_ref(src, (block_q1_0 *)dst, n);
+    return 1;
   case 10:
     quantize_row_q2_K_ref(src, (block_q2_K *)dst, n);
     return 1;
@@ -278,4 +285,33 @@ extern "C" int ggml_quantize_row_ref(uint32_t type, const float *src, void *dst,
   default:
     return 0;
   }
+}
+
+// y[m] = W[m] * x[m] for `n` matrices of O rows and I columns, with ggml's own CPU dot for the format: the fallback for formats
+// without a kernel in kernels_cpu.cpp. Equal x pointers next to each other are rounded once. False = ggml has no dot for it.
+bool ggml_matmul_grouped(uint32_t type_id, float *const *y, const float *const *x, const uint8_t *const *W, int n, int I, int O) {
+  if (type_id >= GGML_TYPE_COUNT || n < 1 || I <= 0 || O <= 0) return false;
+  const auto type = (ggml_type)type_id;
+  static const bool ready = [] { ggml_cpu_init(); return true; }();
+  (void)ready;
+  const ggml_type_traits_cpu *cpu = ggml_get_type_traits_cpu(type);
+  if (!cpu || !cpu->vec_dot || ggml_blck_size(type) <= 0 || I % ggml_blck_size(type)) return false;
+  const ggml_type act = cpu->vec_dot_type;
+  const auto from_float = act == GGML_TYPE_F32 ? nullptr : ggml_get_type_traits_cpu(act)->from_float;
+  if ((act != GGML_TYPE_F32 && !from_float) || I % ggml_blck_size(act)) return false;
+  const size_t row = ggml_row_size(type, I), act_row = ggml_row_size(act, I);
+  std::vector<uint8_t> rounded(act_row * (size_t)n);
+  std::vector<const void *> in((size_t)n);
+  for (int m = 0; m < n; ++m) {
+    if (act == GGML_TYPE_F32) in[(size_t)m] = x[m];
+    else if (m > 0 && x[m] == x[m - 1]) in[(size_t)m] = in[(size_t)m - 1];
+    else {
+      from_float(x[m], rounded.data() + act_row * (size_t)m, I);
+      in[(size_t)m] = rounded.data() + act_row * (size_t)m;
+    }
+  }
+#pragma omp parallel for collapse(2) schedule(static)
+  for (int m = 0; m < n; ++m)
+    for (int o = 0; o < O; ++o) cpu->vec_dot(I, y[m] + o, 0, W[m] + (size_t)o * row, 0, in[(size_t)m], 0, 1);
+  return true;
 }

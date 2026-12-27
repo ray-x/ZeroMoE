@@ -349,8 +349,8 @@ current MiMo implementation as the golden baseline. In order:
 
 These apply to every graph family by default, as skeleton behaviour, not as a MiMo setting:
 
-- **Embedding table on CPU/DDR.** `embedding_device = "auto"` keeps `token_embd.weight` out of the dense VRAM pool for every model
-  (every lookup reads the host copy); `"gpu"` forces the device copy. A family whose graph embeds on the GPU overrides
+- **Embedding table on CPU/DDR.** ZeroMoE always keeps `token_embd.weight` out of the dense VRAM pool for every model
+  (every lookup reads the host copy). A family whose graph embeds on the GPU overrides
   `FullGraphModel::embedding_on_gpu()`. The recorded MiMo A/B completed; Ling, DeepSeek-V4.1, Qwen and GLM-5.3
   have not been re-gated for this change. Baseline reruns are deferred at the user's request.
 - **Prefill VRAM area reuse (implemented, opt-in).** `PhaseExpertCache` adds a separate decode-hot allocation,
@@ -383,7 +383,7 @@ Implemented in the MiMo worktree:
   cache size; an exhausted fit remains zero instead of falling back to legacy auto allocation. Vault allocation
   is capped by measured free VRAM. Reserves retain their existing bases: total VRAM on a vault, free VRAM after
   dense allocation on a dual-role GPU.
-- `embedding_device` rejects unknown values, and cache reserves reject negative/non-finite/out-of-range values.
+- Cache reserves reject negative/non-finite/out-of-range values.
   `gguf_tool plan --embedding-device auto|cpu|gpu` uses the same embedding policy and reports the embedding
   bytes and payload-equivalent additional expert slots. Baseline configs and pin counts are not changed.
 - MiMo and GLM/Ling coverage preflight measures unique expert identities ready in DDR or mapped in VRAM after

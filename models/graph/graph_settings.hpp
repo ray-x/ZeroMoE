@@ -85,96 +85,52 @@ template <class T> struct Resolved {
 inline constexpr long kMimoMaxPrefillChunk = 4096;
 
 // Tunables: may change performance or numerics. Only these feed the drift hash.
+// A value that used to be a setting. Code reads it like a setting; nothing can change it.
+template <class T> struct Fixed { T value; };
+
 struct GraphSettings {
   Resolved<long> device_expert_layers;
   Resolved<long> device_expert_trailing;
   Resolved<long> phase_cache_mib;          // optional decode-only extension, 0 = disabled
   Resolved<long> phase_cache_reserve_mib;  // free VRAM kept for decode workspace
   Resolved<long> prefill_chunk;            // 0 = family/engine decides
-  Resolved<long> prefill_min_batch;
   Resolved<long> prefill_op_offload;       // -1 auto, 0 off, 1 on
-  Resolved<long> prefill_offload_min_tokens;
-  Resolved<long> prefill_moe_sub;          // rows per GPU expert slice in long prefill chunks, 0 = off
-  Resolved<long> offload_pinned_pct;
-  Resolved<long> offload_pin;              // bool
   Resolved<long> offload_async;            // bool
-  Resolved<long> offload_retarget;         // bool, default on
-  Resolved<long> offload_pin_transient;    // bool, default off
-  Resolved<long> offload_seed_par;
-  Resolved<long> offload_transient_par;
   Resolved<long> mem_guard_floor_mb;
   Resolved<long> dense_scratch_reserve_mb;
   Resolved<long> offload_first_layer;      // -1 = no offload tier
   Resolved<long> gpu_assist_slots;
   Resolved<std::string> assist_cost_us;  // "cpu,assist0,assist1" fixed per-expert costs for the balanced split
-  Resolved<long> use_gpu1;                 // bool
   // GLM graph offload tier (GLM-5.x, GLM-DSA, Ling); MiMo's own knobs are the fields above.
-  Resolved<long> offload_thp;              // bool: huge pages for the arena
   Resolved<long> offload_split_reads;      // bool
   Resolved<long> offload_byte_cap;         // bool: pool capacity counted in bytes
   Resolved<long> offload_pin_dma;          // -1 = pin when GPU assist is on, 0 off, 1 on
-  Resolved<long> offload_seed_gpu1_hot;    // bool
   // GLM graph lane / staging switches.
   Resolved<long> early_ready;              // -1 = on when the layer has overlap work, 0 off, 1 forced
-  Resolved<long> early_ready_skip_all_hot;
-  Resolved<long> early_ready_async_output;
-  Resolved<long> early_ready_prelaunch;  // launch the GPU split after the lane before the lane runs (ggml patch host-node/0004); default off, experimental
-  Resolved<long> early_ready_resident_tables;
-  Resolved<long> early_ready_stage_verify;
   Resolved<long> early_ready_all_split;
-  Resolved<long> early_ready_predict;
-  Resolved<long> early_ready_predict_layer;
-  Resolved<std::string> early_ready_stage_layer;
-  Resolved<std::string> early_ready_ridge;
   Resolved<long> split_load, lane_with_gpu1, pilot_copy;  // bool, on by default
   Resolved<long> dynamic_cache;                          // bool, off by default
-  Resolved<long> ingraph_moe;
   Resolved<long> pilot_stage;
   Resolved<long> pilot_prefetch;
-  Resolved<long> assist_device;
-  Resolved<long> assist2_device;
   Resolved<long> prefill_gpu1;
-  Resolved<long> cpu_lm_head;
   Resolved<long> dsa_cpu_lane;
-  Resolved<long> sparse_decode_reserve;
-  Resolved<long> prefill_prefetch;
   Resolved<double> prefill_split;
-  Resolved<long> prefill_ahead;
-  Resolved<long> promote_budget;
-  Resolved<long> window_assist_slots;
-  Resolved<long> window_assist2_slots;
   Resolved<double> gpu1_hot_gib;
-  Resolved<double> core_hot_gib;
   Resolved<std::string> gpu1_whole_layers;  // Qwen: comma list of layers whose every expert not on GPU 0 goes to GPU 1 (first claim on graph_gpu1_hot_gib)
   Resolved<std::string> remote_experts;     // Qwen: host:port of an expert_worker serving the gpu1 pool (empty = off)
   Resolved<std::string> remote_expert_set;
-  Resolved<double> graph_pin_gb;
-  Resolved<double> graph_resident_gb;
   Resolved<long> gpu_assist2_slots;
   Resolved<double> offload_pinned_fraction;
-  Resolved<double> offload_probation_fraction;
-  Resolved<std::string> offload_policy;    // "lru" or "seg"
   Resolved<std::string> offload_mirror, offload_store, offload_model;
   Resolved<double> offload_ddr_gib;        // < 0 = auto
   Resolved<std::string> offload_usage_file;
-  Resolved<std::string> route_tap;
-  Resolved<std::string> full_graph_usage_file;
-  Resolved<std::string> offload_evict;
-  Resolved<std::string> cuda_schedule;
   Resolved<std::string> gpu1_layers;
   Resolved<long> gpu1_min_layer;
   // Soft pin tier for split expert arenas (decode only): GiB of the last layers'
   // experts kept in separately freeable buffers so prefill can reclaim them.
-  Resolved<double> soft_pin_gib;
   // Qwen4Exp adaptive expert promotion (docs/design/expert-promotion.md).
-  Resolved<long> promo_cap;          // promotions per committed token
   Resolved<long> decode_reserve_trim_mib;  // Qwen4Exp: MiB taken off the decode-time VRAM reserves so the hot set can use them
-  Resolved<long> promo_burst;        // extra promotions per step during the burst window
-  Resolved<long> promo_min_misses;   // misses before an expert becomes a promotion candidate
-  Resolved<long> promo_freq_weight;  // eviction-score weight for hit counts
-  Resolved<long> promo_decay_every;  // halve all hit counts after this many hits
   // Qwen4Exp graph-native MTP: overlap the draft setup with prompt prefill.
-  Resolved<long> mtp_prefill_overlap;
   Resolved<std::string> mtp_draft_vocab;  // Qwen4Exp graph-native MTP: file of u32 token ids the draft head scores (empty = the whole vocabulary)
   // Qwen4Exp graph-native MTP: score the TARGET head on the same token subset
   // too, scattering its logits into a persistent -1e30-floored full-vocabulary
@@ -188,55 +144,97 @@ struct GraphSettings {
   Resolved<long> decode_topk;  // Qwen4Exp: device top-k width for decode logits (0 = off)
   Resolved<std::string> dense_requant;
   Resolved<long> mtp_prompt_window;  // draft catches up on only the last N prompt tokens (0 = all)
-  Resolved<long> mtp_cpu_experts;
   // Graph allocator admission floor in MiB. 0 leaves the built-in default
   // (family-specific). Replaces the family-specific alloc-floor env knobs.
   Resolved<long> alloc_floor_mib;
-  Resolved<long> storage_timeout_ms;
-  Resolved<long> ring_spin_us;
-  Resolved<long> ple_row_cache;
-  Resolved<long> batch_d2d_unpack;
-  Resolved<long> shared_cpu_oracle;
-  Resolved<long> hc_async_readback;
-  Resolved<long> hc_disable_fused_post;
-  Resolved<long> router_compare;
-  Resolved<long> disable_router_bf16;
-  Resolved<long> wuv_int8;
-  Resolved<long> device_route;
-  Resolved<long> adaptive_policy;
-  Resolved<long> prefill_device_state;
-  Resolved<long> host_node;
-  Resolved<long> graph_host_offset;
-  Resolved<long> graph_mlock;
-  Resolved<long> graph_register;
-  Resolved<long> mtp_window;
-  Resolved<long> partial_gate_up;
-  Resolved<long> decode_kv_capacity;
-  Resolved<long> outproj_gpu;
-  Resolved<long> native_f32_graph;
-  Resolved<long> decode_gpu_hc;
   Resolved<long> gpu_prefill;
   Resolved<long> cache_moe_graph;
   Resolved<long> cache_moe_decode;
   Resolved<long> cache_moe_async_upload;
-  Resolved<long> cache_moe_async_bounce_upload;
   Resolved<long> cache_moe_cpu_cold;
   Resolved<long> cache_moe_cpu_cold_decode;
-  Resolved<long> full_graph_decode;
-  Resolved<long> full_graph_use_ram_cache;
   // DeepSeek V4.1 Engram (conditional-memory) table storage:
   // -1 = auto (default): mmap if DDR has room for MoE + >=40% of Engram,
   //      else buffered on-demand reads with bounded LRU cache.
   // 0 = mmap NVMe, 1 = buffered on-demand reads with bounded LRU cache.
   Resolved<long> engram_storage_mode;
   Resolved<long> engram_cache_mb;   // 0 = default row count (8192) for mode 1
-  Resolved<long> pilot_k;
-  Resolved<long> pilot_cold_k;
-  Resolved<long> pilot_gate;
-  Resolved<double> pilot_ddr_threshold;
-  Resolved<double> pilot_vram_threshold;
-  Resolved<long> pilot_gate_min_samples;
-  Resolved<long> pilot_promote_mode;
+  // No longer settings: one value for every model and machine (retired_graph_settings()).
+  static constexpr Fixed<long> early_ready_prelaunch{0};  // Qwen: no gain (docs/design/qwen-launch-hiding.md)
+  static constexpr Fixed<long> early_ready_predict{0};
+  static constexpr Fixed<long> decode_gpu_hc{1};          // DeepSeek V4.1
+  static constexpr Fixed<long> prefill_offload_min_tokens{256};
+  static constexpr Fixed<long> offload_pinned_pct{50};
+  static constexpr Fixed<long> offload_pin{1};              // bool
+  static constexpr Fixed<long> offload_retarget{1};         // bool, default on
+  static constexpr Fixed<long> offload_pin_transient{0};    // bool, default off
+  static constexpr Fixed<long> offload_seed_par{8};
+  static constexpr Fixed<long> offload_transient_par{8};
+  static constexpr Fixed<long> use_gpu1{1};                 // bool
+  static constexpr Fixed<long> ingraph_moe{1};
+  static constexpr Fixed<long> offload_thp{0};              // bool: huge pages for the arena
+  static constexpr Fixed<long> offload_seed_gpu1_hot{1};    // bool
+  static constexpr Fixed<long> early_ready_async_output{1};
+  static constexpr Fixed<long> early_ready_resident_tables{1};
+  static constexpr Fixed<long> early_ready_stage_verify{0};
+  static constexpr Fixed<long> early_ready_predict_layer{-1};
+  static constexpr Fixed<long> assist_device{-1};
+  static constexpr Fixed<long> assist2_device{-1};
+  static constexpr Fixed<long> sparse_decode_reserve{1024};
+  static constexpr Fixed<long> prefill_prefetch{-1};
+  static constexpr Fixed<long> promote_budget{0};
+  static constexpr Fixed<long> prefill_ahead{2};
+  static constexpr Fixed<long> cpu_lm_head{0};
+  static constexpr Fixed<long> promo_freq_weight{4096};  // eviction-score weight for hit counts
+  static constexpr Fixed<long> promo_decay_every{16000000};  // halve all hit counts after this many hits
+  static constexpr Fixed<long> mtp_prefill_overlap{0};
+  static constexpr Fixed<long> storage_timeout_ms{100};
+  static constexpr Fixed<long> ring_spin_us{0};
+  static constexpr Fixed<long> ple_row_cache{1};
+  static constexpr Fixed<long> batch_d2d_unpack{0};
+  static constexpr Fixed<long> shared_cpu_oracle{0};
+  static constexpr Fixed<long> hc_async_readback{0};
+  static constexpr Fixed<long> hc_disable_fused_post{0};
+  static constexpr Fixed<long> router_compare{0};
+  static constexpr Fixed<long> device_route{0};
+  static constexpr Fixed<long> adaptive_policy{0};
+  static constexpr Fixed<long> wuv_int8{0};
+  static constexpr Fixed<long> disable_router_bf16{0};
+  static constexpr Fixed<long> host_node{0};
+  static constexpr Fixed<long> graph_host_offset{32};
+  static constexpr Fixed<long> graph_mlock{0};
+  static constexpr Fixed<long> mtp_window{1};
+  static constexpr Fixed<long> partial_gate_up{0};
+  static constexpr Fixed<long> decode_kv_capacity{2048};
+  static constexpr Fixed<long> outproj_gpu{1};
+  static constexpr Fixed<long> native_f32_graph{0};
+  static constexpr Fixed<long> pilot_k{0};
+  static constexpr Fixed<long> pilot_cold_k{0};
+  static constexpr Fixed<long> pilot_gate{1};
+  static constexpr Fixed<long> pilot_gate_min_samples{30};
+  static constexpr Fixed<long> pilot_promote_mode{0};
+  static constexpr Fixed<double> offload_probation_fraction{0.25};
+  static constexpr Fixed<double> pilot_ddr_threshold{0.5};
+  static constexpr Fixed<double> pilot_vram_threshold{0.9};
+  static constexpr Fixed<double> soft_pin_gib{6.0};
+  static constexpr Fixed<double> core_hot_gib{-1.0};
+  static constexpr Fixed<double> graph_pin_gb{0.0};
+  static constexpr Fixed<double> graph_resident_gb{0.0};
+  static inline const Fixed<std::string> route_tap{""};
+  static inline const Fixed<std::string> full_graph_usage_file{""};
+  static inline const Fixed<std::string> offload_evict{"dontneed"};
+  static inline const Fixed<std::string> early_ready_stage_layer{""};
+  static inline const Fixed<std::string> early_ready_ridge{""};
+  static constexpr Fixed<long> window_assist_slots{6};
+  static constexpr Fixed<long> window_assist2_slots{2};
+  static constexpr Fixed<long> promo_cap{12};          // promotions per committed token
+  static constexpr Fixed<long> promo_burst{20};        // extra promotions per step during the burst window
+  static constexpr Fixed<long> promo_min_misses{2};   // misses before an expert becomes a promotion candidate
+  static constexpr Fixed<long> prefill_device_state{1};
+  static constexpr Fixed<long> cache_moe_async_bounce_upload{0};
+  static constexpr Fixed<long> full_graph_decode{1};
+  static constexpr Fixed<long> full_graph_use_ram_cache{0};
+  static inline const Fixed<std::string> offload_policy{"lru"};    // "lru" or "seg"
 };
 
 // Diagnostics: never hashed, never drift-checked.
@@ -266,6 +264,32 @@ using ConfigValues = std::map<std::string, std::string>;
 using CliValues = std::map<std::string, std::string>;
 
 enum class Parse { IntStrict, IntAtoi, FlagOn, FlagUnlessOff, TriState, EqualsOne, RealOrAuto, Text };
+
+// Names of removed settings. A config that still sets one starts, with a warning.
+inline const std::vector<const char *> &retired_graph_settings() {
+  static const std::vector<const char *> names = {
+      "adaptive_policy", "assist2_device", "assist_device", "batch_d2d_unpack", "cache_moe_async_bounce_upload",
+      "core_hot_gib", "cpu_lm_head", "cuda_schedule", "decode_gpu_hc", "decode_kv_capacity",
+      "device_route", "disable_router_bf16", "early_ready_async_output", "early_ready_predict", "early_ready_predict_layer",
+      "early_ready_prelaunch", "early_ready_resident_tables", "early_ready_ridge", "early_ready_skip_all_hot", "early_ready_stage_layer",
+      "early_ready_stage_verify", "full_graph_decode", "full_graph_usage_file", "full_graph_use_ram_cache", "graph_host_offset",
+      "graph_mlock", "graph_pin_gb", "graph_register", "graph_resident_gb", "hc_async_readback",
+      "hc_disable_fused_post", "host_node", "ingraph_moe", "mtp_prefill_overlap", "mtp_window",
+      "native_f32_graph", "offload_evict", "offload_pin", "offload_pin_transient", "offload_pinned_pct",
+      "offload_policy", "offload_probation_fraction", "offload_retarget", "offload_seed_gpu1_hot", "offload_seed_par",
+      "offload_thp", "offload_transient_par", "outproj_gpu", "partial_gate_up", "pilot_cold_k",
+      "pilot_ddr_threshold", "pilot_gate", "pilot_gate_min_samples", "pilot_k", "pilot_promote_mode",
+      "pilot_vram_threshold", "ple_row_cache", "prefill_ahead", "prefill_device_state", "prefill_min_batch",
+      "prefill_moe_sub", "prefill_offload_min_tokens", "prefill_prefetch", "promo_burst", "promo_cap",
+      "promo_decay_every", "promo_freq_weight", "promo_min_misses", "promote_budget", "ring_spin_us",
+      "route_tap", "router_compare", "shared_cpu_oracle", "soft_pin_gib", "sparse_decode_reserve",
+      "storage_timeout_ms", "use_gpu1", "window_assist2_slots", "window_assist_slots", "wuv_int8"};
+  return names;
+}
+inline bool is_retired_graph_setting(const std::string &name) {
+  for (const char *n : retired_graph_settings()) if (name == n) return true;
+  return false;
+}
 
 struct Alias {
   const char *env;
@@ -310,29 +334,11 @@ inline const std::vector<Field<long>> &long_fields() {
        kClaimAll, {}, false},
       {"prefill_chunk", ZEROMOE_SETTINGS_REF(tun.prefill_chunk), 0, Parse::IntAtoi,
        claims_for(F::MiMo2, F::Ling, F::Glm, F::Other, F::NemoChonk), {}, false},
-      {"prefill_min_batch", ZEROMOE_SETTINGS_REF(tun.prefill_min_batch), 64, Parse::IntStrict,
-       claims_for(F::MiMo2, F::Ling), {}, false},
       {"prefill_op_offload", ZEROMOE_SETTINGS_REF(tun.prefill_op_offload), -1, Parse::TriState,
        claims_for(F::MiMo2, F::Glm, F::Qwen, F::NemoChonk),
        {}, false},
-      {"prefill_offload_min_tokens", ZEROMOE_SETTINGS_REF(tun.prefill_offload_min_tokens), 256, Parse::IntStrict,
-       claims_for(F::MiMo2, F::NemoChonk), {}, false},
-      {"prefill_moe_sub", ZEROMOE_SETTINGS_REF(tun.prefill_moe_sub), 2048, Parse::IntStrict,
-       claims_for(F::MiMo2, F::Glm, F::Ling), {}, false},
-      {"offload_pinned_pct", ZEROMOE_SETTINGS_REF(tun.offload_pinned_pct), 50, Parse::IntStrict,
-       claims_for(F::MiMo2, F::NemoChonk), {}, false},
-      {"offload_pin", ZEROMOE_SETTINGS_REF(tun.offload_pin), 1, Parse::FlagUnlessOff,
-       claims_for(F::MiMo2, F::NemoChonk), {}, false},
       {"offload_async", ZEROMOE_SETTINGS_REF(tun.offload_async), 0, Parse::FlagOn,
        claims_for(F::Glm), {}, false},
-      {"offload_retarget", ZEROMOE_SETTINGS_REF(tun.offload_retarget), 1, Parse::FlagUnlessOff,
-       kClaimAll, {}, false},
-      {"offload_pin_transient", ZEROMOE_SETTINGS_REF(tun.offload_pin_transient), 0, Parse::FlagOn,
-       kClaimAll, {}, false},
-      {"offload_seed_par", ZEROMOE_SETTINGS_REF(tun.offload_seed_par), 8, Parse::IntStrict,
-       kClaimAll, {}, false},
-      {"offload_transient_par", ZEROMOE_SETTINGS_REF(tun.offload_transient_par), 8, Parse::IntStrict,
-       kClaimAll, {}, false},
       {"mem_guard_floor_mb", ZEROMOE_SETTINGS_REF(tun.mem_guard_floor_mb), -1, Parse::IntAtoi,
        kClaimAll, {}, false},
       {"dense_scratch_reserve_mb", ZEROMOE_SETTINGS_REF(tun.dense_scratch_reserve_mb), 256, Parse::IntStrict,
@@ -342,39 +348,17 @@ inline const std::vector<Field<long>> &long_fields() {
       {"gpu_assist_slots", ZEROMOE_SETTINGS_REF(tun.gpu_assist_slots), 0, Parse::IntStrict,
        claims_for(F::MiMo2, F::Glm, F::NemoChonk),
        {}, false},
-      {"use_gpu1", ZEROMOE_SETTINGS_REF(tun.use_gpu1), 1, Parse::FlagUnlessOff,
-       claims_for(F::MiMo2), {}, false},
-      {"ingraph_moe", ZEROMOE_SETTINGS_REF(tun.ingraph_moe), 1, Parse::FlagUnlessOff,
-       claims_for(F::MiMo2), {}, false},
-      {"offload_thp", ZEROMOE_SETTINGS_REF(tun.offload_thp), 0, Parse::EqualsOne,
-       claims_for(F::Glm), {}, false},
       {"offload_split_reads", ZEROMOE_SETTINGS_REF(tun.offload_split_reads), 0, Parse::EqualsOne,
        claims_for(F::Glm), {}, false},
       {"offload_byte_cap", ZEROMOE_SETTINGS_REF(tun.offload_byte_cap), 0, Parse::EqualsOne,
        claims_for(F::Glm), {}, false},
       {"offload_pin_dma", ZEROMOE_SETTINGS_REF(tun.offload_pin_dma), -1, Parse::EqualsOne,
        claims_for(F::Glm), {}, false},
-      {"offload_seed_gpu1_hot", ZEROMOE_SETTINGS_REF(tun.offload_seed_gpu1_hot), 1, Parse::EqualsOne,
-       claims_for(F::Glm), {}, false},
       {"early_ready", ZEROMOE_SETTINGS_REF(tun.early_ready), -1, Parse::TriState,
        claims_for(F::Glm, F::NemoChonk), {}, false},
-      {"early_ready_skip_all_hot", ZEROMOE_SETTINGS_REF(tun.early_ready_skip_all_hot), 0, Parse::FlagOn,
-       claims_for(Family::Other, Family::MiMo2, Family::Ling, Family::Glm, Family::Qwen), {}, false},
-      {"early_ready_async_output", ZEROMOE_SETTINGS_REF(tun.early_ready_async_output), 1, Parse::FlagUnlessOff,
-       claims_for(Family::Qwen), {}, false},
-      {"early_ready_resident_tables", ZEROMOE_SETTINGS_REF(tun.early_ready_resident_tables), 1, Parse::FlagUnlessOff,
-       claims_for(Family::Qwen), {}, false},
-      {"early_ready_stage_verify", ZEROMOE_SETTINGS_REF(tun.early_ready_stage_verify), 0, Parse::FlagOn,
-       claims_for(Family::Qwen), {}, false},
       {"early_ready_all_split", ZEROMOE_SETTINGS_REF(tun.early_ready_all_split), 1, Parse::FlagUnlessOff,
        claims_for(Family::Qwen), {}, false},
       {"decode_topk", ZEROMOE_SETTINGS_REF(tun.decode_topk), 0, Parse::IntStrict,
-       claims_for(Family::Qwen), {}, false},
-      {"early_ready_prelaunch", ZEROMOE_SETTINGS_REF(tun.early_ready_prelaunch), 0, Parse::FlagOn,
-       claims_for(Family::Qwen), {}, false},
-      {"early_ready_predict", ZEROMOE_SETTINGS_REF(tun.early_ready_predict), 0, Parse::FlagOn,
-       claims_for(Family::Qwen), {}, false},
-      {"early_ready_predict_layer", ZEROMOE_SETTINGS_REF(tun.early_ready_predict_layer), -1, Parse::IntAtoi,
        claims_for(Family::Qwen), {}, false},
       {"split_load", ZEROMOE_SETTINGS_REF(tun.split_load), 1, Parse::FlagUnlessOff,
        claims_for(F::Glm), {}, false},
@@ -388,48 +372,16 @@ inline const std::vector<Field<long>> &long_fields() {
        claims_for(F::Glm), {}, false},
       {"pilot_prefetch", ZEROMOE_SETTINGS_REF(tun.pilot_prefetch), 0, Parse::IntStrict,
        claims_for(F::Glm), {}, false},
-      {"assist_device", ZEROMOE_SETTINGS_REF(tun.assist_device), -1, Parse::IntAtoi,
-       claims_for(F::Glm), {}, false},
-      {"assist2_device", ZEROMOE_SETTINGS_REF(tun.assist2_device), -1, Parse::IntAtoi,
-       claims_for(F::Glm), {}, false},
       {"prefill_gpu1", ZEROMOE_SETTINGS_REF(tun.prefill_gpu1), 1, Parse::FlagUnlessOff,
        claims_for(F::Glm), {}, false},
       {"gpu1_min_layer", ZEROMOE_SETTINGS_REF(tun.gpu1_min_layer), 0, Parse::IntStrict,
        claims_for(F::Glm, F::Qwen), {}, false},
       {"dsa_cpu_lane", ZEROMOE_SETTINGS_REF(tun.dsa_cpu_lane), 0, Parse::FlagOn,
        claims_for(F::Glm), {}, false},
-      {"sparse_decode_reserve", ZEROMOE_SETTINGS_REF(tun.sparse_decode_reserve), 1024, Parse::IntStrict,
-       claims_for(F::Glm), {}, false},
-      {"prefill_prefetch", ZEROMOE_SETTINGS_REF(tun.prefill_prefetch), -1, Parse::TriState,
-       claims_for(F::Glm), {}, false},
-      {"promote_budget", ZEROMOE_SETTINGS_REF(tun.promote_budget), 0, Parse::IntStrict,
-       claims_for(Family::Glm), {}, false},
-      {"window_assist_slots", ZEROMOE_SETTINGS_REF(tun.window_assist_slots), 6, Parse::IntStrict,
-       claims_for(Family::Glm, Family::NemoChonk), {}, false},
-      {"window_assist2_slots", ZEROMOE_SETTINGS_REF(tun.window_assist2_slots), 2, Parse::IntStrict,
-       claims_for(Family::Glm, Family::NemoChonk), {}, false},
-      {"prefill_ahead", ZEROMOE_SETTINGS_REF(tun.prefill_ahead), 2, Parse::IntStrict,
-       claims_for(F::Glm), {}, false},
-      {"cpu_lm_head", ZEROMOE_SETTINGS_REF(tun.cpu_lm_head), 0, Parse::FlagOn,
-       claims_for(F::Glm), {}, false},
       {"gpu_assist2_slots", ZEROMOE_SETTINGS_REF(tun.gpu_assist2_slots), 1, Parse::IntAtoi,
        claims_for(F::Glm, F::MiMo2, F::NemoChonk),
        {}, false},
-      {"promo_cap", ZEROMOE_SETTINGS_REF(tun.promo_cap), 12, Parse::IntStrict,
-       claims_for(Family::Qwen), {}, false},
       {"decode_reserve_trim_mib", ZEROMOE_SETTINGS_REF(tun.decode_reserve_trim_mib), 0, Parse::IntStrict,
-       claims_for(Family::Qwen), {}, false},
-      {"promo_burst", ZEROMOE_SETTINGS_REF(tun.promo_burst), 20, Parse::IntStrict,
-       claims_for(Family::Qwen), {}, false},
-      {"promo_min_misses", ZEROMOE_SETTINGS_REF(tun.promo_min_misses), 2, Parse::IntStrict,
-       claims_for(Family::Qwen), {}, false},
-      {"promo_freq_weight", ZEROMOE_SETTINGS_REF(tun.promo_freq_weight), 4096, Parse::IntStrict,
-       claims_for(Family::Qwen), {}, false},
-      {"promo_decay_every", ZEROMOE_SETTINGS_REF(tun.promo_decay_every), 16000000, Parse::IntStrict,
-       claims_for(Family::Qwen), {}, false},
-      {"mtp_cpu_experts", ZEROMOE_SETTINGS_REF(tun.mtp_cpu_experts), 0, Parse::FlagOn,
-       claims_for(Family::Glm, Family::NemoChonk), {}, false},
-      {"mtp_prefill_overlap", ZEROMOE_SETTINGS_REF(tun.mtp_prefill_overlap), 0, Parse::FlagOn,
        claims_for(Family::Qwen), {}, false},
       {"mtp_target_head_subset", ZEROMOE_SETTINGS_REF(tun.mtp_target_head_subset), 1, Parse::FlagOn,
        claims_for(Family::Qwen), {}, false},
@@ -437,52 +389,6 @@ inline const std::vector<Field<long>> &long_fields() {
        claims_for(Family::Qwen, Family::NemoChonk), {}, false},
       {"alloc_floor_mib", ZEROMOE_SETTINGS_REF(tun.alloc_floor_mib), 1024, Parse::IntStrict,
        claims_for(F::Qwen, F::Glm, F::Other), {}, false},
-      {"storage_timeout_ms", ZEROMOE_SETTINGS_REF(tun.storage_timeout_ms), 100, Parse::IntStrict,
-       claims_for(Family::Qwen), {}, false},
-      {"ring_spin_us", ZEROMOE_SETTINGS_REF(tun.ring_spin_us), 0, Parse::IntStrict,
-       claims_for(Family::Qwen), {}, false},
-      {"ple_row_cache", ZEROMOE_SETTINGS_REF(tun.ple_row_cache), 1, Parse::FlagUnlessOff,
-       claims_for(Family::Qwen), {}, false},
-      {"batch_d2d_unpack", ZEROMOE_SETTINGS_REF(tun.batch_d2d_unpack), 0, Parse::FlagOn,
-       claims_for(Family::Qwen), {}, false},
-      {"shared_cpu_oracle", ZEROMOE_SETTINGS_REF(tun.shared_cpu_oracle), 0, Parse::FlagOn,
-       claims_for(Family::Qwen), {}, false},
-      {"hc_async_readback", ZEROMOE_SETTINGS_REF(tun.hc_async_readback), 0, Parse::FlagOn,
-       claims_for(Family::Qwen), {}, false},
-      {"hc_disable_fused_post", ZEROMOE_SETTINGS_REF(tun.hc_disable_fused_post), 0, Parse::FlagOn,
-       claims_for(Family::Qwen), {}, false},
-      {"router_compare", ZEROMOE_SETTINGS_REF(tun.router_compare), 0, Parse::FlagOn,
-       claims_for(Family::Qwen), {}, false},
-      {"device_route", ZEROMOE_SETTINGS_REF(tun.device_route), 0, Parse::FlagOn,
-       claims_for(Family::Qwen), {}, false},
-      {"adaptive_policy", ZEROMOE_SETTINGS_REF(tun.adaptive_policy), 0, Parse::FlagOn,
-       claims_for(Family::Qwen), {}, false},
-      {"wuv_int8", ZEROMOE_SETTINGS_REF(tun.wuv_int8), 0, Parse::FlagOn,
-       kClaimAll, {}, false},
-      {"disable_router_bf16", ZEROMOE_SETTINGS_REF(tun.disable_router_bf16), 0, Parse::FlagOn,
-       claims_for(Family::Qwen), {}, false},
-      {"prefill_device_state", ZEROMOE_SETTINGS_REF(tun.prefill_device_state), 1, Parse::FlagUnlessOff,
-       claims_for(Family::Qwen), {}, false},
-      {"host_node", ZEROMOE_SETTINGS_REF(tun.host_node), 0, Parse::FlagOn,
-       claims_for(Family::Qwen), {}, false},
-      {"graph_host_offset", ZEROMOE_SETTINGS_REF(tun.graph_host_offset), 32, Parse::IntStrict,
-       claims_for(Family::Qwen), {}, false},
-      {"graph_mlock", ZEROMOE_SETTINGS_REF(tun.graph_mlock), 0, Parse::FlagOn,
-       claims_for(Family::Qwen), {}, false},
-      {"graph_register", ZEROMOE_SETTINGS_REF(tun.graph_register), 0, Parse::FlagOn,
-       claims_for(Family::Qwen), {}, false},
-      {"mtp_window", ZEROMOE_SETTINGS_REF(tun.mtp_window), 1, Parse::FlagUnlessOff,
-       claims_for(Family::Qwen), {}, false},
-      {"partial_gate_up", ZEROMOE_SETTINGS_REF(tun.partial_gate_up), 0, Parse::FlagOn,
-       claims_for(Family::Qwen), {}, false},
-      {"decode_kv_capacity", ZEROMOE_SETTINGS_REF(tun.decode_kv_capacity), 2048, Parse::IntStrict,
-       claims_for(Family::Qwen), {}, false},
-      {"outproj_gpu", ZEROMOE_SETTINGS_REF(tun.outproj_gpu), 1, Parse::FlagUnlessOff,
-       claims_for(Family::Other), {}, false},
-      {"native_f32_graph", ZEROMOE_SETTINGS_REF(tun.native_f32_graph), 0, Parse::FlagOn,
-       claims_for(Family::Other), {}, false},
-      {"decode_gpu_hc", ZEROMOE_SETTINGS_REF(tun.decode_gpu_hc), 1, Parse::FlagUnlessOff,
-       claims_for(Family::Other), {}, false},
       {"gpu_prefill", ZEROMOE_SETTINGS_REF(tun.gpu_prefill), 0, Parse::FlagOn,
        claims_for(Family::Other), {}, false},
       {"cache_moe_graph", ZEROMOE_SETTINGS_REF(tun.cache_moe_graph), 0, Parse::FlagOn,
@@ -491,29 +397,13 @@ inline const std::vector<Field<long>> &long_fields() {
        claims_for(Family::Other), {}, false},
       {"cache_moe_async_upload", ZEROMOE_SETTINGS_REF(tun.cache_moe_async_upload), 0, Parse::FlagOn,
        claims_for(Family::Other), {}, false},
-      {"cache_moe_async_bounce_upload", ZEROMOE_SETTINGS_REF(tun.cache_moe_async_bounce_upload), 0, Parse::FlagOn,
-       claims_for(Family::Other), {}, false},
       {"cache_moe_cpu_cold", ZEROMOE_SETTINGS_REF(tun.cache_moe_cpu_cold), 0, Parse::FlagOn,
        claims_for(Family::Other), {}, false},
       {"cache_moe_cpu_cold_decode", ZEROMOE_SETTINGS_REF(tun.cache_moe_cpu_cold_decode), 1, Parse::FlagOn,
        claims_for(Family::Other), {}, false},
-      {"full_graph_decode", ZEROMOE_SETTINGS_REF(tun.full_graph_decode), 1, Parse::FlagUnlessOff,
-       claims_for(Family::Other), {}, false},
-      {"full_graph_use_ram_cache", ZEROMOE_SETTINGS_REF(tun.full_graph_use_ram_cache), 0, Parse::FlagOn,
-       kClaimAll, {}, false},
       {"engram_storage_mode", ZEROMOE_SETTINGS_REF(tun.engram_storage_mode), -1, Parse::IntStrict,
        claims_for(Family::Other), {}, false},
       {"engram_cache_mb", ZEROMOE_SETTINGS_REF(tun.engram_cache_mb), 0, Parse::IntStrict,
-       claims_for(Family::Other), {}, false},
-      {"pilot_k", ZEROMOE_SETTINGS_REF(tun.pilot_k), 0, Parse::IntStrict,
-       claims_for(Family::Other), {}, false},
-      {"pilot_cold_k", ZEROMOE_SETTINGS_REF(tun.pilot_cold_k), 0, Parse::IntStrict,
-       claims_for(Family::Other), {}, false},
-      {"pilot_gate", ZEROMOE_SETTINGS_REF(tun.pilot_gate), 1, Parse::FlagUnlessOff,
-       claims_for(Family::Other), {}, false},
-      {"pilot_gate_min_samples", ZEROMOE_SETTINGS_REF(tun.pilot_gate_min_samples), 30, Parse::IntStrict,
-       claims_for(Family::Other), {}, false},
-      {"pilot_promote_mode", ZEROMOE_SETTINGS_REF(tun.pilot_promote_mode), 0, Parse::IntStrict,
        claims_for(Family::Other), {}, false},
       {"preflight_strict", ZEROMOE_SETTINGS_REF(diag.preflight_strict), 0, Parse::FlagOn,
        kClaimAll, {}, true},
@@ -536,22 +426,8 @@ inline const std::vector<Field<double>> &real_fields() {
        {}, false},
       {"offload_pinned_fraction", ZEROMOE_SETTINGS_REF(tun.offload_pinned_fraction), 0.5, Parse::RealOrAuto,
        claims_for(Family::Glm), {}, false},
-      {"offload_probation_fraction", ZEROMOE_SETTINGS_REF(tun.offload_probation_fraction), 0.25, Parse::RealOrAuto,
-       claims_for(Family::Glm), {}, false},
-      {"pilot_ddr_threshold", ZEROMOE_SETTINGS_REF(tun.pilot_ddr_threshold), 0.5, Parse::RealOrAuto,
-       claims_for(Family::Other), {}, false},
-      {"pilot_vram_threshold", ZEROMOE_SETTINGS_REF(tun.pilot_vram_threshold), 0.9, Parse::RealOrAuto,
-       claims_for(Family::Other), {}, false},
-      {"soft_pin_gib", ZEROMOE_SETTINGS_REF(tun.soft_pin_gib), 6.0, Parse::RealOrAuto,
-       claims_for(Family::Qwen), {}, false},
       {"gpu1_hot_gib", ZEROMOE_SETTINGS_REF(tun.gpu1_hot_gib), 0.0, Parse::RealOrAuto,
        claims_for(Family::Glm, Family::Qwen, Family::NemoChonk), {}, false},
-      {"core_hot_gib", ZEROMOE_SETTINGS_REF(tun.core_hot_gib), -1.0, Parse::RealOrAuto,
-       claims_for(Family::Glm, Family::NemoChonk), {}, false},
-      {"graph_pin_gb", ZEROMOE_SETTINGS_REF(tun.graph_pin_gb), 0.0, Parse::RealOrAuto,
-       claims_for(Family::Glm), {}, false},
-      {"graph_resident_gb", ZEROMOE_SETTINGS_REF(tun.graph_resident_gb), 0.0, Parse::RealOrAuto,
-       claims_for(Family::Glm), {}, false},
       {"prefill_split", ZEROMOE_SETTINGS_REF(tun.prefill_split), 0.63, Parse::RealOrAuto,
        claims_for(Family::Glm), {}, false},
   };
@@ -563,14 +439,6 @@ inline const std::vector<Field<std::string>> &text_fields() {
       {"offload_usage_file", ZEROMOE_SETTINGS_REF(tun.offload_usage_file), std::string(), Parse::Text,
        claims_for(Family::MiMo2, Family::Glm, Family::NemoChonk),
        {}, false},
-      {"route_tap", ZEROMOE_SETTINGS_REF(tun.route_tap), std::string(), Parse::Text,
-       claims_for(Family::Glm), {}, false},
-      {"full_graph_usage_file", ZEROMOE_SETTINGS_REF(tun.full_graph_usage_file), std::string(), Parse::Text,
-       claims_for(Family::Glm), {}, false},
-      {"offload_evict", ZEROMOE_SETTINGS_REF(tun.offload_evict), std::string("dontneed"), Parse::Text,
-       kClaimAll, {}, false},
-      {"cuda_schedule", ZEROMOE_SETTINGS_REF(tun.cuda_schedule), std::string("auto"), Parse::Text,
-       kClaimAll, {}, false},
       {"gpu1_layers", ZEROMOE_SETTINGS_REF(tun.gpu1_layers), std::string(), Parse::Text,
        claims_for(Family::Glm, Family::Qwen), {}, false},
       {"usage_record_file", ZEROMOE_SETTINGS_REF(diag.usage_record_file), std::string(), Parse::Text,
@@ -597,12 +465,6 @@ inline const std::vector<Field<std::string>> &text_fields() {
        claims_for(Family::Qwen), {}, false},
       {"remote_expert_set", ZEROMOE_SETTINGS_REF(tun.remote_expert_set), std::string(), Parse::Text,
        claims_for(Family::Qwen), {}, false},
-      {"early_ready_stage_layer", ZEROMOE_SETTINGS_REF(tun.early_ready_stage_layer), std::string(), Parse::Text,
-       claims_for(Family::Qwen), {}, false},
-      {"early_ready_ridge", ZEROMOE_SETTINGS_REF(tun.early_ready_ridge), std::string(), Parse::Text,
-       claims_for(Family::Qwen), {}, false},
-      {"offload_policy", ZEROMOE_SETTINGS_REF(tun.offload_policy), std::string("lru"), Parse::Text,
-       claims_for(Family::Glm), {}, false},
       {"offload_mirror", ZEROMOE_SETTINGS_REF(tun.offload_mirror), std::string(), Parse::Text,
        claims_for(Family::Glm), {}, false},
       {"offload_store", ZEROMOE_SETTINGS_REF(tun.offload_store), std::string(), Parse::Text,
@@ -634,7 +496,6 @@ inline bool valid_integer(const std::string &name, long n) {
   // an enabled block needs at least 2 complete layers.
   if (name == "device_expert_layers") return n == 0 || (n >= 2 && n <= 48);
   if (name == "offload_first_layer") return n >= -1 && n <= 1000000;
-  if (name == "prefill_min_batch") return n > 0 && n <= 1000000;
   if (name == "offload_pinned_pct") return n >= 0 && n <= 100;
   if (name == "gpu_assist2_slots") return n >= 0 && n <= 8;
   if (name == "pilot_stage" || name == "pilot_prefetch") return n >= 0 && n <= 8;
@@ -699,136 +560,53 @@ inline const char *meaning(const std::string &name) {
       {"phase_cache_mib", "Optional decode-hot VRAM extension, in MiB; 0 disables it. Additional to the main expert cache."},
       {"phase_cache_reserve_mib", "Free VRAM retained for decode workspace when sizing the phase cache, in MiB."},
       {"prefill_chunk", "Prompt tokens per graph chunk (MiMo maximum: 4096; GLM cluster default 63; DeepSeek two-host: chunks pipelined across the hosts, multiple of 8); 0 lets the family/engine decide. Not a context limit."},
-      {"prefill_min_batch", "Smallest multi-token prefill graph batch; smaller batches use single-token steps."},
       {"prefill_op_offload", "Copy host experts to GPU for prefill: true, false or \"auto\". Requires family support and workspace."},
-      {"prefill_offload_min_tokens", "Minimum prompt batch in tokens for MiMo GPU expert op-offload."},
-      {"prefill_moe_sub", "Prefill chunks longer than this many tokens run their GPU expert branches in slices of this size, which bounds the workspace; 0 disables slicing."},
-      {"offload_pinned_pct", "MiMo host arena percentage backed by pinned RAM (0..100); raises nonpageable memory usage."},
-      {"offload_pin", "Allow MiMo expert-arena pinning for DMA; false can reduce host-to-GPU bandwidth."},
       {"offload_async", "Overlap GLM/Ling offload reads rather than performing them synchronously."},
-      {"offload_retarget", "Offload page-reusing eviction (default on)."},
-      {"offload_pin_transient", "Pin transient offload experts (default off)."},
-      {"offload_seed_par", "Offload seed parallelism (default 8)."},
-      {"offload_transient_par", "Offload transient read parallelism (default 8)."},
       {"mem_guard_floor_mb", "Memory guard stop floor in MB (-1 default; >=4608 overrides)."},
       {"dense_scratch_reserve_mb", "Dense scratch reserve in MB (default 256)."},
       {"offload_first_layer", "First GLM/Ling layer in the host offload tier; -1 leaves the tier disabled."},
       {"gpu_assist_slots", "Concurrent staging slots for host experts computed on GPU; consumes extra VRAM."},
       {"assist_cost_us", "Balanced GPU assist: fixed per-expert costs \"cpu,assist0,assist1\" in microseconds; empty = 417,600,980 (RTX 3090 + RTX 5060 Ti) for GLM, unbalanced for NemoChonk. \"learn\" estimates them from timings, which makes the CPU/GPU split, and so the output, differ from run to run."},
       {"gpu_assist2_slots", "Second assist-ring staging slots (0..8); used by GLM and MiMo."},
-      {"use_gpu1", "Allow MiMo's second-GPU path when the configured topology provides one."},
-      {"ingraph_moe", "MiMo in-graph MoE (default on)."},
-      {"offload_thp", "Request transparent huge pages for the GLM/Ling host expert arena."},
       {"offload_split_reads", "Use the GLM/Ling split expert-read path."},
       {"offload_byte_cap", "Account GLM/Ling offload-pool capacity in bytes rather than uniform slots."},
       {"offload_pin_dma", "Pin GLM/Ling host DMA storage: true, false or \"auto\" (when GPU assist is active)."},
-      {"offload_seed_gpu1_hot", "Seed the GLM/Ling second-GPU hot set during startup."},
       {"early_ready", "GLM and NemoChonk early-ready overlap lane: true, false or \"auto\" when the layer has overlap work."},
-      {"early_ready_skip_all_hot", "Shared early-ready lane: skip the cold CPU graph on all-hot steps (default off)."},
-      {"early_ready_async_output", "Qwen early-ready async output copy (default on)."},
-      {"early_ready_resident_tables", "Qwen early-ready resident tables (default on)."},
-      {"early_ready_stage_verify", "Qwen early-ready stage verification (default off)."},
       {"early_ready_all_split", "Qwen early-ready all-split (default on)."},
       {"gpu1_whole_layers", "Qwen: comma list of layers fully resident via GPU 1 (all experts GPU 0 does not hold); charged to graph_gpu1_hot_gib first."},
-      {"early_ready_prelaunch", "Qwen: launch the GPU split after the early lane before the lane runs (ggml patch host-node/0004). Experimental: measured slower than the serial order on Qwen 3.8 16K MTP; default off."},
-      {"early_ready_predict", "Qwen early-ready predict (default off)."},
-      {"early_ready_predict_layer", "Qwen early-ready predict layer (-1 = all)."},
       {"remote_experts", "Qwen: host:port of an expert_worker that serves the graph_gpu1_hot_gib pool (empty = local)."},
       {"remote_expert_set", "Qwen: path the planned remote expert set is written to (pass it to expert_worker --set-file)."},
-      {"early_ready_stage_layer", "Qwen early-ready stage layer (empty disables; 'all' or layer number)."},
-      {"early_ready_ridge", "Qwen early-ready ridge table path (empty disables)."},
-      {"early_ready_ridge", "Qwen early-ready ridge table path (empty disables)."},
       {"split_load", "Allow GLM split expert-load scheduling; false changes the overlap strategy."},
       {"lane_with_gpu1", "Allow the GLM overlap lane alongside second-GPU expert work."},
       {"pilot_copy", "Allow GLM pilot-driven expert-copy staging."},
       {"dynamic_cache", "Experimental GLM dynamic expert cache rather than the fixed validated placement."},
       {"pilot_stage", "GLM pilot staging depth K (0 disables)."},
       {"pilot_prefetch", "GLM pilot prefetch depth (0 disables; effective depth is at least pilot_stage)."},
-      {"assist_device", "GLM assist device id (-1 uses trunk device)."},
-      {"assist2_device", "GLM assist2 device id (-1 auto)."},
       {"prefill_gpu1", "Use second GPU during GLM prefill (on unless set to 0)."},
       {"gpu1_min_layer", "GLM second GPU only holds hot experts of layers >= L."},
       {"dsa_cpu_lane", "GLM DSA CPU lane (default off)."},
       {"decode_topk", "Qwen4Exp device top-k width for decode logits; 0 disables it."},
-      {"sparse_decode_reserve", "GLM sparse decode reserve in tokens; 0 always uses sparse selection."},
-      {"prefill_prefetch", "GLM prefill prefetch: -1 auto (on with second GPU), 0 off, 1 on."},
       {"prefill_split", "GLM prefill prefetch ring: the core GPU's share (0..1) of each layer's cold experts, the rest goes to the second GPU. \"auto\" balances the two GPUs' PCIe links (link speed x lanes); an explicit value far from that share logs a warning."},
-      {"prefill_ahead", "GLM prefill read-ahead layers (0 disables)."},
       {"gpu1_hot_gib", "Hot-expert budget on the second GPU, in GiB (0 disables). GLM and NemoChonk: unset or auto fills the free VRAM."},
-      {"core_hot_gib", "GLM and NemoChonk hot-expert budget on the CoreEngine GPU, in GiB (0 disables; unset or auto fills the VRAM dense weights and the graph do not need)."},
-      {"window_assist_slots", "GLM and NemoChonk speculative decode windows (more than one token per pass): GPU-assist slots on the trunk GPU. A window has several times a token's cold experts, so it uses more slots than single-token decode."},
-      {"window_assist2_slots", "GLM and NemoChonk speculative decode windows: GPU-assist slots on the second GPU (its link is slower; more than 2 stalls the tail)."},
-      {"promote_budget", "GLM decode: copy up to this many frequently routed cold experts per token from pinned DDR into free VRAM cache slots (0 disables)."},
-      {"graph_pin_gb", "GLM graph-RAM pin budget in GiB (0 uses engine default capped at 24)."},
-      {"graph_resident_gb", "GLM full-graph resident expert budget in GiB (0 disables)."},
-      {"cpu_lm_head", "Keep GLM output norm/weight on CPU (low-VRAM fallback; default off)."},
-      {"cpu_lm_head", "Keep GLM output norm/weight on CPU (low-VRAM fallback; default off)."},
       {"offload_pinned_fraction", "Pinned fraction of the GLM/Ling host offload pool (0..1), not a GiB budget."},
-      {"offload_probation_fraction", "GLM/Ling segmented-cache probation fraction (0..1); applies to the segmented policy."},
-      {"offload_policy", "GLM/Ling host cache policy: \"lru\" or \"seg\". Keep the measured recipe unless benchmarking."},
       {"offload_mirror", "GLM/Ling expert mirror path; not a second model family or GPU selection."},
       {"offload_store", "GLM/Ling expert offload-store path."},
       {"offload_model", "GLM/Ling model source used by expert offload."},
       {"offload_ddr_gib", "Host expert offload budget in GiB, or \"auto\". Separate from VRAM and pinned fractions."},
       {"offload_usage_file", "Historical expert-routing counts used to choose the hot set."},
-      {"route_tap", "GLM route tap output file (empty disables)."},
-      {"full_graph_usage_file", "GLM full-graph usage file path (empty uses family default)."},
-      {"offload_evict", "Offload eviction advice: dontneed (default) or free."},
-      {"cuda_schedule", "CUDA schedule mode: auto, blocking, or spin."},
       {"gpu1_layers", "GLM GPU1 expert layer range 'a-b' (empty disables). Qwen: a decimal count N; in decode the last N layers run wholly on the second GPU (dense weights, state and all experts, one handoff in and out). Qwen per-expert split is graph_gpu1_hot_gib + graph_gpu1_min_layer instead."},
       {"alloc_floor_mib", "Graph allocator admission floor in MiB (0 keeps the family default: 1024 for Qwen, 2048 for GLM)."},
-      {"storage_timeout_ms", "Qwen storage-wait timeout in milliseconds for the staged graph path (0..30000)."},
-      {"ring_spin_us", "Qwen CPU offload ring spin budget in microseconds (0 disables spinning)."},
-      {"ple_row_cache", "Cache PLE rows for repeated decode (on unless set to 0)."},
-      {"batch_d2d_unpack", "Qwen decode fast path: batch VRAM-cache D2D copies and unpack with one scatter kernel."},
-      {"shared_cpu_oracle", "Force Qwen shared experts to run on the CPU oracle for validation (default off)."},
-      {"hc_async_readback", "Qwen HC async readback (default off)."},
-      {"hc_disable_fused_post", "Disable Qwen fused HC post-combine (default off)."},
-      {"router_compare", "Qwen router correctness oracle (default off)."},
-      {"device_route", "Qwen device-side routing experiment (default off)."},
       {"cache_moe_async_upload", "DeepSeek cache-MoE async upload (default off)."},
-      {"cache_moe_async_bounce_upload", "DeepSeek async DDR-to-VRAM upload bounce staging for unpinned sources (default off)."},
       {"cache_moe_cpu_cold", "DeepSeek cache-MoE DDR CPU path for prefill VRAM overflow (default off)."},
       {"cache_moe_cpu_cold_decode", "DeepSeek decode: use CPU for DDR experts when true; when false, stage resident DDR misses to VRAM for graph decode (default on)."},
-      {"full_graph_decode", "DeepSeek full-graph decode (on unless set to 0)."},
-      {"full_graph_use_ram_cache", "Force legacy RAM cache in graph mode (default off)."},
       {"engram_storage_mode", "DeepSeek V4.1 Engram table storage: -1 auto (default), 0 mmap NVMe, 1 buffered on-demand reads with bounded LRU cache."},
       {"engram_cache_mb", "DeepSeek V4.1 Engram LRU row cache size in MiB for storage mode 1 (0 = default 8192 rows)."},
-      {"pilot_k", "DeepSeek decode pilot k (0 disables)."},
-      {"pilot_cold_k", "DeepSeek decode pilot cold k (0 disables)."},
-      {"pilot_gate", "DeepSeek pilot gate (on unless set to 0)."},
-      {"pilot_ddr_threshold", "DeepSeek pilot DDR threshold (0..1)."},
-      {"pilot_vram_threshold", "DeepSeek pilot VRAM threshold (0..1)."},
-      {"pilot_gate_min_samples", "DeepSeek pilot gate minimum samples."},
-      {"pilot_promote_mode", "DeepSeek pilot promote mode: 0 off, 1 main, 2 active."},
-      {"adaptive_policy", "Qwen adaptive completion policy (default off)."},
-      {"wuv_int8", "WUV int8 persistent storage (default off)."},
-      {"disable_router_bf16", "Disable Qwen router BF16 optimization (default off)."},
-      {"prefill_device_state", "Qwen prefill device-state inputs (on unless set to 0)."},
-      {"host_node", "Qwen host-node mode (default off)."},
-      {"graph_host_offset", "Qwen graph-RAM host pointer phase offset in bytes (default 32)."},
-      {"graph_mlock", "Qwen graph-RAM mlock (default off)."},
-      {"graph_register", "Qwen graph-RAM cudaHostRegister (default on for Qwen)."},
-      {"mtp_window", "Qwen graph-native MTP multi-token window (on unless set to 0)."},
-      {"partial_gate_up", "Qwen partial gate-up preload (default off)."},
-      {"decode_kv_capacity", "Least decode KV capacity, Qwen full graph (default 2048; raised to fit the prompt and the reply)."},
       {"decode_topk", "Qwen4Exp: choose the top k decode logits on the GPU and read back only those, 0-1024 (default 0: off)."},
-      {"outproj_gpu", "DeepSeek V4.1 grouped out-projection on GPU (on unless set to 0)."},
-      {"native_f32_graph", "DeepSeek V4.1 native F32 graph precision mode (default off)."},
-      {"decode_gpu_hc", "DeepSeek V4.1 decode hyper-connections on GPU (on unless set to 0)."},
       {"gpu_prefill", "DeepSeek V4.1 GPU prefill (default off)."},
       {"cache_moe_graph", "DeepSeek V4.1 cache-backed MoE graph (default off)."},
       {"cache_moe_decode", "DeepSeek V4.1 cache-backed MoE decode (default off)."},
-      {"soft_pin_gib", "GiB of split expert arenas kept in separately freeable soft-pin buffers so prefill can reclaim them; 0 disables. Currently Qwen full-graph decode; intended to generalize to other families."},
-      {"promo_cap", "Qwen4Exp adaptive expert promotion: promotions per committed token. Higher values react faster but copy more."},
       {"decode_reserve_trim_mib", "Qwen4Exp: MiB taken off the decode-time VRAM reserves (planner, hot-set admission, arena margin) so more experts stay resident. Default 0 keeps the conservative reserves (about 4.25 GiB with graph-native MTP); during a 16K decode about 2.3 GiB of the card was idle. Raise it only after checking free VRAM under your own workload; the draft build keeps its own hard cap."},
-      {"promo_burst", "Qwen4Exp adaptive expert promotion: extra promotions per step during the burst window at the start of a request."},
-      {"promo_min_misses", "Qwen4Exp adaptive expert promotion: misses before an expert becomes a promotion candidate."},
-      {"promo_freq_weight", "Qwen4Exp adaptive expert promotion: eviction-score weight for an expert's hit count; higher keeps frequently used experts longer."},
-      {"promo_decay_every", "Qwen4Exp adaptive expert promotion: halve all hit counts after this many hits; the default effectively disables decay within a session."},
       {"mtp_prompt_window", "Qwen4Exp and NemoChonk graph-native MTP: the draft head catches up on only the last N prompt tokens after prefill (earlier positions are masked out of its attention; the target still verifies every token, so output is unchanged). 0 = every prompt token, one S=1 step each (about 1.6 ms)."},
-      {"mtp_cpu_experts", "GLM and NemoChonk graph-native MTP: run the draft layer's routed experts on the CPU from host memory instead of holding ~4 GiB of them in VRAM. Off by default."},
-      {"mtp_prefill_overlap", "Qwen4Exp graph-native MTP: overlap draft setup with prompt prefill when free VRAM allows. Off by default."},
       {"mtp_draft_vocab", "Qwen4Exp graph-native MTP: path of a little-endian u32 token-id list (unique ids below the vocabulary). The draft head then scores only those tokens (about a third of a draft step at the full 248k vocabulary); the target still verifies every token, so output is unchanged and only draft acceptance can change. Empty (default): the whole vocabulary."},
       {"mtp_target_head_subset", "Qwen4Exp graph-native MTP: also score the TARGET LM head on the mtp_draft_vocab subset instead of the full 248k vocabulary, scattering the subset logits into a persistent floored row so the sampler, device top-k and greedy scan are unchanged. Saves about 0.83 ms per decode window (one 400 MB head matvec becomes 67 MB) at the cost of never sampling a token outside the subset (2.5% of rows in-distribution, 12% out of distribution, measured 2026-12-10). On by default since 2026-12-11 (+9% sampled MTP); takes effect only with mtp_draft_vocab and graph_decode_topk > 0. Set false for the exact full-vocabulary distribution."},
       {"dense_requant", "Qwen4Exp decode dense arena requantization: 'off' (default) keeps the file's Q8_0 dense weights; 'q6_k' or 'q5_k' requantize them during upload. The dense arena (about 2.25 GiB) is read once per decode window, so this cuts both window bandwidth and the VRAM it occupies, at the cost of output precision. Diagnostic/experimental: compare decode logits against the Q8_0 build before enabling it."},
@@ -910,22 +688,10 @@ inline const std::vector<Override> &family_overrides() {
        "Ling uses the shared expert cache unless a whole-layer GPU block is explicitly configured"},
       {Family::MiMo2, "prefill_chunk", 512,
        "chunks >= 256 tokens let op-offload beat the CPU cold-expert path (docs/models/mimo26-flash.md)"},
-      {Family::MiMo2, "prefill_moe_sub", 1024,
-       "the 3090 has little free memory beside the expert cache"},
-      {Family::MiMo2, "prefill_min_batch", 8,
-       "the default (64) made every chunk after the first run as one-token steps (docs/design/model-family-framework.md s1)"},
-      {Family::Qwen, "prefill_op_offload", 1,
-       "preserve Qwen's measured host-expert prefill copy default; use graph_prefill_op_offload to disable"},
-      {Family::Qwen, "graph_register", 1,
-       "Qwen graph-RAM expert arenas are pinned by default"},
       {Family::Glm, "gpu_assist_slots", 3,
        "GPU assist of 3 slots is the measured setting for the GLM graph (docs/GLM5.3-Flash-baseline.md)"},
-      {Family::Ling, "prefill_min_batch", 2,
-       "value used by Ling31FlashGraphModel before the resolver existed"},
       {Family::Ling, "prefill_op_offload", 1,
        "copy cold experts to the GPUs in batched prefill (74 vs 25 tok/s at 2K; use graph_prefill_op_offload=false to disable)"},
-      {Family::Glm, "mtp_cpu_experts", 1,
-       "the NextN layer's routed experts are 96% of the draft and cost ~2 ms per draft step on the CPU; in VRAM they displace ~650 hot experts (docs/models/glm53-flash.md)"},
       {Family::NemoChonk, "mtp_prompt_window", 256,
        "the draft layer reads the prompt two tokens per step, a few milliseconds each"},
       {Family::Glm, "alloc_floor_mib", 2048,
@@ -1222,6 +988,9 @@ inline uint64_t defaults_hash() {
   return h;
 }
 
+// Smallest prompt batch a family's graph takes; shorter ones run as one-token steps.
+inline int min_prefill_batch(Family family) { return family == Family::MiMo2 ? 8 : family == Family::Ling ? 2 : 64; }
+
 // Combinations of resolved settings that silently cost performance (each one was a real
 // bring-up trap, docs/design/model-family-framework.md s1). Warnings in development;
 // graph_preflight_strict=true (or --graph-preflight-strict true) turns them into an abort.
@@ -1231,12 +1000,9 @@ inline std::vector<std::string> settings_findings(const ResolvedSettings &r) {
   if (t.phase_cache_mib.value < 0 || t.phase_cache_mib.value > 1024*1024 ||
       t.phase_cache_reserve_mib.value < 0 || t.phase_cache_reserve_mib.value > 1024*1024)
     out.push_back("phase-cache size and reserve must be between 0 and 1048576 MiB");
-  if (t.prefill_op_offload.value != 0 && !t.offload_pin.value && t.gpu_assist_slots.value == 0)
-    out.push_back("prefill op-offload may copy experts from an unpinned arena (offload_pin=0): "
-                  "copies run at pageable-memory bandwidth");
-  if (t.prefill_chunk.value > 0 && t.prefill_chunk.value < t.prefill_min_batch.value)
-    out.push_back("prefill_chunk=" + std::to_string(t.prefill_chunk.value) + " is below prefill_min_batch=" +
-                  std::to_string(t.prefill_min_batch.value) + ": every chunk would run as one-token steps");
+  if (const int smallest = min_prefill_batch(r.family); t.prefill_chunk.value > 0 && t.prefill_chunk.value < smallest)
+    out.push_back("graph_prefill_chunk=" + std::to_string(t.prefill_chunk.value) + " is below this model's smallest prompt batch (" +
+                  std::to_string(smallest) + "): every chunk would run as one-token steps");
   return out;
 }
 

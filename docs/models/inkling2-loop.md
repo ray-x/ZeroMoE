@@ -17,7 +17,7 @@ layer-by-layer CUDA MoE executor.
 | DSpark, full draft head | 78-80 | 70.6-70.8 |
 | DSpark, shipped 32,768-id draft vocabulary (default since `c90a45a9`) | **88.5-92.2** | 71.9-73.3 |
 
-`configs/spec/inkling2_draft_vocab.txt` is loaded when `dspark_draft_vocab` is empty; `"none"` restores the full head.
+`configs/spec/inkling2_draft_vocab.txt` is loaded when `spec_draft_vocab` is empty; `"none"` restores the full head.
 Rejected: a chat-weighted vocabulary (no gain), batched draft inject (acceptance 58.7% -> 48-51%). Details:
 `configs/bench/perf-baselines.md`.
 
@@ -446,7 +446,7 @@ below.
 
 ### 2026-12-06: DSpark draft on the full graph
 
-Config: `dspark_model_path = "dspark-Inkling-2-Mini-Q8_0.gguf"` (arch `dflash`:
+Config: `spec_draft_model = "dspark-Inkling-2-Mini-Q8_0.gguf"` (arch `dflash`:
 3 blocks, 8-token block, target features from layer visits 5, 23, 41 and the
 final norm, recurrent Markov head). Port of llama.cpp a105b192
 `src/models/dspark.cpp` / `dflash.cpp` in `models/base/inkling2_dspark.cpp`.

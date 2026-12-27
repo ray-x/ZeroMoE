@@ -12,6 +12,8 @@ struct Options {
   // proposal share one submission.
   int tokens = 1;
   size_t device_budget = 0;
+  bool cpu_experts = false;  // run the routed experts (most of the draft) on the CPU, from the engine's host copy
+  int cpu_threads = 0;
   bool diagnostics = false;
   // Parity-only. The pinned llama.cpp reference schedules its weightless
   // RMS-norm nodes (enorm, hnorm, attention Q/K norm) on the CPU backend,

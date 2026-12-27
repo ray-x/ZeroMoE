@@ -3,6 +3,7 @@
 // function (run_engine in main.cpp). Each phase is a member function; state that crosses
 // phases is a member with the same name the old local had.
 #include "active_layer_upload_workers.hpp"
+#include "hardware_facts.hpp"
 #include "async_prefetcher.hpp"
 #include "cuda_manager.hpp"
 #include "engine.hpp"
@@ -61,6 +62,8 @@ private:
   std::expected<void, std::string> init_host_and_gpu();
   std::expected<void, std::string> load_model();
   std::expected<void, std::string> apply_graph_tuning();
+  void measure_setup_facts();
+  zeromoe::HardwareFacts hardware_facts;
   void apply_expert_preload_default();
   void drop_auto_full_residency(const std::string &why);
   std::expected<void, std::string> plan_expert_cache();

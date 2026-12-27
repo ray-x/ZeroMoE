@@ -30,10 +30,11 @@ HelloInfo master_info() {
   h.hidden = 4096;
   h.hc_mult = 4;
   h.context = 8192;
-  h.features = 0;
+  h.tap_layers = {24, 32, 39};
+  h.tap_window = 512;
   return h;
 }
-HelloInfo worker_info() { HelloInfo h = master_info(); h.role = NodeRole::Worker; return h; }
+HelloInfo worker_info() { HelloInfo h = master_info(); h.role = NodeRole::Worker; h.tap_layers.clear(); h.tap_window = 0; return h; }
 
 // A connected loopback pair: `a` is the connecting side, `b` the accepted side.
 struct Pair {
@@ -94,6 +95,7 @@ void test_hello() {
   HelloInfo g;
   CHECK_EQ_STATUS(decode_hello(bytes.data(), bytes.size(), g), Status::Ok);
   CHECK(g.model_id == h.model_id && g.n_layers == 40 && g.hc_mult == 4 && g.role == NodeRole::Master);
+  CHECK(g.tap_layers == h.tap_layers && g.tap_window == 512);
   CHECK_EQ_STATUS(decode_hello(bytes.data(), bytes.size() - 1, g), Status::BadPayload);
   bytes.push_back(0);
   CHECK_EQ_STATUS(decode_hello(bytes.data(), bytes.size(), g), Status::BadPayload);  // trailing junk
@@ -111,6 +113,8 @@ void test_hello() {
     CHECK(hello_incompatibility(m, w).find("outside") != std::string::npos); }
   { auto m = master_info(); auto w = worker_info(); m.split_layer = w.split_layer = 0;
     CHECK(hello_incompatibility(m, w).find("outside") != std::string::npos); }
+  { auto m = master_info(); m.tap_layers = {20};  // the draft needs a layer that the master runs itself
+    CHECK(hello_incompatibility(m, worker_info()).find("draft reads layer 20") != std::string::npos); }
   { auto w = worker_info(); w.role = NodeRole::Master;
     CHECK(!hello_incompatibility(master_info(), w).empty()); }
 
@@ -314,7 +318,7 @@ void test_bad_frames() {
   { // wrong protocol version
     Pair p; CHECK(make_pair(p));
     ClusterLink rx(std::move(p.b));
-    Header h; h.type = MsgType::Ping; h.version = 2;
+    Header h; h.type = MsgType::Ping; h.version = kProtocolVersion + 1;
     std::uint8_t hdr[kHeaderSize]; encode_header(h, hdr);
     CHECK_EQ_STATUS(p.a.send_all(hdr, sizeof(hdr), deadline_after(1s)), Status::Ok);
     Frame f;

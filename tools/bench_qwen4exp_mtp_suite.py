@@ -55,8 +55,6 @@ def make_config(base: str, path: Path, log: Path, mode: str,
     text = set_root_key(text, "log_path", json.dumps(str(log.resolve())))
     text = set_root_key(text, "max_new_tokens", str(tokens))
     text = set_root_key(text, "temperature", "0.0")
-    text = set_root_key(text, "qwen4exp_full_graph", "true")
-    text = set_root_key(text, "qwen4exp_full_graph_decode", "true")
     if context is not None:
         text = set_root_key(text, "context_size", str(context))
     if mode == "mtp":

@@ -52,7 +52,6 @@ freeze_usage_stats = true
 # smaller cost than the CPU compute it adds. Do not re-enable without a
 # structural change (e.g. only offloading GPU-unsupported quant types that
 # were headed to CPU anyway) -- see that entry before re-attempting.
-cpu_offload_max_experts = 0
 # ATTN-PILOT real hint wiring (2026-08-25) -- real A/B (3 runs each): OFF
 # avg 0.84 tok/s decode (0.86/0.80/0.86), ON avg 0.86 (0.87/0.85/0.86) --
 # a small, consistent-direction signal (tighter band, never dipped as low
@@ -137,7 +136,6 @@ cpu_offload_max_experts = 0
 # alone looks likely to resolve the ambiguity -- more runs of whichever
 # variant, or a longer/different prompt, would be needed, not a smaller
 # top_k.
-attn_pilot_vram_promote_top_k = 0
 
 # decode_async_prewarm_nonblocking (2026-08-28): removes decode_async_
 # prewarm's own last blocking cudaStreamSynchronize (sync_active_layer_
@@ -208,11 +206,9 @@ top_p          = 0.95
 # See memory: btrfs-odirect-page-cache-leak.
 drop_pages     = true
 direct_io      = true
-io_uring       = true
 
 
 
-attn_score_threads = 8
 # DEPTH-2 stays disabled at the code default (depth=1). Same-prompt tests
 # found no throughput gain and increased disk time/RAM waste; see the
 # configuration-knob audit for the measured results.
@@ -238,7 +234,6 @@ attn_score_threads = 8
 # gpu_topology.hpp for why a dedicated stream and larger decode_async_
 # prewarm_max_batch were both tried and found not to help (genuinely
 # bytes-bound, not contention- or call-count-bound).
-prefetch_pilot_k = 8
 # Was 55.0 (86% of a 64GB machine) -- cut to 45.0 after a real run showed the
 # workstation freezing on larger prompts (fine on a trivial "hi" prompt,
 # frozen on a bigger one) while a smaller/simpler run stayed fine. Larger
@@ -499,8 +494,6 @@ host_ram_gb = 100.0
 # THAT is the real lever to revisit if long-running popularity drift is the
 # concern, not this one. See pinned_vram_capacity's own comment.
 ram_pinned_budget_gb = 80.0
-promote_hit_threshold = 6
-promote_h2d_threshold = 6
 
 
 # Pinned-host staging pool for the async prefetcher (engine_config.hpp /
@@ -531,7 +524,6 @@ promote_h2d_threshold = 6
 # bound rather than latency-bound. 12 cores total, io_uring gives the
 # decode-thread ring 8 io-wq workers separately -- 6 here still leaves
 # headroom. Revert to 4 if this doesn't move claimed-by-decode/throughput.
-prefetch_worker_threads = 6
 # Against the CURRENT ~1322-slot pool (moe_cache_gb=19.5 on the 3090):
 # avg_vram_slots_per_layer = 1322/75 ~= 17.6, so 0.1 -> ~2/layer (~150
 # total) pre-warmed-but-unpinned, on top of Tier 1's 1050 pinned -- leaves
@@ -541,8 +533,6 @@ prefetch_worker_threads = 6
 # pinned_vram_capacity or moe_cache_gb change.
 pin_vram_lru_fraction = 0.1
 pin_ram_fraction = 0.5
-ram_cache_layer_adaptive = true
-vram_evict_demote_to_ram = true
 # OMP threads for parallel disk reads of a layer's topk cache misses.
 # Was the default (4)
 # UNCAPPED omp parallel-for (bounded only by core count, 12 on this Xeon
@@ -564,7 +554,6 @@ vram_evict_demote_to_ram = true
 # likely to recur, but this is a real, unverified hypothesis, not a
 # certainty -- revert to 8 immediately if the machine becomes unresponsive
 # to other commands during a run.
-expert_fetch_threads = 10
 # NEW: process-wide default OpenMP team size for every OTHER parallel
 # region (attention/dense matmuls, the CPU expert-fallback dequant+dot
 # path, reference dequant) -- these had NO cap at all until now (only
@@ -593,7 +582,6 @@ omp_max_threads = 10
 # glm52_dual.toml's history for why it had been turned off, and re-verify
 # hit rate before/after on this checkpoint given that prior result).
 pin_file = ".zeromoe_usage_glm53_ud_iq2m"
-pin_threshold = 6
 # prefill_pin_file: NEVER set in this config until now -- confirmed via a
 # filesystem-wide search that .zeromoe_usage_prefill has never existed
 # anywhere on this box, for GLM or DeepSeek, in this tree OR the 8.2/8.3_pb
@@ -632,7 +620,6 @@ prefill_pin_file = ".zeromoe_usage_glm53_ud_iq2m_prefill"
 # this model -- real A/B needed (freeze_usage_stats=true above keeps this
 # a clean single-variable test against the current 0.70 decode / ~0.55
 # prefill baseline).
-prefill_warm_via_prefetcher = true
 # Capped (was 0/auto-fill-available-capacity): a real run showed auto-fill
 # pinning 1579/1642 VRAM slots (96%) at startup from a prior run's usage
 # history, starving both the reactive cache and the decode-time GPU
@@ -733,7 +720,6 @@ prefill_warm_via_prefetcher = true
 # (layer,expert,count) triple across ALL layers together. Left here,
 # unused, as the per_layer_topk fallback value in case pin_strategy is
 # ever reverted -- see that field's own comment.
-pin_topk_per_layer = 12
 
 # pin_strategy: CONFIRMED via a real same-budget A/B against the 900/12
 # per_layer_topk baseline (0.21 tok/s, 34.9% hit, 1500 promotions,
@@ -749,7 +735,6 @@ pin_topk_per_layer = 12
 # aggregate numbers. Kept as the active strategy. If ever reverting to
 # per_layer_topk, pin_topk_per_layer=12 above is the proven fallback. See
 # CLAUDE.md's Pin Strategy entry.
-pin_strategy = "global_topn"
 # Every layer gets at least this many pinned slots (75 layers x 1 = 75,
 # taken off the top of pinned_vram_capacity) before the remaining budget
 # is spent on the global ranking -- confirmed this is enough to keep even
@@ -757,7 +742,6 @@ pin_strategy = "global_topn"
 # from losing protection entirely; a real run never showed it at 0 hits
 # skyrocketing or otherwise misbehaving. No evidence yet that raising this
 # would help -- untested past 1.
-pin_global_floor_per_layer = 1
 
 # Three-tier VRAM caching configuration
 # Sized for the REAL ~1322-slot pool (moe_cache_gb=19.5 on the 3090
@@ -795,7 +779,6 @@ pinned_vram_capacity = 1000        # 2026-08-29 SETTLED: real 3-way A/B (900/100
 # short (40-token) test prompt shouldn't be trusted to generalize a smaller
 # active-layer safety margin to longer/different prompts with more diverse
 # per-token miss patterns. See CLAUDE.md's 2026-08-19 entry.
-active_layer_capacity = 256        # Active layer workspace size for current-layer experts
 use_active_layer_area = true       # Enable temporary layer area (prevents LRU eviction)
 # Promote an active-layer expert into the real VRAM LRU cache (D2D copy)
 # once it's re-accessed this many times while resident, instead of just
@@ -804,7 +787,6 @@ use_active_layer_area = true       # Enable temporary layer area (prevents LRU e
 # layer area used to be a pure temporary hold-and-discard buffer, and
 # n_active_layer_hits was never incremented anywhere, so 0 was expected
 # regardless of how often it was actually being used.
-active_layer_promote_hit_threshold = 1
 
 # 2026-08-27, REAL ROOT CAUSE FOUND AND FIXED -- SETTLED ON. Redirects
 # DEPTH-1/ATTN-PILOT's speculative one-layer-ahead RAM->VRAM promotion into
@@ -861,8 +843,6 @@ active_layer_promote_hit_threshold = 1
 # metric, NOT the [REQUEST] line's combined rate) landed at 0.884 tok/s in
 # a follow-up check, matching/slightly exceeding the historical 0.86-0.88
 # band.
-active_layer_upload_worker_threads = 2
-speculative_promote_to_active_layer = true
 # 2026-08-27 RE-SWEPT after the ram_pinned_budget_gb 30->45 fix above --
 # the old "narrower is better" conclusion (max_k=1/2 tied, kept at 2) was
 # measured BEFORE that fix, when wider promotion just meant more slow,
@@ -874,7 +854,6 @@ speculative_promote_to_active_layer = true
 # pre-fix), but the ceiling didn't vanish, it just moved from ~2 to ~4.
 # Cache hit rate stayed flat (71.4-73.3%) across the whole sweep, not the
 # differentiator. Settled on max_k=4.
-speculative_active_layer_max_k = 4  # 2026-08-29: fixed real drift -- both post-fix A/B tests (see comments below) concluded "restored to 4", live value was still 5
 # 2026-08-28 follow-up: re-swept 1/4/8 with the duplicate-transfer fix
 # landed (see decode_async_prewarm_nonblocking's own comment) AND new
 # per-mechanism byte instrumentation, specifically to test the user's own
@@ -907,7 +886,6 @@ speculative_active_layer_max_k = 4  # 2026-08-29: fixed real drift -- both post-
 # active_layer_promote_on_confirm's own comment for full detail. LEAVE
 # OFF -- do not re-enable without first hardening whatever surfaced
 # that error.
-speculative_active_layer_promote_on_confirm = false
 
 # Reverted to true for a controlled A/B against the ZeroMoE_8.2 reference
 # (0.75 decode tok/s, 79% hit, host_ram_gb=120/pinned_vram_capacity=1300,
@@ -951,7 +929,6 @@ speculative_active_layer_promote_on_confirm = false
 # a "tombstone/resurrect promoted slots" design was evaluated and REJECTED
 # -- only ~65 demote events per request caps any such scheme at ~1% of
 # request time, regardless of implementation.
-move_on_promotion = false
 # ram_copy_reclaim_threshold's own proactive threshold-based reclaim IS
 # gated !move_on_promotion (ram_manager.hpp), so it's correctly a no-op
 # here. BUT the comment that used to sit here ("moot while move_on_
@@ -1060,7 +1037,6 @@ move_on_promotion = false
 #   top_k=2 baseline is unaffected either way -- the light-touch test above
 #   showed zero cost to leaving it on, but zero benefit either, so off by
 #   default per this project's own convention).
-ram_vram_promote_layer_gate = false
 
 # 2026-08-26: direct graduation of the veto-only gate above into a smooth
 # per-layer WIDTH, per user feedback that the plain veto moved nothing
@@ -1153,7 +1129,6 @@ ram_vram_promote_layer_gate = false
 # The full 8-value (4 thresholds x 4 k_tiers) grid re-sweep is still open
 # and not yet attempted -- this test only closed the narrower "is tier4
 # structurally dead, and does unlocking it matter" question.
-ram_vram_promote_dynamic_layer = true
 # 2026-08-28 (same day as the duplicate-transfer/priority-inversion fix,
 # see decode_async_prewarm_nonblocking's own comment): user raised a sharp,
 # correct point -- every EARLIER "wider promotion = flat or getting worse"
@@ -1203,17 +1178,6 @@ ram_vram_promote_dynamic_layer = true
 # ALSO raised (e.g. both closer to 4) rather than just repositioning
 # thresholds, to test the "wide-is-cheap-so-just-go-wide" hypothesis
 # directly, before concluding accuracy-tiering has no value here at all.
-ram_vram_promote_dynamic_threshold_4 = 0.90  # settled baseline, restored
-ram_vram_promote_dynamic_threshold_3 = 0.70
-ram_vram_promote_dynamic_threshold_2 = 0.60
-ram_vram_promote_dynamic_threshold_1 = 0.50  # 2026-08-29: tried lowering to 0.35 (only 1 layer affected, the ~39% outlier) -- came back WORSE (mean 0.943 vs 0.966 for k_floor=1 alone), implausibly large for a 1-layer population change, read as noise not a real effect. Reverted -- see CLAUDE.md.
-ram_vram_promote_dynamic_k_tier4 = 5
-ram_vram_promote_dynamic_k_tier3 = 4
-ram_vram_promote_dynamic_k_tier2 = 3
-ram_vram_promote_dynamic_k_tier1 = 2
-ram_vram_promote_dynamic_k_floor = 1  # TESTING 2026-08-29: was 0 -- see CLAUDE.md for the real-rank-0-accuracy reasoning behind trying this
-ram_vram_promote_dynamic_cold_start_k = 2
-ram_vram_promote_dynamic_min_samples = 30
 
 # 2026-08-16 "Direction 1" REAL A/B TEST: route every Nth REACTIVE
 # (proven-hot, real hit_count crossed -- not speculative) promotion to
@@ -1221,7 +1185,6 @@ ram_vram_promote_dynamic_min_samples = 30
 # reactive_promote_gpu1_every_n's own comment (ram_manager.hpp) and
 # doc/gpu-utilization-vram-analysis.md. Starting at 4 (every 4th qualifying
 # reactive promotion) as a first, moderate test -- NOT YET VALIDATED.
-reactive_promote_gpu1_every_n = 0
 
 # 2026-08-16 "Idea 1" REAL A/B TEST: prediction-based GPU1 dual-role-slice
 # loading, see doc/gpu-utilization-vram-analysis.md and the memory note
@@ -1231,9 +1194,6 @@ reactive_promote_gpu1_every_n = 0
 # GpuTopology::dual_role_gpu_id/evict_lru's restrict_gpu_id). NOT YET
 # VALIDATED -- this is the config for the first real hardware run, results
 # to be recorded here once measured.
-predict_gpu1_rank_start = -1
-predict_gpu1_rank_end = 4
-predict_gpu1_cap_per_layer = 1
 
 # Real run data showed expert= (MoE dispatch, the vault role's job) is
 # ~92% of total wall time across every recent run, while attn=+dense_gpu=
@@ -1267,7 +1227,6 @@ predict_gpu1_cap_per_layer = 1
 # caused via a direct grep of debug.log's own "[CONFIG] MLA qabsorb..."
 # line still reading "off" seconds after the file was confirmed edited.
 attn_qabsorb_gpu = false
-attn_qabsorb_gpu_max_vram_gb = 2.0
 
 # attn_score_gpu: 3-GEMM + softmax GPU path for MLA's score phase (decode
 # only), replacing the CPU AVX-512 per-head loop -- real isolated bench
@@ -1285,7 +1244,6 @@ attn_qabsorb_gpu_max_vram_gb = 2.0
 # GPU entry instead of the root config, and doc.root.get_bool() never sees
 # it. Confirmed by two real wasted test runs on attn_qabsorb_gpu before
 # this was understood -- see that flag's own comment above for the story.
-attn_score_gpu = false
 # NOTE (2026-09-02) -- WUV int8 storage, env toggle, NOT a config key:
 #   ZEROMOE_WUV_INT8=1 ./build/zeromoe --config ...
 # Stores the score down-projection (WUV) weights as int8 + per-row scale
@@ -1361,8 +1319,6 @@ attn_score_gpu = false
 # (fixed in ensure_slab_capacity/release_slab), which the window merely
 # made far more frequent. With that fixed, window ON + worker pool ON runs
 # clean, and the window is worth ~35% on prefill (0.93 -> 1.27 tok/s).
-prefill_window_cap = true
-prefill_window_extra_gb = 12.0
 
 
 # --- Dense BF16 prefill GEMM ----------------------------------------------
@@ -1372,12 +1328,10 @@ prefill_window_extra_gb = 12.0
 # here only because its BENEFIT on GLM is unmeasured -- the long-prompt A/B
 # never completed (GLM is disk-bound at 238.6 GB vs 125 GB RAM). This model
 # has 313 Q8_0 dense tensors, so it is worth measuring; flip to true to try.
-dense_bf16_prefill_gemm = false
 # dense_bf16_kquant: extends the above to Q5_K/Q6_K. KEEP FALSE HERE.
 # Verified on qwen4exp only, and GLM's 309 Q5_K + 81 Q6_K dense tensors expand
 # to BF16 copies up to 201 MB each on GPUs already at 23.7/24 GB -- a real run
 # produced 136 refused allocations before the VRAM watermark was added.
-dense_bf16_kquant = false
 
 # --- Memory safety (added 2026-09-05) -------------------------------------
 # Host-memory watchdog. Warns early, then BLOCKS further host allocation
@@ -1388,10 +1342,6 @@ dense_bf16_kquant = false
 # allocation is bounded (the RAM tier re-reads that expert); thrashing is not.
 # Uses /proc/meminfo MemAvailable, NOT MemFree -- MemFree excludes reclaimable
 # page cache and reads near-zero on a healthy machine.
-mem_guard          = true
-mem_guard_warn_mb  = 4096   # log a warning below this
-mem_guard_stop_mb  = 200    # refuse new host allocations below this
-mem_guard_poll_ms  = 500
 
 # VRAM headroom for DYNAMIC (grow-at-runtime) buffers: keep at least this much
 # free on each GPU. NOTE this is a free-memory FLOOR, not llama.cpp's
@@ -1401,7 +1351,6 @@ mem_guard_poll_ms  = 500
 # allocations, permanently disabling the BF16/attention/GDN fast paths and
 # costing 2.6x throughput (14.97 -> 5.79 tok/s). llama.cpp applies 0.9 at model
 # LOAD to size offload, which is a different decision.
-vram_min_free_mb   = 256
 
 [[gpus]]
 device_id    = 0

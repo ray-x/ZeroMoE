@@ -6,6 +6,34 @@
 - **Placement (whole-layer):** attention/HC/router/shared/head on the 3090; routed experts of
   layers 3-10 in VRAM, layers 11-44 on CPU (`cpu_affinity_layers = [11..44]`).
 
+## Starting without a config
+
+`zeromoe --model <file>` is enough (RTX 3090 + RTX 5060 Ti, both PCIe 3.0, 6-core CPU, one run each on 2026-12-26). AJ-IQ2_XXS, prompt of about 1,440 tokens, 128 forced tokens.
+
+| Setup | Prompt tok/s | Decode tok/s | Lowest free VRAM, 3090 / 5060 Ti |
+|---|---|---|---|
+| model path only | 260-267 | 12.7-13.1 | 1,680 / 2,055 MiB |
+| model path + `--spec-type draft-mtp --spec-draft-model GLM-5.3-Flash-MTP-Q4_K.gguf --spec-draft-n-max 2` | 127 (now 271, see below) | 16.5 (own text, not forced) | 1,780 / 2,695 MiB |
+| `configs/glm53-flash.toml` | 63 | 13.4-13.5 | 2,762 / 87 MiB |
+
+**Room for the prompt (2026-12-27).** With two GPUs, GLM copies the next layer's experts ahead during a prompt. That needs 4.05 GiB free on the RTX
+3090 for a batch of 2,048 tokens; the plan left 3.40 GiB, so every prompt above about 1,590 tokens, and any prompt with a draft model, ran without it.
+The plan now keeps 0.8 GB more free (1.0 GB with a draft). One run each, the same tokens within each block:
+
+| Run | Prompt tok/s | First token after | Decode tok/s |
+|---|---|---|---|
+| 4,503-token prompt, before / now | 156.6 / **261.2** | 29.3 s / **17.8 s** | 13.45 / 13.48 |
+| 1,440 tokens, no draft, before / now | 267 / 267 | 5.8 s / 5.8 s | 12.98-13.11 / 12.87 |
+| 1,440 tokens, MTP draft (3 tokens), experts on the CPU (automatic), before / now | 127.9 / **271.4** | 17.3 s / **11.3 s** | 15.03 / 15.00 |
+| the same, draft experts on the GPU (`--no-spec-draft-cpu-moe`), before / now | did not start / 264.1 | - / 8.4 s | - / 14.50 |
+| the same, draft on the RTX 5060 Ti (`--spec-draft-device 1`), before | 126.1 | 18.7 s | 14.82 |
+
+The draft reads the prompt one token at a time, so its experts on the CPU cost 2.9 s for this prompt and pay back after about 1,300 tokens of reply.
+
+`--moe-cache-cpu-share` (100 forced tokens): the automatic split gives 13.0 tok/s, all on the CPU 10.3, as many copies as possible 10.4.
+
+The profile leaves little room on the second GPU because it does not set `prefill_batch_tokens = 2048`, which the automatic setup does.
+
 ## Starter config: offload mode (2026-12-26)
 
 `configs/glm53-flash.toml` keeps the most used experts of every layer in VRAM and all others in a RAM pool (about 80 GiB). Set `model_path` and
@@ -239,11 +267,11 @@ differ at near-tie tokens, because ggml's S > 1 kernels round differently from S
 
 | | MTP | DFlash2 |
 |---|---|---|
-| config | `spec_type = "draft-mtp"`, `spec_draft_model = <MTP GGUF>`, `mtp_graph = true` | `spec_type = "dflash2"`, `spec_draft_model = <.safetensors>`, optional `spec_dflash2_config = <config.json>` |
+| config | `spec_type = "draft-mtp"`, `spec_draft_model = <MTP GGUF>` | `spec_type = "dflash2"`, `spec_draft_model = <.safetensors>`, optional a `config.json` in its folder |
 | draft | `models/glm/glm5next_mtp_graph.cpp` (NextN block, dense latent attention, own F16 K/V) | `models/glm/glm_dflash2_graph.cpp` (5 layers, grouped convs, injected target features, candidate selector) |
 | driver | `core/glm_graph_mtp.cpp` -> `speculate()` | `core/glm_graph_dflash2.cpp` -> `speculate_block()` (`models/graph/block_speculation.hpp`) |
-| draft device | `mtp_draft_device` (default: trunk device); budget computed from the loaded draft (`glm5next_mtp::draft_budget_bytes`: ~5 GiB, ~0.8 GiB with `graph_mtp_cpu_experts`) | same; ~2.7 GiB + LM-head copy |
-| identical-text benchmarks | `spec_follow_tokens = <ids file>` (greedy: emit these ids), `spec_follow_dump = <path>` (write a run's ids) | `spec_follow_dump` only |
+| draft device | `spec_draft_device` (default: trunk device); budget computed from the loaded draft (`glm5next_mtp::draft_budget_bytes`: ~5 GiB, ~0.8 GiB with `spec_draft_cpu_moe`) | same; ~2.7 GiB + LM-head copy |
+| identical-text benchmarks | `ZEROMOE_TEACHER_FORCE_TOKEN_FILE=<ids file>` (greedy: emit these ids), `ZEROMOE_GENERATED_TOKEN_FILE=<path>` (write a run's ids) | writing only |
 | acceptance (palindrome prompt, 96-192 greedy tokens, k = 7) | d1 71-77%, d2 63-71%, d3 59-71%; 2.8 tokens per cycle | d1 76%, d2 69%, d3 71%, d4 77%; 3.25 tokens per cycle |
 
 Per-position acceptance is `accepted/judged` (the `[MTP-GRAPH-POS]` log line); deeper drafts are not judged after a
@@ -271,13 +299,13 @@ Same box and prompt as below (palindrome, greedy, 160 tokens, 3090 + 5060 Ti, of
 |---|---|---|---|---|---|
 | DFlash2, block verified k = 3 | **2.70 GiB** (5 dense layers, `weights=2702291968`) | 10 GiB | 2.71 | 242 ms | 11.0 tok/s |
 | MTP, draft experts on the GPU, k = 3 | 4.74 GiB | 8 GiB | 2.67 | 257 ms | 10.1-11.2 tok/s |
-| MTP, draft experts on the CPU (`graph_mtp_cpu_experts`), k = 3 | **0.71 GiB** | 12 GiB | 2.86 | 220 ms | 12.5 tok/s |
+| MTP, draft experts on the CPU (`spec_draft_cpu_moe`), k = 3 | **0.71 GiB** | 12 GiB | 2.86 | 220 ms | 12.5 tok/s |
 
 * DFlash2 acceptance by position (k = 3): 80 / 72 / 61 %. It drafts the whole block in one pass (59 draft passes for 59
   cycles), so draft time is not what limits it.
 * DFlash2 is **dense**: all 2.7 GiB are used by every draft pass. It cannot run from host memory the way the MoE draft can (a
   CPU pass would read ~2.7 GB, ~135 ms at the lane's 20 GB/s), so its VRAM cost is fixed. MTP's NextN layer is a mixture of 288
-  experts (96% of its weights) of which 8 run per step (~116 MB), which is why `graph_mtp_cpu_experts` costs only +2.3 ms per
+  experts (96% of its weights) of which 8 run per step (~116 MB), which is why `spec_draft_cpu_moe` costs only +2.3 ms per
   draft step and returns 4.4 GB to hot experts.
 * Net: DFlash2 is smaller than the GPU-resident MTP draft but larger than the CPU-expert MTP draft, and verifying a longer
   block costs more CPU lane time (about 40 ms per extra verified token). With the VRAM it frees, MTP with CPU draft experts is
@@ -329,7 +357,7 @@ and no per-frame logit comparison against llama.cpp was run.
 
 What produced the gain, in the order it was found (palindrome prompt, 160 tokens, steady decode):
 
-1. **Draft experts on the CPU (`graph_mtp_cpu_experts`).** 96% of the MTP draft is the NextN layer's 288 routed experts. With them in
+1. **Draft experts on the CPU (`spec_draft_cpu_moe`).** 96% of the MTP draft is the NextN layer's 288 routed experts. With them in
    host memory the draft needs 0.71 GB of VRAM instead of 5.09 GB, at +2.3 ms per draft step, and the 5060 Ti holds 12 GiB of hot
    experts instead of 8 (cold routes 46.7% to 36.3%, verify window 258 to 220 ms).
 2. **GPU assist for decode windows.** The assist (cold experts copied to a VRAM ring and computed on a GPU while the CPU lane

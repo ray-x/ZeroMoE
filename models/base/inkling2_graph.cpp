@@ -585,62 +585,6 @@ std::unique_ptr<InklingGraph> create_graph(StreamingEngine &engine, int tokens, 
           const bool capture_materialized_mask = derive_prefill_mask &&
               !keep_derived_mask_while_probing &&
               zeromoe::graph::full_graph_boundary_probe_enabled_for_layer(slot);
-          // Decouple the prompt-attention tile from the MoE batch. A 2,048-token
-          // prefill improves the routed-expert matmul, but the FATTN tile is
-          // slower at that width. Slab only the attention calls (the KV writes
-          // are disjoint rows), then concatenate the full-width output so the
-          // layer's MoE still sees the larger batch.
-          static const int attention_slab = [] {
-            const char *value = std::getenv("ZEROMOE_INKLING_PREFILL_ATTN_SLAB");
-            return value && value[0] ? std::atoi(value) : 0;
-          }();
-          if (attention_slab > 0 && tokens > attention_slab && derive_prefill_mask) {
-            std::vector<ggml_tensor *> parts;
-            const int chunk_base = swa ? g->pos_base : 0;
-            for (int off = 0; off < tokens; off += attention_slab) {
-              const int n = std::min(attention_slab, tokens - off);
-              const int slab_base = chunk_base + off;
-              const int slab_cells = swa
-                  ? std::min(g->kv_capacity,
-                             std::min(((c.sliding_window + n + 255) / 256) * 256,
-                                      slab_base + n))
-                  // Full attention must see exactly the written prefix a same-position
-                  // 1,024-token reference batch sees, not the whole 2,048-token graph:
-                  // the padded key count changes the stream-k split and the reduction order.
-                  : std::min(g->active_kv,
-                             ((g->pos_base + off + n + 255) / 256) * 256);
-              const int slab_offset = swa ? std::max(0, slab_base + n - slab_cells) : 0;
-              auto *qs = ggml_view_3d(g->ctx, q, c.head_dim, h, n,
-                                      q->nb[1], q->nb[2], size_t(off) * q->nb[2]);
-              auto *ks = ggml_view_3d(g->ctx, k, c.head_dim, kv, n,
-                                      k->nb[1], k->nb[2], size_t(off) * k->nb[2]);
-              auto *vs = ggml_view_3d(g->ctx, v, c.head_dim, kv, n,
-                                      v->nb[1], v->nb[2], size_t(off) * v->nb[2]);
-              auto *rs = ggml_view_3d(g->ctx, r, r->ne[0], h, n,
-                                      r->nb[1], r->nb[2], size_t(off) * r->nb[2]);
-              auto *ss = ggml_view_2d(g->ctx, sink, h, n, sink->nb[1],
-                                      size_t(off) * sink->nb[1]);
-              auto *indices = ggml_view_1d(g->ctx, g->kv_indices.at(kv),
-                                           size_t(n) * kv,
-                                           size_t(off) * kv * sizeof(int32_t));
-              auto *positions = ggml_view_1d(g->ctx, g->positions, n,
-                                             size_t(off) * sizeof(int32_t));
-              parts.push_back(inkling2::attention(
-                  g->ctx, g->graph, qs, ks, vs, rs, ss,
-                  weight(*model, p + "attn_rel_bias.weight"), positions,
-                  nullptr, nullptr,
-                  model->kv.keys[size_t(slot)], model->kv.values[size_t(slot)],
-                  indices, h, kv, c.head_dim, g->kv_capacity, n, nullptr,
-                  slab_cells, slab_offset,
-                  swa ? c.sliding_window : c.inkling_relative_extent,
-                  swa ? c.sliding_window : 0, true, false));
-            }
-            ggml_tensor *out = parts.front();
-            for (size_t i = 1; i < parts.size(); ++i)
-              out = ggml_concat(g->ctx, out, parts[i], 1);
-            capture_full_graph_boundary(*g, slot, "attn_raw", out);
-            return out;
-          }
           inkling2::AttentionNodes nodes;
           ggml_tensor *out = inkling2::attention(g->ctx, g->graph, q, k, v, r, sink,
               weight(*model, p + "attn_rel_bias.weight"),

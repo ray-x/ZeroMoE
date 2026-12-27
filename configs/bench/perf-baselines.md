@@ -120,7 +120,7 @@ Generated text or tokens are identical in every pair.
 ## GLM-5.3-Flash (AJ IQ2_XXS), graph-native MTP, 3090 + 5060 Ti (2026-11-01)
 **Model files:** target `GLM-5.3-Flash-AJ-IQ2_XXS-0000{1,2}-of-00002.gguf` (87.35 GB, 2.230 bpw), draft `GLM-5.3-Flash-MTP-Q4_K.gguf` (4.27 GiB, one NextN layer, 288 routed experts). **Code:** branch `codex/glm-draft-support` merged with master `4aab666`; ggml `8baabd53b` + patches 0001-0017 + host-node 0001-0003; see `git log -- configs/bench/perf-baselines.md` for the commit that records this row.
 
-Config: `configs/bench/glm53flash_mtp_offload_pool.toml` (`spec_draft_n_max = 2`, `graph_mtp_cpu_experts`, `graph_gpu1_hot_gib = "auto"`, window assist 6/2), `--threads 10`,
+Config: `configs/bench/glm53flash_mtp_offload_pool.toml` (`spec_draft_n_max = 2`, `spec_draft_cpu_moe`, `graph_gpu1_hot_gib = "auto"`, window assist 6/2), `--threads 10`,
 `--graph-offload-usage-file docs/ssd-offload/data/glm53flash_usage_base_plus_decode100.txt --graph-alloc-floor-mib 512`, run under `scripts/run_capped.sh --limit-gb 112`.
 Workload: the 18 held-out coding prompts of `tests/moe_usage_survey/prompts` (every 4th of the coding categories; `bench/make_survey_sets.py`-style split), 96 greedy tokens each,
 one engine session, aggregate `Rates: decode=` figure (per-request graph setup included). Plain decode uses the same prompts, `pool_base` config, 13 GiB hot on the 5060 Ti, default assist (3/1).
@@ -132,7 +132,7 @@ one engine session, aggregate `Rates: decode=` figure (per-request graph setup i
 | decode, MTP k = 2, GSQ-RCO 3.0-bit file | 14.42 tok/s (plain 13.59) | host_ram_gb = 26 (the 16 GB host budget refuses the window graph's lane scratch for this file) |
 | decode, palindrome prompt, steady (pos >= 30) | MTP 16.5 tok/s (window 136 ms), plain 16.1 tok/s (62 ms) | single prompt, 160 tokens, 14.2 GiB hot for plain, auto (12.2 GiB) for MTP |
 | verify window, 4 tokens, palindrome | 171 ms with window assist 6/2 (220 ms without) | `[GGML-GLM5NEXT-WINDOW-TIME]`, median |
-| draft | 5.1 ms per step with the draft's experts on the CPU (2.8 ms on the GPU); 0.71 GB VRAM instead of 5.09 GB | `graph_mtp_cpu_experts` |
+| draft | 5.1 ms per step with the draft's experts on the CPU (2.8 ms on the GPU); 0.71 GB VRAM instead of 5.09 GB | `spec_draft_cpu_moe` |
 
 Not baselines: promotion (`graph_promote_budget`) is break-even (14.35 tok/s with, 14.35 without); DFlash2 is slower (11.0 tok/s at k = 3, 5.6 at the published block of 8). Details and the full sweep: `docs/models/glm53-flash.md`.
 
@@ -3278,3 +3278,176 @@ run is the final two `ok` lines), `strata-hostb-sameprompt-plain.log` (UD-IQ1_M)
 `strata-hostb-gsq-iq1s-plain.log` (GSQ-RCO-IQ1_S), plus the `partial*.source.patch`
 and `partial*.build-info.json` provenance files for the preload patch series.
 
+### DeepSeek V4.1 Flash 1214 GSQ-RCO IQ1_S without a config (Host A, 2026-12-27)
+
+Branch `feat/automatic-setup` on `31606044` (uncommitted), `zeromoe bench --model <file> --engram-model <file>`, 16K context, forced tokens,
+one run per cell. Prompt 105 tokens and 600 generated, except the last row (2,512 and 1,024).
+
+| GPUs | missed experts | prefill tok/s | decode tok/s |
+|---|---|---|---|
+| RTX 3090 + RTX 5060 Ti | copied (automatic) | 50 | 25.38, 25.50 |
+| RTX 3090 | copied | 36 | 20.67 |
+| RTX 3090 | shared with the CPU (automatic) | 36 | 23.01 |
+| RTX 3090, document | shared with the CPU (automatic) | 200 | 23.03 (19.83 when copied) |
+
+Logs: `build_mtp_results/2026-12-26-dsv41-1214-compare/repin-test/{auto-2gpu-final,bal-1gpu-copy,bal2-1gpu-share,nll-iq1s}`.
+
+Long prompts, same branch, 11,045-token prompt (`bench/prompts/long_context/p16k_s1.txt`), 17,408 context, 200 forced tokens, one run each:
+
+| Model, GPUs | prefill tok/s | decode tok/s |
+|---|---|---|
+| IQ1_S, both, batches of 2,048 (before) | 385 | 23.04 |
+| IQ1_S, both, 4,096 in slices (automatic) | 544 | 23.17 |
+| IQ1_S, RTX 3090 | 528 | 21.95 |
+| UD-IQ1_M, both | 467 | 16.72 |
+
+Results: `build_mtp_results/2026-12-27-auto-long-prompt/{s-auto,s-auto-4k,s-auto-1gpu,m-auto-4k}` (engine logs deleted after the numbers were taken; `bench.json`, prompts and token files stay).
+
+The CPU side by the number of misses in a layer (docs/design/automatic-setup.md, section 4), IQ1_S, 600 forced tokens: both GPUs 25.16 tok/s with the
+CPU lane ready (0.7 CPU experts per token), so it stays off there (25.38 to 25.53); RTX 3090 alone 23.01 and 23.04.
+
+### Other models from the model path alone (2026-12-27)
+
+Branch `feat/automatic-setup`, `zeromoe bench --model <file> --temp 0`, prompt `bench/prompts/long.txt` (about 1,500 tokens), 200 tokens (100 on host B), one run each.
+
+| Model | GPU | prefill tok/s | decode tok/s |
+|---|---|---|---|
+| MiniCPM5-15B-A2.5B IQ2_M | host A RTX 3090 | 2,833 | 198 |
+| Inkling-2-Mini UD-IQ4_XS | host A RTX 3090 | 1,392 | 84 |
+| Qwen3.6-35B-A3B UD-IQ4_XS | host A RTX 3090 | 2,726 (10.7 before) | 136 (48.8 before) |
+| Qwen3.6-35B-A3B UD-IQ2_M | host A RTX 5060 Ti | 2,141 | 104 (115 with a 16-token prompt, 2026-10) |
+| Qwen4-35B-A3B UD-IQ1_S | host A RTX 3090 | 1,525 | 117 |
+| Ornith-1.5-122B UD-IQ3_XXS | host B RTX 3090 | 535 | 25.8 |
+| MiMo-V2.6-Flash GSQ-RCO 3-bit, batches of 2,048 (automatic) | host B RTX 3090 | 169, 171 | 14.18, 14.27 |
+| the same, batches of 512 | host B RTX 3090 | 59.4, 59.4 | 14.24, 14.35 |
+| NemoChonk-Flash-422B GSQ-RCO-IQ2_XXS, context 16,384 (automatic), 100 tokens | host B RTX 3090 | 142.6 (51.2 before) | 20.63 (10.78 before) |
+| the same with `configs/nemochonk-flash.toml`, context 8,192 | host B RTX 3090 | 150.8 | 20.89 |
+| NemoChonk-Flash-422B GSQ-RCO-IQ2_XXS, context 16,384 (automatic), 200 tokens, model file on the network | host A RTX 3090 + RTX 5060 Ti | 158.7 | 19.48 |
+| GLM-5.3-Flash AJ-IQ2_XXS (87.35 GB), 4,503-token prompt, 60 tokens | host A RTX 3090 + RTX 5060 Ti | 261.2 (156.6 before leaving room for the read-ahead) | 13.48 |
+| the same file, 1,440-token prompt, 200 forced tokens | host A RTX 3090 + RTX 5060 Ti | 267 | 12.87 |
+| the same with `GLM-5.3-Flash-MTP-Q4_K.gguf`, 3 draft tokens, its experts on the CPU (automatic) | host A RTX 3090 + RTX 5060 Ti | 271.4 (127.9 before) | 15.00 |
+| Qwen3.8-Flash-Next UD-Q2_0 with `mtp-Qwen3.8-Flash-Next-shared-Q4_K_M.gguf`, 3 draft tokens, 1,569-token prompt, 200 forced tokens | host A RTX 3090 | 403-423 | 57.7-58.6 (52.0 without a draft) |
+
+Results: `build_mtp_results/2026-12-27-more-families/`, `build_mtp_results/2026-12-27-draft-experts/` (engine logs deleted after the numbers were taken; `bench.json`, prompts and token files stay).
+
+### After 21 more settings came from the model (2026-12-27)
+
+Branch `feat/automatic-setup`, committed as `cf9f166a`, started with only the model path. Each row repeats an earlier run with the same model file and prompt;
+the settings ZeroMoE prints were compared too and are the same, except for two of the layer-by-layer path on Ornith, which its graph does not use.
+
+| Model | GPU | prefill tok/s, before / now | decode tok/s, before / now | runs now |
+|---|---|---|---|---|
+| DeepSeek-V4.1-Flash-1214 GSQ-RCO IQ1_S, 105 + 600 forced tokens | host A RTX 3090 + RTX 5060 Ti | 50-51 / 52 | 25.50-25.53 / 24.53, 25.48, 25.48 | 3 |
+| GLM-5.3-Flash AJ-IQ2_XXS, 1,440 + 200 forced tokens (same output) | host A RTX 3090 + RTX 5060 Ti | 267 / 267 | 12.87 / 12.85 | 1 |
+| Qwen3.8-Flash-Next UD-Q2_0, 1,569 + 200 forced tokens | host A RTX 3090 | 408 / 416 | 52.0 / 50.5 (median step 18.7 / 19.0 ms) | 1 |
+| MiMo-V2.6-Flash GSQ-RCO 3-bit, 1,702 + 100 tokens (same output) | host B RTX 3090 | 169, 171 / 164 | 14.18, 14.27 / 14.02 | 1 |
+| Ornith-1.5-122B UD-IQ3_XXS, 1,569 + 100 tokens (same output) | host B RTX 3090 | 535 / 514 | 25.8 / 25.5 | 1 |
+| NemoChonk-Flash-422B GSQ-RCO-IQ2_XXS, 1,466 + 100 tokens, new CPU measurement | host B RTX 3090 | 142.6 / 131-151 | 21.15 / 21.06-21.14 | 3 |
+| Qwen4-35B-A3B UD-IQ4_NL with `configs/qwen4-35b.toml`, 68 + 200 tokens (same output); before = master's build of 2026-12-14 | host A RTX 3090 | 262 / 300 | 126.1 / 129.2 | 1 |
+
+The V4.1 runs passed the check of every expert byte in RAM (15,360) and VRAM (4,657).
+
+Results: `build_mtp_results/2026-12-27-model-table/` (engine logs deleted after the numbers were taken; `bench.json`, prompts and token files stay);
+logs of the V4.1 runs: `build_mtp_results/2026-12-26-dsv41-1214-compare/repin-test/table-iq1s*`.
+
+### After the next 8 settings went, 96 to 88 (2026-12-27)
+
+Qwen3.8-Flash-Next UD-Q2_0, host A RTX 3090, branch `feat/automatic-setup` after `cf9f166a` (uncommitted), one run each. This model's list of layers and its per-layer
+limit are now worked out; all 48 layers got their most used experts in VRAM, as before. The output is the same 200 forced tokens (profile: 100).
+
+| Started from | prefill tok/s, before / now | decode tok/s, before / now | experts in VRAM |
+|---|---|---|---|
+| model path, 1,569 tokens | 416 / 401 | 50.45 / 50.43 (median step 18.95 / 19.02 ms) | 11,688, unchanged |
+| model path and `mtp-Qwen3.8-Flash-Next-shared-Q4_K_M.gguf`, 3 draft tokens, 1,569 tokens | 413 / 398 | 57.7 / 56.8 | 10,579 |
+| `configs/qwen38-flash.toml`, 1,529 tokens, context 2,048 | - / 418 | - / 49.0 | 11,921 |
+
+Then eight `graph_*` settings went (73 to 65; list in `docs/design/settings-review.md`). The first row again, same tokens: prefill 409, decode 50.68 tok/s (median step
+18.89 ms), 11,688 experts in VRAM. `bench.json` and token files: `build_mtp_results/2026-12-27-model-table/{b2,b3}-qwen38*` (logs deleted).
+
+### Qwen state handoff: no gain, setting removed (2026-12-27)
+
+`qwen4exp_prefill_state_handoff` kept the recurrent state on the GPU between prompt batches and into decode. Qwen4-35B-A3B UD-IQ4_NL started from its
+model path (every expert in VRAM), host A RTX 3090, build of `cf9f166a`, runs alternated and forced to the same tokens, two each:
+
+| Prompt | handoff | prefill tok/s | first token | decode tok/s | lowest free VRAM |
+|---|---|---|---|---|---|
+| 1,569 tokens | off | 847, 861 | 2.21, 2.13 s | 113.9, 111.5 | 3.5 GiB |
+| 1,569 tokens | on | 834, 832 | 2.11, 2.12 s | 112.0, 111.2 | 2.7 GiB |
+| 4,905 tokens | off | 2,350, 2,344 | 2.85, 2.73 s | 113.1, 114.3 | 3.2 GiB |
+| 4,905 tokens | on | 2,300, 2,301 | 2.67, 2.67 s | 111.6, 113.2 | 1.8 GiB |
+
+It saves up to 0.2 s before the first token and costs 0.8-1.5 GiB of VRAM. Results: `build_mtp_results/2026-12-27-model-table/handoff-*` (logs deleted).
+
+### GLM 5.3 (the full model) from its model path, and a hang fixed (2026-12-27)
+
+Branch `feat/automatic-setup` on `31606044` (uncommitted). Host A, RTX 3090 + RTX 5060 Ti, 125 GiB RAM. GLM-5.3 UD-IQ2_M, 239 GB, the copy written by
+`gguf_tool pack` (4 KiB aligned; each expert still takes three reads), on one drive, without the store on the second drive. One run each. The 80 tokens
+of rows 2 and 3 are forced to those of row 1.
+
+| Setup | prompt batch | RAM left free / pool | experts in VRAM | 22-token prompt, decode of 80 |
+|---|---|---|---|---|
+| hand-written recipe with its usage file | 63 | 84 GiB pool | 22.0 GiB | 1.66 tok/s |
+| automatic, predicted experts only read ahead | 63 | 16 / 84.2 GiB | 20.3 GiB | **1.66** |
+| automatic, two predicted experts also copied to the GPU | 63 | 16 / 84.2 GiB | 20.3 GiB | 1.54 |
+| automatic, three copied (free-running text) | 63 | 16 / 84.2 GiB | 20.3 GiB | 1.53 |
+| automatic, three copied (free-running text) | 512 | 24 / 76.3 GiB | 15.1 GiB | 1.34 |
+| recipe started without the usage file its script passes | 63 | 84 GiB pool | 0 | 1.01 |
+
+A 1,430-token prompt (`bench/prompts/long.txt`):
+
+- Batches of 512: 122.5 s, 11.7 tok/s, then 1.11 tok/s over 24 tokens. With 16 GiB left free, available RAM fell to 9.7 GiB and the memory guard stopped
+  allocations for a moment.
+- Batches of 63 (the recipe's default too): stopped by the 600 s limit. A prompt is only batched from 64 tokens up, so after the first 63 tokens it ran one
+  token at a time (591 steps of about 0.85 s).
+
+The automatic setup therefore uses batches of 512, 24 GiB left free, and does not copy predicted experts. This exact combination was planned (`--plan`) but
+not timed; the rows above put its decode between 1.3 and 1.7 tok/s. The faster single-machine results on the model page need the store of cold experts on a
+second NVMe drive, which stays a manual choice.
+
+**Hang fixed.** With predicted experts copied to the GPU (`graph_pilot_copy`, on by default when `graph_pilot_stage` > 0), a run stopped for good after 10 tokens.
+The helper threads shared one counter between copy jobs: a helper still leaving a small job could take a piece of the next, larger one and drop it, and the
+worker then waited for that piece while it held the pool's lock. No thread stacks could be taken from the stopped run, so the link to it is by
+reasoning: a stress test of the old code hangs within 40 jobs, and up to 7 of them had a piece that was
+not copied exactly once, so an expert could also have been computed from a stale slot. With the fix, the run with two copied experts finished. `models/graph/copy_pool.hpp` gives every job its own counters;
+`tests/test_copy_pool.cpp` runs 200,000 jobs. The two-host profiles `glm53_split39_a.toml` and `glm53_split40_a.toml` use this path and were exposed.
+
+Results: `build_mtp_results/2026-12-27-model-table/glm53-*` (logs deleted).
+
+### Two hosts with fewer settings: DeepSeek V4.1 Flash (2026-12-27)
+
+Branch `feat/automatic-setup` against local master `31606044`. DeepSeek-V4.1-Flash-1017 GSQ-RCO IQ2_XXS with Engram IQ4_NL, layers split at 20, 10 GbE, PCIe gen3,
+CPU governors on `performance`. Host A: RTX 3090 + RTX 5060 Ti, Engram table on a USB SSD. Host B: RTX 3090 only (its RTX 2080 Ti was reserved). One run each; the full-fit
+graph gate passed on both hosts in every run. "Before" is `cf9f166a` plus uncommitted work with the old `dspark_*` settings; "now" is the same tree with them removed.
+
+| Run | build | prefill tok/s | decode tok/s | host A / host B ms per token |
+|---|---|---|---|---|
+| 1,338-token document, 1,536 forced tokens | master | 147.2 | 25.8 | 16.20 / 22.07 |
+| the same | now | 146.6 | 26.1 | 15.66 / 22.11 |
+| 959-token prompt, 512 free tokens | before | 126.1 | 25.8 | 19.07 / 19.20 |
+| the same with the DSpark draft, old settings | before | - | 35.3 (74.6% accepted) | |
+| the same with the DSpark draft, only `spec_draft_model` on host A | now | - | 35.0 (75.0% accepted) | |
+
+With forced tokens, 1,528 of 1,537 predictions equal master's. The free text of the two draft runs differs from token 64 on.
+
+These rates are below the record of 2026-12-16 (169 prefill, 32.8 decode, 40.8 with the draft; host A 13.75 ms, host B 16.3 ms). Master is just as slow in this setup, so the settings
+are not the cause. The setup differs in two ways: host B ran without its second GPU (14.4 expert copies from RAM per token) and host A's Engram table had moved from NVMe to the USB SSD
+(1.4 s to read the rows of the 1,338-token prompt). Neither was tested on its own.
+
+### Quick runs after the `graph_*` settings went from 73 to 65 (2026-12-27)
+
+Started with only the model path, one run each; "before" is the row of the same model above or, for Ling, the runs of 2026-12-26.
+
+| Model | GPU | prefill tok/s, before / now | decode tok/s, before / now | output |
+|---|---|---|---|---|
+| GLM-5.3-Flash AJ-IQ2_XXS, 1,440 + 200 forced tokens | host A RTX 3090 + RTX 5060 Ti | 267 / 266 | 12.85 / 12.82 | same |
+| MiMo-V2.6-Flash GSQ-RCO 3-bit, 1,702 + 100 tokens | host B RTX 3090 | 164-171 / 168 | 14.0-14.3 / 14.1 | same |
+| Ling-3.1-flash AD-IQ1_S, 1,574 + 200 tokens (128 before) | host A RTX 3090 + RTX 5060 Ti | 79.5 / 79.2 | 6.56-6.59 / 6.66 | differs from the 4th token on, now equal to llama.cpp |
+
+Ling's text had already changed in `cf9f166a`. llama.cpp (build of 2026-12-10, CPU only, greedy) was given the same 1,574 token ids: its 64 tokens equal the new text. The runs of 2026-12-26
+took llama.cpp's second choice at the 4th token, a near tie (24.52 against 24.21). Ling's logits depend on which experts the CPU computes (`docs/experiments/ggml-cpu-activation-rounding.md`);
+which change in `cf9f166a` moved them was not isolated.
+
+That comparison also showed that ZeroMoE sent Ling's `<role>` tags as plain text. With the special tokens the prompt has 1,562 tokens: 79.0 prefill, 6.74 decode tok/s (one run, same setup), and
+llama.cpp, following ZeroMoE's 200 tokens, has the same first choice at 193 steps and ZeroMoE's token as its second choice at the other 7 (`docs/models/ling31-flash.md`).
+
+Tests on host B (before the Ling fix): 36 of 40 pass and the native suite passes. `inkling2_attention`, `inkling2_stack`, `cluster_coro` and `server_tests` fail, and four test programs do not build, all as on master.

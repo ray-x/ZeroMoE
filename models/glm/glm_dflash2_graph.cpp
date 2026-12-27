@@ -149,7 +149,7 @@ bool resolve_config(const SafetensorsModelInfo &model, const Dflash2ConfigJson &
     // Published GLM-5.3-Flash-DFlash2 layout; any other checkpoint needs its config.json.
     if (n_features == 5 && trunk_layers == 45) c.target_layers = {5, 14, 24, 33, 42};
     else {
-      error = "DFlash2 target_layer_ids are unknown for this checkpoint; pass its config.json (spec_dflash2_config)";
+      error = "DFlash2 target_layer_ids are unknown for this checkpoint; put its config.json beside it";
       return false;
     }
     std::string text = "target_layer_ids=[";

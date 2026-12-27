@@ -7,7 +7,6 @@ a built binary.
 | --- | --- |
 | `--config <file>` | Load engine config from a TOML file (preferred over legacy CLI flags). |
 | `--gen-config [output.toml]` | Write a minimal starter config (default `zeromoe_config.toml`) and exit. |
-| `--gen-config-full [output.toml]` | Write the annotated full config reference and exit. |
 | `--version` | Print the version, source commit and engine flavor (CUDA or CPU-only), then exit. |
 | `--model <path>` | Path to a GGUF model file or directory (legacy CLI mode, used without `--config`). |
 | `--ram <GB>` | Strict RAM budget in GB (default: auto-detect 88% of free system memory). |
@@ -25,18 +24,18 @@ a built binary.
 | `--request-timeout <s>` | Seconds a request may queue and generate before the server stops it with error 408 (default 600). |
 | `--alias <name>` | API model name (default `zeromoe`). |
 | `--api-key <key>` | API key checked on API routes; also read from `ZEROMOE_API_KEY`. |
-| `--spec-type <none|draft-mtp>` | Speculative mode supported by ZeroMoE. |
+| `--spec-type <none|draft-mtp|dflash2|dspark>` | Speculative method; default: what the draft file is made for. |
 | `--spec-draft-model <path>` | Optional external draft checkpoint. |
 | `--spec-draft-n-max <N>` | Maximum speculative draft length (default: 3). |
+| `--spec-draft-p-min <P>` | Qwen: stop drafting below this probability, 0 to 1 (default: 0, off). |
+| `--spec-draft-device <ID>`, `-devd` | GPU of the MTP, DFlash2 or DSpark draft, `1` or `CUDA1` (default: automatic). |
+| `--spec-draft-cpu-moe`, `-cmoed`, `--no-spec-draft-cpu-moe` | Experts of an MTP draft on the CPU or on the GPU (default: automatic). |
+| `--device <0,1>`, `-dev` | Use only these GPUs, `0,1` or `CUDA0,CUDA1`; they are numbered from 0 in the run. |
+| `--moe-cache-cpu-share <F>` | Part of the experts missing in VRAM that the CPU computes, 0 to 1 (default: from the measured speeds). |
 | `--drop-pages` | Drop expert pages from the OS page cache after use. |
 | `--direct-io` | `O_DIRECT` expert-slab reads (Linux only; requires a model repacked with `tools/gguf_tool pack`). Falls back to buffered reads automatically if unsupported/unaligned. (`unpacked_expert_format` is TOML-config-only — see `--config`.) |
-| `--io-uring` | Batch the async prefetcher's per-expert reads through `io_uring` (Linux only, kernel ≥ 5.6; independent of `--direct-io`). Falls back to sequential `pread`s automatically if unsupported. |
 | `--cluster-split-layer N` | DeepSeek-V4.1 decode only: run the decode graph as layers `[0,N)` then `[N,end)` in one process, handing the hyper-connection streams and carry between them (TOML `cluster_split_layer`). Results must equal the unsplit run bit for bit; see `scripts/check_split_decode.sh` and `docs/design/cluster-pipeline.md`. Default off. |
-| `--prefetch-threads <N>` | Concurrent async prefetcher worker threads (default: 2). |
-| `--promote-threshold <N>` | Number of host re-hits before an async host→device (H2D) promote (default: 1). |
-| `--pin-threshold <N>` | VRAM-resident hit-count before permanently pinning an expert (never evicted; default: 8, `0` = off). |
 | `--pin-file <file>` | Usage-frequency file for VRAM hot-set preload at startup (default: `.zeromoe_usage`). |
-| `--expert-fetch-threads <N>` | OMP threads for parallel disk reads of a layer's top-k cache misses (default: 4). |
 | `--raw-prompt` | Skip the chat-template wrap; tokenize stdin verbatim. Useful for token-count-fair benchmarking and for clients that apply their own chat formatting. |
 | `--system-prompt <text>` | Prepend a system-role message ahead of the user turn (chat-template modes only; ignored with `--raw-prompt`). Empty by default — ZeroMoE never invents one on its own. Use this to steer behavior/language, e.g. `--system-prompt "Respond in English unless asked otherwise."` |
 | `--log-file <file>` | Redirect logging to a file instead of stderr (llama.cpp-compatible name). |
@@ -47,4 +46,4 @@ At DEBUG (`--verbosity 5`), numerical decode comparisons include
 `[TEACHER-FORCE-LOGITS]` fingerprints and Qwen route-hit summaries use the
 `[ROUTE-HIT]`, `[MOE-REQUIRED]`, and `[MOE-PROMPT]` headers. Filter these records from a verbose log by their header.
 
-> Most of these flags have a matching TOML key of the same name (e.g. `raw_prompt`, `system_prompt`, `pin_threshold`) for use with `--config`; a config file's values are used unless the equivalent CLI flag is also passed, in which case the CLI flag wins. Run `--gen-config-full` to see the full set of TOML-only options (e.g. `unpacked_expert_format`, `pin_strategy`) that have no CLI-flag equivalent.
+> Most of these flags have a matching TOML key of the same name (e.g. `raw_prompt`, `system_prompt`, `pin_file`) for use with `--config`; a config file's values are used unless the equivalent CLI flag is also passed, in which case the CLI flag wins. Run `--gen-config-full` to see the full set of TOML-only options (e.g. `pin_strategy`) that have no CLI-flag equivalent.

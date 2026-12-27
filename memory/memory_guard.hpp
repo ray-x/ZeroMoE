@@ -11,9 +11,9 @@
 //     throughput visibly drops, it is already thrashing.
 //
 // Two jobs, deliberately separated:
-//   1. WARN early (mem_guard_warn_mb) so a run that is heading for trouble
+//   1. WARN early (warn_limit_mb) so a run that is heading for trouble
 //      says so in the log while it is still healthy.
-//   2. STOP growing (mem_guard_stop_mb) before the allocator starts taking
+//   2. STOP growing (graph_mem_guard_floor_mb, 10 GiB unless set) before the allocator starts taking
 //      seconds per call. Refusing an allocation is a bounded, recoverable
 //      cost -- the RAM tier simply re-reads that expert later. Thrashing is
 //      not: it takes the whole run down and produces no result at all.
@@ -165,15 +165,17 @@ public:
         return kb < 0 ? -1 : static_cast<long>(kb / 1024);
     }
 
-    void start(long warn_mb, long stop_mb, int poll_ms,
-               double swapout_limit_mib_per_sec = 64.0) {
+    // The first warning comes with half as much again still free as the limit that stops allocations.
+    static constexpr long warn_limit_mb(long stop_mb) { return stop_mb * 3 / 2; }
+
+    void start(int poll_ms, double swapout_limit_mib_per_sec = 64.0) {
         if (running_.load()) return;
     // Explicit graph setting can lower the default floor, but only to the
     // supported 4.5 GiB minimum. The config parser enforces the same bound.
     stop_mb_ = resolve_stop_limit_mb(
         stop_mb_,
         zeromoe::graphsettings::active_settings().tun.mem_guard_floor_mb.value);
-        warn_mb_ = std::max(warn_mb, stop_mb_);
+        warn_mb_ = warn_limit_mb(stop_mb_);
         poll_ms_ = poll_ms > 0 ? poll_ms : 500;
         swapout_limit_mib_per_sec_ = swapout_limit_mib_per_sec;
         stop_limit_mb_.store(stop_mb_, std::memory_order_relaxed);

@@ -133,7 +133,7 @@ The official Small draft is the BF16 safetensors checkpoint
 `/llm/models/inklink-small-mtp.safesensors` (5-layer block + Markov head, block
 size 8). It is opt-in and does not change the target graph.
 
-The root-level config key `inkling_draft_checkpoint = "<path>"` enables **exact sequential
+The root-level config key `spec_draft_model = "<path>"` (a .safetensors file; earlier `inkling_draft_checkpoint`) enables **exact sequential
 draft-follow**: every emitted token is the one-token target argmax, so the
 output is identical to plain decoding. It applies to Inkling-2-Small at
 temperature 0 without repetition penalty or prompt-cache reuse, and costs the

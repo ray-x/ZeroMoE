@@ -1,5 +1,8 @@
 # Qwen full-graph prefill state handoff
 
+**History only (2026-12-27):** the setting `qwen4exp_prefill_state_handoff` was removed and the handoff is always off. On Qwen4-35B, fully on an RTX 3090,
+it gave the same tokens and speed for 0.8-1.5 GiB more VRAM (`configs/bench/perf-baselines.md`). `qwen4exp_state_handoff_ab.sh` no longer has an effect.
+
 Set this root-level TOML key alongside both full-graph switches:
 
 ```toml

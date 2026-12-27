@@ -153,6 +153,12 @@ size_t core_dense_bytes(const StreamingEngine &e) {
 }
 size_t core_dense_bytes(const FullGraph &g) { return core_dense_bytes(*g.engine); }
 
+// Prompt tokens per batch: graph_prefill_chunk, else prefill_batch_tokens (--ubatch-size), else the small default.
+int prefill_chunk_of(const StreamingEngine *e) {
+  return (int)zeromoe::graphsettings::prefill_chunk_value(zeromoe::graphsettings::active_settings().tun.prefill_chunk,
+                                                          e ? e->prefill_batch_tokens : 0, glm5next_default_prefill_chunk());
+}
+
 // Explicit value wins (0 disables). Auto: free VRAM - dense weights - the workspace: 2.25 GiB for decode, the graph
 // allocator's floor and the runtime, plus the batched prefill graph of one chunk (measured 1.65 GiB flat from 38 to 61
 // prompt tokens on a 5060 Ti, plus ~0.85 MiB per token).
@@ -160,8 +166,7 @@ double core_hot_budget_gib(const FullGraph &g) {
   const auto &r = zeromoe::graphsettings::active_settings().tun.core_hot_gib;
   if (r.value >= 0.0)
     return r.value;
-  const long set_chunk = zeromoe::graphsettings::active_settings().tun.prefill_chunk.value;
-  const int chunk = set_chunk > 0 ? (int)set_chunk : glm5next_default_prefill_chunk();
+  const int chunk = prefill_chunk_of(g.engine);
   const double workspace_gib = 2.25 + 1.75 + 0.85 * chunk / 1024.0;
   const double free_gib = (double)device_free_bytes(g.device) / kGiB;
   const double dense_gib = (double)core_dense_bytes(g) / kGiB;
@@ -367,8 +372,7 @@ double glm_gpu1_hot_gib(const FullGraph &g) {
   if (g_gpu1_hot_resolved_gib < 0.0) {
     const int dev = second_gpu_device(g.device);
     const double free_gib = (double)device_free_bytes(dev) / kGiB;
-    const long set_chunk = zeromoe::graphsettings::active_settings().tun.prefill_chunk.value;
-    const int chunk = set_chunk > 0 ? (int)set_chunk : glm5next_default_prefill_chunk();
+    const int chunk = prefill_chunk_of(g.engine);
     // A chunk of >= 64 tokens runs the second GPU's hot branch in prefill: ~2.6-2.7 GB of workspace there, flat
     // from 128 to 256 tokens (measured on a 3090).
     // The prefill workspace grows with the expert size (measured with the 6.3 MiB IQ2_XXS experts; the 9.7 MiB
@@ -389,7 +393,7 @@ double glm_gpu1_hot_gib(const FullGraph &g) {
       reserve_gib += 3.2;  // measured 2.70 GiB of DFlash2 dense weights plus workspace
       draft = "DFlash2 draft";
     } else if (e.has_mtp_model && e.mtp_draft_device == dev) {
-      const bool cpu_experts = zeromoe::graphsettings::active_settings().tun.mtp_cpu_experts.value != 0;
+      const bool cpu_experts = e.draft_cpu_experts;
       // The draft's own budget plus 0.2 GiB of driver/allocator slack. The IQ2_XXS trunk with the Q4_K draft came to
       // about 1.0 GiB with the experts on the CPU and 5.4 GiB on the GPU, the constants this replaces.
       const size_t budget = glm5next_mtp::draft_budget_bytes(e, std::max(e.max_t, 1), cpu_experts);
@@ -2056,8 +2060,7 @@ std::vector<Glm5NextDeviceNeed> glm5next_decode_memory_needs(const StreamingEngi
   std::vector<Glm5NextDeviceNeed> out;
   const auto &c = e.model_file.architecture_config;
   const int core = e.gpu_device_id >= 0 ? e.gpu_device_id : 0;
-  const long set_chunk = zeromoe::graphsettings::active_settings().tun.prefill_chunk.value;
-  const int chunk = set_chunk > 0 ? (int)set_chunk : glm5next_default_prefill_chunk();
+  const int chunk = prefill_chunk_of(&e);
   const int64_t cap = e.max_t > 0 ? (((int64_t)e.max_t + 255) & ~(int64_t)255) : 0;
   const bool indexer = c.glm5next_indexer_key_length > 0 && c.glm5next_indexer_kpool > 1 && cap > 0 &&
                        cap % c.glm5next_indexer_kpool == 0;

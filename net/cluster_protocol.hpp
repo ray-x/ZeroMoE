@@ -16,7 +16,7 @@
 namespace zeromoe::net {
 
 constexpr std::uint32_t kMagic = 0x4C434D5Au;  // bytes "ZMCL" on the wire
-constexpr std::uint16_t kProtocolVersion = 1;
+constexpr std::uint16_t kProtocolVersion = 2;
 constexpr std::size_t kHeaderSize = 32;
 // Largest accepted payload. A bad length can never make the receiver allocate more than this.
 constexpr std::uint64_t kMaxPayloadBytes = 1ull << 30;
@@ -134,7 +134,10 @@ struct HelloInfo {
   std::uint32_t hidden = 0;   // D
   std::uint32_t hc_mult = 1;  // HC streams
   std::uint32_t context = 0;
-  std::uint64_t features = 0;  // bit set; both sides must agree on required bits
+  // Master only: it drafts, and wants the hidden states at the input of these layers with every result (none = no draft),
+  // and of the last tap_window prompt positions.
+  std::vector<std::uint32_t> tap_layers;
+  std::uint32_t tap_window = 0;
 };
 
 std::vector<std::uint8_t> encode_hello(const HelloInfo &h);

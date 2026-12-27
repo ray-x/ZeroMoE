@@ -13,6 +13,7 @@ findings, reference worktrees, and the failed diagnostic.
 - `trace-first-reply.pin`: 5,629-entry histogram of the baseline's actual
   full-graph decode routes. It fits that reply, not every free reply.
 - `baseline.tokens`: its 32 generated token IDs, for controlled comparisons.
+  Recorded before 2026-12-27, when ZeroMoE still sent the `<role>` tags as plain text: fine for timing, not as reference text.
 - `config.toml`: original 99 GB host budget, context 64, temperature zero,
   and two-card configuration. Graph residency comes from runner exports.
 - `results-2026-10-20.json`: measured results and original log SHA-256 values.
