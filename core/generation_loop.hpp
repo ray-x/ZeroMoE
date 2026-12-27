@@ -216,24 +216,35 @@ inline void dump_generated_token_if_enabled(int step, int token) {
     }
 }
 
-inline const std::vector<int> & teacher_force_tokens_if_enabled(int step) {
-    // A multi-request diagnostic needs a distinct authoritative token stream
-    // per prompt. The original single-file mode remains unchanged.
+// A multi-request diagnostic needs a distinct authoritative token stream per prompt:
+// ZEROMOE_TEACHER_FORCE_REQUEST_DIR holds request-<k>.tokens. The single-file mode remains unchanged.
+struct TeacherForcedRequest {
+    std::string file;  // empty: this mode is off
+    std::vector<int> tokens;
+};
+
+inline TeacherForcedRequest & teacher_forced_request() {
+    static TeacherForcedRequest request;
+    return request;
+}
+
+// Once per request, before its first decode step, so that the plain loop and decoding with drafts follow the same file.
+inline void teacher_force_begin_request() {
     static const char *directory = zeromoe::graphcfg::env("ZEROMOE_TEACHER_FORCE_REQUEST_DIR");
-    if (directory && directory[0]) {
-        static size_t request = 0;
-        static std::vector<int> request_tokens;
-        if (step == 0) {
-            const std::string path = std::string(directory) + "/request-" + std::to_string(request++) + ".tokens";
-            std::ifstream in(path);
-            if (!in) throw std::runtime_error("cannot open teacher-forced request tokens: " + path);
-            request_tokens.clear();
-            int token = 0;
-            while (in >> token) request_tokens.push_back(token);
-            if (request_tokens.empty()) throw std::runtime_error("empty teacher-forced request: " + path);
-        }
-        return request_tokens;
-    }
+    if (!directory || !directory[0]) return;
+    static size_t count = 0;
+    auto &request = teacher_forced_request();
+    request.file = std::string(directory) + "/request-" + std::to_string(count++) + ".tokens";
+    std::ifstream in(request.file);
+    if (!in) throw std::runtime_error("cannot open teacher-forced request tokens: " + request.file);
+    request.tokens.clear();
+    int token = 0;
+    while (in >> token) request.tokens.push_back(token);
+    if (request.tokens.empty()) throw std::runtime_error("empty teacher-forced request: " + request.file);
+}
+
+inline const std::vector<int> & teacher_force_tokens_if_enabled() {
+    if (!teacher_forced_request().file.empty()) return teacher_forced_request().tokens;
     static const std::vector<int> tokens = [] {
         std::vector<int> result;
         const char *path = zeromoe::graphcfg::env("ZEROMOE_TEACHER_FORCE_TOKEN_FILE");
@@ -1421,6 +1432,8 @@ const bool token_loop_diag_enabled =
     std::chrono::steady_clock::time_point last_token_output;
     bool mtp_started = false;
     const int mtp_eos_id = ignore_eos ? -1 : eos_id;
+    teacher_force_begin_request();
+    if (!teacher_forced_request().file.empty()) engine.spec_follow_tokens = teacher_forced_request().file;
     const bool mtp_context_ready =
         (engine.mtp_enabled || engine.dflash2_enabled) && pc_reuse == 0 &&
         pc_n_new == prompt_ids.size() &&
@@ -1754,7 +1767,7 @@ const bool token_loop_diag_enabled =
             }
         }
 
-        const auto &teacher_tokens = teacher_force_tokens_if_enabled(step);
+        const auto &teacher_tokens = teacher_force_tokens_if_enabled();
         const bool has_teacher_token =
             step < static_cast<int>(teacher_tokens.size());
         // Teacher-forced NLL is a full-vocabulary diagnostic. Compute it only
@@ -1972,7 +1985,7 @@ const bool token_loop_diag_enabled =
         // The logits of this forward are sampled at step + 1; the first two
         // steps keep the full logits for the [LOGITS] diagnostic.
         engine.full_graph_argmax_target = device_argmax_ok && step + 1 >= 2 &&
-            teacher_force_tokens_if_enabled(step + 1).size() <= size_t(step + 1)
+            teacher_force_tokens_if_enabled().size() <= size_t(step + 1)
                 ? &device_argmax_slot : nullptr;
         engine.full_graph_argmax_ready = false;
         layers_forward_gguf(engine, ram_mgr, prefetcher, decode_hidden.data(), 1, pos, &next_token);
