@@ -25,6 +25,10 @@ experts of a layer than fit. `Q1_0` with masked experts matches float64 on both 
 
 Checked again on 2026-12-27 after more settings became automatic (IQ1_S, the same 600 tokens): 25.48, 25.48 and 24.53 tok/s, every expert byte correct.
 
+Long replies, started the same way (2026-12-27, `868cb68f`, 107-token prompt, free greedy text, one run each): 30.22 tok/s over 6,122 tokens with GSQ-RCO IQ1_S
+(17.0 experts per token from RAM) and 20.56 over 11,711 with UD-IQ1_M (30.0). Strata `464a7bde8` on the same machine and prompt: 26.82 and 17.94. Conditions and
+the pages both wrote: `configs/bench/perf-baselines.md`, "ZeroMoE vs Strata on DeepSeek V4.1 Flash 1214, long replies".
+
 One RTX 3090 (`--main-gpu 0`, 2026-12-27, GSQ-RCO IQ1_S): 23.01 tok/s on the 600 tokens above and 23.03 on 1,024 tokens of a document, with
 the CPU computing about 16 of 49 missed experts per token (20.67 and 19.83 when every miss is copied). ZeroMoE turns this on by itself when
 the CPU would finish the second miss of a layer before the link does; docs/design/automatic-setup.md, section 4.

@@ -59,6 +59,7 @@ Same machine, same model file, decode speed:
 | Model | GPU | ZeroMoE | Other engine |
 |---|---|---:|---:|
 | NemoChonk Flash 422B, IQ2_XXS | RTX 3090 | 15.6 tok/s | llama.cpp: 9.9 tok/s |
+| DeepSeek V4.1 Flash 1214, GSQ-RCO IQ1_S | RTX 3090 + RTX 5060 Ti | 30.2 tok/s (one run) | Strata: 26.8 tok/s (one run) |
 | DeepSeek V4.1 Flash 1214, GSQ-RCO IQ1_S | RTX 3090 | 20.9-23.0 tok/s | Strata: 16.2 tok/s (one run) |
 | MiniCPM5 15B, IQ2_M (fits in VRAM) | RTX 3090 | 204 tok/s | llama.cpp: 206 tok/s |
 
