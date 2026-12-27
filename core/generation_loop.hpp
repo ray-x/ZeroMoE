@@ -4,6 +4,7 @@
 #include "graph_settings_global.hpp"
 #include "full_graph_model.hpp"
 #include "tensor_trace.hpp"
+#include "top_p.hpp"
 #include "nvtx_range.hpp"
 #include "ram_manager.hpp"
 #include "kernels_cpu.hpp"
@@ -533,53 +534,11 @@ public:
             return;
         }
 
-        last_support.clear();
-        float max_logit = *std::max_element(logits.begin(), logits.end());
-        probs.resize(V);
-        float sum_probs = 0.0f;
-
-        for (int i = 0; i < V; ++i) {
-            probs[i] = std::exp((logits[i] - max_logit) * inv_temp);
-            sum_probs += probs[i];
-        }
-        for (int i = 0; i < V; ++i) probs[i] /= sum_probs;
-
         if (top_p > 0.0f && top_p < 1.0f) {
-            indices.resize(V);
-            std::iota(indices.begin(), indices.end(), 0);
-
-            // The Qwen vocabulary has 248K entries, but top-p usually reaches
-            // its mass in a small prefix. Sorting every token for every
-            // sampled MTP step dominates decode time. Grow the sorted prefix
-            // until it contains the full top-p mass; partial_sort guarantees
-            // that prefix is the same descending probability order each time.
-            const auto by_probability = [&](int a, int b) {
-                if (probs[a] != probs[b]) return probs[a] > probs[b];
-                return a < b;
-            };
-            int prefix = std::min(V, 64);
-            int keep_count = V;
-            while (true) {
-                std::partial_sort(indices.begin(), indices.begin() + prefix,
-                                  indices.end(), by_probability);
-                float cumulative_prob = 0.0f;
-                bool reached_top_p = false;
-                for (int i = 0; i < prefix; ++i) {
-                    cumulative_prob += probs[indices[i]];
-                    if (cumulative_prob >= top_p) {
-                        keep_count = i + 1;
-                        reached_top_p = true;
-                        break;
-                    }
-                }
-                if (reached_top_p || prefix == V) break;
-                prefix = std::min(V, prefix * 2);
-            }
-
-            float new_sum = 0.0f;
-            for (int i = keep_count; i < V; ++i) probs[indices[i]] = 0.0f;
-            for (int i = 0; i < keep_count; ++i) new_sum += probs[indices[i]];
-            for (int i = 0; i < keep_count; ++i) probs[indices[i]] /= new_sum;
+            zeromoe::sampling::top_p_probabilities(logits, temperature, top_p, probs, last_support);
+        } else {
+            last_support.clear();
+            zeromoe::sampling::softmax(logits, temperature, probs);
         }
     }
 
@@ -589,13 +548,20 @@ public:
         if (temperature <= 0.0f) {
             return std::distance(logits.begin(), std::max_element(logits.begin(), logits.end()));
         }
-        std::vector<float> probs;
+        thread_local std::vector<float> probs;
         probabilities(std::span<const float>(logits), temperature, top_p,
                       top_k, probs);
 
         std::uniform_real_distribution<float> dist(0.0f, 1.0f);
         float target = dist(rng);
         float cdf = 0.0f;
+        // Only the kept tokens have mass: walk them in id order instead of the whole vocabulary.
+        std::sort(last_support.begin(), last_support.end());
+        for (int i : last_support) {
+            cdf += probs[i];
+            if (cdf >= target) return i;
+        }
+        if (!last_support.empty()) return last_support.back();  // the float sum ended just under `target`
         for (int i = 0; i < V; ++i) {
             if (probs[i] > 0.0f) {
                 cdf += probs[i];
