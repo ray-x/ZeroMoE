@@ -204,7 +204,8 @@ ExistingDeviceExpertBind bind_existing_device_expert( FullGraph &g, ggml_tensor 
 bool bind_or_allocate_expert(FullGraph &g, ggml_tensor *t, const std::string &key, void **addr_out, bool *new_allocation);
 bool bind_device_expert(FullGraph &g, ggml_tensor *t, const void *host, size_t bytes, const std::string &source_tag = std::string());
 bool bind_device_expert_strided(FullGraph &g, ggml_tensor *t, const void *base, size_t src_stride, size_t per_expert_bytes, int n_experts);
-bool bind_device_expert_gather(FullGraph &g, ggml_tensor *t, const std::vector<const void *> &src_ptrs, size_t per_expert_bytes);
+bool bind_device_expert_gather(FullGraph &g, ggml_tensor *t, const std::vector<const void *> &src_ptrs, size_t per_expert_bytes,
+                               const std::string &slots_key = {});
 ggml_tensor *load_full_weight(FullGraph &g, ggml_context *ctx, const std::string &name, bool device_resident = false);
 ggml_tensor *expert_weight(FullGraph &g, ggml_context *ctx, int layer, const char *stem);
 ggml_tensor *build_split_gpu_tensor(FullGraph &g, ggml_context *ctx, const std::string &name, const GGUFTensor &m, const std::vector<int> &hot_ids);
@@ -1080,6 +1081,8 @@ struct CompletionPayloadBinding {
   window_ple_padded = nullptr;
   window_tokens.clear();
   window_pos = -1;
+  // The slots outlive this graph when the arena is retained: no copy into them may still be running.
+  if (promo_stream) cudaStreamSynchronize(promo_stream);
   promo.reset();
   promo_layers.clear();
   promo_pending.clear();
@@ -1146,6 +1149,8 @@ struct ExpertSplitTables {
 } // namespace qwen4exp_graph
 
 void qwen4exp_promotion_step(qwen4exp_graph::FullGraph &g, int tokens);
+// `from` stops running and `to` (another window width on the same expert slots) takes over: carry the swaps across.
+void qwen4exp_promotion_handover(qwen4exp_graph::FullGraph &from, qwen4exp_graph::FullGraph &to);
 // Publishes the graph-owned expert slots to live telemetry (no-op when it is off).
 void qwen4exp_publish_placement(const qwen4exp_graph::FullGraph &g);
 

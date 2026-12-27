@@ -24,6 +24,13 @@ using zeromoe::graph::ExpertPromotionPolicy;
 using zeromoe::graph::PromotionAction;
 using zeromoe::graph::PromotionConfig;
 
+bool promotion_streams(FullGraph &g) {
+  if (cudaSetDevice(g.device) != cudaSuccess) return false;
+  if (!g.promo_stream && cudaStreamCreateWithFlags(&g.promo_stream, cudaStreamNonBlocking) != cudaSuccess) return false;
+  if (!g.promo_table_stream && cudaStreamCreateWithFlags(&g.promo_table_stream, cudaStreamNonBlocking) != cudaSuccess) return false;
+  return g.promo_event || cudaEventCreateWithFlags(&g.promo_event, cudaEventDisableTiming) == cudaSuccess;
+}
+
 bool promotion_init(FullGraph &g) {
   const auto &c = g.engine->model_file.architecture_config;
   // The tap is one 1-D buffer: layer l's [topk, S] ids sit at ((l * S) + t) * topk (build.cpp), so an S>1 window graph
@@ -55,10 +62,7 @@ bool promotion_init(FullGraph &g) {
   cfg.freq_weight = static_cast<uint64_t>(tun.promo_freq_weight.value);
   cfg.decay_every = static_cast<uint32_t>(tun.promo_decay_every.value);
   g.promo = std::make_unique<ExpertPromotionPolicy>(cfg, c.n_experts, slots);
-  if (cudaSetDevice(g.device) != cudaSuccess ||
-      cudaStreamCreateWithFlags(&g.promo_stream, cudaStreamNonBlocking) != cudaSuccess ||
-      cudaStreamCreateWithFlags(&g.promo_table_stream, cudaStreamNonBlocking) != cudaSuccess ||
-      cudaEventCreateWithFlags(&g.promo_event, cudaEventDisableTiming) != cudaSuccess) {
+  if (!promotion_streams(g)) {
     g.promo.reset();
     return false;
   }
@@ -68,6 +72,18 @@ bool promotion_init(FullGraph &g) {
            cfg.burst_extra, cfg.burst_tokens, cfg.min_misses,
            static_cast<unsigned long long>(cfg.freq_weight));
   return true;
+}
+
+// Slot `slot` of `layer` holds `expert` from now on (or as soon as the copy on promo_stream has landed): note it for
+// this graph and for the graph that owns the arena.
+void record_slot(FullGraph &g, int layer, int slot, int expert) {
+  FullGraph *owner = expert_arena_owner(g);
+  for (FullGraph *f : {&g, owner == &g ? nullptr : owner}) {
+    if (!f) continue;
+    const auto it = f->split_gpu_expert_ids.find(layer);
+    if (it != f->split_gpu_expert_ids.end() && static_cast<size_t>(slot) < it->second.size())
+      it->second[static_cast<size_t>(slot)] = expert;
+  }
 }
 
 // Rewrite the four route tables of `layer` from the policy's residency (same encoding as
@@ -144,6 +160,20 @@ void qwen4exp_publish_placement(const FullGraph &g) {
     for (size_t s = 0; s < ids.size(); ++s)
       live->graph_slot(g.gpu1_device, layer, static_cast<int>(base + s), ids[s], SlotState::Ready, kPinned);
   }
+}
+
+void qwen4exp_promotion_handover(FullGraph &from, FullGraph &to) {
+  if (!from.promo) return;  // nothing was swapped yet
+  cudaStreamSynchronize(from.promo_stream);
+  for (const auto &a : from.promo_pending) from.promo->confirm(a);
+  from.promo_pending.clear();
+  if (!promotion_streams(to)) return;
+  to.promo = std::move(from.promo);
+  to.promo_steps = from.promo_steps;
+  to.split_gpu_expert_ids = from.split_gpu_expert_ids;
+  for (int l = 0; l < to.n_layers; ++l)
+    if (to.promo->slots(l) > 0) write_tables(to, l);
+  cudaStreamSynchronize(to.promo_table_stream);
 }
 
 // Call after a run has completed (device idle) and `tokens` of its tokens are committed.
@@ -248,6 +278,8 @@ void qwen4exp_promotion_step(FullGraph &g, int tokens) {
         cudaMemcpyAsync(static_cast<uint8_t *>(plane.dst->data) + static_cast<size_t>(a.slot) * plane.bytes,
                         plane.src + static_cast<size_t>(a.expert_in) * plane.stride, plane.bytes,
                         cudaMemcpyHostToDevice, g.promo_stream);
+      // The arena outlives this graph. The next one reads from its owner which expert each slot holds.
+      record_slot(g, a.layer, a.slot, a.expert_in);
       dirty[static_cast<size_t>(a.layer)] = 1;
       if (live) live->graph_slot(g.device, a.layer, a.slot, a.expert_in, zeromoe::live::SlotState::Uploading, zeromoe::live::kPromoted);
     }
