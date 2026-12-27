@@ -189,10 +189,27 @@ std::string flatten(const std::vector<Segment> &segments) {
         case Marker::ImEnd: out += "<|im_end|>"; break;
         case Marker::ThinkStart: out += "<think>"; break;
         case Marker::ThinkEnd: out += "</think>"; break;
+        case Marker::RoleOpen: out += "[role]"; break;  // in brackets: these must be special tokens, not text
+        case Marker::RoleClose: out += "[/role]"; break;
+        case Marker::RoleEnd: out += "[end]"; break;
         default: out += s.text;
         }
     }
     return out;
+}
+void bailing_template() {
+    auto text = [](const std::string &s) { return Block{BlockType::Text, s}; };
+    Request r;
+    r.messages = {{"user", {text("Hi")}}};
+    check(flatten(render_chat(r, TemplateKind::Bailing, true, "", "max")) ==
+          "[role]SYSTEM[/role]detailed thinking on[end][role]HUMAN[/role]Hi[end][role]ASSISTANT[/role]\n<think>", "Ling without a system message");
+    check(flatten(render_chat(r, TemplateKind::Bailing, true, "Be brief.", "max")).starts_with(
+          "[role]SYSTEM[/role]Be brief.\ndetailed thinking on[end]"), "Ling with the default system prompt");
+    r.messages = {{"system", {text("Be brief.")}}, {"user", {text("Hi")}},
+                  {"assistant", {Block{BlockType::Thinking, "\nhm\n"}, text("\nHello")}}, {"user", {text("Bye")}}};
+    check(flatten(render_chat(r, TemplateKind::Bailing, false, "", "max")) ==
+          "[role]SYSTEM[/role]Be brief.\ndetailed thinking off[end][role]HUMAN[/role]Hi[end][role]ASSISTANT[/role]\n<think>hm</think>Hello[end]"
+          "[role]HUMAN[/role]Bye[end][role]ASSISTANT[/role]\n<think></think>", "Ling conversation");
 }
 Request qwen4_conversation(bool with_tools) {
     Request r;
@@ -612,6 +629,7 @@ int main() {
     try {
         parser_tests();
         qwen4_template_tests();
+        bailing_template();
         http_tests();
         scheduling_tests();
         disconnect_test();

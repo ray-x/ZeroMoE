@@ -3447,4 +3447,7 @@ Ling's text had already changed in `cf9f166a`. llama.cpp (build of 2026-12-10, C
 took llama.cpp's second choice at the 4th token, a near tie (24.52 against 24.21). Ling's logits depend on which experts the CPU computes (`docs/experiments/ggml-cpu-activation-rounding.md`);
 which change in `cf9f166a` moved them was not isolated.
 
-Tests on host B: 36 of 40 pass and the native suite passes. `inkling2_attention`, `inkling2_stack`, `cluster_coro` and `server_tests` fail, and four test programs do not build, all as on master.
+That comparison also showed that ZeroMoE sent Ling's `<role>` tags as plain text. With the special tokens the prompt has 1,562 tokens: 79.0 prefill, 6.74 decode tok/s (one run, same setup), and
+llama.cpp, following ZeroMoE's 200 tokens, has the same first choice at 193 steps and ZeroMoE's token as its second choice at the other 7 (`docs/models/ling31-flash.md`).
+
+Tests on host B (before the Ling fix): 36 of 40 pass and the native suite passes. `inkling2_attention`, `inkling2_stack`, `cluster_coro` and `server_tests` fail, and four test programs do not build, all as on master.

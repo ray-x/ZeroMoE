@@ -248,15 +248,22 @@ std::expected<void, std::string> EngineRunner::run_repl() {
       auto ids = tokenizer.encode(text);
       prompt_tokens.insert(prompt_tokens.end(), ids.begin(), ids.end());
     };
-    append_text("<role>SYSTEM</role>");
+    auto append_role = [&](const std::string &name) {  // the tags are special tokens, not text
+      prompt_tokens.push_back(tokenizer.bailing_role_open_id);
+      append_text(name);
+      prompt_tokens.push_back(tokenizer.bailing_role_close_id);
+    };
+    append_role("SYSTEM");
     if (!config.system_prompt.empty())
       append_text(config.system_prompt + "\n");
     append_text(config.enable_thinking ? "detailed thinking on"
                                        : "detailed thinking off");
     prompt_tokens.push_back(tokenizer.bailing_role_end_id);
-    append_text("<role>HUMAN</role>" + user_input);
+    append_role("HUMAN");
+    append_text(user_input);
     prompt_tokens.push_back(tokenizer.bailing_role_end_id);
-    append_text("<role>ASSISTANT</role>\n");
+    append_role("ASSISTANT");
+    append_text("\n");
     if (tokenizer.ds_think_start_id >= 0)
       prompt_tokens.push_back(tokenizer.ds_think_start_id);
     else

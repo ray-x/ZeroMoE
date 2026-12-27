@@ -72,6 +72,8 @@ public:
             case Marker::Assistant:
                 token = kind == TemplateKind::DeepSeek ? tokenizer.ds_assistant_id : tokenizer.assistant_id;
                 break;
+            case Marker::RoleOpen: token = tokenizer.bailing_role_open_id; break;
+            case Marker::RoleClose: token = tokenizer.bailing_role_close_id; break;
             case Marker::RoleEnd: token = tokenizer.bailing_role_end_id; break;
             case Marker::ThinkStart: token = tokenizer.ds_think_start_id; break;
             case Marker::ThinkEnd: token = tokenizer.ds_think_end_id; break;
