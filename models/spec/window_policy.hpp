@@ -45,6 +45,9 @@ class WindowPolicy {
     bool robust_costs = false;
     double gain_keep = 0.7;      // weight of the past in the running gain that decides whether to keep drafting
     int measure_rounds = 1;      // full-width rounds before their cost is believed (2: the first also builds the graph)
+    // Every size is resident, there is no plain step, and the draft makes one token at a time: decide token by token
+    // (extend(), choose()) instead of drafting a full window first.
+    bool stepwise = false;
   };
 
   // Inkling's DSpark: every size resident, cheap switching.
@@ -52,7 +55,8 @@ class WindowPolicy {
 
   explicit WindowPolicy(const Options &o)
       : block_(o.block), plain_(o.plain), switch_ms_(o.switch_ms), probe_max_(o.probe_max),
-        patient_(o.patient), robust_costs_(o.robust_costs), measure_rounds_(o.measure_rounds), gain_keep_(o.gain_keep) {
+        patient_(o.patient), robust_costs_(o.robust_costs), measure_rounds_(o.measure_rounds), gain_keep_(o.gain_keep),
+        stepwise_(o.stepwise) {
     if (o.sizes.empty()) {
       for (int r : {2, 3, 4, 6})
         if (r < block_) sizes_.push_back(r);
@@ -64,6 +68,9 @@ class WindowPolicy {
     }
     cost_.assign(size_t(block_) + 1, -1.0);
     seen_.assign(size_t(block_) + 1, 0);
+    warm_.assign(size_t(block_) + 1, 0);
+    age_.assign(size_t(block_) + 1, 0);
+    kept_.assign(size_t(block_) + 1, Bucket{});
   }
 
   // The verify sizes above one row (one row is the plain step).
@@ -90,13 +97,28 @@ class WindowPolicy {
   // wanted more than kNarrowRows rows only kNarrowRows - 1 tokens are drafted, with a full-width round every
   // kRecheck rounds to notice when longer windows would pay again.
   int horizon() const {
+    if (stepwise_) return block_ - 1;
     if (!narrow_ || block_ <= kNarrowRows) return block_ - 1;
     return since_wide_ >= kRecheck ? block_ - 1 : kNarrowRows - 1;
+  }
+
+  // stepwise: whether to draft one more token after those in `conf`. It is worth its chance of being kept times the time a
+  // token takes at the present speed; it costs a draft step and a verified row. Always true for the other policies.
+  bool extend(const std::vector<float> &conf) const {
+    if (!stepwise_) return true;
+    const int n = int(conf.size());
+    if (n >= block_ - 1) return false;
+    if (n == 0) return true;
+    if (const int rows = size_to_measure(); rows > 0) return n < rows - 1;
+    double chance = kept_[size_t(n + 1)].trials > 0 ? (kept_[size_t(n + 1)].hits + 1.0) / (kept_[size_t(n + 1)].trials + 2.0) : 0.5;
+    for (const float c : conf) chance *= accept(c);
+    return chance > tokens_ / ms_ * (std::max(0.0, step_ms_) + std::max(0.0, cost(n + 2) - cost(n + 1)));
   }
 
   // Rows for this round given the draft's per-token confidence (conf.size() == the drafted tokens). 1 = a plain step.
   int choose(const std::vector<float> &conf) {
     const int usable = int(conf.size());
+    if (stepwise_) return choose_stepwise(conf);
     if (seen_[size_t(block_)] < measure_rounds_ && usable >= block_ - 1) return block_;  // measure the full block first
     if (plain_ && !expensive_switch() && cost_[1] < 0) return 1;           // then the plain step
     std::vector<double> expected(size_t(usable) + 1, 1.0);
@@ -135,8 +157,10 @@ class WindowPolicy {
 
   // After a round: `round_ms` is the verify plus state update time for `rows`, `hits` the accepted drafts.
   // `switched`: this round also moved between the plain graph and a verify graph (its time includes the rebuild).
+  // `steps`: draft passes inside draft_ms (a round may start with a draft made by the last one).
   void observe(int rows, int hits, double round_ms, double draft_ms, bool drafted, const std::vector<float> &conf,
-               bool switched = false) {
+               bool switched = false, int steps = 0) {
+    if (stepwise_) return observe_stepwise(rows, hits, round_ms, draft_ms, conf, steps);
     // Before this round's own time enters the cost.
     const double usual = patient_ && seen_[size_t(rows)] == 2 ? kSlowRound * cost_[size_t(rows)] : round_ms;
     if (switched && expensive_switch()) {
@@ -229,7 +253,11 @@ class WindowPolicy {
   }
 
   // New text may suit the draft better than the last: probe soon, whatever earlier probes found.
-  void expect_change() { probe_every_ = kProbeEvery; }
+  // stepwise: a new request also builds its graphs again, and their first runs are slow.
+  void expect_change() {
+    probe_every_ = kProbeEvery;
+    std::fill(warm_.begin(), warm_.end(), 0);
+  }
 
   bool skipping() const { return skipping_; }
   double gain() const { return gain_; }
@@ -262,9 +290,58 @@ class WindowPolicy {
   // share of decode time the probes' switches may cost, and the cap on the plain stretch between probes.
   static constexpr int kWarmRounds = 8, kPlainMeasure = 8, kProbeRun = 6, kPlainMax = 2048;
   static constexpr double kProbeOverhead = 0.03;
+  // stepwise: a graph's first rounds are slow and not timed, so many rounds are timed before the first choice, and a size that
+  // has not run for so long runs again
+  static constexpr int kWarm = 2, kTimed = 2, kStale = 256;
   struct Bucket {
     double hits = 0, trials = 0;
+    void add(bool hit) {
+      if ((trials += 1) > 400) { trials *= 0.5; hits *= 0.5; }
+      hits += hit ? 1 : 0;
+    }
   };
+
+  // stepwise: the size that has to run next so that its cost is known, or 0.
+  int size_to_measure() const {
+    for (int r : sizes_)
+      if (seen_[size_t(r)] < kTimed) return r;
+    for (int r : sizes_)
+      if (age_[size_t(r)] >= kStale) return r;
+    return 0;
+  }
+
+  int choose_stepwise(const std::vector<float> &conf) {
+    const int drafted = int(conf.size());
+    if (const int rows = size_to_measure(); rows > 0 && drafted >= rows - 1) return rows;
+    double tokens = 1.0, chance = 1.0, best = -1.0e9;
+    int rows = 1;
+    for (int k = 1; k <= drafted; ++k) {
+      chance *= accept(conf[size_t(k - 1)]);
+      tokens += chance;
+      const double value = tokens - tokens_ / ms_ * cost(k + 1);
+      if (value > best) { best = value; rows = k + 1; }
+    }
+    return rows;
+  }
+
+  void observe_stepwise(int rows, int hits, double round_ms, double draft_ms, const std::vector<float> &conf, int steps) {
+    const auto learn = [](double &mean, double ms) { mean = mean < 0 ? ms : 0.9 * mean + 0.1 * std::min(ms, 1.5 * mean); };
+    for (int &age : age_) ++age;
+    age_[size_t(rows)] = 0;
+    if (warm_[size_t(rows)] >= kWarm) {
+      learn(cost_[size_t(rows)], round_ms);
+      seen_[size_t(rows)] = std::min(seen_[size_t(rows)] + 1, kTimed);
+      if (steps > 0) learn(step_ms_, draft_ms / steps);
+      tokens_ = 0.98 * tokens_ + hits + 1;
+      ms_ = 0.98 * ms_ + round_ms + draft_ms;
+    } else {
+      ++warm_[size_t(rows)];
+    }
+    for (int i = 0; i + 1 < rows && i <= hits && i < int(conf.size()); ++i) {  // drafts past the first miss were never compared
+      buckets_[bucket(conf[size_t(i)])].add(i < hits);
+      kept_[size_t(i + 1)].add(i < hits);
+    }
+  }
 
   // Expensive switching: drafted run -> (once) plain measurement -> decide; plain stretch -> probe run -> decide.
   // Decisions use measured rates (tokens * plain cost / ms of draft and verify), not the per-round prediction.
@@ -360,6 +437,12 @@ class WindowPolicy {
   bool robust_costs_;
   int measure_rounds_;
   double gain_keep_;
+  bool stepwise_;
+  // stepwise
+  std::vector<int> warm_, age_;       // by size: rounds in this request (up to kWarm), rounds since it ran
+  std::vector<Bucket> kept_;          // by draft position: accepted, of those the target compared
+  double step_ms_ = -1.0;             // one draft pass
+  double tokens_ = 1.0, ms_ = 10.0;   // recent rounds, for the present speed
   std::vector<int> sizes_;
   std::vector<double> cost_;  // ms per verify-and-update round by rows, -1 until measured
   std::vector<int> seen_;     // rounds observed per row count, capped at 2

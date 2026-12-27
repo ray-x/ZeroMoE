@@ -11,7 +11,6 @@ log_level = "INFO"
 
 graph_device_expert_layers = 40
 graph_device_expert_trailing = false
-# Keep the recurrent state on the GPU between prefill chunks and into decode.
 qwen4exp_sparse_attention = false
 # Speculative decoding with the separate MTP draft (not with sparse attention); see configs/bench/perf-baselines.md.
 # spec_type = "draft-mtp"

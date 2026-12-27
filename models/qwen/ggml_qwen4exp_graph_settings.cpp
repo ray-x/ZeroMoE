@@ -46,7 +46,14 @@ bool qwen4exp_prefill_op_offload_for(const StreamingEngine &engine, int S) {
   return S >= tun.prefill_offload_min_tokens.value || !engine.qwen4exp_prefill_graph_pin_file.empty();
 }
 
+// Set once at startup by fit_global_hot_set() when every expert fits in VRAM.
+static int g_all_expert_layers_on_device = 0;
+
+void keep_all_expert_layers_on_device(int n_layers) { g_all_expert_layers_on_device = n_layers; }
+
 int env_device_expert_layers() {
+  if (g_all_expert_layers_on_device > 0)
+    return g_all_expert_layers_on_device;
   const auto &s = zeromoe::graphsettings::settings_for(zeromoe::graphsettings::Family::Qwen);
   long n = std::clamp(s.tun.device_expert_layers.value, 0L, 48L);
   // 0 is the explicit "no whole-layer block" sentinel (the global-pool recipe

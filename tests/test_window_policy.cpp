@@ -1,6 +1,7 @@
 // Window policy: expensive switching goes plain when drafting loses and keeps drafting when it wins.
 #include "window_policy.hpp"
 #include <cstdio>
+#include <random>
 using zeromoe::spec::WindowPolicy;
 static int run(double verify_ms, double plain_ms, int hits) {
   WindowPolicy p(WindowPolicy::Options{3, {3}, true, 150.0});
@@ -80,7 +81,53 @@ static int after_outlier(double slow_ms, bool robust) {
   }
   return windows;
 }
+// Token by token: `easy` is the share of tokens the draft is sure about (right 95 of 100 times), it guesses the others (40 of
+// 100). Tokens per ms with a fixed number of drafts, or (0) with the policy's choice. Step times: Qwen4-35B on an RTX 3090.
+static double stepwise(double easy, int fixed) {
+  WindowPolicy::Options o;
+  o.block = 4;
+  o.sizes = {2, 3, 4};
+  o.plain = false;
+  o.stepwise = true;
+  WindowPolicy p(o);
+  std::mt19937 rng(7);
+  std::uniform_real_distribution<double> u(0, 1);
+  const double verify[] = {0, 8, 8.6, 9.2, 9.7}, draft_step = 2.3;
+  double ms = 0, tokens = 0;
+  int since[5] = {};
+  for (int r = 0; r < 20000; ++r) {
+    if (r % 130 == 0) {  // a new request: every graph starts slowly
+      p.expect_change();
+      std::fill(since, since + 5, 0);
+    }
+    std::vector<float> conf;
+    std::vector<bool> right;
+    while (int(conf.size()) < 3) {
+      if (fixed ? int(conf.size()) >= fixed : !conf.empty() && !p.extend(conf)) break;
+      const bool sure = u(rng) < easy;
+      conf.push_back(sure ? 0.97f : 0.45f);
+      right.push_back(u(rng) < (sure ? 0.95 : 0.40));
+    }
+    const double draft_ms = draft_step * double(conf.size());
+    const int rows = fixed ? fixed + 1 : p.choose(conf);
+    int hits = 0;
+    while (hits < rows - 1 && right[size_t(hits)]) ++hits;
+    const double noise = (r % 50 ? 1.0 + 0.1 * (u(rng) - 0.5) : 3.0) * (since[rows]++ < 2 ? 1.7 : 1.0);
+    const int steps = int(conf.size());
+    conf.resize(size_t(rows - 1));
+    if (!fixed) p.observe(rows, hits, verify[rows] * noise, draft_ms, true, conf, false, steps);
+    ms += verify[rows] * noise + draft_ms;
+    tokens += hits + 1;
+  }
+  return tokens / ms;
+}
 int main() {
+  for (const double easy : {0.95, 0.7, 0.4, 0.1}) {
+    const double one = stepwise(easy, 1), two = stepwise(easy, 2), three = stepwise(easy, 3), own = stepwise(easy, 0);
+    std::printf("sure of %.0f%%: 1, 2, 3 drafts %.1f %.1f %.1f tok/s, chosen per step %.1f\n", 100 * easy, 1e3 * one, 1e3 * two,
+                1e3 * three, 1e3 * own);
+    if (own < 0.99 * std::max({one, two, three})) { std::printf("window policy: FAIL\n"); return 1; }
+  }
   const int stuck = after_outlier(300, false), robust = after_outlier(300, true);
   std::printf("windows after slow rounds: %d, robust %d of 100\n", stuck, robust);
   if (stuck > 30 || robust < 85) { std::printf("window policy: FAIL\n"); return 1; }

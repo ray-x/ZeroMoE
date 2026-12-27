@@ -66,6 +66,17 @@ struct Plan {
   bool cpu_shares_misses = false;  // the CPU may compute missed experts; how many a layer has decides (miss_balance.hpp)
 };
 
+// The GPU that can hold the whole model beside its KV cache, graphs and draft, or -1: the first question of every setup. A
+// model that fits runs with whole layers on that GPU. Most supported models are larger than any GPU: their most used experts
+// go to VRAM and the others stay in RAM. An estimate; the engine's own plan counts exactly before it places anything.
+inline int gpu_for_whole_model(const Machine &machine, const Model &model, double draft_gb = 0.0) {
+  constexpr double kKvAndGraphsGb = 1.5;
+  const Gpu *best = nullptr;
+  for (const Gpu &g : machine.gpus)
+    if (g.usable && model.expert_gb + model.dense_gb + draft_gb + kKvAndGraphsGb <= g.vram_gb && (!best || g.vram_gb > best->vram_gb)) best = &g;
+  return best ? best->device : -1;
+}
+
 // Measured on DeepSeek V4.1 Flash 1214 with 16K context (RTX 3090 + RTX 5060 Ti, 2026-12-26).
 inline constexpr double kDenseGpuReserveGb = 3.2;  // KV, graphs, prefill workspace and 2 GiB of slack
 inline constexpr double kExpertGpuReserveGb = 2.5;
@@ -143,7 +154,7 @@ struct OneGpuPlan {
   std::vector<std::pair<int, double>> other_caches;   // device, GB: GPUs that only hold experts
 };
 inline constexpr double kSecondGpuReserveGb = 2.6;  // graphs on a GPU that only holds experts
-inline constexpr double kMimoReserveGb = 4.25;    // first GPU at a 2,048-token context, 2,048-token prompt batches (MiMo V2.6 Flash)
+inline constexpr double kMimoReserveGb = 4.9;     // first GPU at a 2,048-token context, 4,096-token prompt batches (MiMo V2.6 Flash)
 inline constexpr double kRamFloorGb = 13.7;       // the memory guard keeps 10 GiB of the limit free; 3 GB for buffers
 inline constexpr double kHybridReserveGb = 5.4;  // room for 2,048-token prompt batches and their read-ahead (GLM 5.3 Flash)
 
