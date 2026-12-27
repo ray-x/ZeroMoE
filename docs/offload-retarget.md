@@ -1,4 +1,6 @@
-# Page-reusing expert eviction (`ZEROMOE_OFFLOAD_RETARGET`)
+# Page-reusing expert eviction
+
+This is always on. The variable `ZEROMOE_OFFLOAD_RETARGET`, which could turn it off when the text below was written, no longer exists.
 
 Code: `memory/offload_store.hpp` (`VirtualArena::retarget`, `ExpertResidency::begin`).
 Results: `docs/GLM5.3-baseline.md`, `configs/bench/perf-baselines.md` (Trial 47).

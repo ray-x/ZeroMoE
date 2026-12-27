@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Compare ZeroMoE's decode logits with llama.cpp's for the same model, prompt and steps.
-# Docs: README.md "Validating a new model or an FFN change".
+# Docs: docs/validation.md, section 2.
 #
 #   scripts/validate_vs_llama.sh <model.gguf> <zeromoe.toml> ["prompt"] [steps] [zeromoe-binary]
 #
-# Env: LLAMA_SRC   unpatched llama.cpp source at the pinned commit 8baabd53 (default ../llama.cpp)
+# Env: LLAMA_SRC   unpatched llama.cpp source at the pinned commit a48159cd9 (default ../llama.cpp)
 #      LLAMA_BUILD llama.cpp build with the libs (default $LLAMA_SRC/build, an UNPATCHED build)
 #      ZEROMOE_BIN ZeroMoE binary (or pass it as the 5th argument; default ./build/zeromoe)
 #      DEVS        CUDA_VISIBLE_DEVICES for ZeroMoE (default 0,1)

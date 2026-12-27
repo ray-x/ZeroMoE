@@ -1,6 +1,9 @@
 # Configuration simplification: the user states reserves, the engine plans the rest
 
-Status: **proposal (2026-11-27), nothing implemented.** Long-term cleanup, done in phases (section 6). Inventory of today's keys:
+Status (2026-12-27): **replaced by [automatic-setup.md](automatic-setup.md)**, which was built, and by [settings-review.md](settings-review.md), which records what
+happened to each key. Phases 0 to 2 below were done; sections 2, 3 and 6 describe a plan that was not followed exactly. The text is the proposal of 2026-11-27.
+
+Inventory of the keys at that time:
 [configuration-knob-audit.md](configuration-knob-audit.md) (generated; about 240 root keys in `core/engine_config.hpp` and 138 typed
 `graph_*` settings in `models/graph/graph_settings.hpp`). How settings resolve today: [settings-resolver.md](settings-resolver.md).
 

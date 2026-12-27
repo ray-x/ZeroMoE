@@ -7,6 +7,32 @@ produced it. Any measurement more than 5% below its baseline is reported to the 
 Hardware: RTX 3090 (24 GB, PCIe Gen3 x16) + RTX 5060 Ti (16 GB, PCIe Gen3 x8), Xeon W-2235, 125 GB RAM, zram swap only.
 Tokens are the engine's own tokenizer counts; prefill figures are the engine's `[PREFILL-DONE]` line.
 
+## Current baseline per model
+
+This file is a log: newer measurements were added over time, and older sections stay for comparison. These are the ones to compare with (index of
+2026-12-27). A section that is not listed here is history, even if its text says "current" or "best". A readable summary is in
+[supported models](../../docs/supported-models.md).
+
+| Model | Case | Result | Date | Section |
+|---|---|---|---|---|
+| DeepSeek V4.1 Flash | one PC, decode | 18.0 tok/s, GSQ-RCO IQ2_XXS | 2026-12-13 | [open](#gsq-rco-single-host-cpu-lane-prefill-rounds-dynamic-slots-2026-12-13-now-the-profile-and-defaults-a73d9a03) |
+| DeepSeek V4.1 Flash | one PC, 16K prompt | about 1,050 tok/s, UD-IQ1_M | 2026-12-22 | [open](#cleaned-recipe-current-baseline-2026-12-22) |
+| DeepSeek V4.1 Flash | two PCs | 169 prefill, 32.8 decode, 40.8 with DSpark, GSQ-RCO IQ2_XXS | 2026-12-16 | [open](#committed-binary-results-source-efdb52b6-binary-c1e10146) |
+| GLM 5.3 Flash | decode | 16.7 tok/s, 18.0 with MTP, AJ-IQ2_XXS | 2026-12-13 | [open](#glm-53-flash-and-qwen-38-flash-speculation-and-greedy-device-argmax-2026-12-13-rtx-3090--rtx-5060-ti) |
+| GLM 5.3 Flash, Ling 3.1 Flash | prompt | 302 and 74 tok/s | 2026-12-25 | [open](#shared-batched-prefill-glm-53-flash-ling-31-flash-and-deepseek-v41-flash-2026-12-25-rtx-3090--rtx-5060-ti-perfshared-prefill) |
+| GLM 5.3 | one PC, decode | 1.9-2.1 tok/s | 2026-10 | [open](#trial-47-page-reusing-eviction-zeromoe_offload_retarget1----peak-205-toks-long-output-191-toks) |
+| GLM 5.3 | two PCs, decode | 9.0 tok/s with NextN | 2026-11-27 | [open](#glm-53-ud-iq2_m-two-hosts-split-39-nextn-pipelined-decode-2026-11-27-master-d6f4b9e-builds----current-best-glm-53-decode-performance-only-not-parity-validated) |
+| Qwen 3.8 Flash | 16K prompt | 2,016-2,047 prefill, 59-60 decode, 75-78 with MTP, Q2_0 experts | 2026-11-26 | [open](#qwen-38-flash-next-q2_0-expert-artefact-single-rtx-3090-16k-prompt-plain-and-mtp-2026-11-26----current-baseline-pre-gpu_unlock-gpu_unlock-version-section-above-within-noise) |
+| Qwen 3.8 Flash | 2K prompt, long reply, host B | 97-100 tok/s with MTP, Q2_0 experts | 2026-12-25 | [open](#qwen-38-flash-next-q2_0-expert-artefact-host-b-rtx-3090-alone-2k-prompt-1500-token-reply-mtp-2026-12-25----host-b-long-reply-baseline) |
+| Qwen 3.8 Flash | 3090 + 5060 Ti | 45 tok/s with MTP, UD-IQ3_XXS | 2026-11-29 | [open](#qwen-38-flash-ud-iq3_xxs-rtx-3090--rtx-5060-ti-midtxt-mtp-n1-2026-11-29----current-baseline-two-gpu-whole-layer-decode) |
+| Qwen4-35B-A3B | decode | 121 tok/s, 151 with MTP, UD-IQ4_NL | 2026-12-06 | [open](#qwen4-35b-a3b-ud-iq4_nl-graph-native-mtp-rtx-3090-2026-12-06) |
+| Qwen4-35B-A3B | prompt | 4,195-4,210 tok/s, UD-IQ4_NL | 2026-12-06 | [open](#qwen4-35b-a3b-ud-iq4_nl-prefill-at-146k-tokens-rtx-3090-2026-12-06) |
+| Inkling 2 Mini | decode with DSpark | 88-92 tok/s, UD-IQ3_XXS, RTX 5060 Ti | 2026-12-13 | [open](#inkling-2-dspark-our-own-draft-vocabulary-now-the-default-2026-12-13-rtx-5060-ti) |
+| MiniCPM5 15B | both | 204 decode, 6,662 prefill, IQ2_M | 2026-12-25 | [open](#minicpm5-15b-a25b-iq2_m-all-on-one-gpu-2026-12-25) |
+| NemoChonk Flash 422B | both | first baseline, GSQ-RCO IQ2_XXS; newer numbers on the model page | 2026-12-25 | [open](#nemochonk-flash-422b-a24b-preview-host-b-rtx-3090--rtx-2080-ti-2026-12-25----first-baseline) |
+| MiMo V2.6 Flash | both | 13.4-15.7 decode, GSQ-RCO 3-bit; prefill on the model page | 2026-10-23 | [open](#mimo-v26-flash-and-the-ling-gate-2026-10-23-rtx-3090--rtx-5060-ti-ggml-027-patched-build) |
+| Ten models | started with `--model` only | see the tables | 2026-12-27 | [open](#other-models-from-the-model-path-alone-2026-12-27) |
+
 ## Model files behind the numbers
 
 Rule: every performance record names its model file (name, quant, size, bits per weight) and the code it ran on. Size, bpw and the
@@ -1255,7 +1281,7 @@ GLM-5.3-UD-IQ2_M (aligned repack). Decode 3.7-3.8 tok/s end to end, 32 tokens, 2
 Single host A on the same build: 1.86 tok/s Rates / 1.97 first-to-last (84 GiB pool + rebuilt 51 GiB offload store on
 the second drive; October baseline 1.88-1.96 / 2.00-2.09). Configs `configs/cluster/glm53_split40_{a,b}.toml`; logs `build_mtp_results/2026-11-24-glm53-two-host/`.
 
-## DeepSeek V4.1 Flash single host (2026-11-24, 3825913) -- CURRENT BEST SINGLE-HOST PREFILL AND SHORT DECODE (performance only; not parity-validated)
+## DeepSeek V4.1 Flash single host (2026-11-24, 3825913) -- superseded (performance only; not parity-validated)
 Host A RTX 3090 + RTX 5060 Ti alone; DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS (5 shards) + Engram IQ4_NL; ggml 8baabd53b +
 patches incl. 0021. Batch prefill profile: 3,316 tokens 267.6 tok/s (was 207-215 on 95b2d71), 2,406 tokens 245.3.
 Decode profile: 959-token prompt, 64 forced tokens, 32.05 tok/s median (was 31.10); long document plain decode (1,536
@@ -1340,7 +1366,7 @@ On Cachy (RTX 3090 + RTX 2080 Ti), the historical 958-token prompt / 64-token ou
 
 This is warm-file-cache evidence (`drop_pages=false`), not a direct GSQ-RCO comparison. The full-GPU HC prefetch experiment did not execute the new pilot: `graph_decode_gpu_hc` remained on, with zero pilot candidates/VRAM prefetch requests. The route/cache work improved decode substantially, but 6.30 tok/s remains below the ~30 tok/s target. Full run details and next steps: `build_mtp_results/2026-12-02-dsv41-ud-expert-residency/HANDOFF.md`. Keep this out of the accepted baseline until matched llama.cpp performance and parity checks exist.
 
-## DeepSeek V4.1 Flash two-host cluster (2026-11-24, 60397fd / 4583996) -- CURRENT BEST PREFILL AND PLAIN LONG DECODE (performance only; not parity-validated)
+## DeepSeek V4.1 Flash two-host cluster (2026-11-24, 60397fd / 4583996) -- superseded (performance only; not parity-validated)
 Host A RTX 3090 + RTX 5060 Ti (layers 0-19), host B RTX 3090 + RTX 2080 Ti (layers 20-39), 10 GbE; DeepSeek-V4.1-Flash-1017-
 GSQ-RCO-IQ2_XXS + Engram IQ4_NL; ggml 8baabd53b + patches incl. 0021 (IQ1_M MMQ). Driver `bench/deepseek41/cluster/run-pair.sh`.
 | Workload | tok/s |
@@ -1349,7 +1375,7 @@ GSQ-RCO-IQ2_XXS + Engram IQ4_NL; ggml 8baabd53b + patches incl. 0021 (IQ1_M MMQ)
 | prefill 1,338 tokens (best_* configs) | 164.6 (was 93.5) |
 | plain decode, 1,338-token document, 1,536 forced non-repeating tokens | **28.9-29.0** (4583996, cross-GPU re-pin; was 26.7) |
 
-## DeepSeek V4.1 Flash two-host cluster (2026-11-22, c74b884) -- CURRENT BEST DECODE (performance only; not parity-validated)
+## DeepSeek V4.1 Flash two-host cluster (2026-11-22, c74b884) -- superseded (performance only; not parity-validated)
 Host A RTX 3090 + RTX 5060 Ti (layers 0-19, master, DSpark draft Lucebox Q2K/Q4K on the 5060 Ti), host B RTX 3090 + RTX
 2080 Ti (layers 20-39), 1 GbE; DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS + Engram IQ4_NL. Configs
 `configs/cluster/deepseek41_split20_best_*`, driver and prompts `bench/deepseek41/cluster/` (EFB=4096 REPIN=1 RPS=4 RPH=2).
@@ -1362,7 +1388,7 @@ Host A RTX 3090 + RTX 5060 Ti (layers 0-19, master, DSpark draft Lucebox Q2K/Q4K
 | prefill 1,338 / 2,406 tokens (2,406 needs the longprompt configs) | 88 / 104 |
 Details: `docs/models/deepseek41-flash.md`, `bench/deepseek41/cluster/README.md`.
 
-## DeepSeek V4.1 Flash batch prefill (2026-11-21, 95b2d71) -- CURRENT BEST PREFILL (performance only; not parity-validated)
+## DeepSeek V4.1 Flash batch prefill (2026-11-21, 95b2d71) -- superseded (performance only; not parity-validated)
 Profile `configs/bench/deepseek_v41_iq2xxs_batch_prefill_dual_gpu.toml` (400 dynamic slots, no prefill CPU lane, 3090/5060 Ti
 caches 15.5/14.3 GB, host_ram_gb 121.5); same hardware/model as below. One full-graph prefill pass, 3 reps per process.
 | Prompt | Prefill tok/s (rep 1/2/3) |
@@ -1377,7 +1403,7 @@ Shipped decode profile re-checked on 95b2d71: decode 31.10 tok/s, 0/64 disagreem
 Decode in the batch profile (944-token prompt, 64 forced tokens, step11-batchprofile-decode-tf): 26.70 (26.14-27.47) tok/s,
 p50 36.8 ms, 0/64 disagreements, full-fit PASS; its 944-token prefill is 110.9 tok/s.
 
-## DeepSeek V4.1 Flash (2026-11-20, 903db66) -- CURRENT BEST (performance only; not parity-validated)
+## DeepSeek V4.1 Flash (2026-11-20, 903db66) -- superseded (performance only; not parity-validated)
 Same hardware/model/workload/config as the 38d56f7 entry (h2d-nocpu profile, RTX 3090 + RTX 5060 Ti,
 DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS + Engram IQ4_NL, 959-token prompt, 64 tokens); 3 reps per process,
 decode tokens forced to the 38d56f7 output. GGML 8baabd53.
@@ -1421,7 +1447,7 @@ Same hardware/model/workload/config as v104 below; `zeromoe bench`, 3 reps per p
 | Prefill tok/s | 90.0 / 92.5 / 92.2 | 90.1 / 92.3 / 92.0 |
 Details: `docs/models/deepseek41-flash.md`, `build_mtp_results/2026-11-19-dsv41-single-host-decode/`.
 
-## DeepSeek V4.1 Flash (2026-11-08, v104) -- CURRENT BASELINE (performance only; not parity-validated)
+## DeepSeek V4.1 Flash (2026-11-08, v104) -- superseded (performance only; not parity-validated)
 RTX 3090 (PCIe Gen3 x16) + RTX 5060 Ti (Gen3 x8), Xeon W-2235, 131.6 GB DDR, Release, CUDA 13.3.73, GGML 8baabd53, source `782d998` (clean tree).
 Model: DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS (5 shards, IQ2_XXS mix) + Engram IQ4_NL sidecar, on the local NVMe (`direct_io = true`; server start to /health about 62 s; the USB SSD gives the same throughput within 2-3% but about 324 s). Config `configs/bench/deepseek_v41_iq2xxs_fullres_dual_gpu.toml` (host_ram_startup_margin_gib 3.0 for this run); workload `bench/deepseek41/workload_959tok_prompt.txt` (959 prompt, 64 generated, temp 0), three requests.
 

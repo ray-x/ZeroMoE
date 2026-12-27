@@ -5,19 +5,19 @@ layers, each with one job. This replaces the former single 11k-line
 `ggml_qwen4exp_graph.cpp` and 7k-line `ggml_glm5next_graph.cpp`.
 
 ```
-include/graph_core.hpp          GraphCore, DeviceArena, HostAllocation, host helpers
-include/graph_config.hpp        typed env readers + [GRAPH-CONFIG] log
-include/expert_store.hpp        DDR tier of the expert hierarchy (model-agnostic)
-include/moe_routed_ggml.hpp     router / expert FFN / top-k-sum builders (shared)
-include/early_ready_lane.hpp    CPU lane for cold experts (shared)
-models/full_graph_model.hpp     FullGraphModel interface + FullGraphModelBase<Derived>
-models/full_graph_models.cpp    one small class per family + registry
-src/ggml_<family>_graph*.cpp    the family's graph implementation, split by topic
+models/graph/graph_core.hpp         GraphCore, DeviceArena, HostAllocation, host helpers
+models/graph/graph_settings.hpp     typed graph_* settings: defaults, family overrides, TOML, CLI
+memory/expert_store.hpp             DDR tier of the expert hierarchy (model-agnostic)
+models/graph/moe_routed_ggml.hpp    router / expert FFN / top-k-sum builders (shared)
+models/graph/early_ready_lane.hpp   CPU lane for cold experts (shared)
+models/graph/full_graph_model.hpp   FullGraphModel interface + FullGraphModelBase<Derived>
+models/graph/full_graph_models.cpp  one small class per family + registry
+models/<family>/ggml_*_graph*.cpp   the family's graph implementation, split by topic
 ```
 
 ## Layers
 
-1. **`FullGraphModel`** (`models/full_graph_model.hpp`) is the only thing the
+1. **`FullGraphModel`** (`models/graph/full_graph_model.hpp`) is the only thing the
    engine talks to: `enabled / bootstrap / build / run / shutdown`,
    `device_expert_layers`, and the policy hooks `router_spec` and
    `supports_cpu_lane`. It is reached through
@@ -56,8 +56,8 @@ declarations. The `.cpp` files include only that header.
 ## Adding a model family
 
 1. **Detect it**: add a `ModelFamily` value and its detection in
-   `models/model_factory.cpp`; read its hyper-parameters into
-   `ArchitectureConfig` *before* `resolve_family_ops()` (see CLAUDE.md,
+   `models/base/model_family.hpp`; read its hyper-parameters into
+   `ArchitectureConfig` (`models/base/graph_initializer.cpp`) *before* `resolve_family_ops()` (see CLAUDE.md,
    initialization-order guard).
 2. **Graph state**: declare `struct FullGraph : zeromoe::graph::GraphCore` in
    your family's internal header. Add only family-specific members; use
@@ -67,19 +67,20 @@ declarations. The `.cpp` files include only that header.
    (`moe_routed::gate_probs / select_ids / expert_ffn / sum_topk`,
    `ExpertStore` for SSD-offloaded experts, `EarlyReadyLane` for the CPU lane).
    Only attention / recurrent-state / hyper-connection code is yours.
-4. **Model class**: in `models/full_graph_models.cpp` derive
+4. **Model class**: in `models/graph/full_graph_models.cpp` derive
    `FullGraphModelBase<YourModel>`, map the four prepare/run hooks onto your
    implementation, override `router_spec` / `supports_cpu_lane` if they differ,
    and add a `case` to `full_graph_model()`.
-5. **Settings**: put env gates in `_settings.cpp` using the typed readers in
-   `graph_config.hpp` so they show up in the `[GRAPH-CONFIG]` block.
+5. **Settings**: prefer a family default over a new setting. A setting that is
+   needed goes into `models/graph/graph_settings.hpp`, which gives it a TOML key, a
+   `--graph-*` option and a `[SETTINGS]` line. Do not add environment variables.
 
 ## Process-wide state
 
 Each family keeps its live graph(s) in file-level globals declared in its
 internal header (`g_graph`, owner slots, config flags). `shutdown()` must reset
 every CUDA-backed global explicitly (see the Phase-2 shutdown crash note in
-project memory); adding a new CUDA-backed global means adding it there.
+the project's notes); adding a new CUDA-backed global means adding it there.
 
 ## Verification
 

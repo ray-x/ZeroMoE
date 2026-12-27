@@ -2,6 +2,7 @@
 
 Most runs need no configuration: `zeromoe --model <file>` reads the model file, measures the machine and sets up the rest.
 `--plan` shows the result without running it. [`configs/starter.toml`](../configs/starter.toml) is the same with a file.
+[Running a model](running.md) has the first steps; this page lists the settings.
 
 What decides the setup, and what you may want to choose:
 
@@ -24,8 +25,8 @@ Rules:
   internal tuning values are advanced or gone.
 * A config with a `[[gpus]]` table is a manual setup: memory budgets and placement are then yours. The profiles in `configs/`
   work this way.
-* `--model` alone is enough for DeepSeek V4.1 Flash, Qwen 3.8 Flash, Qwen4-35B, Qwen 3.6, Ornith, GLM-5.3 Flash, Ling 3.1 Flash, MiMo V2.6
-  Flash, NemoChonk Flash, MiniCPM5 and Inkling 2 Mini. For other models use their profile from `configs/`.
+* `--model` alone is enough for every [supported model](supported-models.md) except Inkling 2 Small. That one and two-PC runs need a profile
+  from `configs/`.
 * All other thread counts follow `omp_max_threads`. Unset, ZeroMoE leaves CPU threads free for the main thread.
 
 | Setting | Default |
@@ -71,71 +72,54 @@ The same choices in llama.cpp:
 `moe_cache_cpu_share` acts on DeepSeek V4.1, GLM-5.3 Flash, MiMo V2.6 Flash and NemoChonk Flash. All but DeepSeek copy at most two or three
 experts per layer to the first GPU and one to the second, so the CPU computes the rest even with a share of 0. Other models compute every expert that is not in VRAM on the CPU.
 
-## Choose the right surface
+Other differences from llama.cpp: there is no `--prompt`. Type the text at the prompt or pipe it in (`echo "Hello" | zeromoe ...`). There is no
+equivalent of `--split-mode`; with several GPUs, ZeroMoE plans what each one holds, or you do in `[[gpus]]` tables.
 
-| Surface | Purpose |
+## Where a setting can be written
+
+| Place | For |
 | --- | --- |
-| Model TOML recipe | Persistent model paths, topology, budgets, context and generation settings |
-| Normal CLI / `--help` | Common per-run overrides |
-| `--help-all` | Compatibility flags, advanced tuning, tracing and benchmarks |
-| Root `graph_*` TOML keys / generated `--graph-*` flags / `--help-settings` | Advanced typed graph tuning; reference includes effects, units, family defaults and legacy names |
-| Legacy `ZEROMOE_*` environment variables | Existing scripts and controlled experiments, not required setup for the Qwen recipe |
-| CMake presets/options | Platform/backend capabilities compiled into the binary, not per-request tuning |
+| Command line | one run; wins over the file ([CLI reference](cli-reference.md)) |
+| TOML file, root keys | your lasting choices |
+| TOML file, `[advanced]` | keys that replace a choice ZeroMoE would make itself |
+| TOML file, `[[gpus]]` tables | a manual setup: roles, memory budgets and cache sizes per GPU |
 
-`--help-all` and `--help-settings` belong to the full CUDA engine (`zeromoe`).
-The separate `zeromoe_cpu` executable has a smaller CLI and uses `CPUConfig`,
-including `omp_max_threads`. It rejects `graph_*` keys rather than pretending
-to apply CUDA graph tuning. Use a CPU configuration, not a CUDA model recipe.
+In the file, write root keys above the first `[[gpus]]` table. Keys below it belong to that GPU.
 
-## llama.cpp-compatible option names
+`zeromoe_cpu`, the CPU-only engine, has a smaller command line, uses `omp_max_threads`, and rejects `graph_*` keys. Do not give it a CUDA profile.
 
-The common CLI settings use the names from the pinned llama.cpp CLI/server
-reference (source commit `8baabd53b77d`; `tools/cli/README.md`,
-`tools/server/README.md`, `docs/speculative.md`, and `docs/multi-gpu.md)):
-names and control meaning are aligned; model-recipe defaults remain
-ZeroMoE/model-specific.
+## Advanced settings
 
-| Intent | llama.cpp | ZeroMoE |
-| --- | --- | --- |
-| Model | `--model` | same |
-| Prompt | `--prompt` | not supported: type it at the REPL prompt or pipe it on stdin (`echo "Hello" \| zeromoe ...`) |
-| Context, output length | `-c/--ctx-size`, `-n/--predict` | same |
-| End-of-generation | `--ignore-eos` | same llama.cpp option; continue through EOS/stop tokens to the requested generation count |
-| CPU threads | `-t/--threads` | same; caps ZeroMoE's process-wide OpenMP team |
-| Physical prefill batch | `-ub/--ubatch-size` | same; overrides TOML `prefill_batch_tokens` when supplied; `1` selects the S=1 prefill parity path |
-| Sampling | `--temp`, `--top-p`, `--top-k`, `--repeat-penalty`; TOML `temperature`, `top_p`, `top_k`, `repeat_penalty` | temperature, nucleus, and top-k sampling |
-| System prompt | `--system-prompt` | same |
-| Single main GPU | `--main-gpu` | same for single-device recipes |
-| Log file and verbosity | `--log-file`, `--verbosity` | same |
-| Prompt logging | `--log-prompts-dir PATH` | same option name; writes one prompt-token-ID file per request for attention replay |
-| Server alias and key | `--alias`, `--api-key` | same; the key environment variable remains `ZEROMOE_API_KEY` |
-| Speculative MTP | `--spec-type`, `--spec-draft-model`, `--spec-draft-n-max` | same names; the draft file alone is enough, ZeroMoE reads the method from it (`none`, `draft-mtp`, `dflash2`, `dspark`) |
+ZeroMoE chooses these itself. They matter for experiments and for the hand-tuned profiles in `configs/`.
 
-For multi-GPU ZeroMoE runs, use the recipe's `[[gpus]]` tables. Those tables
-also assign dense/MoE roles and per-device cache budgets; they do not have a
-one-to-one equivalent to llama.cpp's `--device`, `--split-mode`, and
-`--tensor-split`.
+| Purpose | Settings |
+| --- | --- |
+| Which experts are in VRAM and RAM | `graph_device_expert_layers`, `graph_offload_*`, `moe_cache_gb` in `[[gpus]]` |
+| Expert use counts | `pin_file`, `prefill_pin_file`, `graph_offload_usage_file`, `graph_usage_record_file` |
+| How experts are read | `direct_io`, `drop_pages`, `expert_pack` ([below](#expert-pack-files)) |
+| Extra VRAM experts during decode | `graph_phase_cache_mib`, `graph_phase_cache_reserve_mib` ([design](design/phase-cache.md)) |
+| Inkling 2 Small placement | `inkling_expert_placement`: a TSV map of the experts kept on the GPUs |
 
-## ZeroMoE-specific settings retained for review
+[The settings review](design/settings-review.md) lists every setting, and says why others were removed.
 
-These controls have no exact llama.cpp counterpart but configure core
-ZeroMoE capabilities. They remain documented for review rather than being
-treated as ordinary tuning switches:
+### Graph settings
 
-| Capability | Canonical controls | Why it is distinct |
-| --- | --- | --- |
-| Expert residency and offload | `graph_device_expert_layers`, `moe_cache_gb`, `graph_offload_*` | Separate DDR source, pinned DMA arena, VRAM expert cache, and graph placement |
-| Usage and pin profiles | `pin_file`, `prefill_pin_file`, `graph_offload_usage_file`, `graph_usage_record_file` | Create/consume route-frequency profiles to choose resident experts |
-| Per-device MoE topology | `[[gpus]]` roles, cache sizes, reservations, and active-layer pools | Assigns trunk, hotset, and expert-cache responsibilities per GPU |
-| Expert-storage I/O | `direct_io`, `drop_pages` | Selects ZeroMoE's expert-slab I/O path; no direct llama.cpp CLI equivalent |
-| Expert pack files | `expert_pack` | 4 KiB-aligned second copy of the routed experts, see below |
-| Inkling DSpark draft | `spec_draft_model` | Inkling-2-Small draft safetensors: exact draft-follow (`docs/models/inkling2-small.md`) |
-| Inkling expert placement | `inkling_expert_placement` | TSV map of experts kept on the GPUs |
-| Host resource safety | `host_ram_gb`, memory guard and pinned-memory budgets | Bounds ZeroMoE's host expert tier and startup admission |
-| Phase reuse | `graph_phase_cache_mib`, `graph_phase_cache_reserve_mib` | Optional decode-hot expert allocation with explicit phase lifetime |
+`zeromoe --help-settings` lists the `graph_*` settings with their meaning, range and default per model. For each one the order is:
 
-Unlisted experiment flags should move into developer-only tools or be removed
-after their result is finalized. They should not grow the normal run interface.
+**common default < model family default < TOML file < command line**
+
+Every one has an option: `graph_prefill_chunk = 256` in the file is `--graph-prefill-chunk 256` on the command line. The option takes the same values.
+
+```toml
+# Root settings, above [[gpus]]
+graph_device_expert_layers = 2      # whole layers of experts kept on the GPU: 0, or 2 and more
+graph_prefill_op_offload = "auto"   # only settings documented as automatic accept "auto"
+```
+
+- Values are real TOML types: `true`/`false`, whole numbers, fractions from 0 to 1, and strings for paths or `"auto"`.
+- An unknown name, a wrong type or range, a `graph_*` key below `[[gpus]]`, or a setting that the model does not support stops the start.
+- The `[SETTINGS]` lines at the start show each value and where it came from.
+- Values are fixed at the start. Changing the file later has no effect on a running engine.
 
 ## Expert pack files
 
@@ -157,124 +141,3 @@ expert_pack = "/fast-drive-a/gate_up.zmx, /fast-drive-b/down.zmx"
 The two files together are about as large as the routed experts themselves. Putting them on two drives splits every
 expert read across them. Startup fails if a pack does not match the model's tensors; rebuild it after changing the
 model files. Layers whose per-expert gate+up size is not a multiple of 4096 are left out and read from the GGUF.
-
-## Advanced graph tuning and precedence
-
-The graph resolver uses:
-
-**common defaults < family defaults < root TOML settings < legacy environment < CLI**.
-
-Every registered graph setting also has a generated `--graph-<setting-name>` CLI
-flag. Convert underscores to hyphens; for example, `graph_prefill_chunk` can be
-overridden with `--graph-prefill-chunk 256`. CLI values use the same strict
-canonical parser as TOML. Existing non-graph CLI flags keep their existing
-behavior.
-
-Place graph settings **before the first `[[gpus]]` table**. Do not add a
-`[graph]` section: the lightweight TOML readers do not support nested settings.
-For example, Qwen's old launch-time placement flags become:
-
-```toml
-# Root settings, before [[gpus]]
-graph_device_expert_layers = 2      # Qwen default 2; GLM/Ling default 0; 0 = shared-cache/global-pool placement
-graph_device_expert_trailing = false
-# Optional: cap Qwen CPU expert workers; 0 keeps available-thread selection.
-```
-
-Qwen full-graph prefill/decode already default to enabled. The shipped
-`configs/qwen38-flash.toml` no longer requires its four historical launch
-flags. It retains its existing measured backend, hotset and memory settings.
-Whole-layer placement and partial hotset budgets remain separate concepts.
-`graph_device_expert_layers` defaults to 2 for Qwen and 0 for GLM/Ling; `0` is the explicit sentinel for
-"no whole-layer block" (the global-pool recipe), and an enabled block must be
-at least 2 layers. `graph_device_expert_trailing` defaults to false (leading
-block) and only affects placement when the layer count is nonzero.
-
-Canonical keys use real TOML types: `true`/`false` for booleans, integers for
-counts, numeric fractions in `[0,1]`, and strings for paths or `"auto"`.
-Only settings documented as automatic accept `"auto"`. Unknown names,
-invalid types/ranges, keys inside GPU tables, and settings unsupported by
-the detected model adapter fail explicitly.
-GLM offload/lane keys also require Ling's GLM-backed or hybrid implementation;
-the native-only Ling variant rejects those unused settings. The full engine
-rejects graph tuning in CPU-only mode or without its ggml CUDA backend.
-
-Examples for other families, not Qwen:
-
-```toml
-# MiMo: prompt chunk length, not context size.
-graph_prefill_chunk = 512
-graph_prefill_op_offload = "auto"
-# GLM/Ling: DMA pinning can follow GPU-assist availability.
-# graph_offload_pin_dma = "auto"
-```
-
-Only set values justified for your model and hardware. This is not a generic
-recommended tuning block.
-
-At initialization, `[SETTINGS]` prints each applicable canonical key and its
-effective value/source (`default`, `family`, `toml:graph_...`, `env:ZEROMOE_...`,
-or `cli:--graph-...`).
-Family overrides include their reason. A legacy alias logs a migration warning.
-If both TOML and a legacy alias are set, the environment wins unless the CLI
-sets that same key. Remove the exported variable after migrating so TOML remains
-effective. Historical environment parsing is preserved, including its
-inconsistent boolean and malformed-number behavior; TOML and CLI use the
-stricter canonical parser.
-
-MiMo2 and Ling-prefixed graph-setting aliases have been removed; their maintained
-launchers use canonical settings and `--graph-*` flags. Remaining Qwen and
-GLM aliases are transitional.
-
-Graph settings are bound before initialization and then immutable. Changing
-environment variables or rewriting the config while the process runs is not a
-supported way to retune a graph.
-
-## Builds without a wall of `-D` flags
-
-With CMake 3.25 or newer:
-
-```bash
-cmake --preset cpu
-cmake --build --preset cpu --parallel 4
-
-# Linux + NVIDIA CUDA:
-cmake --preset cuda
-cmake --build --preset cuda --parallel 4
-```
-
-Both presets select Release and ggml; CUDA additionally builds ggml's CUDA
-backend. They do not change inference tuning. Configure detects the host CPU:
-an x86 host without the AVX-512 baseline is rejected with the missing flags,
-and `GGML_AVX512_VNNI` is enabled only when the host has VNNI. Override with
-`-DGGML_AVX512_VNNI=ON|OFF`; use `./setup.sh --cpu-only --release-binary` to build a non-native deployment binary. See
-[the build instructions](../README.md#build-and-installation).
-Manual CMake and existing Make targets remain supported.
-
-## Scope and maintenance
-
-This migration adds canonical TOML support for fields already in the shared
-MiMo/GLM/Ling graph resolver plus Qwen whole-layer placement. CPU thread count
-uses the shared `-t/--threads` option and is not a model-specific graph setting. It does not remove every environment variable, replace experimental
-backend selectors, implement execution profiles, or turn compile-time platform
-guards into runtime settings. Existing recipes and aliases remain compatible.
-Model equations, graph-failure behavior and memory planning are unchanged.
-
-Inspect the remaining surface without guessing undocumented defaults:
-
-```bash
-make inventory-settings
-make inventory-settings ARGS=--json
-make test-settings BUILD_DIR=build-cpu
-# Alternatively, after configuring the CPU preset:
-cmake --build --preset settings-tests
-ctest --preset settings-tests
-```
-
-The inventory is lexical and includes aliases, diagnostics, TOML readers,
-registered graph fields, CLI names, build options and capability macros.
-Its totals are **not** a count of independent user decisions.
-`python3 tools/config_inventory.py --check` guards migrated Qwen readers against
-bypassing the resolver. Resolver, default-snapshot and startup-binding tests
-need neither CUDA nor model weights. Linux/CUDA and teacher-forced model runs
-are still required before claiming numerical or performance parity.

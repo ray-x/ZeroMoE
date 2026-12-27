@@ -54,14 +54,14 @@ make moe_conformance                                         # shared-code rules
 ## 2. Logits against llama.cpp (the oracle for a new model)
 
 llama.cpp runs the same GGUF on the CPU; ZeroMoE dumps the raw decode logits (before repetition penalty and
-sampling) with `ZEROMOE_DECODE_LOGITS_DUMP`. `tools/ling_llama_logits.cpp` is the reference harness (greedy,
+sampling) with `--graph-decode-logits-dump <file>`. `tools/ling_llama_logits.cpp` is the reference harness (greedy,
 one logits row per step, same binary row format) and `tools/compare_logits.py` compares the two files. Build the
-reference from an **unpatched** llama.cpp checkout at the pinned commit `8baabd53b77d1c48c6ef8d3b620436292f3f6231`
-(the harness uses that revision's `llama_batch_ext` API).
+reference from an **unpatched** llama.cpp checkout at the pinned commit `a48159cd9903ccaaa585f393ec086a0a921d89b5`
+(the harness uses its `llama_batch_ext` API).
 
 ```bash
 scripts/validate_vs_llama.sh <model.gguf> <zeromoe.toml> "The capital of France is" 8 ./build/zeromoe
-# env: LLAMA_SRC, LLAMA_BUILD (an UNPATCHED llama.cpp build), DEVS, MS_ENV="ZEROMOE_<NAME>=..." for model-specific knobs
+# env: LLAMA_SRC, LLAMA_BUILD (an UNPATCHED llama.cpp build), DEVS (CUDA_VISIBLE_DEVICES for ZeroMoE)
 ```
 
 It builds the harness once (`build_logits_ref`), runs llama.cpp, then ZeroMoE with `--raw-prompt --temp 0`, and
@@ -89,7 +89,7 @@ How to read it:
 - Same graph, different placement: run once with everything on one GPU and once with the hot/cold split. If only
   one differs, the bug is in placement or the cold path, not the math (the MiMo NaN from a repeated placeholder id
   was found this way).
-- `--verbosity 5` enables MiMo node and non-finite reports; `--verbosity 4` enables tensor traces;
+- `--verbosity 5` enables MiMo node and non-finite reports; `--verbosity 4` logs everything, including tensor traces;
   capture to a file and filter the resulting log after the run.
 - Check tensor sizes first: `./quant_table_test` and the `[PREFLIGHT]` lines at startup flag a tensor type that is
   missing from `memory/quant_table.hpp`.
@@ -102,7 +102,7 @@ same hardware**, and require the generated tokens to match (`ZEROMOE_GENERATED_T
 ```bash
 bench/ling/reference-audit/gate.sh <binary> <tag>     # Ling: 32 tokens, [REQUEST-DECODE-OUTPUT] rate (baseline 10.07 tok/s)
 bench/regression_gate.sh <binary> --models dsv41      # DeepSeek-V4.1, 64 tokens (band 3.5-4.6 tok/s)
-bench/regression_gate.sh <binary> --models qwen38,glm53flash,ling31,dsv41,glm53   # all five, ~15 min
+bench/regression_gate.sh <binary>                     # all six models, ~15 min
 ```
 
 - Tokens must be identical when only structure changed (refactor). When the numerics changed on purpose (a new

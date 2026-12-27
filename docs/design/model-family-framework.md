@@ -1,6 +1,6 @@
 # Model-family framework: implement only what is unique
 
-Status: **implementation in progress** on `feat/mimo-v26-flash`. The assembly refactor's rollout is
+Status (2026-12-27): the shared framework is in `master` and all model families use it. The assembly refactor's rollout is
 recorded in section 5; runtime-policy ownership is the next refactor in section 5d. Written
 2026-10-22 after MiMo V2.6 Flash bring-up.
 
@@ -360,7 +360,7 @@ These apply to every graph family by default, as skeleton behaviour, not as a Mi
 
 ## 5e. Planned: a hardware probe that writes a factory config (requested 2026-10-23)
 
-A script (`scripts/probe_hardware.sh` / a `zeromoe --probe` mode) that measures the machine and a model and emits a tuned
+A script (proposed here as `scripts/probe_hardware.sh`; since 2026-12-27 `zeromoe --plan` does this, see [automatic-setup.md](automatic-setup.md)) that measures the machine and a model and emits a tuned
 default TOML, so a copied or stale config cannot waste VRAM or RAM. It would collect: per-GPU total/free VRAM, PCIe
 generation and width, and measured H2D bandwidth; CPU cores, AVX-512/VNNI, and DDR size and read bandwidth; the model's
 real dense requirement and expert sizes (the numbers the preflight already computes, so `dense_gb` is derived, not

@@ -58,7 +58,7 @@ Real text is the default because a MoE model's speed depends on which experts th
 
 ```sh
 bench/perf_report.py run --name qwen38-flash --config configs/qwen38-flash.toml --model /path/to/model \
-    --binary build/zeromoe --env CUDA_VISIBLE_DEVICES=0 --env ZEROMOE_QWEN4EXP_FULL_GRAPH=1 ... \
+    --binary build/zeromoe --env CUDA_VISIBLE_DEVICES=0 \
     --set omp_max_threads=10 --note ram_type="DDR4-2666 4ch"
 bench/perf_report.py render bench/results/*.json        # Markdown for README / PERFORMANCE.md
 ```
@@ -88,14 +88,15 @@ To add a model to the summary: run the same command with its config, `--model` a
 
 The definitions differ in detail: llama.cpp and Ollama divide by the whole generation time, while `decode_tok_s` leaves out
 the first three steps. Compare orders of magnitude and trends across engines, not the last digit. llama.cpp also publishes
-Prometheus counters at `/metrics` (`--metrics`) and per-slot state at `/slots`; ZeroMoE has no server yet, so the JSONL file is
-the interface.
+Prometheus counters at `/metrics` (`--metrics`) and per-slot state at `/slots`. ZeroMoE's [API server](api-server.md) has neither: use the JSONL
+file, or [live telemetry](live-telemetry.md) for a running engine.
 
 ## Pitfalls
 
 - **The first request of a process is slower** (graph and kernel set-up, cold caches). `zeromoe bench` runs a warmup request and
   reports a warm process, which is what a running server sees; a fresh-process-per-request measurement reads prefill 3 to 15%
   lower.
+- **Verbosity.** Measure at the normal log level (`--verbosity 3`). Levels 4 and 5 add timing and logging work and slow decoding down.
 - **Noise.** A compile or another model server on the same machine changes decode by 10% or more, and a single stall can
   turn one request into 4 tok/s. The record keeps p95 and the machine screen exists for this reason; do not publish numbers from
   a busy machine.
