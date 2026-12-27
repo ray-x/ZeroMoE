@@ -14,6 +14,7 @@
 #include "expert_cache.hpp"
 #include "early_ready_lane.hpp"
 #include "expert_store.hpp"
+#include "copy_pool.hpp"
 #include "phase_expert_cache.hpp"
 #include "offload_store.hpp"
 #include "ggml-backend.h"
@@ -330,62 +331,9 @@ struct StageRuntime {
   };
   std::deque<Job> q;
   bool stop = false;
-  // Small copy pool: the DDR -> pinned memcpy of a few multi-MB planes is the long pole of a staging job, so the worker thread and
-  // kCopyHelpers helpers split the (expert, plane) pieces.
-  static constexpr int kCopyHelpers = 3;
-  std::vector<std::thread> helpers;
-  std::mutex pm;
-  std::condition_variable pcv, pdone;
-  std::function<void(int)> pfn;
-  int pn = 0;
-  std::atomic<int> pnext{0}, pfinished{0};
-  uint64_t pgen = 0;
-  void run_pieces(int n, std::function<void(int)> fn) {
-    {
-      std::lock_guard<std::mutex> lock(pm);
-      pfn = std::move(fn);
-      pn = n;
-      pnext.store(0);
-      pfinished.store(0);
-      ++pgen;
-    }
-    pcv.notify_all();
-    for (;;) {
-      const int i = pnext.fetch_add(1);
-      if (i >= n)
-        break;
-      pfn(i);
-      pfinished.fetch_add(1);
-    }
-    std::unique_lock<std::mutex> lock(pm);
-    pdone.wait(lock, [&] { return pfinished.load() >= n; });
-  }
-  void helper_main() {
-    uint64_t seen = 0;
-    for (;;) {
-      std::function<void(int)> fn;
-      int n = 0;
-      {
-        std::unique_lock<std::mutex> lock(pm);
-        pcv.wait(lock, [&] { return stop || pgen != seen; });
-        if (stop)
-          return;
-        seen = pgen;
-        fn = pfn;
-        n = pn;
-      }
-      for (;;) {
-        const int i = pnext.fetch_add(1);
-        if (i >= n)
-          break;
-        fn(i);
-        if (pfinished.fetch_add(1) + 1 >= n) {
-          std::lock_guard<std::mutex> lock(pm);
-          pdone.notify_all();
-        }
-      }
-    }
-  }
+  // The DDR -> pinned memcpy of a few multi-MB planes is the long pole of a staging job, so the worker thread and three
+  // helpers split the (expert, plane) pieces.
+  std::unique_ptr<zeromoe::graph::CopyPool> copies;
   StageResult result[128];
   // Pilot candidates posted for each target layer, kept to score them against the layer's real routes (calibration telemetry).
   struct Cand {
@@ -411,12 +359,9 @@ struct StageRuntime {
       stop = true;
     }
     cv.notify_all();
-    pcv.notify_all();
     if (worker.joinable())
       worker.join();
-    for (auto &h : helpers)
-      if (h.joinable())
-        h.join();
+    copies.reset();
     for (int s = 0; s < kSets; ++s)
       for (int k = 0; k < 3; ++k) {
         if (pinned[s][k])
