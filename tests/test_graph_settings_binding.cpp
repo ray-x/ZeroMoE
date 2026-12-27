@@ -1,5 +1,6 @@
 #include "graph_settings_global.hpp"
 #include <cstdio>
+#include <cstdlib>
 
 using namespace zeromoe::graphsettings;
 
@@ -22,6 +23,13 @@ int main() {
     try { configure_settings({}); }
     catch (const std::logic_error &) { rejected = true; }
     if (!rejected) throw std::runtime_error("settings changed after graph initialization");
+    // The log lists every ZEROMOE_* variable that is set, and nothing else.
+    ::setenv("ZEROMOE_TEST_VARIABLE", "a=b", 1);
+    ::setenv("ZEROMO_OTHER", "1", 1);
+    const auto set = zeromoe::graphcfg::set_variables();
+    const auto found = set.find("ZEROMOE_TEST_VARIABLE");
+    if (found == set.end() || found->second != "a=b" || set.count("ZEROMO_OTHER"))
+      throw std::runtime_error("set ZEROMOE_* variables are not listed");
     std::puts("graph settings binding: OK");
     return 0;
   } catch (const std::exception &e) {

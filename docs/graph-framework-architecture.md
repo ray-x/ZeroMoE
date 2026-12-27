@@ -85,7 +85,7 @@ the project's notes); adding a new CUDA-backed global means adding it there.
 ## Verification
 
 - Build: `cmake --build build_base --target zeromoe` and `zeromoe_tests`.
-- Qwen correctness gate: `bench/graph_framework_step.sh` (logits byte-identical,
-  free-running tokens identical).
+- Qwen correctness: compare teacher-forced decode logits of both builds ([validation](validation.md)); they must be
+  byte-identical, and free-running tokens identical.
 - GLM gate: `ARMS="lru lane" bench/graph_framework_glm_gate.sh`.
 - A refactor that changes only structure must keep both byte-identical.

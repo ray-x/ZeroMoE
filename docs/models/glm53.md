@@ -273,16 +273,16 @@ one setting as `--graph-<key> <value>`. Two hosts: `bench/glm53/cluster/run-pair
 
 ## Tricks applied (why)
 
-- **Page-reusing eviction (`ZEROMOE_OFFLOAD_RETARGET`, default on)**: `mremap(MREMAP_DONTUNMAP)`
+- **Page-reusing eviction (always on)**: `mremap(MREMAP_DONTUNMAP)`
   hands an evicted expert's populated pages to the incoming expert instead of
   `madvise(DONTNEED)` + refault — the single biggest win on this file (+17-19 %,
   `docs/offload-retarget.md`).
-- **CPU lane** (`ZEROMOE_GLM_DSA_CPU_LANE=1`) runs cold experts concurrently with GPU work; needs
+- **CPU lane** (`graph_dsa_cpu_lane = true`) runs cold experts concurrently with GPU work; needs
   the host-node hook.
 - **Graph LM head** removes a ~50 ms/token CPU round-trip.
 
 ## Gotchas
 
 - Requires the host-node hook; without it the lane is silently disabled and decode drops ~3×.
-- `ZEROMOE_GLM5NEXT_GPU1_HOT_GIB=22` is the ceiling (23 GiB does not fit).
+- `graph_gpu1_hot_gib = 22` is the ceiling (23 GiB does not fit).
 - Benign teardown crash (`CUDA error: driver shutting down`) after metrics print — pre-existing.

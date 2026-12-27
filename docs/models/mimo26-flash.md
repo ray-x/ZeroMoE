@@ -39,7 +39,7 @@ not a performance recommendation. Expert reads use the model's backing file;
 no separate offload store is created.
 
 ```bash
-ZEROMOE_DISABLE_ROUTER_BF16=1 CUDA_VISIBLE_DEVICES=0,1 \
+CUDA_VISIBLE_DEVICES=0,1 \
   scripts/run_capped.sh --limit-gb 100 -- build_mimo/zeromoe \
   --config configs/mimo26-flash.toml --predict 16
 ```
@@ -54,22 +54,6 @@ request-time fallback. There is no compatible layered attention fallback.
 `graph_prefill_chunk` sets the graph's maximum prompt chunk (default 16,
 range 1–256); use `--graph-prefill-chunk` for a per-run override. Larger chunks increase workspace and cold expert
 fan-out; changing this is a tuning experiment after correctness validation.
-The BF16-router override above preserves original F32 routing for the initial
-comparison, rather than making a claim about the faster setting's accuracy.
-
-## Environment controls retained during correctness work
-
-- `ZEROMOE_MIMO2_INGRAPH_MOE=0` selects the older synchronous cache-backed
-  MoE callback inside the full Mimo graph. The default is the in-graph
-  hot/cold path. Keep this selector while routed-expert parity and the
-  regression witness are pending; it provides a same-model comparison path.
-- `ZEROMOE_DISABLE_ROUTER_BF16=1` keeps Mimo's router weights in F32. The
-  Mimo recipes use it until BF16 route-ID parity and quality are validated.
-  This is a shared engine control, so the Mimo pass does not retire the global
-  reader.
-- The old `ZEROMOE_SCHED_EVENTS` shim is removed: the pinned GGML revision has no reader for it.
-  op-offload so GGML schedules its copy events correctly. It is not a user
-  tuning input.
 
 ## GLM 5.3 Flash comparison and MiMo measurements
 
@@ -169,8 +153,7 @@ not enabled.
 
 > **Superseded in part (2026-10-23).** The paragraphs below describe the first, cache-backed bring-up. MiMo's
 > default path is now the in-graph hot/cold MoE on the shared `build_moe_block` (`models/graph/moe_ingraph.hpp`,
-> the aliased-placement and offload providers), not `CacheBackedMoeRuntime`; the synchronous callback remains as the
-> fallback when `ZEROMOE_MIMO2_INGRAPH_MOE=0`. R2's `CacheBackedStrategy` is still an unwired specification.
+> the aliased-placement and offload providers), not `CacheBackedMoeRuntime`. R2's `CacheBackedStrategy` is still an unwired specification.
 
 MiMo reuses `FullGraphModel` registration/lifecycle, `GraphCore`, the engine's
 resident dense weights, and the live `moe_forward_gguf` pipeline. Routing,

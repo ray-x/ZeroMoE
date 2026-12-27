@@ -34,8 +34,8 @@
 # Coherence is NOT auto-checked: these models are non-deterministic under near-tie
 # routing (a tiny numeric change flips an expert and the text diverges while staying
 # coherent). The gate checks throughput only; read the logged output text yourself,
-# or use the teacher-forced A/B harnesses (bench/graph_framework_step.sh,
-# bench/graph_framework_glm_gate.sh) for a stronger correctness check.
+# or run a teacher-forced comparison (docs/validation.md; for GLM-5.3-Flash with SSD
+# offload bench/graph_framework_glm_gate.sh) for a stronger correctness check.
 set -euo pipefail
 
 usage() {
@@ -348,7 +348,7 @@ if count != 1:
 Path(sys.argv[2]).write_text(text)
 PY
   echo "Explain what DNS is and how a domain name gets resolved to an IP address." \
-    | env CUDA_VISIBLE_DEVICES=0,1 ZEROMOE_DISABLE_ROUTER_BF16=1 \
+    | env CUDA_VISIBLE_DEVICES=0,1 \
         scripts/run_capped.sh --limit-gb 110 -- "${CLEAN_EXIT[@]}" "$BIN" \
         --config "$config" \
         --graph-offload-ddr-gib 100 \
@@ -399,11 +399,9 @@ run_glm53() {
   echo "--- glm53: SSD offload, 80 tokens (dual GPU) ---"
   rm -f "logs/split_ab_$tag.log" "$teardown"
   systemd-run --user --scope -p MemorySwapMax=0 \
-    env ZEROMOE_BIN="$NBIN" \
+    env ZEROMOE_BIN="$NBIN" NGEN=80 \
     bench/glm53/run_ab.sh "$tag" \
-    ZEROMOE_GLM5NEXT_GPU1_HOT_GIB=22 OFFLOAD_DDR_GIB=64 NGEN=80 \
-    ZEROMOE_GLM5NEXT_PILOT_PREFETCH=3 ZEROMOE_GLM5NEXT_PILOT_STAGE=3 \
-    ZEROMOE_GLM5NEXT_MODEL_DIRECT=1 > "$log" 2>&1 || rc=$?
+    gpu1-hot-gib=22 offload-ddr-gib=64 pilot-prefetch=3 pilot-stage=3 > "$log" 2>&1 || rc=$?
   # The engine log carries the request summary; the .stdout capture carries the
   # ggml/CUDA teardown text (the wrapper itself only greps selected lines).
   report glm53 "$(grab_rate "$eng")" "$rc" "$teardown" "$(grab_tokens "$eng")" 80

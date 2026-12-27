@@ -128,7 +128,7 @@ void print_usage(bool all = false) {
         << "  --gen-config [file]   Write a minimal starter configuration\n"
         << "  --version             Print version, commit and engine flavor\n"
         << "  --help-all            Advanced inference tuning and diagnostics\n"
-        << "  --help-settings       Canonical graph settings and legacy aliases\n\n"
+        << "  --help-settings       All graph settings with their defaults\n\n"
         << "Model recipes: configs/; configuration guide: docs/configuration.md\n";
     return;
   }

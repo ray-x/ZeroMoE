@@ -85,8 +85,6 @@ bool read_at(const std::string &path, size_t off, void *dst, size_t n) {
 }  // namespace
 
 struct Draft::Impl {
-  using DbgSink = std::vector<std::pair<std::string, ggml_tensor *>>;
-
   // hyper-parameters
   int n_layer = 0, D = 0, F = 0, H = 0, Hkv = 0, hd = 0, swa = 0, T = 0;
   int mask_id = 0, n_vocab = 0, group = 0, kernel = 0, rank = 0, topk = 0, proj = 0;
@@ -134,18 +132,8 @@ struct Draft::Impl {
   ggml_gallocr_t dalloc = nullptr;
   ggml_tensor *d_x = nullptr, *d_pos = nullptr, *d_mask = nullptr, *d_logits = nullptr;
   ggml_tensor *d_hidden = nullptr;
-  std::vector<ggml_tensor *> d_layer_out;
-  DbgSink d_dbg;
-
-  // head-only graph (gold-context check): [D, 1] -> restricted head -> [n_sub, 1]
-  ggml_context *hctx = nullptr;
-  ggml_cgraph *hgraph = nullptr;
-  ggml_gallocr_t halloc = nullptr;
-  ggml_tensor *h_in = nullptr, *h_out = nullptr;
 
   ~Impl() {
-    if (halloc) ggml_gallocr_free(halloc);
-    if (hctx) ggml_free(hctx);
     if (ialloc) ggml_gallocr_free(ialloc);
     if (dalloc) ggml_gallocr_free(dalloc);
     if (ictx) ggml_free(ictx);
@@ -207,20 +195,13 @@ struct Draft::Impl {
   }
 
   // Grouped-query attention over [ring | block]; returns [D, T].
-  ggml_tensor *attention(ggml_context *c, int il, ggml_tensor *cur,
-                         DbgSink *dbg = nullptr, ggml_cgraph *graph = nullptr) const {
+  ggml_tensor *attention(ggml_context *c, int il, ggml_tensor *cur) const {
     const std::string p = "blk." + std::to_string(il) + ".";
     auto *q = ggml_reshape_3d(c, ggml_mul_mat(c, W(p + "attn_q.weight"), cur), hd, H, T);
     auto *k = ggml_reshape_3d(c, ggml_mul_mat(c, W(p + "attn_k.weight"), cur), hd, Hkv, T);
     auto *v = ggml_reshape_3d(c, ggml_mul_mat(c, W(p + "attn_v.weight"), cur), hd, Hkv, T);
     q = rope(c, rms(c, q, W(p + "attn_q_norm.weight")), d_pos);
     k = rope(c, rms(c, k, W(p + "attn_k_norm.weight")), d_pos);
-    if (dbg) {
-      for (auto *t : {q, k, v}) { ggml_set_output(t); ggml_build_forward_expand(graph, t); }
-      dbg->emplace_back("L" + std::to_string(il) + ".Q", q);
-      dbg->emplace_back("L" + std::to_string(il) + ".K", k);
-      dbg->emplace_back("L" + std::to_string(il) + ".V", v);
-    }
     // Rings are [hd, swa, Hkv]; bring the block's K/V to [hd, T, Hkv] so the
     // concat runs along the position axis, not the head axis.
     k = ggml_cont(c, ggml_permute(c, k, 0, 2, 1, 3));
@@ -236,11 +217,6 @@ struct Draft::Impl {
     auto *kq = ggml_mul_mat(c, kp, qp);                        // [N, T, rep, Hkv]
     kq = ggml_reshape_3d(c, kq, N, T, H);
     kq = ggml_soft_max_ext(c, kq, d_mask, 1.0f / std::sqrt((float)hd), 0.0f);
-    if (dbg) {
-      ggml_set_output(kq);
-      ggml_build_forward_expand(graph, kq);
-      dbg->emplace_back("L" + std::to_string(il) + ".probs", kq);
-    }
     // values, not keys: out[d,t] = sum_j p[j,t] * V[j,d]
     auto *vt = ggml_reshape_4d(c, ggml_cont(c, ggml_transpose(c, vals)), N, hd, 1, Hkv);
     auto *kq4 = ggml_reshape_4d(c, kq, N, T, rep, Hkv);
@@ -248,55 +224,26 @@ struct Draft::Impl {
     o = ggml_reshape_3d(c, o, hd, T, H);
     o = ggml_permute(c, o, 0, 2, 1, 3);                        // [hd, H, T]
     auto *ctx2d = ggml_reshape_2d(c, ggml_cont(c, o), (int64_t)hd * H, T);
-    if (dbg) {
-      ggml_set_output(ctx2d);
-      ggml_build_forward_expand(graph, ctx2d);
-      dbg->emplace_back("L" + std::to_string(il) + ".kqv", ctx2d);
-    }
     return ggml_mul_mat(c, W(p + "attn_output.weight"), ctx2d);
   }
 
-  ggml_tensor *layer(ggml_context *c, int il, ggml_tensor *inp,
-                     DbgSink *dbg = nullptr, ggml_cgraph *graph = nullptr) const {
+  ggml_tensor *layer(ggml_context *c, int il, ggml_tensor *inp) const {
     const std::string p = "blk." + std::to_string(il) + ".";
-    const std::string q = "L" + std::to_string(il) + ".";
-    auto D = [&](const char *nm, ggml_tensor *t) {
-      if (!dbg) return;
-      ggml_set_output(t);
-      ggml_build_forward_expand(graph, t);
-      dbg->emplace_back(q + nm, t);
-    };
     auto *a = rms(c, inp, W(p + "attn_norm.weight"));
-    D("attn_norm", a);
     auto *dyn = ggml_mul_mat(c, W(p + "attn_conv_proj.weight"), a);   // [proj, T]
-    D("attn_dyn", dyn);
     a = conv(c, a, dyn, W(p + "attn_conv_base"), 0);
-    D("attn_conv0", a);
-    auto *attn = attention(c, il, a, dbg, graph);
-    D("attn_out", attn);
+    auto *attn = attention(c, il, a);
     auto *cur = conv(c, attn, dyn, W(p + "attn_conv_base"), 1);
-    D("attn_conv1", cur);
     auto *inp2 = ggml_add(c, cur, inp);
-    D("attn_res", inp2);
     auto *b = rms(c, inp2, W(p + "ffn_norm.weight"));
-    D("ffn_norm", b);
     auto *dyn2 = ggml_mul_mat(c, W(p + "ffn_conv_proj.weight"), b);
-    D("ffn_dyn", dyn2);
     b = conv(c, b, dyn2, W(p + "ffn_conv_base"), 0);
-    D("ffn_conv0", b);
     auto *g = ggml_mul_mat(c, W(p + "ffn_gate.weight"), b);
     auto *u = ggml_mul_mat(c, W(p + "ffn_up.weight"), b);
-    D("ffn_gate", g);
-    D("ffn_up", u);
     b = ggml_mul(c, ggml_silu(c, g), u);
-    D("ffn_act", b);
     b = ggml_mul_mat(c, W(p + "ffn_down.weight"), b);
-    D("ffn_down", b);
     b = conv(c, b, dyn2, W(p + "ffn_conv_base"), 1);
-    D("ffn_conv1", b);
-    auto *out = ggml_add(c, b, inp2);
-    D("out", out);
-    return out;
+    return ggml_add(c, b, inp2);
   }
 
   bool build_inject(std::string &err) {
@@ -349,15 +296,7 @@ struct Draft::Impl {
     for (auto *t : {d_x, d_pos, d_mask}) ggml_set_input(t);
     dgraph = ggml_new_graph_custom(c, 8192, false);
     auto *cur = d_x;
-    const bool dump_layers = std::getenv("ZEROMOE_DFLASH2_BLOCK_DUMP") != nullptr;
-    for (int il = 0; il < n_layer; ++il) {
-      cur = layer(c, il, cur, dump_layers ? &d_dbg : nullptr, dgraph);
-      if (dump_layers) {
-        ggml_set_output(cur);
-        ggml_build_forward_expand(dgraph, cur);
-        d_layer_out.push_back(cur);
-      }
-    }
+    for (int il = 0; il < n_layer; ++il) cur = layer(c, il, cur);
     d_hidden = rms(c, cur, W("output_norm.weight"));
     ggml_set_output(d_hidden);
     ggml_build_forward_expand(dgraph, d_hidden);
@@ -384,25 +323,6 @@ struct Draft::Impl {
     dalloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be));
     if (!ggml_gallocr_alloc_graph(dalloc, dgraph)) {
       err = "draft graph allocation failed";
-      return false;
-    }
-    return true;
-  }
-
-  bool build_head(std::string &err) {
-    ggml_init_params ip = {64 * ggml_tensor_overhead() + ggml_graph_overhead(),
-                           nullptr, true};
-    hctx = ggml_init(ip);
-    auto *c = hctx;
-    h_in = ggml_new_tensor_2d(c, GGML_TYPE_F32, D, 1);
-    ggml_set_input(h_in);
-    hgraph = ggml_new_graph(c);
-    h_out = ggml_mul_mat(c, head, h_in);
-    ggml_set_output(h_out);
-    ggml_build_forward_expand(hgraph, h_out);
-    halloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be));
-    if (!ggml_gallocr_alloc_graph(halloc, hgraph)) {
-      err = "head graph allocation failed";
       return false;
     }
     return true;
@@ -447,18 +367,6 @@ bool Draft::inject(const float *features, int pos, double *ms) {
   ggml_backend_tensor_set_async(m.be, m.i_slot, &s, 0, sizeof(s));
   if (ggml_backend_graph_compute_async(m.be, m.igraph) != GGML_STATUS_SUCCESS) return false;
   m.ring_pos[size_t(slot)] = pos;
-  if (std::getenv("ZEROMOE_DFLASH2_DEBUG") && pos < 2) {
-    float k4[4] = {0, 0, 0, 0}, k4b[4] = {0, 0, 0, 0};
-    float v4[4] = {0, 0, 0, 0}, v4b[4] = {0, 0, 0, 0};
-    const size_t base = (size_t)slot * m.k_ring[0]->nb[1];
-    ggml_backend_tensor_get(m.k_ring[0], k4, base, sizeof(k4));
-    ggml_backend_tensor_get(m.k_ring[0], k4b, base + m.k_ring[0]->nb[2], sizeof(k4b));
-    ggml_backend_tensor_get(m.v_ring[0], v4, base, sizeof(v4));
-    ggml_backend_tensor_get(m.v_ring[0], v4b, base + m.v_ring[0]->nb[2], sizeof(v4b));
-    std::printf("[DFLASH2-RING] pos=%d slot=%d K0=%.4f %.4f %.4f %.4f K1=%.4f %.4f %.4f %.4f "
-                "V0=%.4f %.4f V1=%.4f %.4f\n", pos, slot, k4[0], k4[1], k4[2], k4[3],
-                k4b[0], k4b[1], k4b[2], k4b[3], v4[0], v4[1], v4b[0], v4b[1]);
-  }
   if (ms)
     *ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   return true;
@@ -486,16 +394,6 @@ bool Draft::draft(int anchor_token, int anchor_pos, DraftResult &out) {
   for (int i = 1; i < m.T; ++i)
     std::memcpy(x.data() + (size_t)i * m.D, m.mask_embd.data(), (size_t)m.D * sizeof(float));
   ggml_backend_tensor_set_async(m.be, m.d_x, x.data(), 0, x.size() * sizeof(float));
-  const auto t_embd = std::chrono::steady_clock::now();
-  if (std::getenv("ZEROMOE_DFLASH2_DEBUG") && anchor_pos < 2) {
-    double mean = 0.0, var = 0.0;
-    for (int j = 0; j < m.D; ++j) mean += x[j];
-    mean /= m.D;
-    for (int j = 0; j < m.D; ++j) var += (x[j] - mean) * (x[j] - mean);
-    std::printf("[DFLASH2-EMBD] pos=%d token=%d x[0..3]=%.4f %.4f %.4f %.4f mean=%.4f std=%.4f\n",
-                anchor_pos, anchor_token, x[0], x[1], x[2], x[3], mean,
-                std::sqrt(var / m.D));
-  }
 
   // Positions and block-causal mask over [ring | block].
   const int64_t N = m.swa + m.T;
@@ -520,31 +418,16 @@ bool Draft::draft(int anchor_token, int anchor_pos, DraftResult &out) {
     }
   }
   ggml_backend_tensor_set_async(m.be, m.d_mask, mask.data(), 0, mask.size() * sizeof(float));
-  if (std::getenv("ZEROMOE_DFLASH2_DEBUG") && (anchor_pos < 3 || anchor_pos == 25)) {
-    int filled = 0;
-    for (int r : m.ring_pos) filled += (r != INT_MIN);
-    std::printf("[DFLASH2-MASK] pos=%d ring_filled=%d visible:", anchor_pos, filled);
-    for (int i = 0; i < m.T; ++i) {
-      int vis = 0, vis_ring = 0;
-      for (int64_t j = 0; j < N; ++j)
-        if (mask[size_t(i) * N + size_t(j)] == 0.0f) { ++vis; if (j < m.swa) ++vis_ring; }
-      std::printf(" q%d=%d/%d", i, vis_ring, vis);
-    }
-    std::printf("\n");
-  }
-
-  const auto t_mask = std::chrono::steady_clock::now();
   if (ggml_backend_graph_compute_async(m.be, m.dgraph) != GGML_STATUS_SUCCESS) return false;
   ggml_backend_synchronize(m.be);
-  const auto t_comp = std::chrono::steady_clock::now();
 
   // head is [D, n_sub]; the draft vocabulary is its second dimension
   const int64_t n_sub = m.head->ne[1];
   // The selector reads only the device top-k; the full logits come back to the
-  // host just for the per-slot argmax path and the block dump.
+  // host just for the per-slot argmax path.
   const bool use_selector = m.selector && m.d_cands && m.d_unary && m.d_gate;
   std::vector<float> logits;
-  if (!use_selector || std::getenv("ZEROMOE_DFLASH2_BLOCK_DUMP")) {
+  if (!use_selector) {
     logits.resize((size_t)n_sub * m.T);
     ggml_backend_tensor_get(m.d_logits, logits.data(), 0, logits.size() * sizeof(float));
   }
@@ -555,7 +438,6 @@ bool Draft::draft(int anchor_token, int anchor_pos, DraftResult &out) {
   // itself and is context, not a proposal.
   out.tokens.clear();
   out.confidence.clear();
-  const auto t_lg = std::chrono::steady_clock::now();
   if (use_selector) {
     // Greedy lattice walk (llama.cpp's dflash2 walk): the score for candidate c
     // after predecessor p is successor[c] . (gate * predecessor[p]) + unary[c].
@@ -602,64 +484,6 @@ bool Draft::draft(int anchor_token, int anchor_pos, DraftResult &out) {
     }
   }
   out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-  if (std::getenv("ZEROMOE_DFLASH2_TIMING")) {
-    // Where draft() time goes: embed rows, mask build+upload, graph compute,
-    // logits readback, selector walk. Printed every 256 calls.
-    static double acc[5] = {0, 0, 0, 0, 0};
-    static long calls = 0;
-    auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-    const auto t_end = std::chrono::steady_clock::now();
-    acc[0] += ms(t0, t_embd); acc[1] += ms(t_embd, t_mask); acc[2] += ms(t_mask, t_comp);
-    acc[3] += ms(t_comp, t_lg); acc[4] += ms(t_lg, t_end);
-    if (++calls % 256 == 0)
-      std::printf("[DFLASH2-TIMING] calls=%ld ms/call embd=%.3f mask=%.3f compute=%.3f logits=%.3f select=%.3f\n",
-                  calls, acc[0] / calls, acc[1] / calls, acc[2] / calls, acc[3] / calls, acc[4] / calls);
-  }
-  if (std::getenv("ZEROMOE_DFLASH2_BLOCK_DUMP") && (anchor_pos < 2 || anchor_pos == 25)) {
-    std::printf("[DFLASH2-BLOCK] pos=%d logits:", anchor_pos);
-    for (int i = 0; i < 2; ++i) {
-      const float *row = logits.data() + (size_t)i * n_sub;
-      float mx = row[0];
-      for (int64_t j = 1; j < n_sub; ++j) mx = std::max(mx, row[j]);
-      float mn = row[0];
-      for (int64_t j = 1; j < n_sub; ++j) mn = std::min(mn, row[j]);
-      std::printf(" slot%d[max=%.2f min=%.2f]", i, mx, mn);
-    }
-    std::printf("\n");
-    if (const char *td = std::getenv("ZEROMOE_DFLASH2_TENSOR_DUMP")) {
-      auto dump = [&](const std::string &nm, ggml_tensor *t) {
-        std::string path = std::string(td) + "/" + nm + ".bin";
-        FILE *df = std::fopen(path.c_str(), "wb");
-        if (!df) return;
-        std::vector<float> v((size_t)ggml_nelements(t));
-        ggml_backend_tensor_get(t, v.data(), 0, v.size() * sizeof(float));
-        std::fwrite(v.data(), sizeof(float), v.size(), df);
-        std::fclose(df);
-      };
-      for (auto &[nm, t] : m.d_dbg)
-        if (nm.compare(0, 3, "L0.") == 0) dump(nm, t);
-      dump("ring_k0", m.k_ring[0]);
-      dump("ring_v0", m.v_ring[0]);
-      FILE *mf = std::fopen((std::string(td) + "/mask.bin").c_str(), "wb");
-      if (mf) { std::fwrite(mask.data(), sizeof(float), mask.size(), mf); std::fclose(mf); }
-    }
-    for (auto &[nm, t] : m.d_dbg) {
-      if (nm.compare(0, 3, "L0.") != 0) continue;
-      std::vector<float> v((size_t)ggml_nelements(t));
-      ggml_backend_tensor_get(t, v.data(), 0, v.size() * sizeof(float));
-      double ss = 0.0, mx = 0.0;
-      for (float x : v) { ss += (double)x * x; mx = std::max(mx, (double)std::fabs(x)); }
-      std::printf("[DFLASH2-BLOCK]   %-12s rms=%.5f max=%.4f\n", nm.c_str(),
-                  std::sqrt(ss / v.size()), mx);
-    }
-    std::vector<float> h((size_t)m.D * m.T);
-    ggml_backend_tensor_get(m.d_hidden, h.data(), 0, h.size() * sizeof(float));
-    for (int i = 0; i < m.T; ++i) {
-      double ss = 0.0;
-      for (int j = 0; j < m.D; ++j) ss += (double)h[(size_t)i * m.D + j] * h[(size_t)i * m.D + j];
-      std::printf("[DFLASH2-BLOCK]   hidden slot%d rms=%.4f\n", i, std::sqrt(ss / m.D));
-    }
-  }
   return true;
 }
 
@@ -804,14 +628,12 @@ std::unique_ptr<Draft> Draft::load(const std::string &draft_path,
   {
     GGUFFile tf;
     if (!tf.load_header(target_path)) { err = "cannot parse target " + target_path; return nullptr; }
-    const char *vocab = !vocab_path.empty() ? vocab_path.c_str()
-                                             : std::getenv("ZEROMOE_DFLASH2_VOCAB");
-    if (!vocab || !vocab[0]) {
+    if (vocab_path.empty()) {
       err = "a draft vocabulary (spec_draft_vocab, u32 id list) is required (the full head does not fit)";
       return nullptr;
     }
-    FILE *vf = std::fopen(vocab, "rb");
-    if (!vf) { err = std::string("cannot read vocab ") + vocab; return nullptr; }
+    FILE *vf = std::fopen(vocab_path.c_str(), "rb");
+    if (!vf) { err = "cannot read vocab " + vocab_path; return nullptr; }
     std::fseek(vf, 0, SEEK_END);
     const long bytes = std::ftell(vf);
     std::fseek(vf, 0, SEEK_SET);
@@ -878,7 +700,7 @@ std::unique_ptr<Draft> Draft::load(const std::string &draft_path,
     m->embd_off = te.offset;
   }
 
-  if (!m->build_inject(err) || !m->build_draft(err) || !m->build_head(err))
+  if (!m->build_inject(err) || !m->build_draft(err))
     return nullptr;
 
   size_t held = ggml_backend_buffer_get_size(m->wbuf) + ggml_backend_buffer_get_size(m->head->buffer);
@@ -887,257 +709,6 @@ std::unique_ptr<Draft> Draft::load(const std::string &draft_path,
   auto d = std::unique_ptr<Draft>(new Draft(std::move(m)));
   d->reset();
   return d;
-}
-
-int Draft::sub_index(int token) const {
-  const auto &ids = impl_->sub_ids;
-  auto it = std::lower_bound(ids.begin(), ids.end(), (int32_t)token);
-  return (it != ids.end() && *it == (int32_t)token) ? (int)(it - ids.begin()) : -1;
-}
-
-bool Draft::last_logits(std::vector<float> &out, int &n_sub) {
-  auto &m = *impl_;
-  if (!m.d_logits) return false;
-  n_sub = (int)m.head->ne[1];
-  out.assign((size_t)n_sub * m.T, 0.0f);
-  ggml_backend_tensor_get(m.d_logits, out.data(), 0, out.size() * sizeof(float));
-  return true;
-}
-
-bool Draft::last_hidden(std::vector<float> &out) {
-  auto &m = *impl_;
-  if (!m.d_hidden) return false;
-  out.assign((size_t)m.D * m.T, 0.0f);
-  ggml_backend_tensor_get(m.d_hidden, out.data(), 0, out.size() * sizeof(float));
-  return true;
-}
-
-bool Draft::head_argmax(const float *hidden_D, int &token) {
-  auto &m = *impl_;
-  if (!hidden_D || !m.h_in) return false;
-  ggml_backend_tensor_set(m.h_in, hidden_D, 0, (size_t)m.D * sizeof(float));
-  if (ggml_backend_graph_compute(m.be, m.hgraph) != GGML_STATUS_SUCCESS) return false;
-  const int64_t n_sub = m.head->ne[1];
-  std::vector<float> logits((size_t)n_sub);
-  ggml_backend_tensor_get(m.h_out, logits.data(), 0, logits.size() * sizeof(float));
-  int64_t best = 0;
-  for (int64_t j = 1; j < n_sub; ++j)
-    if (logits[size_t(j)] > logits[size_t(best)]) best = j;
-  token = m.sub_ids[size_t(best)];
-  return true;
-}
-
-bool probe_gold_head(const float *head_in, int n_embd,
-                     const std::vector<int> &tokens, long &matches, long &n,
-                     std::string &err) {
-  matches = n = 0;
-  const char *draft = std::getenv("ZEROMOE_DFLASH2_DRAFT");
-  const char *target = std::getenv("ZEROMOE_DFLASH2_TARGET");
-  if (!draft || !target) { err = "ZEROMOE_DFLASH2_DRAFT/_TARGET unset"; return false; }
-  static std::unique_ptr<Draft> d = Draft::load(draft, target, 0, err);
-  if (!d) return false;
-  if (d->n_embd() != n_embd) { err = "hidden width mismatch"; return false; }
-  for (size_t i = 0; i + 1 < tokens.size(); ++i) {
-    int tok = -1;
-    if (!d->head_argmax(head_in + i * (size_t)n_embd, tok)) { err = "head_argmax failed"; return false; }
-    ++n;
-    if (tok == tokens[i + 1]) ++matches;
-  }
-  return true;
-}
-
-bool probe_gold_vs_argmax(const float *head_in, size_t head_rows_n, int n_embd,
-                          const std::vector<int32_t> &target_argmax,
-                          long &matches, long &n, std::string &err) {
-  matches = n = 0;
-  const char *draft = std::getenv("ZEROMOE_DFLASH2_DRAFT");
-  const char *target = std::getenv("ZEROMOE_DFLASH2_TARGET");
-  if (!draft || !target) { err = "ZEROMOE_DFLASH2_DRAFT/_TARGET unset"; return false; }
-  static std::unique_ptr<Draft> d = Draft::load(draft, target, 0, err);
-  if (!d) return false;
-  if (d->n_embd() != n_embd) { err = "hidden width mismatch"; return false; }
-  // The projected rows are the TAIL of head_in (a prefill graph projects only
-  // its last row; a decode graph projects every row).
-  const size_t rows = target_argmax.size();
-  if (rows > head_rows_n) { err = "argmax rows exceed head_in rows"; return false; }
-  const size_t base = head_rows_n - rows;
-  for (size_t k = 0; k < rows; ++k) {
-    if (target_argmax[k] < 0) continue;
-    int tok = -1;
-    if (!d->head_argmax(head_in + (base + k) * (size_t)n_embd, tok)) { err = "head_argmax failed"; return false; }
-    ++n;
-    if (tok == target_argmax[k]) ++matches;
-  }
-  return true;
-}
-
-double simulate_rounds(const ProbeStats &stats, size_t first, int max_draft,
-                       long *rounds_out) {
-  long rounds = 0, produced = 0;
-  for (size_t i = first; i < stats.chain_len.size() && stats.chain_len[i] >= 0;) {
-    const int take = std::min(stats.chain_len[i], max_draft);
-    produced += take + 1;
-    ++rounds;
-    i += size_t(take) + 1;
-  }
-  if (rounds_out) *rounds_out = rounds;
-  return rounds ? double(produced) / double(rounds) : 0.0;
-}
-
-bool probe_acceptance(const float *taps, int n_taps, int n_embd,
-                      const std::vector<int> &tokens, ProbeStats &stats,
-                      std::string &err) {
-  stats = ProbeStats{};
-  const char *draft = std::getenv("ZEROMOE_DFLASH2_DRAFT");
-  const char *target = std::getenv("ZEROMOE_DFLASH2_TARGET");
-  if (!draft || !target) { err = "ZEROMOE_DFLASH2_DRAFT/_TARGET unset"; return false; }
-  static std::unique_ptr<Draft> d = Draft::load(draft, target, 0, err);
-  if (!d) return false;
-  if (d->n_taps() != n_taps || d->n_embd() != n_embd) { err = "tap shape mismatch"; return false; }
-  const size_t row = size_t(n_taps) * size_t(n_embd);
-  const bool dbg = std::getenv("ZEROMOE_DFLASH2_DEBUG") != nullptr;
-  // Optional target pre-head hidden (one row per position) for an alignment
-  // check: a working drafter's slot-i hidden lives in the target's output space.
-  const char *hpath = std::getenv("ZEROMOE_DFLASH2_HEAD_IN_DUMP");
-  std::vector<float> head_in;
-  int head_rows = 0;
-  if (hpath) {
-    if (FILE *hf = std::fopen(hpath, "rb")) {
-      std::fseek(hf, 0, SEEK_END);
-      const long bytes = std::ftell(hf);
-      std::fseek(hf, 0, SEEK_SET);
-      head_rows = (int)(bytes / (long)sizeof(float) / n_embd);
-      head_in.resize((size_t)head_rows * n_embd);
-      if (std::fread(head_in.data(), sizeof(float), head_in.size(), hf) != head_in.size())
-        head_in.clear();
-      std::fclose(hf);
-    }
-  }
-  double cos_sum = 0.0, cos_ctrl = 0.0;
-  long cos_n = 0;
-  if (const char *dp = std::getenv("ZEROMOE_DFLASH2_TAP_DUMP")) {
-    if (FILE *f = std::fopen(dp, "wb")) {
-      std::fwrite(taps, sizeof(float), row * tokens.size(), f);
-      std::fclose(f);
-    }
-  }
-  const size_t need = d->block_size() + 1;  // anchor + proposals
-  (void)need;
-  const size_t ntok = tokens.size();
-  for (size_t i = 0; i < ntok; ++i) {
-    // The anchor is block slot 0; the ring must hold positions < i only, so the
-    // position is injected after it has been drafted (i.e. once committed).
-    DraftResult res;
-    if (!d->draft(tokens[i], (int)i, res)) { err = "draft failed"; return false; }
-    if (!d->inject(taps + i * row, (int)i)) { err = "inject failed"; return false; }
-    if (res.tokens.size() < 3) continue;
-    if (dbg && (i < 3 || i + 8 >= ntok)) {
-      // taps: per-tap mean/std of the first row, to catch zeros/NaN
-      std::printf("[DFLASH2-DBG] pos=%zu anchor=%d truth_next=%d\n", i, tokens[i], tokens[i + 1]);
-      for (int t = 0; t < n_taps; ++t) {
-        const float *tap_row = taps + i * row + (size_t)t * n_embd;
-        double mean = 0.0, var = 0.0;
-        for (int j = 0; j < n_embd; ++j) mean += tap_row[j];
-        mean /= n_embd;
-        for (int j = 0; j < n_embd; ++j) var += (tap_row[j] - mean) * (tap_row[j] - mean);
-        std::printf("  tap%d mean=%.4f std=%.4f first=%.4f\n", t, mean,
-                    std::sqrt(var / n_embd), tap_row[0]);
-      }
-      std::printf("  proposals:");
-      for (size_t k = 0; k < res.tokens.size() && k < 5; ++k)
-        std::printf(" %d(%.3f)", res.tokens[k], res.confidence[k]);
-      std::printf("  ms=%.2f\n", res.ms);
-      std::printf("  truth    :");
-      for (size_t k = 0; k < 5 && i + 1 + k < ntok; ++k)
-        std::printf(" %d", tokens[i + 1 + k]);
-      std::printf("\n");
-    }
-    if (!head_in.empty() && i + 4 < (size_t)head_rows) {
-      // Slot 1 predicts position i+1, so its hidden should sit in the target's
-      // output space at i+1 (the drafter's head IS the target's head).
-      std::vector<float> hid;
-      if (d->last_hidden(hid)) {
-        const float *a = hid.data() + (size_t)n_embd;          // slot 1
-        const float *t1 = head_in.data() + (i + 1) * (size_t)n_embd;
-        const float *t3 = head_in.data() + (i + 3) * (size_t)n_embd;
-        double na = 0.0, n1 = 0.0, n3 = 0.0, d1 = 0.0, d3 = 0.0;
-        for (int j = 0; j < n_embd; ++j) {
-          na += (double)a[j] * a[j];
-          n1 += (double)t1[j] * t1[j];
-          n3 += (double)t3[j] * t3[j];
-          d1 += (double)a[j] * t1[j];
-          d3 += (double)a[j] * t3[j];
-        }
-        if (na > 0 && n1 > 0) { cos_sum += d1 / std::sqrt(na * n1); ++cos_n; }
-        if (na > 0 && n3 > 0) cos_ctrl += d3 / std::sqrt(na * n3);
-      }
-    }
-    if (const char *po = std::getenv("ZEROMOE_DFLASH2_PROPOSALS_OUT")) {
-      static FILE *pf = std::fopen(po, "w");
-      if (pf) {
-        std::fprintf(pf, "%zu", i);
-        for (int k = 0; k < d->block_size(); ++k)
-          std::fprintf(pf, " %d", res.tokens[size_t(k)]);
-        std::fprintf(pf, "\n");
-        std::fflush(pf);
-      }
-    }
-    if (dbg && i + 1 < ntok)
-      std::printf("[DFLASH2-HIT] i=%zu hit=%d first=%d truth=%d\n", i,
-                  res.tokens[0] == tokens[i + 1] ? 1 : 0, res.tokens[0], tokens[i + 1]);
-    if (i + 1 >= ntok) continue;  // last position: proposals only, no truth
-    ++stats.positions;
-    stats.ms_sum += res.ms;
-    // (a) what the picker actually produced: prefix-consistent acceptance
-    // over slots k = 1..block_size-1 (slot 0 is the anchor).
-    {
-      bool chain = true;
-      int len = 0;
-      for (int k = 0; k < d->block_size(); ++k) {
-        if (i + 1 + (size_t)k >= ntok) break;
-        chain = chain && res.tokens[size_t(k)] == tokens[i + 1 + (size_t)k];
-        if (chain) { ++stats.accepted[k]; ++len; }
-      }
-      if (stats.chain_len.size() < ntok) stats.chain_len.assign(ntok, -1);
-      stats.chain_len[i] = len;
-      // Policy study: "pos chain conf1..confN" per position.
-      if (const char *co = std::getenv("ZEROMOE_DFLASH2_CHAIN_OUT")) {
-        static FILE *cf = std::fopen(co, "w");
-        if (cf) {
-          std::fprintf(cf, "%zu %d", i, len);
-          for (float c : res.confidence) std::fprintf(cf, " %.5f", c);
-          std::fprintf(cf, "\n");
-          std::fflush(cf);
-        }
-      }
-    }
-    // (b) oracle ranks of the truth inside the restricted head (picker-agnostic).
-    std::vector<float> lg;
-    int n_sub = 0;
-    if (!d->last_logits(lg, n_sub) || n_sub <= 0) continue;
-    for (int k = 0; k < d->block_size(); ++k) {
-      if (i + 1 + (size_t)k >= ntok) break;
-      const int truth = tokens[i + 1 + (size_t)k];
-      const int idx = d->sub_index(truth);
-      long rank = (long)n_sub;  // outside the restricted vocab: worst rank
-      if (idx < 0) ++stats.outside[k];
-      if (idx >= 0) {
-        const float *row = lg.data() + (size_t)(k + 1) * n_sub;
-        rank = 0;
-        for (int j = 0; j < n_sub; ++j)
-          if (row[j] > row[(size_t)idx]) ++rank;
-      }
-      stats.rank_sum[k] += rank;
-      if (rank == 0) ++stats.topk[k][0];
-      if (rank < 4) ++stats.topk[k][1];
-      if (rank < 16) ++stats.topk[k][2];
-    }
-  }
-  if (cos_n > 0)
-    std::printf("[DFLASH2-ALIGN] positions=%ld cos(slot1, target@i+1)=%.3f "
-                "cos(slot1, target@i+3)=%.3f\n", cos_n, cos_sum / cos_n,
-                cos_ctrl / cos_n);
-  return true;
 }
 
 }  // namespace zeromoe::dflash2

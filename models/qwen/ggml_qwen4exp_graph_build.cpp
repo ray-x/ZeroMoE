@@ -311,46 +311,6 @@ static ggml_tensor *build_qwen35moe_graph_layer(FullGraph &g,
   return post_moe;
 }
 
-// Diagnostic token-boundary marker (env: ZEROMOE_QWEN4EXP_DECODE_MARKERS=1).
-// A one-element CPY node whose only purpose is to position a cudaEventRecord
-// inside the decode graph's CUDA split: the ggml-cuda host-node weak hook
-// consumes it instead of copying (see Qwen4ExpMarkerContext). Expanding it at
-// the point of interest (before the LM head, after the logits matmul) keeps it
-// in graph order at that boundary. No value is copied, so numerics are
-// unchanged; unset env makes this a no-op.
-bool build_decode_timing_marker(FullGraph &g, ggml_tensor *src,
-                                const char *name, int slot) {
-  if (!g.decode_markers_enabled)
-    return true;
-  if (!g.ctx || !src)
-    return false;
-  auto marker_ctx = std::make_unique<Qwen4ExpMarkerContext>();
-  marker_ctx->name = name;
-  marker_ctx->slot = slot;
-  if (cudaEventCreate(&marker_ctx->event) != cudaSuccess) {
-    LOG_WARN("[QWEN4EXP-TOKEN-MARKER] cudaEventCreate failed for %s\n", name);
-    return false;
-  }
-  ggml_tensor *one = ggml_view_1d(g.ctx, src, 1, 0);
-  ggml_tensor *dst = one ? ggml_new_tensor_1d(g.ctx, one->type, 1) : nullptr;
-  ggml_tensor *marker = dst ? ggml_cpy(g.ctx, one, dst) : nullptr;
-  if (!marker) {
-    LOG_WARN("[QWEN4EXP-TOKEN-MARKER] node construction failed for %s\n", name);
-    return false;
-  }
-  marker->extra = marker_ctx.get();
-  ggml_set_name(marker, name);
-  if (g.sched) {
-    ggml_backend_sched_set_tensor_backend(g.sched, one, g.cuda);
-    ggml_backend_sched_set_tensor_backend(g.sched, dst, g.cuda);
-    ggml_backend_sched_set_tensor_backend(g.sched, marker, g.cuda);
-  }
-  ggml_set_output(marker);
-  ggml_build_forward_expand(g.graph, marker);
-  g.decode_markers.push_back(std::move(marker_ctx));
-  return true;
-}
-
 // Size check against the prefill batch: the scheduler workspace is reserved in one
 // piece and scales with the prompt. With the GDN snapshots expanded in layer
 // order, measured no-probe reserves are 0.55 / 0.73 / 1.02 GiB at S=64 / 512 /
@@ -536,36 +496,12 @@ static ggml_tensor *zm_subset_head_projection(FullGraph &g, ggml_tensor *out_wei
            (long long)compact->ne[0], (long long)compact->ne[1]);
   if (g.sched) ggml_backend_sched_set_tensor_backend(g.sched, w_sub, g.cuda);
   g.head_subset_ids = *ids_v;
-  // Diagnostic A/B: score the same rows through the full head in this same
-  // graph, so the window readback can compare them value for value (same
-  // inputs, same window - no draft-dependent context drift).
-  if (zeromoe::graphcfg::env("ZEROMOE_TARGET_HEAD_SUBSET_VERIFY") != nullptr) {
-    ggml_tensor *full = ggml_mul_mat(g.ctx, out_weight, x);
-    if (full) {
-      ggml_set_name(full, "qwen_lm_head_full_verify");
-      ggml_set_output(full);
-      ggml_build_forward_expand(g.graph, full);
-      g.head_verify_logits = full;
-    }
-  }
   return compact;
 }
 
 bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
   g_qwen4exp_build_graph_retry_smaller_expert_layers = false;
   g.head_subset_ids.clear();
-  // Decode token-boundary markers are diagnostic-only and opt-in.
-  g.decode_markers_enabled =
-      g.decode_mode &&
-      zeromoe::graphcfg::flag_on("ZEROMOE_QWEN4EXP_DECODE_MARKERS");
-  if (g.decode_markers_enabled && !g.decode_submit_event) {
-    if (cudaEventCreate(&g.decode_submit_event) != cudaSuccess ||
-        cudaEventCreate(&g.decode_sync_event) != cudaSuccess) {
-      LOG_WARN("[QWEN4EXP-TOKEN-MARKER] host event creation failed; markers "
-               "disabled for this graph\n");
-      g.decode_markers_enabled = false;
-    }
-  }
   // The fused hyper-connection op runs in prefill too (bit-exact, +5.7% 16K prefill).
   zeromoe::graph::ZmHcScope zm_hc_scope(true);
   // Timing split (2026-09-17): full-graph decode's FIRST call pays a real
@@ -790,8 +726,6 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
   }
   for (int l = g.layer_lo; l < g.range_end(); ++l) {
     const std::string p = "blk." + std::to_string(l) + ".";
-    if (!build_decode_timing_marker(g, res, "qwen_layer_in", 100 + 4 * l))
-      return false;
     if (g.engine->family_ops.family == ModelFamily::Qwen) {
       if (const char *probe_dir =
               zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_DUMP");
@@ -952,31 +886,12 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
     return false;
   ggml_tensor *attn_in =
       hc_mix(g, g.ctx, res, hn, hdn, hup, hinj, &inject);
-  // DFlash2 drafter taps (ZEROMOE_DFLASH2_TAPS=20,24,28,32,36): the HC-mixed
+  // DFlash2 drafter taps at the draft's target layers: the HC-mixed
   // layer input (attn_in). llama.cpp's qwen4exp graph publishes
   // hc_stream_mean(res_hc) instead; on the conv fixture (RTX 5060 Ti, greedy
   // K=2, identical target text) attn_in lifts tokens/round 2.02 -> 2.28 and
   // tok/s 117.3 -> 133.8 (2026-12-11).
-  // spec_type = "dflash2" sets engine->dflash2_tap_layers from the draft; the
-  // env list stays for the acceptance probe.
-  static const std::vector<int> env_tap_layers = [] {
-      std::vector<int> v;
-      const char *s = std::getenv("ZEROMOE_DFLASH2_TAPS");
-      if (!s) return v;
-      std::string cur;
-      for (const char *q = s; ; ++q) {
-        if (*q == ',' || *q == '\0') {
-          if (!cur.empty()) v.push_back(std::atoi(cur.c_str()));
-          cur.clear();
-          if (*q == '\0') break;
-        } else {
-          cur.push_back(*q);
-        }
-      }
-      return v;
-  }();
-  const std::vector<int> &tap_layers =
-      g.engine->dflash2_tap_layers.empty() ? env_tap_layers : g.engine->dflash2_tap_layers;
+  const std::vector<int> &tap_layers = g.engine->dflash2_tap_layers;
   if (!tap_layers.empty() && res) {
     if (std::find(tap_layers.begin(), tap_layers.end(), l) != tap_layers.end()) {
       ggml_tensor *tap =
@@ -1062,7 +977,7 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
       // Expand the two state copies HERE, not with the batch of state updates
       // after the layer loop: expanded at the end they became a ~96-node tail
       // that could only run after the logits matmul (measured 0.85 ms/token of
-      // device work between the logits marker and the graph-end marker). Here
+      // device work between the logits and the end of the graph). Here
       // they sit inside the layer and overlap the next layer's compute.
       if (g.gdn_state_updates.back())
         ggml_build_forward_expand(g.graph, g.gdn_state_updates.back());
@@ -1108,13 +1023,6 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
     g.kv_layers.push_back(l);
   }
   res = hc_combine(g, g.ctx, res, attn_out, inject);
-  // Per-layer decode chronology (diagnostic): 100 + 3*l + {0 after attention,
-  // 1 at the MoE fork input, 2 at the layer output}. Reading the event deltas
-  // after the synchronize splits the per-layer device time into attention,
-  // hyper-connection mix, MoE (which waits on the cold lane) and the idle gap
-  // between layers.
-  if (!build_decode_timing_marker(g, res, "qwen_layer_post_attn", 101 + 4 * l))
-    return false;
   g.attn_construction_ms_total += std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - t_attn_start).count();
 
@@ -1141,8 +1049,6 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
       ggml_set_output(ffn_in);
       ggml_build_forward_expand(g.graph, ffn_in);
     }
-    if (!build_decode_timing_marker(g, ffn_in, "qwen_layer_moe_fork", 102 + 4 * l))
-      return false;
     ggml_tensor *router = resident_tensor(g, g.ctx, p + "ffn_gate_inp.weight");
     ggml_tensor *bias = resident_tensor(g, g.ctx, p + "exp_probs_b.bias");
     if (!router)
@@ -1250,8 +1156,6 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
       ggml_build_forward_expand(g.graph, early_output->second->cpu_marker);
     }
     res = hc_combine(g, g.ctx, res, moe, inject);
-    if (!build_decode_timing_marker(g, res, "qwen_layer_out", 103 + 4 * l))
-      return false;
     g.moe_construction_ms_total += std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - t_moe_start).count();
   }
@@ -1336,8 +1240,6 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
     g.output = res;
     ggml_set_output(g.output);
     ggml_build_forward_expand(g.graph, g.output);
-    if (!build_decode_timing_marker(g, g.output, "qwen_lm_head_in", 0))
-      return false;
     ggml_tensor *out_norm =
         resident_tensor(g, g.ctx, "output_norm.weight");
     ggml_tensor *out_weight = resident_tensor(g, g.ctx, "output.weight");
@@ -1364,8 +1266,6 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
     }
     ggml_set_output(g.logits);
     ggml_build_forward_expand(g.graph, g.logits);
-    if (!build_decode_timing_marker(g, g.logits, "qwen_logits_ready", 1))
-      return false;
   } else if (!g.range_last()) {
     // A range that stops before the last layer ends here: its streams are the next node's input. No head, no collapse.
     g.final_streams = res;
@@ -1385,9 +1285,6 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
     }
     ggml_set_output(g.output);
     ggml_build_forward_expand(g.graph, g.output);
-    if (g.decode_mode &&
-        !build_decode_timing_marker(g, g.output, "qwen_lm_head_in", 0))
-      return false;
     if (g.decode_mode || qwen4exp_full_graph_decode_enabled()) {
       ggml_tensor *lm_in = g.decode_mode
                                ? g.output
@@ -1402,21 +1299,6 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
             ggml_rms_norm(g.ctx, lm_in,
                           g.engine->model_file.architecture_config.eps),
             out_norm);
-      }
-      // DFlash2 gold-context check: the exact input of the target's LM head.
-      // qwen4exp's final mixer already normed g.output (no output_norm.weight),
-      // so head_in is g.output as-is in that case, for every position.
-      if (std::getenv("ZEROMOE_DFLASH2_TAPS")) {
-        ggml_tensor *hn = g.output;
-        if (out_norm)
-          hn = ggml_mul(g.ctx,
-                        ggml_rms_norm(g.ctx, hn,
-                                      g.engine->model_file.architecture_config.eps),
-                        out_norm);
-        ggml_set_name(hn, "qwen_dflash2_head_in");
-        ggml_set_output(hn);
-        ggml_build_forward_expand(g.graph, hn);
-        g.dflash2_head_in = hn;
       }
       ggml_tensor *out_weight =
           resident_tensor(g, g.ctx, "output.weight");
@@ -1438,15 +1320,6 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
         ggml_set_output(g.greedy_argmax);
         ggml_build_forward_expand(g.graph, g.greedy_argmax);
       }
-      // DFlash2 gold reference: the target's own argmax per projected position.
-      if (std::getenv("ZEROMOE_DFLASH2_TAPS")) {
-        g.dflash2_argmax = ggml_argmax(g.ctx, g.logits);
-        ggml_set_output(g.dflash2_argmax);
-        ggml_build_forward_expand(g.graph, g.dflash2_argmax);
-      }
-      if (g.decode_mode &&
-          !build_decode_timing_marker(g, g.logits, "qwen_logits_ready", 1))
-        return false;
       // Optional device top-k of the decode logits (graph_decode_topk).
       // 2-D top_k gives ids for every row; values come from a 3-D
       // [1, V*rows] reshape so get_rows' batch dims line up (2-D ids).
@@ -1516,20 +1389,6 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
     }
     if (g.ple_hist_update)
       ggml_build_forward_expand(g.graph, g.ple_hist_update);
-    // Last node of the decode graph: the marker's event is the device-side end
-    // of the token (see Qwen4ExpMarkerContext / the token-boundary log). Anchor
-    // it on the last state update so it is ordered after every real node.
-    ggml_tensor *end_anchor = g.output;
-    for (ggml_tensor *t : g.gdn_state_updates)
-      if (t)
-        end_anchor = t;
-    for (ggml_tensor *t : g.gdn_hist_updates)
-      if (t)
-        end_anchor = t;
-    if (g.ple_hist_update)
-      end_anchor = g.ple_hist_update;
-    if (!build_decode_timing_marker(g, end_anchor, "qwen_graph_end", 2))
-      return false;
   }
   // Real, measured incident (2026-09-09): ggml_backend_sched_alloc_graph's
   // internal ggml_gallocr_reserve_n_impl did not fail gracefully on a real

@@ -136,12 +136,15 @@ S values actually used; S=2..4 covers the truncation policy).
 
 ## Implementation status
 
+The acceptance probe and the tensor dumps used below (`ZEROMOE_DFLASH2_*`) were removed on 2026-12-27, after the verdict at the
+end of this section. The draft itself is unchanged: `spec_type = "dflash2"`, and `tools/dflash2_replay.cpp` still runs it alone.
+
 - **1a** `models/qwen/dflash2_config.hpp` — parser + 81-tensor topology validator,
-  verified on the real file (`ZEROMOE_DFLASH2_CHECK`).
+  verified on the real file.
 - **1b** `models/qwen/dflash2_draft.{hpp,cpp}` — compiles and links:
   - load: validates with 1a, then keeps the draft's 81 tensors device-resident in
     one backend buffer; rings `[hd, swa, Hkv]` per layer; head gathered to the
-    draft vocabulary (`ZEROMOE_DFLASH2_VOCAB`); target `token_embd` rows stay on
+    draft vocabulary (`spec_draft_vocab`); target `token_embd` rows stay on
     the host and are dequantised per pass.
   - inject graph: `fc` -> `enc.output_norm` -> per-layer `K` (rms + rope) and `V`
     -> `set_rows` into the ring slot `pos % swa`.

@@ -54,34 +54,6 @@ std::expected<void, std::string> EngineRunner::load_model() {
                       << engine.engram_model_file.tensors.size()
                       << " table tensor(s); base architecture metadata preserved)\n";
   }
-  // DFlash2 drafter self-check (ZEROMOE_DFLASH2_CHECK=<draft.gguf>): parse and
-  // validate the block-diffusion drafter's metadata and tensor topology. This is
-  // the first step of the DFlash2 onboarding; it allocates nothing.
-  if (const char *dflash2_check = std::getenv("ZEROMOE_DFLASH2_CHECK");
-      dflash2_check && dflash2_check[0]) {
-    GGUFFile dflash2_file;
-    if (!dflash2_file.load_header(dflash2_check)) {
-      return std::unexpected(std::string("DFLASH2-CHECK: cannot parse ") + dflash2_check);
-    }
-    zeromoe::dflash2::Config dc;
-    std::string dflash2_err;
-    if (!zeromoe::dflash2::parse_config(dflash2_file, dc, dflash2_err) ||
-        !zeromoe::dflash2::validate_tensors(dflash2_file, dc, dflash2_err)) {
-      return std::unexpected("DFLASH2-CHECK: " + dflash2_err);
-    }
-    std::string taps;
-    for (size_t i = 0; i < dc.target_layers.size(); ++i)
-      taps += (i ? "," : "") + std::to_string(dc.target_layers[i]);
-    LOG_STREAM_INFO() << "[DFLASH2-CHECK] ok: layers=" << dc.n_layer
-                      << " embd=" << dc.n_embd << " ffn=" << dc.ffn_len
-                      << " heads=" << dc.n_head << "/" << dc.n_head_kv
-                      << " hd=" << dc.key_len << " block=" << dc.block_size
-                      << " conv=k" << dc.conv_kernel << "/g" << dc.conv_group
-                      << " selector=r" << dc.selector_rank << "/k" << dc.selector_top_k
-                      << " window=" << dc.swa << " vocab=" << dc.n_vocab
-                      << " taps=[" << taps << "] tensors=" << dflash2_file.tensors.size()
-                      << "\n";
-  }
   if (!config.dspark_model_path.empty() && detect_model_family(engine.model_file) == ModelFamily::Inkling2Loop) {
     // Inkling 2 Mini: the graph loads the draft itself and speculates (greedy requests).
     if (!engine.dspark_model_file.load_header(config.dspark_model_path))

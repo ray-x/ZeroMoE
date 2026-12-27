@@ -33,12 +33,11 @@ int main(int argc, char **argv) {
     else if (k == "--out") out = argv[i + 1];
     else { std::fprintf(stderr, "unknown option %s\n", k.c_str()); return 2; }
   }
-  if (draft.empty() || target.empty()) {
-    std::fprintf(stderr, "usage: dflash2_replay --draft D --target SHARD [--vocab V] "
+  if (draft.empty() || target.empty() || vocab.empty()) {
+    std::fprintf(stderr, "usage: dflash2_replay --draft D --target SHARD --vocab V "
                          "[--tokens 1,2,3] [--blocks N] [--device N] [--out F]\n");
     return 2;
   }
-  if (!vocab.empty()) setenv("ZEROMOE_DFLASH2_VOCAB", vocab.c_str(), 1);
 
   std::vector<int> tokens;
   for (size_t i = 0; i < token_csv.size();) {
@@ -50,7 +49,7 @@ int main(int argc, char **argv) {
   if (tokens.empty()) { std::fprintf(stderr, "empty --tokens\n"); return 2; }
 
   std::string err;
-  auto d = zeromoe::dflash2::Draft::load(draft, target, device, err);
+  auto d = zeromoe::dflash2::Draft::load(draft, target, device, err, vocab);
   if (!d) { std::fprintf(stderr, "load failed: %s\n", err.c_str()); return 1; }
   std::printf("loaded: block=%d window=%d embd=%d taps=%d mask=%d\n", d->block_size(),
               d->window(), d->n_embd(), d->n_taps(), d->mask_token());

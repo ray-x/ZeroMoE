@@ -1,8 +1,7 @@
 #pragma once
 
-// Process-wide binding of graph_settings.hpp to the real environment. Lookups
-// go through graphcfg::env so the consulted-knob registry still sees them.
-// Resolved once per family and logged once as a [SETTINGS] table.
+// Process-wide values of graph_settings.hpp, from the config file and the
+// command line. Resolved once per family and logged once as a [SETTINGS] table.
 
 #include "graph_config.hpp"
 #include "graph_settings.hpp"
@@ -43,17 +42,13 @@ inline const ResolvedSettings &settings_for(Family fam) {
   const size_t i = static_cast<size_t>(fam);
   if (!done[i]) {
     std::string err;
-    cache[i] = resolve_settings(
-        fam, [](const char *n) { return zeromoe::graphcfg::env(n); }, &err,
-        b.config, b.cli);
+    cache[i] = resolve_settings(fam, &err, b.config, b.cli);
     if (!err.empty()) throw std::invalid_argument("invalid graph settings:\n" + err);
     done[i] = true;
     static const char *const names[] = {"other", "mimo2", "ling", "glm", "qwen", "nemochonk"};
     LOG_INFO("[SETTINGS] family=%s defaults_hash=%016llx\n%s", names[i],
              static_cast<unsigned long long>(defaults_hash()),
              format_settings(cache[i]).c_str());
-    for (const auto &warning : cache[i].warnings)
-      LOG_WARN("[SETTINGS] %s\n", warning.c_str());
     for (const std::string &f : settings_findings(cache[i]))
       LOG_WARN("[PREFLIGHT] %s: %s\n", names[i], f.c_str());
     if (cache[i].diag.preflight_strict.value && !settings_findings(cache[i]).empty()) {
