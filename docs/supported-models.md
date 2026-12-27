@@ -54,13 +54,14 @@ Started with only `--model`, 2026-12-27. Prompts of about 1,500 tokens unless no
 | DeepSeek V4.1 Flash 1214 GSQ-RCO IQ1_S | 3090 + 5060 Ti | 544 tok/s (11,045 tokens) | 25.5 tok/s (105-token prompt) |
 | GLM 5.3 Flash AJ-IQ2_XXS | 3090 + 5060 Ti | 261-267 tok/s | 12.8-13.5 tok/s, 15.0 with MTP |
 | Qwen 3.8 Flash UD-Q2_0 | 3090 | 401-416 tok/s | 50-52 tok/s, 57-59 with MTP |
-| Qwen4-35B-A3B UD-IQ1_S | 3090 | 1,525 tok/s | 117 tok/s |
+| Qwen4-35B-A3B UD-IQ1_S | 3090 | 3,902 tok/s | 138 tok/s |
+| Qwen4-35B-A3B UD-IQ4_NL | 3090 | 4,133 tok/s | 130 tok/s, 162 with MTP |
 | MiniCPM5 15B-A2.5B IQ2_M | 3090 | 2,833 tok/s | 198 tok/s |
 | Inkling 2 Mini UD-IQ4_XS | 3090 | 1,392 tok/s | 84 tok/s |
 | NemoChonk Flash 422B GSQ-RCO IQ2_XXS | 3090 + 5060 Ti | 159 tok/s | 19.5 tok/s |
 | NemoChonk Flash 422B GSQ-RCO IQ2_XXS | 3090 (host B) | 131-151 tok/s | 21.1 tok/s |
-| Ornith 1.5 122B UD-IQ3_XXS | 3090 (host B) | 514-535 tok/s | 25.5-25.8 tok/s |
-| MiMo V2.6 Flash GSQ-RCO 3-bit | 3090 (host B) | 164-171 tok/s | 14.0-14.3 tok/s |
+| Ornith 1.5 122B UD-IQ3_XXS | 3090 (host B) | 514-535 tok/s | 25.5-26.3 tok/s |
+| MiMo V2.6 Flash GSQ-RCO 3-bit | 3090 (host B) | 168 tok/s; 325 tok/s with 15,634 tokens | 14.0-14.3 tok/s |
 | Ling 3.1 Flash AD-IQ1_S | 3090 + 5060 Ti | 79 tok/s | 6.7 tok/s |
 | GLM 5.3 UD-IQ2_M (239 GB, partly read from the SSD) | 3090 + 5060 Ti | 11.7 tok/s | 1.3-1.7 tok/s (22-token prompt) |
 

@@ -1,5 +1,8 @@
 # Ornith 1.5 122B (qwen35moe) full-graph profile, single RTX 3090.
 #
+# You do not need this file: `zeromoe --model <file>` is faster (2026-12-27: 535 against 169 tok/s prefill, 26.3 against
+# 24.4 decode, 1,569-token prompt). The expert budget below leaves almost no VRAM for prompt batches.
+#
 # Measured on the RTX 3090 with a 1088-token prompt and 100 generated tokens:
 # prefill 103.4 tok/s, decode 23.5-30.9 tok/s, prefill VRAM ~22 GiB of 25 GiB.
 # The model is supported but its prefill path is untuned: it does not implement

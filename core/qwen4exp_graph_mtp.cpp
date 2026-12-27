@@ -380,7 +380,7 @@ void qwen4exp_graph_mtp_prefill_begin(StreamingEngine &engine) {
   // Two draft rows per submission only at depth 1: there the rebuild is almost
   // always exactly (catch-up, next proposal), so one replay covers it. At depth
   // >= 2 the drafting rows are sequential and a wider graph only pads them.
-  options.tokens = engine.mtp_draft_tokens >= 2 ? 1 : 2;
+  options.tokens = engine.mtp_draft_tokens >= 2 && !engine.mtp_draft_dynamic ? 1 : 2;
   options.device_budget = qwen4exp_mtp_draft_budget_bytes(engine, options.capacity);
   options.cpu_experts = engine.draft_cpu_experts;
   options.cpu_threads = engine.omp_max_threads;
@@ -454,13 +454,13 @@ bool qwen4exp_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
                           max_draft + 1 <= 8 &&
                           engine.family_ops.family == ModelFamily::Qwen4Exp;
   const int window = use_window ? max_draft + 1 : 1;
+  const bool dynamic = use_window && engine.mtp_draft_dynamic && window > 2;
   engine.qwen4exp_decode_window = window;
-  // spec_mtp_gate: narrower window graphs (2 and 3 rows) beside the primary,
-  // sharing its device state, for rounds that stop drafting early.
+  // Narrower window graphs beside the primary, sharing its device state, for
+  // rounds that draft fewer tokens: spec_draft_p_min, or a length per step.
   std::vector<int> mtp_widths;
-  if (use_window && engine.mtp_gate > 0.0 && !greedy)
-    for (int w : {2, 3})
-      if (w < window) mtp_widths.push_back(w);
+  if (dynamic || (use_window && engine.mtp_gate > 0.0 && !greedy))
+    for (int w = 2; w < (dynamic ? window : std::min(window, 4)); ++w) mtp_widths.push_back(w);
   if (!mtp_widths.empty()) mtp_widths.push_back(window);
   engine.qwen4exp_window_widths.assign(mtp_widths.begin(),
                                        mtp_widths.empty() ? mtp_widths.end() : mtp_widths.end() - 1);
@@ -503,7 +503,7 @@ bool qwen4exp_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
     qwen4exp_mtp::Options options;
     options.device = engine.draft_device();
     options.capacity = max_position;
-    options.tokens = engine.mtp_draft_tokens >= 2 ? 1 : 2;
+    options.tokens = engine.mtp_draft_tokens >= 2 && !engine.mtp_draft_dynamic ? 1 : 2;
     options.device_budget = qwen4exp_mtp_draft_budget_bytes(engine, options.capacity);
     options.cpu_experts = engine.draft_cpu_experts;
     options.cpu_threads = engine.omp_max_threads;
@@ -563,6 +563,22 @@ bool qwen4exp_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
 
   SpecConfig config{V, W, max_draft, max_new_tokens, eos_id, max_position};
   config.draft_gate = mtp_widths.empty() ? 0.0f : float(engine.mtp_gate);
+  // What the policy has learned about step times and confidence is kept between requests.
+  static std::unique_ptr<zeromoe::spec::WindowPolicy> policy;
+  static std::vector<int> policy_widths;
+  if (dynamic && !mtp_widths.empty()) {
+    if (!policy || policy_widths != mtp_widths) {
+      zeromoe::spec::WindowPolicy::Options options;
+      options.block = window;
+      options.sizes = mtp_widths;
+      options.plain = false;
+      options.stepwise = true;
+      policy = std::make_unique<zeromoe::spec::WindowPolicy>(options);
+      policy_widths = mtp_widths;
+    }
+    policy->expect_change();
+    config.policy = policy.get();
+  }
   config.draft_prompt_window = static_cast<int>(std::max(0L, zeromoe::graphsettings::active_settings().tun.mtp_prompt_window.value));
   if (!spec_load_follow(engine.spec_follow_tokens, max_new_tokens, config.follow, error)) return false;
   if (!config.follow.empty())
@@ -601,6 +617,9 @@ bool qwen4exp_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
     const auto &wr = window_target.width_rounds();
     LOG_INFO("[MTP-GRAPH] gate=%.3f gated_rounds=%llu verify widths S=2..4: %ld,%ld,%ld\n",
              engine.mtp_gate, (unsigned long long)stats.gated_rounds, wr[2], wr[3], wr[4]);
+    if (config.policy)
+      LOG_INFO("[MTP-GRAPH] step ms for 1 to 3 drafts: %.2f %.2f %.2f\n", policy->cost(2), policy->cost(3),
+               window > 3 ? policy->cost(4) : 0.0);
     qwen4exp_full_graph_window_pool_reset();
     engine.qwen4exp_window_widths.clear();
   }

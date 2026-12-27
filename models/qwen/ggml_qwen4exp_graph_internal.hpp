@@ -127,6 +127,7 @@ bool prefill_device_state_inputs_enabled(const StreamingEngine &engine);
 bool qwen4exp_prefill_op_offload_enabled();
 bool qwen4exp_prefill_op_offload_for(const StreamingEngine &engine, int S);
 int env_device_expert_layers();
+void keep_all_expert_layers_on_device(int n_layers);
 bool env_device_expert_trailing();
 bool env_layer_timing_enabled();
 bool env_qwen4exp_host_node_enabled();

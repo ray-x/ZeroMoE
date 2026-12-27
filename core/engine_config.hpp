@@ -448,6 +448,7 @@ struct EngineConfig {
   // validated draft block.
   bool mtp_enabled = false;
   int mtp_draft_tokens = 3;
+  bool mtp_draft_dynamic = false;  // automatic setup: every step picks its own number of drafts, up to mtp_draft_tokens
   // spec_type = "dflash2": Qwen4Exp with the DFlash2 block drafter (greedy, or exact speculative sampling at temperature > 0).
   // spec_draft_model names the DFlash2 GGUF, spec_draft_vocab the u32 id list of
   // its restricted head, spec_draft_n_max the proposals verified per round.
@@ -2658,9 +2659,8 @@ inline bool EngineConfig::load(const std::string &path, const std::function<void
   }
   mtp_draft_device = (int)doc.root.get_int("spec_draft_device", mtp_draft_device);
   if (mtp_draft_device < -1) mtp_draft_device = -1;
-  mtp_draft_tokens =
-      (int)doc.root.get_int("spec_draft_n_max", mtp_draft_tokens);
-  if (mtp_draft_tokens < 1) mtp_draft_tokens = 1;
+  if (const int given = (int)doc.root.get_int("spec_draft_n_max", -1); given != -1)  // unset: an automatic setup may still choose
+    mtp_draft_tokens = std::max(1, given);
   if (mtp_draft_tokens > 8) {
     LOG_WARN("[CONFIG] mtp_draft_tokens=%d is too large for the bounded GLM "
              "bridge -- clamping to 8\n", mtp_draft_tokens);

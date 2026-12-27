@@ -516,6 +516,7 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
   if (const char *path = zeromoe::graphcfg::env("ZEROMOE_TEACHER_FORCE_TOKEN_FILE")) engine.spec_follow_tokens = path;
   if (const char *path = zeromoe::graphcfg::env("ZEROMOE_GENERATED_TOKEN_FILE")) engine.spec_follow_dump = path;
   engine.mtp_draft_tokens = config.mtp_draft_tokens;
+  engine.mtp_draft_dynamic = config.mtp_draft_dynamic;
   engine.dflash2_enabled = config.dflash2_enabled;
   engine.dflash2_model_path = config.dflash2_model_path;
   engine.dflash2_vocab = config.dflash2_vocab;

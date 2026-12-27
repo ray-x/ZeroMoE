@@ -63,10 +63,10 @@ bool decode_hot_budget(const StreamingEngine &engine, int kv_capacity,
   constexpr size_t kPerTokenWorkspace = 64ull << 20;
   out.workspace_bytes = kBaseWorkspace + static_cast<size_t>(batch) *
                                              kPerTokenWorkspace;
-  // Narrower MTP verify graphs (the sampled mtp_gate) are built beside the primary window: they
+  // Narrower MTP verify graphs (the sampled mtp_gate, and a draft length chosen per step) are built beside the primary window: they
   // share its state and arenas but each owns a scheduler workspace (measured S=2 0.12 GiB, S=3 0.23 GiB on Qwen 3.8
   // Flash). Without this the draft no longer fits after them.
-  if (engine.mtp_enabled && engine.mtp_graph_native && engine.mtp_gate > 0.0) {
+  if (engine.mtp_enabled && engine.mtp_graph_native && (engine.mtp_gate > 0.0 || engine.mtp_draft_dynamic)) {
     constexpr size_t kSiblingPerToken = 96ull << 20;
     for (int w = 2; w <= std::min(engine.mtp_draft_tokens, 7); ++w)
       out.workspace_bytes = sat_add(out.workspace_bytes, static_cast<size_t>(w) * kSiblingPerToken);
@@ -301,6 +301,14 @@ void fit_global_hot_set(StreamingEngine &engine) {
     effective = std::max(1, effective);
   } else {
     effective = 1; // still global mode; the memory plan will fail closed
+  }
+
+  // Everything fits: use whole layers. A hot set of the same size is slower: every layer keeps its CPU step even without cold
+  // experts, and a prompt cannot use the set (Qwen4-35B UD-IQ4_NL, RTX 3090: 112 tok/s against 129, perf-baselines.md).
+  if (device_layers == 0 && c.n_layers <= 48 && effective == c.n_layers * c.n_experts && engine.qwen4exp_gpu_stage_layers.empty()) {
+    keep_all_expert_layers_on_device(c.n_layers);
+    LOG_INFO("[PLAN] all %d expert layers fit in VRAM: the GPU computes every expert\n", c.n_layers);
+    return;
   }
 
   engine.qwen4exp_option_b_global_top_k = effective;

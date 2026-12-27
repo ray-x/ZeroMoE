@@ -49,6 +49,12 @@ int main() {
   check(q.pool_gib == 0.0 && q.other_caches.size() == 1 && q.other_caches[0].first == 1, "one GPU: the pool sizes itself, the second GPU holds experts");
   check(make_one_gpu_plan(two, qwen, {60.0, 0}).pool_gib < 41.0, "one GPU: the RAM pool stays inside the user's limit");
   check(!make_one_gpu_plan({{{0, 4.0, 12.0}}, 64.0, 8}, qwen, {}).ok, "one GPU: too small for the dense layers");
+  // Does the whole model fit? Qwen4-35B UD-IQ4_NL does on the RTX 3090, also with its draft; the usual model does on no GPU.
+  const Model qwen35b{18.8, 1.8, 328, 2.5, 0.0};
+  check(gpu_for_whole_model(two, qwen35b) == 0 && gpu_for_whole_model(two, qwen35b, 2.0) == 0, "whole model: on the RTX 3090, with a draft too");
+  check(gpu_for_whole_model({{{1, 16.67, 6.9}}, 128.9, 10}, qwen35b) == -1, "whole model: not on the RTX 5060 Ti");
+  check(gpu_for_whole_model({{{0, 25.32, 12.3, false}}, 128.9, 10}, qwen35b) == -1, "whole model: not on a GPU without kernels");
+  check(gpu_for_whole_model(two, qwen) == -1 && gpu_for_whole_model(two, iq1s) == -1, "whole model: Qwen 3.8 and DeepSeek V4.1 are too large");
   // GLM-5.3 Flash with its MTP draft (docs/models/glm53-flash.md): 8 of 288 experts per step, 4.4 GB of VRAM.
   const Model glm{79.7, 6.5, 336, 9.0, 0.0};
   check(draft_experts_on_cpu({4.4, 8, 0.35}, glm, 17.0, 12.3, 0.09).on_cpu, "draft: a fast CPU takes the experts");

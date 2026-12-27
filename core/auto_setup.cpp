@@ -226,7 +226,8 @@ void mimo26_flash_defaults(EngineConfig &config, const GGUFFile &file, const std
   config.pin_ram_fraction = 0.0;
   config.use_active_layer_area = true;
   graph_defaults(config, {{"offload_usage_file", config.pin_file}});  // without it the pool starts empty and keeps nothing
-  config.prefill_batch_tokens = 2048;  // every batch copies about 75 GB of experts, whatever its size
+  // Every batch copies about 75 GB of experts, whatever its size: 327 tok/s against 206 with 2,048 (15,634 tokens, RTX 3090).
+  config.prefill_batch_tokens = 4096;
 }
 
 // Time of one expert on the CPU, copied to the first GPU and copied to the second one, in microseconds: "cpu,first,second".
@@ -320,17 +321,23 @@ double draft_vram_gb(const EngineConfig &config, const Pending &pending, const O
   return gb;
 }
 
+double draft_file_gb(const EngineConfig &config) {
+  std::error_code ec;
+  const auto bytes = std::filesystem::file_size(config.dflash2_enabled ? config.dflash2_model_path : config.mtp_model_path, ec);
+  return ec || !(config.mtp_enabled || config.dflash2_enabled) ? 0.0 : (double)bytes / 1.0e9;
+}
+
+// Qwen, when spec_draft_n_max is not set. With the whole model on the GPU a decode step is short, and a second and a third
+// draft token often cost more than they save, but not on repetitive text. The graphs for every length fit in the VRAM that is
+// left, so each step picks its own (mtp_draft_dynamic). Otherwise those graphs would take VRAM from the experts: 3, always.
+int automatic_draft_tokens(const EngineConfig &) { return 3; }
+
 // GLM Flash and Qwen: one GPU in the config; their graphs place the experts themselves (GLM also on a second GPU).
 void finish_one_gpu(EngineConfig &config, const Pending &pending) {
   Limits limits;
   limits.host_ram_gb = config.host_ram_gb;
   limits.context = config.context_size;
-  const std::string &draft = config.dflash2_enabled ? config.dflash2_model_path : config.mtp_model_path;
-  if (config.mtp_enabled || config.dflash2_enabled) {
-    std::error_code ec;
-    const auto bytes = std::filesystem::file_size(draft, ec);
-    if (!ec) limits.draft_gb = (double)bytes / 1.0e9;
-  }
+  limits.draft_gb = draft_file_gb(config);
   if (pending.family == ModelFamily::GLM_DSA) limits.process_gb += 1.2 * pending.model.dense_gb;  // keeps the dense weights in RAM too
   OneGpuPlan plan = make_one_gpu_plan(pending.machine, pending.model, limits);
   if (!plan.ok) LOG_WARN("[PLAN] no automatic setup: %s\n", plan.why_not.c_str());
@@ -384,7 +391,8 @@ void finish_one_gpu(EngineConfig &config, const Pending &pending) {
       }
       if (config.ram_pinned_budget_gb <= 0.0) config.ram_pinned_budget_gb = limits.process_gb;
     }
-    LOG_INFO("[PLAN] GPU %d: dense layers, KV and about %.1f GB of the most used experts; the CPU computes the others\n", plan.device, pending.family == ModelFamily::GLM_DSA ? plan.cache_gb : gc.moe_cache_gb);
+    if (gpu_for_whole_model(pending.machine, pending.model, limits.draft_gb) == plan.device) LOG_INFO("[PLAN] GPU %d: dense layers, KV and all experts\n", plan.device);
+    else LOG_INFO("[PLAN] GPU %d: dense layers, KV and about %.1f GB of the most used experts; the CPU computes the others\n", plan.device, pending.family == ModelFamily::GLM_DSA ? plan.cache_gb : gc.moe_cache_gb);
     LOG_INFO("[PLAN] expert survey: %s; %d CPU threads; context %d\n", config.pin_file.empty() ? "none" : config.pin_file.c_str(),
              config.omp_max_threads, config.context_size);
   }
@@ -440,6 +448,7 @@ bool apply_defaults(EngineConfig &config, const std::string &model_path, const s
   if (family == ModelFamily::GLM5NEXT) glm53_flash_defaults(config, file, model_path);
   if (family == ModelFamily::GLM_DSA) glm53_defaults(config, file, model_path);
   if (family == ModelFamily::Qwen4Exp) qwen38_defaults(config, file, model_path);
+  if (family == ModelFamily::Qwen4Exp) config.mtp_draft_tokens = 0;  // finish(): automatic_draft_tokens(), unless the user sets it
   if (family == ModelFamily::BailingMoE3) ling31_flash_defaults(config, file, model_path);
   if (family == ModelFamily::MiMo2) mimo26_flash_defaults(config, file, model_path);
   if (family == ModelFamily::NemoChonk) nemochonk_defaults(config, file, model_path);
@@ -552,6 +561,15 @@ void settle(EngineConfig &config) {
 void finish(EngineConfig &config) {
   if (!g_pending) return;
   const auto pending = std::move(g_pending);
+  const double model_gb = pending->model.expert_gb + pending->model.dense_gb;
+  const int whole = gpu_for_whole_model(pending->machine, pending->model, draft_file_gb(config));
+  if (whole >= 0) LOG_INFO("[PLAN] the whole model (%.1f GB) fits in the VRAM of GPU %d\n", model_gb, whole);
+  else LOG_INFO("[PLAN] the model (%.1f GB) does not fit in the VRAM of one GPU: only its most used experts go there\n", model_gb);
+  if (config.mtp_draft_tokens < 1) {
+    config.mtp_draft_tokens = automatic_draft_tokens(config);
+    config.mtp_draft_dynamic = config.mtp_enabled && whole >= 0 && !config.dflash2_enabled && config.spec_draft_p_min <= 0.0;
+    if (config.mtp_draft_dynamic) LOG_INFO("[PLAN] every step drafts 1 to %d tokens, whatever is fastest\n", config.mtp_draft_tokens);
+  }
   if (pending->family != ModelFamily::DeepSeek_V41) return finish_one_gpu(config, *pending);
   const Plan plan = make_deepseek41_plan(pending->machine, pending->model, {config.host_ram_gb, config.context_size});
   const bool decided = config.graph_settings.try_emplace("cache_moe_cpu_cold_decode", plan.cpu_shares_misses ? "true" : "false").second;

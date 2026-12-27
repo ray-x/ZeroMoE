@@ -1003,6 +1003,7 @@ public:
     // accidentally enable MTP for Qwen/DeepSeek.
     bool mtp_enabled = false;
     int mtp_draft_tokens = 3;
+    bool mtp_draft_dynamic = false;  // EngineConfig::mtp_draft_dynamic
     // DFlash2 block drafter (spec_type = "dflash2"); tap layers come from the
     // draft's metadata and make the Qwen4Exp graph publish those layer inputs.
     bool dflash2_enabled = false;
