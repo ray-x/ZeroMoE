@@ -79,6 +79,9 @@ How to read it:
   `rmse` are not zero: different kernels, different summation order, and (for quantized experts) different
   CPU/GPU quant paths. A cosine near 0.9 or a wrong first token is a real bug (wrong RoPE, router, scale, shared
   expert, or a quant type with the wrong block size).
+- The 0.999 holds for short prompts. After thousands of tokens llama.cpp misses it against itself with another micro-batch size (lowest cosine
+  0.944 on MiMo V2.6 Flash, 4,293 tokens). There, force the same reply in every run and compare ZeroMoE's distance to llama.cpp with
+  llama.cpp's own: the share of equal first choices and the mean KL over about 100 positions. Give both engines the same token ids.
 - A near-tie can flip top-1 legitimately. Compare the logit gap of the two candidates in the dump before calling
   it a bug, and check a second prompt.
 - Keep both prompts short at first (5-20 tokens) so a mismatch points at the stack, not at chunking.

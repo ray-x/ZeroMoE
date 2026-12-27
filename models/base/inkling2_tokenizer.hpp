@@ -102,6 +102,13 @@ inline std::vector<std::string> deepseek3_pretokenize(const std::string &text) {
   return chunks;
 }
 
+// Qwen2 (llama.cpp LLAMA_VOCAB_PRE_TYPE_QWEN2), also named by MiMo V2.6 Flash: one digit per piece.
+inline std::vector<std::string> qwen2_pretokenize(const std::string &text) {
+  static const auto code = pcre2_compile_pretokenizer(
+      R"((?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)");
+  return pcre2_split(code.get(), text);
+}
+
 // Qwen3.5 and Qwen4 (llama.cpp LLAMA_VOCAB_PRE_TYPE_QWEN35).
 inline std::vector<std::string> qwen4_pretokenize(const std::string &text) {
   static const auto code = pcre2_compile_pretokenizer(

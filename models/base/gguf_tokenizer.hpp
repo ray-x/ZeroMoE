@@ -444,8 +444,9 @@ public:
           pre_type == "minicpm5" ? minicpm5_pretokenize(text) :
           pre_type == "tekken-num3" ? tekken_num3_pretokenize(text) :
           deepseek3_split() ? deepseek3_pretokenize(text) :
+          pre_type == "qwen2" ? qwen2_pretokenize(text) :
 #endif
-         ((pre_type == "glm4" || pre_type == "bailingmoe2" || qwen35_split)
+         ((pre_type == "glm4" || pre_type == "bailingmoe2" || pre_type == "qwen2" || qwen35_split)
               ? pretokenize_glm4(text, pre_type == "glm4" ? 3 : 1)
               : pretokenize(text))
 #if defined(ZEROMOE_USE_PCRE2)
