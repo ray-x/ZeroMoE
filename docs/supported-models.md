@@ -135,7 +135,7 @@ How to read them:
 
 - When a model fits in VRAM, ZeroMoE and llama.cpp are about equally fast. The difference appears when experts have to live in RAM.
 - llama.cpp ran NemoChonk with 46 layers of experts on the CPU (`-ncmoe 46`). Its newer expert cache (`--moe-cache-mib`, `--moe-cache-fit`) was not tested.
-- Strata on the 3090 alone was commit `b931c306` on 2026-12-24, with a 17-token prompt and no draft model; neither engine's output was checked. On both GPUs it was `464a7bde8` on 2026-12-27, one run each, no draft model. There, three of the four web pages the model wrote work; ZeroMoE's UD-IQ1_M page does not, because the model ended its script too early ([details](../configs/bench/perf-baselines.md)).
+- Strata on the 3090 alone was commit `b931c306` on 2026-12-24, with a 17-token prompt and no draft model; neither engine's output was checked. On both GPUs it was `464a7bde8` on 2026-12-27, one run each, no draft model. There, three of the four web pages the model wrote work; ZeroMoE's UD-IQ1_M page does not, because the model ended its script too early. On the same text both engines predict equally well ([details](../configs/bench/perf-baselines.md)).
 - [Speedy](https://github.com/DevDock-AI/Speedy) is a fork of Strata tuned for Qwen 3.8 Flash (2026-11-14). By default it adds the CPU's expert results one layer late, which changes the output.
 - Ornith 1.5 122B read prompts more slowly than llama.cpp in the last matched test (0.56x at 512 tokens, 2026-11). Its prefill has become about five times faster since, but the comparison was not repeated.
 - Speed says nothing about whether the output is right; see the output check in the [model table](#models).
