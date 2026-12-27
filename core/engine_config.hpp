@@ -3,7 +3,6 @@
 // layout.
 #pragma once
 #include "dsv41_kv_codec.hpp"
-#include "retired_settings.hpp"
 #include "user_settings.hpp"
 #include "logger.hpp"
 #include "memory_reserve.hpp"
@@ -460,7 +459,7 @@ struct EngineConfig {
   // faster per round but, sampled, emitted 5% fewer tokens per round (2.72 vs
   // 2.86, gate 0.38, seeds 777-780), a net loss.
   static constexpr const char *dflash2_weights = "q8_0";
-  // llama.cpp --spec-draft-p-min, for Qwen (earlier spec_dflash2_gate and spec_mtp_gate): a round drafts only while the
+  // llama.cpp --spec-draft-p-min, for Qwen: a round drafts only while the
   // product of the draft's probabilities stays at or above this, and verifies the shorter window in a narrower resident
   // graph (DFlash2: widths 2, 4 and n_max+1; MTP: with sampling only). 0 always drafts spec_draft_n_max tokens.
   double spec_draft_p_min = 0.0;
@@ -2536,25 +2535,6 @@ inline bool parse_layer_range(const std::string &text, int &lo, int &hi) {
 inline bool EngineConfig::load(const std::string &path, const std::function<void(EngineConfig &)> &before_keys) {
   source_config_path = path;
   auto doc = toml::parse_file(path);
-  const std::pair<const char *, const char *> removed_spec_keys[] = {
-      {"mtp_enabled", "spec_type"},
-      {"mtp_model_path", "spec_draft_model"},
-      {"mtp_draft_tokens", "spec_draft_n_max"},
-      {"qwen4exp_expert_promotion", "expert_promotion"},
-      {"expert_pack_gate_up", "expert_pack = \"gate_up.zmx, down.zmx\""},
-      {"expert_pack_down", "expert_pack = \"gate_up.zmx, down.zmx\""},
-  };
-  for (const auto &[old_key, new_key] : removed_spec_keys) {
-    if (doc.root.has(old_key)) {
-      std::cerr << "[CONFIG] " << old_key << " was renamed to " << new_key
-                << "\n";
-      return false;
-    }
-  }
-  if (doc.root.has("mem_guard_stop_mb"))
-    LOG_WARN("[CONFIG] mem_guard_stop_mb never had an effect: ZeroMoE keeps 10 GiB of host RAM free, or graph_mem_guard_floor_mb (4608 or more)\n");
-  if (const std::string names = zeromoe::retired_settings_in(doc.root); !names.empty())
-    LOG_WARN("[CONFIG] ignored, these settings were removed and ZeroMoE always uses its built-in value: %s\n", names.c_str());
   std::string settings_error;
   if (!zeromoe::graphsettings::collect_config(doc, graph_settings, settings_error)) {
     std::cerr << "[CONFIG] " << settings_error;
@@ -2579,12 +2559,6 @@ inline bool EngineConfig::load(const std::string &path, const std::function<void
   deepseek_v41_strategy_test_isolation = doc.root.get_bool(
       "deepseek_v41_strategy_test_isolation", deepseek_v41_strategy_test_isolation);
   engram_model_path = doc.root.get_str("engram_model_path");
-  const auto renamed = [&](const char *old_name, const char *new_name) {
-    if (!doc.root.has(old_name)) return std::string{};
-    LOG_WARN("[CONFIG] %s is now %s\n", old_name, new_name);
-    return doc.root.get_str(old_name);
-  };
-  inkling_draft_checkpoint = renamed("inkling_draft_checkpoint", "spec_draft_model");
   inkling_expert_placement = doc.root.get_str("inkling_expert_placement");
   deepseek_pin_device = (int)doc.root.get_int("deepseek_pin_device", deepseek_pin_device);
   deepseek_prefill_expert_rounds = (int)std::clamp<long long>(doc.root.get_int("deepseek_prefill_expert_rounds", deepseek_prefill_expert_rounds), 0, 32);
@@ -2595,10 +2569,8 @@ inline bool EngineConfig::load(const std::string &path, const std::function<void
   deepseek_miss_upload_device = (int)doc.root.get_int("deepseek_miss_upload_device", deepseek_miss_upload_device);
   deepseek_shared_dynamic_split = doc.root.get_bool("deepseek_shared_dynamic_split", deepseek_shared_dynamic_split);
   deepseek_prompt_skip_closure = doc.root.get_bool("deepseek_prompt_skip_closure", false);
-  dspark_model_path = renamed("dspark_model_path", "spec_draft_model");
-  dspark_draft_vocab = doc.root.has("spec_draft_vocab") ? doc.root.get_str("spec_draft_vocab") : renamed("dspark_draft_vocab", "spec_draft_vocab");
+  dspark_draft_vocab = doc.root.get_str("spec_draft_vocab");
   dspark_dump_path = doc.root.get_str("dspark_dump_path");
-  if (dspark_model_path.empty()) dspark_model_path = renamed("dspark_master_draft", "spec_draft_model");
   mtp_model_path = doc.root.get_str("spec_draft_model");
   context_size = doc.root.get_int("context_size", context_size);
   max_new_tokens = doc.root.get_int("max_new_tokens", max_new_tokens);
@@ -2619,8 +2591,6 @@ inline bool EngineConfig::load(const std::string &path, const std::function<void
   qwen4exp_sparse_attention = doc.root.get_bool("qwen4exp_sparse_attention", qwen4exp_sparse_attention);
   prefill_batch_tokens =
       doc.root.get_int("prefill_batch_tokens", prefill_batch_tokens);
-  cluster_layer_lo = doc.root.get_int("cluster_layer_lo", cluster_layer_lo);  // earlier names of cluster_layer_range
-  cluster_layer_hi = doc.root.get_int("cluster_layer_hi", cluster_layer_hi);
   if (const std::string range = doc.root.get_str("cluster_layer_range"); !range.empty() && !parse_layer_range(range, cluster_layer_lo, cluster_layer_hi)) {
     std::cerr << "[CONFIG] cluster_layer_range must be \"LO:HI\" with 0 <= LO < HI, as in --cluster-layer-range\n";
     return false;
@@ -2666,10 +2636,6 @@ inline bool EngineConfig::load(const std::string &path, const std::function<void
       return false;
     }
   }
-  if (doc.root.has("graph_mtp_cpu_experts") && !doc.root.has("spec_draft_cpu_moe")) {
-    LOG_WARN("[CONFIG] graph_mtp_cpu_experts is now spec_draft_cpu_moe\n");
-    spec_draft_cpu_moe = doc.root.get_bool("graph_mtp_cpu_experts", false);
-  }
   if (const std::string where = doc.root.get_str("spec_draft_cpu_moe", "auto"); where == "true" || where == "on")
     spec_draft_cpu_moe = 1;
   else if (where == "false" || where == "off")
@@ -2678,12 +2644,7 @@ inline bool EngineConfig::load(const std::string &path, const std::function<void
     std::cerr << "[CONFIG] spec_draft_cpu_moe must be \"auto\", true or false\n";
     return false;
   }
-  for (const char *name : {"spec_draft_p_min", "spec_mtp_gate", "spec_dflash2_gate"})
-    if (doc.root.has(name)) {
-      spec_draft_p_min = doc.root.get_double(name, 0.0);
-      if (std::string_view(name) != "spec_draft_p_min") LOG_WARN("[CONFIG] %s is now spec_draft_p_min\n", name);
-      break;
-    }
+  spec_draft_p_min = doc.root.get_double("spec_draft_p_min", spec_draft_p_min);
   if (!(spec_draft_p_min >= 0.0 && spec_draft_p_min < 1.0)) {
     std::cerr << "[CONFIG] spec_draft_p_min must be at least 0 and below 1\n";
     return false;
@@ -2695,7 +2656,7 @@ inline bool EngineConfig::load(const std::string &path, const std::function<void
       return false;
     }
   }
-  mtp_draft_device = (int)doc.root.get_int(doc.root.has("spec_draft_device") ? "spec_draft_device" : doc.root.has("dspark_device") ? "dspark_device" : "mtp_draft_device", mtp_draft_device);
+  mtp_draft_device = (int)doc.root.get_int("spec_draft_device", mtp_draft_device);
   if (mtp_draft_device < -1) mtp_draft_device = -1;
   mtp_draft_tokens =
       (int)doc.root.get_int("spec_draft_n_max", mtp_draft_tokens);
@@ -2825,7 +2786,7 @@ inline bool EngineConfig::load(const std::string &path, const std::function<void
       LOG_WARN("[CONFIG] advanced settings in this file replace what ZeroMoE works out itself; leave them out unless you measured them: %s\n", names.c_str());
   std::string unknown;
   for (const auto &[key, value] : doc.root.values)
-    if (!key.starts_with("graph_") && !doc.root.asked.count(key) && !zeromoe::is_retired_setting(key))
+    if (!key.starts_with("graph_") && !doc.root.asked.count(key))
       unknown += (unknown.empty() ? "" : ", ") + key;
   if (!unknown.empty())
     LOG_WARN("[CONFIG] ignored, ZeroMoE has no setting with this name: %s\n", unknown.c_str());

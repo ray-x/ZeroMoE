@@ -70,8 +70,8 @@ decode default to the graph; placement uses TOML `graph_device_expert_layers` /
 | `ZEROMOE_QWEN_HOST_NODE_THREADS` | Removed 2026-10-29 | Host-node CPU workers now share the global `-t/--threads` limit. |
 | `ZEROMOE_CUDA_SCHEDULE` | Removed 2026-12-27 | Always CUDA's automatic mode, as in llama.cpp. |
 | `ZEROMOE_QWEN4EXP_EXPERT_PROMOTION` | Removed 2026-10-30 | Use TOML `expert_promotion` (`off`/`observe`/`on`); graph-native MTP enables promotion automatically. |
-| `ZEROMOE_PROMO_CAP`, `ZEROMOE_PROMO_BURST`, `ZEROMOE_PROMO_MIN_MISSES`, `ZEROMOE_PROMO_FREQ_WEIGHT`, `ZEROMOE_PROMO_DECAY_EVERY` | Removed 2026-10-30 | Use TOML `graph_promo_cap`, `graph_promo_burst`, `graph_promo_min_misses`, `graph_promo_freq_weight`, `graph_promo_decay_every` or the matching `--graph-promo-*` flags. Defaults 12, 20, 2, 4096, 16000000. |
-| `ZEROMOE_MTP_PREFILL_OVERLAP` | Removed 2026-10-30 | Use TOML `graph_mtp_prefill_overlap` or `--graph-mtp-prefill-overlap`; default off. |
+| `ZEROMOE_PROMO_CAP`, `ZEROMOE_PROMO_BURST`, `ZEROMOE_PROMO_MIN_MISSES`, `ZEROMOE_PROMO_FREQ_WEIGHT`, `ZEROMOE_PROMO_DECAY_EVERY` | Removed 2026-10-30 | The setting that replaced it is gone too: ZeroMoE uses a built-in value ([settings-review.md](design/settings-review.md)). |
+| `ZEROMOE_MTP_PREFILL_OVERLAP` | Removed 2026-10-30 | The setting that replaced it is gone too: ZeroMoE uses a built-in value ([settings-review.md](design/settings-review.md)). |
 | `ZEROMOE_MTP_GREEDY_FAST_PATH` | Removed 2026-10-30 | The direct argmax fast path is always used at temperature 0. |
 | `ZEROMOE_QWEN4EXP_ROUTE_IDS_DUMP` | Removed 2026-10-30 | Route-ID capture was removed; existing dumps remain usable offline. |
 
@@ -81,7 +81,7 @@ decode default to the graph; placement uses TOML `graph_device_expert_layers` /
 | --- | --- | --- |
 | `ZEROMOE_QWEN_GRAPH_REGISTER` | Removed 2026-12-27 | Always on for Qwen, within the pinned-memory budget. Pin (register) the host expert arenas. Pinned copies run at about 10.6 GB/s against about 4.9 GB/s pageable, which cuts the per-request decode setup from about 3.9 s to 2.0 s. |
 | `ZEROMOE_QWEN4EXP_PHASE2_ALLOW_RISKY_ALLOC` | Removed 2026-10-30 | Phase-2 decode now always enforces the free-VRAM estimate plus 768 MiB margin before compact-arena allocation. |
-| `ZEROMOE_QWEN_SOFT_PIN_GIB` | Removed 2026-10-30 | Use TOML `graph_soft_pin_gib` or `--graph-soft-pin-gib`; default 6 GiB. Size of the expert tier that a prefill can release; `0` disables it. Currently Qwen full-graph decode, intended to generalize. |
+| `ZEROMOE_QWEN_SOFT_PIN_GIB` | Removed 2026-10-30 | The setting that replaced it is gone too: ZeroMoE uses a built-in value ([settings-review.md](design/settings-review.md)). |
 | `ZEROMOE_MEM_GUARD_FLOOR_MB` | 10240 | Experiment-only override for the MemAvailable stop floor (in MB); explicit values may lower it to 4608 MiB (4.5 GiB), but not below. The shipped long-prompt GLM recipe sets 16384, which raises the current 10 GiB default. |
 | `ZEROMOE_DENSE_SCRATCH_RESERVE_MB` | `256` | Reserve, in MB, for dense-layer scratch memory before the VRAM budget checks run. Non-positive or malformed values fall back to 256. Read in `core/attention_layer.cpp`. |
 

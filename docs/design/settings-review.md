@@ -9,7 +9,7 @@ under `configs/`, `docs/models/`, `bench/` and `tests/`. "Seen" is what those co
 | `graph_*` settings | 146 | **65** |
 | `[[gpus]]` fields | 10 | 10 |
 
-An old config that sets a removed key still starts, with one warning (`core/retired_settings.hpp`). Why 215 root keys went (six new: `kv_cache_type`,
+A config that sets a removed or renamed key still starts; ZeroMoE has no such setting any more, ignores the key and warns. An unknown `graph_*` key stops the start. (The merge of 2026-12-27, `aad46ae7`, still read the old names.) Why 215 root keys went (six new: `kv_cache_type`,
 `spec_draft_cpu_moe`, `spec_draft_p_min`, `moe_cache_cpu_share`, `cluster_layer_range`, `expert_pack`):
 
 | Reason | Keys |
@@ -17,9 +17,9 @@ An old config that sets a removed key still starts, with one warning (`core/reti
 | One value was right everywhere, or the option lost its comparison: a constant | 116 |
 | Every config of a model family used the same value: the family decides (`settle()` in `core/auto_setup.cpp`) | 45 |
 | Follows from another setting or is worked out at startup (2026-12-27) | 10 |
-| Two keys that only work together became one: `cluster_layer_range = "LO:HI"` (the old two still work), `expert_pack = "gate_up, down"` (2026-12-27) | 4 |
+| Two keys that only work together became one: `cluster_layer_range = "LO:HI"`, `expert_pack = "gate_up, down"` (2026-12-27) | 4 |
 | Token files for comparing runs with a draft: the test files normal decoding already uses, `ZEROMOE_TEACHER_FORCE_TOKEN_FILE` and `ZEROMOE_GENERATED_TOKEN_FILE` (2026-12-27) | 2 |
-| Three names for the draft model and its vocabulary became one each; the old names still work and say so (2026-12-27) | 3 |
+| Three names for the draft model and its vocabulary became one each (2026-12-27) | 3 |
 | KV formats: one `kv_cache_type` (3); one more constant and one family value (2026-12-27) | 5 |
 | No config set them: two read from the files, three constant (2026-12-27) | 5 |
 | One draft gate, `spec_draft_p_min`, instead of one each for MTP and DFlash2 (2026-12-27) | 2 |
@@ -123,13 +123,13 @@ speculation and two-host keys are merged.
 | `disk_batch_padding_target` | 8 | 1 | always the default | auto: storage and read-ahead | **removed** |
 | `drop_pages` | false | 57 | 2 values | auto: storage and read-ahead | needs the planner |
 | `dspark_cost` | - | 0 | never set | fold into `spec_type` | **removed**: only for batched checking, which lost to the pipeline (28.8 vs 35.2 tok/s) |
-| `dspark_device` | 1 | 0 | never set (a benchmark script sets it) | keep as `spec_draft_device` | done; the old name works |
+| `dspark_device` | 1 | 0 | never set (a benchmark script sets it) | keep as `spec_draft_device` | done: `spec_draft_device` |
 | `dspark_draft` | - | 0 | never set | fold into `spec_type` | **removed**: a draft on the second host only worked with batched checking |
 | `dspark_draft_ms` | 6.0 | 0 | never set | fold into `spec_type` | **removed**: constant |
 | `dspark_draft_vocab` | - | 0 | never set | fold into `spec_type` | **merged**: now `spec_draft_vocab` |
 | `dspark_dump_path` | - | 0 | never set | move to `[advanced]` |  |
 | `dspark_expert_stats` | false | 0 | never set | move to `[advanced]` | **removed**: constant |
-| `dspark_master_draft` | - | 0 | never set | fold into `spec_type` | **merged**: now `spec_draft_model` on the host with `cluster_connect`; the old name works |
+| `dspark_master_draft` | - | 0 | never set | fold into `spec_type` | **merged**: now `spec_draft_model` on the host with `cluster_connect` |
 | `dspark_max_drafts` | 5 | 0 | never set | fold into `spec_type` | **removed**: only for batched checking |
 | `dspark_model_path` | - | 4 | one value everywhere | fold into `spec_type` | **merged**: now `spec_draft_model` |
 | `dspark_pipe` | false | 0 | never set | fold into `spec_type` | **removed**: always on, it won every comparison |
@@ -200,7 +200,7 @@ speculation and two-host keys are merged.
 | `moe_prefill_stream` | false | 0 | never set | auto: GPU kernels | **removed** |
 | `moe_prefill_stream_chunk` | 32 | 0 | never set | auto: GPU kernels | **removed** |
 | `move_on_promotion` | true | 38 | 2 values | auto: expert cache | **removed**: the model family decides |
-| `mtp_draft_device` | -1 | 1 | one value everywhere | keep as `spec_draft_device` | done; the old name works |
+| `mtp_draft_device` | -1 | 1 | one value everywhere | keep as `spec_draft_device` | done: `spec_draft_device` |
 | `mtp_graph` | true | 6 | always the default | fold into `spec_type` | **removed**: constant |
 | `omp_max_threads` | 0 | 54 | 5 values | becomes `threads` |  |
 | `pilot_widen_all_tokens` | false | 0 | never set | auto: storage and read-ahead | **removed** |
@@ -319,14 +319,14 @@ speculation and two-host keys are merged.
 | `repeat_penalty` | 1.0f | 0 | never set | request field, server default |  |
 | `require_full_moe_residency` | false | 18 | 2 values | auto: expert cache | needs the planner |
 | `spec_dflash2_config` | - | 0 | never set | fold into `spec_type` | **automatic**: `config.json` beside the draft |
-| `spec_dflash2_gate` | - | 0 | never set | keep as `spec_draft_p_min` | done; the old name works |
+| `spec_dflash2_gate` | - | 0 | never set | keep as `spec_draft_p_min` | done: `spec_draft_p_min` |
 | `spec_dflash2_weights` | - | 0 | never set | fold into `spec_type` | **removed**: constant |
 | `spec_draft_model` | - | 6 | 3 values | keep |  |
 | `spec_draft_n_max` | - | 12 | 3 values | move to `[advanced]` |  |
 | `spec_draft_vocab` | - | 0 | never set | fold into `spec_type` | step 6: a feature, merge it |
 | `spec_follow_dump` | - | 0 | never set | test file `ZEROMOE_GENERATED_TOKEN_FILE` | done 2026-12-27 |
 | `spec_follow_tokens` | - | 0 | never set | test file `ZEROMOE_TEACHER_FORCE_TOKEN_FILE` | done 2026-12-27 |
-| `spec_mtp_gate` | - | 0 | never set | keep as `spec_draft_p_min` | done; the old name works |
+| `spec_mtp_gate` | - | 0 | never set | keep as `spec_draft_p_min` | done: `spec_draft_p_min` |
 | `spec_type` | - | 16 | 2 values | keep |  |
 | `speculative_active_layer_max_k` | 2 | 7 | one value everywhere | auto: expert cache | **removed**: GLM-5.3: 4 |
 | `speculative_active_layer_promote_on_confirm` | false | 7 | always the default | auto: expert cache | **removed** |

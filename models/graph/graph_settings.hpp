@@ -159,7 +159,7 @@ struct GraphSettings {
   // 0 = mmap NVMe, 1 = buffered on-demand reads with bounded LRU cache.
   Resolved<long> engram_storage_mode;
   Resolved<long> engram_cache_mb;   // 0 = default row count (8192) for mode 1
-  // No longer settings: one value for every model and machine (retired_graph_settings()).
+  // No longer settings: one value for every model and machine.
   static constexpr Fixed<long> early_ready_prelaunch{0};  // Qwen: no gain (docs/design/qwen-launch-hiding.md)
   static constexpr Fixed<long> early_ready_predict{0};
   static constexpr Fixed<long> decode_gpu_hc{1};          // DeepSeek V4.1
@@ -264,32 +264,6 @@ using ConfigValues = std::map<std::string, std::string>;
 using CliValues = std::map<std::string, std::string>;
 
 enum class Parse { IntStrict, IntAtoi, FlagOn, FlagUnlessOff, TriState, EqualsOne, RealOrAuto, Text };
-
-// Names of removed settings. A config that still sets one starts, with a warning.
-inline const std::vector<const char *> &retired_graph_settings() {
-  static const std::vector<const char *> names = {
-      "adaptive_policy", "assist2_device", "assist_device", "batch_d2d_unpack", "cache_moe_async_bounce_upload",
-      "core_hot_gib", "cpu_lm_head", "cuda_schedule", "decode_gpu_hc", "decode_kv_capacity",
-      "device_route", "disable_router_bf16", "early_ready_async_output", "early_ready_predict", "early_ready_predict_layer",
-      "early_ready_prelaunch", "early_ready_resident_tables", "early_ready_ridge", "early_ready_skip_all_hot", "early_ready_stage_layer",
-      "early_ready_stage_verify", "full_graph_decode", "full_graph_usage_file", "full_graph_use_ram_cache", "graph_host_offset",
-      "graph_mlock", "graph_pin_gb", "graph_register", "graph_resident_gb", "hc_async_readback",
-      "hc_disable_fused_post", "host_node", "ingraph_moe", "mtp_prefill_overlap", "mtp_window",
-      "native_f32_graph", "offload_evict", "offload_pin", "offload_pin_transient", "offload_pinned_pct",
-      "offload_policy", "offload_probation_fraction", "offload_retarget", "offload_seed_gpu1_hot", "offload_seed_par",
-      "offload_thp", "offload_transient_par", "outproj_gpu", "partial_gate_up", "pilot_cold_k",
-      "pilot_ddr_threshold", "pilot_gate", "pilot_gate_min_samples", "pilot_k", "pilot_promote_mode",
-      "pilot_vram_threshold", "ple_row_cache", "prefill_ahead", "prefill_device_state", "prefill_min_batch",
-      "prefill_moe_sub", "prefill_offload_min_tokens", "prefill_prefetch", "promo_burst", "promo_cap",
-      "promo_decay_every", "promo_freq_weight", "promo_min_misses", "promote_budget", "ring_spin_us",
-      "route_tap", "router_compare", "shared_cpu_oracle", "soft_pin_gib", "sparse_decode_reserve",
-      "storage_timeout_ms", "use_gpu1", "window_assist2_slots", "window_assist_slots", "wuv_int8"};
-  return names;
-}
-inline bool is_retired_graph_setting(const std::string &name) {
-  for (const char *n : retired_graph_settings()) if (name == n) return true;
-  return false;
-}
 
 struct Alias {
   const char *env;

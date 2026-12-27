@@ -3431,7 +3431,8 @@ With forced tokens, 1,528 of 1,537 predictions equal master's. The free text of 
 
 These rates are below the record of 2026-12-16 (169 prefill, 32.8 decode, 40.8 with the draft; host A 13.75 ms, host B 16.3 ms). Master is just as slow in this setup, so the settings
 are not the cause. The setup differs in two ways: host B ran without its second GPU (14.4 expert copies from RAM per token) and host A's Engram table had moved from NVMe to the USB SSD
-(1.4 s to read the rows of the 1,338-token prompt). Neither was tested on its own.
+(1.4 s to read the rows of the 1,338-token prompt). Decode was not tested with either undone. For the prompt, one run shows the drive's
+share: with the 43,455 rows of the 959-token prompt still in the page cache, reading them took 0.11 s instead of 1.06 s, and host A's prompt time was 2.7 s instead of 3.4-3.7 s.
 
 ### Quick runs after the `graph_*` settings went from 73 to 65 (2026-12-27)
 
