@@ -149,10 +149,32 @@ traces (first 256 tokens, same policy and constants), the share of routed expert
 
 Multi-request check (plain decode, two identical prompts in one process, promotion on vs off, 200 tokens):
 K=13,000 and K=11,000 give identical text for both requests; K=12,500 matches until character 785 of ~810 and then
-differs, as static mode already does between its own first and second request (809 vs 812 characters). I found no
-sign that a later request rebinds promoted bytes. The binding code still treats the arena as immutable and keys
-reuse on the source pointers, so this is a tested behaviour, not a guarantee; a request that does not release the
-arena at prefill would be the case to watch.
+differs, as static mode already does between its own first and second request (809 vs 812 characters). Two identical
+prompts do not show the fault below, because the second one wants the same experts.
+
+## Fixed: wrong experts after a change of topic (2026-12-27)
+
+The expert arena can outlive the decode graph: after a short prompt the next request keeps it and only builds a new graph.
+The arena found its tensors by their source pointers, the list of experts chosen at first. Promotion had meanwhile put
+other experts into some slots, and the new graph routed to the old ones: it multiplied with the weights of another expert.
+Nothing was logged.
+
+Now a split tensor is found by its name, and the owner of the arena records which expert each slot holds. A new graph
+takes its route tables from that record. A graph waits for its copies before it is destroyed, and a change of the window
+width hands the promotion state over.
+
+Check (UD-Q2_0, RTX 3090, plain decode, 120 forced tokens of the btree reply, compared with the same reply in a fresh
+process):
+
+| btree reply after a math reply | same first choice | mean KL | highest KL |
+|---|---|---|---|
+| before | 92 of 120 | 0.513 | 4.36 |
+| after | 119 of 120 | 0.0027 | 0.016 |
+
+The first reply of a process is bit-identical before and after the fix. The remaining difference is the usual one between
+CPU and GPU rounding: the two runs have different experts in VRAM.
+With drafts (3 per window) the same reply after math matches plain decoding in 117 of 119 choices (mean KL 0.0034).
+Results of sessions with several short prompts on different topics before this date can be affected.
 
 ## Output check under promotion (teacher-forced, `tools/check_adaptive_placement_accuracy.py`)
 

@@ -80,7 +80,8 @@ void qwen4exp_full_graph_window_pool_reset() {
         break;
       }
   }
-  // Siblings first: they alias the primary's state and arenas.
+  // Siblings first: they alias the primary's state and arenas. Destroying one waits for its swaps, which the primary's
+  // expert list already names.
   for (auto &[s, p] : g_window_pool.parked)
     if (p.get() != g_window_pool.primary) p.reset();
   g_window_pool.parked.clear();
@@ -115,6 +116,7 @@ bool qwen4exp_full_graph_select_window(StreamingEngine &engine, int S) {
   g_window_pool.parked.erase(it);
   g_window_pool.parked[cur_S] = std::move(current);
   g_graph->decode_last_pos = last;
+  qwen4exp_promotion_handover(*g_window_pool.parked[cur_S], *g_graph);
   engine.qwen4exp_decode_window = S;
   return true;
 }
