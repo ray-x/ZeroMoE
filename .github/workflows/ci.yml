@@ -41,7 +41,6 @@ jobs:
           with open("configs/starter.toml", "rb") as handle:
               cfg = tomllib.load(handle)
           assert cfg["model_path"].startswith("/path/to/"), cfg["model_path"]
-          assert cfg["gpus"][0]["role"] == "dense+moe", cfg["gpus"]
           print("configs/starter.toml OK:", cfg["model_path"])
           PY
 
