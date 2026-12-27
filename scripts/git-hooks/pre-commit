@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Refuses a commit that adds or modifies a file larger than 1 MiB (the staged copy is measured, not the one on disk).
+# Formats staged code and docs (at the end), and refuses a commit that adds or modifies a file larger than 1 MiB (the staged copy is measured, not the one on disk).
 # Large data (traces, audits, dumps, model files) stays local: add it to .gitignore instead.
 # Enabled for every worktree with: git config core.hooksPath /home/ray/Projects/ZeroMoE/scripts/git-hooks
 # A deliberate exception: git commit --no-verify.
@@ -20,3 +20,7 @@ if (( ${#bad[@]} )); then
   echo "Keep them local (git rm --cached <file>, add to .gitignore), or override deliberately with --no-verify." >&2
   exit 1
 fi
+
+# Format staged C++/CUDA lines and Markdown. The script is taken from next to this hook,
+# so it also works in worktrees of older branches.
+python3 "$(dirname "$0")/../format_staged.py"
