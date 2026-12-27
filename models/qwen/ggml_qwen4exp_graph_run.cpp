@@ -620,6 +620,9 @@ bool qwen4exp_full_graph_run(StreamingEngine &engine, float *hidden_states,
   if (pos_base == 0) {
     if (!g.prefill_device_state_inputs)
       reset_host_recurrent_state();
+    // It holds the end of the previous request's prompt; without this every request after the first started from it.
+    for (auto &history : engine.qwen4exp_ple_conv_history)
+      std::fill(history.begin(), history.end(), 0.0f);
     std::fill(engine.qwen4exp_ple_tok_hist.begin(),
               engine.qwen4exp_ple_tok_hist.end(),
               static_cast<int32_t>(
