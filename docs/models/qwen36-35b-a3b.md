@@ -1,6 +1,15 @@
-# Qwen3.6-35B-A3B UD-IQ2_M
+# Qwen3.6-35B-A3B UD-IQ2_M (obsolete)
 
-## Status
+> **Obsolete since 2026-12-27: Qwen 3.6 is no longer supported. Use [Qwen4-35B-A3B](../../configs/qwen4-35b.toml) instead.** It is also a 35B-A3B model, starts with
+> `zeromoe --model <file>` and can use MTP drafts. Qwen 3.6 is no longer tested or tuned. This page keeps its best results for reference:
+>
+> | File | GPU | Prefill | Decode | Date |
+> |---|---|---:|---:|---|
+> | UD-IQ2_M | RTX 5060 Ti | - | 115.2 tok/s, 400 tokens (llama.cpp: 120.7) | 2026-10 |
+> | UD-IQ2_M, model path only | RTX 5060 Ti | 2,141 tok/s, 1,569 tokens | 104 tok/s | 2026-12-27 |
+> | UD-IQ4_XS, model path only | RTX 3090 | 2,726 tok/s, 1,569 tokens | 136 tok/s | 2026-12-27 |
+
+## Status (before it became obsolete)
 
 CUDA support is accepted for text-generation decode of the user-provided Qwen3.6-35B-A3B-UD-IQ2_M GGUF (`qwen35moe`) on the RTX 5060 Ti. Other quantizations and multimodal inputs are outside this validation. The model uses the shared full-graph runtime. The full-fit graph, all-expert placement, llama.cpp parity checks, and the project performance gates pass.
 

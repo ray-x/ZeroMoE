@@ -20,7 +20,6 @@ Support is per GGUF architecture and tensor layout. Each family has its own grap
 | [GLM 5.3](models/glm53.md) | `glm-dsa` | yes | MTP (NextN) | yes | not measured |
 | [Qwen 3.8 Flash](models/qwen38-flash.md) | `qwen4exp` | yes | MTP | yes | none recorded on the model page |
 | [Qwen4-35B-A3B](../configs/qwen4-35b.toml) | `qwen4exp` | yes | MTP, DFlash2 | yes | first token only |
-| [Qwen 3.6 35B-A3B](models/qwen36-35b-a3b.md) | `qwen35moe` | yes | - | yes | passed: bitwise equal in all 40 layers (short prompt, UD-IQ2_M) |
 | [Ornith 1.5 122B](models/ornith-1.5-122b.md) | `qwen35moe` | yes | - | yes | routed expert outputs match; not repeated with the automatic setup |
 | [MiMo V2.6 Flash](models/mimo26-flash.md) | `mimo2` | yes | - | yes | passed on one short prompt; long prompts not checked |
 | [Ling 3.1 Flash](models/ling31-flash.md) | `bailingmoe3` | yes | - | yes | same first choice on 193 of 200 tokens, the second choice on the others |
@@ -30,6 +29,8 @@ Support is per GGUF architecture and tensor layout. Each family has its own grap
 | [Inkling 2 Small](models/inkling2-small.md) | `inkling2` | no, use [its profile](../configs/inkling2-small.toml) | DSpark checkpoint | no | passed: bitwise equal with the same placement |
 
 ZeroMoE reads text only; images are not supported. When experts move between CPU and GPU, results change slightly, in llama.cpp too: the two round activations differently ([measurements](experiments/ggml-cpu-activation-rounding.md)).
+
+Qwen 3.6 35B-A3B is no longer supported (2026-12-27); use Qwen4-35B-A3B instead. [Its page](models/qwen36-35b-a3b.md) keeps the best results.
 
 The CPU-only engine (`zeromoe_cpu`) covers fewer models than the CUDA engine.
 
@@ -54,7 +55,6 @@ Started with only `--model`, 2026-12-27. Prompts of about 1,500 tokens unless no
 | GLM 5.3 Flash AJ-IQ2_XXS | 3090 + 5060 Ti | 261-267 tok/s | 12.8-13.5 tok/s, 15.0 with MTP |
 | Qwen 3.8 Flash UD-Q2_0 | 3090 | 401-416 tok/s | 50-52 tok/s, 57-59 with MTP |
 | Qwen4-35B-A3B UD-IQ1_S | 3090 | 1,525 tok/s | 117 tok/s |
-| Qwen 3.6 35B-A3B UD-IQ4_XS | 3090 | 2,726 tok/s | 136 tok/s |
 | MiniCPM5 15B-A2.5B IQ2_M | 3090 | 2,833 tok/s | 198 tok/s |
 | Inkling 2 Mini UD-IQ4_XS | 3090 | 1,392 tok/s | 84 tok/s |
 | NemoChonk Flash 422B GSQ-RCO IQ2_XXS | 3090 + 5060 Ti | 159 tok/s | 19.5 tok/s |
@@ -78,7 +78,6 @@ These use tuned profiles, and prefill and decode often come from different profi
 | Qwen 3.8 Flash | UD-IQ3_XXS | 3090 | - | 44 tok/s, 51 with MTP, 6 prompts (2026-12-13) |
 | Qwen4-35B-A3B | UD-IQ4_NL ([profile](../configs/qwen4-35b.toml)) | 3090 | 4,195-4,210 tok/s, 14,577 tokens (2026-12-06) | 121 tok/s, 151 with MTP (2026-12-06) |
 | Qwen4-35B-A3B | UD-IQ4_NL | 5060 Ti | - | 150 tok/s with MTP (2026-12-12) |
-| Qwen 3.6 35B-A3B | UD-IQ2_M | 5060 Ti | - | 115 tok/s |
 | MiMo V2.6 Flash | GSQ-RCO 3-bit ([profile](../configs/bench/mimo26_flash_gsq_rco_3bit_ingraph_dual.toml)) | 3090 (prefill), 3090 + 5060 Ti (decode) | 314.5 tok/s, 4,096 tokens (2026-12-25) | 13.4-15.7 tok/s |
 | Ling 3.1 Flash | AD-IQ1_S ([profiles](../configs/bench/ling/)) | 3090 + 5060 Ti | 74 tok/s, 2,048 tokens (2026-12-25) | 7.7 tok/s, 6 prompts, 100 GiB of experts in RAM; 10.1 on a 32-token check |
 | Inkling 2 Mini | UD-IQ3_XXS | 3090 | 1,556 tok/s, 8,192 tokens | 80-87 tok/s |
@@ -122,7 +121,6 @@ Same machine, same model file, greedy decoding. These are single comparisons wit
 | Inkling 2 Mini UD-IQ3_XXS | 3090 | prefill, 8,192 tokens | 1,556 tok/s | llama.cpp, 857 |
 | MiniCPM5 15B IQ2_M, fits in VRAM | 3090 | decode, 512 tokens | 203.5-204.2 tok/s | llama.cpp, 205.9 |
 | MiniCPM5 15B IQ2_M, fits in VRAM | 5060 Ti | decode, 512 tokens | 150.0 tok/s | llama.cpp, 149.0 |
-| Qwen 3.6 35B-A3B UD-IQ2_M, fits in VRAM | 5060 Ti | decode, 400 tokens | 115.2 tok/s | llama.cpp, 120.7 |
 | Qwen4-35B-A3B UD-IQ4_NL | 3090 | decode with MTP, best setting of each | 150.7 tok/s | llama.cpp, 157.5 |
 | DeepSeek V4.1 Flash 1214 GSQ-RCO IQ1_S | 3090 + 5060 Ti | decode, one reply of about 6,000 tokens | 30.22 tok/s | Strata, 26.82 |
 | DeepSeek V4.1 Flash 1214 UD-IQ1_M | 3090 + 5060 Ti | decode, one reply of about 11,500 tokens | 20.56 tok/s | Strata, 17.94 |

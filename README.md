@@ -12,9 +12,9 @@ On a 2019 workstation with 128 GB of RAM, started with nothing but `--model` (20
 | DeepSeek V4.1 Flash 1214, GSQ-RCO IQ1_S | 104 GB + 111 GB Engram table | RTX 3090 + RTX 5060 Ti | 544 tok/s | 25.5 tok/s |
 | NemoChonk Flash 422B, GSQ-RCO IQ2_XXS | 125 GB | RTX 3090 + RTX 5060 Ti | 159 tok/s | 19.5 tok/s |
 | Qwen 3.8 Flash, UD-Q2_0 | 70 GB | RTX 3090 | 416 tok/s | 50-52 tok/s, 57-59 with MTP |
-| Qwen 3.6 35B-A3B, UD-IQ4_XS | 18 GB | RTX 3090 | 2,726 tok/s | 136 tok/s |
+| Qwen4-35B-A3B, UD-IQ1_S | 10 GB + 12 GB n-gram table | RTX 3090 | 1,525 tok/s | 117 tok/s |
 
-Prefill was measured on prompts of about 1,500 tokens (DeepSeek: 11,045), mostly in single runs. Qwen 3.6 fits in VRAM; the others do not.
+Prefill was measured on prompts of about 1,500 tokens (DeepSeek: 11,045), mostly in single runs. Only the Qwen4-35B weights are small enough for the VRAM of these cards.
 [All models, benchmarks and test conditions](docs/supported-models.md)
 
 ## Quick start

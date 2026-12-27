@@ -15,9 +15,10 @@ speeds and output checks see [supported models and benchmarks](../supported-mode
 | MiniCPM5 15B-A2.5B | `minicpm5_moe` | [page](minicpm5-15b.md) | [`minicpm5-15b.toml`](../../configs/minicpm5-15b.toml) |
 | NemoChonk Flash 422B-A24B (Mistral 5 Flash Preview) | `nemochonk` | [page](nemochonk-flash.md) | [`nemochonk-flash.toml`](../../configs/nemochonk-flash.toml) |
 | Ornith 1.5 122B | `qwen35moe` | [page](ornith-1.5-122b.md) | [`ornith-1.5-122b.toml`](../../configs/ornith-1.5-122b.toml) |
-| Qwen 3.6 35B-A3B | `qwen35moe` | [page](qwen36-35b-a3b.md) | [`qwen36_35b_a3b_iq2m_5060_tg400.toml`](../../configs/bench/qwen36_35b_a3b_iq2m_5060_tg400.toml) |
 | Qwen 3.8 Flash | `qwen4exp` | [page](qwen38-flash.md) | [`qwen38-flash.toml`](../../configs/qwen38-flash.toml) |
 | Qwen4-35B-A3B | `qwen4exp` | no page yet | [`qwen4-35b.toml`](../../configs/qwen4-35b.toml) |
+
+**Obsolete:** [Qwen 3.6 35B-A3B](qwen36-35b-a3b.md) (`qwen35moe`) is no longer supported since 2026-12-27; use Qwen4-35B-A3B instead. Its page keeps the best results.
 
 You rarely need the profiles: `zeromoe --model <file>` sets itself up for every model except Inkling 2 Small. They fix placement and memory
 sizes for one machine, so adapt paths and sizes before using one ([tuned profiles](../running.md#tuned-profiles)).

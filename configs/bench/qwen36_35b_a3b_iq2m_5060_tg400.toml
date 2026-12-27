@@ -1,3 +1,4 @@
+# Obsolete: Qwen 3.6 is no longer supported (2026-12-27), use configs/qwen4-35b.toml. Kept to document the recorded result.
 # Matched 1-token-prefix / 400-token decode profile for the RTX 5060 Ti.
 # Context 401 matches llama-bench -pg 1,400. MTP remains disabled.
 # Set device_id, moe_ggml_device, and GPU name for a different host.

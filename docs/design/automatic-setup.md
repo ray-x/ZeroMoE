@@ -1,7 +1,7 @@
 # Automatic setup: ZeroMoE plans itself from the model file and the machine
 
 Status (2026-12-27): **DeepSeek V4.1 Flash, Qwen 3.8 Flash, GLM-5.3 Flash, GLM-5.3, Ling 3.1 Flash, MiMo V2.6 Flash
-and NemoChonk Flash set themselves up from the model path; MiniCPM5, Inkling 2 Mini, Qwen4-35B, Qwen 3.6 and Ornith start from it too.** Root keys went from 287
+and NemoChonk Flash set themselves up from the model path; MiniCPM5, Inkling 2 Mini, Qwen4-35B and Ornith start from it too.** Root keys went from 287
 to 78, of which 29 are for users and 49 advanced, `graph_*` settings from 146 to 65. Open: steps 4 and 6 and the other model families (section 8). It continues
 [config-simplification.md](config-simplification.md) (phases 0 to 2b are done) and replaces its sections 2, 3 and 6.
 
@@ -190,7 +190,7 @@ Each step ends in a commit and is compared with the recorded baseline using forc
    the others, Qwen does not (a second GPU made it 32% slower). All experts stay in RAM, except for GLM-5.3 (full): 219 GB of experts, so the least used ones are read from the drive. For Qwen and Ling the RAM limit is the experts, twice the dense weights (they are in RAM twice while loading), the draft model and 13.7 GB (the memory guard keeps 10 GiB of it free); Qwen says so when it gets less. They start from a usage
    survey: the user's own (`<model>.usage` beside the model), else the one in `data/usage/` made with a model of the same shape
    (layers and experts); Qwen models without one start from an even ranking. Results are in each model's page under
-   docs/models/. MiniCPM5, Inkling 2 Mini and `qwen35moe` (Qwen 3.6, Ornith) need no plan: their graphs fit themselves to one GPU. Open:
+   docs/models/. MiniCPM5, Inkling 2 Mini and `qwen35moe` (Ornith) need no plan: their graphs fit themselves to one GPU. Open:
    two hosts, and an expert store on a second drive (GLM-5.3, DeepSeek), which stays a manual choice. Inkling 2 Small starts from the model path, but its experts (172 GiB) do not fit in 125 GiB of RAM and a
    24 GB GPU, so it reads the disk for every token; ZeroMoE says so at the start, for any model that does not fit.
    NemoChonk and GLM Flash take the time of one expert on the CPU and on each GPU (`assist_cost_us`) from the measurement, rounded to 50 us so
