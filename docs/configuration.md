@@ -41,7 +41,8 @@ Rules:
 | `moe_cache_cpu_share` | `"auto"`: the measured CPU and PCIe speeds split the experts that are not in VRAM; `0` copies all to a GPU, `1` computes all on the CPU |
 | `kv_cache_type` | `"auto"`: the format the model was trained with (DeepSeek V4.1) |
 | `pin_file` | the expert use remembered for this model, else a shipped survey |
-| `spec_draft_model`, `spec_type`, `spec_draft_n_max` | off; naming the draft file turns it on |
+| `spec_draft_model`, `spec_type` | off; naming the draft file turns it on |
+| `spec_draft_n_max` | draft tokens per step, by model. An MTP draft for a Qwen model that fits in the VRAM of one GPU: 1 to 3, chosen for every step; a number you set is used for every step |
 | `spec_draft_cpu_moe` | `"auto"`: experts of an MTP draft on the CPU when that costs less time than the VRAM they free saves; its dense layers stay on the GPU |
 | `spec_draft_p_min` | `0` (off); Qwen: stop drafting below this probability; two hosts with a DSpark draft: 0.5, below it the draft runs again instead of using its next token |
 | `spec_draft_device` | GPU of the draft, for every kind (MTP, DFlash2, DSpark): the model's GPU; NemoChonk and DSpark take the second one |

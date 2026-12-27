@@ -25,11 +25,12 @@ This file is a log: newer measurements were added over time, and older sections 
 | Qwen 3.8 Flash | 16K prompt | 2,016-2,047 prefill, 59-60 decode, 75-78 with MTP, Q2_0 experts | 2026-11-26 | [open](#qwen-38-flash-next-q2_0-expert-artefact-single-rtx-3090-16k-prompt-plain-and-mtp-2026-11-26----current-baseline-pre-gpu_unlock-gpu_unlock-version-section-above-within-noise) |
 | Qwen 3.8 Flash | 2K prompt, long reply, host B | 97-100 tok/s with MTP, Q2_0 experts | 2026-12-25 | [open](#qwen-38-flash-next-q2_0-expert-artefact-host-b-rtx-3090-alone-2k-prompt-1500-token-reply-mtp-2026-12-25----host-b-long-reply-baseline) |
 | Qwen 3.8 Flash | 3090 + 5060 Ti | 45 tok/s with MTP, UD-IQ3_XXS | 2026-11-29 | [open](#qwen-38-flash-ud-iq3_xxs-rtx-3090--rtx-5060-ti-midtxt-mtp-n1-2026-11-29----current-baseline-two-gpu-whole-layer-decode) |
-| Qwen4-35B-A3B | decode | 121 tok/s, 151 with MTP, UD-IQ4_NL | 2026-12-06 | [open](#qwen4-35b-a3b-ud-iq4_nl-graph-native-mtp-rtx-3090-2026-12-06) |
+| Qwen4-35B-A3B | decode | 130 tok/s, 162 with MTP, UD-IQ4_NL | 2026-12-27 | [open](#speed-review-of-every-model-after-the-automatic-setup-2026-12-27) |
 | Qwen4-35B-A3B | prompt | 4,195-4,210 tok/s, UD-IQ4_NL | 2026-12-06 | [open](#qwen4-35b-a3b-ud-iq4_nl-prefill-at-146k-tokens-rtx-3090-2026-12-06) |
 | Inkling 2 Mini | decode with DSpark | 88-92 tok/s, UD-IQ3_XXS, RTX 5060 Ti | 2026-12-13 | [open](#inkling-2-dspark-our-own-draft-vocabulary-now-the-default-2026-12-13-rtx-5060-ti) |
 | MiniCPM5 15B | both | 204 decode, 6,662 prefill, IQ2_M | 2026-12-25 | [open](#minicpm5-15b-a25b-iq2_m-all-on-one-gpu-2026-12-25) |
 | NemoChonk Flash 422B | both | first baseline, GSQ-RCO IQ2_XXS; newer numbers on the model page | 2026-12-25 | [open](#nemochonk-flash-422b-a24b-preview-host-b-rtx-3090--rtx-2080-ti-2026-12-25----first-baseline) |
+| MiMo V2.6 Flash | prompt, host B | 325 tok/s with 15,634 tokens, GSQ-RCO 3-bit | 2026-12-27 | [open](#speed-review-of-every-model-after-the-automatic-setup-2026-12-27) |
 | MiMo V2.6 Flash | both | 13.4-15.7 decode, GSQ-RCO 3-bit; prefill on the model page | 2026-10-23 | [open](#mimo-v26-flash-and-the-ling-gate-2026-10-23-rtx-3090--rtx-5060-ti-ggml-027-patched-build) |
 | Ten models | started with `--model` only | see the tables | 2026-12-27 | [open](#other-models-from-the-model-path-alone-2026-12-27) |
 
@@ -3520,3 +3521,83 @@ All pages so far (26 and 27 December, same prompt, tested in a browser): UD-IQ1_
 ZeroMoE's three broken pages predate its tokenizer fix. That is too few pages to rank the engines.
 
 Results: `build_mtp_results/2026-12-27-strata-compare/` (pages, replies and scripts) and `2026-12-27-score-compare/` (`result.txt`, `result-end.txt`, scripts); logs and logits deleted.
+
+## Speed review of every model after the automatic setup (2026-12-27)
+
+Question: did the settings cleanup and the automatic setup make a model slower? Every model ran three ways on the same day: the build of 2026-12-25 (`da052d7d`) with the
+tuned config, the current code (`8e648dae`, same engine code as `200d9013`) with that config, and the current code with only `--model`. `zeromoe bench --temp 0 --verbosity 3`, one
+warm-up, performance governor. Host A unless noted.
+
+### Qwen4-35B-A3B UD-IQ4_NL, RTX 3090: the automatic setup was slower, fixed
+
+200 tokens, two runs, prompts of 68 / 1,569 / 14,577 tokens. "Fixed" is branch `perf/dynamic-drafts`.
+
+| Setup | first token, s | decode, tok/s | decode with MTP, tok/s |
+|---|---|---|---|
+| 25 Dec, `configs/qwen4-35b.toml` | 0.07 / 0.46 / 4.20 | 127-130 / 126-128 / 122 | 169-170 / 161-165 / 162-163 (1 draft) |
+| current code, the config | 0.26 / 0.57 / 4.42 | 129-130 / 128-129 / 123-124 | 170 / 163-165 / 162-164 (1 draft) |
+| automatic, before | 0.71 / 1.92 / 6.30 | 112 / 105-111 / 109 | 132-135 / 145-150 / 130-132 (3 drafts) |
+| automatic, fixed | 0.26 / 0.56 / 4.40 | 130.7 / 129.6 / 124.2 | see below |
+
+The model fits in the VRAM of one GPU, but the automatic setup treated it like the ones that do not: a set of most used experts plus a CPU step per layer (81 switches between GPU and CPU per
+token), a set that prompts cannot use, and 3 draft tokens. Now all expert layers go on the GPU. 200 forced tokens: logits bit-identical to the config's. The first token is 0.1-0.2 s later than
+on 25 December because `qwen4exp_prefill_state_handoff` was removed; it helped only without a draft and cost 0.8-1.5 GiB. UD-IQ1_S: 3,902 tok/s prefill (1,569 tokens), 138 tok/s decode.
+
+**Draft tokens per step, chosen by the engine.** MTP Q8_0, master `44892f55` plus the branch, seven texts in one launch per column, each forced to the reply of a plain run
+(300 tokens, two runs each), tok/s:
+
+| Text | 1 | 2 | 3 | chosen per step |
+|---|---|---|---|---|
+| B-tree | 153 | 145 | 123 | 150 |
+| coding task | 155 | 142 | 130 | 155 |
+| maths | 173 | 180 | 169 | 181 |
+| palindrome | 167 | 156 | 137 | 164 |
+| code review | 168 | 172 | 156 | 169 |
+| story | 150 | 142 | 124 | 150 |
+| 1,540-token prompt | 165 | 172 | 162 | 175 |
+| all texts | 161.1 | 156.9 | 140.8 | 162.5 |
+
+So the engine's choice is never more than 2% behind the best fixed length, but on average only 1% faster than one draft per step. The graphs of the other two lengths add 0.03 s to the first
+token, so short replies gain nothing. With drafts the same question at temperature 0 can get another wording, because the number of tokens verified together changes the rounding.
+
+Drafts delay the first token, since the draft model also reads the last 2,048 prompt tokens: 0.40 instead of 0.25 s with 39-57 tokens, 2.2 instead of 0.56 s with 1,540. After a 1,540-token prompt
+they save time only for replies of more than about 1,000 tokens. The build of 25 December does the same.
+
+The first version of the engine's choice was slow: the confidence of a draft was a softmax over 248K tokens with a scalar `exp` (0.98 ms per draft, now 0.08), and the slow first runs of each
+request's new graphs were learned as normal step times.
+
+**Two errors found while checking (both fixed on the same branch):**
+
+- Every request after the first started from leftovers of the previous prompt: `qwen4exp_full_graph_run()` did not clear the convolution history of the per-layer embedding
+  (`qwen4exp_ple_conv_history`) at a new prompt. One prompt of 37 tokens asked four times in one launch, the same forced reply of 16 tokens: requests 2-4 against request 1 lowest cosine
+  0.9625, logits up to 3.7 apart, another first token. Fixed: all four bit-identical, request 1 as before, speed unchanged. Models with such a layer (`ple_layer` >= 0 in the log line
+  "execute candidate") are affected; earlier comparisons with llama.cpp are only valid for the first request of a process. Qwen 3.8 Flash UD-Q2_0, RTX 3090, no drafts,
+  expert_promotion off, a 1,744-token prompt after an 83-token request against the same prompt in a fresh process, 40 forced steps: before 38 of 40 first choices equal, mean KL 0.0136,
+  maximum 0.078; fixed: identical logits, and the fresh run as before.
+- `zeromoe` with a prompt and `zeromoe bench` sent Qwen4 the prompt format of Qwen 3.8 (other reasoning line, a line break after `<think>`); the server was right. Now the tokens equal the
+  model's own template rendered with Jinja and tokenized by llama.cpp: four prompts, each with effort xhigh, high, off, and low with a system prompt.
+
+### MiniCPM5 15B-A2.5B IQ2_M and Inkling 2 Mini UD-IQ3_XXS, RTX 3090: no change
+
+MiniCPM5: 166 tok/s (25 Dec), 167-168 (config), 197-198 (automatic); prefill about 5,750 tok/s with 1,491 tokens. The config sets no temperature, so it samples at 0.7; that is
+probably the difference. Inkling: 87-88 tok/s and about 2,040 tok/s prefill in all three.
+
+### MiMo V2.6 Flash GSQ-RCO 3-bit, host B, RTX 3090: longer prompt batches
+
+64 tokens per prompt, one run each.
+
+| Setup | 1,702 tokens | 4,293 tokens | 15,634 tokens | decode | least free VRAM |
+|---|---|---|---|---|---|
+| 25 Dec, tuned config, batches of 4,096 | 172 | 222 | - | 10.7-12.5 | - |
+| automatic, batches of 2,048 | 169 | 185 | 206 | 14.1-14.2 | 1,254 MiB |
+| automatic, 4,096 and 0.65 GB more reserve (now) | 168 | 265 | 325 | 14.3 | 1,244 MiB |
+
+Repeated with 96 forced tokens, `242420b1` without and with this change, one start each: 169 / 186 / 205 against 168 / 268 / 326 tok/s, decode 14.2-14.3 against 14.0-14.1, first token
+of the longest prompt 76.7 against 48.7 s, least free VRAM 1,254 and 1,240 MiB. Compared with llama.cpp the larger batches cost no accuracy.
+
+Found on the way: MiMo's text was split by the wrong rule (up to a third more tokens). Fixed; numbers for both in `docs/models/mimo26-flash.md`, last section. `zeromoe bench` removes the line
+breaks of its prompt files, so the token counts here are those of the text on one line.
+
+### Ornith 1.5 122B UD-IQ3_XXS, host B, RTX 3090: the automatic setup is the fastest
+
+Automatic: 535 tok/s prefill (1,569 tokens), 26.3-26.4 decode. `configs/ornith-1.5-122b.toml`: 169 and 24.4-25.4; the build of 25 December stops at the second request with it.

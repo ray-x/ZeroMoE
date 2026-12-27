@@ -28,6 +28,14 @@ The inspected reference is llama.cpp
 `zeromoe --model <file>` is enough. Ornith-1.5-122B UD-IQ3_XXS, host B, RTX 3090, 1,569-token prompt, 100 tokens, one run each: 535 and 514 tok/s
 prefill, 25.8 and 25.5 tok/s decode, the same output. The output was not compared with llama.cpp at these settings.
 
+It is faster than `configs/ornith-1.5-122b.toml`. Same file and GPU, 200 tokens, one run each (2026-12-27):
+
+| | first token, 68-token prompt | prefill, 1,569-token prompt | decode |
+|---|---|---|---|
+| automatic setup | 1.6 s | 535 tok/s | 26.4, 26.3 tok/s |
+| the config, same code | 6.2 s | 169 tok/s | 25.4, 24.4 tok/s |
+| the config, build of 2026-12-25 | stopped at the second request: too little free VRAM for the decode graph | | |
+
 ## Measured on the RTX 3090 (2026-11-03)
 
 Workload: 1088-token prompt, 100 generated tokens, context 4096, 10 threads,

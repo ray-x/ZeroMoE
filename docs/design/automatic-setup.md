@@ -106,8 +106,19 @@ A batch of 8,192 needs about 2.4 GB more on the first GPU and more than 2.2 GB o
 (`configs/bench/deepseek_v41_ud_iq1m_prefill_hosta.toml`, about 1,050 tok/s on 16,384 tokens) does that with a smaller expert cache and 288 staging slots,
 at the cost of decode speed. A batch that does not fit is halved.
 
+MiMo V2.6 Flash also takes 4,096: every batch copies about 75 GB of experts, whatever its size. Host B, RTX 3090, 15,634-token prompt: 325 tok/s
+against 206 with 2,048, the same decode speed, 1.2 GB of VRAM left at the lowest point.
+
+**Does the model fit in the VRAM of one GPU?** `gpu_for_whole_model()` answers that first (experts, dense weights, the draft and 1.5 GB), and the
+`[PLAN]` lines say so. Few supported models do: Qwen4-35B, MiniCPM5 and Inkling 2 Mini on a 24 GB card. For Qwen4-35B the answer changes two things:
+the GPU computes every expert layer as a whole, without the split between VRAM and CPU that costs time even when no expert is missing, and an MTP
+draft has room for the graphs of three lengths.
+
 **Speculative decoding.** `spec_draft_model` alone turns it on; the draft file and the model family say which method it is made for
-(MTP, DFlash2 or DSpark). `spec_type = "none"` keeps it off.
+(MTP, DFlash2 or DSpark). `spec_type = "none"` keeps it off. For a Qwen model that fits in VRAM, every step drafts 1 to 3 tokens
+(`WindowPolicy`, `stepwise`): one more token is drafted when its chance of being kept, learned from the draft's confidence, is worth the time a draft
+pass and a verified row take at the present speed. `spec_draft_n_max` fixes the number. Models that do not fit keep a fixed number, because the graphs
+of the other lengths would take VRAM from the experts.
 
 **Cache content.** Start from a usage file if there is one, then let re-pinning follow the session.
 

@@ -255,7 +255,7 @@ kernels); the text is coherent in both.
 
 ## Open (2026-10-23)
 
-- llama.cpp parity passed on one short prompt (above); a long-prompt run (past the sliding window) has not been done.
+- llama.cpp parity: one short prompt (below) and one of 4,293 tokens (2026-12-27, last section).
 - The usage file knows 7,099 of 12,032 routed experts; a surveyed profile only changes the VRAM-hot set,
   because the DDR tier covers every expert (0 SSD reads in decode).
 - One 146-token prompt once stepped at ~900 ms/token and one S=12 tail chunk took 3.3 s during bring-up; neither
@@ -328,15 +328,56 @@ hold about 70 % of VRAM. Decode-route coverage vs experts in VRAM (surveyed): 3,
 ## Starting without a config (2026-12-27)
 
 `zeromoe --model <file>` is enough: survey `data/usage/mimo-2.6-flash.usage` (the combined profile), the hottest experts in VRAM, all others in
-a RAM pool that is filled at startup and leaves 20 GiB free, prompt batches of 2,048 tokens. The VRAM kept free grows with the context (235 KB
+a RAM pool that is filled at startup and leaves 20 GiB free, prompt batches of 4,096 tokens (2,048 until the change below). The VRAM kept free grows with the context (235 KB
 per token; default context 16,384). GSQ-RCO 3-bit, host B, RTX 3090 only, 1,702-token prompt, 100 tokens, each prompt run twice:
 
 | Prompt batches | expert cache | prefill tok/s | decode tok/s |
 |---|---|---|---|
 | 512 | 13.6 GB | 59.4, 59.4 | 14.24, 14.35 |
-| 2,048 (automatic) | 12.0 GB | 169, 171 | 14.18, 14.27 |
+| 2,048 (automatic at that time) | 12.0 GB | 169, 171 | 14.18, 14.27 |
 
 Checked again on 2026-12-27 after more settings became automatic: 164 tok/s prefill, 14.02 decode, the same output (one run).
 
+**Batches of 4,096 tokens (2026-12-27).** Same file and GPU, 64 tokens, one run each after a warm-up. The reserve for prompts grew by 0.65 GB with it, to keep as much VRAM free as before:
+
+| Prompt tokens | prefill 2,048 -> 4,096 | first token | decode |
+|---|---|---|---|
+| 1,702 | 169 -> 168 tok/s | 10.2 -> 10.3 s | 14.2 -> 14.3 tok/s |
+| 4,293 | 185 -> 265 tok/s | 23.6 -> 16.9 s | 14.1 -> 14.3 tok/s |
+| 15,634 | 206 -> 325 tok/s | 76.4 -> 48.7 s | 14.2 -> 14.3 tok/s |
+
+Least free VRAM 1,254 -> 1,244 MiB. The hand-tuned config of 2026-12-25 on the build of that day: 222 tok/s with 4,295 tokens, decode 10.7-12.5.
+
 No expert was read from the disk after the start; at least 1.4 GB of VRAM stayed free. The start takes about 4 minutes from host B's SATA SSD.
-Not tested: the automatic setup with a second GPU, and the output against a reference with these settings.
+Not tested: the automatic setup with a second GPU.
+
+## Wrong text splitting fixed, and accuracy on a long prompt (2026-12-27)
+
+**The error.** The file names `qwen2` as its splitting rule (`tokenizer.ggml.pre`). ZeroMoE had no rule of that name and used its generic splitter, so the
+model got more and other tokens than it was trained on, in every chat. `qwen2_pretokenize()` is llama.cpp's rule. Token counts, llama.cpp `a105b192`:
+
+| Text | llama.cpp | before | fixed |
+|---|---|---|---|
+| `core/auto_setup.cpp` | 10,668 | 14,308 | 10,668, the same ids |
+| `README.md` | 1,732 | 2,024 | 1,732, the same ids |
+| `tests/test_window_policy.cpp` | 2,440 | 2,978 | 2,440, the same ids |
+| `tools/compare_logits.py` | 479 | 689 | 479, the same ids |
+| mixed languages, digits, emoji, code | 227 | 261 | 227, the same ids |
+| this page | 6,976 | 7,763 | 6,977: a written `<think></think>` stays text, llama.cpp makes it the two special tokens |
+
+Results on this page from before the fix used the wrong tokens; the speeds per token still hold. Answer quality before and after was not compared.
+
+**Accuracy.** GSQ-RCO 3-bit, RTX 3090, the same 4,293 prompt token ids and 96 forced tokens in every run (llama.cpp: dense layers on the GPU, experts in RAM).
+"2,048" and "4,096" are ZeroMoE's prompt batches; llama.cpp ran with micro-batches of 4,400 and 2,048:
+
+| ZeroMoE | same first choice as llama.cpp | mean KL | lowest cosine |
+|---|---|---|---|
+| batches of 2,048 (master `242420b1`) | 92 and 94 of 96 | 0.0091 and 0.0083 | 0.944 and 0.943 |
+| batches of 4,096 | 94 and 96 of 96 | 0.0085 and 0.0071 | 0.941 and 0.955 |
+| llama.cpp against itself, 4,400 / 2,048 | 94 of 96 | 0.0061 | 0.944 |
+
+With the splitting fixed and the prompt's line breaks kept (4,132 tokens, as in llama.cpp), batches of 4,096 agree with llama.cpp at 93 of 96 positions, mean KL 0.0067; one run:
+328 tok/s prefill, 14.1 decode.
+
+So the larger batches cost no accuracy. The rule "cosine >= 0.999 against the control placement" holds for short prompts only: here, moving 71 of 1,321 experts out of
+VRAM gives 0.948, the other batch size 0.980, and llama.cpp misses it against itself. A repeated request is bit-identical.
