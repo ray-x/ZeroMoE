@@ -21,7 +21,9 @@
 #include "family_ops.hpp" // FamilyOps -- see StreamingEngine::family_ops below
 #include "moe_execution_strategy.hpp"
 #include "miss_balance.hpp"
-namespace zeromoe { class CpuExpertCopies; }  // memory/cpu_expert_copies.hpp
+namespace zeromoe {
+class CpuExpertCopies;
+}                                        // namespace zeromoe
 #include "dsv4_compressed_attention.hpp" // Dsv4CompressedLayerState -- see StreamingEngine::dsv4_compressed below
 #include <cuda_runtime.h>
 #include <sys/mman.h>
@@ -440,7 +442,8 @@ public:
     // DeepSeek V4.1 DDR-miss mode, reloaded at API request boundaries for
     // strategy A/B tests without rebuilding the model or cache pools.
     std::atomic<int> dsv41_decode_moe_miss_strategy{0};
-    zeromoe::graph::MissBalance miss_balance;  // rates measured at startup; used by the thread that runs the graph
+    zeromoe::graph::MissBalance
+        miss_balance;  // rates measured at startup; used by the thread that runs the graph
     int dsv41_miss_upload_device = -1;  // preferred CUDA device for decode-miss uploads (-1: round robin)
     bool dsv41_decode_upload_eft = false;  // pick the GPU whose copy_stream finishes the H2D earliest
     int dsv41_decode_cpu_reuse_window = 64;  // decode-token window for CPU-miss reuse logging
@@ -608,7 +611,8 @@ public:
     bool qwen4exp_track_router_usage = false;
     std::atomic<uint64_t> qwen4exp_usage_tracked_tokens{0};    // 0 = static hot set, 1 = observe (count misses only), 2 = promote (see EngineConfig).
     int qwen4exp_expert_promotion = 0;
-    std::shared_ptr<zeromoe::CpuExpertCopies> cpu_expert_copies;  // Qwen4Exp graph: faster copies of experts the CPU computes
+    std::shared_ptr<zeromoe::CpuExpertCopies>
+        cpu_expert_copies;  // Qwen4Exp graph: faster copies of experts the CPU computes
 
     bool qwen4exp_option_b_layer_enabled(int layer) const {
       if (!qwen4exp_option_b_committed)
@@ -1017,21 +1021,21 @@ public:
     // Graph-native Qwen4Exp MTP (EngineConfig::mtp_graph). Implies
     // qwen4exp_wide_export so the full graph publishes the draft's inputs.
  bool mtp_graph_native = false;
-    bool draft_cpu_experts = false;  // EngineConfig::spec_draft_cpu_moe, resolved
-    int mtp_draft_device = -1;  // see EngineConfig::mtp_draft_device
-    int model_device() const { return gpu_device_id >= 0 ? gpu_device_id : 0; }
-    int draft_device() const { return mtp_draft_device >= 0 ? mtp_draft_device : model_device(); }
-    // Block-drafter (DFlash2) feature capture. glm_feature_layers lists the trunk layers whose
-    // HC-collapsed outputs the graphs export; each position's row is
-    // glm_feature_layers.size() * hidden floats, concatenated in listed order.
-    // glm_feature_rows holds the prompt positions (sized by the generation loop before
-    // prefill), glm_feature_last the most recent decode step.
-    std::vector<int> glm_feature_layers;
-    std::vector<float> glm_feature_rows;
-    std::vector<float> glm_feature_last;
-    std::string dflash2_config_path;  // GLM5NEXT: optional HF config.json of the safetensors drafter
-    std::string spec_follow_tokens;   // ZEROMOE_TEACHER_FORCE_TOKEN_FILE
-    std::string spec_follow_dump;
+ bool draft_cpu_experts = false;  // EngineConfig::spec_draft_cpu_moe, resolved
+ int mtp_draft_device = -1;       // see EngineConfig::mtp_draft_device
+ int model_device() const { return gpu_device_id >= 0 ? gpu_device_id : 0; }
+ int draft_device() const { return mtp_draft_device >= 0 ? mtp_draft_device : model_device(); }
+ // Block-drafter (DFlash2) feature capture. glm_feature_layers lists the trunk layers whose
+ // HC-collapsed outputs the graphs export; each position's row is
+ // glm_feature_layers.size() * hidden floats, concatenated in listed order.
+ // glm_feature_rows holds the prompt positions (sized by the generation loop before
+ // prefill), glm_feature_last the most recent decode step.
+ std::vector<int> glm_feature_layers;
+ std::vector<float> glm_feature_rows;
+ std::vector<float> glm_feature_last;
+ std::string dflash2_config_path;  // GLM5NEXT: optional HF config.json of the safetensors drafter
+ std::string spec_follow_tokens;   // ZEROMOE_TEACHER_FORCE_TOKEN_FILE
+ std::string spec_follow_dump;
  // Request-scoped hook for preparing the Qwen4Exp draft graph after the target
  // decode graph is admitted but before full-graph prefill executes.
  bool qwen4exp_mtp_prefetch_requested = false;
@@ -1696,10 +1700,11 @@ public:
         int n_layers = model_file.architecture_config.n_layers;
         int n_exp = model_file.architecture_config.n_experts;
         if (n_layers <= 0 || n_exp <= 0) {
-            fprintf(stderr, "[WARN] one tensor per expert but architecture_config has "
-                            "n_layers=%d n_experts=%d -- cannot validate, refusing to run\n",
-                    n_layers, n_exp);
-            return false;
+          fprintf(stderr,
+                  "[WARN] one tensor per expert but architecture_config has "
+                  "n_layers=%d n_experts=%d -- cannot validate, refusing to run\n",
+                  n_layers, n_exp);
+          return false;
         }
         layer_has_mixed_expert_sizes.assign(n_layers, false);
         int mixed_layer_count = 0;
@@ -1769,10 +1774,11 @@ public:
                 const GGUFTensor *gM, *uM, *dM;
                 if (!unpacked_expert_geometry(l, e, gb, ub, db, gM, uM, dM)) {
                     if (found == 0) break;  // no experts in this layer at all -- fine, e.g. a dense-only layer
-                    fprintf(stderr, "[WARN] one tensor per expert: layer %d expert %d is missing "
-                                    "one or more of ffn_{gate,up,down}.%d.weight (found %d/%d experts for "
-                                    "this layer before this gap) -- incomplete repack, not a valid "
-                                    "'aligned unpacked' model. Stopping before any real read.\n",
+                    fprintf(stderr,
+                            "[WARN] one tensor per expert: layer %d expert %d is missing "
+                            "one or more of ffn_{gate,up,down}.%d.weight (found %d/%d experts for "
+                            "this layer before this gap) -- incomplete repack, not a valid "
+                            "'aligned unpacked' model. Stopping before any real read.\n",
                             l, e, e, found, n_exp);
                     return false;
                 }
@@ -1784,22 +1790,24 @@ public:
                     layer_mixed = true;   // real, expected for a mixed-precision layer -- not fatal
                 }
                 if (!unpacked_expert_is_tight(*gM, *uM, *dM)) {
-                    fprintf(stderr, "[WARN] one tensor per expert: layer %d expert %d's "
-                                    "gate/up/down are not physically contiguous on one file (likely split "
-                                    "across a repack output-shard boundary) -- a single-DMA read of THIS "
-                                    "expert requires it to be tight, regardless of what size any other "
-                                    "expert in the layer is. Re-run gguf_tool pack --unpack with a larger "
-                                    "--max-shard-gb so no expert straddles a shard boundary, or use the "
-                                    "default --align-only packed format.\n",
-                            l, e);
-                    return false;
+                  fprintf(stderr,
+                          "[WARN] one tensor per expert: layer %d expert %d's "
+                          "gate/up/down are not physically contiguous on one file (likely split "
+                          "across a repack output-shard boundary) -- a single-DMA read of THIS "
+                          "expert requires it to be tight, regardless of what size any other "
+                          "expert in the layer is. Re-run gguf_tool pack --unpack with a larger "
+                          "--max-shard-gb so no expert straddles a shard boundary, or use the "
+                          "default --align-only packed format.\n",
+                          l, e);
+                  return false;
                 }
             }
             if (found > 0 && found != n_exp) {
-                fprintf(stderr, "[WARN] one tensor per expert: layer %d has only %d/%d experts "
-                                "present -- incomplete repack. Stopping.\n",
-                        l, found, n_exp);
-                return false;
+              fprintf(stderr,
+                      "[WARN] one tensor per expert: layer %d has only %d/%d experts "
+                      "present -- incomplete repack. Stopping.\n",
+                      l, found, n_exp);
+              return false;
             }
             layer_has_mixed_expert_sizes[l] = layer_mixed;
             if (layer_mixed) ++mixed_layer_count;
@@ -2322,8 +2330,9 @@ public:
     // keyed by (layer, expert) so it needs no model dimensions (they are not
     // populated yet when the mirror is opened).
     // Expert pack files (expert_pack, memory/expert_pack.hpp): 4 KiB-aligned gate+up and
-    // down records per expert, read with one direct read each straight into the slab. pack_layer_ok marks the layers
-    // both files hold with the model's own geometry; every other layer reads the GGUF as before.
+    // down records per expert, read with one direct read each straight into the slab. pack_layer_ok
+    // marks the layers both files hold with the model's own geometry; every other layer reads the
+    // GGUF as before.
     zeromoe::ExpertPackFile pack_gate_up, pack_down;
     std::vector<uint8_t> pack_layer_ok;
     bool pack_layer(int layer) const {
@@ -3046,9 +3055,9 @@ public:
                  + dE->second.size_bytes / n_exp;
         }
         // Experts without a gate matrix (NemoChonk).
-        if (n_exp > 0 && gE == model_file.tensors.end() &&
-            uE != model_file.tensors.end() && dE != model_file.tensors.end())
-            return uE->second.size_bytes / n_exp + dE->second.size_bytes / n_exp;
+        if (n_exp > 0 && gE == model_file.tensors.end() && uE != model_file.tensors.end() &&
+            dE != model_file.tensors.end())
+          return uE->second.size_bytes / n_exp + dE->second.size_bytes / n_exp;
 
         if (n_exp > 0) {
             size_t max_total = 0;
@@ -3245,8 +3254,8 @@ public:
             // x16: 3.8 s -> 1.9 s per request, steady decode unchanged).  The
             // arenas (31.6 GiB for Qwen 3.8 Flash Q2_0) must fit the pinned
             // budget or the layer stays pageable.
-            const bool graph_register_enabled =
-                zeromoe::graphsettings::active_settings().family == zeromoe::graphsettings::Family::Qwen;
+            const bool graph_register_enabled = zeromoe::graphsettings::active_settings().family ==
+                                                zeromoe::graphsettings::Family::Qwen;
             if (ram_pinned_budget_bytes > 0 && graph_register_enabled) {
                 const size_t previous =
                     ram_pinned_bytes_used.fetch_add(bytes, std::memory_order_relaxed);

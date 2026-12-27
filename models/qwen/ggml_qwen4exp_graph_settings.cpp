@@ -36,14 +36,15 @@ bool qwen4exp_prefill_op_offload_enabled() {
   return settings.tun.prefill_op_offload.value != 0;
 }
 
-// Copying the experts to the GPU costs about the same for any prompt batch (3.7 s for 68 and for 712 tokens, Qwen 3.8 Flash
-// Q2_0, RTX 3090, PCIe gen3 x16); the CPU needs 1.8 s and 8.5 s. Unless the user chose, short batches stay on the CPU.
-// A prompt survey keeps the copies: its own hot set would otherwise replace the decode hot set for a short prompt.
+// Copying the experts to the GPU costs about the same for any prompt batch (3.7 s for 68 and for
+// 712 tokens, Qwen 3.8 Flash Q2_0, RTX 3090, PCIe gen3 x16); the CPU needs 1.8 s and 8.5 s. Unless
+// the user chose, short batches stay on the CPU. A prompt survey keeps the copies: its own hot set
+// would otherwise replace the decode hot set for a short prompt.
 bool qwen4exp_prefill_op_offload_for(const StreamingEngine &engine, int S) {
   const auto &tun = zeromoe::graphsettings::settings_for(zeromoe::graphsettings::Family::Qwen).tun;
-  if (tun.prefill_op_offload.value >= 0)
-    return tun.prefill_op_offload.value != 0;
-  return S >= tun.prefill_offload_min_tokens.value || !engine.qwen4exp_prefill_graph_pin_file.empty();
+  if (tun.prefill_op_offload.value >= 0) return tun.prefill_op_offload.value != 0;
+  return S >= tun.prefill_offload_min_tokens.value ||
+         !engine.qwen4exp_prefill_graph_pin_file.empty();
 }
 
 // Set once at startup by fit_global_hot_set() when every expert fits in VRAM.
@@ -52,8 +53,7 @@ static int g_all_expert_layers_on_device = 0;
 void keep_all_expert_layers_on_device(int n_layers) { g_all_expert_layers_on_device = n_layers; }
 
 int env_device_expert_layers() {
-  if (g_all_expert_layers_on_device > 0)
-    return g_all_expert_layers_on_device;
+  if (g_all_expert_layers_on_device > 0) return g_all_expert_layers_on_device;
   const auto &s = zeromoe::graphsettings::settings_for(zeromoe::graphsettings::Family::Qwen);
   long n = std::clamp(s.tun.device_expert_layers.value, 0L, 48L);
   // 0 is the explicit "no whole-layer block" sentinel (the global-pool recipe

@@ -34,8 +34,9 @@ int main(int argc, char **argv) {
     else { std::fprintf(stderr, "unknown option %s\n", k.c_str()); return 2; }
   }
   if (draft.empty() || target.empty() || vocab.empty()) {
-    std::fprintf(stderr, "usage: dflash2_replay --draft D --target SHARD --vocab V "
-                         "[--tokens 1,2,3] [--blocks N] [--device N] [--out F]\n");
+    std::fprintf(stderr,
+                 "usage: dflash2_replay --draft D --target SHARD --vocab V "
+                 "[--tokens 1,2,3] [--blocks N] [--device N] [--out F]\n");
     return 2;
   }
 

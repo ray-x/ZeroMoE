@@ -22,15 +22,18 @@ std::expected<void, std::string> EngineRunner::load_model() {
     return std::unexpected(
         "Failed to parse GGUF file or map descriptor tree structure");
   }
-  if (config.engram_model_path.empty() && detect_model_family(engine.model_file) == ModelFamily::DeepSeek_V41 &&
+  if (config.engram_model_path.empty() &&
+      detect_model_family(engine.model_file) == ModelFamily::DeepSeek_V41 &&
       !engine.model_file.tensors.count("per_layer_token_embd.weight") &&
-      std::none_of(engine.model_file.tensors.begin(), engine.model_file.tensors.end(), [](const auto &t) {
-        return t.first.find("engram_embd") != std::string::npos;
-      })) {
+      std::none_of(
+          engine.model_file.tensors.begin(), engine.model_file.tensors.end(),
+          [](const auto &t) { return t.first.find("engram_embd") != std::string::npos; })) {
     config.engram_model_path = zeromoe::find_engram_file(model_path);
     if (config.engram_model_path.empty())
-      return std::unexpected("this DeepSeek V4.1 file needs its Engram table (<model name>-engram-<type>.gguf): put it in the "
-                             "model's folder or the one above, or pass --engram-model <file>");
+      return std::unexpected(
+          "this DeepSeek V4.1 file needs its Engram table (<model name>-engram-<type>.gguf): put "
+          "it in the "
+          "model's folder or the one above, or pass --engram-model <file>");
     LOG_INFO("[AUTO] Engram table found: %s\n", config.engram_model_path.c_str());
   }
   if (!config.engram_model_path.empty()) {
@@ -112,7 +115,8 @@ std::expected<void, std::string> EngineRunner::load_model() {
       if (l < 0 || l >= (int)target_blocks)
         return std::unexpected("DSpark target layer " + std::to_string(l) +
                                " is outside the target's " + std::to_string((int)target_blocks) + " blocks");
-    // With a second host that one publishes the hidden states (run_net_master asks for them in the handshake).
+    // With a second host that one publishes the hidden states (run_net_master asks for them in the
+    // handshake).
     const bool two_hosts = !config.cluster_connect.empty() || !config.cluster_serve.empty();
     if (!two_hosts) {
       engine.spec_tap_request.layers = dc.target_layers;
@@ -135,7 +139,9 @@ std::expected<void, std::string> EngineRunner::load_model() {
     for (int l : dc.target_layers) LOG_STREAM_INFO() << " " << l;
     LOG_STREAM_INFO() << ", Markov rank " << dc.markov_rank << "\n";
     if (!two_hosts)
-      LOG_WARN("[DSPARK] DeepSeek V4.1 drafts only with a second host (cluster_connect); this run decodes without the draft\n");
+      LOG_WARN(
+          "[DSPARK] DeepSeek V4.1 drafts only with a second host (cluster_connect); this run "
+          "decodes without the draft\n");
   }
   {
     using namespace zeromoe::graphsettings;
@@ -148,7 +154,10 @@ std::expected<void, std::string> EngineRunner::load_model() {
       active = Family::Qwen;
       break;
     case ModelFamily::MiMo2: families.push_back(Family::MiMo2); active = Family::MiMo2; break;
-    case ModelFamily::NemoChonk: families.push_back(Family::NemoChonk); active = Family::NemoChonk; break;
+    case ModelFamily::NemoChonk:
+      families.push_back(Family::NemoChonk);
+      active = Family::NemoChonk;
+      break;
     case ModelFamily::BailingMoE3:
       families.push_back(Family::Ling);
       active = Family::Ling;
@@ -302,7 +311,8 @@ std::expected<void, std::string> EngineRunner::load_model() {
       // GLM-5.3 Flash: NextN draft from the separate MTP GGUF on the full-graph target (glm_graph_mtp.cpp).
       engine.qwen4exp_wide_export = false;
     } else if (fam == ModelFamily::NemoChonk && engine.mtp_graph_native) {
-      engine.qwen4exp_wide_export = false;  // draft layer from the separate MTP GGUF (nemochonk_graph_mtp.cpp)
+      engine.qwen4exp_wide_export =
+          false;  // draft layer from the separate MTP GGUF (nemochonk_graph_mtp.cpp)
     } else {
       engine.mtp_graph_native = false;  // Qwen4Exp and GLM5NEXT graph MTP only
       engine.qwen4exp_wide_export = false;
@@ -310,7 +320,8 @@ std::expected<void, std::string> EngineRunner::load_model() {
                                  engine.cluster_layer_hi >= n_layers;
       if (!glm_head_node)
         return std::unexpected(
-            "spec_type = \"draft-mtp\" is graph-native only: Qwen4Exp, GLM-5.3 Flash and NemoChonk (graph MTP) or GLM-DSA on the cluster node "
+            "spec_type = \"draft-mtp\" is graph-native only: Qwen4Exp, GLM-5.3 Flash and NemoChonk "
+            "(graph MTP) or GLM-DSA on the cluster node "
             "that owns the LM head (NextN pipeline); this model/topology has no graph MTP");
     }
   }
@@ -328,8 +339,8 @@ std::expected<void, std::string> EngineRunner::load_model() {
   // stderr as well as the log -- see the function's own comment for why.
   engine.warn_if_expert_tensors_unaligned();
 
-  // After build_model_graph for the same reason: the pack is checked against the model's expert count and per-layer
-  // tensor sizes. Before anything below loads an expert.
+  // After build_model_graph for the same reason: the pack is checked against the model's expert
+  // count and per-layer tensor sizes. Before anything below loads an expert.
   if (!config.expert_pack_gate_up.empty())
     if (std::string err = engine.open_expert_pack(config.expert_pack_gate_up, config.expert_pack_down,
                                                   config.direct_io);
@@ -455,13 +466,16 @@ std::expected<void, std::string> EngineRunner::load_model() {
                                     al_gpus);
   }
 
-  // One tensor per expert instead of one per layer: read each expert with a single request, if the file is laid out for it.
+  // One tensor per expert instead of one per layer: read each expert with a single request, if the
+  // file is laid out for it.
   if (engine.looks_like_unpacked_format()) {
     engine.unpacked_expert_format = true;
     if (!engine.sanity_check_unpacked_format()) {
       engine.unpacked_expert_format = false;
-      LOG_WARN("[MODEL] one tensor per expert, but not laid out for single reads (see above): experts are read slowly. "
-               "Repack the file with tools/gguf_tool\n");
+      LOG_WARN(
+          "[MODEL] one tensor per expert, but not laid out for single reads (see above): experts "
+          "are read slowly. "
+          "Repack the file with tools/gguf_tool\n");
     }
   }
 

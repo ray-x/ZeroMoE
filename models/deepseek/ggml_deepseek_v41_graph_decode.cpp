@@ -844,7 +844,8 @@ ggml_tensor *kvq(DecodeGraph &g, ggml_tensor *x, int format) {
   return zeromoe::dsv41::kv_apply(g.ctx, g.sched, g.cuda, x, format);
 }
 
-// The model was trained with MXFP4 index queries as well as keys; other index formats keep the queries as they are.
+// The model was trained with MXFP4 index queries as well as keys; other index formats keep the
+// queries as they are.
 ggml_tensor *index_query(DecodeGraph &g, ggml_tensor *iq) {
   const int f = g.engine->dsv41_kv_index_format;
   return f == (int)zeromoe::dsv41::KvFormat::MxFp4 ? kvq(g, iq, f) : iq;
@@ -854,7 +855,10 @@ ggml_tensor *index_query(DecodeGraph &g, ggml_tensor *iq) {
 void kv_formats_warn_host_attention(const DecodeGraph &g, int layer) {
   const auto &e = *g.engine;
   if (e.dsv41_kv_window_format || e.dsv41_kv_compressed_format || e.dsv41_kv_index_format)
-    LOG_WARN("[DSV41-KV] layer %d uses host attention: its decode keys stay F32, dsv41_kv_*_format is not applied\n", layer);
+    LOG_WARN(
+        "[DSV41-KV] layer %d uses host attention: its decode keys stay F32, dsv41_kv_*_format is "
+        "not applied\n",
+        layer);
 }
 
 // Raw-SWA attention on the device (V4.1 layers with compress ratio 0):
@@ -969,10 +973,14 @@ bool build_comp_commit(DecodeGraph &g, const QkvNodes &n, const std::string &p, 
   latent = ggml_mul(g.ctx, ggml_rms_norm(g.ctx, latent, c.eps), wnorm);
   // indexer key: RoPE-free latent -> attn_k -> k_norm -> RoPE on its tail
   auto *ik = ggml_mul(g.ctx, ggml_rms_norm(g.ctx, ggml_mul_mat(g.ctx, wik, latent), c.eps), wikn);
-  ik = kvq(g, comp_rope(g, ggml_reshape_3d(g.ctx, ik, ikd, 1, 1), cs.commit_pos, ikd - g.qk_rope, false), g.engine->dsv41_kv_index_format);
+  ik = kvq(
+      g, comp_rope(g, ggml_reshape_3d(g.ctx, ik, ikd, 1, 1), cs.commit_pos, ikd - g.qk_rope, false),
+      g.engine->dsv41_kv_index_format);
   if (!ik) return false;
   cs.ikeys_cur = ggml_set_rows(g.ctx, cs.ikeys, ggml_reshape_2d(g.ctx, ik, ikd, 1), cs.commit_row);
-  auto *key = kvq(g, comp_rope(g, ggml_reshape_3d(g.ctx, latent, qh, 1, 1), cs.commit_pos, g.qk_nope, false), g.engine->dsv41_kv_compressed_format);
+  auto *key = kvq(
+      g, comp_rope(g, ggml_reshape_3d(g.ctx, latent, qh, 1, 1), cs.commit_pos, g.qk_nope, false),
+      g.engine->dsv41_kv_compressed_format);
   if (!key) return false;
   cs.keys_cur = ggml_set_rows(g.ctx, cs.keys, ggml_reshape_2d(g.ctx, key, qh, 1), cs.commit_row);
   ggml_build_forward_expand(g.graph, cs.ikeys_cur);
@@ -1080,7 +1088,9 @@ ggml_tensor *build_comp_attention(DecodeGraph &g, const QkvNodes &n, const std::
   const int qh = g.qk_nope + g.qk_rope, W = g.raw_window, K = g.comp_topk;
   ggml_tensor *kall = g.comp_kall.at(layer);
   auto *q = comp_rope(g, ggml_reshape_3d(g.ctx, n.q, qh, g.H, 1), g.raw_pos, g.qk_nope, false);
-  auto *kv = kvq(g, comp_rope(g, ggml_reshape_3d(g.ctx, n.kv, qh, 1, 1), g.raw_pos, g.qk_nope, false), g.engine->dsv41_kv_window_format);
+  auto *kv =
+      kvq(g, comp_rope(g, ggml_reshape_3d(g.ctx, n.kv, qh, 1, 1), g.raw_pos, g.qk_nope, false),
+          g.engine->dsv41_kv_window_format);
   if (!kv) return nullptr;
   auto *w1 = ggml_set_rows(g.ctx, kall, ggml_reshape_2d(g.ctx, kv, qh, 1), g.raw_slot);
   wb_stage(g, kv, g.wb16, g.wb_win.at(layer));
@@ -1185,7 +1195,8 @@ ggml_tensor *build_raw_swa_attention_n(DecodeGraph &g, const QkvNodes &n, const 
     return ggml_rope_set_offset(t, g.qk_nope);
   };
   auto *q = rope(ggml_reshape_3d(g.ctx, n.q, qh, g.H, g.S), false);
-  auto *kv = kvq(g, rope(ggml_reshape_3d(g.ctx, n.kv, qh, 1, g.S), false), g.engine->dsv41_kv_window_format);
+  auto *kv = kvq(g, rope(ggml_reshape_3d(g.ctx, n.kv, qh, 1, g.S), false),
+                 g.engine->dsv41_kv_window_format);
   if (!kv) return nullptr;
   wb_stage_n(g, kv, g.wb16, g.wb_win.at(layer));
   auto *k = verify_window_keys(g, it->second, kv);                                   // [qh, rows, 1, S]
@@ -1226,9 +1237,13 @@ bool build_comp_commit_n(DecodeGraph &g, const QkvNodes &n, const std::string &p
   }
   latent = ggml_mul(g.ctx, ggml_rms_norm(g.ctx, latent, c.eps), wnorm);
   auto *ik = ggml_mul(g.ctx, ggml_rms_norm(g.ctx, ggml_mul_mat(g.ctx, wik, latent), c.eps), wikn);
-  ik = kvq(g, comp_rope(g, ggml_reshape_3d(g.ctx, ik, ikd, 1, S), cs.commit_pos, ikd - g.qk_rope, false), g.engine->dsv41_kv_index_format);
+  ik = kvq(
+      g, comp_rope(g, ggml_reshape_3d(g.ctx, ik, ikd, 1, S), cs.commit_pos, ikd - g.qk_rope, false),
+      g.engine->dsv41_kv_index_format);
   if (!ik) return false;
-  auto *key = kvq(g, comp_rope(g, ggml_reshape_3d(g.ctx, latent, qh, 1, S), cs.commit_pos, g.qk_nope, false), g.engine->dsv41_kv_compressed_format);
+  auto *key = kvq(
+      g, comp_rope(g, ggml_reshape_3d(g.ctx, latent, qh, 1, S), cs.commit_pos, g.qk_nope, false),
+      g.engine->dsv41_kv_compressed_format);
   if (!key) return false;
   // Per-pass copies: later queries see earlier batch keys; visibility masks
   // keep every query from seeing blocks completed after its own position.
@@ -1248,8 +1263,9 @@ bool build_indexer_n(DecodeGraph &g, const QkvNodes &n, const std::string &p, in
   auto *wq = weight(g, p + "indexer.attn_q_b.weight");
   auto *ww = weight(g, p + "indexer.proj.weight");
   if (!wq || !ww || !cs.ikeys_cur) return false;
-  auto *iq = index_query(g, comp_rope(g, ggml_reshape_3d(g.ctx, ggml_mul_mat(g.ctx, wq, n.qlr), ikd, ih, S), g.raw_pos,
-                                     ikd - g.qk_rope, false));                    // [ikd, ih, S]
+  auto *iq = index_query(
+      g, comp_rope(g, ggml_reshape_3d(g.ctx, ggml_mul_mat(g.ctx, wq, n.qlr), ikd, ih, S), g.raw_pos,
+                   ikd - g.qk_rope, false));  // [ikd, ih, S]
   if (!iq) return false;
   auto *iw = ggml_reshape_3d(g.ctx, ggml_mul_mat(g.ctx, ww, n.normed), 1, ih, S);
   auto *sc = ggml_mul_mat(g.ctx, cs.ikeys_cur, ggml_reshape_2d(g.ctx, iq, ikd, (int64_t)ih * S));
@@ -1274,7 +1290,9 @@ ggml_tensor *build_comp_attention_n(DecodeGraph &g, const QkvNodes &n, const std
   const int qh = g.qk_nope + g.qk_rope, K = g.comp_topk, S = g.S;
   ggml_tensor *kall = g.comp_kall.at(layer);
   auto *q = comp_rope(g, ggml_reshape_3d(g.ctx, n.q, qh, g.H, S), g.raw_pos, g.qk_nope, false);
-  auto *kv = kvq(g, comp_rope(g, ggml_reshape_3d(g.ctx, n.kv, qh, 1, S), g.raw_pos, g.qk_nope, false), g.engine->dsv41_kv_window_format);
+  auto *kv =
+      kvq(g, comp_rope(g, ggml_reshape_3d(g.ctx, n.kv, qh, 1, S), g.raw_pos, g.qk_nope, false),
+          g.engine->dsv41_kv_window_format);
   if (!kv) return nullptr;
   wb_stage_n(g, kv, g.wb16, g.wb_win.at(layer));
   auto *k = verify_window_keys(g, kall, kv);  // window rows; the scratch row W is overwritten below
@@ -1643,10 +1661,12 @@ bool build(DecodeGraph &g) {
         stage = std::max(stage, std::max((size_t)ggml_nelements(g.wb16), (size_t)ggml_nelements(g.wb32)));
         g.raw_stage.resize(stage);
         g.comp_stage_f32.resize(stage);
-        LOG_INFO("[DSV41-KV] key formats: window=%s compressed=%s index=%s (encoded and decoded; buffers stay F16/F32)\n",
-                 zeromoe::dsv41::kv_format_name(e.dsv41_kv_window_format),
-                 zeromoe::dsv41::kv_format_name(e.dsv41_kv_compressed_format),
-                 zeromoe::dsv41::kv_format_name(e.dsv41_kv_index_format));
+        LOG_INFO(
+            "[DSV41-KV] key formats: window=%s compressed=%s index=%s (encoded and decoded; "
+            "buffers stay F16/F32)\n",
+            zeromoe::dsv41::kv_format_name(e.dsv41_kv_window_format),
+            zeromoe::dsv41::kv_format_name(e.dsv41_kv_compressed_format),
+            zeromoe::dsv41::kv_format_name(e.dsv41_kv_index_format));
         LOG_INFO("[GGML-DSV41-DECODE] device attention: raw-SWA layers=%zu compressed layers=%zu "
                  "sources=%zu top_k=%d window=%d (%.1f MiB)\n", g.raw_k.size(), g.comp_kall.size(),
                  g.comp_src.size(), g.comp_topk, window,
@@ -2921,16 +2941,19 @@ void deepseek_v41_full_graph_decode_shutdown() {
       const uint64_t repin_cross =
           runtime_ram && runtime_ram->vram_cache
               ? runtime_ram->vram_cache->repin_cross_gpu_total : 0;
-      LOG_INFO("[DSV41-REPIN] repin_step calls=%llu total=%.3f ms mean=%.1f us/call tokens=%llu per_token=%.1f us swaps=%llu cross_gpu=%llu released_ddr=%llu\n",
-               static_cast<unsigned long long>(repin_calls),
-               static_cast<double>(repin_ns) / 1.0e6,
-               repin_calls ? static_cast<double>(repin_ns) / 1.0e3 / repin_calls : 0.0,
-               static_cast<unsigned long long>(lane_tokens),
-               lane_tokens ? static_cast<double>(repin_ns) / 1.0e3 / lane_tokens : 0.0,
-               static_cast<unsigned long long>(repin_swaps),
-               static_cast<unsigned long long>(repin_cross),
-               static_cast<unsigned long long>(
-                   runtime_ram && runtime_ram->vram_cache ? runtime_ram->vram_cache->repin_released_backups_total : 0));
+      LOG_INFO(
+          "[DSV41-REPIN] repin_step calls=%llu total=%.3f ms mean=%.1f us/call tokens=%llu "
+          "per_token=%.1f us swaps=%llu cross_gpu=%llu released_ddr=%llu\n",
+          static_cast<unsigned long long>(repin_calls), static_cast<double>(repin_ns) / 1.0e6,
+          repin_calls ? static_cast<double>(repin_ns) / 1.0e3 / repin_calls : 0.0,
+          static_cast<unsigned long long>(lane_tokens),
+          lane_tokens ? static_cast<double>(repin_ns) / 1.0e3 / lane_tokens : 0.0,
+          static_cast<unsigned long long>(repin_swaps),
+          static_cast<unsigned long long>(repin_cross),
+          static_cast<unsigned long long>(
+              runtime_ram && runtime_ram->vram_cache
+                  ? runtime_ram->vram_cache->repin_released_backups_total
+                  : 0));
     }
   }
   if (decode && decode->runs > 0)

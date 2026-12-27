@@ -44,7 +44,7 @@ struct Context {
   int rows1 = 32;
   int gate_rows = 1, up_rows = 1, down_rows = 1;
   size_t xq_row = 0, aq_row = 0;
-  int threads = 1;           // thread-private buffers exist for this many threads
+  int threads = 1;  // thread-private buffers exist for this many threads
   ggml_vec_dot_t gate_dot = nullptr, up_dot = nullptr, down_dot = nullptr;
   ggml_from_float_t quant_gu = nullptr, quant_down = nullptr;
   const zeromoe::iq2planes::Block *const *copies = nullptr;  // [expert]
@@ -130,7 +130,8 @@ void run(ggml_tensor *dst, int ith, int nth, void *userdata) {
                     *mask = dst->src[4], *gate = dst->src[5], *up = dst->src[6], *down = dst->src[7];
   const int D = c.D, FF = c.FF, topk = c.topk, S = c.S, nslots = topk * S;
   nth = std::min(nth, c.threads);
-  if (ith >= nth) return;  // cannot happen (ggml passes the real count) but keep the barrier arithmetic honest
+  if (ith >= nth)
+    return;  // cannot happen (ggml passes the real count) but keep the barrier arithmetic honest
 
   // Cold slots and the distinct cold experts, built identically by every thread (a few dozen ints).
   int slot_expert[kMaxSlots];
@@ -186,7 +187,8 @@ void run(ggml_tensor *dst, int ith, int nth, void *userdata) {
       const int ei = u / chunks1, r0 = (u % chunks1) * kSubRows;
       const char *gbase = static_cast<const char *>(gate->data) + experts[ei] * gate->nb[2] + r0 * gate->nb[1];
       const char *ubase = static_cast<const char *>(up->data) + experts[ei] * up->nb[2] + r0 * up->nb[1];
-      const zeromoe::iq2planes::Block *copy = c.copies ? __atomic_load_n(&c.copies[experts[ei]], __ATOMIC_ACQUIRE) : nullptr;
+      const zeromoe::iq2planes::Block *copy =
+          c.copies ? __atomic_load_n(&c.copies[experts[ei]], __ATOMIC_ACQUIRE) : nullptr;
       for (int n = 0; n < exp_count[ei]; ++n) {
         const int j = exp_slots[ei][n], t = j / topk;
         const uint8_t *xt = xq + static_cast<size_t>(t) * c.xq_row;
@@ -194,10 +196,12 @@ void run(ggml_tensor *dst, int ith, int nth, void *userdata) {
         if (copy) {
           const int blocks = D / 256;
           zeromoe::iq2planes::dot(D, g, copy + static_cast<size_t>(r0) * blocks, xt, kSubRows);
-          zeromoe::iq2planes::dot(D, uu, copy + static_cast<size_t>(FF + r0) * blocks, xt, kSubRows);
+          zeromoe::iq2planes::dot(D, uu, copy + static_cast<size_t>(FF + r0) * blocks, xt,
+                                  kSubRows);
         } else {
           for (int i = 0; i < kSubRows; i += c.gate_rows)
-            c.gate_dot(D, &g[i], sizeof(float), gbase + i * gate->nb[1], gate->nb[1], xt, 0, c.gate_rows);
+            c.gate_dot(D, &g[i], sizeof(float), gbase + i * gate->nb[1], gate->nb[1], xt, 0,
+                       c.gate_rows);
           for (int i = 0; i < kSubRows; i += c.up_rows)
             c.up_dot(D, &uu[i], sizeof(float), ubase + i * up->nb[1], up->nb[1], xt, 0, c.up_rows);
         }
@@ -240,14 +244,18 @@ void run(ggml_tensor *dst, int ith, int nth, void *userdata) {
 
 }  // namespace
 
-ggml_tensor *build(ggml_context *ctx, std::shared_ptr<Context> &owner, ggml_tensor *x, ggml_tensor *ids,
-                   ggml_tensor *w, ggml_tensor *remap, ggml_tensor *mask, ggml_tensor *gate, ggml_tensor *up,
-                   ggml_tensor *down, int max_threads, const zeromoe::iq2planes::Block *const *copies) {
+ggml_tensor *build(ggml_context *ctx, std::shared_ptr<Context> &owner, ggml_tensor *x,
+                   ggml_tensor *ids, ggml_tensor *w, ggml_tensor *remap, ggml_tensor *mask,
+                   ggml_tensor *gate, ggml_tensor *up, ggml_tensor *down, int max_threads,
+                   const zeromoe::iq2planes::Block *const *copies) {
   const int D = int(gate->ne[0]), FF = int(gate->ne[1]);
   const int topk = int(ids->ne[0]), S = int(ids->ne[1]);
   if (!supported(gate, up, down, topk, S) || x->ne[0] != D || x->ne[2] != S) return nullptr;
   auto c = std::make_shared<Context>();
-  c->D = D; c->FF = FF; c->topk = topk; c->S = S;
+  c->D = D;
+  c->FF = FF;
+  c->topk = topk;
+  c->S = S;
   const auto *gate_traits = ggml_get_type_traits_cpu(gate->type);
   const auto *up_traits = ggml_get_type_traits_cpu(up->type);
   const auto *down_traits = ggml_get_type_traits_cpu(down->type);

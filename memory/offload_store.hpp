@@ -185,15 +185,21 @@ inline bool pread_all(int fd, void *dst, size_t len, off_t off) {
   struct iovec v = {dst, len};
   return preadv_all(fd, &v, 1, off);
 }
-// Reads any byte range through an O_DIRECT descriptor: the enclosing 4096-aligned blocks go to a reused bounce buffer, then the
-// range is copied out. Nothing enters the page cache. False (nothing usable in dst) when the file system refuses or the read is short.
+// Reads any byte range through an O_DIRECT descriptor: the enclosing 4096-aligned blocks go to a
+// reused bounce buffer, then the range is copied out. Nothing enters the page cache. False (nothing
+// usable in dst) when the file system refuses or the read is short.
 inline bool pread_bounce(int fd_direct, void *dst, size_t len, off_t off) {
   constexpr size_t kBlock = 4096;
-  struct Buffer { void *data = nullptr; size_t size = 0; };
+  struct Buffer {
+    void *data = nullptr;
+    size_t size = 0;
+  };
   struct Pool {
     std::mutex mu;
     std::vector<Buffer> idle;
-    ~Pool() { for (Buffer &b : idle) std::free(b.data); }
+    ~Pool() {
+      for (Buffer &b : idle) std::free(b.data);
+    }
   };
   static Pool pool;
   if (fd_direct < 0) return false;
@@ -202,7 +208,10 @@ inline bool pread_bounce(int fd_direct, void *dst, size_t len, off_t off) {
   Buffer b;
   {
     std::lock_guard<std::mutex> lock(pool.mu);
-    if (!pool.idle.empty()) { b = pool.idle.back(); pool.idle.pop_back(); }
+    if (!pool.idle.empty()) {
+      b = pool.idle.back();
+      pool.idle.pop_back();
+    }
   }
   if (b.size < span) {
     std::free(b.data);
@@ -212,7 +221,8 @@ inline bool pread_bounce(int fd_direct, void *dst, size_t len, off_t off) {
   }
   size_t got = 0;
   while (got < want) {
-    const ssize_t r = ::pread(fd_direct, static_cast<char *>(b.data) + got, span - got, off - static_cast<off_t>(head) + static_cast<off_t>(got));
+    const ssize_t r = ::pread(fd_direct, static_cast<char *>(b.data) + got, span - got,
+                              off - static_cast<off_t>(head) + static_cast<off_t>(got));
     if (r < 0 && errno == EINTR) continue;
     if (r <= 0) break;
     got += static_cast<size_t>(r);
@@ -462,8 +472,9 @@ public:
   // buffered path for ~1/6 of the CPU, which matters because the CPU expert matmuls run at the same time.
   bool use_direct = false; // opt-in via ZEROMOE_GLM5NEXT_MODEL_DIRECT=1: no decode gain measured
   std::atomic<uint64_t> direct_planes{0}, buffered_planes{0};
-  // Set while the DDR pool is filled at startup: planes at any offset bypass the page cache (pread_bounce), so the load neither
-  // fills RAM with file pages next to the growing pool nor waits for the kernel to reclaim them.
+  // Set while the DDR pool is filled at startup: planes at any offset bypass the page cache
+  // (pread_bounce), so the load neither fills RAM with file pages next to the growing pool nor
+  // waits for the kernel to reclaim them.
   std::atomic<bool> bypass_page_cache{false};
   ModelReader(const ModelReader &) = delete;
   ModelReader &operator=(const ModelReader &) = delete;
@@ -477,10 +488,12 @@ public:
       fds_.push_back(fd);
       fds_dir_.push_back(::open(path.c_str(), O_RDONLY | O_DIRECT));
       for (const GgufTensorInfo &t : h.tensors) {
-        int L = 0, end = 0;  // sscanf counts the fields even when the text after them differs (ffn_gate_inp, ffn_up_shexp)
+        int L = 0, end = 0;  // sscanf counts the fields even when the text after them differs
+                             // (ffn_gate_inp, ffn_up_shexp)
         char kind[8] = {0};
         if (std::sscanf(t.name.c_str(), "blk.%d.ffn_%7[a-z]_exps.weight%n", &L, kind, &end) != 2 ||
-            end != static_cast<int>(t.name.size()) || t.dims.size() < 3) continue;
+            end != static_cast<int>(t.name.size()) || t.dims.size() < 3)
+          continue;
         int k = !std::strcmp(kind, "gate") ? 0 : !std::strcmp(kind, "up") ? 1 : !std::strcmp(kind, "down") ? 2 : -1;
         if (k < 0) continue;
         const uint64_t per = ggml_row_bytes(t.type, t.dims[0]) * t.dims[1];
@@ -524,8 +537,9 @@ public:
   bool contains(int layer, int expert) const override {
     auto it = layers_.find(layer);
     if (it == layers_.end()) return false;
-    // The gate plane is optional (experts with an up/down FFN only). A gated model whose gate tensor is missing still fails:
-    // its arena plane size is non-zero, so ExpertResidency::load() rejects the size mismatch.
+    // The gate plane is optional (experts with an up/down FFN only). A gated model whose gate
+    // tensor is missing still fails: its arena plane size is non-zero, so ExpertResidency::load()
+    // rejects the size mismatch.
     for (int k = 0; k < 3; ++k) {
       const Proj &p = it->second.p[k];
       if (k == 0 && p.fd < 0) continue;
@@ -589,7 +603,8 @@ private:
       direct_planes.fetch_add(1, std::memory_order_relaxed);
       return true;
     }
-    if (bypass_page_cache.load(std::memory_order_relaxed) && detail::pread_bounce(fd_dir, dst, len, off)) {
+    if (bypass_page_cache.load(std::memory_order_relaxed) &&
+        detail::pread_bounce(fd_dir, dst, len, off)) {
       direct_planes.fetch_add(1, std::memory_order_relaxed);
       return true;
     }
@@ -644,7 +659,10 @@ public:
         m.plane = plane_bytes[static_cast<size_t>(l)][static_cast<size_t>(k)];
         m.stride = (m.plane + kPage - 1) / kPage * kPage;
         m.len = m.stride * static_cast<uint64_t>(n_experts);
-        if (m.len == 0) { maps_.push_back(m); continue; } // no such plane (gateless experts, or a layer without experts)
+        if (m.len == 0) {
+          maps_.push_back(m);
+          continue;
+        }  // no such plane (gateless experts, or a layer without experts)
         void *p = ::mmap(nullptr, static_cast<size_t>(m.len), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (p == MAP_FAILED) { ok_ = false; m.base = nullptr; }
         else {

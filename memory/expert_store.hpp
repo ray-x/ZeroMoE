@@ -50,7 +50,8 @@ struct ExpertStoreConfig {
   bool byte_capacity = false;  // weigh entries by their real per-layer size
   bool huge_pages = false;
   bool async_loads = false;
-  bool direct_seed = false;  // fill the pool from the model shards with O_DIRECT reads, past the page cache
+  bool direct_seed =
+      false;  // fill the pool from the model shards with O_DIRECT reads, past the page cache
   const char *log_tag = "[OFFLOAD]";
   // Register never-evicted experts for DMA. Both must be set to enable it.
   std::function<bool(void *, size_t)> pin_fn;
@@ -265,12 +266,15 @@ class ExpertStore {
         cc.layer_bytes.push_back(pb[0] + pb[1] + pb[2]);
       capacity_ = (size_t)(cfg_.ddr_gib * 1024.0 * 1024.0 * 1024.0);
       cc.capacity = capacity_;
-      // Only pinned experts can go to a GPU assist, so the pinned set decides where an expert is computed, and CPU and CUDA
-      // round differently. An automatic pool follows the free RAM at startup: whole GiB keep the set equal between launches.
+      // Only pinned experts can go to a GPU assist, so the pinned set decides where an expert is
+      // computed, and CPU and CUDA round differently. An automatic pool follows the free RAM at
+      // startup: whole GiB keep the set equal between launches.
       constexpr size_t gib = size_t{1} << 30;
-      const size_t pin_bytes = static_cast<size_t>(static_cast<double>(capacity_) * cfg_.pinned_fraction);
+      const size_t pin_bytes =
+          static_cast<size_t>(static_cast<double>(capacity_) * cfg_.pinned_fraction);
       if (cfg_.pinned_fraction < 1.0 && pin_bytes > gib)
-        cc.pinned_fraction = static_cast<double>(pin_bytes / gib * gib) / static_cast<double>(capacity_);
+        cc.pinned_fraction =
+            static_cast<double>(pin_bytes / gib * gib) / static_cast<double>(capacity_);
     }
     cache_ = std::make_unique<ExpertCache>(cc);
     residency_ = std::make_unique<ExpertResidency>(*cache_, *arena_, sources);
@@ -322,8 +326,7 @@ class ExpertStore {
     if (!f)
       return;
     for (int k = 0; k < 3; ++k)
-      if (arena_->plane_bytes(layer, k))
-        cfg_.unpin_fn(arena_->ptr(layer, expert, k));
+      if (arena_->plane_bytes(layer, k)) cfg_.unpin_fn(arena_->ptr(layer, expert, k));
     f = 0;
   }
 

@@ -488,7 +488,8 @@ static bool decode_run_impl(StreamingEngine &engine, float *hidden_states, int p
     int tokens = 0;
   };
   static LayerTimer lt;
-  const bool layer_timing_on = layer_timing_env() && g.early_ready.empty();  // the early lane allows no node callback
+  const bool layer_timing_on =
+      layer_timing_env() && g.early_ready.empty();  // the early lane allows no node callback
   if (layer_timing_on) {
     lt.g = &g;
     if (lt.attn_ms.size() != (size_t)g.n_layers) {
@@ -522,10 +523,8 @@ static bool decode_run_impl(StreamingEngine &engine, float *hidden_states, int p
     ggml_backend_sched_t sched = nullptr;
   };
   static OpProf op;
-  const bool op_prof_on = Logger::instance().would_log(LogLevel::DEBUG) &&
-                          !layer_timing_on &&
-                          g.early_ready.empty() &&
-                          op.tokens < 30;
+  const bool op_prof_on = Logger::instance().would_log(LogLevel::DEBUG) && !layer_timing_on &&
+                          g.early_ready.empty() && op.tokens < 30;
   if (op_prof_on) {
     ggml_backend_sched_set_eval_callback(
         g.sched,

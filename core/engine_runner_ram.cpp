@@ -118,7 +118,9 @@ std::expected<void, std::string> EngineRunner::validate_expert_placement() {
   LOG_STREAM_INFO() << execution_scope << " prefill="
                     << prefill_policy.reason << "; decode="
                     << decode_policy.reason << "\n";
-  if (graph_owns_experts) return {};  // the warnings below are about the engine's own cache, which this graph does not use
+  if (graph_owns_experts)
+    return {};  // the warnings below are about the engine's own cache, which this graph does not
+                // use
 
   const bool mixed = vram_slots > 0 && ram_slots > 0 &&
                      vram_slots < total_slots;
@@ -166,16 +168,17 @@ std::expected<void, std::string> EngineRunner::validate_expert_placement() {
   return {};
 }
 
-// Settings the config leaves open: whether to re-pin, and how many dynamic experts keep a DDR copy so that the
-// experts, swap buffers and headroom stay under host_ram_gb. Needs the placed VRAM cache and the DDR byte budget.
-// This is an estimate: the residency plan in preload_experts() counts exactly and calls relax_repin_ddr() if needed.
+// Settings the config leaves open: whether to re-pin, and how many dynamic experts keep a DDR copy
+// so that the experts, swap buffers and headroom stay under host_ram_gb. Needs the placed VRAM
+// cache and the DDR byte budget. This is an estimate: the residency plan in preload_experts()
+// counts exactly and calls relax_repin_ddr() if needed.
 void EngineRunner::choose_repin_mode() {
-  // Strategy test isolation drops the dynamic slots without a write-back and needs a fixed pin set. The default
-  // preload (full_moe_residency_auto) relies on its own backup count.
+  // Strategy test isolation drops the dynamic slots without a write-back and needs a fixed pin set.
+  // The default preload (full_moe_residency_auto) relies on its own backup count.
   if (!config.require_full_moe_residency || config.full_moe_residency_auto || !ram_mgr.vram_cache ||
-      engine.family_ops.family != ModelFamily::DeepSeek_V41 || !gpu.topology.expert_size_class_layout ||
-      config.deepseek_v41_strategy_test_isolation || config.expert_pin_release_prewarm ||
-      config.full_moe_vram_decode_dynamic_slots > 0)
+      engine.family_ops.family != ModelFamily::DeepSeek_V41 ||
+      !gpu.topology.expert_size_class_layout || config.deepseek_v41_strategy_test_isolation ||
+      config.expert_pin_release_prewarm || config.full_moe_vram_decode_dynamic_slots > 0)
     return;
   repin_auto = !config.expert_repin_explicit;
   if (repin_auto) config.expert_repin = engine.expert_repin = true;
@@ -205,29 +208,37 @@ void EngineRunner::choose_repin_mode() {
   }
   // With a partial copy only pins fill the static slots.
   const size_t pins = std::min(static_slots, (size_t)std::max(0, config.pinned_vram_capacity));
-  if (static_slots > 0) static_bytes = (size_t)((double)static_bytes * (double)pins / (double)static_slots);
+  if (static_slots > 0)
+    static_bytes = (size_t)((double)static_bytes * (double)pins / (double)static_slots);
   for (size_t slab : slab_sizes) reserved_bytes += slab * (size_t)kFullResidencySwapTokensPerClass;
   reserved_bytes += (size_t)(config.full_moe_host_headroom_gb * 1.0e9);
   config.full_moe_ddr_backup_slots = zeromoe::memory::limit_repin_backups_by_slots(
-      zeromoe::memory::repin_ddr_backup_slots(model_bytes, dynamic_bytes + static_bytes, reserved_bytes,
-                                              ram_mgr.ram_expert_budget_bytes, max_slab, (int)dynamic_slots),
-      model_slots, dynamic_slots + pins, (size_t)std::max(0, ram_mgr.configured_total_experts), (int)dynamic_slots);
+      zeromoe::memory::repin_ddr_backup_slots(model_bytes, dynamic_bytes + static_bytes,
+                                              reserved_bytes, ram_mgr.ram_expert_budget_bytes,
+                                              max_slab, (int)dynamic_slots),
+      model_slots, dynamic_slots + pins, (size_t)std::max(0, ram_mgr.configured_total_experts),
+      (int)dynamic_slots);
   repin_backups_auto = true;
   LOG_STREAM_INFO() << "[REPIN] on: experts " << model_bytes / 1.0e9 << " GB, DDR budget "
-                    << ram_mgr.ram_expert_budget_bytes / 1.0e9 << " GB (host_ram_gb " << config.host_ram_gb << ") -> "
+                    << ram_mgr.ram_expert_budget_bytes / 1.0e9 << " GB (host_ram_gb "
+                    << config.host_ram_gb << ") -> "
                     << (config.full_moe_ddr_backup_slots
-                            ? "partial DDR copy, " + std::to_string(config.full_moe_ddr_backup_slots) + " of " +
+                            ? "partial DDR copy, " +
+                                  std::to_string(config.full_moe_ddr_backup_slots) + " of " +
                                   std::to_string(dynamic_slots) + " dynamic experts backed"
-                            : std::string("full DDR copy")) << "\n";
+                            : std::string("full DDR copy"))
+                    << "\n";
 }
 
-// The residency plan needs `excess` more DDR experts than fit. Give up automatic choices, never explicit ones: first
-// DDR backups, then re-pinning itself. Returns true if the plan should be made again; nothing is loaded yet.
+// The residency plan needs `excess` more DDR experts than fit. Give up automatic choices, never
+// explicit ones: first DDR backups, then re-pinning itself. Returns true if the plan should be made
+// again; nothing is loaded yet.
 bool EngineRunner::relax_repin_ddr(size_t excess) {
   if (config.expert_repin && repin_backups_auto && config.full_moe_ddr_backup_slots > 1) {
     const size_t backups = (size_t)config.full_moe_ddr_backup_slots;
     config.full_moe_ddr_backup_slots = (int)(backups - std::clamp<size_t>(excess, 1, backups - 1));
-    LOG_INFO("[REPIN] the residency plan needs less DDR: %d dynamic experts backed\n", config.full_moe_ddr_backup_slots);
+    LOG_INFO("[REPIN] the residency plan needs less DDR: %d dynamic experts backed\n",
+             config.full_moe_ddr_backup_slots);
     return true;
   }
   if (!config.expert_repin || !repin_auto) return false;

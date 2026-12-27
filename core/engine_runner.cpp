@@ -21,11 +21,12 @@ void EngineRunner::apply_expert_preload_default() {
       config.deepseek_v41_strategy_test_isolation)
     return;
   if (!config.ram_preload_all_experts) {
-    if (config.ram_preload_all_experts_explicit)
-      return;
+    if (config.ram_preload_all_experts_explicit) return;
     config.ram_preload_all_experts = true;
     engine.qwen_ram_preload_all_experts = true;
-    LOG_INFO("[PRELOAD-DEFAULT] ram_preload_all_experts=true (unset in the config; set it to false to start cold)\n");
+    LOG_INFO(
+        "[PRELOAD-DEFAULT] ram_preload_all_experts=true (unset in the config; set it to false to "
+        "start cold)\n");
   }
   // DeepSeek V4.1 can also keep its evictable VRAM slots filled with experts
   // that have no RAM copy, so capacity is VRAM + RAM. Leave any config that
@@ -49,8 +50,8 @@ void EngineRunner::apply_expert_preload_default() {
     // without a survey 811 / 1200 / 1700 dynamic slots decode at 10.5 / 12.9 /
     // 14.7 tok/s; with one, 964 / 1697 decode at 12.2 / 14.9.
     constexpr double evictable = 0.88;
-    const int slots = moe_layers > 0
-        ? (int)(evictable * cache_gb * 1.0e9 / (slab_sum / moe_layers)) : 0;
+    const int slots =
+        moe_layers > 0 ? (int)(evictable * cache_gb * 1.0e9 / (slab_sum / moe_layers)) : 0;
     if (slots < 2) return;
     config.full_moe_vram_dynamic_slots = slots;
   }
@@ -61,14 +62,19 @@ void EngineRunner::apply_expert_preload_default() {
   // init_host_and_gpu() already copied these two from the config.
   ram_mgr.move_on_promotion = false;
   gpu.topology.reserve_vram_swap_spares = true;
-  LOG_INFO("[PRELOAD-DEFAULT] filling VRAM and host RAM with different experts: dynamic VRAM slots=%d, "
-           "RAM backups=%d\n", config.full_moe_vram_dynamic_slots, config.full_moe_ddr_backup_slots);
+  LOG_INFO(
+      "[PRELOAD-DEFAULT] filling VRAM and host RAM with different experts: dynamic VRAM slots=%d, "
+      "RAM backups=%d\n",
+      config.full_moe_vram_dynamic_slots, config.full_moe_ddr_backup_slots);
 }
 
 // The VRAM cache cannot run the default plan: undo it before anything is loaded.
 void EngineRunner::drop_auto_full_residency(const std::string &why) {
-  LOG_WARN("[PRELOAD-DEFAULT] cannot fill the evictable VRAM slots (%s); preloading pinned VRAM experts and host RAM "
-           "only\n", why.c_str());
+  LOG_WARN(
+      "[PRELOAD-DEFAULT] cannot fill the evictable VRAM slots (%s); preloading pinned VRAM experts "
+      "and host RAM "
+      "only\n",
+      why.c_str());
   config.require_full_moe_residency = false;
   config.full_moe_residency_auto = false;
   config.full_moe_ddr_backup_slots = 0;
@@ -83,7 +89,8 @@ void EngineRunner::drop_auto_full_residency(const std::string &why) {
     ram_mgr.vram_cache->release_ddr_backup = nullptr;
     if (config.vram_evict_demote_to_ram)
       ram_mgr.vram_cache->on_vram_evict = [this](const VramEvictNotification &info) {
-        ram_mgr.demote_from_vram(engine, info.old_layer, info.old_expert, info.device_ptr, info.bytes, info.gpu_id);
+        ram_mgr.demote_from_vram(engine, info.old_layer, info.old_expert, info.device_ptr,
+                                 info.bytes, info.gpu_id);
       };
   }
 }
@@ -264,8 +271,7 @@ std::expected<void, std::string> EngineRunner::run() {
   if (auto result = load_model(); !result)
     return result;
   measure_setup_facts();
-  if (config.plan_only)
-    return {};
+  if (config.plan_only) return {};
   if (auto result = resolve_cuda_moe_graph_policy(); !result)
     return result;
   apply_expert_preload_default();
@@ -444,9 +450,12 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
   engine.dsv41_decode_prefetch_layers = config.deepseek_decode_prefetch_layers;
   engine.dsv41_prefill_expert_rounds = config.deepseek_prefill_expert_rounds;
   engine.dsv41_prefill_helper_slots = config.deepseek_prefill_helper_slots;
-  engine.dsv41_kv_window_format = zeromoe::dsv41::kv_format_from_name(config.dsv41_kv_window_format.c_str());
-  engine.dsv41_kv_compressed_format = zeromoe::dsv41::kv_format_from_name(config.dsv41_kv_compressed_format.c_str());
-  engine.dsv41_kv_index_format = zeromoe::dsv41::kv_format_from_name(config.dsv41_kv_index_format.c_str());
+  engine.dsv41_kv_window_format =
+      zeromoe::dsv41::kv_format_from_name(config.dsv41_kv_window_format.c_str());
+  engine.dsv41_kv_compressed_format =
+      zeromoe::dsv41::kv_format_from_name(config.dsv41_kv_compressed_format.c_str());
+  engine.dsv41_kv_index_format =
+      zeromoe::dsv41::kv_format_from_name(config.dsv41_kv_index_format.c_str());
   engine.dsv41_prefill_graph_staging_slots = config.deepseek_prefill_graph_staging_slots;
   engine.dsv41_prefill_graph_attn_sub = config.deepseek_prefill_graph_attn_sub;
   engine.dsv41_prefill_graph_moe_sub = config.deepseek_prefill_graph_moe_sub;
@@ -455,11 +464,16 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
   engine.inkling_draft_checkpoint = config.inkling_draft_checkpoint;
   engine.inkling_expert_placement = config.inkling_expert_placement;
   {
-    // "auto": split DDR misses between the CPU lane and uploads when the lane is on, else upload every miss. "balance"
-    // (automatic setup): a miss goes to the CPU or the GPU link that finishes it first.
+    // "auto": split DDR misses between the CPU lane and uploads when the lane is on, else upload
+    // every miss. "balance" (automatic setup): a miss goes to the CPU or the GPU link that finishes
+    // it first.
     const std::string &want = config.deepseek_v41_decode_moe_strategy;
     const bool cpu_lane = zeromoe::graphsettings::active_settings().tun.cache_moe_cpu_cold_decode.value != 0;
-    const int strategy = want == "cpu" ? 1 : want == "split" ? 2 : cpu_lane && want == "balance" ? 3 : cpu_lane && want == "auto" ? 2 : 0;
+    const int strategy = want == "cpu"                   ? 1
+                         : want == "split"               ? 2
+                         : cpu_lane && want == "balance" ? 3
+                         : cpu_lane && want == "auto"    ? 2
+                                                         : 0;
     engine.dsv41_decode_moe_miss_strategy.store(strategy, std::memory_order_relaxed);
   }
   engine.dsv41_strategy_test_isolation =
@@ -507,14 +521,19 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
   engine.mtp_draft_device = config.mtp_draft_device;
   engine.draft_cpu_experts = config.spec_draft_cpu_moe > 0;
   if (config.dflash2_enabled) {  // the draft's own description, when its folder has one
-    const auto path = std::filesystem::path(config.dflash2_model_path).parent_path() / "config.json";
+    const auto path =
+        std::filesystem::path(config.dflash2_model_path).parent_path() / "config.json";
     std::ifstream in(path);
     const std::string text((std::istreambuf_iterator<char>(in)), {});
-    if (text.find("target_layer_ids") != std::string::npos) engine.dflash2_config_path = path.string();
+    if (text.find("target_layer_ids") != std::string::npos)
+      engine.dflash2_config_path = path.string();
   }
-  // Token files for comparing runs on the same text, as in normal decoding: a draft run emits the given tokens (greedy only).
-  if (const char *path = zeromoe::graphcfg::env("ZEROMOE_TEACHER_FORCE_TOKEN_FILE")) engine.spec_follow_tokens = path;
-  if (const char *path = zeromoe::graphcfg::env("ZEROMOE_GENERATED_TOKEN_FILE")) engine.spec_follow_dump = path;
+  // Token files for comparing runs on the same text, as in normal decoding: a draft run emits the
+  // given tokens (greedy only).
+  if (const char *path = zeromoe::graphcfg::env("ZEROMOE_TEACHER_FORCE_TOKEN_FILE"))
+    engine.spec_follow_tokens = path;
+  if (const char *path = zeromoe::graphcfg::env("ZEROMOE_GENERATED_TOKEN_FILE"))
+    engine.spec_follow_dump = path;
   engine.mtp_draft_tokens = config.mtp_draft_tokens;
   engine.mtp_draft_dynamic = config.mtp_draft_dynamic;
   engine.dflash2_enabled = config.dflash2_enabled;
@@ -529,8 +548,7 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
 
 std::expected<void, std::string> EngineRunner::init_host_and_gpu() {
   static MemoryGuard g_mem_guard;
-  if (config.mem_guard)
-    g_mem_guard.start(config.mem_guard_poll_ms, config.mem_guard_swapout_mib_s);
+  if (config.mem_guard) g_mem_guard.start(config.mem_guard_poll_ms, config.mem_guard_swapout_mib_s);
   // Graph-owned expert arenas and the legacy RAM-tier slabs are allocated by
   // different subsystems.  Configure one process-wide admission ceiling so
   // a graph source allocation cannot silently sit outside host_ram_gb.  For

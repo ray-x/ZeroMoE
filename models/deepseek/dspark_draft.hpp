@@ -25,7 +25,8 @@ using DraftResult = zeromoe::spec::DraftBlock;  // tokens, confidence head per s
 
 // Load-time options.
 struct DraftOptions {
-  // Count the routed experts per stage (Draft::expert_histogram()); the offline replay tool uses it.
+  // Count the routed experts per stage (Draft::expert_histogram()); the offline replay tool uses
+  // it.
   bool expert_stats = false;
   // Read tensor data with O_DIRECT (the engine's direct_io).
   bool direct_io = false;

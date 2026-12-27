@@ -1,5 +1,5 @@
-// Splitter unit checks. With arguments MODEL TEXT_FILE it prints the token ids of TEXT_FILE, one per line, for
-// comparison with llama-tokenize --ids --no-bos --no-parse-special.
+// Splitter unit checks. With arguments MODEL TEXT_FILE it prints the token ids of TEXT_FILE, one
+// per line, for comparison with llama-tokenize --ids --no-bos --no-parse-special.
 #include "gguf_loader.hpp"
 #include "gguf_tokenizer.hpp"
 
@@ -20,9 +20,13 @@ int main(int argc, char **argv) {
   }
   int failures = 0;
   auto check = [&](const std::string &text, const Chunks &expected) {
-    if (tekken_num3_pretokenize(text) != expected) { std::fprintf(stderr, "FAIL: %s\n", text.c_str()); ++failures; }
+    if (tekken_num3_pretokenize(text) != expected) {
+      std::fprintf(stderr, "FAIL: %s\n", text.c_str());
+      ++failures;
+    }
   };
-  check("Hello... 1234567\n", {"Hello", "...", " ", "1", "234", "567", "\n"});  // digits group from the right
+  check("Hello... 1234567\n",
+        {"Hello", "...", " ", "1", "234", "567", "\n"});  // digits group from the right
   check("12 1234", {"12", " ", "1", "234"});
   check("a  b", {"a", " ", " b"});
   check("camelCase HTTPServer", {"camel", "Case", " HTTPServer"});

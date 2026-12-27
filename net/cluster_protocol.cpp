@@ -230,8 +230,9 @@ std::string hello_incompatibility(const HelloInfo &m, const HelloInfo &w) {
   if (m.context != w.context) return num("context size", m.context, w.context);
   for (std::uint32_t l : m.tap_layers)
     if (l < m.split_layer || l >= m.n_layers)
-      return "the draft reads layer " + std::to_string(l) + ", which the worker does not run (it has layers " +
-             std::to_string(m.split_layer) + " to " + std::to_string(m.n_layers - 1) + ")";
+      return "the draft reads layer " + std::to_string(l) +
+             ", which the worker does not run (it has layers " + std::to_string(m.split_layer) +
+             " to " + std::to_string(m.n_layers - 1) + ")";
   return {};
 }
 

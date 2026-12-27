@@ -116,44 +116,55 @@ std::vector<Segment> render_qwen4(const Request &request, bool thinking, const s
 
 // Ling 3.1's own template ("Bailing V3"), without tools. messages.front() is the system message.
 std::vector<Segment> render_bailing(const std::vector<Message> &messages, bool thinking) {
-    std::vector<Segment> out;
-    auto text = [&](std::string s) { if (!s.empty()) out.push_back({Marker::Text, std::move(s)}); };
-    auto mark = [&](Marker m) { out.push_back({m, {}}); };
-    auto role = [&](const char *name) { mark(Marker::RoleOpen); text(name); mark(Marker::RoleClose); };
-    auto strip = [](std::string s, bool both) {
-        s.erase(0, std::min(s.find_first_not_of('\n'), s.size()));
-        if (both) s.erase(s.find_last_not_of('\n') + 1);
-        return s;
-    };
-    for (size_t i = 0; i < messages.size(); ++i) {
-        const auto &m = messages[i];
-        std::string content, reasoning;
-        for (const auto &b : m.blocks) {
-            if (b.type == BlockType::Text) content += b.text;
-            else if (b.type == BlockType::Thinking) reasoning += b.text;
-            else throw ApiError(400, b.type == BlockType::ToolUse ? "unsupported tool history" : "unsupported tool result");
-        }
-        if (m.role == "assistant") {
-            role("ASSISTANT");
-            text("\n");
-            mark(Marker::ThinkStart);
-            text(strip(reasoning, true));
-            mark(Marker::ThinkEnd);
-            text(reasoning.empty() ? content : strip(content, false));
-        } else {
-            role(m.role == "system" ? "SYSTEM" : "HUMAN");
-            if (i == 0 && content.find("detailed thinking on") == std::string::npos &&
-                content.find("detailed thinking off") == std::string::npos)
-                content += (content.empty() ? "" : "\n") + std::string(thinking ? "detailed thinking on" : "detailed thinking off");
-            text(content);
-        }
-        mark(Marker::RoleEnd);
+  std::vector<Segment> out;
+  auto text = [&](std::string s) {
+    if (!s.empty()) out.push_back({Marker::Text, std::move(s)});
+  };
+  auto mark = [&](Marker m) { out.push_back({m, {}}); };
+  auto role = [&](const char *name) {
+    mark(Marker::RoleOpen);
+    text(name);
+    mark(Marker::RoleClose);
+  };
+  auto strip = [](std::string s, bool both) {
+    s.erase(0, std::min(s.find_first_not_of('\n'), s.size()));
+    if (both) s.erase(s.find_last_not_of('\n') + 1);
+    return s;
+  };
+  for (size_t i = 0; i < messages.size(); ++i) {
+    const auto &m = messages[i];
+    std::string content, reasoning;
+    for (const auto &b : m.blocks) {
+      if (b.type == BlockType::Text)
+        content += b.text;
+      else if (b.type == BlockType::Thinking)
+        reasoning += b.text;
+      else
+        throw ApiError(400, b.type == BlockType::ToolUse ? "unsupported tool history"
+                                                         : "unsupported tool result");
     }
-    role("ASSISTANT");
-    text("\n");
-    mark(Marker::ThinkStart);
-    if (!thinking) mark(Marker::ThinkEnd);
-    return out;
+    if (m.role == "assistant") {
+      role("ASSISTANT");
+      text("\n");
+      mark(Marker::ThinkStart);
+      text(strip(reasoning, true));
+      mark(Marker::ThinkEnd);
+      text(reasoning.empty() ? content : strip(content, false));
+    } else {
+      role(m.role == "system" ? "SYSTEM" : "HUMAN");
+      if (i == 0 && content.find("detailed thinking on") == std::string::npos &&
+          content.find("detailed thinking off") == std::string::npos)
+        content += (content.empty() ? "" : "\n") +
+                   std::string(thinking ? "detailed thinking on" : "detailed thinking off");
+      text(content);
+    }
+    mark(Marker::RoleEnd);
+  }
+  role("ASSISTANT");
+  text("\n");
+  mark(Marker::ThinkStart);
+  if (!thinking) mark(Marker::ThinkEnd);
+  return out;
 }
 }
 
@@ -172,8 +183,9 @@ std::vector<Segment> render_chat(const Request &request, TemplateKind kind, bool
     if (!request.tools.empty() && kind != TemplateKind::Qwen)
         throw ApiError(400, "tool rendering is only supported for Qwen ChatML");
     if (kind == TemplateKind::Bailing) {
-        if (messages.empty() || messages.front().role != "system") messages.insert(messages.begin(), {"system", {}});
-        return render_bailing(messages, thinking);
+      if (messages.empty() || messages.front().role != "system")
+        messages.insert(messages.begin(), {"system", {}});
+      return render_bailing(messages, thinking);
     }
     if (kind == TemplateKind::Qwen) {
         std::string instructions;
@@ -242,7 +254,8 @@ std::vector<Segment> render_chat(const Request &request, TemplateKind kind, bool
                 mark(Marker::ImEnd);
                 if (kind == TemplateKind::Qwen) text("\n");
             }
-        } else if (kind == TemplateKind::DeepSeek && m.role == "assistant") mark(Marker::Eos);
+        } else if (kind == TemplateKind::DeepSeek && m.role == "assistant")
+          mark(Marker::Eos);
     }
     if (kind == TemplateKind::Qwen || kind == TemplateKind::MiMo) {
         mark(Marker::ImStart);
@@ -251,7 +264,10 @@ std::vector<Segment> render_chat(const Request &request, TemplateKind kind, bool
             mark(Marker::ThinkStart);
             text(thinking ? "\n" : "\n\n");
             if (!thinking) { mark(Marker::ThinkEnd); text("\n\n"); }
-        } else if (!thinking) { mark(Marker::ThinkStart); mark(Marker::ThinkEnd); }
+        } else if (!thinking) {
+          mark(Marker::ThinkStart);
+          mark(Marker::ThinkEnd);
+        }
     } else {
         mark(Marker::Assistant);
         if (kind == TemplateKind::Glm) text("\n");

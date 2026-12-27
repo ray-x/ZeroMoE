@@ -386,7 +386,8 @@ void qwen4exp_graph_mtp_prefill_begin(StreamingEngine &engine) {
   options.cpu_threads = engine.omp_max_threads;
   constexpr size_t kDecodeAdmissionHeadroom = size_t{1} << 30;
   size_t free_bytes = 0, total_bytes = 0;
-  const bool measured = cudaSetDevice(options.device) == cudaSuccess && cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess;
+  const bool measured = cudaSetDevice(options.device) == cudaSuccess &&
+                        cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess;
   cudaSetDevice(engine.model_device());  // the draft may live on another GPU
   if (!measured || free_bytes < options.device_budget + kDecodeAdmissionHeadroom) {
     LOG_INFO("[MTP-GRAPH-PREFETCH] skipped: free=%.2f GiB, need at least %.2f GiB "
@@ -618,8 +619,8 @@ bool qwen4exp_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
     LOG_INFO("[MTP-GRAPH] gate=%.3f gated_rounds=%llu verify widths S=2..4: %ld,%ld,%ld\n",
              engine.mtp_gate, (unsigned long long)stats.gated_rounds, wr[2], wr[3], wr[4]);
     if (config.policy)
-      LOG_INFO("[MTP-GRAPH] step ms for 1 to 3 drafts: %.2f %.2f %.2f\n", policy->cost(2), policy->cost(3),
-               window > 3 ? policy->cost(4) : 0.0);
+      LOG_INFO("[MTP-GRAPH] step ms for 1 to 3 drafts: %.2f %.2f %.2f\n", policy->cost(2),
+               policy->cost(3), window > 3 ? policy->cost(4) : 0.0);
     qwen4exp_full_graph_window_pool_reset();
     engine.qwen4exp_window_widths.clear();
   }
@@ -747,10 +748,8 @@ bool qwen4exp_graph_dflash2_run(StreamingEngine &engine, RAMSafetyManager &ram_m
   {
     std::string load_err;
     for (const auto &shard : engine.model_file.shard_paths) {
-      draft = zeromoe::dflash2::Draft::load(engine.dflash2_model_path, shard,
-                                            engine.draft_device(),
-                                            load_err, engine.dflash2_vocab,
-                                            engine.dflash2_weights);
+      draft = zeromoe::dflash2::Draft::load(engine.dflash2_model_path, shard, engine.draft_device(),
+                                            load_err, engine.dflash2_vocab, engine.dflash2_weights);
       if (draft) break;
     }
     cudaSetDevice(engine.model_device());  // the draft may live on another GPU

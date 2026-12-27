@@ -3652,9 +3652,10 @@ public:
     for (auto &layer_slots : engine.layers_experts)
       for (auto &slot : layer_slots)
         if (slot.expert_id != -1) slots.push_back(&slot);
-    std::stable_sort(slots.begin(), slots.end(), [](const MoEExpertBlock *a, const MoEExpertBlock *b) {
-      return a->last_used_clock < b->last_used_clock;
-    });
+    std::stable_sort(slots.begin(), slots.end(),
+                     [](const MoEExpertBlock *a, const MoEExpertBlock *b) {
+                       return a->last_used_clock < b->last_used_clock;
+                     });
     uint64_t clock = 0;
     for (MoEExpertBlock *slot : slots) slot->last_used_clock = ++clock;
     global_clock = std::max(global_clock, clock);

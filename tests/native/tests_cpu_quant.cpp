@@ -533,102 +533,102 @@ bool test_cpu_iq_matmul_paths() {
     for (float &v : x) v = dist(rng);
 
     bool ok = true;
-    for (GGUFType type : {GGUFType::IQ1_M, GGUFType::IQ2_XXS,
-                          GGUFType::IQ3_XXS, GGUFType::Q2_0,
-                          GGUFType::Q1_0}) {
-        const int rb = row_bytes(type, I);
-        std::vector<float> wf((size_t)O * I);
-        for (float &v : wf) v = dist(rng);
-        std::vector<uint8_t> w((size_t)O * rb);
-        bool quantized = true;
-        for (int o = 0; o < O; ++o) {
-            if (!ggml_quantize_row_ref(
-                    (uint32_t)type, wf.data() + (size_t)o * I,
-                    w.data() + (size_t)o * rb, I)) {
-                quantized = false;
-                break;
-            }
+    for (GGUFType type :
+         {GGUFType::IQ1_M, GGUFType::IQ2_XXS, GGUFType::IQ3_XXS, GGUFType::Q2_0, GGUFType::Q1_0}) {
+      const int rb = row_bytes(type, I);
+      std::vector<float> wf((size_t)O * I);
+      for (float &v : wf) v = dist(rng);
+      std::vector<uint8_t> w((size_t)O * rb);
+      bool quantized = true;
+      for (int o = 0; o < O; ++o) {
+        if (!ggml_quantize_row_ref((uint32_t)type, wf.data() + (size_t)o * I,
+                                   w.data() + (size_t)o * rb, I)) {
+          quantized = false;
+          break;
         }
-        if (!quantized) {
-            std::cout << "  -> " << gpu_type_name(type)
-                      << ": SKIPPED (reference quantizer unavailable)\n";
-            continue;
-        }
-        std::vector<float> reference((size_t)S * O, 0.0f);
-        std::vector<float> actual((size_t)S * O, 0.0f);
-        ok = exact_iq_matmul_reference(type, w.data(), x.data(),
-                                       reference.data(), S, I, O) && ok;
-        ok = cpu_quant_matmul(type, w.data(), x.data(), actual.data(), S, I,
-                              O) && ok;
-        // IQ2/3's default fused path is intended to reproduce GGML's
-        // dequantized FP32 dot. IQ1_M's default path is the same exact
-        // fallback; its optional Q8_K path is tested separately below.
-        ok = compare_iq_outputs(gpu_type_name(type), actual.data(),
-                                reference.data(), actual.size(), 2e-3f,
-                                2e-3f) && ok;
+      }
+      if (!quantized) {
+        std::cout << "  -> " << gpu_type_name(type)
+                  << ": SKIPPED (reference quantizer unavailable)\n";
+        continue;
+      }
+      std::vector<float> reference((size_t)S * O, 0.0f);
+      std::vector<float> actual((size_t)S * O, 0.0f);
+      ok = exact_iq_matmul_reference(type, w.data(), x.data(), reference.data(), S, I, O) && ok;
+      ok = cpu_quant_matmul(type, w.data(), x.data(), actual.data(), S, I, O) && ok;
+      // IQ2/3's default fused path is intended to reproduce GGML's
+      // dequantized FP32 dot. IQ1_M's default path is the same exact
+      // fallback; its optional Q8_K path is tested separately below.
+      ok = compare_iq_outputs(gpu_type_name(type), actual.data(), reference.data(), actual.size(),
+                              2e-3f, 2e-3f) &&
+           ok;
 
-        // The kernel for every format without its own: ggml's CPU dot, with activations rounded to 8 bits.
-        {
-            std::vector<float> any((size_t)O, 0.0f), own((size_t)O, 0.0f);
-            float *any_out = any.data(), *own_out = own.data();
-            const float *in = x.data();
-            const uint8_t *rows = w.data();
-            ok = ggml_matmul_grouped((uint32_t)type, &any_out, &in, &rows, 1, I, O) &&
-                 compare_iq_outputs("ggml matmul vs exact", any.data(), reference.data(), any.size(), 0.15f, 0.08f) && ok;
-            if (type == GGUFType::IQ2_XXS)
-                ok = matmul_iq2_xxs_ggml_q8k_grouped(&own_out, x.data(), &rows, 1, 1, I, O) &&
-                     compare_iq_outputs("ggml matmul vs own kernel", any.data(), own.data(), any.size(), 1e-5f, 1e-5f) && ok;
-        }
+      // The kernel for every format without its own: ggml's CPU dot, with activations rounded to 8
+      // bits.
+      {
+        std::vector<float> any((size_t)O, 0.0f), own((size_t)O, 0.0f);
+        float *any_out = any.data(), *own_out = own.data();
+        const float *in = x.data();
+        const uint8_t *rows = w.data();
+        ok = ggml_matmul_grouped((uint32_t)type, &any_out, &in, &rows, 1, I, O) &&
+             compare_iq_outputs("ggml matmul vs exact", any.data(), reference.data(), any.size(),
+                                0.15f, 0.08f) &&
+             ok;
+        if (type == GGUFType::IQ2_XXS)
+          ok = matmul_iq2_xxs_ggml_q8k_grouped(&own_out, x.data(), &rows, 1, 1, I, O) &&
+               compare_iq_outputs("ggml matmul vs own kernel", any.data(), own.data(), any.size(),
+                                  1e-5f, 1e-5f) &&
+               ok;
+      }
 
-        if (type == GGUFType::IQ1_M) {
-            std::vector<float> q8k((size_t)S * O, 0.0f);
-            const bool q8k_ok = matmul_iq1_m_ggml_q8k(
-                q8k.data(), x.data(), w.data(), S, I, O);
-            bool q8k_matches = q8k_ok;
-            if (q8k_ok) {
-                // Q8_K activation quantization is intentionally lossy, so
-                // use a broad numerical bound here. A row/stride bug is much
-                // larger than this and is exactly what this test is meant to
-                // catch; the grouped consistency check below is strict.
-                q8k_matches = compare_iq_outputs(
-                    "IQ1_M ggml Q8_K vs exact", q8k.data(), reference.data(),
-                    q8k.size(), 0.15f, 0.08f);
-            }
-            ok = q8k_matches && ok;
-
-            // The experimental AVX-512-width probe must agree with GGML's
-            // production AVX2-width Q8_K result before it is allowed into the
-            // Qwen grouped CPU path.  A mismatch here means an IQ1_M packing,
-            // sign, or scale-porting error rather than normal Q8_K loss.
-            std::vector<float> avx512_q8k((size_t)S * O, 0.0f);
-            float *avx512_out = avx512_q8k.data();
-            const uint8_t *avx512_w = w.data();
-            const bool avx512_ok = matmul_iq1_m_avx512_q8k_grouped(
-                &avx512_out, x.data(), &avx512_w, 1, S, I, O);
-            if (avx512_ok) {
-                ok = compare_iq_outputs(
-                         "IQ1_M AVX-512 Q8_K vs GGML Q8_K", avx512_q8k.data(),
-                         q8k.data(), q8k.size(), 2e-4f, 2e-4f) &&
-                     ok;
-            } else {
-                std::cout << "  -> IQ1_M AVX-512 Q8_K: SKIPPED (ISA/build unavailable)\n";
-            }
+      if (type == GGUFType::IQ1_M) {
+        std::vector<float> q8k((size_t)S * O, 0.0f);
+        const bool q8k_ok = matmul_iq1_m_ggml_q8k(q8k.data(), x.data(), w.data(), S, I, O);
+        bool q8k_matches = q8k_ok;
+        if (q8k_ok) {
+          // Q8_K activation quantization is intentionally lossy, so
+          // use a broad numerical bound here. A row/stride bug is much
+          // larger than this and is exactly what this test is meant to
+          // catch; the grouped consistency check below is strict.
+          q8k_matches = compare_iq_outputs("IQ1_M ggml Q8_K vs exact", q8k.data(), reference.data(),
+                                           q8k.size(), 0.15f, 0.08f);
         }
+        ok = q8k_matches && ok;
+
+        // The experimental AVX-512-width probe must agree with GGML's
+        // production AVX2-width Q8_K result before it is allowed into the
+        // Qwen grouped CPU path.  A mismatch here means an IQ1_M packing,
+        // sign, or scale-porting error rather than normal Q8_K loss.
+        std::vector<float> avx512_q8k((size_t)S * O, 0.0f);
+        float *avx512_out = avx512_q8k.data();
+        const uint8_t *avx512_w = w.data();
+        const bool avx512_ok =
+            matmul_iq1_m_avx512_q8k_grouped(&avx512_out, x.data(), &avx512_w, 1, S, I, O);
+        if (avx512_ok) {
+          ok = compare_iq_outputs("IQ1_M AVX-512 Q8_K vs GGML Q8_K", avx512_q8k.data(), q8k.data(),
+                                  q8k.size(), 2e-4f, 2e-4f) &&
+               ok;
+        } else {
+          std::cout << "  -> IQ1_M AVX-512 Q8_K: SKIPPED (ISA/build unavailable)\n";
+        }
+      }
     }
 
     // An expert format without a CPU kernel must stop the request, not leave zeros.
     {
-        GGUFTensor unknown;
-        unknown.type = static_cast<GGUFType>(9999);
-        std::vector<uint8_t> none(64);
-        std::vector<float> in(I, 1.0f), out(I), gate(I), up(I);
-        bool stopped = false;
-        try {
-            expert_ffn_cpu(in.data(), out.data(), none.data(), unknown, none.data(), unknown, none.data(), unknown,
-                           gate.data(), up.data(), 1, I, I, 0.0f, 0, 0);
-        } catch (const std::runtime_error &) { stopped = true; }
-        if (!stopped) std::cout << "  -> unknown expert format was not rejected: FAILED\n";
-        ok = stopped && ok;
+      GGUFTensor unknown;
+      unknown.type = static_cast<GGUFType>(9999);
+      std::vector<uint8_t> none(64);
+      std::vector<float> in(I, 1.0f), out(I), gate(I), up(I);
+      bool stopped = false;
+      try {
+        expert_ffn_cpu(in.data(), out.data(), none.data(), unknown, none.data(), unknown,
+                       none.data(), unknown, gate.data(), up.data(), 1, I, I, 0.0f, 0, 0);
+      } catch (const std::runtime_error &) {
+        stopped = true;
+      }
+      if (!stopped) std::cout << "  -> unknown expert format was not rejected: FAILED\n";
+      ok = stopped && ok;
     }
 
     // Grouped production wrappers: compare n=3 against three n=1 calls.

@@ -48,11 +48,13 @@ struct MoEBlockGraph {
   // Prefill only: keep the weighted per-branch sum on this backend so the
   // [D, topk, S] tensor never crosses GPUs through the host.
   bool pin_prefill_branch_sums = false;
-  // Prefill chunks longer than slice_rows run every GPU branch in slices of that many tokens (0: off), which bounds the
-  // [D, topk, rows] temporaries. Needs row_index, and expert_copy when host experts are copied to the GPU.
+  // Prefill chunks longer than slice_rows run every GPU branch in slices of that many tokens (0:
+  // off), which bounds the [D, topk, rows] temporaries. Needs row_index, and expert_copy when host
+  // experts are copied to the GPU.
   int slice_rows = 0;
-  ggml_tensor *row_index = nullptr;               // I32 [S] = 0..S-1
-  zeromoe::ggmlcopy::ExpertCopy *expert_copy = nullptr;  // attached: host experts run on the GPU (op-offload)
+  ggml_tensor *row_index = nullptr;  // I32 [S] = 0..S-1
+  zeromoe::ggmlcopy::ExpertCopy *expert_copy =
+      nullptr;  // attached: host experts run on the GPU (op-offload)
 };
 
 inline bool host_weight(const ggml_tensor *w) {
@@ -60,12 +62,14 @@ inline bool host_weight(const ggml_tensor *w) {
   return base && base->buffer && ggml_backend_buffer_is_host(base->buffer);
 }
 
-// The GPU a branch's slices are pinned to, or null when the branch runs unsliced (short chunk, decode, CPU experts,
-// or host-resident op-offload weights: GGML op-offload copies host weights per MUL_MAT_ID node, so slicing them
-// multiplies PCIe H2D traffic by the slice count).
-inline ggml_backend_t branch_slice_backend(const MoEBlockGraph &bg, const moe_routed::ExpertWeights &w,
+// The GPU a branch's slices are pinned to, or null when the branch runs unsliced (short chunk,
+// decode, CPU experts, or host-resident op-offload weights: GGML op-offload copies host weights per
+// MUL_MAT_ID node, so slicing them multiplies PCIe H2D traffic by the slice count).
+inline ggml_backend_t branch_slice_backend(const MoEBlockGraph &bg,
+                                           const moe_routed::ExpertWeights &w,
                                            ggml_backend_t pin_backend) {
-  if (bg.decode || bg.slice_rows <= 0 || bg.n_tokens <= bg.slice_rows || !bg.row_index || !bg.sched) return nullptr;
+  if (bg.decode || bg.slice_rows <= 0 || bg.n_tokens <= bg.slice_rows || !bg.row_index || !bg.sched)
+    return nullptr;
   if (host_weight(w.down)) return nullptr;
   return pin_backend ? pin_backend : bg.cuda;
 }
@@ -113,12 +117,13 @@ inline ggml_tensor *build_routed_branch(const MoEBlockSpec &spec,
                                         const moe_routed::ExpertWeights &w,
                                         ggml_tensor *ids, ggml_tensor *weights,
                                         ggml_backend_t pin_backend = nullptr) {
-  if (!w.valid() || !ids || !weights)
-    return nullptr;
+  if (!w.valid() || !ids || !weights) return nullptr;
   if (ggml_backend_t be = branch_slice_backend(bg, w, pin_backend)) {
     return prefill_stream::sliced_expert_ffn(
         {bg.ctx, bg.graph, bg.sched, (int)spec.d_model, bg.n_tokens, bg.row_index},
-        {.rows = bg.slice_rows, .topk = (int)spec.topk, .clamp = bl.swiglu_clamp,
+        {.rows = bg.slice_rows,
+         .topk = (int)spec.topk,
+         .clamp = bl.swiglu_clamp,
          .clamp_fused = bl.swiglu_clamp_fused},
         w, input3, ids, weights, be);
   }

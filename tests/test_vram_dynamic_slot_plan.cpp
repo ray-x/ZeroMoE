@@ -155,11 +155,16 @@ void test_repin_backups_follow_the_ram_cap() {
 
 void test_repin_backups_follow_the_slot_limit() {
   using zeromoe::memory::limit_repin_backups_by_slots;
-  check(limit_repin_backups_by_slots(0, 15360, 4700, 0, 1662) == 0, "no slot limit keeps the full copy");
-  check(limit_repin_backups_by_slots(0, 15360, 4700, 15360, 1662) == 0, "a full copy may use every slot");
-  check(limit_repin_backups_by_slots(0, 15360, 4700, 11000, 1662) == 340, "a full copy above the limit turns partial");
-  check(limit_repin_backups_by_slots(200, 15360, 4700, 11000, 1662) == 200, "a smaller choice is kept");
-  check(limit_repin_backups_by_slots(800, 15360, 4700, 11000, 1662) == 340, "a larger choice is cut");
+  check(limit_repin_backups_by_slots(0, 15360, 4700, 0, 1662) == 0,
+        "no slot limit keeps the full copy");
+  check(limit_repin_backups_by_slots(0, 15360, 4700, 15360, 1662) == 0,
+        "a full copy may use every slot");
+  check(limit_repin_backups_by_slots(0, 15360, 4700, 11000, 1662) == 340,
+        "a full copy above the limit turns partial");
+  check(limit_repin_backups_by_slots(200, 15360, 4700, 11000, 1662) == 200,
+        "a smaller choice is kept");
+  check(limit_repin_backups_by_slots(800, 15360, 4700, 11000, 1662) == 340,
+        "a larger choice is cut");
   check(limit_repin_backups_by_slots(800, 15360, 4700, 9000, 1662) == 1, "never below one");
 }
 

@@ -48,13 +48,18 @@ class PhaseExpertCache {
   size_t bytes() const { return bytes_; }
   int device() const { return device_; }
 
-  // Expert swapping (phase_expert_swap.hpp), between graph runs only: replace() enters a slot's new expert in the host tables,
-  // upload_routes() sends the layer's tables to the device.
-  uint8_t *slot(int l, int s) const { const auto &hot = layers_[size_t(l)].hot; return hot.base + size_t(s) * hot.stride; }
+  // Expert swapping (phase_expert_swap.hpp), between graph runs only: replace() enters a slot's new
+  // expert in the host tables, upload_routes() sends the layer's tables to the device.
+  uint8_t *slot(int l, int s) const {
+    const auto &hot = layers_[size_t(l)].hot;
+    return hot.base + size_t(s) * hot.stride;
+  }
   void replace(int l, int s, int expert) {
     auto &p = layers_[size_t(l)];
     const auto set = [&](int e, int32_t slot, int32_t id, float mask) {
-      p.hot.slot_by_expert[size_t(e)] = slot; p.ids[size_t(e)] = id; p.mask[size_t(e)] = mask;
+      p.hot.slot_by_expert[size_t(e)] = slot;
+      p.ids[size_t(e)] = id;
+      p.mask[size_t(e)] = mask;
     };
     const int out = p.hot.experts[size_t(s)];
     set(out, -1, mmid_inactive_route_id(true), 0.0f);
@@ -67,10 +72,12 @@ class PhaseExpertCache {
   }
   bool upload_routes(int l, cudaStream_t stream) const {
     const auto &p = layers_[size_t(l)];
-    return cudaMemcpyAsync(ggml_backend_buffer_get_base(p.ids_buffer), p.ids.data(), p.ids.size() * sizeof(int32_t),
-                           cudaMemcpyHostToDevice, stream) == cudaSuccess &&
-           cudaMemcpyAsync(ggml_backend_buffer_get_base(p.mask_buffer), p.mask.data(), p.mask.size() * sizeof(float),
-                           cudaMemcpyHostToDevice, stream) == cudaSuccess;
+    return cudaMemcpyAsync(ggml_backend_buffer_get_base(p.ids_buffer), p.ids.data(),
+                           p.ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice,
+                           stream) == cudaSuccess &&
+           cudaMemcpyAsync(ggml_backend_buffer_get_base(p.mask_buffer), p.mask.data(),
+                           p.mask.size() * sizeof(float), cudaMemcpyHostToDevice,
+                           stream) == cudaSuccess;
   }
 
   const Layer *layer(int l) const {
@@ -118,10 +125,13 @@ class PhaseExpertCache {
         used += stride + 256; // includes a conservative per-layer alignment allowance
       }
     }
-    // Try the experts an earlier, tighter refill gave up again, unless swapping has brought them back since.
+    // Try the experts an earlier, tighter refill gave up again, unless swapping has brought them
+    // back since.
     for (const auto &[l, expert] : given_up_) {
       auto &held = layers_[size_t(l)].hot.experts;
-      if (std::find(held.begin(), held.end(), expert) == held.end() && store.residency().ready({l, expert})) held.push_back(expert);
+      if (std::find(held.begin(), held.end(), expert) == held.end() &&
+          store.residency().ready({l, expert}))
+        held.push_back(expert);
     }
     given_up_.clear();
     for (size_t l = 0; l < layers_.size(); ++l) {
@@ -142,14 +152,15 @@ class PhaseExpertCache {
         count += p.hot.experts.size();
       }
     };
-    // A refill can find less free VRAM than the first fill (a large prompt batch leaves device buffers behind): keep what fits
-    // and give up the last slots of the fullest layers.
+    // A refill can find less free VRAM than the first fill (a large prompt batch leaves device
+    // buffers behind): keep what fits and give up the last slots of the fullest layers.
     measure();
     const size_t wanted = count;
     while (count && payload > limit - 512) {
-      const auto fullest = std::max_element(layers_.begin(), layers_.end(), [](const Layer &a, const Layer &b) {
-        return a.hot.experts.size() < b.hot.experts.size();
-      });
+      const auto fullest =
+          std::max_element(layers_.begin(), layers_.end(), [](const Layer &a, const Layer &b) {
+            return a.hot.experts.size() < b.hot.experts.size();
+          });
       given_up_.emplace_back(int(fullest - layers_.begin()), fullest->hot.experts.back());
       fullest->hot.experts.pop_back();
       measure();
@@ -250,8 +261,8 @@ class PhaseExpertCache {
   }
 
   ggml_tensor *build_extra(const StreamingEngine &e, const MoEBlockSpec &spec,
-                           const MoEBlockGraph &bg, const MoEBlockLayer &bl,
-                           ggml_tensor *input, ggml_tensor *out, float relu2_clamp = 0.0f) const {
+                           const MoEBlockGraph &bg, const MoEBlockLayer &bl, ggml_tensor *input,
+                           ggml_tensor *out, float relu2_clamp = 0.0f) const {
     const auto *p = layer(bl.layer);
     if (!p) return out;
     const auto map = [&](ggml_type type, void *data, ggml_backend_buffer_t buffer) {
@@ -260,7 +271,8 @@ class PhaseExpertCache {
     };
     auto *ids = map(GGML_TYPE_I32, ggml_backend_buffer_get_base(p->ids_buffer), p->ids_buffer);
     auto *mask = map(GGML_TYPE_F32, ggml_backend_buffer_get_base(p->mask_buffer), p->mask_buffer);
-    auto in = moe_partial::make_branch_inputs(bg.ctx, ids, mask, bl.route_ids, bl.route_weights, spec.topk, bg.n_tokens);
+    auto in = moe_partial::make_branch_inputs(bg.ctx, ids, mask, bl.route_ids, bl.route_weights,
+                                              spec.topk, bg.n_tokens);
     moe_routed::ExpertWeights w;
     w.relu2_clamp = relu2_clamp;  // set for experts without a gate matrix
     w.gate = make_alias_weight(e, bg.ctx, bl.layer, "ffn_gate_exps.weight", p->hot, descriptor_, bg.device, false);
@@ -290,7 +302,8 @@ class PhaseExpertCache {
   zeromoe::memory::PlacementEpoch epoch_;
   ggml_backend_buffer_t descriptor_ = nullptr;
   std::vector<Layer> layers_;
-  std::vector<std::pair<int, int>> given_up_;  // (layer, expert) that did not fit at the last refill
+  std::vector<std::pair<int, int>>
+      given_up_;  // (layer, expert) that did not fit at the last refill
 };
 
 } // namespace zeromoe::graph

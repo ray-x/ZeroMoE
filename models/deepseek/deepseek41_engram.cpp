@@ -75,19 +75,23 @@ struct EngramRowKeyHash {
 
 class EngramRowCache {
 public:
-  // Runtime capacity in rows: graph_engram_cache_mb, or 8192 rows without it.
-  size_t capacity(int head_dim = 0) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (capacity_rows_ == 0) {
-      long cache_mb = 0;
-      try { cache_mb = zeromoe::graphsettings::active_settings().tun.engram_cache_mb.value; } catch (...) { cache_mb = 0; }
-      if (cache_mb > 0 && head_dim > 0) {
-        const size_t row_bytes = (size_t)head_dim * sizeof(float);
-        if (row_bytes > 0) capacity_rows_ = ((size_t)cache_mb * 1024ULL * 1024ULL) / row_bytes;
-      }
-      if (capacity_rows_ == 0) capacity_rows_ = 8192;
-    }
-    return capacity_rows_;
+ // Runtime capacity in rows: graph_engram_cache_mb, or 8192 rows without it.
+ size_t capacity(int head_dim = 0) {
+   std::lock_guard<std::mutex> lock(mutex_);
+   if (capacity_rows_ == 0) {
+     long cache_mb = 0;
+     try {
+       cache_mb = zeromoe::graphsettings::active_settings().tun.engram_cache_mb.value;
+     } catch (...) {
+       cache_mb = 0;
+     }
+     if (cache_mb > 0 && head_dim > 0) {
+       const size_t row_bytes = (size_t)head_dim * sizeof(float);
+       if (row_bytes > 0) capacity_rows_ = ((size_t)cache_mb * 1024ULL * 1024ULL) / row_bytes;
+     }
+     if (capacity_rows_ == 0) capacity_rows_ = 8192;
+   }
+   return capacity_rows_;
   }
   static size_t capacity_static() { return 8192; }
   // One lock for n lookups: hits are touched in index order (the order n single get() calls would use) and then

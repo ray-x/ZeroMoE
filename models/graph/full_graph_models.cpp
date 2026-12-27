@@ -548,8 +548,7 @@ public:
         setting.src == zeromoe::graphsettings::Source::Default)
       return 0;
     // Automatic: as many complete layers as the memory planner below fits.
-    if (setting.src == zeromoe::graphsettings::Source::Default)
-      return n_layers;
+    if (setting.src == zeromoe::graphsettings::Source::Default) return n_layers;
     // Zero deliberately keeps all routed experts in DDR. Positive counts are
     // upper bounds; the memory planner reduces them to the largest block that
     // fits. Full-fit recipes set the target layer count explicitly.
@@ -998,13 +997,10 @@ public:
           layer_setting.src != zeromoe::graphsettings::Source::Default &&
           layer_setting.value == 0 && !usage_hotset_only;
       const std::string request_label =
-          usage_hotset_only
-              ? "usage-hotset-only"
-              : layer_setting.src == zeromoe::graphsettings::Source::Default
-              ? "auto"
-              : automatic_request
-                    ? "auto-fit"
-                    : std::to_string(layer_setting.value);
+          usage_hotset_only                                              ? "usage-hotset-only"
+          : layer_setting.src == zeromoe::graphsettings::Source::Default ? "auto"
+          : automatic_request                                            ? "auto-fit"
+                              : std::to_string(layer_setting.value);
       LOG_INFO("[QWEN35MOE-PLAN] placement=VRAM+DDR requested_layers=%s "
                "resident_layers=%d/%d trailing=%d required_device_gib=%.2f "
                "available_device_gib=%.2f usage_hotset_budget_gib=%.2f "
@@ -1084,7 +1080,8 @@ public:
   }
   bool supports_cpu_lane() const override { return true; }
   int max_prefill_tokens(const StreamingEngine &engine) const override {
-    // Every batch builds its graph again (about 1.2 s): 16 tokens at a time read 1,569 tokens in 147 s.
+    // Every batch builds its graph again (about 1.2 s): 16 tokens at a time read 1,569 tokens in
+    // 147 s.
     return engine.prefill_batch_tokens > 0 ? engine.prefill_batch_tokens : 2048;
   }
   int suggested_prefill_batch(const StreamingEngine &) const override {
@@ -1341,7 +1338,9 @@ class Ling31FlashGraphModel final : public FullGraphModelBase<Ling31FlashGraphMo
     const auto &chunk = settings().tun.prefill_chunk;
     return int(zeromoe::graphsettings::prefill_chunk_value(chunk, e.prefill_batch_tokens, 2048));
   }
-  int min_prefill_batch() const override { return zeromoe::graphsettings::min_prefill_batch(zeromoe::graphsettings::Family::Ling); }
+  int min_prefill_batch() const override {
+    return zeromoe::graphsettings::min_prefill_batch(zeromoe::graphsettings::Family::Ling);
+  }
   bool supports_prefill_continuation(const StreamingEngine &) const override {
     return true;
   }
@@ -1655,17 +1654,24 @@ class NemoChonkGraphModel final : public FullGraphModelBase<NemoChonkGraphModel>
     const auto it = e.model_file.kv_string.find("general.architecture");
     return it != e.model_file.kv_string.end() && it->second == "nemochonk";
   }
-  GraphMemoryPlan plan_decode_memory(const StreamingEngine &e) const override { return nemochonk_plan_decode_memory(e); }
+  GraphMemoryPlan plan_decode_memory(const StreamingEngine &e) const override {
+    return nemochonk_plan_decode_memory(e);
+  }
   GraphRuntimeTuning runtime_tuning(const StreamingEngine &) const override { return {}; }
-  // Hot experts are in graph-owned VRAM and the rest in the graph's offload tier: no engine expert cache.
+  // Hot experts are in graph-owned VRAM and the rest in the graph's offload tier: no engine expert
+  // cache.
   GraphEngineCaps engine_caps(const StreamingEngine &) const override {
-    GraphEngineCaps caps; caps.owns_expert_storage = true; return caps;
+    GraphEngineCaps caps;
+    caps.owns_expert_storage = true;
+    return caps;
   }
   bool graph_only() const override { return true; }
   bool supports_cpu_lane() const override { return true; }
   bool supports_prefill_continuation(const StreamingEngine &) const override { return true; }
   bool requires_full_graph_prefill(const StreamingEngine &) const override { return true; }
-  int max_prefill_tokens(const StreamingEngine &e) const override { return nemochonk_prefill_batch(e); }
+  int max_prefill_tokens(const StreamingEngine &e) const override {
+    return nemochonk_prefill_batch(e);
+  }
   int min_prefill_batch() const override { return 1; }
   int device_expert_layers() const override { return 0; }
   bool device_expert_trailing() const override { return false; }
@@ -1771,7 +1777,9 @@ class MiMo2GraphModel final : public FullGraphModelBase<MiMo2GraphModel> {
   bool supports_cpu_lane() const override { return true; }
   // Later prompt chunks must run as batches too; the default minimum (64) made every chunk
   // after the first fall back to one-token steps.
-  int min_prefill_batch() const override { return zeromoe::graphsettings::min_prefill_batch(zeromoe::graphsettings::Family::MiMo2); }
+  int min_prefill_batch() const override {
+    return zeromoe::graphsettings::min_prefill_batch(zeromoe::graphsettings::Family::MiMo2);
+  }
   bool graph_only() const override { return true; }
   void bind_runtime(StreamingEngine &e, RAMSafetyManager &r,
                       LockFreePrefetcher &p, LayerScratch &s) const override {
@@ -1869,8 +1877,8 @@ static const Qwen35MoEGraphModel qwen35moe;
     return &minicpm5;
   case ModelFamily::NemoChonk:
     return &nemochonk;
-case ModelFamily::Qwen:
-return &qwen35moe;
+  case ModelFamily::Qwen:
+    return &qwen35moe;
   case ModelFamily::MiMo2:
     return &mimo;
   case ModelFamily::Qwen4Exp:

@@ -31,53 +31,66 @@ bool test_gpu_device_allowlist() {
 }
 
 bool test_config_file() {
-    std::cout << "[Test] Config file: values, unknown names...\n";
-    char config_path[] = "/tmp/zeromoe_state_handoff_config_XXXXXX";
-    const int config_fd = mkstemp(config_path);
-    if (config_fd < 0)
-        return false;
-    close(config_fd);
-    bool ok = true;
-    // kv_cache_type: the trained formats, one format for every part, or one per part.
-    for (const auto &[line, window, index] : {std::tuple{"", "f8_e4m3", "mxfp4"}, std::tuple{"kv_cache_type = \"turboquant5\"\n", "turboquant5", "turboquant5"},
-                                              std::tuple{"kv_cache_type = \"f8_e4m3/turboquant5/iq4_nl\"\n", "f8_e4m3", "iq4_nl"}}) {
-        std::ofstream(config_path) << "model_path = \"/test/model.gguf\"\n" << line << "[advanced]\nmem_guard_swapout_mib_s = 99.0\npin_threshold = 3\n";
-        EngineConfig config;
-        ok = config.load(config_path) && config.dsv41_kv_window_format == window && config.dsv41_kv_index_format == index &&
-             config.mem_guard_swapout_mib_s == 99.0 && config.pin_threshold == 8 && ok;  // an unknown name is ignored, with a warning
-    }
-    std::ofstream(config_path) << "model_path = \"/test/model.gguf\"\nkv_cache_type = \"f8_e4m3/mxfp4\"\n";
-    EngineConfig two_parts;
-    ok = !two_parts.load(config_path) && ok;
-    std::ofstream(config_path) << "model_path = \"/test/model.gguf\"\nmoe_cache_cpu_share = 0.25\nspec_draft_p_min = 0.38\n"
-                                  "spec_draft_cpu_moe = true\nspec_draft_device = 1\n";
-    EngineConfig kept;  // a file that does not name an automatic value must not reset it
-    ok = kept.load(config_path, [](EngineConfig &c) {
-             c.qwen4exp_option_b_global_top_k = 99;
-             c.prefill_batch_tokens = 1234;
-         }) && kept.qwen4exp_option_b_global_top_k == 99 &&
-         kept.prefill_batch_tokens == 1234 && ok;
-    EngineConfig overrides;
-    ok = overrides.load(config_path) && overrides.moe_cache_cpu_share == 0.25 && overrides.spec_draft_p_min == 0.38 &&
-         overrides.spec_draft_cpu_moe == 1 && overrides.mtp_draft_device == 1 && ok;
-    std::ofstream(config_path) << "model_path = \"/test/model.gguf\"\nexpert_pack = \"/a/gate_up.zmx, /b/down.zmx\"\ncluster_layer_range = \"20:43\"\n";
-    EngineConfig two_hosts;
-    ok = two_hosts.load(config_path) && two_hosts.cluster_layer_lo == 20 && two_hosts.cluster_layer_hi == 43 &&
-         two_hosts.expert_pack_gate_up == "/a/gate_up.zmx" && two_hosts.expert_pack_down == "/b/down.zmx" && ok;
-    for (const char *line : {"cluster_layer_range = \"43:20\"\n", "cluster_layer_range = \"20\"\n", "expert_pack = \"one.zmx\"\n", "moe_cache_cpu_share = 1.5\n", "spec_draft_p_min = 1.0\n", "spec_draft_cpu_moe = \"maybe\"\n"}) {
-        std::ofstream(config_path) << "model_path = \"/test/model.gguf\"\n" << line;
-        EngineConfig wrong;
-        ok = !wrong.load(config_path) && ok;
-    }
-    ok = zeromoe::is_user_setting("context_size") && !zeromoe::is_user_setting("mem_guard_swapout_mib_s") && ok;
-    EngineConfig::write_starter(config_path);
-    EngineConfig sample;
-    ok = sample.load(config_path) && ok;
-    std::remove(config_path);
-    std::cout << "  -> " << (ok ? "PASSED" : "FAILED") << "\n";
+  std::cout << "[Test] Config file: values, unknown names...\n";
+  char config_path[] = "/tmp/zeromoe_state_handoff_config_XXXXXX";
+  const int config_fd = mkstemp(config_path);
+  if (config_fd < 0) return false;
+  close(config_fd);
+  bool ok = true;
+  // kv_cache_type: the trained formats, one format for every part, or one per part.
+  for (const auto &[line, window, index] :
+       {std::tuple{"", "f8_e4m3", "mxfp4"},
+        std::tuple{"kv_cache_type = \"turboquant5\"\n", "turboquant5", "turboquant5"},
+        std::tuple{"kv_cache_type = \"f8_e4m3/turboquant5/iq4_nl\"\n", "f8_e4m3", "iq4_nl"}}) {
+    std::ofstream(config_path) << "model_path = \"/test/model.gguf\"\n"
+                               << line
+                               << "[advanced]\nmem_guard_swapout_mib_s = 99.0\npin_threshold = 3\n";
+    EngineConfig config;
+    ok = config.load(config_path) && config.dsv41_kv_window_format == window &&
+         config.dsv41_kv_index_format == index && config.mem_guard_swapout_mib_s == 99.0 &&
+         config.pin_threshold == 8 && ok;  // an unknown name is ignored, with a warning
+  }
+  std::ofstream(config_path)
+      << "model_path = \"/test/model.gguf\"\nkv_cache_type = \"f8_e4m3/mxfp4\"\n";
+  EngineConfig two_parts;
+  ok = !two_parts.load(config_path) && ok;
+  std::ofstream(config_path)
+      << "model_path = \"/test/model.gguf\"\nmoe_cache_cpu_share = 0.25\nspec_draft_p_min = 0.38\n"
+         "spec_draft_cpu_moe = true\nspec_draft_device = 1\n";
+  EngineConfig kept;  // a file that does not name an automatic value must not reset it
+  ok = kept.load(config_path,
+                 [](EngineConfig &c) {
+                   c.qwen4exp_option_b_global_top_k = 99;
+                   c.prefill_batch_tokens = 1234;
+                 }) &&
+       kept.qwen4exp_option_b_global_top_k == 99 && kept.prefill_batch_tokens == 1234 && ok;
+  EngineConfig overrides;
+  ok = overrides.load(config_path) && overrides.moe_cache_cpu_share == 0.25 &&
+       overrides.spec_draft_p_min == 0.38 && overrides.spec_draft_cpu_moe == 1 &&
+       overrides.mtp_draft_device == 1 && ok;
+  std::ofstream(config_path)
+      << "model_path = \"/test/model.gguf\"\nexpert_pack = \"/a/gate_up.zmx, "
+         "/b/down.zmx\"\ncluster_layer_range = \"20:43\"\n";
+  EngineConfig two_hosts;
+  ok = two_hosts.load(config_path) && two_hosts.cluster_layer_lo == 20 &&
+       two_hosts.cluster_layer_hi == 43 && two_hosts.expert_pack_gate_up == "/a/gate_up.zmx" &&
+       two_hosts.expert_pack_down == "/b/down.zmx" && ok;
+  for (const char *line : {"cluster_layer_range = \"43:20\"\n", "cluster_layer_range = \"20\"\n",
+                           "expert_pack = \"one.zmx\"\n", "moe_cache_cpu_share = 1.5\n",
+                           "spec_draft_p_min = 1.0\n", "spec_draft_cpu_moe = \"maybe\"\n"}) {
+    std::ofstream(config_path) << "model_path = \"/test/model.gguf\"\n" << line;
+    EngineConfig wrong;
+    ok = !wrong.load(config_path) && ok;
+  }
+  ok = zeromoe::is_user_setting("context_size") &&
+       !zeromoe::is_user_setting("mem_guard_swapout_mib_s") && ok;
+  EngineConfig::write_starter(config_path);
+  EngineConfig sample;
+  ok = sample.load(config_path) && ok;
+  std::remove(config_path);
+  std::cout << "  -> " << (ok ? "PASSED" : "FAILED") << "\n";
   return ok;
 }
-
 
 bool test_graph_config() {
     std::cout << "[Test] graph_config env readers and registry...\n";

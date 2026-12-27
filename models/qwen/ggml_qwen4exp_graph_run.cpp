@@ -20,13 +20,17 @@ extern "C" void ggml_backend_sched_ring_release(void) ZM_WEAK;
 using namespace qwen4exp_graph;
 
 bool qwen4exp_decode_compute(FullGraph &g) {
-  const auto submit = [&g] { return ggml_backend_sched_graph_compute_async(g.sched, g.graph) == GGML_STATUS_SUCCESS; };
+  const auto submit = [&g] {
+    return ggml_backend_sched_graph_compute_async(g.sched, g.graph) == GGML_STATUS_SUCCESS;
+  };
   if (!g.one_launch) return submit();
   static zeromoe::graph::GraphLauncher launcher;
   launcher.start([&g, submit] { return cudaSetDevice(g.device) == cudaSuccess && submit(); });
-  // In layer order: the GPU does not reach a later layer before this thread has answered the earlier ones.
+  // In layer order: the GPU does not reach a later layer before this thread has answered the
+  // earlier ones.
   for (int layer = 0; layer < g.n_layers; ++layer)
-    if (const auto lane = g.early_ready.find(layer); lane != g.early_ready.end()) lane->second->run_joined();
+    if (const auto lane = g.early_ready.find(layer); lane != g.early_ready.end())
+      lane->second->run_joined();
   return launcher.wait();
 }
 
@@ -34,7 +38,8 @@ bool qwen4exp_lanes_ok(const FullGraph &g) {
   if (!g.one_launch) return true;
   for (const auto &[layer, lane] : g.early_ready)
     if (__atomic_load_n(&lane->flags->failed, __ATOMIC_ACQUIRE)) {
-      LOG_ERROR("[GGML-QWEN-FULL] layer %d: the GPU gave up waiting for the experts on the CPU\n", layer);
+      LOG_ERROR("[GGML-QWEN-FULL] layer %d: the GPU gave up waiting for the experts on the CPU\n",
+                layer);
       return false;
     }
   return true;
@@ -91,8 +96,7 @@ bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
   // h * kv_capacity + pos_base, not pos_base * Hkv + h.
   for (int h = 0; h < g.Hkv; ++h)
     indices[h] = h * g.kv_capacity + pos_base;
-  if (!qsa_decode_inputs(g, pos_base))
-    return false;
+  if (!qsa_decode_inputs(g, pos_base)) return false;
 
   if (g.layer_timing_enabled) {
     std::fill(g.layer_timing_cpu_ms.begin(), g.layer_timing_cpu_ms.end(), 0.0);
@@ -480,13 +484,11 @@ bool qwen4exp_full_graph_decode_run(StreamingEngine &engine,
     }
     return true;
   }
-  const bool need_host_hidden =
-      !standard_qwen || !logits || engine.mtp_enabled ||
-      trace_gate("HIDDEN") ||
-      zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_DUMP");
+  const bool need_host_hidden = !standard_qwen || !logits || engine.mtp_enabled ||
+                                trace_gate("HIDDEN") ||
+                                zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_PROBE_DUMP");
   if (need_host_hidden)
-    ggml_backend_tensor_get(g.output, hidden_states, 0,
-                            static_cast<size_t>(g.D) * sizeof(float));
+    ggml_backend_tensor_get(g.output, hidden_states, 0, static_cast<size_t>(g.D) * sizeof(float));
   if (g.stage_enabled) {
     double l1 = 0.0;
     bool finite = true;
@@ -620,7 +622,8 @@ bool qwen4exp_full_graph_run(StreamingEngine &engine, float *hidden_states,
   if (pos_base == 0) {
     if (!g.prefill_device_state_inputs)
       reset_host_recurrent_state();
-    // It holds the end of the previous request's prompt; without this every request after the first started from it.
+    // It holds the end of the previous request's prompt; without this every request after the first
+    // started from it.
     for (auto &history : engine.qwen4exp_ple_conv_history)
       std::fill(history.begin(), history.end(), 0.0f);
     std::fill(engine.qwen4exp_ple_tok_hist.begin(),

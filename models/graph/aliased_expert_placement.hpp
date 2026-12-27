@@ -324,14 +324,13 @@ inline ggml_tensor *make_alias_weight(const StreamingEngine &engine,
   size_t offset = 0;
   if (std::strcmp(stem, "ffn_up_exps.weight") == 0) {
     const GGUFTensor *gate = model_tensor(engine, base + "ffn_gate_exps.weight");
-    if (gate && gate->size_bytes % n_experts != 0)
-      return nullptr;
-    offset = gate ? (size_t)gate->size_bytes / n_experts : 0;  // no gate matrix: the slab starts with up
+    if (gate && gate->size_bytes % n_experts != 0) return nullptr;
+    offset =
+        gate ? (size_t)gate->size_bytes / n_experts : 0;  // no gate matrix: the slab starts with up
   } else if (std::strcmp(stem, "ffn_down_exps.weight") == 0) {
     const GGUFTensor *gate = model_tensor(engine, base + "ffn_gate_exps.weight");
     const GGUFTensor *up = model_tensor(engine, base + "ffn_up_exps.weight");
-    if (!up || (gate && gate->size_bytes % n_experts != 0) ||
-        up->size_bytes % n_experts != 0)
+    if (!up || (gate && gate->size_bytes % n_experts != 0) || up->size_bytes % n_experts != 0)
       return nullptr;
     const size_t gate_bytes = gate ? (size_t)gate->size_bytes / n_experts : 0;
     const size_t up_bytes = (size_t)up->size_bytes / n_experts;
@@ -381,7 +380,8 @@ inline ggml_tensor *make_alias_weight(const StreamingEngine &engine,
 inline bool layer_experts_take_mmq(const StreamingEngine &engine, int layer) {
   for (const char *stem : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"}) {
     const GGUFTensor *t = model_tensor(engine, "blk." + std::to_string(layer) + "." + stem);
-    if (!t && std::string(stem) == "ffn_gate_exps.weight") continue;  // experts without a gate matrix (NemoChonk)
+    if (!t && std::string(stem) == "ffn_gate_exps.weight")
+      continue;  // experts without a gate matrix (NemoChonk)
     if (!t) return false;
     if (!zeromoe::quant::takes_mmq(static_cast<uint32_t>(t->type))) return false;
   }

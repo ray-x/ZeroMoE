@@ -26,9 +26,14 @@ using zeromoe::graph::PromotionConfig;
 
 bool promotion_streams(FullGraph &g) {
   if (cudaSetDevice(g.device) != cudaSuccess) return false;
-  if (!g.promo_stream && cudaStreamCreateWithFlags(&g.promo_stream, cudaStreamNonBlocking) != cudaSuccess) return false;
-  if (!g.promo_table_stream && cudaStreamCreateWithFlags(&g.promo_table_stream, cudaStreamNonBlocking) != cudaSuccess) return false;
-  return g.promo_event || cudaEventCreateWithFlags(&g.promo_event, cudaEventDisableTiming) == cudaSuccess;
+  if (!g.promo_stream &&
+      cudaStreamCreateWithFlags(&g.promo_stream, cudaStreamNonBlocking) != cudaSuccess)
+    return false;
+  if (!g.promo_table_stream &&
+      cudaStreamCreateWithFlags(&g.promo_table_stream, cudaStreamNonBlocking) != cudaSuccess)
+    return false;
+  return g.promo_event ||
+         cudaEventCreateWithFlags(&g.promo_event, cudaEventDisableTiming) == cudaSuccess;
 }
 
 bool promotion_init(FullGraph &g) {
@@ -74,8 +79,8 @@ bool promotion_init(FullGraph &g) {
   return true;
 }
 
-// Slot `slot` of `layer` holds `expert` from now on (or as soon as the copy on promo_stream has landed): note it for
-// this graph and for the graph that owns the arena.
+// Slot `slot` of `layer` holds `expert` from now on (or as soon as the copy on promo_stream has
+// landed): note it for this graph and for the graph that owns the arena.
 void record_slot(FullGraph &g, int layer, int slot, int expert) {
   FullGraph *owner = expert_arena_owner(g);
   for (FullGraph *f : {&g, owner == &g ? nullptr : owner}) {
@@ -278,7 +283,8 @@ void qwen4exp_promotion_step(FullGraph &g, int tokens) {
         cudaMemcpyAsync(static_cast<uint8_t *>(plane.dst->data) + static_cast<size_t>(a.slot) * plane.bytes,
                         plane.src + static_cast<size_t>(a.expert_in) * plane.stride, plane.bytes,
                         cudaMemcpyHostToDevice, g.promo_stream);
-      // The arena outlives this graph. The next one reads from its owner which expert each slot holds.
+      // The arena outlives this graph. The next one reads from its owner which expert each slot
+      // holds.
       record_slot(g, a.layer, a.slot, a.expert_in);
       dirty[static_cast<size_t>(a.layer)] = 1;
       if (live) live->graph_slot(g.device, a.layer, a.slot, a.expert_in, zeromoe::live::SlotState::Uploading, zeromoe::live::kPromoted);

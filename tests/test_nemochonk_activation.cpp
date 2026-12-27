@@ -1,4 +1,5 @@
-// The CPU lane's threaded relu(c tanh(x/c))^2 must equal the ggml operations of the reference bit for bit.
+// The CPU lane's threaded relu(c tanh(x/c))^2 must equal the ggml operations of the reference bit
+// for bit.
 #include "ggml-cpu.h"
 #include "moe_routed_ggml.hpp"
 
@@ -18,8 +19,14 @@ int main() {
   std::mt19937 rng(5);
   std::normal_distribution<float> wide(0.0f, 20.0f), narrow(0.0f, 0.01f);
   for (int64_t i = 0; i < ggml_nelements(x); ++i) data[i] = i % 3 ? wide(rng) : narrow(rng);
-  const float edge[] = {0.0f, -0.0f, std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(),
-                        std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::denorm_min(), 1e30f, -1e30f};
+  const float edge[] = {0.0f,
+                        -0.0f,
+                        std::numeric_limits<float>::infinity(),
+                        -std::numeric_limits<float>::infinity(),
+                        std::numeric_limits<float>::quiet_NaN(),
+                        std::numeric_limits<float>::denorm_min(),
+                        1e30f,
+                        -1e30f};
   std::memcpy(data, edge, sizeof edge);
   ggml_tensor *reference = moe_routed::relu_clamp_sqr(ctx, x, kClamp);
   ggml_tensor *threaded = moe_routed::relu_clamp_sqr_cpu(ctx, x, kClamp);

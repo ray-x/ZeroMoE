@@ -24,13 +24,13 @@
 #include "logger.hpp"
 #include "live_telemetry.hpp"
 #include "ggml.h"
-extern "C" bool zeromoe_zm_lane_export(const float * x, float * x_dev, float * x_host, int n_x,
-                                       const int * ids, int * ids_host, const float * w, float * w_host,
-                                       int n_rows, const int * pos, int * pos_host,
-                                       void * ready_dev, void * turn_dev, void * stream) ZM_WEAK;
-extern "C" bool zeromoe_zm_lane_join(const int * ids, const float * cpu_mask, int n_rows, float * out,
-                                     const float * host_dev, int d, const void * turn_dev, const void * done_dev,
-                                     void * failed_dev, void * stream) ZM_WEAK;
+extern "C" bool zeromoe_zm_lane_export(const float *x, float *x_dev, float *x_host, int n_x,
+                                       const int *ids, int *ids_host, const float *w, float *w_host,
+                                       int n_rows, const int *pos, int *pos_host, void *ready_dev,
+                                       void *turn_dev, void *stream) ZM_WEAK;
+extern "C" bool zeromoe_zm_lane_join(const int *ids, const float *cpu_mask, int n_rows, float *out,
+                                     const float *host_dev, int d, const void *turn_dev,
+                                     const void *done_dev, void *failed_dev, void *stream) ZM_WEAK;
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cuda.h"
@@ -164,9 +164,10 @@ struct EarlyReadyLane {
   uint32_t gate_token = 0, gate_pending = 0;
   bool gate_failed = false;
   bool resident_tables = false;
-  // One launch for the whole decode graph (docs/design/one-launch-decode.md): the layer does not end its CUDA graph for
-  // the CPU's rows. The fork publishes its turn number in `flags->ready`, run_joined() answers in `flags->done`, and
-  // `join`, a kernel in the same graph, waits for that answer if the layer routed to an expert on the CPU.
+  // One launch for the whole decode graph (docs/design/one-launch-decode.md): the layer does not
+  // end its CUDA graph for the CPU's rows. The fork publishes its turn number in `flags->ready`,
+  // run_joined() answers in `flags->done`, and `join`, a kernel in the same graph, waits for that
+  // answer if the layer routed to an expert on the CPU.
   struct JoinFlags {
     alignas(64) uint32_t ready;   // written by the GPU
     alignas(64) uint32_t done;    // written by the CPU
@@ -284,7 +285,8 @@ struct EarlyReadyLane {
     refresh_routes();
   }
 
-  // One expert enters (`cpu`) or leaves this lane, whose expert tensor is indexed by expert id. Same restriction as refresh_routes().
+  // One expert enters (`cpu`) or leaves this lane, whose expert tensor is indexed by expert id.
+  // Same restriction as refresh_routes().
   void set_route(int expert, bool cpu) {
     const size_t e = size_t(expert);
     cpu_remap[e] = original_remap[e] = cpu ? expert : -1;
@@ -309,9 +311,14 @@ struct EarlyReadyLane {
   // rest. The copy reads the expert straight from the host arena; `expert_planes` returns its three plane
   // pointers. Results differ from the CPU kernels only by float rounding.
   std::function<bool(int expert, const void *planes[3])> expert_planes;
-  // Expert swapping (phase_expert_swap.hpp). on_assisted: the first assist device has computed this expert, whose planes stay
-  // in its staging ring until the next assist. before_assist: that ring is about to be overwritten.
-  struct StagedExpert { int expert; const void *plane[3]; size_t bytes[3]; };
+  // Expert swapping (phase_expert_swap.hpp). on_assisted: the first assist device has computed this
+  // expert, whose planes stay in its staging ring until the next assist. before_assist: that ring
+  // is about to be overwritten.
+  struct StagedExpert {
+    int expert;
+    const void *plane[3];
+    size_t bytes[3];
+  };
   std::function<void(const StagedExpert &)> on_assisted;
   std::function<void()> before_assist;
   // The strategy view of this lane (adapter-first migration). EarlyReadyLaneStrategy forwards the
@@ -355,7 +362,8 @@ struct EarlyReadyLane {
     bool fused_builder_used = false;
     n_tok = ntok < 1 ? 1 : ntok;
     if (!w.valid()) return false;
-    ggml_tensor *gate = w.gate_up ? w.gate_up : w.gate;  // null when the experts have no gate matrix
+    ggml_tensor *gate =
+        w.gate_up ? w.gate_up : w.gate;  // null when the experts have no gate matrix
     ggml_tensor *up = w.gate_up ? nullptr : w.up;
     ggml_tensor *down = w.down;
     cpu = backend; device = dev; d = dim; k = topk;
@@ -369,10 +377,11 @@ struct EarlyReadyLane {
                    ggml_row_size(down->type, down->ne[0]) * down->ne[1];
     {
       const auto &st = zeromoe::graphsettings::active_settings();
-      // Qwen on one GPU skips the lane on all-hot layers (bitwise identical logits, +1-1.5% on one RTX 3090); with a second GPU
-      // or a remote worker that was 7% slower.
-      const bool second_gpu = st.tun.gpu1_hot_gib.value > 0.0 || !st.tun.remote_experts.value.empty() ||
-                              (!st.tun.gpu1_layers.value.empty() && st.tun.gpu1_layers.value != "0");
+      // Qwen on one GPU skips the lane on all-hot layers (bitwise identical logits, +1-1.5% on one
+      // RTX 3090); with a second GPU or a remote worker that was 7% slower.
+      const bool second_gpu =
+          st.tun.gpu1_hot_gib.value > 0.0 || !st.tun.remote_experts.value.empty() ||
+          (!st.tun.gpu1_layers.value.empty() && st.tun.gpu1_layers.value != "0");
       skip_all_hot = st.family == zeromoe::graphsettings::Family::Qwen && !second_gpu;
     }
     // Accepted production profile (early-ready + immutable resident route tables +
@@ -488,7 +497,8 @@ struct EarlyReadyLane {
     return prepared;
   }
 
-  // Builds the private GPU graph for up to shared->slots cold experts. Separate gate/up/down tensors only (gate may be absent).
+  // Builds the private GPU graph for up to shared->slots cold experts. Separate gate/up/down
+  // tensors only (gate may be absent).
   bool prepare_gpu_assist(const moe_routed::ExpertWeights &w, std::shared_ptr<GpuAssistShared> shared, int which = 0) {
     if (!shared || !shared->be || w.gate_up || !w.valid() || which < 0 || which > 1) return false;
     Assist &assist = assists[which];
@@ -510,7 +520,10 @@ struct EarlyReadyLane {
         return false;
       assist.plane[i] = assist.ring[i]->nb[2];
     }
-    rw.gate = assist.ring[0]; rw.up = assist.ring[1]; rw.down = assist.ring[2]; rw.relu2_clamp = w.relu2_clamp;
+    rw.gate = assist.ring[0];
+    rw.up = assist.ring[1];
+    rw.down = assist.ring[2];
+    rw.relu2_clamp = w.relu2_clamp;
     assist.x = ggml_new_tensor_3d(assist.ctx, GGML_TYPE_F32, d, 1, n_tok);
     assist.ids = ggml_new_tensor_2d(assist.ctx, GGML_TYPE_I32, k, n_tok);
     assist.w = ggml_new_tensor_3d(assist.ctx, GGML_TYPE_F32, 1, k, n_tok);
@@ -543,7 +556,10 @@ struct EarlyReadyLane {
         return false;
     }
     moe_routed::ExpertWeights rw;
-    rw.gate = ring[0]; rw.up = ring[1]; rw.down = ring[2]; rw.relu2_clamp = w.relu2_clamp;
+    rw.gate = ring[0];
+    rw.up = ring[1];
+    rw.down = ring[2];
+    rw.relu2_clamp = w.relu2_clamp;
     S.x = ggml_new_tensor_3d(S.ctx, GGML_TYPE_F32, d, 1, 1);
     S.ids = ggml_new_tensor_2d(S.ctx, GGML_TYPE_I32, k, 1);
     S.w = ggml_new_tensor_3d(S.ctx, GGML_TYPE_F32, 1, k, 1);
@@ -567,16 +583,18 @@ struct EarlyReadyLane {
         output_done.create(cudaEventDisableTiming, device) == cudaSuccess;
   }
 
-  // Call after prepare_gpu_output() and prepare_gpu_tables(). Returns the node that ends the CPU branch, or null when this
-  // lane needs the host between two launches.
+  // Call after prepare_gpu_output() and prepare_gpu_tables(). Returns the node that ends the CPU
+  // branch, or null when this lane needs the host between two launches.
   ggml_tensor *prepare_join(ggml_backend_t backend, ggml_context *outer_ctx, ggml_tensor *fork) {
-    if (!zeromoe_zm_lane_export || !zeromoe_zm_lane_join || !gpu_output || !gpu_tables[3] || !fork || !fork->src[2] ||
-        d % 4 != 0 || !map_pinned_views())
+    if (!zeromoe_zm_lane_export || !zeromoe_zm_lane_join || !gpu_output || !gpu_tables[3] ||
+        !fork || !fork->src[2] || d % 4 != 0 || !map_pinned_views())
       return nullptr;
     turn_device_buffer = ggml_backend_alloc_buffer(backend, 256);
     if (!turn_device_buffer) return nullptr;
     turn_dev = static_cast<uint32_t *>(ggml_backend_buffer_get_base(turn_device_buffer));
-    if (cudaSetDevice(device) != cudaSuccess || cudaMemset(turn_dev, 0, sizeof(uint32_t)) != cudaSuccess) return nullptr;
+    if (cudaSetDevice(device) != cudaSuccess ||
+        cudaMemset(turn_dev, 0, sizeof(uint32_t)) != cudaSuccess)
+      return nullptr;
     join = ggml_cpy(outer_ctx, gpu_output, gpu_output);
     join->src[2] = fork->src[2];   // routed experts
     join->src[3] = gpu_tables[3];  // 1 for the experts of the CPU
@@ -716,8 +734,8 @@ struct EarlyReadyLane {
     if (join && node == join)
       return zeromoe_zm_lane_join(static_cast<const int *>(node->src[2]->data),
                                   static_cast<const float *>(node->src[3]->data), k * n_tok,
-                                  static_cast<float *>(gpu_output->data), output_dev_view, d, turn_dev, &flags_dev->done,
-                                  &flags_dev->failed, stream);
+                                  static_cast<float *>(gpu_output->data), output_dev_view, d,
+                                  turn_dev, &flags_dev->done, &flags_dev->failed, stream);
     if (node->type == GGML_TYPE_I32 && stage_source) {
       GGML_ASSERT(cudaMemcpyAsync(prediction_ids, node->src[0]->data, k * sizeof(int32_t),
                     cudaMemcpyDeviceToHost, stream) == cudaSuccess);
@@ -749,14 +767,16 @@ struct EarlyReadyLane {
     if (zeromoe_zm_lane_export && map_pinned_views()) {
       // One kernel instead of the D2D snapshot and four D2H readbacks: fewer graph nodes, and the
       // event below completes as soon as the kernel's mapped writes land.
-      checked(zeromoe_zm_lane_export(static_cast<const float *>(node->src[0]->data),
-                  static_cast<float *>(node->data), input_dev_view, int(d * n_tok),
-                  static_cast<const int *>(node->src[2]->data), ids_dev_view,
-                  static_cast<const float *>(node->src[3]->data), weights_dev_view, int(rows),
-                  node->src[4] ? static_cast<const int *>(node->src[4]->data) : nullptr,
+      checked(zeromoe_zm_lane_export(
+                  static_cast<const float *>(node->src[0]->data), static_cast<float *>(node->data),
+                  input_dev_view, int(d * n_tok), static_cast<const int *>(node->src[2]->data),
+                  ids_dev_view, static_cast<const float *>(node->src[3]->data), weights_dev_view,
+                  int(rows), node->src[4] ? static_cast<const int *>(node->src[4]->data) : nullptr,
                   node->src[4] ? position_dev_view : nullptr, join ? &flags_dev->ready : nullptr,
                   join ? turn_dev : nullptr, stream)
-                  ? cudaSuccess : cudaErrorUnknown, "fork export");
+                  ? cudaSuccess
+                  : cudaErrorUnknown,
+              "fork export");
       if (join) return true;
     } else {
       checked(cudaMemcpyAsync(node->data, node->src[0]->data, d * n_tok * sizeof(float),
@@ -999,12 +1019,15 @@ struct EarlyReadyLane {
     int n_assisted[2] = {0, 0};
     int64_t assist_launch_us[2] = {0, 0}, cpu_graph_us = 0;
     const double cpu_share = zeromoe::graph::moe_cache_cpu_share();
-    // The only missing expert of a layer goes to the CPU, unless a copy is faster than the CPU or the user asks for copies.
-    const bool copy_single = cpu_share >= 0.0 ? cpu_share < 1.0
-                                              : balanced_assist && ((assists[0].graph && balance_cost_us[1] < balance_cost_us[0]) ||
-                                                                    (assists[1].graph && balance_cost_us[2] < balance_cost_us[0]));
-    if ((n_tok == 1 || (assist_window_ok && n_rows <= 256)) && expert_planes && n_owned > (copy_single ? 0 : 1) &&
-        (assists[0].graph || assists[1].graph)) {
+    // The only missing expert of a layer goes to the CPU, unless a copy is faster than the CPU or
+    // the user asks for copies.
+    const bool copy_single =
+        cpu_share >= 0.0
+            ? cpu_share < 1.0
+            : balanced_assist && ((assists[0].graph && balance_cost_us[1] < balance_cost_us[0]) ||
+                                  (assists[1].graph && balance_cost_us[2] < balance_cost_us[0]));
+    if ((n_tok == 1 || (assist_window_ok && n_rows <= 256)) && expert_planes &&
+        n_owned > (copy_single ? 0 : 1) && (assists[0].graph || assists[1].graph)) {
       const auto is_pending = [&](int32_t e) {
         for (int32_t p : pending) if (p == e) return true;
         return false;
@@ -1021,8 +1044,10 @@ struct EarlyReadyLane {
           if (is_pending(owned[cursor])) continue;
           int best = 0;
           double best_t = (load[0] + 1) * balance_cost_us[0];
-          if (cpu_share >= 0.0)  // the user's share decides between CPU and copy, the costs only between the GPUs
-            best_t = zeromoe::graph::cpu_share_takes(cpu_share, load[0], n_owned - 1) ? 0.0 : 1.0e300;
+          if (cpu_share >= 0.0)  // the user's share decides between CPU and copy, the costs only
+                                 // between the GPUs
+            best_t =
+                zeromoe::graph::cpu_share_takes(cpu_share, load[0], n_owned - 1) ? 0.0 : 1.0e300;
           for (int a = 0; a < 2; ++a) {
             Assist &A = assists[a];
             if (!A.graph || n_assisted[a] >= std::min(A.slots, 8)) continue;
@@ -1035,7 +1060,8 @@ struct EarlyReadyLane {
           for (int pl = 0; pl < 3; ++pl)
             if (A.ring[pl])
               ggml_backend_tensor_set_async(A.be, A.ring[pl], planes[pl],
-                                          static_cast<size_t>(n_assisted[best - 1]) * A.plane[pl], A.plane[pl]);
+                                            static_cast<size_t>(n_assisted[best - 1]) * A.plane[pl],
+                                            A.plane[pl]);
           assisted[best - 1][n_assisted[best - 1]++] = owned[cursor];
           ++load[best];
         }
@@ -1056,7 +1082,8 @@ struct EarlyReadyLane {
           for (int pl = 0; pl < 3; ++pl)
             if (A.ring[pl])
               ggml_backend_tensor_set_async(A.be, A.ring[pl], planes[pl],
-                                          static_cast<size_t>(n_assisted[a]) * A.plane[pl], A.plane[pl]);
+                                            static_cast<size_t>(n_assisted[a]) * A.plane[pl],
+                                            A.plane[pl]);
           assisted[a][n_assisted[a]++] = owned[cursor];
           ++taken;
         }
@@ -1182,7 +1209,8 @@ struct EarlyReadyLane {
             StagedExpert e{assisted[a][j], {}, {}};
             for (int pl = 0; pl < 3; ++pl)
               if (A.ring[pl]) {
-                e.plane[pl] = static_cast<const char *>(A.ring[pl]->data) + static_cast<size_t>(j) * A.plane[pl];
+                e.plane[pl] = static_cast<const char *>(A.ring[pl]->data) +
+                              static_cast<size_t>(j) * A.plane[pl];
                 e.bytes[pl] = A.plane[pl];
               }
             on_assisted(e);
@@ -1266,8 +1294,9 @@ struct EarlyReadyLane {
     ++calls; completed = true;
   }
 
-  // run() for a lane with `join`. The rest of the graph is already on its way, launched by another thread, so this makes
-  // no CUDA call: it could block behind the GPU, which is waiting for this function.
+  // run() for a lane with `join`. The rest of the graph is already on its way, launched by another
+  // thread, so this makes no CUDA call: it could block behind the GPU, which is waiting for this
+  // function.
   void run_joined() {
     GGML_ASSERT(join && !completed);
     ZE_NVTX("lane.run");
@@ -1278,7 +1307,8 @@ struct EarlyReadyLane {
       for (uint32_t spins = 1; __atomic_load_n(&flags->ready, __ATOMIC_ACQUIRE) != turn; ++spins) {
         _mm_pause();
         if ((spins & 0xfffff) == 0 && ggml_time_us() - start > 20'000'000)
-          GGML_ABORT("layer %d: no routes from the GPU after 20 s (turn %u, last %u)", trace_layer, turn, flags->ready);
+          GGML_ABORT("layer %d: no routes from the GPU after 20 s (turn %u, last %u)", trace_layer,
+                     turn, flags->ready);
       }
     }
     const int64_t routed = ggml_time_us();

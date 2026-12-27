@@ -48,8 +48,7 @@ int main(int argc, char **argv) {
     CHECK(prefill_chunk_value(chunk.tun.prefill_chunk, 0, 512) == 512);
     chunk = resolve_settings(Family::Ling, nullptr, {{"prefill_chunk", "0"}});
     CHECK(prefill_chunk_value(chunk.tun.prefill_chunk, 0, 2048) == 2048);
-    chunk = resolve_settings(Family::MiMo2, nullptr, {},
-                             {{"prefill_chunk", "0"}});
+    chunk = resolve_settings(Family::MiMo2, nullptr, {}, {{"prefill_chunk", "0"}});
     CHECK(prefill_chunk_value(chunk.tun.prefill_chunk, 128, 512) == 128);
     for (const auto &value : {"auto", "true", "false"}) {
       ConfigValues values;
@@ -89,7 +88,8 @@ int main(int argc, char **argv) {
     error.clear();
     CHECK(!validate_config({{"offload_store", "pool.gguf"}}, {Family::Other, Family::Ling}, error));
     error.clear();
-    CHECK(validate_config({{"offload_store", "pool.gguf"}}, {Family::Other, Family::Ling, Family::Glm}, error));
+    CHECK(validate_config({{"offload_store", "pool.gguf"}},
+                          {Family::Other, Family::Ling, Family::Glm}, error));
     error.clear();
     CHECK(validate_config(config, {Family::MiMo2}, error));
     auto q = resolve_settings(Family::Qwen);
@@ -97,27 +97,24 @@ int main(int argc, char **argv) {
     CHECK(settings_findings(q).empty());
     auto glm = resolve_settings(Family::Glm);
     CHECK(glm.tun.device_expert_layers.value == 0);
-    auto glm_layers = resolve_settings(Family::Glm, nullptr,
-                                       {{"device_expert_layers", "4"}});
+    auto glm_layers = resolve_settings(Family::Glm, nullptr, {{"device_expert_layers", "4"}});
     CHECK(glm_layers.tun.device_expert_layers.value == 4 &&
           glm_layers.tun.device_expert_layers.src == Source::Toml);
     auto ling = resolve_settings(Family::Ling);
     CHECK(ling.tun.device_expert_layers.value == 0);
     // 0 is the explicit no-whole-layer sentinel; one enabled layer is not.
-    auto no_block = resolve_settings(Family::Qwen, nullptr,
-                                     {{"device_expert_layers", "0"}});
+    auto no_block = resolve_settings(Family::Qwen, nullptr, {{"device_expert_layers", "0"}});
     CHECK(no_block.tun.device_expert_layers.value == 0);
     error.clear();
     CHECK(!validate_config({{"device_expert_layers", "1"}}, {Family::Qwen}, error));
     q = resolve_settings(Family::Qwen, nullptr,
                          {{"device_expert_layers", "8"}, {"device_expert_trailing", "true"}});
     CHECK(q.tun.device_expert_layers.value == 8 && q.tun.device_expert_trailing.value == 1);
-    for (const auto &contents : {
-        "graph_device_expert_layers = 49", "graph_device_expert_layers = 1",
-        "graph_device_expert_trailing = 1",
-        "graph_lane_with_gpu1 = \"false\"", "graph_prefill_op_offload = 1",
-        "graph_typo = 1", "graph_offload_pin_dma = 1",
-        "graph_offload_pin_dma = \"true\""}) {
+    for (const auto &contents :
+         {"graph_device_expert_layers = 49", "graph_device_expert_layers = 1",
+          "graph_device_expert_trailing = 1", "graph_lane_with_gpu1 = \"false\"",
+          "graph_prefill_op_offload = 1", "graph_typo = 1", "graph_offload_pin_dma = 1",
+          "graph_offload_pin_dma = \"true\""}) {
       ConfigValues values;
       std::string failure;
       CHECK(!collect_config(cpu_toml::parse(contents), values, failure));
@@ -136,29 +133,29 @@ int main(int argc, char **argv) {
     }
     ConfigValues values;
     error.clear();
-    CHECK(collect_config(cpu_toml::parse(
-        "graph_prefill_op_offload = \"auto\"\ngraph_offload_ddr_gib = \"auto\"\n"
-        "graph_offload_usage_file = \"/tmp/usage\"\n"), values, error));
+    CHECK(collect_config(
+        cpu_toml::parse("graph_prefill_op_offload = \"auto\"\ngraph_offload_ddr_gib = \"auto\"\n"
+                        "graph_offload_usage_file = \"/tmp/usage\"\n"),
+        values, error));
     r = resolve_settings(Family::MiMo2, nullptr, values);
     CHECK(r.tun.prefill_op_offload.value == -1 && r.tun.offload_ddr_gib.value == -1);
     CHECK(r.tun.offload_usage_file.value == "/tmp/usage");
-    CHECK(!collect_config(cpu_toml::parse("graph_offload_pin = false\n"), values, error));  // no such setting: refused
+    CHECK(!collect_config(cpu_toml::parse("graph_offload_pin = false\n"), values,
+                          error));  // no such setting: refused
   }
   for (Family f : {Family::Other, Family::MiMo2, Family::Glm, Family::Ling}) {
     auto defaults = resolve_settings(f);
     CHECK(defaults.tun.phase_cache_mib.value == 0);
     CHECK(defaults.tun.phase_cache_reserve_mib.value == 512);
-    auto configured = resolve_settings(f, nullptr, {},
-                                      {{"phase_cache_mib", "1024"},
-                                       {"phase_cache_reserve_mib", "768"}});
+    auto configured = resolve_settings(
+        f, nullptr, {}, {{"phase_cache_mib", "1024"}, {"phase_cache_reserve_mib", "768"}});
     CHECK(configured.tun.phase_cache_mib.value == 1024);
     CHECK(configured.tun.phase_cache_reserve_mib.value == 768);
     CHECK(configured.tun.phase_cache_mib.src == Source::Cli);
   }
   bool rejected_negative_cache = false;
   try {
-    (void)resolve_settings(Family::Other, nullptr, {},
-                           {{"phase_cache_mib", "-1"}});
+    (void)resolve_settings(Family::Other, nullptr, {}, {{"phase_cache_mib", "-1"}});
   } catch (const std::invalid_argument &) {
     rejected_negative_cache = true;
   }
@@ -184,26 +181,20 @@ int main(int argc, char **argv) {
   // 2. Command line values and family scoping.
   {
     auto m = resolve_settings(Family::MiMo2, nullptr, {},
-        {{"prefill_chunk", "128"},
-         {"offload_ddr_gib", "60"}});
+                              {{"prefill_chunk", "128"}, {"offload_ddr_gib", "60"}});
     CHECK(m.tun.prefill_chunk.value == 128 && m.tun.prefill_chunk.src == Source::Cli);
     CHECK(m.tun.offload_ddr_gib.value == 60.0);
-    auto l2 = resolve_settings(Family::Ling, nullptr, {},
-                               {{"prefill_chunk", "1024"}});
+    auto l2 = resolve_settings(Family::Ling, nullptr, {}, {{"prefill_chunk", "1024"}});
     CHECK(l2.tun.prefill_chunk.value == 1024 && l2.tun.prefill_chunk.src == Source::Cli);
     auto l3 = resolve_settings(Family::Ling, nullptr, {{"prefill_chunk", "1024"}});
     CHECK(l3.tun.prefill_chunk.value == 1024 && l3.tun.prefill_chunk.src == Source::Toml);
-    auto a = resolve_settings(Family::Glm, nullptr, {},
-                              {{"offload_async", "true"}});
+    auto a = resolve_settings(Family::Glm, nullptr, {}, {{"offload_async", "true"}});
     CHECK(a.tun.offload_async.value == 1);
-    auto fl = resolve_settings(Family::Ling, nullptr, {},
-                               {{"offload_first_layer", "9"}});
+    auto fl = resolve_settings(Family::Ling, nullptr, {}, {{"offload_first_layer", "9"}});
     CHECK(fl.tun.offload_first_layer.value == 9);
-    auto ddr = resolve_settings(Family::MiMo2, nullptr, {},
-                                {{"offload_ddr_gib", "auto"}});
+    auto ddr = resolve_settings(Family::MiMo2, nullptr, {}, {{"offload_ddr_gib", "auto"}});
     CHECK(ddr.tun.offload_ddr_gib.value < 0);
-    auto t = resolve_settings(Family::MiMo2, nullptr, {},
-                              {{"prefill_op_offload", "false"}});
+    auto t = resolve_settings(Family::MiMo2, nullptr, {}, {{"prefill_op_offload", "false"}});
     CHECK(t.tun.prefill_op_offload.value == 0);
   }
   // 2b. The GLM graph's offload tier (shared by GLM-5.x, GLM-DSA and Ling).
@@ -212,10 +203,11 @@ int main(int argc, char **argv) {
     CHECK(g.tun.gpu_assist_slots.value == 3 && g.tun.gpu_assist_slots.src == Source::Family);
     CHECK(g.tun.offload_pinned_fraction.value == 0.5);
     CHECK(g.tun.offload_pin_dma.value == -1);
-    const CliValues overrides{
-        {"offload_pinned_fraction", "0.2"}, {"offload_store", "pool.gguf"},
-        {"offload_pin_dma", "false"}, {"gpu_assist_slots", "0"},
-        {"offload_ddr_gib", "auto"}};
+    const CliValues overrides{{"offload_pinned_fraction", "0.2"},
+                              {"offload_store", "pool.gguf"},
+                              {"offload_pin_dma", "false"},
+                              {"gpu_assist_slots", "0"},
+                              {"offload_ddr_gib", "auto"}};
     auto e = resolve_settings(Family::Glm, nullptr, {}, overrides);
     CHECK(e.tun.offload_pinned_fraction.value == 0.2);
     CHECK(e.tun.offload_store.value == "pool.gguf");
@@ -229,8 +221,7 @@ int main(int argc, char **argv) {
     CHECK(le.tun.gpu_assist_slots.value == 0 && le.tun.gpu_assist_slots.src == Source::Cli);
     CHECK(le.tun.offload_ddr_gib.value < 0 && le.tun.offload_ddr_gib.src == Source::Cli);
     // Family claims still prevent GLM-only settings from changing MiMo.
-    auto m = resolve_settings(Family::MiMo2, nullptr, {},
-                              {{"gpu_assist_slots", "5"}});
+    auto m = resolve_settings(Family::MiMo2, nullptr, {}, {{"gpu_assist_slots", "5"}});
     CHECK(m.tun.offload_pinned_fraction.value == 0.5 && m.tun.gpu_assist_slots.value == 5);
   }
   // 2c. GLM lane/staging controls use canonical graph CLI settings.
@@ -239,17 +230,17 @@ int main(int argc, char **argv) {
     CHECK(d.tun.early_ready.value == -1 && d.tun.split_load.value == 1 && d.tun.lane_with_gpu1.value == 1);
     CHECK(d.tun.pilot_copy.value == 1 && d.tun.dynamic_cache.value == 0);
     CHECK(d.tun.gpu_assist2_slots.value == 1);
-    auto e = resolve_settings(
-        Family::Glm, nullptr, {},
-        {{"early_ready", "false"}, {"split_load", "false"}, {"pilot_copy", "false"},
-         {"dynamic_cache", "true"}, {"gpu_assist2_slots", "4"}});
+    auto e = resolve_settings(Family::Glm, nullptr, {},
+                              {{"early_ready", "false"},
+                               {"split_load", "false"},
+                               {"pilot_copy", "false"},
+                               {"dynamic_cache", "true"},
+                               {"gpu_assist2_slots", "4"}});
     CHECK(e.tun.early_ready.value == 0 && e.tun.split_load.value == 0 && e.tun.pilot_copy.value == 0);
     CHECK(e.tun.dynamic_cache.value == 1 && e.tun.gpu_assist2_slots.value == 4);
-    auto f = resolve_settings(Family::Glm, nullptr, {},
-                              {{"early_ready", "true"}});
+    auto f = resolve_settings(Family::Glm, nullptr, {}, {{"early_ready", "true"}});
     CHECK(f.tun.early_ready.value == 1);
-    auto m = resolve_settings(Family::MiMo2, nullptr, {},
-                              {{"early_ready", "false"}});
+    auto m = resolve_settings(Family::MiMo2, nullptr, {}, {{"early_ready", "false"}});
     CHECK(m.tun.early_ready.value == -1); // MiMo does not claim early_ready
   }
   // 3. Overrides: layer order and provenance.
@@ -270,13 +261,13 @@ int main(int argc, char **argv) {
   {
     for (Family f : {Family::MiMo2, Family::Ling, Family::Other, Family::Glm})
       CHECK(settings_findings(resolve_settings(f)).empty());
-    auto c = resolve_settings(Family::MiMo2, nullptr, {},
-                              {{"prefill_chunk", "4"}});
+    auto c = resolve_settings(Family::MiMo2, nullptr, {}, {{"prefill_chunk", "4"}});
     CHECK(settings_findings(c).size() == 1);
-    CHECK(min_prefill_batch(Family::MiMo2) == 8 && min_prefill_batch(Family::Ling) == 2 && min_prefill_batch(Family::Glm) == 64);
-    CHECK(settings_findings(resolve_settings(Family::Ling, nullptr, {}, {{"prefill_chunk", "4"}})).empty());
-    auto st = resolve_settings(Family::Other, nullptr, {},
-                               {{"preflight_strict", "true"}});
+    CHECK(min_prefill_batch(Family::MiMo2) == 8 && min_prefill_batch(Family::Ling) == 2 &&
+          min_prefill_batch(Family::Glm) == 64);
+    CHECK(settings_findings(resolve_settings(Family::Ling, nullptr, {}, {{"prefill_chunk", "4"}}))
+              .empty());
+    auto st = resolve_settings(Family::Other, nullptr, {}, {{"preflight_strict", "true"}});
     CHECK(st.diag.preflight_strict.value == 1);
   }
   // 4c. Run-time health findings.
@@ -328,17 +319,13 @@ int main(int argc, char **argv) {
   }
   // 4d. The route-survey record file: canonical CLI/TOML setting, outside defaults hash.
   {
-    auto m = resolve_settings(Family::MiMo2, nullptr, {},
-                              {{"usage_record_file", "/tmp/u"}});
+    auto m = resolve_settings(Family::MiMo2, nullptr, {}, {{"usage_record_file", "/tmp/u"}});
     CHECK(m.diag.usage_record_file.value == "/tmp/u");
-    auto g = resolve_settings(Family::Glm, nullptr, {},
-                              {{"usage_record_file", "/g"}});
+    auto g = resolve_settings(Family::Glm, nullptr, {}, {{"usage_record_file", "/g"}});
     CHECK(g.diag.usage_record_file.value == "/g");
-    auto l = resolve_settings(Family::Ling, nullptr, {},
-                              {{"usage_record_file", "/g"}});
+    auto l = resolve_settings(Family::Ling, nullptr, {}, {{"usage_record_file", "/g"}});
     CHECK(l.diag.usage_record_file.value == "/g");
-    CHECK(resolve_settings(Family::Other, nullptr, {},
-                           {{"usage_record_file", "/g"}})
+    CHECK(resolve_settings(Family::Other, nullptr, {}, {{"usage_record_file", "/g"}})
               .diag.usage_record_file.value.empty());
     CHECK(defaults_table().find("usage_record_file") == std::string::npos);   // diagnostics never enter the hash
   }
@@ -353,7 +340,8 @@ int main(int argc, char **argv) {
     std::string error;
     CHECK(!validate_config({{"offload_store", "pool.gguf"}}, {Family::Other, Family::Ling}, error));
     error.clear();
-    CHECK(validate_config({{"offload_store", "pool.gguf"}}, {Family::Other, Family::Ling, Family::Glm}, error));
+    CHECK(validate_config({{"offload_store", "pool.gguf"}},
+                          {Family::Other, Family::Ling, Family::Glm}, error));
   }
   // 5. Defaults table vs the checked-in snapshot (a default change shows up in review).
   if (argc > 1) {

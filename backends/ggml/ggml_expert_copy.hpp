@@ -28,9 +28,10 @@ struct ExpertCopy {
   uint64_t plane_copies = 0;
   uint64_t bytes = 0;
   bool attached = false;
-  // Weights whose branch runs in row slices: several MUL_MAT_IDs read one copy, each with its own part of the ids, and
-  // only the first slice's ids have arrived when the weights are copied. The copy then takes the experts from the
-  // branch's complete ids, a host tensor computed before the split starts.
+  // Weights whose branch runs in row slices: several MUL_MAT_IDs read one copy, each with its own
+  // part of the ids, and only the first slice's ids have arrived when the weights are copied. The
+  // copy then takes the experts from the branch's complete ids, a host tensor computed before the
+  // split starts.
   std::unordered_map<const ggml_tensor *, const ggml_tensor *> full_routes;
 
   void set_full_routes(const ggml_tensor *weight, const ggml_tensor *ids) {

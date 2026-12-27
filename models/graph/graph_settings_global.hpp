@@ -47,8 +47,7 @@ inline const ResolvedSettings &settings_for(Family fam) {
     done[i] = true;
     static const char *const names[] = {"other", "mimo2", "ling", "glm", "qwen", "nemochonk"};
     LOG_INFO("[SETTINGS] family=%s defaults_hash=%016llx\n%s", names[i],
-             static_cast<unsigned long long>(defaults_hash()),
-             format_settings(cache[i]).c_str());
+             static_cast<unsigned long long>(defaults_hash()), format_settings(cache[i]).c_str());
     for (const std::string &f : settings_findings(cache[i]))
       LOG_WARN("[PREFLIGHT] %s: %s\n", names[i], f.c_str());
     if (cache[i].diag.preflight_strict.value && !settings_findings(cache[i]).empty()) {

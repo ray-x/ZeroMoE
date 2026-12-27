@@ -197,7 +197,8 @@ size_t expert_soft_bytes_allocated(const FullGraph &owner);
 std::string device_expert_single_key(const void *host, size_t bytes, const std::string &source_tag);
 void *alloc_registered_host(FullGraph &g, size_t bytes);
 void plan_expert_vram_split(FullGraph &g);
-// Faster RAM copies of `layer`'s experts for the CPU: [expert], null entries where there is none yet; null without copies at all.
+// Faster RAM copies of `layer`'s experts for the CPU: [expert], null entries where there is none
+// yet; null without copies at all.
 const zeromoe::iq2planes::Block *const *cpu_expert_copies(FullGraph &g, int layer);
 size_t full_expert_source_bytes(const StreamingEngine &engine, int layer_limit = -1);
 bool preloaded_ram_expert_source(FullGraph &g, const std::string &name, const GGUFTensor &meta, void *&ptr, size_t &bytes, size_t &expert_stride, size_t &arena_bytes);
@@ -207,7 +208,8 @@ ExistingDeviceExpertBind bind_existing_device_expert( FullGraph &g, ggml_tensor 
 bool bind_or_allocate_expert(FullGraph &g, ggml_tensor *t, const std::string &key, void **addr_out, bool *new_allocation);
 bool bind_device_expert(FullGraph &g, ggml_tensor *t, const void *host, size_t bytes, const std::string &source_tag = std::string());
 bool bind_device_expert_strided(FullGraph &g, ggml_tensor *t, const void *base, size_t src_stride, size_t per_expert_bytes, int n_experts);
-bool bind_device_expert_gather(FullGraph &g, ggml_tensor *t, const std::vector<const void *> &src_ptrs, size_t per_expert_bytes,
+bool bind_device_expert_gather(FullGraph &g, ggml_tensor *t,
+                               const std::vector<const void *> &src_ptrs, size_t per_expert_bytes,
                                const std::string &slots_key = {});
 ggml_tensor *load_full_weight(FullGraph &g, ggml_context *ctx, const std::string &name, bool device_resident = false);
 ggml_tensor *expert_weight(FullGraph &g, ggml_context *ctx, int layer, const char *stem);
@@ -218,7 +220,12 @@ ggml_tensor *hc_mix(FullGraph &g, ggml_context *ctx, ggml_tensor *x, ggml_tensor
 ggml_tensor *hc_combine(FullGraph &g, ggml_context *ctx, ggml_tensor *residual, ggml_tensor *block, ggml_tensor *inject);
 ggml_tensor *build_shared(FullGraph &g, ggml_context *ctx, ggml_tensor *cur, int layer, ggml_tensor *gate, ggml_tensor *up, ggml_tensor *down, ggml_tensor *scalar_gate);
 void gdn_state_transpose_host(float *dst, const float *src, int hd, int Hv);
-ggml_tensor *build_gdn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur, int layer, ggml_tensor *w_qkv, ggml_tensor *w_gate, ggml_tensor *w_alpha, ggml_tensor *w_beta, ggml_tensor *w_dt, ggml_tensor *w_a, ggml_tensor *w_conv, ggml_tensor *w_norm, ggml_tensor *w_out, ggml_tensor *hist_in, ggml_tensor *state_in, ggml_tensor **state_out, ggml_tensor **hist_out);
+ggml_tensor *build_gdn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur, int layer,
+                       ggml_tensor *w_qkv, ggml_tensor *w_gate, ggml_tensor *w_alpha,
+                       ggml_tensor *w_beta, ggml_tensor *w_dt, ggml_tensor *w_a,
+                       ggml_tensor *w_conv, ggml_tensor *w_norm, ggml_tensor *w_out,
+                       ggml_tensor *hist_in, ggml_tensor *state_in, ggml_tensor **state_out,
+                       ggml_tensor **hist_out);
 ggml_tensor *build_full_attention(FullGraph &g, ggml_context *ctx, ggml_tensor *cur, int layer, ggml_tensor *w_q, ggml_tensor *w_k, ggml_tensor *w_v, ggml_tensor *w_qn, ggml_tensor *w_kn, ggml_tensor *w_o, ggml_tensor **k_cache, ggml_tensor **v_cache);
 ggml_tensor *build_full_attention_decode( FullGraph &g, ggml_context *ctx, ggml_tensor *cur, int layer, ggml_tensor *w_q, ggml_tensor *w_k, ggml_tensor *w_v, ggml_tensor *w_qn, ggml_tensor *w_kn, ggml_tensor *w_o, ggml_tensor *k_storage, ggml_tensor *v_storage);
 bool prepare_ple_embedding(FullGraph &g, std::vector<float> &embedding, int S, int pos_base, const int *token_ids);
@@ -529,7 +536,8 @@ struct FullGraph : zeromoe::graph::GraphCore {
   ggml_threadpool_t cpu_threadpool = nullptr;
   int cpu_threads = 0;
   bool early_ready_route_masks_logged = false;
-  bool one_launch = false;  // the lanes end inside one CUDA graph (EarlyReadyLane::join); set by build_graph
+  bool one_launch =
+      false;  // the lanes end inside one CUDA graph (EarlyReadyLane::join); set by build_graph
   std::unique_ptr<Qwen4ExpStageShapeClassPool> early_stage_shapes;
   std::vector<std::unique_ptr<Qwen4ExpStagePool>> early_stage_pools;
   // Scratch of the fused cold-expert ops (one per layer); the graph nodes hold raw pointers into these.
@@ -1086,7 +1094,8 @@ struct CompletionPayloadBinding {
   window_ple_padded = nullptr;
   window_tokens.clear();
   window_pos = -1;
-  // The slots outlive this graph when the arena is retained: no copy into them may still be running.
+  // The slots outlive this graph when the arena is retained: no copy into them may still be
+  // running.
   if (promo_stream) cudaStreamSynchronize(promo_stream);
   promo.reset();
   promo_layers.clear();
@@ -1153,12 +1162,14 @@ struct ExpertSplitTables {
 
 } // namespace qwen4exp_graph
 
-// Runs a built decode graph including the CPU work of its lanes, up to the point where only the GPU is still busy.
+// Runs a built decode graph including the CPU work of its lanes, up to the point where only the GPU
+// is still busy.
 bool qwen4exp_decode_compute(qwen4exp_graph::FullGraph &g);
 // After the graph has finished: false when a layer went on without its CPU experts.
 bool qwen4exp_lanes_ok(const qwen4exp_graph::FullGraph &g);
 void qwen4exp_promotion_step(qwen4exp_graph::FullGraph &g, int tokens);
-// `from` stops running and `to` (another window width on the same expert slots) takes over: carry the swaps across.
+// `from` stops running and `to` (another window width on the same expert slots) takes over: carry
+// the swaps across.
 void qwen4exp_promotion_handover(qwen4exp_graph::FullGraph &from, qwen4exp_graph::FullGraph &to);
 // Publishes the graph-owned expert slots to live telemetry (no-op when it is off).
 void qwen4exp_publish_placement(const qwen4exp_graph::FullGraph &g);

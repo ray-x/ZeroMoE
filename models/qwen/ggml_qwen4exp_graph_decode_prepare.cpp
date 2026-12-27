@@ -80,8 +80,8 @@ void qwen4exp_full_graph_window_pool_reset() {
         break;
       }
   }
-  // Siblings first: they alias the primary's state and arenas. Destroying one waits for its swaps, which the primary's
-  // expert list already names.
+  // Siblings first: they alias the primary's state and arenas. Destroying one waits for its swaps,
+  // which the primary's expert list already names.
   for (auto &[s, p] : g_window_pool.parked)
     if (p.get() != g_window_pool.primary) p.reset();
   g_window_pool.parked.clear();

@@ -72,9 +72,11 @@ bool glm_dflash2_prepare(StreamingEngine &engine, std::string &error) {
   if (!config.assumed.empty()) {
     std::string list;
     for (const auto &a : config.assumed) list += (list.empty() ? "" : "; ") + a;
-    LOG_WARN("[DFLASH2] no config supplied for: %s -- the verified output is unaffected, "
-             "but draft acceptance depends on these matching the checkpoint "
-             "(a config.json beside the draft sets them)\n", list.c_str());
+    LOG_WARN(
+        "[DFLASH2] no config supplied for: %s -- the verified output is unaffected, "
+        "but draft acceptance depends on these matching the checkpoint "
+        "(a config.json beside the draft sets them)\n",
+        list.c_str());
   }
   return true;
 }

@@ -38,7 +38,8 @@ struct GpuAssistConfig {
   int slots = 0;   // 0 disables GPU assist
   int device = -1;
   int slots2 = 0;  // optional second assist device
-  int ring_slots = 0, ring_slots2 = 0;  // size of the ring that graphs with different slot counts share (0: slots)
+  int ring_slots = 0,
+      ring_slots2 = 0;  // size of the ring that graphs with different slot counts share (0: slots)
   int device2 = -1;
   std::function<bool(int)> layer_ok; // layers whose experts the ring must fit
 };
@@ -115,11 +116,13 @@ class OffloadExpertRuntime {
     ColdMoEAdapter adapter =
         make_offload_residency_adapter(*store_, layer, split_load, tag_);
     if (assist.slots > 0 && assist.layer_ok && assist.layer_ok(layer)) {
-      auto shared = ring(0, assist.device, std::max(assist.slots, assist.ring_slots), assist.layer_ok);
+      auto shared =
+          ring(0, assist.device, std::max(assist.slots, assist.ring_slots), assist.layer_ok);
       std::shared_ptr<GpuAssistShared> shared2;
       if (assist.device2 >= 0 && assist.device2 != assist.device &&
           assist.slots2 > 0)
-        shared2 = ring(1, assist.device2, std::max(assist.slots2, assist.ring_slots2), assist.layer_ok);
+        shared2 =
+            ring(1, assist.device2, std::max(assist.slots2, assist.ring_slots2), assist.layer_ok);
       if (shared && lane->prepare_gpu_assist(cold_w, shared, 0)) {
         if (shared2 && !lane->prepare_gpu_assist(cold_w, shared2, 1)) {
           lane->assists[1].graph = nullptr;

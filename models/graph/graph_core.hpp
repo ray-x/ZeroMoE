@@ -125,7 +125,7 @@ struct GraphCore {
   // DFlash2 drafter taps: the D-wide hyper-connection-mixed layer input at the
   // draft's target layers, published as graph outputs when a DFlash2 draft is loaded.
   std::vector<std::pair<int, ggml_tensor *>> dflash2_taps;
-  ggml_tensor *greedy_argmax = nullptr;    // S=1 decode: logits argmax for greedy plain decode
+  ggml_tensor *greedy_argmax = nullptr;  // S=1 decode: logits argmax for greedy plain decode
   ggml_tensor *attn_mask = nullptr;      // [S, S], causal mask
   ggml_tensor *decode_indices = nullptr; // [1], I32 KV row
   ggml_tensor *positions = nullptr;      // [S], I32 token positions

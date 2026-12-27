@@ -344,11 +344,9 @@ if (graph_mode && qwen_hybrid_graph_placement && graph_model) {
   // every expert in those layers. This gives the CPU MUL_MAT_ID graph a
   // stable DDR source without enabling the full-graph cache or changing
   // any other model family's cache policy.
-  qwen_cpu_ram_cache =
-      !graph_mode && config.qwen4exp_cpu_ggml_moe &&
-      engine.family_ops.family == ModelFamily::Qwen4Exp &&
-      (!config.cpu_affinity_layers.empty()) &&
-      config.ram_preload_all_experts;
+  qwen_cpu_ram_cache = !graph_mode && config.qwen4exp_cpu_ggml_moe &&
+                       engine.family_ops.family == ModelFamily::Qwen4Exp &&
+                       (!config.cpu_affinity_layers.empty()) && config.ram_preload_all_experts;
   ram_graph_cache = graph_ram_cache || qwen_cpu_ram_cache;
   if (engine.family_ops.family == ModelFamily::Qwen4Exp &&
       config.ram_preload_all_experts) {

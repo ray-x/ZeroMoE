@@ -9,8 +9,8 @@
 
 namespace zeromoe::graph {
 
-// Submits a compute graph on its own thread, one at a time. The caller meanwhile serves the CPU side of that graph,
-// which a submission blocked behind the GPU could not do.
+// Submits a compute graph on its own thread, one at a time. The caller meanwhile serves the CPU
+// side of that graph, which a submission blocked behind the GPU could not do.
 class GraphLauncher {
  public:
   GraphLauncher() : thread_([this] { loop(); }) {}

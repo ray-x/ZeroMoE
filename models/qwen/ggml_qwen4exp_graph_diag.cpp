@@ -560,20 +560,15 @@ void log_qwen_layout_tensor(const FullGraph &g, int layer, bool cpu_only,
 }
 
 void dump_qwen_moe_layout(const FullGraph &g) {
-  if (!graph_layout_debug() || !g.graph || !g.sched)
-    return;
+  if (!graph_layout_debug() || !g.graph || !g.sched) return;
   std::unordered_set<const ggml_tensor *> logged;
   for (int i = 0; i < ggml_graph_n_nodes(g.graph); ++i) {
     ggml_tensor *node = ggml_graph_node(g.graph, i);
-    if (!node || node->op != GGML_OP_MUL_MAT_ID || !node->src[0])
-      continue;
-    ggml_backend_t backend =
-        ggml_backend_sched_get_tensor_backend(g.sched, node);
-    if (backend != g.cpu)
-      continue;
+    if (!node || node->op != GGML_OP_MUL_MAT_ID || !node->src[0]) continue;
+    ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(g.sched, node);
+    if (backend != g.cpu) continue;
     const int layer = layer_timing_parse_layer(ggml_get_name(node->src[0]));
-    if (layer < 0)
-      continue;
+    if (layer < 0) continue;
     const bool cpu_only = qwen_moe_layer_cpu_only(g, layer);
     // The existing dump covered only MUL_MAT_ID sources.  Host-node mode
     // changes CUDA ownership at the Layer-13 boundary, so also record the
@@ -584,8 +579,7 @@ void dump_qwen_moe_layout(const FullGraph &g) {
     const char *roles[] = {"weight", "input", "ids"};
     for (int src = 0; src < 3; ++src) {
       ggml_tensor *tensor = node->src[src];
-      if (!tensor || !logged.insert(tensor).second)
-        continue;
+      if (!tensor || !logged.insert(tensor).second) continue;
       log_qwen_layout_tensor(g, layer, cpu_only, roles[src], tensor);
     }
   }

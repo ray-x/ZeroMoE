@@ -61,7 +61,8 @@ static int slow_start(double slow, bool patient) {
   }
   return plain;
 }
-// Windows of 2 tokens that pay (83 ms against 52), with slow rounds in the middle: windows run in the 100 rounds after them.
+// Windows of 2 tokens that pay (83 ms against 52), with slow rounds in the middle: windows run in
+// the 100 rounds after them.
 static int after_outlier(double slow_ms, bool robust) {
   WindowPolicy::Options o;
   o.block = 2;
@@ -72,17 +73,25 @@ static int after_outlier(double slow_ms, bool robust) {
   WindowPolicy p(o);
   int windows = 0;
   for (int r = 0; r < 200; ++r) {
-    if (!p.should_draft()) { p.observe(1, 0, 52, 0, false, {}); continue; }
+    if (!p.should_draft()) {
+      p.observe(1, 0, 52, 0, false, {});
+      continue;
+    }
     std::vector<float> conf{0.95f};
     const int rows = p.choose(conf);
     conf.resize(size_t(rows - 1));
-    p.observe(rows, rows > 1 && r % 8 ? 1 : 0, rows == 1 ? 52 : r >= 98 && r < 101 ? slow_ms : 83, 3.6, true, conf);
+    p.observe(rows, rows > 1 && r % 8 ? 1 : 0,
+              rows == 1            ? 52
+              : r >= 98 && r < 101 ? slow_ms
+                                   : 83,
+              3.6, true, conf);
     windows += r >= 101 && rows > 1;
   }
   return windows;
 }
-// Token by token: `easy` is the share of tokens the draft is sure about (right 95 of 100 times), it guesses the others (40 of
-// 100). Tokens per ms with a fixed number of drafts, or (0) with the policy's choice. Step times: Qwen4-35B on an RTX 3090.
+// Token by token: `easy` is the share of tokens the draft is sure about (right 95 of 100 times), it
+// guesses the others (40 of 100). Tokens per ms with a fixed number of drafts, or (0) with the
+// policy's choice. Step times: Qwen4-35B on an RTX 3090.
 static double stepwise(double easy, int fixed) {
   WindowPolicy::Options o;
   o.block = 4;
@@ -112,7 +121,8 @@ static double stepwise(double easy, int fixed) {
     const int rows = fixed ? fixed + 1 : p.choose(conf);
     int hits = 0;
     while (hits < rows - 1 && right[size_t(hits)]) ++hits;
-    const double noise = (r % 50 ? 1.0 + 0.1 * (u(rng) - 0.5) : 3.0) * (since[rows]++ < 2 ? 1.7 : 1.0);
+    const double noise =
+        (r % 50 ? 1.0 + 0.1 * (u(rng) - 0.5) : 3.0) * (since[rows]++ < 2 ? 1.7 : 1.0);
     const int steps = int(conf.size());
     conf.resize(size_t(rows - 1));
     if (!fixed) p.observe(rows, hits, verify[rows] * noise, draft_ms, true, conf, false, steps);
@@ -123,14 +133,21 @@ static double stepwise(double easy, int fixed) {
 }
 int main() {
   for (const double easy : {0.95, 0.7, 0.4, 0.1}) {
-    const double one = stepwise(easy, 1), two = stepwise(easy, 2), three = stepwise(easy, 3), own = stepwise(easy, 0);
-    std::printf("sure of %.0f%%: 1, 2, 3 drafts %.1f %.1f %.1f tok/s, chosen per step %.1f\n", 100 * easy, 1e3 * one, 1e3 * two,
-                1e3 * three, 1e3 * own);
-    if (own < 0.99 * std::max({one, two, three})) { std::printf("window policy: FAIL\n"); return 1; }
+    const double one = stepwise(easy, 1), two = stepwise(easy, 2), three = stepwise(easy, 3),
+                 own = stepwise(easy, 0);
+    std::printf("sure of %.0f%%: 1, 2, 3 drafts %.1f %.1f %.1f tok/s, chosen per step %.1f\n",
+                100 * easy, 1e3 * one, 1e3 * two, 1e3 * three, 1e3 * own);
+    if (own < 0.99 * std::max({one, two, three})) {
+      std::printf("window policy: FAIL\n");
+      return 1;
+    }
   }
   const int stuck = after_outlier(300, false), robust = after_outlier(300, true);
   std::printf("windows after slow rounds: %d, robust %d of 100\n", stuck, robust);
-  if (stuck > 30 || robust < 85) { std::printf("window policy: FAIL\n"); return 1; }
+  if (stuck > 30 || robust < 85) {
+    std::printf("window policy: FAIL\n");
+    return 1;
+  }
   const int hasty = slow_start(4, false), patient = slow_start(4, true), smooth = slow_start(1, true);
   std::printf("right draft, slow first round: %d plain rounds, patient %d; normal first round %d\n", hasty, patient, smooth);
   if (patient > smooth + 8 || patient * 2 > hasty) { std::printf("window policy: FAIL\n"); return 1; }

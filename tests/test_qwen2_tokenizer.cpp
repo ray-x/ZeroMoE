@@ -1,5 +1,6 @@
-// Splitter checks for tokenizer.ggml.pre = "qwen2" (MiMo V2.6 Flash). With arguments MODEL TEXT_FILE it prints the token ids of
-// TEXT_FILE, one per line, for comparison with llama-tokenize --ids --no-bos --no-parse-special.
+// Splitter checks for tokenizer.ggml.pre = "qwen2" (MiMo V2.6 Flash). With arguments MODEL
+// TEXT_FILE it prints the token ids of TEXT_FILE, one per line, for comparison with llama-tokenize
+// --ids --no-bos --no-parse-special.
 #include "gguf_loader.hpp"
 #include "gguf_tokenizer.hpp"
 
@@ -20,9 +21,13 @@ int main(int argc, char **argv) {
   }
   int failures = 0;
   auto check = [&](const std::string &text, const Chunks &expected) {
-    if (qwen2_pretokenize(text) != expected) { std::fprintf(stderr, "FAIL: %s\n", text.c_str()); ++failures; }
+    if (qwen2_pretokenize(text) != expected) {
+      std::fprintf(stderr, "FAIL: %s\n", text.c_str());
+      ++failures;
+    }
   };
-  check("def f_1(x):\n    return x", {"def", " f", "_", "1", "(x", "):\n", "   ", " return", " x"});  // punctuation keeps its line break
+  check("def f_1(x):\n    return x", {"def", " f", "_", "1", "(x", "):\n", "   ", " return",
+                                      " x"});  // punctuation keeps its line break
   check("it's 2026", {"it", "'s", " ", "2", "0", "2", "6"});
   check("a \n\n  b", {"a", " \n\n", " ", " b"});
   check("你好，世界。", {"你好", "，世界", "。"});

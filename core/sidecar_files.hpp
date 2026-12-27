@@ -8,8 +8,9 @@
 
 namespace zeromoe {
 
-// The Engram table file of `model`: "<name>-engram*.gguf" in the model's folder or the one above, where <name> starts the
-// model's own file name (so a 1017 table is never used with a 1214 model). Empty when there is none.
+// The Engram table file of `model`: "<name>-engram*.gguf" in the model's folder or the one above,
+// where <name> starts the model's own file name (so a 1017 table is never used with a 1214 model).
+// Empty when there is none.
 inline std::string find_engram_file(const std::string &model) {
   namespace fs = std::filesystem;
   std::error_code ec;
@@ -21,7 +22,8 @@ inline std::string find_engram_file(const std::string &model) {
     for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
       const std::string name = it->path().filename().string();
       const size_t mark = name.find("-engram");
-      if (mark != std::string::npos && mark > 0 && it->path().extension() == ".gguf" && stem.compare(0, mark, name, 0, mark) == 0)
+      if (mark != std::string::npos && mark > 0 && it->path().extension() == ".gguf" &&
+          stem.compare(0, mark, name, 0, mark) == 0)
         found.push_back(it->path().string());
     }
     if (!found.empty()) return *std::min_element(found.begin(), found.end());

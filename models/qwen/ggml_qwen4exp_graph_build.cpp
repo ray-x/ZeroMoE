@@ -499,16 +499,18 @@ static ggml_tensor *zm_subset_head_projection(FullGraph &g, ggml_tensor *out_wei
   return compact;
 }
 
-// Whether the decode graph can run as one launch, with its CPU experts joined inside the CUDA graph. The other lane
-// features hand over to the host between two launches.
+// Whether the decode graph can run as one launch, with its CPU experts joined inside the CUDA
+// graph. The other lane features hand over to the host between two launches.
 static bool one_launch_possible(const FullGraph &g) {
   const auto &tun = zeromoe::graphsettings::active_settings().tun;
   int major = 0;
-  return g.decode_mode && !g.ranged() && !g.layer_timing_enabled && !g.remote_gpu1 && g.split_gpu1_expert_ids.empty() &&
-         !g.stage_enabled && g.engine->qwen4exp_cold_gpu_assist_slots == 0 && tun.early_ready_predict.value == 0 &&
+  return g.decode_mode && !g.ranged() && !g.layer_timing_enabled && !g.remote_gpu1 &&
+         g.split_gpu1_expert_ids.empty() && !g.stage_enabled &&
+         g.engine->qwen4exp_cold_gpu_assist_slots == 0 && tun.early_ready_predict.value == 0 &&
          tun.early_ready_stage_layer.value.empty() && tun.early_ready_resident_tables.value != 0 &&
          zeromoe_zm_lane_export && zeromoe_zm_lane_join &&
-         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, g.device) == cudaSuccess &&
+         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, g.device) ==
+             cudaSuccess &&
          major >= 7;  // older GPUs run without CUDA graphs
 }
 
@@ -697,10 +699,7 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
       // a second scheduler split in the graph. Host-node mode uses the fixed
       // CUDA prologue assignment; ordinary mode keeps the CPU assignment.
       ggml_backend_sched_set_tensor_backend(
-          g.sched, res,
-          env_qwen4exp_host_node_enabled() || g.one_launch
-              ? g.cuda
-              : g.cpu);
+          g.sched, res, env_qwen4exp_host_node_enabled() || g.one_launch ? g.cuda : g.cpu);
     }
   }
   // Decode-only router-usage tap (see Qwen4ExpUsageTrackContext's own
@@ -1401,8 +1400,7 @@ bool build_graph(FullGraph &g, const std::vector<float> *ple_embedding) {
         ggml_build_forward_expand(g.graph, t);
       }
     }
-    if (g.ple_hist_update)
-      ggml_build_forward_expand(g.graph, g.ple_hist_update);
+    if (g.ple_hist_update) ggml_build_forward_expand(g.graph, g.ple_hist_update);
   }
   // Real, measured incident (2026-09-09): ggml_backend_sched_alloc_graph's
   // internal ggml_gallocr_reserve_n_impl did not fail gracefully on a real

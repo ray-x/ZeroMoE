@@ -602,9 +602,11 @@ static void write_store(const std::string &path, const std::vector<ExpertKey> &e
   (void)data_start;
 }
 
-// Packed main model: blk.L.ffn_{gate,up,down}_exps.weight, dims [1024, rows, n_experts], F32, data aligned to 32.
-// gate = false: no gate experts; a ffn_gate_inp tensor with a third dimension takes their place and must not be read as one.
-static void write_model(const std::string &path, const std::vector<int> &layers, int n_experts, const std::map<int, uint64_t> &plane_of_layer, bool gate = true) {
+// Packed main model: blk.L.ffn_{gate,up,down}_exps.weight, dims [1024, rows, n_experts], F32, data
+// aligned to 32. gate = false: no gate experts; a ffn_gate_inp tensor with a third dimension takes
+// their place and must not be read as one.
+static void write_model(const std::string &path, const std::vector<int> &layers, int n_experts,
+                        const std::map<int, uint64_t> &plane_of_layer, bool gate = true) {
   Wr w(path);
   w.o.write("GGUF", 4); w.put<uint32_t>(3); w.put<uint64_t>(layers.size() * 3); w.put<uint64_t>(1);
   w.str("general.alignment"); w.put<uint32_t>(4); w.put<uint32_t>(32);
@@ -614,7 +616,9 @@ static void write_model(const std::string &path, const std::vector<int> &layers,
   for (int L : layers) for (int kind = 0; kind < 3; ++kind) {
     const char *kinds[3] = {"gate", "up", "down"};
     off = (off + 31) / 32 * 32;
-    ts.push_back({"blk." + std::to_string(L) + ".ffn_" + kinds[kind] + (kind == 0 && !gate ? "_inp.weight" : "_exps.weight"), plane_of_layer.at(L), off, L, kind});
+    ts.push_back({"blk." + std::to_string(L) + ".ffn_" + kinds[kind] +
+                      (kind == 0 && !gate ? "_inp.weight" : "_exps.weight"),
+                  plane_of_layer.at(L), off, L, kind});
     off += plane_of_layer.at(L) * static_cast<uint64_t>(n_experts);
   }
   for (const T &t : ts) {
@@ -711,19 +715,22 @@ static void test_model_reader(const std::string &dir) {
 static void test_gateless(const std::string &dir) {
   const uint64_t P = 8192;
   write_model(dir + "/gateless.gguf", {3, 5}, 6, {{3, P}, {5, P}}, false);
-  ModelReader m; std::string err;
+  ModelReader m;
+  std::string err;
   CHECK(m.open({dir + "/gateless.gguf"}, &err));
   CHECK(m.contains(3, 5) && !m.contains(4, 0) && !m.contains(3, 6));
   ExpertCache cache({3, 3, 6, 2, ExpertCache::Policy::Lru, 0.0});
   VirtualArena arena(3, 3, 6, {{0, P, P}, {0, 0, 0}, {0, P, P}}, true);
   CHECK(arena.ok() && !arena.ptr(3, 0, 0) && arena.ptr(3, 0, 1));
   ExpertResidency res(cache, arena, {&m});
-  for (int step = 0; step < 24; ++step) {  // two slots and four experts: every step evicts or remaps
+  for (int step = 0; step < 24;
+       ++step) {  // two slots and four experts: every step evicts or remaps
     const int L = step % 2 ? 5 : 3, E = (step / 2) % 4;
     const int32_t id = E;
     const auto e = res.ensure(L, &id, 1);
     CHECK(e.errors == 0 && cache.resident({L, E}));
-    CHECK(plane_matches(arena.ptr(L, E, 1), L, E, 1, P) && plane_matches(arena.ptr(L, E, 2), L, E, 2, P));
+    CHECK(plane_matches(arena.ptr(L, E, 1), L, E, 1, P) &&
+          plane_matches(arena.ptr(L, E, 2), L, E, 2, P));
   }
   CHECK(cache.size() == 2);
   // A gated model that lacks its gate tensor must still fail: the arena expects gate bytes.

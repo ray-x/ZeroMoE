@@ -93,7 +93,8 @@ public:
   // (a system turn with the reasoning-effort instructions precedes it; see
   // the model's tokenizer_config.json chat_template).
   int im_start_id = -1, im_end_id = -1;
-  int bailing_role_open_id = -1, bailing_role_close_id = -1, bailing_role_end_id = -1;  // <role> </role> <|role_end|>
+  int bailing_role_open_id = -1, bailing_role_close_id = -1,
+      bailing_role_end_id = -1;  // <role> </role> <|role_end|>
   // Inkling: each message is <|message_{role}|><|content_text|>...<|end_message|>
   int ink_system_id = -1, ink_user_id = -1, ink_text_id = -1, ink_end_id = -1;
 
@@ -107,7 +108,9 @@ public:
   // roles are plain text after <|im_start|>.
   bool has_chatml_template() const { return im_start_id >= 0 && im_end_id >= 0;
   }
-  bool has_bailing_template() const { return bailing_role_open_id >= 0 && bailing_role_close_id >= 0 && bailing_role_end_id >= 0; }
+  bool has_bailing_template() const {
+    return bailing_role_open_id >= 0 && bailing_role_close_id >= 0 && bailing_role_end_id >= 0;
+  }
   // The GGUF's own chat template asks for Qwen4's XML tool calls (<function=NAME>) and its effort line; the older
   // Qwen ChatML templates ask for JSON tool calls.
   bool has_qwen4_template() const {
@@ -229,7 +232,8 @@ public:
                       << "\" merges=" << merge_rank.size() << "\n";
 
 #if !defined(ZEROMOE_USE_PCRE2)
-    if (pre_type == "inkling2" || pre_type == "minicpm5" || pre_type == "tekken-num3" || deepseek3_split()) {
+    if (pre_type == "inkling2" || pre_type == "minicpm5" || pre_type == "tekken-num3" ||
+        deepseek3_split()) {
       LOG_ERROR("[Tokenizer] this model requires PCRE2 Unicode support; install libpcre2-8 development files and rebuild.\n");
       return false;
     }
@@ -396,17 +400,21 @@ public:
     return ids;
   }
 
-  // One user turn, rendered as the Qwen4 GGUF's chat template does with add_generation_prompt (the server's render_qwen4()).
-  // Its effort line and the missing line break after <think> differ from Qwen 3.8.
-  std::vector<int> qwen4_chat_prompt(const std::string &system, const std::string &user, bool thinking, const std::string &effort) {
+  // One user turn, rendered as the Qwen4 GGUF's chat template does with add_generation_prompt (the
+  // server's render_qwen4()). Its effort line and the missing line break after <think> differ from
+  // Qwen 3.8.
+  std::vector<int> qwen4_chat_prompt(const std::string &system, const std::string &user,
+                                     bool thinking, const std::string &effort) {
     std::vector<int> ids;
     auto text = [&](const std::string &s) {
       const std::vector<int> encoded = encode(s);
       ids.insert(ids.end(), encoded.begin(), encoded.end());
     };
     auto special = [&](int id, const char *literal) {
-      if (id >= 0) ids.push_back(id);
-      else text(literal);
+      if (id >= 0)
+        ids.push_back(id);
+      else
+        text(literal);
     };
     auto message = [&](const std::string &role, const std::string &body) {
       ids.push_back(im_start_id);
@@ -414,7 +422,10 @@ public:
       ids.push_back(im_end_id);
       text("\n");
     };
-    const char *level = !thinking ? "off" : effort == "max" || effort == "xhigh" ? "xhigh" : effort == "low" || effort == "minimal" ? "low" : "high";
+    const char *level = !thinking                                ? "off"
+                        : effort == "max" || effort == "xhigh"   ? "xhigh"
+                        : effort == "low" || effort == "minimal" ? "low"
+                                                                 : "high";
     message("system", std::string("Reasoning effort is set to ") + level + ".");
     if (!system.empty()) message("system", system);
     message("user", user);
@@ -426,15 +437,17 @@ public:
   }
 
   bool has_nemochonk_template() const {
-    return pre_type == "tekken-num3" && token_to_id.count("[INST]") && token_to_id.count("[/INST]") &&
-           token_to_id.count("[MODEL_SETTINGS]") && token_to_id.count("[/MODEL_SETTINGS]");
+    return pre_type == "tekken-num3" && token_to_id.count("[INST]") &&
+           token_to_id.count("[/INST]") && token_to_id.count("[MODEL_SETTINGS]") &&
+           token_to_id.count("[/MODEL_SETTINGS]");
   }
 
-  // One user turn as in llama.cpp's models/templates/mistralai-NemoChonk.jinja: optional system prompt, the reasoning
-  // effort, then the user message. The model writes its reasoning as [THINK]...[/THINK]. The template knows the efforts
-  // low, high (its default) and max; other names map to the nearest one.
-  std::vector<int> nemochonk_chat_prompt(const std::string &system, const std::string &user, bool thinking,
-                                         const std::string &effort) {
+  // One user turn as in llama.cpp's models/templates/mistralai-NemoChonk.jinja: optional system
+  // prompt, the reasoning effort, then the user message. The model writes its reasoning as
+  // [THINK]...[/THINK]. The template knows the efforts low, high (its default) and max; other names
+  // map to the nearest one.
+  std::vector<int> nemochonk_chat_prompt(const std::string &system, const std::string &user,
+                                         bool thinking, const std::string &effort) {
     std::vector<int> ids{bos_token_id};
     auto block = [&](const char *open, const std::string &body, const char *close) {
       ids.push_back(token_to_id.at(open));
@@ -444,9 +457,11 @@ public:
     };
     const bool low = !thinking || effort == "none" || effort == "minimal" || effort == "low";
     const char *level = low ? "low" : effort == "max" || effort == "xhigh" ? "max" : "high";
-    if (!system.empty() && token_to_id.count("[SYSTEM_PROMPT]") && token_to_id.count("[/SYSTEM_PROMPT]"))
+    if (!system.empty() && token_to_id.count("[SYSTEM_PROMPT]") &&
+        token_to_id.count("[/SYSTEM_PROMPT]"))
       block("[SYSTEM_PROMPT]", system, "[/SYSTEM_PROMPT]");
-    block("[MODEL_SETTINGS]", std::string("{\"reasoning_effort\": \"") + level + "\"}", "[/MODEL_SETTINGS]");
+    block("[MODEL_SETTINGS]", std::string("{\"reasoning_effort\": \"") + level + "\"}",
+          "[/MODEL_SETTINGS]");
     block("[INST]", user, "[/INST]");
     return ids;
   }
@@ -460,28 +475,32 @@ public:
   // for the pretokenizer's known limitations).
   std::vector<int> encode(const std::string &text) {
 #if !defined(ZEROMOE_USE_PCRE2)
-    if (pre_type == "inkling2" || pre_type == "minicpm5" || pre_type == "tekken-num3" || deepseek3_split())
+    if (pre_type == "inkling2" || pre_type == "minicpm5" || pre_type == "tekken-num3" ||
+        deepseek3_split())
       throw std::runtime_error("this tokenizer requires PCRE2 Unicode support");
 #endif
     std::vector<int> out;
-    // Qwen3.5 and Qwen4 split like llama.cpp's QWEN35 pre type: the GLM4 shape with single digits. Qwen4, MiniCPM5 and NemoChonk keep a
-    // chunk that is itself a vocabulary entry whole (llama.cpp's ignore_merges).
+    // Qwen3.5 and Qwen4 split like llama.cpp's QWEN35 pre type: the GLM4 shape with single digits.
+    // Qwen4, MiniCPM5 and NemoChonk keep a chunk that is itself a vocabulary entry whole
+    // (llama.cpp's ignore_merges).
     const bool qwen35_split = pre_type == "qwen35" || pre_type == "qwen4";
     for (const auto &chunk :
 #if defined(ZEROMOE_USE_PCRE2)
-         (pre_type == "inkling2" ? inkling2_pretokenize(text) :
-          pre_type == "minicpm5" ? minicpm5_pretokenize(text) :
-          pre_type == "tekken-num3" ? tekken_num3_pretokenize(text) :
-          deepseek3_split() ? deepseek3_pretokenize(text) :
-          pre_type == "qwen2" ? qwen2_pretokenize(text) :
+         (pre_type == "inkling2"      ? inkling2_pretokenize(text)
+          : pre_type == "minicpm5"    ? minicpm5_pretokenize(text)
+          : pre_type == "tekken-num3" ? tekken_num3_pretokenize(text)
+          : deepseek3_split()         ? deepseek3_pretokenize(text)
+          : pre_type == "qwen2"       ? qwen2_pretokenize(text)
+                                      :
 #endif
-         ((pre_type == "glm4" || pre_type == "bailingmoe2" || pre_type == "qwen2" || qwen35_split)
-              ? pretokenize_glm4(text, pre_type == "glm4" ? 3 : 1)
-              : pretokenize(text))
+                                ((pre_type == "glm4" || pre_type == "bailingmoe2" ||
+                                  pre_type == "qwen2" || qwen35_split)
+                                     ? pretokenize_glm4(text, pre_type == "glm4" ? 3 : 1)
+                                     : pretokenize(text))
 #if defined(ZEROMOE_USE_PCRE2)
-         )
+              )
 #endif
-         ) {
+    ) {
       if (chunk.empty())
         continue;
       std::vector<std::string> symbols = to_unicode_symbols(chunk);

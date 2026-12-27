@@ -1,9 +1,10 @@
 #pragma once
-// A few helper threads that split the pieces of one copy job with the calling thread. Jobs come from one thread, one at a time.
+// A few helper threads that split the pieces of one copy job with the calling thread. Jobs come
+// from one thread, one at a time.
 //
-// Every job has its own counters. With counters shared by all jobs, a helper that was late to leave a small job could take a
-// piece of the next, larger one, find it outside its own job and drop it: the caller then waited for that piece for good, or
-// used a slot that was never copied.
+// Every job has its own counters. With counters shared by all jobs, a helper that was late to leave
+// a small job could take a piece of the next, larger one, find it outside its own job and drop it:
+// the caller then waited for that piece for good, or used a slot that was never copied.
 #include <atomic>
 #include <condition_variable>
 #include <functional>
@@ -15,7 +16,7 @@
 namespace zeromoe::graph {
 
 class CopyPool {
-public:
+ public:
   explicit CopyPool(int helpers) {
     for (int i = 0; i < helpers; ++i) threads_.emplace_back([this] { helper(); });
   }
@@ -45,7 +46,7 @@ public:
     done_.wait(lock, [&] { return job->finished.load() >= n; });
   }
 
-private:
+ private:
   struct Job {
     int n = 0;
     std::function<void(int)> fn;
@@ -55,7 +56,8 @@ private:
     for (int i; (i = job.next.fetch_add(1)) < job.n;) {
       job.fn(i);
       if (job.finished.fetch_add(1) + 1 < job.n) continue;
-      std::lock_guard<std::mutex> lock(mutex_);  // the caller either sees the count or is already waiting
+      std::lock_guard<std::mutex> lock(
+          mutex_);  // the caller either sees the count or is already waiting
       done_.notify_all();
     }
   }

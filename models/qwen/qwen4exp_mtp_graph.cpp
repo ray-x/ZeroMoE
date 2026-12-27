@@ -162,7 +162,8 @@ bool read_config(const StreamingEngine &e, int capacity, Config &c,
 }
 
 bool is_routed(const std::string &name) {
-  return name.ends_with("ffn_gate_exps.weight") || name.ends_with("ffn_up_exps.weight") || name.ends_with("ffn_down_exps.weight");
+  return name.ends_with("ffn_gate_exps.weight") || name.ends_with("ffn_up_exps.weight") ||
+         name.ends_with("ffn_down_exps.weight");
 }
 
 std::shared_ptr<MtpGraphState> build(
@@ -285,13 +286,16 @@ std::shared_ptr<MtpGraphState> build(
     ggml_set_name(t, name.c_str());
     weights[suffix] = t;
     if (opts.cpu_experts && is_routed(suffix)) {
-      // Aliases the engine's host copy when it is aligned for ggml's CPU buffers; otherwise the tensor gets its own copy.
+      // Aliases the engine's host copy when it is aligned for ggml's CPU buffers; otherwise the
+      // tensor gets its own copy.
       void *host = const_cast<void *>(static_cast<const void *>(source->host_ptr));
       const bool aligned = reinterpret_cast<uintptr_t>(host) % 64 == 0;
-      ggml_backend_buffer_t buffer =
-          aligned ? ggml_backend_cpu_buffer_from_ptr(host, ggml_nbytes(t)) : ggml_backend_alloc_buffer(g->cpu, ggml_nbytes(t));
-      if (!buffer ||
-          ggml_backend_tensor_alloc(buffer, t, aligned ? host : ggml_backend_buffer_get_base(buffer)) != GGML_STATUS_SUCCESS) {
+      ggml_backend_buffer_t buffer = aligned
+                                         ? ggml_backend_cpu_buffer_from_ptr(host, ggml_nbytes(t))
+                                         : ggml_backend_alloc_buffer(g->cpu, ggml_nbytes(t));
+      if (!buffer || ggml_backend_tensor_alloc(
+                         buffer, t, aligned ? host : ggml_backend_buffer_get_base(buffer)) !=
+                         GGML_STATUS_SUCCESS) {
         error = "cannot place the draft expert tensor on the CPU: " + name;
         return false;
       }
@@ -527,10 +531,12 @@ std::shared_ptr<MtpGraphState> build(
     return nullptr;
   }
   const ggml_backend_t expert_backend = opts.cpu_experts ? g->cpu : g->cuda;
-  if (opts.cpu_experts && opts.cpu_threads > 0) ggml_backend_cpu_set_n_threads(g->cpu, opts.cpu_threads);
+  if (opts.cpu_experts && opts.cpu_threads > 0)
+    ggml_backend_cpu_set_n_threads(g->cpu, opts.cpu_threads);
   for (auto *node : {ffn.gate, ffn.up, ffn.down}) {
     if (!ggml_backend_supports_op(expert_backend, node)) {
-      error = std::string(opts.cpu_experts ? "the CPU" : "CUDA") + " backend does not support draft expert quantization";
+      error = std::string(opts.cpu_experts ? "the CPU" : "CUDA") +
+              " backend does not support draft expert quantization";
       return nullptr;
     }
     ggml_backend_sched_set_tensor_backend(g->sched, node, expert_backend);
@@ -586,10 +592,11 @@ std::shared_ptr<MtpGraphState> build(
   };
   const double build_ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - build_started).count();
-  LOG_INFO("[MTP-GRAPH-BUILD] weights=%zu state=%zu weight_upload_ms=%.2f "
-           "head_upload_ms=%.2f build_ms=%.2f head=%s experts=%s\n",
-           g->device_weight_bytes, g->device_state_bytes, weight_upload_ms,
-           head_upload_ms, build_ms, g->head_aliased ? "trunk" : "copy", opts.cpu_experts ? "CPU" : "GPU");
+  LOG_INFO(
+      "[MTP-GRAPH-BUILD] weights=%zu state=%zu weight_upload_ms=%.2f "
+      "head_upload_ms=%.2f build_ms=%.2f head=%s experts=%s\n",
+      g->device_weight_bytes, g->device_state_bytes, weight_upload_ms, head_upload_ms, build_ms,
+      g->head_aliased ? "trunk" : "copy", opts.cpu_experts ? "CPU" : "GPU");
   return g;
 }
 } // namespace
@@ -626,7 +633,11 @@ size_t qwen4exp_mtp_draft_budget_bytes(const StreamingEngine &engine, int capaci
   const std::string prefix = "blk." + std::to_string(c.layer) + ".";
   size_t weights = 0, tensors = 1;
   for (const auto &entry : engine.mtp_model_file.tensors)
-    if (entry.first.starts_with(prefix) && !(engine.draft_cpu_experts && qwen4exp_mtp::is_routed(entry.first))) { weights += entry.second.size_bytes; ++tensors; }
+    if (entry.first.starts_with(prefix) &&
+        !(engine.draft_cpu_experts && qwen4exp_mtp::is_routed(entry.first))) {
+      weights += entry.second.size_bytes;
+      ++tensors;
+    }
   const auto *head = zeromoe::graph::resident(engine, "output.weight");
   if (!head) return 0;
   weights += head->meta.size_bytes;
@@ -638,7 +649,9 @@ size_t qwen4exp_mtp_draft_budget_bytes(const StreamingEngine &engine, int capaci
 }
 
 size_t qwen4exp_mtp_reserve_bytes(const StreamingEngine &engine) {
-  return engine.mtp_enabled && engine.draft_device() == engine.model_device() ? qwen4exp_mtp_draft_budget_bytes(engine, engine.max_t) : 0;
+  return engine.mtp_enabled && engine.draft_device() == engine.model_device()
+             ? qwen4exp_mtp_draft_budget_bytes(engine, engine.max_t)
+             : 0;
 }
 #else
 size_t qwen4exp_mtp_draft_budget_bytes(const StreamingEngine &, int) { return 0; }

@@ -228,7 +228,8 @@ void v41_profile_log_threads(const char *tag) {
 
 struct V41DecodeLaneStats {
   uint64_t layers = 0, misses = 0, cpu_experts = 0, cpu_jobs = 0;
-  uint64_t layers_with[7] = {}, cpu_in[7] = {};  // layers with 0, 1, ... 5, 6 or more misses, and their CPU experts
+  uint64_t layers_with[7] = {},
+           cpu_in[7] = {};  // layers with 0, 1, ... 5, 6 or more misses, and their CPU experts
   uint64_t copies[zeromoe::graph::MissBalance::kMaxGpus] = {};  // demand copies to each GPU
   double worker_ms = 0.0, merge_wait_ms = 0.0;
   // CPU time of the routing node (v41_cache_routes_node): routing/slot lookup, miss uploads, payload write.
@@ -745,8 +746,10 @@ ggml_tensor *v41_join_rows_into(FullGraph &g, ggml_context *ctx, const std::vect
   int64_t total = 0;
   for (ggml_tensor *t : parts) total += t->ne[1];
   const int64_t cols = parts[0]->ne[0];
-  return stream::join_rows_into(v41_stream(g, ctx), parts,
-      ggml_reshape_2d(ctx, ggml_fill(ctx, v41_shape(g, ctx, cols, total, 1, type), 0.0f), cols, total));
+  return stream::join_rows_into(
+      v41_stream(g, ctx), parts,
+      ggml_reshape_2d(ctx, ggml_fill(ctx, v41_shape(g, ctx, cols, total, 1, type), 0.0f), cols,
+                      total));
 }
 
 ggml_tensor *build_v41_engram(FullGraph &g, ggml_context *ctx,
@@ -884,8 +887,7 @@ static ggml_tensor *v41_attn_output(FullGraph &g, ggml_context *ctx, const Archi
   const int groups = std::max(1, c.o_group_count);
   const int rank = c.o_lora_rank;
   const int group_in = qh * g.H / groups;
-  if (rank <= 0 || group_in * groups != qh * g.H ||
-      woa->ne[0] != group_in ||
+  if (rank <= 0 || group_in * groups != qh * g.H || woa->ne[0] != group_in ||
       ggml_nelements(woa) != (int64_t)group_in * rank * groups)
     return nullptr;
   ggml_tensor *woa3 = ggml_reshape_3d(ctx, woa, group_in, rank, groups);
@@ -1058,7 +1060,8 @@ ggml_tensor *build_v41_attention(
                                g.qk_nope, g.qk_rope, block_pos,
                                n_ctx_orig, theta, freq_scale, ext_factor,
                                attn_factor);
-    compressed = zeromoe::dsv41::kv_apply(ctx, g.sched, g.cuda, compressed, g.engine->dsv41_kv_compressed_format);
+    compressed = zeromoe::dsv41::kv_apply(ctx, g.sched, g.cuda, compressed,
+                                          g.engine->dsv41_kv_compressed_format);
     if (!compressed) return nullptr;
     lt.keys = compressed;  // this chunk's blocks only
 
@@ -1218,7 +1221,8 @@ ggml_tensor *build_v41_attention(
       iq = v41_rope_tail(ctx, iq, idim - g.qk_rope, g.qk_rope,
                          g.positions, n_ctx_orig, theta, freq_scale,
                          ext_factor, attn_factor);
-      if (g.engine->dsv41_kv_index_format == (int)zeromoe::dsv41::KvFormat::MxFp4) {  // trained on the queries too
+      if (g.engine->dsv41_kv_index_format ==
+          (int)zeromoe::dsv41::KvFormat::MxFp4) {  // trained on the queries too
         iq = zeromoe::dsv41::kv_apply(ctx, g.sched, g.cuda, iq, g.engine->dsv41_kv_index_format);
         if (!iq) return nullptr;
       }
@@ -1461,8 +1465,8 @@ ggml_tensor *build_v41_attention(
 // tables and activations belong to the graph. CPU nodes resolve real cache
 // misses; all gate/up/SwiGLU/down/weighting/sums execute on the owning GPU.
 static bool v41_cache_pool_matches_location(const stream::ExpertSlotPool &pool,
-                                            const ExpertLocation &loc,
-                                            int layer, const GpuTopology &topo) {
+                                            const ExpertLocation &loc, int layer,
+                                            const GpuTopology &topo) {
   if (loc.gpu_id != pool.device) return false;
   if (topo.expert_size_class_layout) {
     const int required_pool = topo.expert_pool_for_layer(layer);
@@ -1509,8 +1513,9 @@ struct V41CacheMoeSite {
   // Decode: the GPU router's ids (as floats) and weights arrive packed in one [2 * topk, S] tensor (src[0]), one
   // device-to-host copy per layer instead of two; an optional CPU-lane input is then src[1].
   bool routes_packed = false;
-  // The other GPU's expert branch reaches the graph GPU through two device-op markers instead of a scheduler input, so
-  // the graph GPU's split (its own experts, the shared expert) does not wait for that GPU at its start.
+  // The other GPU's expert branch reaches the graph GPU through two device-op markers instead of a
+  // scheduler input, so the graph GPU's split (its own experts, the shared expert) does not wait
+  // for that GPU at its start.
   std::vector<std::unique_ptr<stream::StagedTransfer>> xfers;
   // Prefill payload delivery: the route node also writes the
   // payload into mapped pinned memory, and a device-op marker on each pool GPU copies it in with a kernel, so it does
@@ -1617,7 +1622,8 @@ void v41_lane_signal(unsigned *flag, unsigned value) {
 }
 // Adds one finished decode lane job to the DSV41-DECODE-LANE totals.
 void v41_count_lane_job(const V41CacheMoeSite &site) {
-  if (!site.cpu_read_experts) site.g->engine->miss_balance.learn_cpu(site.cpu_job_ms, site.cpu_job_bytes);
+  if (!site.cpu_read_experts)
+    site.g->engine->miss_balance.learn_cpu(site.cpu_job_ms, site.cpu_job_bytes);
   auto &st = g_v41_decode_lane_stats;
   ++st.cpu_jobs;
   st.cpu_experts += site.cpu_experts.size();
@@ -1948,7 +1954,9 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
     return b.gate_proj.meta.size_bytes + b.up_proj.meta.size_bytes + b.down_proj.meta.size_bytes;
   };
   const auto steady_ns = [] {
-    return (double)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    return (double)std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
   };
   site.cpu_job_bytes = 0;
   auto serve_cpu_miss = [&](int expert, bool lane_read_only) {
@@ -2019,8 +2027,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
         for (size_t b = 0; b < site.pools.size(); ++b) {
           const auto &pool = site.pools[b];
           int physical_slot = -1;
-          if (!v41_cache_pool_matches_location(
-                  pool, *loc, site.layer, *topo) ||
+          if (!v41_cache_pool_matches_location(pool, *loc, site.layer, *topo) ||
               !stream::slot_index(pool, loc->device_ptr, physical_slot))
             continue;
           if (physical_slot < 0)
@@ -2553,8 +2560,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       for (size_t b = 0; b < site.pools.size(); ++b) {
         const auto &pool = site.pools[b];
         int physical_slot = -1;
-        if (!v41_cache_pool_matches_location(
-                pool, *loc, site.layer, *topo) ||
+        if (!v41_cache_pool_matches_location(pool, *loc, site.layer, *topo) ||
             !stream::slot_index(pool, loc->device_ptr, physical_slot))
           continue;
         if (physical_slot < 0)
@@ -2617,11 +2623,12 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
           cpu_miss = lane_read[(size_t)expert] != 0 ||
               (lane_read_ids.empty() && zeromoe::deepseek_graph::decode_miss_uses_cpu(
                   strategy, decode_ddr_miss_ordinal++));
-          if (strategy == zeromoe::deepseek_graph::DecodeMissStrategy::Balance && lane_read_ids.empty() &&
-              ram_pins.blocks[(size_t)expert]) {
+          if (strategy == zeromoe::deepseek_graph::DecodeMissStrategy::Balance &&
+              lane_read_ids.empty() && ram_pins.blocks[(size_t)expert]) {
             const size_t bytes = expert_bytes(*ram_pins.blocks[(size_t)expert]);
             const double now = steady_ns();
-            const int gpu = e.miss_balance.best_gpu(site.pools.size(), [&](size_t b) { return site.pools[b].device; }, bytes, now);
+            const int gpu = e.miss_balance.best_gpu(
+                site.pools.size(), [&](size_t b) { return site.pools[b].device; }, bytes, now);
             cpu_miss = e.miss_balance.cpu_is_first(gpu, site.pools.size(), bytes, now);
             if (cpu_miss) e.miss_balance.give_cpu(bytes, now);
           }
@@ -2673,11 +2680,15 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
         // (this host's x8 5060 Ti) makes every second upload slower. A full preferred pool still falls back to any GPU below.
         const int round_robin = site.pools[(size_t)(gpu_misses++ % site.pools.size())].device;
         int preferred = g.decode_mode && e.dsv41_miss_upload_device >= 0 ? e.dsv41_miss_upload_device : round_robin;
-        const bool finish_first = g.decode_mode && (e.dsv41_decode_upload_eft ||
-            e.dsv41_decode_moe_miss_strategy.load(std::memory_order_relaxed) == (int)zeromoe::deepseek_graph::DecodeMissStrategy::Balance);
+        const bool finish_first =
+            g.decode_mode && (e.dsv41_decode_upload_eft ||
+                              e.dsv41_decode_moe_miss_strategy.load(std::memory_order_relaxed) ==
+                                  (int)zeromoe::deepseek_graph::DecodeMissStrategy::Balance);
         const double upload_now_ns = finish_first ? steady_ns() : 0.0;
         if (finish_first && site.pools.size() > 1) {
-          preferred = e.miss_balance.best_gpu(site.pools.size(), [&](size_t b) { return site.pools[b].device; }, bytes, upload_now_ns);
+          preferred = e.miss_balance.best_gpu(
+              site.pools.size(), [&](size_t b) { return site.pools[b].device; }, bytes,
+              upload_now_ns);
         } else if (g.decode_mode && topo->vram_swap_active) {
           // Keep most decode uploads on the fast link while periodically
           // rotating the other GPU's size-class dynamic slots too, so both
@@ -2741,9 +2752,11 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
             }
           }
           if (loc && upload_was_already_ready) ram_pins.release((size_t)expert);
-          if (loc && g.decode_mode && loc->gpu_id >= 0 && loc->gpu_id < (int)std::size(g_v41_decode_lane_stats.copies))
+          if (loc && g.decode_mode && loc->gpu_id >= 0 &&
+              loc->gpu_id < (int)std::size(g_v41_decode_lane_stats.copies))
             ++g_v41_decode_lane_stats.copies[loc->gpu_id];
-          if (loc && finish_first && !upload_was_already_ready) e.miss_balance.give_gpu(loc->gpu_id, bytes, upload_now_ns);
+          if (loc && finish_first && !upload_was_already_ready)
+            e.miss_balance.give_gpu(loc->gpu_id, bytes, upload_now_ns);
           if (loc) {
             if (!g.decode_mode && site.S > 1) note_prefill_upload_device(loc->gpu_id);
             if (admission_attempt) {
@@ -2845,8 +2858,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
       for (size_t b = 0; b < site.pools.size(); ++b) {
         const auto& pool = site.pools[b];
         int physical_slot = -1;
-        if (!v41_cache_pool_matches_location(
-                pool, *loc, site.layer, *topo) ||
+        if (!v41_cache_pool_matches_location(pool, *loc, site.layer, *topo) ||
             !stream::slot_index(pool, loc->device_ptr, physical_slot))
           continue;
         if (physical_slot < 0)
@@ -2914,8 +2926,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
         for (size_t b = 0; b < site.pools.size(); ++b) {
           const auto& pool = site.pools[b];
           int physical_slot = -1;
-          if (!v41_cache_pool_matches_location(
-                  pool, *loc, site.layer, *topo) ||
+          if (!v41_cache_pool_matches_location(pool, *loc, site.layer, *topo) ||
               !stream::slot_index(pool, loc->device_ptr, physical_slot))
             continue;
           if (physical_slot < 0)
@@ -3181,8 +3192,8 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
     const size_t on_helper = stream::helper_share(take, (size_t)site.gstage.slots, hslots);
     const size_t on_graph = take - on_helper;
     site.prestage_ram = ram;
-    auto stage = [&](const stream::ExpertSlotPool &pool, size_t first, size_t count, std::vector<int> &slot_of,
-                     cudaEvent_t ev) {
+    auto stage = [&](const stream::ExpertSlotPool &pool, size_t first, size_t count,
+                     std::vector<int> &slot_of, cudaEvent_t ev) {
       if (!count) return;
       cudaStream_t copy = topo->devices[(size_t)pool.device].copy_stream;
       const size_t at = site.prestage_pins.size();
@@ -3366,9 +3377,12 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
         gate.defer({expert, block, bytes}, next, *topo, prefer_bounce_upload, uploads.weight);
         continue;
       }
-      // The weighted target first, then any remaining pool, so a full secondary GPU does not stop the prefetch loop.
-      if (!stream::upload_balanced(*topo, site.pools, uploads, next, {expert, block, bytes}, prefer_bounce_upload)) {
-        defer_rest = true;  // no evictable slot now: this candidate and the rest go through the gate
+      // The weighted target first, then any remaining pool, so a full secondary GPU does not stop
+      // the prefetch loop.
+      if (!stream::upload_balanced(*topo, site.pools, uploads, next, {expert, block, bytes},
+                                   prefer_bounce_upload)) {
+        defer_rest =
+            true;  // no evictable slot now: this candidate and the rest go through the gate
         gate.defer({expert, block, bytes}, next, *topo, prefer_bounce_upload, uploads.weight);
         continue;
       }
@@ -3462,7 +3476,8 @@ void v41_prefill_round_node(ggml_tensor *dst, int ith, int, void *ud) {
   const size_t take = std::min(site.deferred.size() - site.deferred_next, total);
   // The helper takes up to half of the batch (its own PCIe link loads it in parallel), at least what exceeds the
   // graph GPU's round capacity, capped by its staging slots; from the end of the batch (the least routed experts).
-  const size_t on_helper = stream::helper_share(take, (size_t)site.round_capacity, (size_t)site.helper.slots);
+  const size_t on_helper =
+      stream::helper_share(take, (size_t)site.round_capacity, (size_t)site.helper.slots);
   const size_t on_graph = take - on_helper;
   // Only the graph GPU's holds are released here: the round node waits for the graph GPU's first pass alone, and the
   // other GPU's first pass may still read its slots. Those holds retire at the prefetch gate or the next route node.
@@ -3483,7 +3498,8 @@ void v41_prefill_round_node(ggml_tensor *dst, int ith, int, void *ud) {
     for (const auto &dev : topo->devices)
       if (dev.id == site.helper.device) helper_stream = dev.copy_stream;
     const size_t at = site.deferred_next + on_graph;
-    const bool ok = stream::queue_staging(site.helper, site.deferred_pins.data() + at, on_helper, helper_stream);
+    const bool ok = stream::queue_staging(site.helper, site.deferred_pins.data() + at, on_helper,
+                                          helper_stream);
     for (size_t i = 0; i < on_helper; ++i) helper_slot[(size_t)site.deferred[at + i]] = (int)i;
     if (!ok) throw std::runtime_error("DeepSeek prefill round could not load the helper GPU, layer " +
                                       std::to_string(site.layer));
@@ -3751,9 +3767,11 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
   }
   // The deferred rounds already route this way (mmid_inactive_route_id below); the first pass used valid
   // same-layer dummies with weight 0, so each pool's branch ran a full S x top-k expert pass.
-  site->prefill_skip_masked = !g.decode_mode && g.S > 1 && mmid_inactive_route_id(false, true) == -1 &&
-      stream::type_skips_masked_routes((int)gm->type) && stream::type_skips_masked_routes((int)um->type) &&
-      stream::type_skips_masked_routes((int)dm->type);
+  site->prefill_skip_masked = !g.decode_mode && g.S > 1 &&
+                              mmid_inactive_route_id(false, true) == -1 &&
+                              stream::type_skips_masked_routes((int)gm->type) &&
+                              stream::type_skips_masked_routes((int)um->type) &&
+                              stream::type_skips_masked_routes((int)dm->type);
   for (int vi : topo.vault_gpus) {
     auto &dev = topo.devices[(size_t)vi];
     if (!dev.expert_cache_pool) continue;
@@ -4052,10 +4070,12 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
   // [D, topk, rows] temporaries shrink. The product is not in place here: a slice's temporary is small, and the
   // MUL -> top-k ADD chain then still fuses into one weighted-reduction kernel (an in-place MUL breaks the match).
   const int moe_sub = !reference_moe && !g.decode_mode && closure_prefix == 0 ? g_v41_moe_sub : 0;
-  auto sliced_branch = [&](const moe_routed::ExpertWeights &w, ggml_tensor *input, ggml_tensor *ids_t,
-                           ggml_tensor *weights_t, float clamp, ggml_backend_t be) -> ggml_tensor * {
-    return stream::sliced_expert_ffn(sg_ref, {moe_sub, c.topk, clamp, swiglu_clamp_fused(), be == g.cuda}, w, input,
-                                     ids_t, weights_t, be);
+  auto sliced_branch = [&](const moe_routed::ExpertWeights &w, ggml_tensor *input,
+                           ggml_tensor *ids_t, ggml_tensor *weights_t, float clamp,
+                           ggml_backend_t be) -> ggml_tensor * {
+    return stream::sliced_expert_ffn(sg_ref,
+                                     {moe_sub, c.topk, clamp, swiglu_clamp_fused(), be == g.cuda},
+                                     w, input, ids_t, weights_t, be);
   };
   bool has_remote_pool = false;
   for (const auto &pool : ptr->pools)
@@ -4083,8 +4103,8 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
     // idled ~30 ms per layer behind the host-staged 160 MiB copy (8K rows).
     if (xc.dst_dev >= 0 && (size_t)xc.dst_dev < topo.devices.size())
       xc.copy_dst = topo.devices[(size_t)xc.dst_dev].copy_stream;
-    auto *marker = stream::device_marker(sg_ref, xc.op, x3, g.cuda,
-                                   "dsv41_x3_peer_l", layer, false);
+    auto *marker =
+        stream::device_marker(sg_ref, xc.op, x3, g.cuda, "dsv41_x3_peer_l", layer, false);
     if (!marker) return nullptr;
     ggml_build_forward_expand(g.graph, marker);
   }
@@ -4094,56 +4114,59 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
   std::vector<std::pair<ggml_tensor *, stream::ExpertSlotPool>> remote;
   std::map<ggml_backend_t, ggml_tensor *> payload_copy;
   // A view of one weight plane over a slot pool (one expert per slot), bound to the pool's backend.
-  auto pool_tensor = [&](const stream::ExpertSlotPool &pool, const GGUFTensor *m, size_t offset, int ne0, int ne1) {
-      auto *t = ggml_new_tensor_3d(g.ctx, (ggml_type)m->type, ne0, ne1, pool.slots);
-      if (!t || !pool.base || ne0 <= 0 || ne1 <= 0 ||
-          pool.slots <= 0 || pool.stride == 0 ||
-          pool.stride > std::numeric_limits<size_t>::max() / (size_t)pool.slots ||
-          t->nb[1] == 0 || (size_t)ne1 > std::numeric_limits<size_t>::max() / t->nb[1])
-        return (ggml_tensor *)nullptr;
-      // GGML's CUDA MUL_MAT_ID expert-slice path requires the expert-plane
-      // stride to be a whole number of matrix rows. Compact cache slots whose
-      // byte size violates this can pass bounds checks yet produce invalid
-      // FFN outputs, so decline graph construction and use native dispatch.
-      if (pool.stride % t->nb[1] != 0) {
-        LOG_ERROR("[DSV41-CACHE-MOE] compact layer=%d GPU=%d expert stride=%zu is not row-aligned (row stride=%zu)\n",
-                  layer, pool.device, pool.stride, t->nb[1]);
-        return (ggml_tensor *)nullptr;
+  auto pool_tensor = [&](const stream::ExpertSlotPool &pool, const GGUFTensor *m, size_t offset,
+                         int ne0, int ne1) {
+    auto *t = ggml_new_tensor_3d(g.ctx, (ggml_type)m->type, ne0, ne1, pool.slots);
+    if (!t || !pool.base || ne0 <= 0 || ne1 <= 0 || pool.slots <= 0 || pool.stride == 0 ||
+        pool.stride > std::numeric_limits<size_t>::max() / (size_t)pool.slots || t->nb[1] == 0 ||
+        (size_t)ne1 > std::numeric_limits<size_t>::max() / t->nb[1])
+      return (ggml_tensor *)nullptr;
+    // GGML's CUDA MUL_MAT_ID expert-slice path requires the expert-plane
+    // stride to be a whole number of matrix rows. Compact cache slots whose
+    // byte size violates this can pass bounds checks yet produce invalid
+    // FFN outputs, so decline graph construction and use native dispatch.
+    if (pool.stride % t->nb[1] != 0) {
+      LOG_ERROR(
+          "[DSV41-CACHE-MOE] compact layer=%d GPU=%d expert stride=%zu is not row-aligned (row "
+          "stride=%zu)\n",
+          layer, pool.device, pool.stride, t->nb[1]);
+      return (ggml_tensor *)nullptr;
+    }
+    const size_t plane_bytes = t->nb[1] * (size_t)ne1;
+    if (offset > pool.stride || plane_bytes > pool.stride - offset) {
+      LOG_ERROR(
+          "[DSV41-CACHE-MOE] layer=%d GPU=%d tensor plane exceeds compact slot: offset=%zu "
+          "plane=%zu stride=%zu type=%u shape=[%d,%d]\n",
+          layer, pool.device, offset, plane_bytes, pool.stride, (unsigned)m->type, ne0, ne1);
+      return (ggml_tensor *)nullptr;
+    }
+    const uintptr_t tensor_address = reinterpret_cast<uintptr_t>(pool.base + offset);
+    if ((tensor_address % 16) != 0 || (pool.stride % 16) != 0) {
+      LOG_ERROR(
+          "[DSV41-CACHE-MOE] layer=%d GPU=%d tensor view lacks 16-byte alignment: addr_mod16=%zu "
+          "stride_mod16=%zu stride=%zu offset=%zu type=%u shape=[%d,%d]\n",
+          layer, pool.device, tensor_address % 16, pool.stride % 16, pool.stride, offset,
+          (unsigned)m->type, ne0, ne1);
+      return (ggml_tensor *)nullptr;
+    }
+    t->nb[2] = pool.stride;
+    t->nb[3] = pool.stride * pool.slots;
+    t->data = pool.base + offset;
+    t->buffer = pool.marker;
+    ggml_set_name(t, ("dsv41_cache_view_gpu" + std::to_string(pool.device)).c_str());
+    // Size-class pools are shared by every layer of a stride; tell MMQ's
+    // tile-width heuristic this layer's share of the slots. Prefill only:
+    // decode uses MMVQ, and verify rows have not been tuned with it.
+    if (!g.decode_mode && g.S > 1 && topo.expert_size_class_layout && pool.pool_id >= 0) {
+      int pool_layers = 0;
+      for (int p : topo.expert_layer_pool)
+        if (p == pool.pool_id) ++pool_layers;
+      if (pool_layers > 0) {
+        const int share = std::max(1, (pool.slots + pool_layers - 1) / pool_layers);
+        if (share < pool.slots) zeromoe_ggml_set_mmq_expert_hint(t, share);
       }
-      const size_t plane_bytes = t->nb[1] * (size_t)ne1;
-      if (offset > pool.stride || plane_bytes > pool.stride - offset) {
-        LOG_ERROR("[DSV41-CACHE-MOE] layer=%d GPU=%d tensor plane exceeds compact slot: offset=%zu plane=%zu stride=%zu type=%u shape=[%d,%d]\n",
-                  layer, pool.device, offset, plane_bytes, pool.stride,
-                  (unsigned)m->type, ne0, ne1);
-        return (ggml_tensor *)nullptr;
-      }
-      const uintptr_t tensor_address =
-          reinterpret_cast<uintptr_t>(pool.base + offset);
-      if ((tensor_address % 16) != 0 || (pool.stride % 16) != 0) {
-        LOG_ERROR("[DSV41-CACHE-MOE] layer=%d GPU=%d tensor view lacks 16-byte alignment: addr_mod16=%zu stride_mod16=%zu stride=%zu offset=%zu type=%u shape=[%d,%d]\n",
-                  layer, pool.device, tensor_address % 16, pool.stride % 16,
-                  pool.stride, offset, (unsigned)m->type, ne0, ne1);
-        return (ggml_tensor *)nullptr;
-      }
-      t->nb[2] = pool.stride; t->nb[3] = pool.stride * pool.slots;
-      t->data = pool.base + offset; t->buffer = pool.marker;
-      ggml_set_name(t, ("dsv41_cache_view_gpu" + std::to_string(pool.device)).c_str());
-      // Size-class pools are shared by every layer of a stride; tell MMQ's
-      // tile-width heuristic this layer's share of the slots. Prefill only:
-      // decode uses MMVQ, and verify rows have not been tuned with it.
-      if (!g.decode_mode && g.S > 1 && topo.expert_size_class_layout &&
-          pool.pool_id >= 0) {
-        int pool_layers = 0;
-        for (int p : topo.expert_layer_pool)
-          if (p == pool.pool_id) ++pool_layers;
-        if (pool_layers > 0) {
-          const int share = std::max(1, (pool.slots + pool_layers - 1) /
-                                            pool_layers);
-          if (share < pool.slots)
-            zeromoe_ggml_set_mmq_expert_hint(t, share);
-        }
-      }
-      return t;
+    }
+    return t;
   };
   for (size_t b = 0; b < ptr->pools.size(); ++b) {
     const auto &pool = ptr->pools[b];
@@ -4174,7 +4197,8 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
       if (!pc && !g.decode_mode) {
         if (!ptr->payload_host) {
           ptr->payload_floats = (size_t)route_width * g.S;
-          ptr->payload_host = static_cast<float *>(stream::mapped_buffers().get(ptr->payload_floats * sizeof(float)));
+          ptr->payload_host = static_cast<float *>(
+              stream::mapped_buffers().get(ptr->payload_floats * sizeof(float)));
           if (!ptr->payload_host) {
             ptr->payload_host = nullptr;
             LOG_ERROR("[DSV41-CACHE-MOE] layer=%d mapped payload allocation failed\n", layer);
@@ -4359,10 +4383,16 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
                          cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess;
     }
     cudaSetDevice(prev);
-    if (!ok) { LOG_ERROR("[DSV41-CACHE-MOE] layer=%d cross-GPU transfer setup failed\n", layer); return false; }
-    x->send.enqueue = stream::StagedTransfer::enqueue_send; x->send.user = x.get();
-    x->recv.enqueue = stream::StagedTransfer::enqueue_recv; x->recv.user = x.get();
-    auto *send = stream::device_marker(sg_ref, x->send, branch, pool.backend, "dsv41_xfer_send_l", layer, false);
+    if (!ok) {
+      LOG_ERROR("[DSV41-CACHE-MOE] layer=%d cross-GPU transfer setup failed\n", layer);
+      return false;
+    }
+    x->send.enqueue = stream::StagedTransfer::enqueue_send;
+    x->send.user = x.get();
+    x->recv.enqueue = stream::StagedTransfer::enqueue_recv;
+    x->recv.user = x.get();
+    auto *send = stream::device_marker(sg_ref, x->send, branch, pool.backend, "dsv41_xfer_send_l",
+                                       layer, false);
     // Put the other GPU's branch (and its send) into the graph now, ahead of
     // the graph GPU's remaining work of this layer.
     ggml_build_forward_expand(g.graph, send);
@@ -4462,8 +4492,8 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
     }
     est_overflow = overflow;
     est_slots_per_round = slots_per_round;
-    const int needed =
-        stream::rounds_needed(std::max(0, overflow - prestage_cap), slots_per_round, configured_rounds);
+    const int needed = stream::rounds_needed(std::max(0, overflow - prestage_cap), slots_per_round,
+                                             configured_rounds);
     v41_check_prefill_rounds(layer, needed, configured_rounds);
     if (needed != configured_rounds)
       LOG_INFO("[DSV41-CACHE-MOE] layer=%d prefill rounds=%d (overflow=%d pinned=%d stage=%d route_cap=%d round_cap=%d pool_layers=%d)\n",
@@ -4471,8 +4501,10 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
                stage_slots, route_cap, round_cap, pool_layers);
     rounds = needed;
   }
-  if ((rounds > 0 || prestage_cap > 0) && has_graph_pool && mmid_inactive_route_id(false, true) == -1 &&
-      stream::type_skips_masked_routes((int)gm->type) && stream::type_skips_masked_routes((int)um->type) &&
+  if ((rounds > 0 || prestage_cap > 0) && has_graph_pool &&
+      mmid_inactive_route_id(false, true) == -1 &&
+      stream::type_skips_masked_routes((int)gm->type) &&
+      stream::type_skips_masked_routes((int)um->type) &&
       stream::type_skips_masked_routes((int)dm->type)) {
     ptr->rounds = rounds;
     const float clamp = layer < (int)c.swiglu_clamp_exp.size() ? c.swiglu_clamp_exp[layer] : 0.0f;
@@ -4512,9 +4544,9 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
       }
     }
     if (prefill_round_overflow >= 0 && topo.expert_size_class_layout) {
-      const int needed = stream::rounds_needed(
-          std::max(0, prefill_round_overflow - prestage_cap), prefill_round_cap + ptr->helper.slots,
-          configured_rounds);
+      const int needed =
+          stream::rounds_needed(std::max(0, prefill_round_overflow - prestage_cap),
+                                prefill_round_cap + ptr->helper.slots, configured_rounds);
       v41_check_prefill_rounds(layer, needed, configured_rounds);
       if (needed > rounds) {
         LOG_INFO("[DSV41-CACHE-MOE] layer=%d prefill rounds raised %d -> %d with %d helper slot(s)\n",
@@ -4545,9 +4577,9 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
       if (gstage_weights.valid() && stream::create_event(g.device, ptr->gstage_ev) &&
           (!with_helper || stream::create_event(ptr->helper.device, ptr->hstage_ev))) {
         // One branch per GPU: wait for its staged copies (marker first in graph order), then the experts.
-        auto staged_branch = [&](ggml_backend_t be, std::unique_ptr<stream::StreamWait> &wait, cudaEvent_t ev,
-                                 int col, const moe_routed::ExpertWeights &w, ggml_tensor *input,
-                                 const char *name) -> ggml_tensor * {
+        auto staged_branch = [&](ggml_backend_t be, std::unique_ptr<stream::StreamWait> &wait,
+                                 cudaEvent_t ev, int col, const moe_routed::ExpertWeights &w,
+                                 ggml_tensor *input, const char *name) -> ggml_tensor * {
           ggml_tensor *src = payload_copy[be];
           const size_t offset = (size_t)((src->ne[0] == width ? x_width : 0) + col) * sizeof(float);
           auto *ids_f = ggml_cont(g.ctx, ggml_view_2d(g.ctx, src, c.topk, g.S, src->nb[1], offset));
@@ -4555,7 +4587,8 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
           auto *w2 = ggml_cont(g.ctx, ggml_view_2d(g.ctx, src, c.topk, g.S, src->nb[1],
                                                    offset + c.topk * sizeof(float)));
           auto *weights = ggml_reshape_3d(g.ctx, w2, 1, c.topk, g.S);
-          for (ggml_tensor *t : {ids_f, ids, w2}) ggml_backend_sched_set_tensor_backend(g.sched, t, be);
+          for (ggml_tensor *t : {ids_f, ids, w2})
+            ggml_backend_sched_set_tensor_backend(g.sched, t, be);
           wait = std::make_unique<stream::StreamWait>();
           wait->ev = ev;
           wait->op.enqueue = stream::StreamWait::enqueue;
@@ -4593,7 +4626,8 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
     if (prestage_cap > 0 && (!ptr->prestage ||
                              ptr->gstage.slots + (helper_x ? ptr->helper.slots : 0) < prestage_cap)) {
       // The rounds were counted with the pre-staged round's capacity; count them again without it.
-      const int without = stream::rounds_needed(est_overflow, est_slots_per_round, configured_rounds);
+      const int without =
+          stream::rounds_needed(est_overflow, est_slots_per_round, configured_rounds);
       v41_check_prefill_rounds(layer, without, configured_rounds);
       LOG_WARN("[DSV41-CACHE-MOE] layer=%d pre-staged round unavailable; rounds %d -> %d\n", layer, rounds,
                std::max(rounds, without));
@@ -4716,14 +4750,14 @@ ggml_tensor *build_v41_cache_moe(FullGraph &g, ggml_tensor *cur, int layer,
       gate.pools = &ptr->pools;
       gate.release_holds = [ptr] { ptr->release(); };
       if (!stream::create_event(g.device, gate.ev)) return nullptr;
-        for (int vi : topo.vault_gpus) {
-          const int dev = topo.devices[(size_t)vi].id;
-          if (dev >= 0 && dev < (int)topo.devices.size() && topo.devices[(size_t)dev].copy_stream)
-            gate.copy_streams.push_back({dev, topo.devices[(size_t)dev].copy_stream});
+      for (int vi : topo.vault_gpus) {
+        const int dev = topo.devices[(size_t)vi].id;
+        if (dev >= 0 && dev < (int)topo.devices.size() && topo.devices[(size_t)dev].copy_stream)
+          gate.copy_streams.push_back({dev, topo.devices[(size_t)dev].copy_stream});
         }
     }
     auto *marker = stream::device_marker(sg_ref, ptr->prefetch_gate->op, combined, g.cuda,
-                                   "dsv41_prefetch_gate_l", layer, false);
+                                         "dsv41_prefetch_gate_l", layer, false);
     if (!marker) return nullptr;
     ggml_build_forward_expand(g.graph, marker);
   }
@@ -5311,10 +5345,15 @@ void v41_decode_lane_stats_log_and_reset(uint64_t tokens) {
              s.misses / n, s.cpu_experts / n, s.merge_wait_ms / n,
              s.cpu_experts ? s.worker_ms / (double)s.cpu_experts : 0.0);
     const auto share = [&](int k) { return 100.0 * (double)s.layers_with[k] / (double)s.layers; };
-    LOG_INFO("[DSV41-DECODE-LANE] misses per layer: none %.1f%%, 1 %.1f%%, 2 %.1f%%, 3 %.1f%%, 4 %.1f%%, 5 %.1f%%, 6+ %.1f%%\n",
-             share(0), share(1), share(2), share(3), share(4), share(5), share(6));
-    LOG_INFO("[DSV41-DECODE-LANE] CPU experts per token in layers with 1 miss %.2f, 2 %.2f, 3 %.2f, 4+ %.2f; copies per token: GPU 0 %.2f, GPU 1 %.2f\n",
-             s.cpu_in[1] / n, s.cpu_in[2] / n, s.cpu_in[3] / n, (s.cpu_in[4] + s.cpu_in[5] + s.cpu_in[6]) / n, s.copies[0] / n, s.copies[1] / n);
+    LOG_INFO(
+        "[DSV41-DECODE-LANE] misses per layer: none %.1f%%, 1 %.1f%%, 2 %.1f%%, 3 %.1f%%, 4 "
+        "%.1f%%, 5 %.1f%%, 6+ %.1f%%\n",
+        share(0), share(1), share(2), share(3), share(4), share(5), share(6));
+    LOG_INFO(
+        "[DSV41-DECODE-LANE] CPU experts per token in layers with 1 miss %.2f, 2 %.2f, 3 %.2f, 4+ "
+        "%.2f; copies per token: GPU 0 %.2f, GPU 1 %.2f\n",
+        s.cpu_in[1] / n, s.cpu_in[2] / n, s.cpu_in[3] / n,
+        (s.cpu_in[4] + s.cpu_in[5] + s.cpu_in[6]) / n, s.copies[0] / n, s.copies[1] / n);
     LOG_INFO("[DSV41-DECODE-LANE-READS] read_jobs=%llu read_experts=%llu read_ms=%.1f read_job_ms=%.1f "
              "ddr_misses_to_gpu=%llu (per token: reading jobs %.2f, SSD experts %.2f, reading %.2f ms, rest of lane "
              "%.2f ms)\n",

@@ -230,7 +230,7 @@ struct Draft::Impl {
   ggml_tensor *layer(ggml_context *c, int il, ggml_tensor *inp) const {
     const std::string p = "blk." + std::to_string(il) + ".";
     auto *a = rms(c, inp, W(p + "attn_norm.weight"));
-    auto *dyn = ggml_mul_mat(c, W(p + "attn_conv_proj.weight"), a);   // [proj, T]
+    auto *dyn = ggml_mul_mat(c, W(p + "attn_conv_proj.weight"), a);  // [proj, T]
     a = conv(c, a, dyn, W(p + "attn_conv_base"), 0);
     auto *attn = attention(c, il, a);
     auto *cur = conv(c, attn, dyn, W(p + "attn_conv_base"), 1);
@@ -633,7 +633,10 @@ std::unique_ptr<Draft> Draft::load(const std::string &draft_path,
       return nullptr;
     }
     FILE *vf = std::fopen(vocab_path.c_str(), "rb");
-    if (!vf) { err = "cannot read vocab " + vocab_path; return nullptr; }
+    if (!vf) {
+      err = "cannot read vocab " + vocab_path;
+      return nullptr;
+    }
     std::fseek(vf, 0, SEEK_END);
     const long bytes = std::ftell(vf);
     std::fseek(vf, 0, SEEK_SET);
@@ -700,8 +703,7 @@ std::unique_ptr<Draft> Draft::load(const std::string &draft_path,
     m->embd_off = te.offset;
   }
 
-  if (!m->build_inject(err) || !m->build_draft(err))
-    return nullptr;
+  if (!m->build_inject(err) || !m->build_draft(err)) return nullptr;
 
   size_t held = ggml_backend_buffer_get_size(m->wbuf) + ggml_backend_buffer_get_size(m->head->buffer);
   if (!m->k_ring.empty()) held += ggml_backend_buffer_get_size(m->k_ring[0]->buffer);

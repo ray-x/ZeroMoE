@@ -209,7 +209,8 @@ bool matmul_iq1_s_ggml_q8k_grouped(
     float *const *y, const float *x, const uint8_t *const *W_quantized,
     int n_matrices, int S, int I, int O);
 // Any format ggml can multiply on the CPU (ggml_dequant.cpp); false = none.
-bool ggml_matmul_grouped(uint32_t type_id, float *const *y, const float *const *x, const uint8_t *const *W, int n, int I, int O);
+bool ggml_matmul_grouped(uint32_t type_id, float *const *y, const float *const *x,
+                         const uint8_t *const *W, int n, int I, int O);
 bool matmul_iq4_nl_ggml_q8_0_grouped_inputs(
     float *const *y, const float *const *x,
     const uint8_t *const *W_quantized, int n_matrices, int S, int I, int O);

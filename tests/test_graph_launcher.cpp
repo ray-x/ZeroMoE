@@ -8,19 +8,24 @@ int main() {
   zeromoe::graph::GraphLauncher launcher;
   int failures = 0;
   const auto check = [&](bool ok, const char *what) {
-    if (!ok) { ++failures; std::printf("FAIL %s\n", what); }
+    if (!ok) {
+      ++failures;
+      std::printf("FAIL %s\n", what);
+    }
   };
   for (int round = 0; round < 20000; ++round) {
     std::atomic<int> asked{0}, answered{0};
     launcher.start([&] {
       for (int layer = 1; layer <= 3; ++layer) {
         asked.store(layer);
-        while (answered.load() != layer) {}
+        while (answered.load() != layer) {
+        }
       }
       return round % 7 != 0;
     });
     for (int layer = 1; layer <= 3; ++layer) {
-      while (asked.load() != layer) {}
+      while (asked.load() != layer) {
+      }
       answered.store(layer);
     }
     check(launcher.wait() == (round % 7 != 0), "result of the submission");

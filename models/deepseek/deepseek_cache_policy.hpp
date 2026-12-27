@@ -46,7 +46,8 @@ inline bool decode_miss_uses_cpu(DecodeMissStrategy strategy,
   case DecodeMissStrategy::H2D: return false;
   case DecodeMissStrategy::Cpu: return true;
   case DecodeMissStrategy::Split: return (ddr_miss_ordinal & 1U) == 0;
-  case DecodeMissStrategy::Balance: return false;  // the caller asks MissBalance
+  case DecodeMissStrategy::Balance:
+    return false;  // the caller asks MissBalance
   }
   return false;
 }

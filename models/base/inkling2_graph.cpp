@@ -580,10 +580,10 @@ std::unique_ptr<InklingGraph> create_graph(StreamingEngine &engine, int tokens, 
                                    history->nb[2], offset * history->nb[1]);
           ggml_build_forward_expand(g->graph, ggml_cpy(g->ctx, last, dst));
         };
-        hooks.attention = [&](ggml_tensor *q, ggml_tensor *k, ggml_tensor *v,
-                              ggml_tensor *r, ggml_tensor *sink) {
-          const bool capture_materialized_mask = derive_prefill_mask &&
-              !keep_derived_mask_while_probing &&
+        hooks.attention = [&](ggml_tensor *q, ggml_tensor *k, ggml_tensor *v, ggml_tensor *r,
+                              ggml_tensor *sink) {
+          const bool capture_materialized_mask =
+              derive_prefill_mask && !keep_derived_mask_while_probing &&
               zeromoe::graph::full_graph_boundary_probe_enabled_for_layer(slot);
           inkling2::AttentionNodes nodes;
           ggml_tensor *out = inkling2::attention(g->ctx, g->graph, q, k, v, r, sink,

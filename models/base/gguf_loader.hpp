@@ -101,14 +101,14 @@ enum class GGUFType : uint32_t {
   TQ1_0 = 34,
   TQ2_0 = 35,
   // 36,37,38 = removed IQ4_NL_4_4 / IQ4_NL_4_8 / IQ4_NL_8_8 (ditto)
-  MXFP4 = 39, // MXFP4 (1 block) -- DeepSeek-V4-Flash UD-IQ2_M uses this;
-              // ggml_dequant_row (ggml_dequant.cpp) previously had no case
-              // for it at all ("[GGML-DEQUANT] Unsupported ggml type 39"
-              // on a real run) since it postdates when that switch was
-              // written, independent of the renumbering above.
-  NVFP4 = 40, // NVFP4 (4 blocks, E4M3 scale) -- not observed yet, added
-              // alongside MXFP4 since both are new in the same ggml
-              // version and the dequant function already exists.
+  MXFP4 = 39,  // MXFP4 (1 block) -- DeepSeek-V4-Flash UD-IQ2_M uses this;
+               // ggml_dequant_row (ggml_dequant.cpp) previously had no case
+               // for it at all ("[GGML-DEQUANT] Unsupported ggml type 39"
+               // on a real run) since it postdates when that switch was
+               // written, independent of the renumbering above.
+  NVFP4 = 40,  // NVFP4 (4 blocks, E4M3 scale) -- not observed yet, added
+               // alongside MXFP4 since both are new in the same ggml
+               // version and the dequant function already exists.
   // IQ2_M: confirmed (against BOTH the linked ggml AND a full check of
   // /Users/rayxu/github/llama.cpp's own source, not just this project's
   // vendored copy) that this is NOT a real per-tensor GGML_TYPE_* value

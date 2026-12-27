@@ -282,11 +282,12 @@ bool bind_device_expert_strided(FullGraph &g, ggml_tensor *t, const void *base,
 // copies; local index k in `t`'s expert axis holds src_ptrs[k]'s bytes.
 //
 // `slots_key` names a set of slots whose experts change while it lives (the split tensors, see
-// qwen4exp_promotion_step): a later graph finds it by that name and reads the current experts from the arena
-// owner's split_gpu_expert_ids. Without it the key is the list of sources, which never changes.
+// qwen4exp_promotion_step): a later graph finds it by that name and reads the current experts from
+// the arena owner's split_gpu_expert_ids. Without it the key is the list of sources, which never
+// changes.
 bool bind_device_expert_gather(FullGraph &g, ggml_tensor *t,
-                               const std::vector<const void *> &src_ptrs,
-                               size_t per_expert_bytes, const std::string &slots_key) {
+                               const std::vector<const void *> &src_ptrs, size_t per_expert_bytes,
+                               const std::string &slots_key) {
   if (!g.expert.buffer || !t || src_ptrs.empty() ||
       per_expert_bytes == 0)
     return false;
@@ -297,8 +298,7 @@ bool bind_device_expert_gather(FullGraph &g, ggml_tensor *t,
     return false;
   std::string key = "gather:" + std::to_string(per_expert_bytes);
   if (slots_key.empty())
-    for (const void *src : src_ptrs)
-      key += ":" + expert_ptr_text(src);
+    for (const void *src : src_ptrs) key += ":" + expert_ptr_text(src);
   else
     key += ":" + std::to_string(src_ptrs.size()) + ":" + slots_key;
   void *addr = nullptr;
@@ -669,8 +669,7 @@ ggml_tensor *build_split_gpu_tensor(FullGraph &g, ggml_context *ctx,
                        static_cast<size_t>(e) * stride);
   }
 
-  if (!bind_device_expert_gather(g, t, src_ptrs, plane_bytes, name))
-    return nullptr;
+  if (!bind_device_expert_gather(g, t, src_ptrs, plane_bytes, name)) return nullptr;
   if (g.decode_mode && g.expert_alloc_layer >= 0) {
     const int idx = name.find("ffn_gate_exps") != std::string::npos ? 0
                   : name.find("ffn_up_exps") != std::string::npos   ? 1

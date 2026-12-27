@@ -129,23 +129,27 @@ int run_case(const Case &test, std::mt19937 &rng, bool type_smoke,
         auto *down_result = ggml_mul_mat_id(ctx, down, activation, cold_ids);
         auto *stock = ggml_mul(ctx, down_result, cold_weights);
 
-        // Every second expert also has the faster copy of its gate and up rows, so both forms meet in one call.
-        std::vector<const zeromoe::iq2planes::Block *> copies(static_cast<size_t>(test.experts), nullptr);
+        // Every second expert also has the faster copy of its gate and up rows, so both forms meet
+        // in one call.
+        std::vector<const zeromoe::iq2planes::Block *> copies(static_cast<size_t>(test.experts),
+                                                              nullptr);
         std::vector<zeromoe::iq2planes::Block> copy_data;
         if (test.gate_type == test.up_type && zeromoe::iq2planes::supported(test.gate_type)) {
           const int64_t matrix = static_cast<int64_t>(test.D) * test.FF;
-          const size_t blocks = static_cast<size_t>(matrix / 256), bytes = ggml_row_size(test.gate_type, test.D) * test.FF;
+          const size_t blocks = static_cast<size_t>(matrix / 256),
+                       bytes = ggml_row_size(test.gate_type, test.D) * test.FF;
           copy_data.resize(blocks * 2 * test.experts);
           for (int e = 0; e < test.experts; e += 2) {
             auto *copy = &copy_data[blocks * 2 * e];
             zeromoe::iq2planes::convert(test.gate_type, gate_data.data() + bytes * e, copy, matrix);
-            zeromoe::iq2planes::convert(test.up_type, up_data.data() + bytes * e, copy + blocks, matrix);
+            zeromoe::iq2planes::convert(test.up_type, up_data.data() + bytes * e, copy + blocks,
+                                        matrix);
             copies[static_cast<size_t>(e)] = copy;
           }
         }
         std::shared_ptr<qwen4exp_cold::Context> owner;
-        auto *fused = qwen4exp_cold::build(
-            ctx, owner, x, ids, weights, remap, mask, gate, up, down, threads, copies.data());
+        auto *fused = qwen4exp_cold::build(ctx, owner, x, ids, weights, remap, mask, gate, up, down,
+                                           threads, copies.data());
         if (!fused) {
           std::fprintf(stderr, "FAIL %s: fused op refused supported shapes\n",
                        test.name);

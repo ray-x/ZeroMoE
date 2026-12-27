@@ -69,7 +69,8 @@ struct OffloadProfile {
   const char *log_tag = "[OFFLOAD]";
   // The experts are up/down only (no ffn_gate_exps tensor).
   bool gateless_experts = false;
-  // Set when expert layers are not one contiguous tail; unset = every layer from first_layer has experts.
+  // Set when expert layers are not one contiguous tail; unset = every layer from first_layer has
+  // experts.
   std::function<bool(int)> layer_has_experts;
   // Without a usage file, fill DDR in file order at startup instead of starting empty.
   bool seed_unranked = false;
@@ -147,7 +148,8 @@ inline bool make_store_config(const StreamingEngine &engine,
   sc.log_tag = profile.log_tag;
   for (int l = profile.first_layer; l < profile.first_layer + n_layers; ++l) {
     std::array<uint64_t, 3> pb{};
-    // A layer without routed experts (dense or FFN-less, in the middle of the stack) stores nothing.
+    // A layer without routed experts (dense or FFN-less, in the middle of the stack) stores
+    // nothing.
     if (profile.layer_has_experts && !profile.layer_has_experts(l)) {
       sc.plane_bytes.push_back(pb);
       continue;

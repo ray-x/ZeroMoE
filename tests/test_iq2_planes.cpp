@@ -18,13 +18,18 @@ int main() {
   std::normal_distribution<float> normal(0.0f, 1.0f);
   int failed = 0;
   for (const ggml_type type : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S}) {
-    if (!supported(type)) { std::printf("%s: this CPU has no AVX-512 VNNI, skipped\n", ggml_type_name(type)); continue; }
-    // Every bit pattern is a valid block, except for the scale: a random 16-bit float may be infinite.
+    if (!supported(type)) {
+      std::printf("%s: this CPU has no AVX-512 VNNI, skipped\n", ggml_type_name(type));
+      continue;
+    }
+    // Every bit pattern is a valid block, except for the scale: a random 16-bit float may be
+    // infinite.
     const size_t raw_row = ggml_row_size(type, kWidth), raw_block = ggml_row_size(type, 256);
     std::vector<uint8_t> raw(raw_row * kRows);
     for (auto &b : raw) b = static_cast<uint8_t>(rng());
     for (size_t at = 0; at < raw.size(); at += raw_block) {
-      const ggml_fp16_t d = ggml_fp32_to_fp16(1e-3f * (1.0f + std::fabs(normal(rng))) * ((rng() & 1) ? 1.0f : -1.0f));
+      const ggml_fp16_t d =
+          ggml_fp32_to_fp16(1e-3f * (1.0f + std::fabs(normal(rng))) * ((rng() & 1) ? 1.0f : -1.0f));
       std::memcpy(&raw[at], &d, sizeof(d));
     }
     std::vector<Block> planes(static_cast<size_t>(kRows) * kWidth / 256);
@@ -36,11 +41,15 @@ int main() {
       std::vector<float> x(kWidth), got(kRows);
       for (auto &v : x) v = trial == 7 ? 0.0f : normal(rng) * ((rng() % 97) == 0 ? 30.0f : 1.0f);
       if (trial == 6) x[300] = -(x[301] = 50.0f);  // the largest magnitude twice, with both signs
-      std::fill(q8.begin(), q8.end(), uint8_t{0});  // ggml leaves the sums of an all-zero block as they are
+      std::fill(q8.begin(), q8.end(),
+                uint8_t{0});  // ggml leaves the sums of an all-zero block as they are
       ggml_get_type_traits_cpu(traits->vec_dot_type)->from_float(x.data(), q8.data(), kWidth);
       std::vector<uint8_t> mine(q8.size(), 0xab);
       quantize_q8k(x.data(), mine.data(), kWidth);
-      if (mine != q8) { std::printf("trial %d: quantized activations differ\n", trial); ++failed; }
+      if (mine != q8) {
+        std::printf("trial %d: quantized activations differ\n", trial);
+        ++failed;
+      }
       dot(kWidth, got.data(), planes.data(), q8.data(), kRows);
       for (int r = 0; r < kRows; ++r) {
         float want = 0.0f;

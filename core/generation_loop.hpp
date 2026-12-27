@@ -218,49 +218,52 @@ inline void dump_generated_token_if_enabled(int step, int token) {
 }
 
 // A multi-request diagnostic needs a distinct authoritative token stream per prompt:
-// ZEROMOE_TEACHER_FORCE_REQUEST_DIR holds request-<k>.tokens. The single-file mode remains unchanged.
+// ZEROMOE_TEACHER_FORCE_REQUEST_DIR holds request-<k>.tokens. The single-file mode remains
+// unchanged.
 struct TeacherForcedRequest {
-    std::string file;  // empty: this mode is off
-    std::vector<int> tokens;
+  std::string file;  // empty: this mode is off
+  std::vector<int> tokens;
 };
 
-inline TeacherForcedRequest & teacher_forced_request() {
-    static TeacherForcedRequest request;
-    return request;
+inline TeacherForcedRequest &teacher_forced_request() {
+  static TeacherForcedRequest request;
+  return request;
 }
 
-// Once per request, before its first decode step, so that the plain loop and decoding with drafts follow the same file.
+// Once per request, before its first decode step, so that the plain loop and decoding with drafts
+// follow the same file.
 inline void teacher_force_begin_request() {
-    static const char *directory = zeromoe::graphcfg::env("ZEROMOE_TEACHER_FORCE_REQUEST_DIR");
-    if (!directory || !directory[0]) return;
-    static size_t count = 0;
-    auto &request = teacher_forced_request();
-    request.file = std::string(directory) + "/request-" + std::to_string(count++) + ".tokens";
-    std::ifstream in(request.file);
-    if (!in) throw std::runtime_error("cannot open teacher-forced request tokens: " + request.file);
-    request.tokens.clear();
-    int token = 0;
-    while (in >> token) request.tokens.push_back(token);
-    if (request.tokens.empty()) throw std::runtime_error("empty teacher-forced request: " + request.file);
+  static const char *directory = zeromoe::graphcfg::env("ZEROMOE_TEACHER_FORCE_REQUEST_DIR");
+  if (!directory || !directory[0]) return;
+  static size_t count = 0;
+  auto &request = teacher_forced_request();
+  request.file = std::string(directory) + "/request-" + std::to_string(count++) + ".tokens";
+  std::ifstream in(request.file);
+  if (!in) throw std::runtime_error("cannot open teacher-forced request tokens: " + request.file);
+  request.tokens.clear();
+  int token = 0;
+  while (in >> token) request.tokens.push_back(token);
+  if (request.tokens.empty())
+    throw std::runtime_error("empty teacher-forced request: " + request.file);
 }
 
-inline const std::vector<int> & teacher_force_tokens_if_enabled() {
-    if (!teacher_forced_request().file.empty()) return teacher_forced_request().tokens;
-    static const std::vector<int> tokens = [] {
-        std::vector<int> result;
-        const char *path = zeromoe::graphcfg::env("ZEROMOE_TEACHER_FORCE_TOKEN_FILE");
-        if (!path || !path[0]) {
-            return result;
-        }
+inline const std::vector<int> &teacher_force_tokens_if_enabled() {
+  if (!teacher_forced_request().file.empty()) return teacher_forced_request().tokens;
+  static const std::vector<int> tokens = [] {
+    std::vector<int> result;
+    const char *path = zeromoe::graphcfg::env("ZEROMOE_TEACHER_FORCE_TOKEN_FILE");
+    if (!path || !path[0]) {
+      return result;
+    }
 
-        std::ifstream in(path);
-        int token = 0;
-        while (in >> token) {
-            result.push_back(token);
-        }
-        return result;
-    }();
-    return tokens;
+    std::ifstream in(path);
+    int token = 0;
+    while (in >> token) {
+      result.push_back(token);
+    }
+    return result;
+  }();
+  return tokens;
 }
 
 // token_ids: the S current input token ids that produced hidden_states'
@@ -535,10 +538,10 @@ public:
         }
 
         if (top_p > 0.0f && top_p < 1.0f) {
-            zeromoe::sampling::top_p_probabilities(logits, temperature, top_p, probs, last_support);
+          zeromoe::sampling::top_p_probabilities(logits, temperature, top_p, probs, last_support);
         } else {
-            last_support.clear();
-            zeromoe::sampling::softmax(logits, temperature, probs);
+          last_support.clear();
+          zeromoe::sampling::softmax(logits, temperature, probs);
         }
     }
 
@@ -558,10 +561,11 @@ public:
         // Only the kept tokens have mass: walk them in id order instead of the whole vocabulary.
         std::sort(last_support.begin(), last_support.end());
         for (int i : last_support) {
-            cdf += probs[i];
-            if (cdf >= target) return i;
+          cdf += probs[i];
+          if (cdf >= target) return i;
         }
-        if (!last_support.empty()) return last_support.back();  // the float sum ended just under `target`
+        if (!last_support.empty())
+          return last_support.back();  // the float sum ended just under `target`
         for (int i = 0; i < V; ++i) {
             if (probs[i] > 0.0f) {
                 cdf += probs[i];
@@ -1399,7 +1403,8 @@ const bool token_loop_diag_enabled =
     bool mtp_started = false;
     const int mtp_eos_id = ignore_eos ? -1 : eos_id;
     teacher_force_begin_request();
-    if (!teacher_forced_request().file.empty()) engine.spec_follow_tokens = teacher_forced_request().file;
+    if (!teacher_forced_request().file.empty())
+      engine.spec_follow_tokens = teacher_forced_request().file;
     const bool mtp_context_ready =
         (engine.mtp_enabled || engine.dflash2_enabled) && pc_reuse == 0 &&
         pc_n_new == prompt_ids.size() &&
@@ -1549,19 +1554,20 @@ const bool token_loop_diag_enabled =
                     mtp_eos_id, mtp_distribution, sequence, sampler.rng, emit_mtp,
                     mtp_error, mtp_greedy, mtp_support);
             } else if (engine.family_ops.family == ModelFamily::NemoChonk) {
-                mtp_started = nemochonk_graph_mtp_run(
-                    engine, prompt_ids, hidden_states, logits, max_new_tokens, mtp_eos_id, mtp_distribution, sequence,
-                    sampler.rng, emit_mtp, mtp_error, mtp_greedy, mtp_support);
+              mtp_started =
+                  nemochonk_graph_mtp_run(engine, prompt_ids, hidden_states, logits, max_new_tokens,
+                                          mtp_eos_id, mtp_distribution, sequence, sampler.rng,
+                                          emit_mtp, mtp_error, mtp_greedy, mtp_support);
             } else {
-                mtp_started = engine.dflash2_enabled
-                    ? qwen4exp_graph_dflash2_run(
-                          engine, ram_mgr, prefetcher, prompt_ids, logits, max_new_tokens,
-                          mtp_eos_id, mtp_distribution, sequence, sampler.rng, emit_mtp,
-                          mtp_error, mtp_greedy)
-                    : qwen4exp_graph_mtp_run(
-                          engine, ram_mgr, prefetcher, prompt_ids, logits, max_new_tokens,
-                          mtp_eos_id, mtp_distribution, sequence, sampler.rng, emit_mtp,
-                          mtp_error, mtp_greedy, mtp_support);
+              mtp_started = engine.dflash2_enabled
+                                ? qwen4exp_graph_dflash2_run(
+                                      engine, ram_mgr, prefetcher, prompt_ids, logits,
+                                      max_new_tokens, mtp_eos_id, mtp_distribution, sequence,
+                                      sampler.rng, emit_mtp, mtp_error, mtp_greedy)
+                                : qwen4exp_graph_mtp_run(
+                                      engine, ram_mgr, prefetcher, prompt_ids, logits,
+                                      max_new_tokens, mtp_eos_id, mtp_distribution, sequence,
+                                      sampler.rng, emit_mtp, mtp_error, mtp_greedy, mtp_support);
             }
             if (!mtp_started) {
                 engine.qwen4exp_full_graph_failure =
@@ -1950,16 +1956,17 @@ const bool token_loop_diag_enabled =
         engine.qwen4exp_full_graph_logits_target_size = V;
         // The logits of this forward are sampled at step + 1; the first two
         // steps keep the full logits for the [LOGITS] diagnostic.
-        engine.full_graph_argmax_target = device_argmax_ok && step + 1 >= 2 &&
-            teacher_force_tokens_if_enabled().size() <= size_t(step + 1)
-                ? &device_argmax_slot : nullptr;
+        engine.full_graph_argmax_target =
+            device_argmax_ok && step + 1 >= 2 &&
+                    teacher_force_tokens_if_enabled().size() <= size_t(step + 1)
+                ? &device_argmax_slot
+                : nullptr;
         engine.full_graph_argmax_ready = false;
         layers_forward_gguf(engine, ram_mgr, prefetcher, decode_hidden.data(), 1, pos, &next_token);
         engine.qwen4exp_full_graph_logits_target = nullptr;
         engine.qwen4exp_full_graph_logits_target_size = 0;
         engine.full_graph_argmax_target = nullptr;
-        if (!engine.qwen4exp_full_graph_failure.empty())
-            return;
+        if (!engine.qwen4exp_full_graph_failure.empty()) return;
         if (hc_active && !engine.full_graph_output_ready && !engine.qwen4exp_full_graph_output_ready &&
             !engine.glm5next_full_graph_output_ready &&
             !engine.deepseek_v4_full_graph_output_ready)

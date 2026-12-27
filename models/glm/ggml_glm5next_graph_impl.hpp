@@ -330,8 +330,8 @@ struct StageRuntime {
   };
   std::deque<Job> q;
   bool stop = false;
-  // The DDR -> pinned memcpy of a few multi-MB planes is the long pole of a staging job, so the worker thread and three
-  // helpers split the (expert, plane) pieces.
+  // The DDR -> pinned memcpy of a few multi-MB planes is the long pole of a staging job, so the
+  // worker thread and three helpers split the (expert, plane) pieces.
   std::unique_ptr<zeromoe::graph::CopyPool> copies;
   StageResult result[128];
   // Pilot candidates posted for each target layer, kept to score them against the layer's real routes (calibration telemetry).

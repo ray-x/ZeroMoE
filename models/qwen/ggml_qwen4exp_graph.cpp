@@ -235,17 +235,18 @@ std::unique_ptr<FullGraph> extract_prefill_dense_owner(FullGraph &g) {
   return owner;
 }
 
-// With op-offload the scheduler keeps two device buffers per distinct expert tensor shape, so the experts of the next layer
-// load while the current one computes (ggml patch 0018). It allocates them until one fails: a short estimate costs prompt
-// speed (Qwen 3.8 Flash Q2_0, 1,569 tokens: 373 instead of 431 tok/s) and leaves no VRAM for ggml's scratch memory.
+// With op-offload the scheduler keeps two device buffers per distinct expert tensor shape, so the
+// experts of the next layer load while the current one computes (ggml patch 0018). It allocates
+// them until one fails: a short estimate costs prompt speed (Qwen 3.8 Flash Q2_0, 1,569 tokens: 373
+// instead of 431 tok/s) and leaves no VRAM for ggml's scratch memory.
 static size_t prefill_expert_copy_bytes(const StreamingEngine &engine, int S) {
   constexpr int kOpOffloadMinBatch = 32;  // ggml's default
-  if (S < kOpOffloadMinBatch)
-    return 0;
+  if (S < kOpOffloadMinBatch) return 0;
   std::set<std::pair<int, std::vector<uint64_t>>> seen;
   size_t bytes = 0;
   for (const auto &[name, t] : engine.model_file.tensors)
-    if (name.find("_exps.weight") != std::string::npos && seen.emplace(static_cast<int>(t.type), t.shape).second)
+    if (name.find("_exps.weight") != std::string::npos &&
+        seen.emplace(static_cast<int>(t.type), t.shape).second)
       bytes += 2 * static_cast<size_t>(t.size_bytes);
   return bytes;
 }
@@ -282,12 +283,11 @@ void manage_decode_arena_for_prefill(StreamingEngine &engine, int S) {
   // graph is built, so credit its small footprint.
   const size_t live_credit =
       (g_graph && g_graph->decode_mode) ? (static_cast<size_t>(512) << 20) : 0;
-  const bool prefill_op_offload =
-      qwen4exp_prefill_op_offload_for(engine, S) &&
-      engine.qwen4exp_gpu_stage_layers.empty() && !engine.qwen4exp_cpu_offload;
+  const bool prefill_op_offload = qwen4exp_prefill_op_offload_for(engine, S) &&
+                                  engine.qwen4exp_gpu_stage_layers.empty() &&
+                                  !engine.qwen4exp_cpu_offload;
   size_t workspace = estimate_prefill_workspace_bytes(S, prefill_op_offload);
-  if (prefill_op_offload)
-    workspace += prefill_expert_copy_bytes(engine, S);
+  if (prefill_op_offload) workspace += prefill_expert_copy_bytes(engine, S);
   size_t need = workspace;
   // A long Option B prefill builds its own prefill-ranked hotset. Leave room
   // for that set as well as the graph workspace, otherwise retaining the
@@ -780,9 +780,9 @@ bool qwen4exp_full_graph_prepare(StreamingEngine &engine, int S, int pos_base,
   // tokens; 44 GiB with the four copies decode uses), so prefill builds with copies=1.
   // graph_prefill_op_offload=false restores the CPU experts. Off for paths
   // with their own per-layer expert machinery.
-  const bool prefill_op_offload =
-      qwen4exp_prefill_op_offload_for(engine, S) &&
-      engine.qwen4exp_gpu_stage_layers.empty() && !engine.qwen4exp_cpu_offload;
+  const bool prefill_op_offload = qwen4exp_prefill_op_offload_for(engine, S) &&
+                                  engine.qwen4exp_gpu_stage_layers.empty() &&
+                                  !engine.qwen4exp_cpu_offload;
   g_qwen4exp_prefill_op_offload = prefill_op_offload;
   g->sched =
       ggml_backend_sched_new(backends, sched_bufts_ptr, sched_n, kGraphSize,

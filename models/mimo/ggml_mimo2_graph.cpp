@@ -34,7 +34,7 @@
 #if defined(ZEROMOE_USE_GGML_CUDA)
 namespace {
 using namespace zeromoe::graph;
-constexpr int kNodes = 32768; // long prefill chunks add about 20 nodes per slice, branch and layer
+constexpr int kNodes = 32768;  // long prefill chunks add about 20 nodes per slice, branch and layer
 constexpr size_t kContextBytes = 48ull << 20;
 
 struct ModelState {
@@ -82,7 +82,7 @@ struct Graph : GraphCore {
   std::string callback_failure;
   zeromoe::ggmlcopy::ExpertCopy expert_copy; // selective host->GPU copies for op-offloaded prefill
   bool op_offload = false;
-  int slice_rows = 0;                // GPU expert branches run in slices of this many tokens (0: off)
+  int slice_rows = 0;  // GPU expert branches run in slices of this many tokens (0: off)
   ggml_tensor *row_index = nullptr;  // I32 [S] = 0..S-1, for joining the slices
   int position = 0;
   bool owns_cpu = false;
@@ -151,9 +151,12 @@ bool configure_ingraph_moe(StreamingEngine &e, ModelState &m) {
   const int dev1 = e.gpu->get_core_device() == 0 ? 1 : 0;
   const auto &st = zeromoe::graphsettings::settings_for(zeromoe::graphsettings::Family::MiMo2);
   const auto &gpus = e.gpu->topology.devices;
-  const bool has_dev1 = std::any_of(gpus.begin(), gpus.end(), [&](const auto &d) { return d.id == dev1 && d.role != GpuRole::Unused; });
+  const bool has_dev1 = std::any_of(gpus.begin(), gpus.end(), [&](const auto &d) {
+    return d.id == dev1 && d.role != GpuRole::Unused;
+  });
   m.gpu1 = st.tun.use_gpu1.value && has_dev1
-               ? static_cast<ggml_backend_t>(ggml_shared_backend(dev1)) : nullptr;
+               ? static_cast<ggml_backend_t>(ggml_shared_backend(dev1))
+               : nullptr;
   if (m.gpu1) {
     m.desc1 = ggml_backend_alloc_buffer(m.gpu1, 1 << 20);
     if (!m.desc1) throw std::runtime_error("GPU1 descriptor buffer allocation failed");
@@ -224,7 +227,8 @@ bool configure_ingraph_moe(StreamingEngine &e, ModelState &m) {
   return true;
 }
 
-// A small constant graph input resident on the GPU (route maps / masks), one row shared by all tokens.
+// A small constant graph input resident on the GPU (route maps / masks), one row shared by all
+// tokens.
 ggml_tensor *device_const(Graph &g, ggml_type type, int64_t n_experts,
                           const void *data, size_t bytes, const std::string &name) {
   ggml_tensor *t = ggml_new_tensor_3d(g.ctx, type, 1, n_experts, 1);
@@ -470,7 +474,8 @@ ggml_tensor *moe_ingraph(Graph &g, ggml_tensor *cur, int l) {
   bg.ctx = g.ctx; bg.graph = g.graph; bg.sched = g.sched; bg.cuda = g.cuda; bg.cpu = g.cpu;
   bg.device = device; bg.decode = decode; bg.n_tokens = g.S; bg.name_prefix = "mimo2";
   bg.pin_prefill_branch_sums = true;
-  bg.slice_rows = g.slice_rows; bg.row_index = g.row_index;
+  bg.slice_rows = g.slice_rows;
+  bg.row_index = g.row_index;
   bg.expert_copy = g.op_offload ? &g.expert_copy : nullptr;
   MoEBlockLayer &bl = plan.layer;
   bl.layer = l; bl.input = x; bl.route_ids = ids; bl.route_weights = weights;
@@ -607,13 +612,16 @@ std::unique_ptr<Graph> create_graph(StreamingEngine &e, int tokens) {
   declare_positions(*g, "mimo_positions");
   MimoAttention attention_block(*g);
   if (!g->input || !g->positions || !attention_block.declare_inputs()) return nullptr;
-  constexpr int slice = 1024;  // GPU expert branches of longer prompt batches: the 3090 has little free memory beside the expert cache
+  constexpr int slice = 1024;  // GPU expert branches of longer prompt batches: the 3090 has little
+                               // free memory beside the expert cache
   if (g_model->ingraph_moe && tokens > slice) {
-    g->row_index = host_input(*g, g->ctx, GGML_TYPE_I32, {tokens}, size_t(tokens) * sizeof(int32_t), "mimo_row_index");
+    g->row_index = host_input(*g, g->ctx, GGML_TYPE_I32, {tokens}, size_t(tokens) * sizeof(int32_t),
+                              "mimo_row_index");
     if (!g->row_index) return nullptr;
     for (int s = 0; s < tokens; ++s) static_cast<int32_t *>(g->row_index->data)[s] = s;
     g->slice_rows = slice;
-    LOG_INFO("[MIMO2-GRAPH] S=%d prefill: GPU expert branches in slices of %d tokens\n", tokens, slice);
+    LOG_INFO("[MIMO2-GRAPH] S=%d prefill: GPU expert branches in slices of %d tokens\n", tokens,
+             slice);
   }
   g->sites.reserve(c.n_layers);
   MimoDenseFfn dense_ffn(*g);

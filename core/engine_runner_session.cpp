@@ -238,14 +238,15 @@ std::expected<void, std::string> EngineRunner::run_repl() {
                                                   config.reasoning_effort);
   } else if (!config.raw_prompt && tokenizer.has_minicpm5_template()) {
     prompt_tokens = tokenizer.minicpm5_chat_prompt(config.system_prompt, user_input, config.enable_thinking);
-  } else if (!config.raw_prompt && tokenizer.has_chatml_template() && tokenizer.has_qwen4_template()) {
-    prompt_tokens = tokenizer.qwen4_chat_prompt(config.system_prompt, user_input, config.enable_thinking, config.reasoning_effort);
+  } else if (!config.raw_prompt && tokenizer.has_chatml_template() &&
+             tokenizer.has_qwen4_template()) {
+    prompt_tokens = tokenizer.qwen4_chat_prompt(config.system_prompt, user_input,
+                                                config.enable_thinking, config.reasoning_effort);
   } else if (!config.raw_prompt && tokenizer.has_nemochonk_template()) {
-    prompt_tokens = tokenizer.nemochonk_chat_prompt(config.system_prompt, user_input, config.enable_thinking,
-                                                    config.reasoning_effort);
-  } else if (!config.raw_prompt &&
-      engine.family_ops.family == ModelFamily::BailingMoE3 &&
-      tokenizer.has_bailing_template()) {
+    prompt_tokens = tokenizer.nemochonk_chat_prompt(
+        config.system_prompt, user_input, config.enable_thinking, config.reasoning_effort);
+  } else if (!config.raw_prompt && engine.family_ops.family == ModelFamily::BailingMoE3 &&
+             tokenizer.has_bailing_template()) {
     auto append_text = [&](const std::string &text) {
       auto ids = tokenizer.encode(text);
       prompt_tokens.insert(prompt_tokens.end(), ids.begin(), ids.end());
@@ -276,209 +277,194 @@ std::expected<void, std::string> EngineRunner::run_repl() {
       else
         append_text("</think>");
     }
-  } else if (!config.raw_prompt &&
-             engine.family_ops.family == ModelFamily::GLM5NEXT &&
+  } else if (!config.raw_prompt && engine.family_ops.family == ModelFamily::GLM5NEXT &&
              tokenizer.has_chat_template()) {
-      // GLM-5.3-Flash's real template is distinct from the older GLM
-      // template even though both use [gMASK], <sop>, <|user|>, and
-      // <|assistant|>. It has no newline after role tags. Thinking is
-      // enabled by an open <think> block; direct-answer mode is the
-      // explicit empty <think></think> block used by the GLM template.
-      if (tokenizer.gmask_id >= 0)
-        prompt_tokens.push_back(tokenizer.gmask_id);
-      if (tokenizer.sop_id >= 0)
-        prompt_tokens.push_back(tokenizer.sop_id);
+    // GLM-5.3-Flash's real template is distinct from the older GLM
+    // template even though both use [gMASK], <sop>, <|user|>, and
+    // <|assistant|>. It has no newline after role tags. Thinking is
+    // enabled by an open <think> block; direct-answer mode is the
+    // explicit empty <think></think> block used by the GLM template.
+    if (tokenizer.gmask_id >= 0) prompt_tokens.push_back(tokenizer.gmask_id);
+    if (tokenizer.sop_id >= 0) prompt_tokens.push_back(tokenizer.sop_id);
 
-      if (config.enable_thinking) {
-        std::string effort = config.reasoning_effort;
-        std::string effort_cap;
-        if (effort == "low")
-          effort_cap = "Low";
-        else if (effort == "high")
-          effort_cap = "High";
-        else
-          effort_cap = "Max";
-        std::vector<int> reff =
-            tokenizer.encode("<|system|>Reasoning Effort: " + effort_cap);
-        prompt_tokens.insert(prompt_tokens.end(), reff.begin(), reff.end());
-      }
+    if (config.enable_thinking) {
+      std::string effort = config.reasoning_effort;
+      std::string effort_cap;
+      if (effort == "low")
+        effort_cap = "Low";
+      else if (effort == "high")
+        effort_cap = "High";
+      else
+        effort_cap = "Max";
+      std::vector<int> reff = tokenizer.encode("<|system|>Reasoning Effort: " + effort_cap);
+      prompt_tokens.insert(prompt_tokens.end(), reff.begin(), reff.end());
+    }
 
-      if (!config.system_prompt.empty()) {
-        std::vector<int> sys =
-            tokenizer.encode("<|system|>" + config.system_prompt);
-        prompt_tokens.insert(prompt_tokens.end(), sys.begin(), sys.end());
+    if (!config.system_prompt.empty()) {
+      std::vector<int> sys = tokenizer.encode("<|system|>" + config.system_prompt);
+      prompt_tokens.insert(prompt_tokens.end(), sys.begin(), sys.end());
+    }
+    prompt_tokens.push_back(tokenizer.user_id);
+    std::vector<int> body = tokenizer.encode(user_input);
+    prompt_tokens.insert(prompt_tokens.end(), body.begin(), body.end());
+    prompt_tokens.push_back(tokenizer.assistant_id);
+    if (config.enable_thinking) {
+      if (tokenizer.ds_think_start_id >= 0) prompt_tokens.push_back(tokenizer.ds_think_start_id);
+    } else {
+      // GLM's direct-answer switch is not "no think token". The
+      // model expects the assistant turn to contain an explicitly
+      // empty reasoning block: <think></think>.
+      if (tokenizer.ds_think_start_id >= 0 && tokenizer.ds_think_end_id >= 0) {
+        prompt_tokens.push_back(tokenizer.ds_think_start_id);
+        prompt_tokens.push_back(tokenizer.ds_think_end_id);
       }
-      prompt_tokens.push_back(tokenizer.user_id);
-      std::vector<int> body = tokenizer.encode(user_input);
-      prompt_tokens.insert(prompt_tokens.end(), body.begin(), body.end());
-      prompt_tokens.push_back(tokenizer.assistant_id);
-      if (config.enable_thinking) {
-        if (tokenizer.ds_think_start_id >= 0)
-          prompt_tokens.push_back(tokenizer.ds_think_start_id);
-      } else {
-        // GLM's direct-answer switch is not "no think token". The
-        // model expects the assistant turn to contain an explicitly
-        // empty reasoning block: <think></think>.
-        if (tokenizer.ds_think_start_id >= 0 &&
-            tokenizer.ds_think_end_id >= 0) {
-          prompt_tokens.push_back(tokenizer.ds_think_start_id);
-          prompt_tokens.push_back(tokenizer.ds_think_end_id);
-        }
-      }
-    } else if (!config.raw_prompt && tokenizer.has_chat_template()) {
-      // GLM-3/4-style: [gMASK]<sop><|user|>\n{msg}<|assistant|>\n
-      // (see GGUFTokenizer::detect_chat_special_tokens for the
-      // reference source and the caveat that GLM-5.2 specifically
-      // isn't verified against this).
-      if (tokenizer.gmask_id >= 0)
-        prompt_tokens.push_back(tokenizer.gmask_id);
-      if (tokenizer.sop_id >= 0)
-        prompt_tokens.push_back(tokenizer.sop_id);
-      // Real GLM-4 template renders EVERY message (including "system")
-      // as <|{role}|>\n{content} in turn order, ahead of the user
-      // turn -- see llama.cpp's LLM_CHAT_TEMPLATE_CHATGLM_4. There's
-      // no reserved single-token id for "<|system|>" the way
-      // user_id/assistant_id have, so it's sent as literal text.
-      if (!config.system_prompt.empty()) {
-        std::vector<int> sys =
-            tokenizer.encode("<|system|>\n" + config.system_prompt);
-        prompt_tokens.insert(prompt_tokens.end(), sys.begin(), sys.end());
-      }
-      prompt_tokens.push_back(tokenizer.user_id);
-      std::vector<int> body = tokenizer.encode("\n" + user_input);
-      prompt_tokens.insert(prompt_tokens.end(), body.begin(), body.end());
-      prompt_tokens.push_back(tokenizer.assistant_id);
-      std::vector<int> tail = tokenizer.encode("\n");
-      prompt_tokens.insert(prompt_tokens.end(), tail.begin(), tail.end());
-    } else if (!config.raw_prompt && tokenizer.has_deepseek_chat_template()) {
-      // DeepSeek-V3/V4-style: {bos}<｜User｜>{msg}<｜Assistant｜></think>
-      // (see GGUFTokenizer::ds_user_id for the reference source --
-      // this is what fixed confidently-wrong, off-topic decode output
-      // for a plain unwrapped prompt on DeepSeek-V4-Flash). No literal
-      // "\n" padding around the tags, unlike the GLM branch above --
-      // the real jinja template concatenates directly.
-      // DeepSeek's chat template explicitly emits bos_token.  This is
-      // independent of tokenizer.ggml.add_bos_token: that metadata flag
-      // controls the tokenizer's automatic prefix, while the rendered
-      // template still contains {{ bos_token }}.  V4.1 sets add_bos_token
-      // to false, so guarding this on that flag drops the required first
-      // token and shifts the entire chat prompt.
-      prompt_tokens.push_back(tokenizer.bos_token_id);
-      // Matches the real jinja template exactly: system-role content
-      // is concatenated as raw text directly after {bos_token} and
-      // before <｜User｜>, with no wrapping tag at all (see
-      // ns.system_prompt / {{- ns.system_prompt -}} in
-      // models/templates/deepseek-ai-DeepSeek-V4-Flash-0731.jinja).
-      if (!config.system_prompt.empty()) {
-        std::vector<int> sys = tokenizer.encode(config.system_prompt);
-        prompt_tokens.insert(prompt_tokens.end(), sys.begin(), sys.end());
-      }
-      prompt_tokens.push_back(tokenizer.ds_user_id);
-      std::vector<int> body = tokenizer.encode(user_input);
-      prompt_tokens.insert(prompt_tokens.end(), body.begin(), body.end());
-      prompt_tokens.push_back(tokenizer.ds_assistant_id);
+    }
+  } else if (!config.raw_prompt && tokenizer.has_chat_template()) {
+    // GLM-3/4-style: [gMASK]<sop><|user|>\n{msg}<|assistant|>\n
+    // (see GGUFTokenizer::detect_chat_special_tokens for the
+    // reference source and the caveat that GLM-5.2 specifically
+    // isn't verified against this).
+    if (tokenizer.gmask_id >= 0) prompt_tokens.push_back(tokenizer.gmask_id);
+    if (tokenizer.sop_id >= 0) prompt_tokens.push_back(tokenizer.sop_id);
+    // Real GLM-4 template renders EVERY message (including "system")
+    // as <|{role}|>\n{content} in turn order, ahead of the user
+    // turn -- see llama.cpp's LLM_CHAT_TEMPLATE_CHATGLM_4. There's
+    // no reserved single-token id for "<|system|>" the way
+    // user_id/assistant_id have, so it's sent as literal text.
+    if (!config.system_prompt.empty()) {
+      std::vector<int> sys = tokenizer.encode("<|system|>\n" + config.system_prompt);
+      prompt_tokens.insert(prompt_tokens.end(), sys.begin(), sys.end());
+    }
+    prompt_tokens.push_back(tokenizer.user_id);
+    std::vector<int> body = tokenizer.encode("\n" + user_input);
+    prompt_tokens.insert(prompt_tokens.end(), body.begin(), body.end());
+    prompt_tokens.push_back(tokenizer.assistant_id);
+    std::vector<int> tail = tokenizer.encode("\n");
+    prompt_tokens.insert(prompt_tokens.end(), tail.begin(), tail.end());
+  } else if (!config.raw_prompt && tokenizer.has_deepseek_chat_template()) {
+    // DeepSeek-V3/V4-style: {bos}<｜User｜>{msg}<｜Assistant｜></think>
+    // (see GGUFTokenizer::ds_user_id for the reference source --
+    // this is what fixed confidently-wrong, off-topic decode output
+    // for a plain unwrapped prompt on DeepSeek-V4-Flash). No literal
+    // "\n" padding around the tags, unlike the GLM branch above --
+    // the real jinja template concatenates directly.
+    // DeepSeek's chat template explicitly emits bos_token.  This is
+    // independent of tokenizer.ggml.add_bos_token: that metadata flag
+    // controls the tokenizer's automatic prefix, while the rendered
+    // template still contains {{ bos_token }}.  V4.1 sets add_bos_token
+    // to false, so guarding this on that flag drops the required first
+    // token and shifts the entire chat prompt.
+    prompt_tokens.push_back(tokenizer.bos_token_id);
+    // Matches the real jinja template exactly: system-role content
+    // is concatenated as raw text directly after {bos_token} and
+    // before <｜User｜>, with no wrapping tag at all (see
+    // ns.system_prompt / {{- ns.system_prompt -}} in
+    // models/templates/deepseek-ai-DeepSeek-V4-Flash-0731.jinja).
+    if (!config.system_prompt.empty()) {
+      std::vector<int> sys = tokenizer.encode(config.system_prompt);
+      prompt_tokens.insert(prompt_tokens.end(), sys.begin(), sys.end());
+    }
+    prompt_tokens.push_back(tokenizer.ds_user_id);
+    std::vector<int> body = tokenizer.encode(user_input);
+    prompt_tokens.insert(prompt_tokens.end(), body.begin(), body.end());
+    prompt_tokens.push_back(tokenizer.ds_assistant_id);
+    if (tokenizer.ds_think_end_id >= 0) prompt_tokens.push_back(tokenizer.ds_think_end_id);
+  } else if (!config.raw_prompt && engine.family_ops.family == ModelFamily::MiMo2 &&
+             tokenizer.has_chatml_template()) {
+    // MiMo's embedded text template has no newline between messages and
+    // uses exactly <think></think> to request a direct answer. In particular,
+    // Qwen's reasoning instruction and whitespace are not interchangeable.
+    auto push_text = [&](const std::string &text) {
+      auto ids = tokenizer.encode(text);
+      prompt_tokens.insert(prompt_tokens.end(), ids.begin(), ids.end());
+    };
+    auto message = [&](const std::string &role, const std::string &body) {
+      prompt_tokens.push_back(tokenizer.im_start_id);
+      push_text(role + "\n" + body);
+      prompt_tokens.push_back(tokenizer.im_end_id);
+    };
+    if (!config.system_prompt.empty()) message("system", config.system_prompt);
+    message("user", user_input);
+    prompt_tokens.push_back(tokenizer.im_start_id);
+    push_text("assistant\n");
+    if (!config.enable_thinking) {
+      if (tokenizer.ds_think_start_id >= 0)
+        prompt_tokens.push_back(tokenizer.ds_think_start_id);
+      else
+        push_text("<think>");
       if (tokenizer.ds_think_end_id >= 0)
         prompt_tokens.push_back(tokenizer.ds_think_end_id);
-    } else if (!config.raw_prompt &&
-               engine.family_ops.family == ModelFamily::MiMo2 &&
-               tokenizer.has_chatml_template()) {
-      // MiMo's embedded text template has no newline between messages and
-      // uses exactly <think></think> to request a direct answer. In particular,
-      // Qwen's reasoning instruction and whitespace are not interchangeable.
-      auto push_text = [&](const std::string &text) {
-        auto ids = tokenizer.encode(text);
-        prompt_tokens.insert(prompt_tokens.end(), ids.begin(), ids.end());
-      };
-      auto message = [&](const std::string &role, const std::string &body) {
-        prompt_tokens.push_back(tokenizer.im_start_id);
-        push_text(role + "\n" + body);
-        prompt_tokens.push_back(tokenizer.im_end_id);
-      };
-      if (!config.system_prompt.empty()) message("system", config.system_prompt);
-      message("user", user_input);
+      else
+        push_text("</think>");
+    }
+  } else if (!config.raw_prompt && tokenizer.has_chatml_template()) {
+    // ChatML (Qwen3.8-Flash-Next / qwen4exp), per the
+    // model's tokenizer_config.json chat_template:
+    //   <|im_start|>system\n{reasoning_instructions}[\n\n{system}]<|im_end|>\n
+    //   <|im_start|>user\n{msg}<|im_end|>\n
+    //   <|im_start|>assistant\n<think>\n
+    // enable_thinking defaults to true for reference compatibility;
+    // false omits the default reasoning system instruction.
+    const char *kQwen4ExpReasoningXHigh =
+        "Reasoning effort is set to xhigh. Please think carefully through "
+        "the task, validate key assumptions, consider plausible "
+        "alternatives, and prioritize correctness, consistency, and "
+        "clarity in the final answer.";
+    auto push_text = [&](const std::string &text) {
+      std::vector<int> ids = tokenizer.encode(text);
+      prompt_tokens.insert(prompt_tokens.end(), ids.begin(), ids.end());
+    };
+    if (config.enable_thinking || !config.system_prompt.empty()) {
       prompt_tokens.push_back(tokenizer.im_start_id);
-      push_text("assistant\n");
-      if (!config.enable_thinking) {
-        if (tokenizer.ds_think_start_id >= 0)
-          prompt_tokens.push_back(tokenizer.ds_think_start_id);
-        else
-          push_text("<think>");
-        if (tokenizer.ds_think_end_id >= 0)
-          prompt_tokens.push_back(tokenizer.ds_think_end_id);
-        else
-          push_text("</think>");
+      if (config.enable_thinking) {
+        push_text(std::string("system\n") + kQwen4ExpReasoningXHigh +
+                  (config.system_prompt.empty() ? "" : "\n\n" + config.system_prompt));
+      } else {
+        push_text("system\n" + config.system_prompt);
       }
-    } else if (!config.raw_prompt && tokenizer.has_chatml_template()) {
-      // ChatML (Qwen3.8-Flash-Next / qwen4exp), per the
-      // model's tokenizer_config.json chat_template:
-      //   <|im_start|>system\n{reasoning_instructions}[\n\n{system}]<|im_end|>\n
-      //   <|im_start|>user\n{msg}<|im_end|>\n
-      //   <|im_start|>assistant\n<think>\n
-      // enable_thinking defaults to true for reference compatibility;
-      // false omits the default reasoning system instruction.
-      const char *kQwen4ExpReasoningXHigh =
-          "Reasoning effort is set to xhigh. Please think carefully through "
-          "the task, validate key assumptions, consider plausible "
-          "alternatives, and prioritize correctness, consistency, and "
-          "clarity in the final answer.";
-      auto push_text = [&](const std::string &text) {
-        std::vector<int> ids = tokenizer.encode(text);
-        prompt_tokens.insert(prompt_tokens.end(), ids.begin(), ids.end());
-      };
-      if (config.enable_thinking || !config.system_prompt.empty()) {
-        prompt_tokens.push_back(tokenizer.im_start_id);
-        if (config.enable_thinking) {
-          push_text(std::string("system\n") + kQwen4ExpReasoningXHigh +
-                    (config.system_prompt.empty()
-                         ? ""
-                         : "\n\n" + config.system_prompt));
-        } else {
-          push_text("system\n" + config.system_prompt);
-        }
-        prompt_tokens.push_back(tokenizer.im_end_id);
-        push_text("\n");
-      }
-      prompt_tokens.push_back(tokenizer.im_start_id);
-      push_text("user\n" + user_input);
       prompt_tokens.push_back(tokenizer.im_end_id);
       push_text("\n");
-      prompt_tokens.push_back(tokenizer.im_start_id);
-      // The Qwen template puts the thinking markers in the rendered
-      // text.  They are not special-token entries in this checkpoint's
-      // vocabulary, so checking ds_think_start_id alone silently
-      // dropped the whole reasoning block and left the model at
-      // `<|im_start|>assistant\n`.  Preserve the template literally;
-      // use the special-token IDs when a future Qwen vocabulary has
-      // them, otherwise let the normal BPE encoder produce the IDs.
-      push_text("assistant\n");
-      if (config.enable_thinking) {
-        if (tokenizer.ds_think_start_id >= 0)
-          prompt_tokens.push_back(tokenizer.ds_think_start_id);
-        else
-          push_text("<think>");
-        push_text("\n");
-      } else {
-        if (tokenizer.ds_think_start_id >= 0)
-          prompt_tokens.push_back(tokenizer.ds_think_start_id);
-        else
-          push_text("<think>");
-        push_text("\n\n");
-        if (tokenizer.ds_think_end_id >= 0)
-          prompt_tokens.push_back(tokenizer.ds_think_end_id);
-        else
-          push_text("</think>");
-        push_text("\n\n");
-      }
-    } else {
-      // Respect tokenizer.ggml.add_bos_token -- see
-      // GGUFTokenizer::add_bos_token for why unconditionally pushing
-      // BOS here is a real, confirmed bug for models (e.g.
-      // Qwen3.6-35B-A3B) whose GGUF sets this to False.
-      if (tokenizer.add_bos_token)
-        prompt_tokens.push_back(tokenizer.bos_token_id);
-      std::vector<int> encoded = tokenizer.encode(user_input);
-      prompt_tokens.insert(prompt_tokens.end(), encoded.begin(), encoded.end());
     }
+    prompt_tokens.push_back(tokenizer.im_start_id);
+    push_text("user\n" + user_input);
+    prompt_tokens.push_back(tokenizer.im_end_id);
+    push_text("\n");
+    prompt_tokens.push_back(tokenizer.im_start_id);
+    // The Qwen template puts the thinking markers in the rendered
+    // text.  They are not special-token entries in this checkpoint's
+    // vocabulary, so checking ds_think_start_id alone silently
+    // dropped the whole reasoning block and left the model at
+    // `<|im_start|>assistant\n`.  Preserve the template literally;
+    // use the special-token IDs when a future Qwen vocabulary has
+    // them, otherwise let the normal BPE encoder produce the IDs.
+    push_text("assistant\n");
+    if (config.enable_thinking) {
+      if (tokenizer.ds_think_start_id >= 0)
+        prompt_tokens.push_back(tokenizer.ds_think_start_id);
+      else
+        push_text("<think>");
+      push_text("\n");
+    } else {
+      if (tokenizer.ds_think_start_id >= 0)
+        prompt_tokens.push_back(tokenizer.ds_think_start_id);
+      else
+        push_text("<think>");
+      push_text("\n\n");
+      if (tokenizer.ds_think_end_id >= 0)
+        prompt_tokens.push_back(tokenizer.ds_think_end_id);
+      else
+        push_text("</think>");
+      push_text("\n\n");
+    }
+  } else {
+    // Respect tokenizer.ggml.add_bos_token -- see
+    // GGUFTokenizer::add_bos_token for why unconditionally pushing
+    // BOS here is a real, confirmed bug for models (e.g.
+    // Qwen3.6-35B-A3B) whose GGUF sets this to False.
+    if (tokenizer.add_bos_token) prompt_tokens.push_back(tokenizer.bos_token_id);
+    std::vector<int> encoded = tokenizer.encode(user_input);
+    prompt_tokens.insert(prompt_tokens.end(), encoded.begin(), encoded.end());
+  }
 
     // Diagnostic/fairness hook: Llama.cpp's llama-bench can consume an
     // exact token-ID file. Allow its token IDs to be replayed here so the

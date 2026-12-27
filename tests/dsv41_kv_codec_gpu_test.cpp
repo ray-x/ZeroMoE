@@ -20,7 +20,8 @@ int main() {
         for (int rows : {1, 65, 3000}) {
           std::vector<float> x((size_t)d * rows), gpu(x.size()), host(x.size());
           for (int r = 0; r < rows; ++r)
-            for (int i = 0; i < d; ++i) x[(size_t)r * d + i] = r == 1 ? 0.0f : n(rng) * (r % 2 ? 0.02f : 7.0f);
+            for (int i = 0; i < d; ++i)
+              x[(size_t)r * d + i] = r == 1 ? 0.0f : n(rng) * (r % 2 ? 0.02f : 7.0f);
           float *src = nullptr, *dst = nullptr;
           cudaMalloc(&src, x.size() * 4);
           cudaMalloc(&dst, x.size() * 4);
@@ -32,7 +33,8 @@ int main() {
           cudaFree(dst);
           double err = 0, ref = 0;
           size_t exact = 0;
-          for (int r = 0; r < rows; ++r) kv_roundtrip_row(&x[(size_t)r * d], &host[(size_t)r * d], d, (KvFormat)fmt);
+          for (int r = 0; r < rows; ++r)
+            kv_roundtrip_row(&x[(size_t)r * d], &host[(size_t)r * d], d, (KvFormat)fmt);
           for (size_t i = 0; i < x.size(); ++i) {
             err += (double)(gpu[i] - host[i]) * (gpu[i] - host[i]);
             ref += (double)host[i] * host[i];
@@ -41,8 +43,8 @@ int main() {
           const double rel = std::sqrt(err / ref);
           const bool pass = ok && rel < 1e-3;
           bad += !pass;
-          std::printf("dev %d format %d d %d rows %d: relative RMS %.2e, exact %.3f%% %s\n", dev, fmt, d, rows, rel,
-                      100.0 * exact / x.size(), pass ? "ok" : "FAIL");
+          std::printf("dev %d format %d d %d rows %d: relative RMS %.2e, exact %.3f%% %s\n", dev,
+                      fmt, d, rows, rel, 100.0 * exact / x.size(), pass ? "ok" : "FAIL");
         }
   }
   std::puts(bad || !devices ? "dsv41 kv codec gpu: FAIL" : "dsv41 kv codec gpu: PASS");

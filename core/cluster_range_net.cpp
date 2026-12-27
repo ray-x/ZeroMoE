@@ -54,9 +54,9 @@ int dspark_draft_device(const EngineConfig &config) {
   return cudaGetDeviceCount(&gpus) == cudaSuccess && gpus > 1 ? 1 : 0;
 }
 
-// While this host waits for the other one during DSpark decode, keep every visible GPU at working clocks with one
-// spinning thread per GPU: an idle GPU drops its clocks within the ~40 ms wait and the next pass (and the draft,
-// 8.0 -> 6.0 ms on the 2080 Ti) starts slower. Only with DSpark.
+// While this host waits for the other one during DSpark decode, keep every visible GPU at working
+// clocks with one spinning thread per GPU: an idle GPU drops its clocks within the ~40 ms wait and
+// the next pass (and the draft, 8.0 -> 6.0 ms on the 2080 Ti) starts slower. Only with DSpark.
 bool g_dspark_active = false;
 int keep_warm_us() { return g_dspark_active ? 50000 : 0; }
 void keep_gpus_warm() {
@@ -275,10 +275,11 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
   mine.role = NodeRole::Worker;
   mine.build_id = "range-net-2:" ZEROMOE_GIT_COMMIT;
   if (dsv41 && engine.dsv41_prompt_skip_closure) {
-    // The worker's range must hold the skip layer (20). Below 20 every layer runs every row; DSpark tap rows are only
-    // synchronized at split 20 (the master checks that before it asks for taps).
+    // The worker's range must hold the skip layer (20). Below 20 every layer runs every row; DSpark
+    // tap rows are only synchronized at split 20 (the master checks that before it asks for taps).
     if (lo > 20)
-      return std::unexpected("net worker: DeepSeek prompt closure requires a split at or below layer 20");
+      return std::unexpected(
+          "net worker: DeepSeek prompt closure requires a split at or below layer 20");
     mine.build_id += ":dsv41-closure";
   }
   mine.model_id = model_inventory_id(engine);
@@ -297,14 +298,15 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
   LambdaHandler handler;
   // The verify pass whose acceptance the master has not told us yet (pending_S == 0: none).
   int pending_pos = -1, pending_S = 0, prepared_mask = 0;
-  // The master drafts with DSpark (its handshake names the layers the draft reads): the worker appends those hidden
-  // states to each RESULT: int32 rows, int32 pos0, f16 taps[rows][n_taps][D].
+  // The master drafts with DSpark (its handshake names the layers the draft reads): the worker
+  // appends those hidden states to each RESULT: int32 rows, int32 pos0, f16 taps[rows][n_taps][D].
   const bool send_taps = dsv41 && !master.tap_layers.empty();
   engine.spec_tap_request.layers.assign(master.tap_layers.begin(), master.tap_layers.end());
   engine.spec_tap_request.window = static_cast<int>(master.tap_window);
   const int n_taps = static_cast<int>(master.tap_layers.size());
   g_dspark_active = send_taps;
-  if (send_taps) LOG_INFO("[NET-WORKER] the master drafts: sending it the hidden states of %d layers\n", n_taps);
+  if (send_taps)
+    LOG_INFO("[NET-WORKER] the master drafts: sending it the hidden states of %d layers\n", n_taps);
   auto commit_pending = [&](int accepted, std::string &why) {
     if (pending_S == 0) return true;
     if (!deepseek_v41_verify_commit(engine, lo, NL, pending_S, accepted)) {
@@ -316,7 +318,10 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
     return true;
   };
   handler.on_rollback = [&](std::uint32_t pos, std::string &why) {
-    if (!dsv41) { why = "rollback is only implemented for DeepSeek V4.1 verify passes"; return false; }
+    if (!dsv41) {
+      why = "rollback is only implemented for DeepSeek V4.1 verify passes";
+      return false;
+    }
     if (pending_S == 0 || static_cast<int>(pos) <= pending_pos || static_cast<int>(pos) > pending_pos + pending_S) {
       why = "rollback to " + std::to_string(pos) + " is outside the pending verify pass";
       return false;
@@ -330,7 +335,8 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
     r.carry.resize(at + 8 + n * sizeof(ggml_fp16_t));
     const std::int32_t hdr[2] = {rows, pos0};
     std::memcpy(r.carry.data() + at, hdr, 8);
-    ggml_fp32_to_fp16_row(feat, reinterpret_cast<ggml_fp16_t *>(r.carry.data() + at + 8), static_cast<int64_t>(n));
+    ggml_fp32_to_fp16_row(feat, reinterpret_cast<ggml_fp16_t *>(r.carry.data() + at + 8),
+                          static_cast<int64_t>(n));
   };
   std::vector<float> v_streams, v_carry, v_logits, v_hidden;
   // Adjustable split (dsv41_layer_range.hpp): the master appends the rows its KV source committed for the step's
@@ -549,8 +555,10 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
         e = std::string(is_prefill ? "the prompt" : "a decode step") + " produced no DSpark taps";
         return StepOutcome::Failed;
       }
-      if (is_prefill) append_taps(taps.prefill.data(), taps.prefill_rows, taps.prefill_pos0, r);
-      else append_taps(taps.decode.data(), 1, base, r);
+      if (is_prefill)
+        append_taps(taps.prefill.data(), taps.prefill_rows, taps.prefill_pos0, r);
+      else
+        append_taps(taps.decode.data(), 1, base, r);
     }
     r.us_compute = static_cast<std::uint32_t>(ms_since(t0) * 1000.0);
     LOG_INFO("[NET-WORKER-TIME] pos=%u tokens=%d total_ms=%.3f layers_forward_ms=%.3f other_ms=%.3f\n", sv.pos_base, S,
@@ -593,8 +601,9 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
   if (lo != 0 || hi >= NL) return std::unexpected("net master: the master owns the head range [0, K) with K < N");
   const bool dspark = dsv41 && !config.dspark_model_path.empty();  // spec_draft_model
   if (dsv41 && engine.dsv41_prompt_skip_closure && (hi > 20 || (hi != 20 && dspark)))
-    return std::unexpected("net master: DeepSeek prompt closure requires a split at or below layer 20 "
-                           "(exactly 20 with a DSpark draft)");
+    return std::unexpected(
+        "net master: DeepSeek prompt closure requires a split at or below layer 20 "
+        "(exactly 20 with a DSpark draft)");
   if (live <= 0) return std::unexpected("net master: --cluster-live-steps N is required");
   std::vector<int> prompt;
   std::string err;
@@ -643,7 +652,8 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
   mine.hc_mult = static_cast<std::uint32_t>(HC);
   mine.context = static_cast<std::uint32_t>(config.context_size);
   if (dspark) {
-    mine.tap_layers.assign(engine.dspark_config.target_layers.begin(), engine.dspark_config.target_layers.end());
+    mine.tap_layers.assign(engine.dspark_config.target_layers.begin(),
+                           engine.dspark_config.target_layers.end());
     mine.tap_window = static_cast<std::uint32_t>(engine.dspark_config.swa);
   }
   HelloInfo worker;
@@ -917,12 +927,14 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
     return {};
   }
   if (dspark) {
-    // Pipelined one-token decode with the DSpark draft. While the worker computes position p, this host runs its layers
-    // for the draft's guess of the token at p + 1. When the worker's token equals the guess, that boundary goes out at
-    // once (this host's range overlaps the worker's); otherwise the Engram history and the one-token graph's device
-    // state are rewound and position p + 1 is computed again with the real token. The worker only ever sees real
-    // tokens; every token is the worker's argmax, as in a plain decode. Checking several drafts in one batched pass
-    // instead, the only way to use a draft that runs on the worker, was slower (28.8 vs 35.2 tok/s, 2026-12-15).
+    // Pipelined one-token decode with the DSpark draft. While the worker computes position p, this
+    // host runs its layers for the draft's guess of the token at p + 1. When the worker's token
+    // equals the guess, that boundary goes out at once (this host's range overlaps the worker's);
+    // otherwise the Engram history and the one-token graph's device state are rewound and position
+    // p + 1 is computed again with the real token. The worker only ever sees real tokens; every
+    // token is the worker's argmax, as in a plain decode. Checking several drafts in one batched
+    // pass instead, the only way to use a draft that runs on the worker, was slower (28.8 vs 35.2
+    // tok/s, 2026-12-15).
     g_dspark_active = true;
     double m_draft_ms = 0, m_inject_ms = 0;
     std::vector<float> tap_buf;
@@ -930,19 +942,28 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
     // The draft shares the target's embedding and head; both are in one part of a split GGUF.
     const auto &tensors = engine.model_file.tensors;
     const auto embd = tensors.find("token_embd.weight"), head = tensors.find("output.weight");
-    if (embd == tensors.end() || head == tensors.end() || embd->second.shard_idx != head->second.shard_idx)
-      return std::unexpected("net master: DSpark draft: token_embd.weight and output.weight are not in one part of the model");
+    if (embd == tensors.end() || head == tensors.end() ||
+        embd->second.shard_idx != head->second.shard_idx)
+      return std::unexpected(
+          "net master: DSpark draft: token_embd.weight and output.weight are not in one part of "
+          "the model");
     const auto &parts = engine.model_file.shard_paths;
     const auto part = static_cast<size_t>(embd->second.shard_idx);
     const int dv = dspark_draft_device(config);
     std::string load_error;
-    const auto mdraft = zeromoe::spec::make_drafter({.kind = "dspark", .draft_path = config.dspark_model_path,
-                                                     .target_path = part < parts.size() ? parts[part] : config.model_path,
-                                                     .device = dv, .direct_io = config.direct_io}, load_error);
+    const auto mdraft = zeromoe::spec::make_drafter(
+        {.kind = "dspark",
+         .draft_path = config.dspark_model_path,
+         .target_path = part < parts.size() ? parts[part] : config.model_path,
+         .device = dv,
+         .direct_io = config.direct_io},
+        load_error);
     if (!mdraft) return std::unexpected("net master: DSpark draft: " + load_error);
-    LOG_INFO("[NET-MASTER-DSPARK] draft %s on CUDA%d (taps from the worker)\n", config.dspark_model_path.c_str(), dv);
+    LOG_INFO("[NET-MASTER-DSPARK] draft %s on CUDA%d (taps from the worker)\n",
+             config.dspark_model_path.c_str(), dv);
     bool parse_skip_draft = false;
-    // One result: the HC carry, then the taps of its rows. Feeds the taps to the draft and drafts the next block.
+    // One result: the HC carry, then the taps of its rows. Feeds the taps to the draft and drafts
+    // the next block.
     auto parse = [&](const ResultPayload &o, std::vector<int> &dr, std::vector<float> &cf) {
       const size_t prefix = static_cast<size_t>(HC) * sizeof(float);
       if (o.ids.size() != 1 || o.carry.size() < prefix + 8) return false;
@@ -950,16 +971,19 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
       std::memcpy(&rows, o.carry.data() + prefix, 4);
       std::memcpy(&pos0, o.carry.data() + prefix + 4, 4);
       const size_t row_floats = static_cast<size_t>(mdraft->n_taps()) * D;
-      if (rows < 1 || o.carry.size() != prefix + 8 + static_cast<size_t>(rows) * row_floats * sizeof(ggml_fp16_t))
+      if (rows < 1 || o.carry.size() !=
+                          prefix + 8 + static_cast<size_t>(rows) * row_floats * sizeof(ggml_fp16_t))
         return false;
       tap_buf.resize(static_cast<size_t>(rows) * row_floats);
-      ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(o.carry.data() + prefix + 8), tap_buf.data(),
-                            static_cast<int64_t>(tap_buf.size()));
+      ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(o.carry.data() + prefix + 8),
+                            tap_buf.data(), static_cast<int64_t>(tap_buf.size()));
       const auto t_i = Clock::now();
       for (int t = 0; t < rows; ++t)
-        if (!mdraft->inject(tap_buf.data() + static_cast<size_t>(t) * row_floats, pos0 + t)) return false;
+        if (!mdraft->inject(tap_buf.data() + static_cast<size_t>(t) * row_floats, pos0 + t))
+          return false;
       m_inject_ms += ms_since(t_i);
-      if (parse_skip_draft) return true;  // draft chain: taps injected, the guess comes from the previous block
+      if (parse_skip_draft)
+        return true;  // draft chain: taps injected, the guess comes from the previous block
       zeromoe::spec::DraftBlock res;
       if (!mdraft->draft(o.ids[0], pos0 + rows, res)) return false;
       m_draft_ms += res.ms;
@@ -970,33 +994,41 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
     };
     std::vector<int> drafts;
     std::vector<float> conf;
-    if (!parse(last_out, drafts, conf)) return std::unexpected("net master: the worker returned no DSpark taps");
+    if (!parse(last_out, drafts, conf))
+      return std::unexpected("net master: the worker returned no DSpark taps");
     const size_t prow = static_cast<size_t>(D) * HC;
-    std::vector<float> phid(static_cast<size_t>(D)), bnd_cur(prow), car_cur(HC + mirror_floats), bnd_spec(prow),
-        car_spec(HC + mirror_floats);
-    auto a_pass = [&](int tok, int p, std::vector<float> &bnd, std::vector<float> &car) -> std::expected<void, std::string> {
+    std::vector<float> phid(static_cast<size_t>(D)), bnd_cur(prow), car_cur(HC + mirror_floats),
+        bnd_spec(prow), car_spec(HC + mirror_floats);
+    auto a_pass = [&](int tok, int p, std::vector<float> &bnd,
+                      std::vector<float> &car) -> std::expected<void, std::string> {
       embed_token(engine, tok, D, phid.data());
       hc_expand_embedding(engine, phid.data(), 1, D);
       layers_forward_gguf(engine, ram_mgr, prefetcher, phid.data(), 1, p, &tok);
       engine.full_graph_output_ready = false;
       engine.qwen4exp_full_graph_output_ready = false;
-      if (!engine.qwen4exp_full_graph_failure.empty()) return std::unexpected("graph failed: " + engine.qwen4exp_full_graph_failure);
-      if (engine.hc_stream_elems() < prow || engine.hc_pending_pre_mix.size() < static_cast<size_t>(HC))
+      if (!engine.qwen4exp_full_graph_failure.empty())
+        return std::unexpected("graph failed: " + engine.qwen4exp_full_graph_failure);
+      if (engine.hc_stream_elems() < prow ||
+          engine.hc_pending_pre_mix.size() < static_cast<size_t>(HC))
         return std::unexpected("no boundary streams were produced");
       std::memcpy(bnd.data(), engine.hc_stream_data(), prow * sizeof(float));
-      std::memcpy(car.data(), engine.hc_pending_pre_mix.data(), static_cast<size_t>(HC) * sizeof(float));
+      std::memcpy(car.data(), engine.hc_pending_pre_mix.data(),
+                  static_cast<size_t>(HC) * sizeof(float));
       if (mirror_floats) {
-        if (!deepseek_v41_export_mirror_rows(engine, p, 1, mirror_tmp) || mirror_tmp.size() != mirror_floats)
+        if (!deepseek_v41_export_mirror_rows(engine, p, 1, mirror_tmp) ||
+            mirror_tmp.size() != mirror_floats)
           return std::unexpected(std::string("cannot export the KV source rows"));
         std::memcpy(car.data() + HC, mirror_tmp.data(), mirror_floats * sizeof(float));
       }
       return {};
     };
-    // Draft chain: walk the draft block. Its slots predict positions chain_pos0.. ; while every token so far
-    // matched and the draft's confidence for the next slot is >= spec_draft_p_min (default 0.5), that slot is the
-    // next guess and the draft is not run (taps are still injected). A/B 2026-11-22: 0.5 beats no chain (+3.8% benchmark prompt,
-    // equal on long-document text, faster in loops), 0.7 and 0.3.
-    const float chain_conf_min = config.spec_draft_p_min > 0.0 ? static_cast<float>(config.spec_draft_p_min) : 0.5f;
+    // Draft chain: walk the draft block. Its slots predict positions chain_pos0.. ; while every
+    // token so far matched and the draft's confidence for the next slot is >= spec_draft_p_min
+    // (default 0.5), that slot is the next guess and the draft is not run (taps are still
+    // injected). A/B 2026-11-22: 0.5 beats no chain (+3.8% benchmark prompt, equal on long-document
+    // text, faster in loops), 0.7 and 0.3.
+    const float chain_conf_min =
+        config.spec_draft_p_min > 0.0 ? static_cast<float>(config.spec_draft_p_min) : 0.5f;
     std::vector<int> chain = drafts;
     std::vector<float> chain_conf = conf;
     int chain_pos0 = n + 1;
@@ -1040,7 +1072,9 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
       chain_pos0 = q;
       return drafts[0];
     };
-    hooks.keep = [](int, int predicted) { return predicted; };  // every token is the worker's argmax
+    hooks.keep = [](int, int predicted) {
+      return predicted;
+    };  // every token is the worker's argmax
     hooks.snapshot = [&] {
       engram_hist = engine.dsv41_engram_tok_hist;
       engram_next = engine.dsv41_engram_next_pos;
@@ -1059,10 +1093,13 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
       std::swap(bnd_cur, bnd_spec);
       std::swap(car_cur, car_spec);
     };
-    hooks.observe_step = [&](long step, int p, bool hit, double redo, double spec_ms, double wait, double step_ms) {
+    hooks.observe_step = [&](long step, int p, bool hit, double redo, double spec_ms, double wait,
+                             double step_ms) {
       live_request.pass(step_ms);
-      LOG_INFO("[NET-DSPARK-PIPE] step=%ld pos=%d hit=%d redo_ms=%.3f spec_ms=%.3f wait_ms=%.3f step_ms=%.3f\n", step,
-               p, hit ? 1 : 0, redo, spec_ms, wait, step_ms);
+      LOG_INFO(
+          "[NET-DSPARK-PIPE] step=%ld pos=%d hit=%d redo_ms=%.3f spec_ms=%.3f wait_ms=%.3f "
+          "step_ms=%.3f\n",
+          step, p, hit ? 1 : 0, redo, spec_ms, wait, step_ms);
     };
     zeromoe::spec::PipelineStart start;
     start.pos = n;
@@ -1075,16 +1112,22 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
     ms.end(&reason);
     generated.resize(static_cast<size_t>(live) + 1);
     const double ws = std::max<long>(1, st->warm_steps);
-    LOG_INFO("[NET-DSPARK-PIPE-SUMMARY] split %d: %d tokens, guesses %ld hit / %ld miss (%.1f%%); warm per token: "
-             "redo %.2f + submit-to-collect (draft + spec %.2f, wait %.2f) = %.2f ms -> %.2f tok/s; decode wall %.1f ms "
-             "(%.2f tok/s incl. warm-up)\n",
-             hi, live, st->hits, st->misses, 100.0 * st->acceptance(), st->warm_redo / ws, st->warm_spec / ws,
-             st->warm_wait / ws, st->warm_ms_per_token(),
-             st->warm_ms > 0 ? 1000.0 * st->warm_steps / st->warm_ms : 0.0, st->wall_ms,
-             st->wall_ms > 0 ? 1000.0 * live / st->wall_ms : 0.0);
+    LOG_INFO(
+        "[NET-DSPARK-PIPE-SUMMARY] split %d: %d tokens, guesses %ld hit / %ld miss (%.1f%%); warm "
+        "per token: "
+        "redo %.2f + submit-to-collect (draft + spec %.2f, wait %.2f) = %.2f ms -> %.2f tok/s; "
+        "decode wall %.1f ms "
+        "(%.2f tok/s incl. warm-up)\n",
+        hi, live, st->hits, st->misses, 100.0 * st->acceptance(), st->warm_redo / ws,
+        st->warm_spec / ws, st->warm_wait / ws, st->warm_ms_per_token(),
+        st->warm_ms > 0 ? 1000.0 * st->warm_steps / st->warm_ms : 0.0, st->wall_ms,
+        st->wall_ms > 0 ? 1000.0 * live / st->wall_ms : 0.0);
     if (m_calls)
-      LOG_INFO("[NET-MASTER-DSPARK] %ld draft passes: draft %.3f ms/pass, inject %.3f ms/pass; %ld guesses from "
-               "the draft chain\n", m_calls, m_draft_ms / m_calls, m_inject_ms / m_calls, chained);
+      LOG_INFO(
+          "[NET-MASTER-DSPARK] %ld draft passes: draft %.3f ms/pass, inject %.3f ms/pass; %ld "
+          "guesses from "
+          "the draft chain\n",
+          m_calls, m_draft_ms / m_calls, m_inject_ms / m_calls, chained);
     if (!config.cluster_boundary_out.empty()) {
       std::error_code ec;
       fs::create_directories(config.cluster_boundary_out, ec);

@@ -46,7 +46,7 @@ int main(int argc, char **argv) {
     std::cout << "========================================\n";
 
     if (std::getenv("ZEROMOE_TEST_ONLY_QWEN_STATE_HANDOFF_CONFIG")) {
-        return test_config_file() ? 0 : 1;
+      return test_config_file() ? 0 : 1;
     }
 
     // Diagnostic-only escape hatch (2026-09-10): run just Test 35 in
@@ -296,8 +296,8 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (!config_file_ok) {
-        std::cout << "❌ Qwen prefill state handoff config test FAILED.\n";
-        return 1;
+      std::cout << "❌ Qwen prefill state handoff config test FAILED.\n";
+      return 1;
     }
     std::cout << "✅ All core engine tests passed successfully!\n";
     return 0;

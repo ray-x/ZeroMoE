@@ -1213,11 +1213,10 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
           if (is_cpu_affinity_layer(layer))
             continue;
           int f = layer_pin_count[layer];
-          for (int i = f; i < (int)v.size(); ++i)
-            remainder.push_back({layer, v[i].count, i});
+          for (int i = f; i < (int)v.size(); ++i) remainder.push_back({layer, v[i].count, i});
         }
-        // Equal counts are spread over the layers: without a survey every count is 0, and pins that pile up in a few
-        // layers leave the others with none.
+        // Equal counts are spread over the layers: without a survey every count is 0, and pins that
+        // pile up in a few layers leave the others with none.
         std::sort(remainder.begin(), remainder.end(), [](const GlobalCand &a, const GlobalCand &b) {
           if (a.count != b.count) return a.count > b.count;
           return a.rank != b.rank ? a.rank < b.rank : a.layer < b.layer;
@@ -1782,7 +1781,8 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
               std::unordered_map<int, int> room, pool_left = fit_left;
               for (int layer : layers)
                 room[layer] = is_cpu_affinity_layer(layer)
-                                  ? 0 : (int)by_layer[layer].size() - pin_start[layer];
+                                  ? 0
+                                  : (int)by_layer[layer].size() - pin_start[layer];
               rank_remaining(pin_start, room, dyn_fit, ranked_assigned, &pool_left);
             }
             std::unordered_map<int, int> pool_seen;
@@ -1860,7 +1860,8 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
             // sorted hottest first, so each layer loses the end of its list.
             const size_t budget = ram_mgr.ram_expert_budget_bytes;
             const size_t max_slots = ram_mgr.configured_total_experts > 0
-                ? (size_t)ram_mgr.configured_total_experts : std::numeric_limits<size_t>::max();
+                                         ? (size_t)ram_mgr.configured_total_experts
+                                         : std::numeric_limits<size_t>::max();
             const size_t headroom = (size_t)(config.full_moe_host_headroom_gb * 1.0e9);
             auto over = [&] {
               return required_ram_slots > max_slots || required_ram_bytes + headroom > budget;
@@ -1873,9 +1874,10 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
                   for (int i = first; i < first + bounded_tail_layer[layer]; ++i)
                     coldest.push_back({layer, i, by_layer[layer][i].count});
                 }
-            std::stable_sort(coldest.begin(), coldest.end(), [](const TierCand &a, const TierCand &b) {
-              return a.count != b.count ? a.count < b.count : a.idx > b.idx;
-            });
+            std::stable_sort(coldest.begin(), coldest.end(),
+                             [](const TierCand &a, const TierCand &b) {
+                               return a.count != b.count ? a.count < b.count : a.idx > b.idx;
+                             });
             size_t left_out = 0;
             uint64_t left_out_uses = 0, all_uses = 0;
             for (const auto &c : coldest) {
@@ -1891,11 +1893,13 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
               for (int layer : layers)
                 for (const auto &e : by_layer[layer]) all_uses += e.count;
               ram_mgr.partial_residency = true;
-              LOG_WARN("[PRELOAD-DEFAULT] %zu of %zu experts do not fit in VRAM + host RAM and stay on storage: the "
-                       "coldest ones, %.3f%% of the uses recorded in pin_file%s\n",
-                       left_out, layers.size() * (size_t)model_experts,
-                       all_uses > 0 ? 100.0 * (double)left_out_uses / (double)all_uses : 0.0,
-                       all_uses > 0 ? "" : " (no usage survey: the choice is arbitrary; set pin_file)");
+              LOG_WARN(
+                  "[PRELOAD-DEFAULT] %zu of %zu experts do not fit in VRAM + host RAM and stay on "
+                  "storage: the "
+                  "coldest ones, %.3f%% of the uses recorded in pin_file%s\n",
+                  left_out, layers.size() * (size_t)model_experts,
+                  all_uses > 0 ? 100.0 * (double)left_out_uses / (double)all_uses : 0.0,
+                  all_uses > 0 ? "" : " (no usage survey: the choice is arbitrary; set pin_file)");
             }
           }
           if (ram_mgr.configured_total_experts > 0 &&
@@ -1921,10 +1925,13 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
                   : required_ram_bytes + headroom_bytes;
           if (required_with_headroom_overflow ||
               required_with_headroom > ram_mgr.ram_expert_budget_bytes) {
-            const size_t slab = swap_token_sizes.empty()
-                ? 1 : *std::max_element(swap_token_sizes.begin(), swap_token_sizes.end());
+            const size_t slab =
+                swap_token_sizes.empty()
+                    ? 1
+                    : *std::max_element(swap_token_sizes.begin(), swap_token_sizes.end());
             if (!required_with_headroom_overflow &&
-                relax_repin_ddr((required_with_headroom - ram_mgr.ram_expert_budget_bytes + slab - 1) / slab))
+                relax_repin_ddr(
+                    (required_with_headroom - ram_mgr.ram_expert_budget_bytes + slab - 1) / slab))
               return preload_experts();
             return std::unexpected("full-residency DDR complement plus " +
                                    std::to_string(config.full_moe_host_headroom_gb) +
@@ -2538,15 +2545,17 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
       }
     }
     if (ddr_keeps_all_experts && config.require_full_moe_residency) {
-      // Startup uploads run before the promotion hook that sets ddr_backed. Without the flag, a pin released while
-      // decoding is never evicted: evict_lru prefers DDR-backed victims, so the cold expert keeps its slot for good.
+      // Startup uploads run before the promotion hook that sets ddr_backed. Without the flag, a pin
+      // released while decoding is never evicted: evict_lru prefers DDR-backed victims, so the cold
+      // expert keeps its slot for good.
       const int marked = gpu.topology.mark_ddr_backed([&](int layer, int expert) {
         if (layer < 0 || layer >= (int)engine.layers_experts.size()) return false;
         for (const auto &slot : engine.layers_experts[(size_t)layer])
           if (slot.expert_id == expert) return slot.slab_buffer != nullptr;
         return false;
       });
-      LOG_STREAM_INFO() << "[PIN] " << marked << " startup VRAM expert(s) marked as also held in DDR\n";
+      LOG_STREAM_INFO() << "[PIN] " << marked
+                        << " startup VRAM expert(s) marked as also held in DDR\n";
     }
     strict_pin_failures = tier1_pin_fail + tier2_pin_fail;
 
@@ -2615,7 +2624,8 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
                         << " arena layer(s) have the required expert-ID"
                            " mapping and host tensor views\n";
 #ifdef ZEROMOE_USE_GGML_CUDA
-      if (engine.family_ops.family == ModelFamily::Qwen4Exp) qwen4exp_start_cpu_expert_copies(engine);
+      if (engine.family_ops.family == ModelFamily::Qwen4Exp)
+        qwen4exp_start_cpu_expert_copies(engine);
 #endif
     }
   }

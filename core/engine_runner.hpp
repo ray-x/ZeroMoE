@@ -74,7 +74,7 @@ private:
   std::expected<void, std::string> init_ram_tier();
   void choose_repin_mode();
   bool relax_repin_ddr(size_t excess);
-  bool repin_auto = false;          // re-pinning was switched on by choose_repin_mode(), not by the config
+  bool repin_auto = false;  // re-pinning was switched on by choose_repin_mode(), not by the config
   bool repin_backups_auto = false;  // likewise full_moe_ddr_backup_slots
   std::expected<void, std::string> validate_expert_placement();
   std::expected<void, std::string> preload_experts();

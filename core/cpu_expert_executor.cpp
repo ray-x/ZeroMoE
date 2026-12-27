@@ -32,10 +32,12 @@ void expert_ffn_cpu(const float *input, float *output,
                     int expert_id) {
   PERF_START(cexp);
   // A format without a kernel would leave zeros here and the answer would be silently wrong.
-  const auto matmul = [&](const GGUFTensor &meta, const uint8_t *w, const float *x, float *y, int in, int out) {
+  const auto matmul = [&](const GGUFTensor &meta, const uint8_t *w, const float *x, float *y,
+                          int in, int out) {
     if (!cpu_quant_matmul(meta.type, w, x, y, S, in, out))
-      throw std::runtime_error("no CPU kernel for expert format " + std::to_string((unsigned)meta.type) + " (layer " +
-                               std::to_string(layer_idx) + ", expert " + std::to_string(expert_id) + ")");
+      throw std::runtime_error(
+          "no CPU kernel for expert format " + std::to_string((unsigned)meta.type) + " (layer " +
+          std::to_string(layer_idx) + ", expert " + std::to_string(expert_id) + ")");
   };
   matmul(gate_meta, gate_data, input, gate_buf, D, moe_inter);
   matmul(up_meta, up_data, input, up_buf, D, moe_inter);
@@ -158,7 +160,8 @@ bool expert_ffn_cpu_grouped_ddr(
     case GGUFType::IQ2_XS:  return matmul_iq2_xs_ggml_q8k_grouped(ys, x, ws, 1, 1, moe_inter, D);
     case GGUFType::IQ3_XXS: return matmul_iq3_xxs_ggml_q8k_grouped(ys, x, ws, 1, 1, moe_inter, D);
     case GGUFType::IQ2_S:   return matmul_iq2_s_ggml_q8k_grouped(ys, x, ws, 1, 1, moe_inter, D);
-    default: return ggml_matmul_grouped((uint32_t)type, ys, &x, ws, 1, moe_inter, D);
+    default:
+      return ggml_matmul_grouped((uint32_t)type, ys, &x, ws, 1, moe_inter, D);
     }
   };
   const bool iq1m_gate_up_pair = gate_type == GGUFType::IQ1_M &&

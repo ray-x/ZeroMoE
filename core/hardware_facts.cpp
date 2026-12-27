@@ -24,12 +24,15 @@ namespace zeromoe {
 namespace {
 
 using Clock = std::chrono::steady_clock;
-double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+double ms_since(Clock::time_point t) {
+  return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
+}
 
 int physical_core_count(int logical) {
   std::set<std::string> cores;
   for (int cpu = 0; cpu < 4096; ++cpu) {
-    std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/thread_siblings_list");
+    std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(cpu) +
+                    "/topology/thread_siblings_list");
     std::string siblings;
     if (!f || !std::getline(f, siblings)) break;
     cores.insert(siblings);
@@ -52,7 +55,8 @@ double copy_rate(int device, const char *host, size_t bytes, size_t piece) {
     size_t copied = 0;
     for (int pass = 0; ok && pass < 4; ++pass)
       for (size_t at = 0; ok && at + piece <= bytes; at += piece, copied += piece)
-        ok = cudaMemcpyAsync((char *)dst + at, host + at, piece, cudaMemcpyHostToDevice, stream) == cudaSuccess;
+        ok = cudaMemcpyAsync((char *)dst + at, host + at, piece, cudaMemcpyHostToDevice, stream) ==
+             cudaSuccess;
     ok = ok && cudaStreamSynchronize(stream) == cudaSuccess;
     const double ms = ms_since(start);
     if (ok && ms > 0.0) rate = (double)copied / (ms * 1.0e6);
@@ -70,11 +74,14 @@ void measure_copies(HardwareFacts &facts, size_t expert_bytes) {
   void *host = nullptr;
   if (cudaMallocHost(&host, kBytes) == cudaSuccess) {
     std::memset(host, 1, kBytes);
-    for (auto &g : facts.gpus) g.alone_gbps = g.together_gbps = copy_rate(g.device, (const char *)host, kBytes, piece);
+    for (auto &g : facts.gpus)
+      g.alone_gbps = g.together_gbps = copy_rate(g.device, (const char *)host, kBytes, piece);
     if (facts.gpus.size() > 1) {
       std::vector<std::thread> threads;
       for (auto &g : facts.gpus)
-        threads.emplace_back([&g, host, piece] { g.together_gbps = copy_rate(g.device, (const char *)host, kBytes, piece); });
+        threads.emplace_back([&g, host, piece] {
+          g.together_gbps = copy_rate(g.device, (const char *)host, kBytes, piece);
+        });
       for (auto &t : threads) t.join();
     }
     cudaFreeHost(host);
@@ -84,22 +91,27 @@ void measure_copies(HardwareFacts &facts, size_t expert_bytes) {
 
 constexpr int kCpuGroup = 4;
 
-// Runs different experts one after another, so their weights come from RAM and not from the CPU caches; then again in groups
-// of kCpuGroup in one operation, where the threads wait for each other less often.
+// Runs different experts one after another, so their weights come from RAM and not from the CPU
+// caches; then again in groups of kCpuGroup in one operation, where the threads wait for each other
+// less often.
 void measure_cpu_expert(HardwareFacts &facts, const ExpertShape &e) {
   const auto known = [](int type, int64_t cols, int64_t rows, size_t bytes) {
     return type >= 0 && type < GGML_TYPE_COUNT && ggml_blck_size((ggml_type)type) > 0 &&
-           cols % ggml_blck_size((ggml_type)type) == 0 && ggml_row_size((ggml_type)type, cols) * (size_t)rows == bytes;
+           cols % ggml_blck_size((ggml_type)type) == 0 &&
+           ggml_row_size((ggml_type)type, cols) * (size_t)rows == bytes;
   };
   const bool gated = e.gate_bytes > 0;
   if (e.n_embd <= 0 || e.n_ff <= 0 || !known(e.up_type, e.n_embd, e.n_ff, e.up_bytes) ||
-      !known(e.down_type, e.n_ff, e.n_embd, e.down_bytes) || (gated && !known(e.gate_type, e.n_embd, e.n_ff, e.gate_bytes)))
+      !known(e.down_type, e.n_ff, e.n_embd, e.down_bytes) ||
+      (gated && !known(e.gate_type, e.n_embd, e.n_ff, e.gate_bytes)))
     return;
-  const int experts = (int)std::clamp<size_t>((size_t{256} << 20) / std::max<size_t>(1, e.bytes()), 4, 64);
+  const int experts =
+      (int)std::clamp<size_t>((size_t{256} << 20) / std::max<size_t>(1, e.bytes()), 4, 64);
   const size_t floats = (size_t)(e.n_embd * 3 + e.n_ff * 4) * sizeof(float);
   ggml_init_params params{};
-  params.mem_size = (size_t)experts * (e.bytes() + 2 * floats + 32 * ggml_tensor_overhead() + 32 * 64) + 2 * ggml_graph_overhead() +
-                    (size_t{1} << 20);
+  params.mem_size =
+      (size_t)experts * (e.bytes() + 2 * floats + 32 * ggml_tensor_overhead() + 32 * 64) +
+      2 * ggml_graph_overhead() + (size_t{1} << 20);
   ggml_context *ctx = ggml_init(params);
   if (!ctx) return;
   ggml_cpu_init();
@@ -110,16 +122,22 @@ void measure_cpu_expert(HardwareFacts &facts, const ExpertShape &e) {
     std::memset(t->data, 0, ggml_nbytes(t));
     return t;
   };
-  ggml_tensor *up = weights(e.up_type, e.n_embd, e.n_ff), *down = weights(e.down_type, e.n_ff, e.n_embd);
+  ggml_tensor *up = weights(e.up_type, e.n_embd, e.n_ff),
+              *down = weights(e.down_type, e.n_ff, e.n_embd);
   ggml_tensor *gate = gated ? weights(e.gate_type, e.n_embd, e.n_ff) : nullptr;
-  const auto one = [&](ggml_tensor *t, int i) { return ggml_view_2d(ctx, t, t->ne[0], t->ne[1], t->nb[1], (size_t)i * t->nb[2]); };
+  const auto one = [&](ggml_tensor *t, int i) {
+    return ggml_view_2d(ctx, t, t->ne[0], t->ne[1], t->nb[1], (size_t)i * t->nb[2]);
+  };
   ggml_cgraph *graph = ggml_new_graph(ctx), *groups = ggml_new_graph(ctx);
   for (int i = 0; i < experts; ++i) {
     ggml_tensor *h = ggml_mul_mat(ctx, one(up, i), x);
     if (gated) h = ggml_mul(ctx, h, ggml_silu(ctx, ggml_mul_mat(ctx, one(gate, i), x)));
     ggml_build_forward_expand(graph, ggml_mul_mat(ctx, one(down, i), h));
   }
-  const int grouped = ggml_needs_scale((ggml_type)e.up_type) || ggml_needs_scale((ggml_type)e.down_type) ? 0 : experts / kCpuGroup * kCpuGroup;
+  const int grouped =
+      ggml_needs_scale((ggml_type)e.up_type) || ggml_needs_scale((ggml_type)e.down_type)
+          ? 0
+          : experts / kCpuGroup * kCpuGroup;
   ggml_tensor *x3 = ggml_reshape_3d(ctx, x, e.n_embd, 1, 1);
   for (int i = 0; i < grouped; i += kCpuGroup) {
     ggml_tensor *ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kCpuGroup, 1);
@@ -205,7 +223,8 @@ ExpertShape usual_expert(const GGUFFile &file) {
     const size_t mark = name.find(".ffn_down_exps.weight");
     if (mark == std::string::npos || down.shape.size() < 3) continue;
     const std::string layer = name.substr(0, mark);
-    const auto up = file.tensors.find(layer + ".ffn_up_exps.weight"), gate = file.tensors.find(layer + ".ffn_gate_exps.weight");
+    const auto up = file.tensors.find(layer + ".ffn_up_exps.weight"),
+               gate = file.tensors.find(layer + ".ffn_gate_exps.weight");
     if (up == file.tensors.end() || up->second.shape.size() < 3) continue;
     ExpertShape e;
     e.n_embd = (int)up->second.shape[0];
@@ -222,7 +241,9 @@ ExpertShape usual_expert(const GGUFFile &file) {
     ++entry.first;
     entry.second = e;
   }
-  const auto best = std::max_element(sizes.begin(), sizes.end(), [](const auto &a, const auto &b) { return a.second.first < b.second.first; });
+  const auto best = std::max_element(sizes.begin(), sizes.end(), [](const auto &a, const auto &b) {
+    return a.second.first < b.second.first;
+  });
   return best == sizes.end() ? ExpertShape{} : best->second.second;
 }
 

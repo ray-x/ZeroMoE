@@ -345,13 +345,21 @@ ggml_tensor *build_ffn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
     ew.down = branch_down;
     if (g.prefill_slice_rows > 0) {
       zeromoe::graph::MoEBlockGraph bg;
-      bg.ctx = ctx; bg.graph = g.graph; bg.sched = g.sched; bg.cuda = g.cuda; bg.cpu = g.cpu;
-      bg.decode = g.decode_mode; bg.n_tokens = g.S; bg.pin_prefill_branch_sums = true;
+      bg.ctx = ctx;
+      bg.graph = g.graph;
+      bg.sched = g.sched;
+      bg.cuda = g.cuda;
+      bg.cpu = g.cpu;
+      bg.decode = g.decode_mode;
+      bg.n_tokens = g.S;
+      bg.pin_prefill_branch_sums = true;
       set_slicing(bg);
       zeromoe::graph::MoEBlockLayer bl;
-      bl.layer = layer; bl.swiglu_clamp = clamp; bl.swiglu_clamp_fused = swiglu_clamp_fused();
-      return zeromoe::graph::build_routed_branch(zeromoe::graph::moe_block_spec(c), bg, bl, input3, ew, branch_ids,
-                                                 branch_weights, pin_be);
+      bl.layer = layer;
+      bl.swiglu_clamp = clamp;
+      bl.swiglu_clamp_fused = swiglu_clamp_fused();
+      return zeromoe::graph::build_routed_branch(zeromoe::graph::moe_block_spec(c), bg, bl, input3,
+                                                 ew, branch_ids, branch_weights, pin_be);
     }
     const moe_routed::FfnNodes ffn = moe_routed::expert_ffn(
         ctx, ew, input3, branch_ids, clamp, swiglu_clamp_fused());
@@ -1092,13 +1100,16 @@ bool build_graph(FullGraph &g) {
                                   "glm5next_full_decode_kv_index");
   if (!g.input || !g.attn_mask || (g.decode_mode && !g.decode_indices))
     return false;
-  constexpr int slice = 2048;  // longer prompt batches run their GPU expert branches in slices, which bounds the workspace
+  constexpr int slice = 2048;  // longer prompt batches run their GPU expert branches in slices,
+                               // which bounds the workspace
   if (!g.decode_mode && g.S > slice) {
-    g.prefill_row_index = host_input(g, g.ctx, GGML_TYPE_I32, {g.S}, (size_t)g.S * sizeof(int32_t), "glm_prefill_row_index");
+    g.prefill_row_index = host_input(g, g.ctx, GGML_TYPE_I32, {g.S}, (size_t)g.S * sizeof(int32_t),
+                                     "glm_prefill_row_index");
     if (!g.prefill_row_index) return false;
     for (int i = 0; i < g.S; ++i) static_cast<int32_t *>(g.prefill_row_index->data)[i] = i;
     g.prefill_slice_rows = slice;
-    LOG_INFO("[GGML-GLM5NEXT-FULL] S=%d prefill: GPU expert branches in slices of %d tokens\n", g.S, slice);
+    LOG_INFO("[GGML-GLM5NEXT-FULL] S=%d prefill: GPU expert branches in slices of %d tokens\n", g.S,
+             slice);
   }
   if (g.dsa_plain) {
     g.positions = host_input(g, g.ctx, GGML_TYPE_I32, {g.S}, (size_t)g.S * sizeof(int32_t), "glm_dsa_positions");

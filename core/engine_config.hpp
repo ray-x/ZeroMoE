@@ -92,12 +92,14 @@ struct EngineConfig {
   // Experimental DeepSeek V4.1 decode policy for DDR-resident expert misses.
   // In API mode, only this key may be re-read from source_config_path at a
   // request boundary; it never reconstructs the engine or resident pools.
-  // "auto" (default): "split" when the decode CPU lane is on (graph_cache_moe_cpu_cold_decode, default on), else "h2d".
-  // "balance": the CPU or the GPU link that would finish the expert first; the automatic setup uses it.
+  // "auto" (default): "split" when the decode CPU lane is on (graph_cache_moe_cpu_cold_decode,
+  // default on), else "h2d". "balance": the CPU or the GPU link that would finish the expert first;
+  // the automatic setup uses it.
   std::string deepseek_v41_decode_moe_strategy = "auto";
-  // DeepSeek V4.1 attention-state formats, each one of DSV41_KV_FORMAT_NAMES (models/deepseek/dsv41_kv_codec.hpp).
-  // The defaults are the formats the model was trained with (arXiv 2609.19969, 2.4.4); "native" keeps F16 window and
-  // compressed keys and F32 index keys. The buffers stay F16/F32 either way.
+  // DeepSeek V4.1 attention-state formats, each one of DSV41_KV_FORMAT_NAMES
+  // (models/deepseek/dsv41_kv_codec.hpp). The defaults are the formats the model was trained with
+  // (arXiv 2609.19969, 2.4.4); "native" keeps F16 window and compressed keys and F32 index keys.
+  // The buffers stay F16/F32 either way.
   std::string dsv41_kv_window_format = "f8_e4m3";
   std::string dsv41_kv_compressed_format = "fp4_e4m3";
   std::string dsv41_kv_index_format = "mxfp4";
@@ -110,9 +112,10 @@ struct EngineConfig {
   // sidecar metadata cannot replace the base model architecture.
   std::string engram_model_path;
   // DSpark (DFlash) speculative-decoding draft GGUF for DeepSeek-V4.1 Flash. Parsed and
-  // validated at load (docs/design/dspark-support.md). It drafts on two hosts: set it on the host with cluster_connect,
-  // which runs the draft and asks the other host for the hidden states it reads (core/cluster_range_net.cpp).
-  // For inkling2_loop (Inkling 2 Mini) it is a dflash GGUF and greedy requests decode speculatively.
+  // validated at load (docs/design/dspark-support.md). It drafts on two hosts: set it on the host
+  // with cluster_connect, which runs the draft and asks the other host for the hidden states it
+  // reads (core/cluster_range_net.cpp). For inkling2_loop (Inkling 2 Mini) it is a dflash GGUF and
+  // greedy requests decode speculatively.
   std::string spec_type;  // none, draft-mtp, dflash2, dspark; empty = what spec_draft_model is
   std::string dspark_model_path;
   // Inkling 2 DSpark: token ids the draft head scores (whitespace-separated text, '#' comments; or a little-endian u32
@@ -138,7 +141,7 @@ struct EngineConfig {
   int top_k = 0; // 0 = no top-k limit
   float repeat_penalty = 1.0f;
   bool drop_pages = false; // fadvise DONTNEED after expert read
-  static constexpr bool cpu_only = false;   // force ALL compute to CPU (no GPU dispatch)
+  static constexpr bool cpu_only = false;  // force ALL compute to CPU (no GPU dispatch)
 
   // Phase 2 (moe_forward_gguf's S>1 cold-start VRAM warm-up) currently
   // loads each candidate expert SYNCHRONOUSLY, one at a time, inside the
@@ -448,7 +451,8 @@ struct EngineConfig {
   // validated draft block.
   bool mtp_enabled = false;
   int mtp_draft_tokens = 3;
-  bool mtp_draft_dynamic = false;  // automatic setup: every step picks its own number of drafts, up to mtp_draft_tokens
+  bool mtp_draft_dynamic =
+      false;  // automatic setup: every step picks its own number of drafts, up to mtp_draft_tokens
   // spec_type = "dflash2": Qwen4Exp with the DFlash2 block drafter (greedy, or exact speculative sampling at temperature > 0).
   // spec_draft_model names the DFlash2 GGUF, spec_draft_vocab the u32 id list of
   // its restricted head, spec_draft_n_max the proposals verified per round.
@@ -461,24 +465,28 @@ struct EngineConfig {
   // 2.86, gate 0.38, seeds 777-780), a net loss.
   static constexpr const char *dflash2_weights = "q8_0";
   // llama.cpp --spec-draft-p-min, for Qwen: a round drafts only while the
-  // product of the draft's probabilities stays at or above this, and verifies the shorter window in a narrower resident
-  // graph (DFlash2: widths 2, 4 and n_max+1; MTP: with sampling only). 0 always drafts spec_draft_n_max tokens.
+  // product of the draft's probabilities stays at or above this, and verifies the shorter window in
+  // a narrower resident graph (DFlash2: widths 2, 4 and n_max+1; MTP: with sampling only). 0 always
+  // drafts spec_draft_n_max tokens.
   double spec_draft_p_min = 0.0;
-  // llama.cpp --moe-cache-cpu-share: the part of the missed experts that the CPU computes, 0 to 1. -1 = automatic.
+  // llama.cpp --moe-cache-cpu-share: the part of the missed experts that the CPU computes, 0 to 1.
+  // -1 = automatic.
   double moe_cache_cpu_share = -1.0;
   // Qwen4Exp MTP runs on the full-graph target with a graph-native draft (spec_type="draft-mtp"); the layered
   // speculators were removed, so false is refused at startup. Kept as a key for old configs.
   static constexpr bool mtp_graph = true;
-  // GLM5NEXT only: the DFlash2 drafter is a .safetensors file (spec_draft_model) without GGUF metadata;
-  // a config.json beside it is read too (block size, mask token, target layer ids,
-  // rope, selector width). Qwen4Exp's GGUF drafter ignores it.
+  // GLM5NEXT only: the DFlash2 drafter is a .safetensors file (spec_draft_model) without GGUF
+  // metadata; a config.json beside it is read too (block size, mask token, target layer ids, rope,
+  // selector width). Qwen4Exp's GGUF drafter ignores it.
   std::string dflash2_config_path;
-  // spec_draft_device, llama.cpp --spec-draft-device: the GPU of the draft (weights, KV, workspace), whatever its kind.
-  // -1 = automatic: the model's GPU; NemoChonk and DSpark take a second GPU when there is one. A second GPU keeps the
-  // draft out of the model's VRAM budget; only the hidden row and logits cross between devices.
+  // spec_draft_device, llama.cpp --spec-draft-device: the GPU of the draft (weights, KV,
+  // workspace), whatever its kind. -1 = automatic: the model's GPU; NemoChonk and DSpark take a
+  // second GPU when there is one. A second GPU keeps the draft out of the model's VRAM budget; only
+  // the hidden row and logits cross between devices.
   int mtp_draft_device = -1;
-  // llama.cpp --spec-draft-cpu-moe: the routed experts of the MTP draft run on the CPU, which leaves their VRAM to the
-  // model's own experts. -1 = automatic (autosetup::draft_experts_on_cpu), 0 = GPU, 1 = CPU.
+  // llama.cpp --spec-draft-cpu-moe: the routed experts of the MTP draft run on the CPU, which
+  // leaves their VRAM to the model's own experts. -1 = automatic (autosetup::draft_experts_on_cpu),
+  // 0 = GPU, 1 = CPU.
   int spec_draft_cpu_moe = -1;
 
   // moe_gpu_accum: accumulate routed-expert outputs on the DEVICE and download
@@ -698,8 +706,10 @@ struct EngineConfig {
   // build or execute.
   static constexpr bool qwen4exp_full_graph = true;
   static constexpr bool qwen4exp_full_graph_decode = true;
-  static constexpr bool qwen4exp_prefill_state_handoff = false;  // same speed, 0.8-1.5 GiB more VRAM (Qwen4-35B, 2026-12-27)
-  // Qwen4 sparse attention over the indexer-picked blocks, as llama.cpp runs it. Off: dense attention.
+  static constexpr bool qwen4exp_prefill_state_handoff =
+      false;  // same speed, 0.8-1.5 GiB more VRAM (Qwen4-35B, 2026-12-27)
+  // Qwen4 sparse attention over the indexer-picked blocks, as llama.cpp runs it. Off: dense
+  // attention.
   bool qwen4exp_sparse_attention = false;
 
   // Decode-time (S==1) CPU-offload cap for genuine disk-cold misses:
@@ -1010,15 +1020,15 @@ struct EngineConfig {
   // keeps its exact current fetch-width behavior.
   bool prefetch_pilot_k_adaptive = false;
   static constexpr double prefetch_pilot_k_adaptive_threshold =
-      0.50; // roughly the
-            // k2/k3 boundary in the real fetch-worthy decay curve above --
-            // keeps the ranks that clear "more likely right than wrong".
+      0.50;  // roughly the
+             // k2/k3 boundary in the real fetch-worthy decay curve above --
+             // keeps the ranks that clear "more likely right than wrong".
   static constexpr int prefetch_pilot_k_adaptive_min_samples =
-      30; // per (layer,rank)
-          // floor before that rank's own accuracy is trusted -- below
-          // this, cold-start falls back to the existing static width
-          // (pilot_k_for_layer's ceiling) unchanged, same shape as every
-          // other adaptive/gate mechanism in this file.
+      30;  // per (layer,rank)
+           // floor before that rank's own accuracy is trusted -- below
+           // this, cold-start falls back to the existing static width
+           // (pilot_k_for_layer's ceiling) unchanged, same shape as every
+           // other adaptive/gate mechanism in this file.
 
   // How many layers ahead the pilot predicts AND pushes real prefetch
   // hints for. 1 (default) = only l+1, the original production pilot
@@ -1300,12 +1310,13 @@ struct EngineConfig {
   // available VRAM slots, assigns each layer's remaining experts to DDR,
   // and fails startup if the combined placement cannot fit.
   bool require_full_moe_residency = false;
-  // Gradual decode-time re-pinning (DeepSeek V4.1 graph decode): after each pass, up to expert_repin_swaps hot
-  // dynamic experts with at least expert_repin_min_hits hits take the coldest pin of their layer (on either GPU).
-  // Keeps every expert in DDR, so the host needs room for the whole model's experts, unless full_moe_ddr_backup_slots
-  // > 0: experts held only in VRAM are then written back to DDR when evicted. Two-host long-document plain
-  // decode 26.7 -> 28.9 tok/s (2026-11-24).
-  // Not set in the config: on for DeepSeek V4.1 with require_full_moe_residency (EngineRunner::choose_repin_mode).
+  // Gradual decode-time re-pinning (DeepSeek V4.1 graph decode): after each pass, up to
+  // expert_repin_swaps hot dynamic experts with at least expert_repin_min_hits hits take the
+  // coldest pin of their layer (on either GPU). Keeps every expert in DDR, so the host needs room
+  // for the whole model's experts, unless full_moe_ddr_backup_slots > 0: experts held only in VRAM
+  // are then written back to DDR when evicted. Two-host long-document plain decode 26.7 -> 28.9
+  // tok/s (2026-11-24). Not set in the config: on for DeepSeek V4.1 with require_full_moe_residency
+  // (EngineRunner::choose_repin_mode).
   bool expert_repin = false;
   bool expert_repin_explicit = false;
   static constexpr int expert_repin_swaps = 4;
@@ -1353,11 +1364,12 @@ struct EngineConfig {
   // DDR so a graph upload cannot evict the only resident copy.
   int full_moe_vram_dynamic_slots = 0;
   bool full_moe_vram_dynamic_slots_explicit = false;
-  // Bounded COPY/MOVE for strict residency (0 = off: every dynamic slot keeps its DDR copy). N > 0 boot-loads
-  // (dynamic - N) dynamic slots VRAM-only, so DDR holds only N copies of dynamic experts. Evicting a VRAM-only
-  // expert writes it back to DDR asynchronously and drops the DDR copy of the hottest backed expert of that size
-  // class to recover the host buffer, so DDR use does not grow with full_moe_vram_dynamic_slots.
-  // Not set in the config: re-pinning picks it at startup so that DDR stays under host_ram_gb.
+  // Bounded COPY/MOVE for strict residency (0 = off: every dynamic slot keeps its DDR copy). N > 0
+  // boot-loads (dynamic - N) dynamic slots VRAM-only, so DDR holds only N copies of dynamic
+  // experts. Evicting a VRAM-only expert writes it back to DDR asynchronously and drops the DDR
+  // copy of the hottest backed expert of that size class to recover the host buffer, so DDR use
+  // does not grow with full_moe_vram_dynamic_slots. Not set in the config: re-pinning picks it at
+  // startup so that DDR stays under host_ram_gb.
   int full_moe_ddr_backup_slots = 0;
   static constexpr bool full_moe_ddr_backup_slots_explicit = false;
   // Two vault GPUs, size-class pools: how much more of the dynamic reserve GPU 0 takes than its share of the slots
@@ -1867,7 +1879,6 @@ struct EngineConfig {
   // CPU path per-layer (not a hard failure) if the VRAM upload fails.
   static constexpr bool dsv4_outproj_gpu = false;
 
-
   // Group a prefill batch's tokens BY EXPERT before dispatch (one call per
   // expert over all its tokens) instead of one S=1 call per (token, expert).
   // This generic switch remains OFF by default because moe_forward_gguf is
@@ -1996,14 +2007,14 @@ struct EngineConfig {
   // rank would fail, and the cutoff stops there until more data arrives.
   static constexpr bool ram_vram_promote_adaptive = false;
   static constexpr double ram_vram_promote_adaptive_threshold =
-      0.30; // 30%, provisional --
-            // re-tune once more than one real capture exists (single-run data
-            // so far: k0=44.2% k1=43.0% k2=30.5% k3=25.3% k4=22.8% k5=16.7%,
-            // GLM-... see CLAUDE.md; NOT yet validated across a fresh-vs-repeat
-            // prompt spread the way the fetch-worthy metric was).
+      0.30;  // 30%, provisional --
+             // re-tune once more than one real capture exists (single-run data
+             // so far: k0=44.2% k1=43.0% k2=30.5% k3=25.3% k4=22.8% k5=16.7%,
+             // GLM-... see CLAUDE.md; NOT yet validated across a fresh-vs-repeat
+             // prompt spread the way the fetch-worthy metric was).
   static constexpr int ram_vram_promote_min_samples =
-      30; // per-rank floor before that
-          // rank's own accuracy is trusted enough to act on.
+      30;  // per-rank floor before that
+           // rank's own accuracy is trusted enough to act on.
 
   // ram_vram_promote_layer_gate (2026-08-26): an ADDITIONAL veto layered
   // on top of whichever mechanism above already selected a promotion
@@ -2032,17 +2043,17 @@ struct EngineConfig {
   // little. Off by default; real A/B pending.
   bool ram_vram_promote_layer_gate = false;
   static constexpr double ram_vram_promote_layer_gate_threshold =
-      0.65; // roughly the
-            // dividing line between the two real per-layer accuracy clusters
-            // observed (low band up to ~69%, high band from ~80%) -- see
-            // CLAUDE.md's [PILOT-BY-LAYER] entry for the real numbers this
-            // was picked from.
+      0.65;  // roughly the
+             // dividing line between the two real per-layer accuracy clusters
+             // observed (low band up to ~69%, high band from ~80%) -- see
+             // CLAUDE.md's [PILOT-BY-LAYER] entry for the real numbers this
+             // was picked from.
   static constexpr int ram_vram_promote_layer_gate_min_samples =
-      30; // per-layer floor,
-          // same role/value as ram_vram_promote_min_samples above but scoped
-          // per layer instead of per rank -- below this many live checks for
-          // a layer, the gate doesn't veto yet (falls back to "allow",
-          // matching pre-gate behavior) since there's no real signal yet.
+      30;  // per-layer floor,
+           // same role/value as ram_vram_promote_min_samples above but scoped
+           // per layer instead of per rank -- below this many live checks for
+           // a layer, the gate doesn't veto yet (falls back to "allow",
+           // matching pre-gate behavior) since there's no real signal yet.
 
   // ram_vram_promote_layer_gate_top_fraction (2026-09-13): user request --
   // "promote to the most confident layers only". The flat `threshold`
@@ -2258,20 +2269,23 @@ struct EngineConfig {
 std::string log_prompts_dir;
 // DeepSeek numerical trace controls are CLI-only and do not enter TOML.
 std::string deepseek_trace_dir;
-static constexpr bool free_dense_host_copies = true;  // keep one copy of each dense weight: free the host copy once a GPU holds it (except tensors host paths read); see core/dense_host_copies.hpp
+static constexpr bool free_dense_host_copies =
+    true;  // keep one copy of each dense weight: free the host copy once a GPU holds it (except
+           // tensors host paths read); see core/dense_host_copies.hpp
 int deepseek_miss_upload_device = -1;  // DeepSeek decode: preferred CUDA device for expert uploads on a VRAM miss (-1: round robin over the GPUs)
 bool deepseek_decode_upload_eft = false;  // DeepSeek decode: pick the GPU whose copy_stream finishes the H2D earliest (overrides 1-in-5 / preferred device)
 bool deepseek_shared_dynamic_split = false;  // DeepSeek size-class cache: spread the shared evictable reserve across GPUs instead of putting it all on the core GPU
   // Opt-in long-prefill row pruning (Basalt prompt skip). Requires the
   // worker to receive the absolute prompt end with each chunk; zero keeps
   // the legacy protocol and full-row graph.
-  static constexpr bool deepseek_prompt_skip = false;
-  bool deepseek_prompt_skip_closure = false;
+static constexpr bool deepseek_prompt_skip = false;
+bool deepseek_prompt_skip_closure = false;
 int deepseek_pin_device = -1;  // DeepSeek startup pins fill this CUDA device's slots first (-1: no preference); when it equals
                                // deepseek_miss_upload_device, each layer's hottest pins go there but its evictable slots stay
                                // there too, and the cooler pins fill the other GPU
 int deepseek_prefill_expert_rounds = 7;  // DeepSeek prefill: extra GPU rounds per layer for experts without a VRAM slot (0: CPU lane); raised when the free slots need more, up to 32
-static constexpr int deepseek_cpu_lane_threads = 0;  // decode CPU lane threads; 0 = physical cores - 1
+static constexpr int deepseek_cpu_lane_threads =
+    0;                                 // decode CPU lane threads; 0 = physical cores - 1
 std::string inkling_draft_checkpoint;  // Inkling-2-Small DSpark draft (safetensors): exact draft-follow; empty: off
 std::string inkling_expert_placement;  // Inkling static resident-expert map (TSV); empty: experts stay on the CPU
 int deepseek_prefill_read_ahead = 0;  // DeepSeek prefill: read next-layer experts the router pilot names this often (0: off)
@@ -2300,7 +2314,8 @@ int deepseek_trace_pos = -1;
   // Derived: which GPU index serves each role (set by validate())
   int dense_gpu_idx = -1;
 
-  // before_keys runs when the config lists no [[gpus]], after model_path is known and before the other keys are read.
+  // before_keys runs when the config lists no [[gpus]], after model_path is known and before the
+  // other keys are read.
   bool load(const std::string &path, const std::function<void(EngineConfig &)> &before_keys = {});
   bool validate();
   static void write_starter(const std::string &path);
@@ -2347,7 +2362,8 @@ struct Value {
 struct Table {
   std::unordered_map<std::string, Value> values;
 
-  mutable std::unordered_set<std::string> asked;  // every key the engine looked for: any other key is a mistake
+  mutable std::unordered_set<std::string>
+      asked;  // every key the engine looked for: any other key is a mistake
 
   bool has(const std::string &key) const {
     asked.insert(key);
@@ -2524,7 +2540,9 @@ inline Document parse_file(const std::string &path) {
 // "LO:HI" with 0 <= LO < HI: the layers [LO, HI) of a two-host run.
 inline bool parse_layer_range(const std::string &text, int &lo, int &hi) {
   int a = -1, b = -1, end = 0;
-  if (std::sscanf(text.c_str(), "%d:%d%n", &a, &b, &end) != 2 || (size_t)end != text.size() || a < 0 || b <= a) return false;
+  if (std::sscanf(text.c_str(), "%d:%d%n", &a, &b, &end) != 2 || (size_t)end != text.size() ||
+      a < 0 || b <= a)
+    return false;
   lo = a;
   hi = b;
   return true;
@@ -2533,7 +2551,8 @@ inline bool parse_layer_range(const std::string &text, int &lo, int &hi) {
 // ============================================================
 // EngineConfig implementation
 // ============================================================
-inline bool EngineConfig::load(const std::string &path, const std::function<void(EngineConfig &)> &before_keys) {
+inline bool EngineConfig::load(const std::string &path,
+                               const std::function<void(EngineConfig &)> &before_keys) {
   source_config_path = path;
   auto doc = toml::parse_file(path);
   std::string settings_error;
@@ -2546,11 +2565,13 @@ inline bool EngineConfig::load(const std::string &path, const std::function<void
   if (before_keys && doc.gpu_tables.empty()) before_keys(*this);
   deepseek_v41_decode_moe_strategy = doc.root.get_str(
       "deepseek_v41_decode_moe_strategy", deepseek_v41_decode_moe_strategy);
-  // "auto" = what the model was trained with; one format for all parts, or "window/compressed/index".
+  // "auto" = what the model was trained with; one format for all parts, or
+  // "window/compressed/index".
   if (const std::string type = doc.root.get_str("kv_cache_type", "auto"); type != "auto") {
     const size_t a = type.find('/'), b = a == std::string::npos ? a : type.find('/', a + 1);
     if (a != std::string::npos && b == std::string::npos) {
-      std::cerr << "[CONFIG] kv_cache_type is \"auto\", one format, or three as \"window/compressed/index\"\n";
+      std::cerr << "[CONFIG] kv_cache_type is \"auto\", one format, or three as "
+                   "\"window/compressed/index\"\n";
       return false;
     }
     dsv41_kv_window_format = type.substr(0, a);
@@ -2562,13 +2583,18 @@ inline bool EngineConfig::load(const std::string &path, const std::function<void
   engram_model_path = doc.root.get_str("engram_model_path");
   inkling_expert_placement = doc.root.get_str("inkling_expert_placement");
   deepseek_pin_device = (int)doc.root.get_int("deepseek_pin_device", deepseek_pin_device);
-  deepseek_prefill_expert_rounds = (int)std::clamp<long long>(doc.root.get_int("deepseek_prefill_expert_rounds", deepseek_prefill_expert_rounds), 0, 32);
-  deepseek_prefill_read_ahead = (int)std::max<long long>(doc.root.get_int("deepseek_prefill_read_ahead", deepseek_prefill_read_ahead), 0);
-  deepseek_prefill_helper_slots = (int)std::clamp<long long>(doc.root.get_int("deepseek_prefill_helper_slots", deepseek_prefill_helper_slots), 0, 256);
+  deepseek_prefill_expert_rounds = (int)std::clamp<long long>(
+      doc.root.get_int("deepseek_prefill_expert_rounds", deepseek_prefill_expert_rounds), 0, 32);
+  deepseek_prefill_read_ahead = (int)std::max<long long>(
+      doc.root.get_int("deepseek_prefill_read_ahead", deepseek_prefill_read_ahead), 0);
+  deepseek_prefill_helper_slots = (int)std::clamp<long long>(
+      doc.root.get_int("deepseek_prefill_helper_slots", deepseek_prefill_helper_slots), 0, 256);
   deepseek_prefill_graph_staging_slots = (int)std::clamp<long long>(
       doc.root.get_int("deepseek_prefill_graph_staging_slots", 0), 0, 512);
-  deepseek_miss_upload_device = (int)doc.root.get_int("deepseek_miss_upload_device", deepseek_miss_upload_device);
-  deepseek_shared_dynamic_split = doc.root.get_bool("deepseek_shared_dynamic_split", deepseek_shared_dynamic_split);
+  deepseek_miss_upload_device =
+      (int)doc.root.get_int("deepseek_miss_upload_device", deepseek_miss_upload_device);
+  deepseek_shared_dynamic_split =
+      doc.root.get_bool("deepseek_shared_dynamic_split", deepseek_shared_dynamic_split);
   deepseek_prompt_skip_closure = doc.root.get_bool("deepseek_prompt_skip_closure", false);
   dspark_draft_vocab = doc.root.get_str("spec_draft_vocab");
   dspark_dump_path = doc.root.get_str("dspark_dump_path");
@@ -2582,25 +2608,26 @@ inline bool EngineConfig::load(const std::string &path, const std::function<void
   repeat_penalty = doc.root.get_float("repeat_penalty", repeat_penalty);
   drop_pages = doc.root.get_bool("drop_pages", drop_pages);
   cpu_affinity_layers = doc.root.get_int_array("cpu_affinity_layers");
-  qwen4exp_graph_expert_vram_budget_gb = doc.root.get_double(
-      "qwen4exp_graph_expert_vram_budget_gb",
-      qwen4exp_graph_expert_vram_budget_gb);
-  qwen4exp_option_b_global_top_k = doc.root.get_int(
-      "qwen4exp_option_b_global_top_k", qwen4exp_option_b_global_top_k);
-  if (qwen4exp_option_b_global_top_k < 0)
-    qwen4exp_option_b_global_top_k = 0;
-  qwen4exp_sparse_attention = doc.root.get_bool("qwen4exp_sparse_attention", qwen4exp_sparse_attention);
+  qwen4exp_graph_expert_vram_budget_gb = doc.root.get_double("qwen4exp_graph_expert_vram_budget_gb",
+                                                             qwen4exp_graph_expert_vram_budget_gb);
+  qwen4exp_option_b_global_top_k =
+      doc.root.get_int("qwen4exp_option_b_global_top_k", qwen4exp_option_b_global_top_k);
+  if (qwen4exp_option_b_global_top_k < 0) qwen4exp_option_b_global_top_k = 0;
+  qwen4exp_sparse_attention =
+      doc.root.get_bool("qwen4exp_sparse_attention", qwen4exp_sparse_attention);
   prefill_batch_tokens =
       doc.root.get_int("prefill_batch_tokens", prefill_batch_tokens);
-  if (const std::string range = doc.root.get_str("cluster_layer_range"); !range.empty() && !parse_layer_range(range, cluster_layer_lo, cluster_layer_hi)) {
-    std::cerr << "[CONFIG] cluster_layer_range must be \"LO:HI\" with 0 <= LO < HI, as in --cluster-layer-range\n";
+  if (const std::string range = doc.root.get_str("cluster_layer_range");
+      !range.empty() && !parse_layer_range(range, cluster_layer_lo, cluster_layer_hi)) {
+    std::cerr << "[CONFIG] cluster_layer_range must be \"LO:HI\" with 0 <= LO < HI, as in "
+                 "--cluster-layer-range\n";
     return false;
   }
   cluster_serve = doc.root.get_str("cluster_serve", cluster_serve);
   cluster_connect = doc.root.get_str("cluster_connect", cluster_connect);
   direct_io = doc.root.get_bool("direct_io", direct_io);
-  decode_async_prewarm_mode = doc.root.get_str("decode_async_prewarm_mode",
-                                              decode_async_prewarm_mode);
+  decode_async_prewarm_mode =
+      doc.root.get_str("decode_async_prewarm_mode", decode_async_prewarm_mode);
   if (decode_async_prewarm_mode != "off" && decode_async_prewarm_mode != "sync" &&
       decode_async_prewarm_mode != "async") {
     LOG_WARN("[CONFIG] decode_async_prewarm_mode=%s invalid -- using off\n",
@@ -2619,7 +2646,8 @@ inline bool EngineConfig::load(const std::string &path, const std::function<void
   }
   prompt_cache = doc.root.get_bool("prompt_cache", prompt_cache);
   {
-    spec_type = doc.root.get_str("spec_type");  // empty: autosetup::choose_draft() reads it from the draft file
+    spec_type = doc.root.get_str(
+        "spec_type");  // empty: autosetup::choose_draft() reads it from the draft file
     if (spec_type.empty() || spec_type == "none" || spec_type == "dspark")
       mtp_enabled = false;
     else if (spec_type == "draft-mtp") {
@@ -2633,11 +2661,13 @@ inline bool EngineConfig::load(const std::string &path, const std::function<void
       mtp_model_path.clear();
       dflash2_vocab = doc.root.get_str("spec_draft_vocab");
     } else {
-      std::cerr << "[CONFIG] spec_type must be \"none\", \"draft-mtp\", \"dflash2\" or \"dspark\"\n";
+      std::cerr
+          << "[CONFIG] spec_type must be \"none\", \"draft-mtp\", \"dflash2\" or \"dspark\"\n";
       return false;
     }
   }
-  if (const std::string where = doc.root.get_str("spec_draft_cpu_moe", "auto"); where == "true" || where == "on")
+  if (const std::string where = doc.root.get_str("spec_draft_cpu_moe", "auto");
+      where == "true" || where == "on")
     spec_draft_cpu_moe = 1;
   else if (where == "false" || where == "off")
     spec_draft_cpu_moe = 0;
@@ -2659,15 +2689,15 @@ inline bool EngineConfig::load(const std::string &path, const std::function<void
   }
   mtp_draft_device = (int)doc.root.get_int("spec_draft_device", mtp_draft_device);
   if (mtp_draft_device < -1) mtp_draft_device = -1;
-  if (const int given = (int)doc.root.get_int("spec_draft_n_max", -1); given != -1)  // unset: an automatic setup may still choose
+  if (const int given = (int)doc.root.get_int("spec_draft_n_max", -1);
+      given != -1)  // unset: an automatic setup may still choose
     mtp_draft_tokens = std::max(1, given);
   if (mtp_draft_tokens > 8) {
     LOG_WARN("[CONFIG] mtp_draft_tokens=%d is too large for the bounded GLM "
              "bridge -- clamping to 8\n", mtp_draft_tokens);
     mtp_draft_tokens = 8;
   }
-  mem_guard_swapout_mib_s = doc.root.get_double(
-      "mem_guard_swapout_mib_s", mem_guard_swapout_mib_s);
+  mem_guard_swapout_mib_s = doc.root.get_double("mem_guard_swapout_mib_s", mem_guard_swapout_mib_s);
   host_ram_gb = doc.root.get_double("host_ram_gb", host_ram_gb);
   host_ram_startup_margin_gib =
       doc.root.get_double("host_ram_startup_margin_gib", host_ram_startup_margin_gib);
@@ -2681,7 +2711,8 @@ inline bool EngineConfig::load(const std::string &path, const std::function<void
   require_full_moe_residency_explicit = doc.root.has("require_full_moe_residency");
   expert_repin = doc.root.get_bool("expert_repin", expert_repin);
   expert_repin_explicit = doc.root.has("expert_repin");
-  expert_evict_freq_bonus = (int)doc.root.get_int("expert_evict_freq_bonus", expert_evict_freq_bonus);
+  expert_evict_freq_bonus =
+      (int)doc.root.get_int("expert_evict_freq_bonus", expert_evict_freq_bonus);
   full_moe_vram_dynamic_slots =
       (int)doc.root.get_int("full_moe_vram_dynamic_slots", full_moe_vram_dynamic_slots);
   full_moe_vram_dynamic_slots_explicit = doc.root.has("full_moe_vram_dynamic_slots");
@@ -2701,7 +2732,9 @@ inline bool EngineConfig::load(const std::string &path, const std::function<void
   if (const std::string pack = doc.root.get_str("expert_pack"); !pack.empty()) {
     const size_t comma = pack.find(',');
     expert_pack_gate_up = pack.substr(0, comma);
-    expert_pack_down = comma == std::string::npos ? std::string() : pack.substr(pack.find_first_not_of(' ', comma + 1));
+    expert_pack_down = comma == std::string::npos
+                           ? std::string()
+                           : pack.substr(pack.find_first_not_of(' ', comma + 1));
     if (expert_pack_gate_up.empty() || expert_pack_down.empty()) {
       std::cerr << "[CONFIG] expert_pack needs both files: \"gate_up.zmx, down.zmx\"\n";
       return false;
@@ -2711,10 +2744,9 @@ inline bool EngineConfig::load(const std::string &path, const std::function<void
   ram_pinned_budget_gb_explicit = doc.root.has("ram_pinned_budget_gb");
   pin_file = doc.root.get_str("pin_file", pin_file);
   prefill_pin_file = doc.root.get_str("prefill_pin_file", prefill_pin_file);
-  freeze_usage_stats =
-      doc.root.get_bool("freeze_usage_stats", freeze_usage_stats);
-  vram_cache_full_layer_prefix = doc.root.get_int(
-      "vram_cache_full_layer_prefix", vram_cache_full_layer_prefix);
+  freeze_usage_stats = doc.root.get_bool("freeze_usage_stats", freeze_usage_stats);
+  vram_cache_full_layer_prefix =
+      doc.root.get_int("vram_cache_full_layer_prefix", vram_cache_full_layer_prefix);
   pin_vram_lru_fraction =
       doc.root.get_double("pin_vram_lru_fraction", pin_vram_lru_fraction);
   pin_ram_fraction = doc.root.get_double("pin_ram_fraction", pin_ram_fraction);
@@ -2728,10 +2760,8 @@ inline bool EngineConfig::load(const std::string &path, const std::function<void
   // compiled default (1024/true/256/true). Any run that tried to
   // actually CHANGE one of these via TOML got the default instead, with
   // no warning.
-  pinned_vram_capacity =
-      doc.root.get_int("pinned_vram_capacity", pinned_vram_capacity);
-  use_active_layer_area =
-      doc.root.get_bool("use_active_layer_area", use_active_layer_area);
+  pinned_vram_capacity = doc.root.get_int("pinned_vram_capacity", pinned_vram_capacity);
+  use_active_layer_area = doc.root.get_bool("use_active_layer_area", use_active_layer_area);
   raw_prompt = doc.root.get_bool("raw_prompt", raw_prompt);
   system_prompt = doc.root.get_str("system_prompt", system_prompt);
   enable_thinking = doc.root.get_bool("enable_thinking", enable_thinking);
@@ -2783,7 +2813,10 @@ inline bool EngineConfig::load(const std::string &path, const std::function<void
 
   if (before_keys && doc.gpu_tables.empty())
     if (const std::string names = zeromoe::advanced_settings_in(doc.root); !names.empty())
-      LOG_WARN("[CONFIG] advanced settings in this file replace what ZeroMoE works out itself; leave them out unless you measured them: %s\n", names.c_str());
+      LOG_WARN(
+          "[CONFIG] advanced settings in this file replace what ZeroMoE works out itself; leave "
+          "them out unless you measured them: %s\n",
+          names.c_str());
   std::string unknown;
   for (const auto &[key, value] : doc.root.values)
     if (!key.starts_with("graph_") && !doc.root.asked.count(key))
@@ -2802,15 +2835,19 @@ inline bool EngineConfig::validate() {
     return false;
   }
   if (deepseek_v41_decode_moe_strategy != "auto" && deepseek_v41_decode_moe_strategy != "h2d" &&
-      deepseek_v41_decode_moe_strategy != "cpu" &&
-      deepseek_v41_decode_moe_strategy != "split" && deepseek_v41_decode_moe_strategy != "balance") {
-    std::cerr << "[CONFIG] deepseek_v41_decode_moe_strategy must be auto, h2d, cpu, split, or balance\n";
+      deepseek_v41_decode_moe_strategy != "cpu" && deepseek_v41_decode_moe_strategy != "split" &&
+      deepseek_v41_decode_moe_strategy != "balance") {
+    std::cerr
+        << "[CONFIG] deepseek_v41_decode_moe_strategy must be auto, h2d, cpu, split, or balance\n";
     return false;
   }
-  for (const auto &[key, value] : {std::pair<const char *, const std::string &>{"window", dsv41_kv_window_format},
-                                   {"compressed", dsv41_kv_compressed_format}, {"index", dsv41_kv_index_format}})
+  for (const auto &[key, value] :
+       {std::pair<const char *, const std::string &>{"window", dsv41_kv_window_format},
+        {"compressed", dsv41_kv_compressed_format},
+        {"index", dsv41_kv_index_format}})
     if (zeromoe::dsv41::kv_format_from_name(value.c_str()) < 0) {
-      std::cerr << "[CONFIG] kv_cache_type: \"" << value << "\" for the " << key << " part: use one of " DSV41_KV_FORMAT_NAMES "\n";
+      std::cerr << "[CONFIG] kv_cache_type: \"" << value << "\" for the " << key
+                << " part: use one of " DSV41_KV_FORMAT_NAMES "\n";
       return false;
     }
   if (deepseek_v41_strategy_test_isolation &&
@@ -2856,7 +2893,8 @@ inline bool EngineConfig::validate() {
       (full_moe_ddr_backup_slots < 0 || full_moe_ddr_backup_slots >= full_moe_vram_dynamic_slots ||
        !require_full_moe_residency || expert_pin_release_prewarm ||
        full_moe_vram_decode_dynamic_slots > 0)) {
-    std::cerr << "[CONFIG] full_moe_ddr_backup_slots must be in [1, full_moe_vram_dynamic_slots) and needs "
+    std::cerr << "[CONFIG] full_moe_ddr_backup_slots must be in [1, full_moe_vram_dynamic_slots) "
+                 "and needs "
                  "require_full_moe_residency=true, expert_pin_release_prewarm=false and "
                  "full_moe_vram_decode_dynamic_slots=0\n";
     return false;
@@ -2987,9 +3025,6 @@ inline bool EngineConfig::validate() {
     vram_cache_full_layer_prefix = 0;
   }
 
-
-
-
   return true;
 }
 
@@ -3020,10 +3055,9 @@ inline void EngineConfig::print() const {
                     << "\n";
   LOG_STREAM_INFO() << "[CONFIG] Direct I/O (O_DIRECT expert reads): "
                     << (direct_io ? "requested" : "off")
-                    << (direct_io
-                            ? " (falls back to buffered per-shard if "
-                              "unsupported/unaligned -- see [DIRECT-IO] log)"
-                            : "")
+                    << (direct_io ? " (falls back to buffered per-shard if "
+                                    "unsupported/unaligned -- see [DIRECT-IO] log)"
+                                  : "")
                     << "\n";
   LOG_STREAM_INFO() << "[CONFIG] Prefill warm-up via prefetcher: "
                     << (prefill_warm_via_prefetcher
@@ -3123,15 +3157,13 @@ inline void EngineConfig::print() const {
       << "\n";
   LOG_STREAM_INFO() << "[CONFIG] ATTN-PILOT (predicts from the previous "
                        "layer's post-attention state): "
-                    << (prefetch_attn_pilot
-                            ? ("ON, top-" +
-                               std::to_string(prefetch_attn_pilot_k) +
-                               " ranks pushed -- UNVERIFIED for wall-clock "
-                               "impact, see 'Pilot recall "
-                               "(ATTN-PILOT...' in the shutdown report")
-                            : "measurement-only -- see 'Pilot recall "
-                              "(ATTN-PILOT...' in the shutdown report "
-                              "before enabling")
+                    << (prefetch_attn_pilot ? ("ON, top-" + std::to_string(prefetch_attn_pilot_k) +
+                                               " ranks pushed -- UNVERIFIED for wall-clock "
+                                               "impact, see 'Pilot recall "
+                                               "(ATTN-PILOT...' in the shutdown report")
+                                            : "measurement-only -- see 'Pilot recall "
+                                              "(ATTN-PILOT...' in the shutdown report "
+                                              "before enabling")
                     << "\n";
   if (ram_vram_promote_dynamic_layer && attn_pilot_vram_promote_dynamic) {
     LOG_STREAM_INFO()

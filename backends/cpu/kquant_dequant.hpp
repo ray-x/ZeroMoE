@@ -279,7 +279,8 @@ inline const char* gpu_type_name(GGUFType type) {
         // is still dormant (see gpu_type_supported()'s own comment above).
         case GGUFType::MXFP4:   return "MXFP4";
         case GGUFType::NVFP4:   return "NVFP4";
-        case GGUFType::Q1_0:    return "Q1_0";
+        case GGUFType::Q1_0:
+          return "Q1_0";
         case GGUFType::Q2_0:    return "Q2_0";
         default:                return "UNKNOWN";
     }
@@ -317,7 +318,8 @@ inline double gpu_type_bits_per_weight(GGUFType type) {
         case GGUFType::IQ1_S:   return 1.5625;
         case GGUFType::MXFP4:   return 4.25;   // 17 bytes * 8 / 32 elements
         case GGUFType::NVFP4:   return 4.5;    // 36 bytes * 8 / 64 elements
-        case GGUFType::Q1_0:    return 1.125;  // 18 bytes * 8 / 128 elements
+        case GGUFType::Q1_0:
+          return 1.125;                        // 18 bytes * 8 / 128 elements
         case GGUFType::Q2_0:    return 2.25;   // 18 bytes * 8 / 64 elements
         default:                return 0.0;  // unknown — don't claim a number
     }
@@ -534,7 +536,8 @@ inline int row_bytes(GGUFType type, int I) {
         // stride of I bytes/row instead of 18, corrupting every row past
         // the first exactly like the IQ3_XXS/MXFP4 gaps this file's other
         // comments describe.
-        case GGUFType::Q1_0:     return (I / 128) * 18;
+        case GGUFType::Q1_0:
+          return (I / 128) * 18;
         case GGUFType::Q2_0:     return (I / 64)  * 18;
         default:
             LOG_ERROR("[ROW_BYTES] type=%u has no known row size — "

@@ -153,10 +153,12 @@ size_t core_dense_bytes(const StreamingEngine &e) {
 }
 size_t core_dense_bytes(const FullGraph &g) { return core_dense_bytes(*g.engine); }
 
-// Prompt tokens per batch: graph_prefill_chunk, else prefill_batch_tokens (--ubatch-size), else the small default.
+// Prompt tokens per batch: graph_prefill_chunk, else prefill_batch_tokens (--ubatch-size), else the
+// small default.
 int prefill_chunk_of(const StreamingEngine *e) {
-  return (int)zeromoe::graphsettings::prefill_chunk_value(zeromoe::graphsettings::active_settings().tun.prefill_chunk,
-                                                          e ? e->prefill_batch_tokens : 0, glm5next_default_prefill_chunk());
+  return (int)zeromoe::graphsettings::prefill_chunk_value(
+      zeromoe::graphsettings::active_settings().tun.prefill_chunk, e ? e->prefill_batch_tokens : 0,
+      glm5next_default_prefill_chunk());
 }
 
 // Explicit value wins (0 disables). Auto: free VRAM - dense weights - the workspace: 2.25 GiB for decode, the graph
@@ -826,8 +828,8 @@ bool prepare_partial_hot(FullGraph &g, ggml_context *ctx, int layer) {
 
 static bool layer_experts_take_mmq(FullGraph &g, int layer);
 
-// Decode graphs repeat the route map per token of the window. Prefill stores it once per layer: the rows are equal, and
-// make_branch_inputs looks all tokens up in the one row.
+// Decode graphs repeat the route map per token of the window. Prefill stores it once per layer: the
+// rows are equal, and make_branch_inputs looks all tokens up in the one row.
 static int64_t route_map_rows(const FullGraph &g) { return g.decode_mode ? g.S : 1; }
 
 ggml_tensor *partial_map_hot1(FullGraph &g, ggml_context *ctx, int layer,
@@ -839,8 +841,8 @@ ggml_tensor *partial_map_hot1(FullGraph &g, ggml_context *ctx, int layer,
   if (slot)
     return slot;
   const size_t n = (size_t)std::max(0, g.engine->model_file.architecture_config.n_experts);
-  ggml_tensor *t = ggml_new_tensor_3d(ctx, mask ? GGML_TYPE_F32 : GGML_TYPE_I32, 1,
-                                      (int64_t)n, route_map_rows(g));
+  ggml_tensor *t = ggml_new_tensor_3d(ctx, mask ? GGML_TYPE_F32 : GGML_TYPE_I32, 1, (int64_t)n,
+                                      route_map_rows(g));
   if (!t)
     return nullptr;
   std::vector<int32_t> index_of_expert(n, -1);

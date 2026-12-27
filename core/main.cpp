@@ -101,9 +101,11 @@ void print_usage(bool all = false) {
     std::cout
         << "Usage: zeromoe --model <model.gguf> [options]\n"
         << "       zeromoe --config <file.toml> [options]\n\n"
-        << "  --model <path>        Model file or directory; ZeroMoE sets itself up for it and this machine\n"
-        << "  --config <file>       Read settings from a file; what it sets wins over the automatic setup\n"
-         << "  --log-prompts-dir <path> Log prompt token IDs to this directory\n"
+        << "  --model <path>        Model file or directory; ZeroMoE sets itself up for it and "
+           "this machine\n"
+        << "  --config <file>       Read settings from a file; what it sets wins over the "
+           "automatic setup\n"
+        << "  --log-prompts-dir <path> Log prompt token IDs to this directory\n"
         << "  -c, --ctx-size <tokens>  Context window\n"
         << "  -n, --predict <tokens>   Maximum generated tokens\n"
         << "  -ub, --ubatch-size <tokens> Physical maximum prefill graph batch\n"
@@ -112,10 +114,13 @@ void print_usage(bool all = false) {
         << " --ignore-eos Continue generation through EOS/stop tokens\n"
         << "  -dev, --device <0,1>  Use only these GPUs (default: all that help)\n"
         << "  --main-gpu <id>       Use only this GPU\n"
-        << "  --moe-cache-cpu-share <F> Part of the experts missing in VRAM that the CPU computes, 0 to 1;\n"
-        << "                        the others are copied to a GPU (default: from the measured speeds)\n"
+        << "  --moe-cache-cpu-share <F> Part of the experts missing in VRAM that the CPU computes, "
+           "0 to 1;\n"
+        << "                        the others are copied to a GPU (default: from the measured "
+           "speeds)\n"
         << "  -md, --spec-draft-model <path> Speculative decoding with this draft model\n"
-        << "  -cmoed, --[no-]spec-draft-cpu-moe Experts of an MTP draft on the CPU or the GPU (default: from the measured speeds)\n"
+        << "  -cmoed, --[no-]spec-draft-cpu-moe Experts of an MTP draft on the CPU or the GPU "
+           "(default: from the measured speeds)\n"
         << "  --temp <number>       Temperature; 0 selects greedy sampling\n"
         << "  --top-p <number>      Nucleus sampling threshold\n"
         << "  --top-k <N>           Keep at most N highest-scoring tokens (0 = off)\n"
@@ -142,7 +147,8 @@ void print_usage(bool all = false) {
       << "  --serve          Serve OpenAI and Anthropic APIs (optional server build)\n"
       << "  --host <host>    API bind address (default: 127.0.0.1)\n"
       << "  --port <port>    API port (default: 8080)\n"
-      << "  --request-timeout <s>  Seconds a request may queue and generate before it is stopped (default: 600)\n"
+      << "  --request-timeout <s>  Seconds a request may queue and generate before it is stopped "
+         "(default: 600)\n"
       << "  --alias <id>     API model name (default: zeromoe)\n"
       << "  --api-key <key>  API key (or ZEROMOE_API_KEY)\n"
       << "  --gen-config     Generate a minimal starter config and exit\n"
@@ -154,13 +160,16 @@ void print_usage(bool all = false) {
          "4096)\n"
       << "  -n, --predict <N>  Maximum new tokens to generate per response "
          "(default: 1024)\n"
-      << "  --cluster-split-layer <N> DeepSeek-V4.1 decode: run layers [0,N) and [N,end) as two graphs (split check)\n"
+      << "  --cluster-split-layer <N> DeepSeek-V4.1 decode: run layers [0,N) and [N,end) as two "
+         "graphs (split check)\n"
       << "  --cluster-layer-range <LO:HI> Qwen 3.8: run only layers [LO,HI) (pipeline node)\n"
-      << "  --cluster-boundary-in/--cluster-boundary-out <dir>, --cluster-prompt-tokens/--cluster-decode-tokens <file>\n"
-      << "                          range driver: run token files through the layer range, exchanging boundary files\n"
+      << "  --cluster-boundary-in/--cluster-boundary-out <dir>, "
+         "--cluster-prompt-tokens/--cluster-decode-tokens <file>\n"
+      << "                          range driver: run token files through the layer range, "
+         "exchanging boundary files\n"
       << "  -ub, --ubatch-size <N>  Physical maximum prefill graph batch\n"
       << "  -t, --threads <N>  CPU thread limit (default: auto)\n"
-        << " --ignore-eos Continue generation through EOS/stop tokens\n"
+      << " --ignore-eos Continue generation through EOS/stop tokens\n"
       << "  --temp <F>       Sampling temperature. 0.0 for greedy decode "
          "(default: 0.7)\n"
       << "  --top-p <F>      Nucleus sampling top-p threshold (default: 0.90)\n"
@@ -168,12 +177,15 @@ void print_usage(bool all = false) {
       << "  --repeat-penalty <F> Repetition penalty (default: 1.0)\n"
       << "  --main-gpu <ID>  CUDA device ID for single-GPU mode (default: 0)\n"
       << "  --spec-draft-model <path>     Speculative decoding with this draft model\n"
-      << "  --spec-type <none|draft-mtp|dflash2|dspark>  Method (default: what the draft file is made for)\n"
+      << "  --spec-type <none|draft-mtp|dflash2|dspark>  Method (default: what the draft file is "
+         "made for)\n"
       << "  --spec-draft-n-max <N>        Maximum draft tokens (default: 3)\n"
-      << "  --spec-draft-p-min <P>        Qwen: stop drafting below this probability (default: 0, off)\n"
+      << "  --spec-draft-p-min <P>        Qwen: stop drafting below this probability (default: 0, "
+         "off)\n"
       << "  --spec-draft-device <ID>      GPU of the draft model (default: automatic)\n"
       << "  --[no-]spec-draft-cpu-moe     Run the experts of an MTP draft on the CPU or the GPU\n"
-      << "                                (default: automatic, from the measured CPU and PCIe speed)\n"
+      << "                                (default: automatic, from the measured CPU and PCIe "
+         "speed)\n"
       << "  --drop-pages     Drop expert pages from page cache after use\n"
       << "  --direct-io      O_DIRECT expert-slab reads (Linux only; requires "
          "a model\n"
@@ -202,12 +214,13 @@ void print_usage(bool all = false) {
          "direct answer).\n"
       << "  --log-file <file>  Redirect logging to a file instead of stderr\n"
       << "  --log-prompts-dir <path>  Log prompt token IDs for attention replay\n"
-      << "  --telemetry      Publish live slot, routing and request state to /dev/shm (docs/live-telemetry.md)\n"
+      << "  --telemetry      Publish live slot, routing and request state to /dev/shm "
+         "(docs/live-telemetry.md)\n"
       << "  --trace-dir <dir>  DeepSeek numerical trace output directory\n"
       << "  --trace-layer <n>  Limit DeepSeek traces to one layer\n"
       << "  --trace-pos <n>  Limit DeepSeek traces to one position\n"
-        << "  -v, --verbose, --log-verbose Enable all log messages\n"
-        << "  -lv, --verbosity, --log-verbosity <0..5> llama.cpp log threshold\n"
+      << "  -v, --verbose, --log-verbose Enable all log messages\n"
+      << "  -lv, --verbosity, --log-verbosity <0..5> llama.cpp log threshold\n"
       << "  --force-start    Bypass startup safety checks for deliberate, known-safe runs\n"
       << "  --help           Show this help interface\n";
 }
@@ -276,7 +289,10 @@ std::expected<void, std::string> run_engine(const EngineConfig &config) {
 // "1" or "CUDA1"; -1 when it is neither.
 int device_number(std::string name) {
   if (name.starts_with("CUDA")) name.erase(0, 4);
-  return !name.empty() && name.size() <= 2 && name.find_first_not_of("0123456789") == std::string::npos ? std::stoi(name) : -1;
+  return !name.empty() && name.size() <= 2 &&
+                 name.find_first_not_of("0123456789") == std::string::npos
+             ? std::stoi(name)
+             : -1;
 }
 
 // --device 0,1: only these GPUs exist for this run, numbered from 0. Before the first CUDA call.
@@ -298,7 +314,8 @@ bool select_devices(int argc, char *argv[]) {
       std::cerr << "Error: --device needs a list of GPUs, such as 0,1 or CUDA0,CUDA1\n";
       return false;
     }
-    ids += (ids.empty() ? "" : ",") + (visible.empty() ? std::to_string(number) : visible[(size_t)number]);
+    ids += (ids.empty() ? "" : ",") +
+           (visible.empty() ? std::to_string(number) : visible[(size_t)number]);
   }
   return setenv("CUDA_VISIBLE_DEVICES", ids.c_str(), 1) == 0;
 }
@@ -441,9 +458,7 @@ int cluster_live_steps_cli = 0;
     else if (arg == "--api-key" && i + 1 < argc)
       api_key_cli = argv[++i];
     else if (arg == "--gen-config") {
-      gen_config_path = (i + 1 < argc && argv[i + 1][0] != '-')
-                            ? argv[++i]
-                            : "zeromoe_config.toml";
+      gen_config_path = (i + 1 < argc && argv[i + 1][0] != '-') ? argv[++i] : "zeromoe_config.toml";
     } else if (arg == "--version") {
       zeromoe_print_version();
       return 0;
@@ -525,7 +540,8 @@ int cluster_live_steps_cli = 0;
       spec_type_cli = argv[++i];
     else if (arg == "--engram-model" && i + 1 < argc)
       engram_model_cli = argv[++i];
-    else if ((arg == "--spec-draft-model" || arg == "-md" || arg == "--model-draft") && i + 1 < argc)
+    else if ((arg == "--spec-draft-model" || arg == "-md" || arg == "--model-draft") &&
+             i + 1 < argc)
       spec_draft_model_cli = argv[++i];
     else if (arg == "--spec-draft-cpu-moe" || arg == "--cpu-moe-draft" || arg == "-cmoed")
       spec_draft_cpu_moe_cli = 1;
@@ -533,13 +549,15 @@ int cluster_live_steps_cli = 0;
       spec_draft_cpu_moe_cli = 0;
     else if ((arg == "--device" || arg == "-dev") && i + 1 < argc)
       ++i;  // select_devices()
-    else if ((arg == "--spec-draft-device" || arg == "-devd" || arg == "--device-draft") && i + 1 < argc) {
+    else if ((arg == "--spec-draft-device" || arg == "-devd" || arg == "--device-draft") &&
+             i + 1 < argc) {
       if ((spec_draft_device_cli = device_number(argv[++i])) < 0) {
         std::cerr << "Error: " << arg << " needs one GPU, such as 1 or CUDA1\n";
         return 1;
       }
-    }
-    else if ((arg == "--spec-draft-p-min" || arg == "--draft-p-min" || arg == "--moe-cache-cpu-share") && i + 1 < argc) {
+    } else if ((arg == "--spec-draft-p-min" || arg == "--draft-p-min" ||
+                arg == "--moe-cache-cpu-share") &&
+               i + 1 < argc) {
       char *end = nullptr;
       const double value = std::strtod(argv[++i], &end);
       if (end == argv[i] || *end || !(value >= 0.0 && value <= 1.0)) {
@@ -547,8 +565,7 @@ int cluster_live_steps_cli = 0;
         return 1;
       }
       (arg == "--moe-cache-cpu-share" ? moe_cache_cpu_share_cli : spec_draft_p_min_cli) = value;
-    }
-    else if (arg == "--spec-draft-n-max" && i + 1 < argc)
+    } else if (arg == "--spec-draft-n-max" && i + 1 < argc)
       spec_draft_n_max_cli = std::stoi(argv[++i]);
     else if (arg == "--drop-pages")
       drop_pages = true;
@@ -702,8 +719,7 @@ int cluster_live_steps_cli = 0;
       } else if (spec_type_cli == "draft-mtp") {
         config.mtp_enabled = true;
         config.dflash2_enabled = false;
-      }
-      else if (spec_type_cli == "dflash2") {
+      } else if (spec_type_cli == "dflash2") {
         config.mtp_enabled = false;
         config.dflash2_enabled = true;
         if (config.dflash2_model_path.empty()) config.dflash2_model_path = config.mtp_model_path;
@@ -737,15 +753,14 @@ int cluster_live_steps_cli = 0;
   if (!config_path.empty()) {
     // Load from config file
     const auto automatic = [&](EngineConfig &c) {
-      zeromoe::autosetup::apply_defaults(c, model_path.empty() ? c.model_path : model_path,
-                                         gpu_cli_given ? std::vector<int>{gpu_id} : std::vector<int>{});
+      zeromoe::autosetup::apply_defaults(
+          c, model_path.empty() ? c.model_path : model_path,
+          gpu_cli_given ? std::vector<int>{gpu_id} : std::vector<int>{});
     };
-    if (!config.load(config_path, automatic))
-      return 1;
+    if (!config.load(config_path, automatic)) return 1;
     if (ram_budget_gb > 0) config.host_ram_gb = ram_budget_gb;
     if (ctx_cli_given) config.context_size = max_ctx;
-    if (!apply_spec_cli())
-      return 1;
+    if (!apply_spec_cli()) return 1;
     zeromoe::autosetup::finish(config);
     if (gpu_cli_given) {
       if (config.gpus.size() != 1) {
@@ -755,8 +770,7 @@ int cluster_live_steps_cli = 0;
       }
       config.gpus.front().device_id = gpu_id;
     }
-    if (!resolve_model_path(config.model_path))
-      return 1;
+    if (!resolve_model_path(config.model_path)) return 1;
     if (!config.validate())
       return 1;
   } else if (!model_path.empty()) {
@@ -826,8 +840,7 @@ int cluster_live_steps_cli = 0;
     config.reasoning_effort = reasoning_effort_cli;
   if (drop_pages)
     config.drop_pages = true;
-  if (direct_io_cli)
-    config.direct_io = true;
+  if (direct_io_cli) config.direct_io = true;
   // ctx_cli_given/ngen_cli_given: see their own declaration comment --
   // these were completely missing from this override block before,
   // meaning --ctx-size/--predict had zero effect whenever --config was used.
@@ -860,8 +873,7 @@ int cluster_live_steps_cli = 0;
   if (threads_cli > 0)
     config.omp_max_threads = threads_cli;
   zeromoe::autosetup::settle(config);
-  if (!pin_file_cli.empty())
-    config.pin_file = pin_file_cli;
+  if (!pin_file_cli.empty()) config.pin_file = pin_file_cli;
   if (!log_path_cli.empty())
     config.log_path = log_path_cli;
   if (!log_level_cli.empty())

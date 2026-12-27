@@ -35,8 +35,8 @@ bool spec_load_follow(const std::string &path, int min_tokens, std::vector<int> 
     if (in.peek() == ',') in.get();
   }
   if (int(out.size()) < min_tokens) {
-    error = "ZEROMOE_TEACHER_FORCE_TOKEN_FILE: " + path + " holds " + std::to_string(out.size()) + " ids, fewer than the " +
-            std::to_string(min_tokens) + " requested";
+    error = "ZEROMOE_TEACHER_FORCE_TOKEN_FILE: " + path + " holds " + std::to_string(out.size()) +
+            " ids, fewer than the " + std::to_string(min_tokens) + " requested";
     return false;
   }
   return true;

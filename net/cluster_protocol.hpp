@@ -134,8 +134,8 @@ struct HelloInfo {
   std::uint32_t hidden = 0;   // D
   std::uint32_t hc_mult = 1;  // HC streams
   std::uint32_t context = 0;
-  // Master only: it drafts, and wants the hidden states at the input of these layers with every result (none = no draft),
-  // and of the last tap_window prompt positions.
+  // Master only: it drafts, and wants the hidden states at the input of these layers with every
+  // result (none = no draft), and of the last tap_window prompt positions.
   std::vector<std::uint32_t> tap_layers;
   std::uint32_t tap_window = 0;
 };
