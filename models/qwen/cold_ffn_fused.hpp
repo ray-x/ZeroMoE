@@ -41,6 +41,6 @@ bool supported(const ggml_tensor *gate, const ggml_tensor *up, const ggml_tensor
 // Builds the node. `ctx_owner` receives the scratch the node refers to and must outlive the graph.
 ggml_tensor *build(ggml_context *ctx, std::shared_ptr<Context> &ctx_owner, ggml_tensor *x, ggml_tensor *ids,
                    ggml_tensor *w, ggml_tensor *remap, ggml_tensor *mask, ggml_tensor *gate, ggml_tensor *up,
-ggml_tensor *down, int max_threads, int layer = -1);
+ggml_tensor *down, int max_threads);
 
 }  // namespace qwen4exp_cold

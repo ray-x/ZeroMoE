@@ -124,6 +124,8 @@ Same machine, same model file, greedy decoding. These are single comparisons wit
 | MiniCPM5 15B IQ2_M, fits in VRAM | 5060 Ti | decode, 512 tokens | 150.0 tok/s | llama.cpp, 149.0 |
 | Qwen 3.6 35B-A3B UD-IQ2_M, fits in VRAM | 5060 Ti | decode, 400 tokens | 115.2 tok/s | llama.cpp, 120.7 |
 | Qwen4-35B-A3B UD-IQ4_NL | 3090 | decode with MTP, best setting of each | 150.7 tok/s | llama.cpp, 157.5 |
+| DeepSeek V4.1 Flash 1214 GSQ-RCO IQ1_S | 3090 + 5060 Ti | decode, one reply of about 6,000 tokens | 30.22 tok/s | Strata, 26.82 |
+| DeepSeek V4.1 Flash 1214 UD-IQ1_M | 3090 + 5060 Ti | decode, one reply of about 11,500 tokens | 20.56 tok/s | Strata, 17.94 |
 | DeepSeek V4.1 Flash 1214 UD-IQ1_M | 3090 (host B) | decode, 128 tokens | 14.87, 15.97 tok/s | Strata, 12.25 (one run) |
 | DeepSeek V4.1 Flash 1214 GSQ-RCO IQ1_S | 3090 (host B) | decode, 128 tokens | 20.85, 23.02 tok/s | Strata, 16.15 (one run) |
 | Qwen 3.8 Flash, Q2_0 experts | 3090 | decode with MTP, 16K prompt | 81.8 tok/s | Speedy, 95.8; 74.2 with its output-changing shortcut off |
@@ -133,7 +135,7 @@ How to read them:
 
 - When a model fits in VRAM, ZeroMoE and llama.cpp are about equally fast. The difference appears when experts have to live in RAM.
 - llama.cpp ran NemoChonk with 46 layers of experts on the CPU (`-ncmoe 46`). Its newer expert cache (`--moe-cache-mib`, `--moe-cache-fit`) was not tested.
-- Strata was commit `b931c306` on 2026-12-24, with a 17-token prompt and no draft model. Neither engine's output was checked in that test.
+- Strata on the 3090 alone was commit `b931c306` on 2026-12-24, with a 17-token prompt and no draft model; neither engine's output was checked. On both GPUs it was `464a7bde8` on 2026-12-27, one run each, no draft model. There, three of the four web pages the model wrote work; ZeroMoE's UD-IQ1_M page does not, because the model ended its script too early. On the same text both engines predict equally well ([details](../configs/bench/perf-baselines.md)).
 - [Speedy](https://github.com/DevDock-AI/Speedy) is a fork of Strata tuned for Qwen 3.8 Flash (2026-11-14). By default it adds the CPU's expert results one layer late, which changes the output.
 - Ornith 1.5 122B read prompts more slowly than llama.cpp in the last matched test (0.56x at 512 tokens, 2026-11). Its prefill has become about five times faster since, but the comparison was not repeated.
 - Speed says nothing about whether the output is right; see the output check in the [model table](#models).

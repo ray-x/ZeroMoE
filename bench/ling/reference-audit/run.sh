@@ -122,7 +122,6 @@ for i in range(1,4):
 print('[PREFLIGHT] host swap may be in use by unrelated processes; this run is confined to MemorySwapMax=0')
 PY
 flock -u 9
-export ZEROMOE_FULL_GRAPH_USAGE_FILE="$profile"
 graph_args=(
   --graph-offload-first-layer 4
   --graph-offload-model "$model"
@@ -137,7 +136,6 @@ graph_args=(
   --graph-gpu-assist2-slots "${LING_ASSIST2_SLOTS:-1}"
   --graph-early-ready "$([[ "${LING_EARLY_READY:-1}" == 1 ]] && echo true || echo false)"
 )
-unset ZEROMOE_GLM5NEXT_GPU1_HOT_GIB ZEROMOE_FULL_GRAPH_RESIDENT_GB ZEROMOE_FULL_GRAPH_USE_RAM_CACHE
 prompt_sha256=$(sha256sum -- "$prompt_file" | awk '{print $1}')
 printf '[RUN] prompt_file=%s; prompt_sha256=%s; context=%s; ngen=32; temp=0; config=%s; usage=%s; DDR=%s GiB OffloadStore; GPU cache=%s+%s GiB; pinned VRAM slots=%s; pinned DDR fraction=%s; GPU assist slots=%s+%s; early-ready=%s; batched-negative-skip=automatic (per graph batch); MoE tensors alias cache; CPU thread control=--threads\n' "$prompt_file" "$prompt_sha256" "$context_size" "$config" "$profile" "${LING_DDR_GIB:-64}" "${LING_GPU0_CACHE_GIB:-3.0}" "${LING_GPU1_CACHE_GIB:-12.5}" "${LING_PINNED_VRAM_CAPACITY:-3700}" "${LING_OFFLOAD_PINNED:-0.5}" "${LING_GPU_ASSIST:-3}" "${LING_ASSIST2_SLOTS:-1}" "${LING_EARLY_READY:-1}"
 export ZEROMOE_GENERATED_TOKEN_FILE="${log%.log}.tokens"

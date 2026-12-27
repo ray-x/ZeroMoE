@@ -45,15 +45,6 @@ struct Context {
   int gate_rows = 1, up_rows = 1, down_rows = 1;
   size_t xq_row = 0, aq_row = 0;
   int threads = 1;           // thread-private buffers exist for this many threads
-  int layer = -1;
-  bool timing_enabled = false;
-  std::chrono::steady_clock::time_point timing_start{};
-  uint64_t timing_calls = 0;
-  uint64_t timing_total_ns = 0;
-  uint64_t timing_max_ns = 0;
-  uint64_t timing_cold_slots = 0;
-  uint64_t timing_cold_experts = 0;
-  int timing_max_nth = 0;
   ggml_vec_dot_t gate_dot = nullptr, up_dot = nullptr, down_dot = nullptr;
   ggml_from_float_t quant_gu = nullptr, quant_down = nullptr;
   std::vector<uint8_t> xq;   // [thread][S][xq_row] private copies of the quantized layer input
@@ -61,33 +52,6 @@ struct Context {
   std::vector<float> act;    // [slot][FF] SwiGLU output before quantization (phase 1 -> quantize step)
   alignas(64) std::atomic<int> arrived{0};
   alignas(64) std::atomic<int> generation{0};
-
-  void record_timing(int nth, int n_experts, int n_cold_slots) {
-    const auto elapsed = std::chrono::steady_clock::now() - timing_start;
-    const uint64_t ns = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
-    ++timing_calls;
-    timing_total_ns += ns;
-    timing_max_ns = std::max(timing_max_ns, ns);
-    timing_cold_slots += static_cast<uint64_t>(n_cold_slots);
-    timing_cold_experts += static_cast<uint64_t>(n_experts);
-    timing_max_nth = std::max(timing_max_nth, nth);
-  }
-
-  ~Context() {
-    if (!timing_enabled || timing_calls == 0) return;
-    const double divisor = static_cast<double>(timing_calls);
-    std::fprintf(stderr,
-                 "[COLD-FFN-LAYER-TIME] layer=%d calls=%llu threads=%d "
-                 "mean_wall_us=%.1f max_wall_us=%.1f mean_cold_slots=%.2f "
-                 "mean_cold_experts=%.2f\n",
-                 layer, static_cast<unsigned long long>(timing_calls),
-                 timing_max_nth,
-                 static_cast<double>(timing_total_ns) / divisor / 1000.0,
-                 static_cast<double>(timing_max_ns) / 1000.0,
-                 static_cast<double>(timing_cold_slots) / divisor,
-                 static_cast<double>(timing_cold_experts) / divisor);
-  }
 
   void barrier(int nth) {
     const int gen = generation.load(std::memory_order_acquire);
@@ -166,15 +130,11 @@ void run(ggml_tensor *dst, int ith, int nth, void *userdata) {
   const int D = c.D, FF = c.FF, topk = c.topk, S = c.S, nslots = topk * S;
   nth = std::min(nth, c.threads);
   if (ith >= nth) return;  // cannot happen (ggml passes the real count) but keep the barrier arithmetic honest
-  if (c.timing_enabled && ith == 0)
-    c.timing_start = std::chrono::steady_clock::now();
-  if (c.timing_enabled) c.barrier(nth);
 
   // Cold slots and the distinct cold experts, built identically by every thread (a few dozen ints).
   int slot_expert[kMaxSlots];
   float slot_w[kMaxSlots];
   int experts[kMaxExperts], n_exp = 0;
-  int cold_slots = 0;
   int exp_slots[kMaxExperts][kMaxSlots], exp_count[kMaxExperts];
   const int32_t *remap_d = static_cast<const int32_t *>(remap->data);
   const float *mask_d = static_cast<const float *>(mask->data);
@@ -186,7 +146,6 @@ void run(ggml_tensor *dst, int ith, int nth, void *userdata) {
       const int32_t e = id >= 0 ? remap_d[id] : -1;
       slot_expert[j] = e;
       if (e < 0) continue;
-    ++cold_slots;
       const float wk = *reinterpret_cast<const float *>(static_cast<const char *>(w->data) +
                                                        k * w->nb[1] + t * w->nb[2]);
       slot_w[j] = wk * mask_d[id];
@@ -250,13 +209,7 @@ void run(ggml_tensor *dst, int ith, int nth, void *userdata) {
   }
 
   c.barrier(nth);
-  if (n_exp == 0) {
-    if (c.timing_enabled) {
-      c.barrier(nth);
-      if (ith == 0) c.record_timing(nth, n_exp, cold_slots);
-    }
-    return;
-  }
+  if (n_exp == 0) return;
 
   // ---- phase 2: down projection scaled by the routing weight, per (expert, 16 rows) ----
   const int chunks2 = D / kRows2;
@@ -275,25 +228,18 @@ void run(ggml_tensor *dst, int ith, int nth, void *userdata) {
       for (int i = 0; i < kRows2; ++i) out[i] = tmp[i] * slot_w[j];
     }
   }
-  if (c.timing_enabled) {
-    c.barrier(nth);
-    if (ith == 0) c.record_timing(nth, n_exp, cold_slots);
-  }
 }
 
 }  // namespace
 
 ggml_tensor *build(ggml_context *ctx, std::shared_ptr<Context> &owner, ggml_tensor *x, ggml_tensor *ids,
                    ggml_tensor *w, ggml_tensor *remap, ggml_tensor *mask, ggml_tensor *gate, ggml_tensor *up,
-                   ggml_tensor *down, int max_threads, int layer) {
+                   ggml_tensor *down, int max_threads) {
   const int D = int(gate->ne[0]), FF = int(gate->ne[1]);
   const int topk = int(ids->ne[0]), S = int(ids->ne[1]);
   if (!supported(gate, up, down, topk, S) || x->ne[0] != D || x->ne[2] != S) return nullptr;
   auto c = std::make_shared<Context>();
   c->D = D; c->FF = FF; c->topk = topk; c->S = S;
-  c->layer = layer;
-  const char *timing_env = std::getenv("ZEROMOE_QWEN4EXP_COLD_FUSED_TIMING");
-  c->timing_enabled = timing_env && std::strcmp(timing_env, "1") == 0;
   const auto *gate_traits = ggml_get_type_traits_cpu(gate->type);
   const auto *up_traits = ggml_get_type_traits_cpu(up->type);
   const auto *down_traits = ggml_get_type_traits_cpu(down->type);

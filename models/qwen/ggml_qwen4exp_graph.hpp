@@ -119,13 +119,6 @@ void qwen4exp_full_graph_window_pool_reset();
 // n_taps * D floats per row (tap 0 first, ascending layer order).
 bool qwen4exp_read_dflash2_taps(int n_taps, int D, std::vector<float> &out);
 
-// Target pre-head hidden (post output_norm) of the most recent graph run, one
-// D-float row per position. Used by the DFlash2 gold-context check.
-bool qwen4exp_read_dflash2_head_in(int D, std::vector<float> &out);
-
-// Target's own logits argmax for the most recent run's projected rows.
-bool qwen4exp_read_dflash2_argmax(std::vector<int32_t> &out);
-
 bool qwen4exp_full_graph_window_run(StreamingEngine &engine, int S, int pos_base,
                                     const int *token_ids, float *logits,
                                     float *wide);

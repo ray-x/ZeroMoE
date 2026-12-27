@@ -1,15 +1,11 @@
 #pragma once
 
 // Typed graph settings with one resolved value per knob and its source.
-// Design: docs/design/settings-resolver.md. Implemented layers: defaults,
-// family overrides, root TOML keys and compatibility environment aliases.
+// Design: docs/design/settings-resolver.md. Layers: defaults, family overrides,
+// root TOML keys, command line. The environment is not a source.
 //
-// Pure: no logger, no CUDA, no getenv. The environment is an injected view so
-// tests never call setenv; graph_settings_global.hpp binds the real one.
-//
-// Defaults preserve existing behaviour: every default and override equals the
-// value the code used before, and every legacy env var keeps its old parse
-// semantics (strict strtol, atoi, "on unless 0", ...).
+// Pure: no logger, no CUDA, no getenv. graph_settings_global.hpp holds the
+// process-wide values.
 
 #include <algorithm>
 #include <cerrno>
@@ -18,7 +14,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <functional>
 #include <charconv>
 #include <cmath>
 #include <limits>
@@ -41,12 +36,12 @@ inline constexpr long kMinimumConfigurableMemGuardFloorMiB = 4608;
 enum class Family : uint8_t { Other, MiMo2, Ling, Glm, Qwen, NemoChonk };
 inline constexpr Family kFamilies[] = {Family::Other, Family::MiMo2, Family::Ling, Family::Glm, Family::Qwen, Family::NemoChonk};
 inline constexpr size_t kFamilyCount = std::size(kFamilies);
-enum class Source : uint8_t { Default, Family, Toml, Env, Cli };
+enum class Source : uint8_t { Default, Family, Toml, Cli };
 
 // Which adapters consume a setting. This is declared per field instead of being
-// inferred from aliases: alias visibility and capability differ for Ling, which
-// reads the Glm names in its shared-graph modes while the native Ling graph does
-// not consume the GLM offload tier.
+// inferred from what a family reads: Ling reads the Glm settings in its
+// shared-graph modes while the native Ling graph does not consume the GLM
+// offload tier.
 using FamilyMask = uint8_t;
 constexpr FamilyMask family_bit(Family f) {
   return static_cast<FamilyMask>(1u << static_cast<unsigned>(f));
@@ -69,7 +64,6 @@ inline const char *source_name(Source s) {
   case Source::Default: return "default";
   case Source::Family: return "family";
   case Source::Toml: return "toml";
-  case Source::Env: return "env";
   case Source::Cli: return "cli";
   }
   return "?";
@@ -78,7 +72,7 @@ inline const char *source_name(Source s) {
 template <class T> struct Resolved {
   T value{};
   Source src = Source::Default;
-  std::string origin; // canonical TOML key or legacy environment name
+  std::string origin; // canonical TOML key or command line option
   std::string reason; // family overrides only
 };
 
@@ -256,22 +250,12 @@ struct ResolvedSettings {
   Family family = Family::Other;
   GraphSettings tun;
   DiagnosticSettings diag;
-  std::vector<std::string> warnings;
 };
 
-using EnvView = std::function<const char *(const char *)>;
 using ConfigValues = std::map<std::string, std::string>;
 using CliValues = std::map<std::string, std::string>;
 
 enum class Parse { IntStrict, IntAtoi, FlagOn, FlagUnlessOff, TriState, EqualsOne, RealOrAuto, Text };
-
-struct Alias {
-  const char *env;
-  Family only; // scope, ignored when `all`
-  bool all;
-};
-inline Alias any_family(const char *env) { return {env, Family::Other, true}; }
-inline Alias only_family(Family f, const char *env) { return {env, f, false}; }
 
 inline std::string cli_option(const char *name) {
   std::string option = "--graph-";
@@ -286,7 +270,6 @@ template <class T> struct Field {
   T dflt;
   Parse parse;
   FamilyMask claims;          // adapters that consume it; 0 is a table error
-  std::vector<Alias> aliases; // priority order; the first present value wins
   bool diagnostic;
 };
 
@@ -297,98 +280,93 @@ inline const std::vector<Field<long>> &long_fields() {
   using F = Family;
   static const std::vector<Field<long>> t = {
       {"device_expert_layers", ZEROMOE_SETTINGS_REF(tun.device_expert_layers), 2, Parse::IntStrict,
-       claims_for(F::Qwen, F::Glm, F::Ling),
-{}, false},
+       claims_for(F::Qwen, F::Glm, F::Ling), false},
       {"device_expert_trailing", ZEROMOE_SETTINGS_REF(tun.device_expert_trailing), 0, Parse::FlagOn,
-       claims_for(F::Qwen),
-{}, false},
+       claims_for(F::Qwen), false},
       {"phase_cache_mib", ZEROMOE_SETTINGS_REF(tun.phase_cache_mib), 0, Parse::IntStrict,
-       kClaimAll, {}, false},
+       kClaimAll, false},
       {"phase_cache_reserve_mib", ZEROMOE_SETTINGS_REF(tun.phase_cache_reserve_mib), 512, Parse::IntStrict,
-       kClaimAll, {}, false},
+       kClaimAll, false},
       {"prefill_chunk", ZEROMOE_SETTINGS_REF(tun.prefill_chunk), 0, Parse::IntAtoi,
-       claims_for(F::MiMo2, F::Ling, F::Glm, F::Other, F::NemoChonk), {}, false},
+       claims_for(F::MiMo2, F::Ling, F::Glm, F::Other, F::NemoChonk), false},
       {"prefill_op_offload", ZEROMOE_SETTINGS_REF(tun.prefill_op_offload), -1, Parse::TriState,
-       claims_for(F::MiMo2, F::Glm, F::Qwen, F::NemoChonk),
-       {}, false},
+       claims_for(F::MiMo2, F::Glm, F::Qwen, F::NemoChonk), false},
       {"offload_async", ZEROMOE_SETTINGS_REF(tun.offload_async), 0, Parse::FlagOn,
-       claims_for(F::Glm), {}, false},
+       claims_for(F::Glm), false},
       {"mem_guard_floor_mb", ZEROMOE_SETTINGS_REF(tun.mem_guard_floor_mb), -1, Parse::IntAtoi,
-       kClaimAll, {}, false},
+       kClaimAll, false},
       {"dense_scratch_reserve_mb", ZEROMOE_SETTINGS_REF(tun.dense_scratch_reserve_mb), 256, Parse::IntStrict,
-       kClaimAll, {}, false},
+       kClaimAll, false},
       {"offload_first_layer", ZEROMOE_SETTINGS_REF(tun.offload_first_layer), -1, Parse::IntAtoi,
-       claims_for(F::Glm), {}, false},
+       claims_for(F::Glm), false},
       {"gpu_assist_slots", ZEROMOE_SETTINGS_REF(tun.gpu_assist_slots), 0, Parse::IntStrict,
-       claims_for(F::MiMo2, F::Glm, F::NemoChonk),
-       {}, false},
+       claims_for(F::MiMo2, F::Glm, F::NemoChonk), false},
       {"offload_split_reads", ZEROMOE_SETTINGS_REF(tun.offload_split_reads), 0, Parse::EqualsOne,
-       claims_for(F::Glm), {}, false},
+       claims_for(F::Glm), false},
       {"offload_byte_cap", ZEROMOE_SETTINGS_REF(tun.offload_byte_cap), 0, Parse::EqualsOne,
-       claims_for(F::Glm), {}, false},
+       claims_for(F::Glm), false},
       {"offload_pin_dma", ZEROMOE_SETTINGS_REF(tun.offload_pin_dma), -1, Parse::EqualsOne,
-       claims_for(F::Glm), {}, false},
+       claims_for(F::Glm), false},
       {"early_ready", ZEROMOE_SETTINGS_REF(tun.early_ready), -1, Parse::TriState,
-       claims_for(F::Glm, F::NemoChonk), {}, false},
+       claims_for(F::Glm, F::NemoChonk), false},
       {"early_ready_all_split", ZEROMOE_SETTINGS_REF(tun.early_ready_all_split), 1, Parse::FlagUnlessOff,
-       claims_for(Family::Qwen), {}, false},
+       claims_for(Family::Qwen), false},
       {"decode_topk", ZEROMOE_SETTINGS_REF(tun.decode_topk), 0, Parse::IntStrict,
-       claims_for(Family::Qwen), {}, false},
+       claims_for(Family::Qwen), false},
       {"split_load", ZEROMOE_SETTINGS_REF(tun.split_load), 1, Parse::FlagUnlessOff,
-       claims_for(F::Glm), {}, false},
+       claims_for(F::Glm), false},
       {"lane_with_gpu1", ZEROMOE_SETTINGS_REF(tun.lane_with_gpu1), 1, Parse::FlagUnlessOff,
-       claims_for(F::Glm), {}, false},
+       claims_for(F::Glm), false},
       {"pilot_copy", ZEROMOE_SETTINGS_REF(tun.pilot_copy), 1, Parse::FlagUnlessOff,
-       claims_for(F::Glm), {}, false},
+       claims_for(F::Glm), false},
       {"dynamic_cache", ZEROMOE_SETTINGS_REF(tun.dynamic_cache), 0, Parse::FlagOn,
-       claims_for(F::Glm), {}, false},
+       claims_for(F::Glm), false},
       {"pilot_stage", ZEROMOE_SETTINGS_REF(tun.pilot_stage), 0, Parse::IntStrict,
-       claims_for(F::Glm), {}, false},
+       claims_for(F::Glm), false},
       {"pilot_prefetch", ZEROMOE_SETTINGS_REF(tun.pilot_prefetch), 0, Parse::IntStrict,
-       claims_for(F::Glm), {}, false},
+       claims_for(F::Glm), false},
       {"prefill_gpu1", ZEROMOE_SETTINGS_REF(tun.prefill_gpu1), 1, Parse::FlagUnlessOff,
-       claims_for(F::Glm), {}, false},
+       claims_for(F::Glm), false},
       {"gpu1_min_layer", ZEROMOE_SETTINGS_REF(tun.gpu1_min_layer), 0, Parse::IntStrict,
-       claims_for(F::Glm, F::Qwen), {}, false},
+       claims_for(F::Glm, F::Qwen), false},
       {"dsa_cpu_lane", ZEROMOE_SETTINGS_REF(tun.dsa_cpu_lane), 0, Parse::FlagOn,
-       claims_for(F::Glm), {}, false},
+       claims_for(F::Glm), false},
       {"gpu_assist2_slots", ZEROMOE_SETTINGS_REF(tun.gpu_assist2_slots), 1, Parse::IntAtoi,
-       claims_for(F::Glm, F::MiMo2, F::NemoChonk),
-       {}, false},
+       claims_for(F::Glm, F::MiMo2, F::NemoChonk), false},
       {"decode_reserve_trim_mib", ZEROMOE_SETTINGS_REF(tun.decode_reserve_trim_mib), 0, Parse::IntStrict,
-       claims_for(Family::Qwen), {}, false},
+       claims_for(Family::Qwen), false},
       {"mtp_target_head_subset", ZEROMOE_SETTINGS_REF(tun.mtp_target_head_subset), 1, Parse::FlagOn,
-       claims_for(Family::Qwen), {}, false},
+       claims_for(Family::Qwen), false},
       {"mtp_prompt_window", ZEROMOE_SETTINGS_REF(tun.mtp_prompt_window), 2048, Parse::IntStrict,
-       claims_for(Family::Qwen, Family::NemoChonk), {}, false},
+       claims_for(Family::Qwen, Family::NemoChonk), false},
       {"alloc_floor_mib", ZEROMOE_SETTINGS_REF(tun.alloc_floor_mib), 1024, Parse::IntStrict,
-       claims_for(F::Qwen, F::Glm, F::Other), {}, false},
+       claims_for(F::Qwen, F::Glm, F::Other), false},
       {"gpu_prefill", ZEROMOE_SETTINGS_REF(tun.gpu_prefill), 0, Parse::FlagOn,
-       claims_for(Family::Other), {}, false},
+       claims_for(Family::Other), false},
       {"cache_moe_graph", ZEROMOE_SETTINGS_REF(tun.cache_moe_graph), 0, Parse::FlagOn,
-       claims_for(Family::Other), {}, false},
+       claims_for(Family::Other), false},
       {"cache_moe_decode", ZEROMOE_SETTINGS_REF(tun.cache_moe_decode), 0, Parse::FlagOn,
-       claims_for(Family::Other), {}, false},
+       claims_for(Family::Other), false},
       {"cache_moe_async_upload", ZEROMOE_SETTINGS_REF(tun.cache_moe_async_upload), 0, Parse::FlagOn,
-       claims_for(Family::Other), {}, false},
+       claims_for(Family::Other), false},
       {"cache_moe_cpu_cold", ZEROMOE_SETTINGS_REF(tun.cache_moe_cpu_cold), 0, Parse::FlagOn,
-       claims_for(Family::Other), {}, false},
+       claims_for(Family::Other), false},
       {"cache_moe_cpu_cold_decode", ZEROMOE_SETTINGS_REF(tun.cache_moe_cpu_cold_decode), 1, Parse::FlagOn,
-       claims_for(Family::Other), {}, false},
+       claims_for(Family::Other), false},
       {"engram_storage_mode", ZEROMOE_SETTINGS_REF(tun.engram_storage_mode), -1, Parse::IntStrict,
-       claims_for(Family::Other), {}, false},
+       claims_for(Family::Other), false},
       {"engram_cache_mb", ZEROMOE_SETTINGS_REF(tun.engram_cache_mb), 0, Parse::IntStrict,
-       claims_for(Family::Other), {}, false},
+       claims_for(Family::Other), false},
       {"preflight_strict", ZEROMOE_SETTINGS_REF(diag.preflight_strict), 0, Parse::FlagOn,
-       kClaimAll, {}, true},
+       kClaimAll, true},
       {"hc_compare", ZEROMOE_SETTINGS_REF(diag.hc_compare), 0, Parse::FlagOn,
-       kClaimAll, {}, true},
+       kClaimAll, true},
       {"prefill_boundary_layer", ZEROMOE_SETTINGS_REF(diag.prefill_boundary_layer), 0, Parse::IntAtoi,
-       kClaimAll, {}, true},
+       kClaimAll, true},
       {"prefill_boundary_first_pos", ZEROMOE_SETTINGS_REF(diag.prefill_boundary_first_pos), 0, Parse::IntStrict,
-       kClaimAll, {}, true},
+       kClaimAll, true},
       {"prefill_boundary_last_pos", ZEROMOE_SETTINGS_REF(diag.prefill_boundary_last_pos), -1, Parse::IntAtoi,
-       kClaimAll, {}, true},
+       kClaimAll, true},
   };
   return t;
 }
@@ -396,14 +374,13 @@ inline const std::vector<Field<long>> &long_fields() {
 inline const std::vector<Field<double>> &real_fields() {
   static const std::vector<Field<double>> t = {
       {"offload_ddr_gib", ZEROMOE_SETTINGS_REF(tun.offload_ddr_gib), -1.0, Parse::RealOrAuto,
-       claims_for(Family::MiMo2, Family::Glm, Family::NemoChonk),
-       {}, false},
+       claims_for(Family::MiMo2, Family::Glm, Family::NemoChonk), false},
       {"offload_pinned_fraction", ZEROMOE_SETTINGS_REF(tun.offload_pinned_fraction), 0.5, Parse::RealOrAuto,
-       claims_for(Family::Glm), {}, false},
+       claims_for(Family::Glm), false},
       {"gpu1_hot_gib", ZEROMOE_SETTINGS_REF(tun.gpu1_hot_gib), 0.0, Parse::RealOrAuto,
-       claims_for(Family::Glm, Family::Qwen, Family::NemoChonk), {}, false},
+       claims_for(Family::Glm, Family::Qwen, Family::NemoChonk), false},
       {"prefill_split", ZEROMOE_SETTINGS_REF(tun.prefill_split), 0.63, Parse::RealOrAuto,
-       claims_for(Family::Glm), {}, false},
+       claims_for(Family::Glm), false},
   };
   return t;
 }
@@ -411,40 +388,39 @@ inline const std::vector<Field<double>> &real_fields() {
 inline const std::vector<Field<std::string>> &text_fields() {
   static const std::vector<Field<std::string>> t = {
       {"offload_usage_file", ZEROMOE_SETTINGS_REF(tun.offload_usage_file), std::string(), Parse::Text,
-       claims_for(Family::MiMo2, Family::Glm, Family::NemoChonk),
-       {}, false},
+       claims_for(Family::MiMo2, Family::Glm, Family::NemoChonk), false},
       {"gpu1_layers", ZEROMOE_SETTINGS_REF(tun.gpu1_layers), std::string(), Parse::Text,
-       claims_for(Family::Glm, Family::Qwen), {}, false},
+       claims_for(Family::Glm, Family::Qwen), false},
       {"usage_record_file", ZEROMOE_SETTINGS_REF(diag.usage_record_file), std::string(), Parse::Text,
-       claims_for(Family::MiMo2, Family::Glm, Family::NemoChonk), {}, true},
+       claims_for(Family::MiMo2, Family::Glm, Family::NemoChonk), true},
       {"diag_dump_dir", ZEROMOE_SETTINGS_REF(diag.diag_dump_dir), std::string(), Parse::Text,
-       claims_for(Family::Qwen), {}, true},
+       claims_for(Family::Qwen), true},
       {"prefill_boundary_dump", ZEROMOE_SETTINGS_REF(diag.prefill_boundary_dump), std::string(), Parse::Text,
-       kClaimAll, {}, true},
+       kClaimAll, true},
       {"decode_logits_dump", ZEROMOE_SETTINGS_REF(diag.decode_logits_dump), std::string(), Parse::Text,
-       kClaimAll, {}, true},
+       kClaimAll, true},
       {"prefill_final_hidden_dump", ZEROMOE_SETTINGS_REF(diag.prefill_final_hidden_dump), std::string(), Parse::Text,
-       kClaimAll, {}, true},
+       kClaimAll, true},
       {"hc_compare_dump", ZEROMOE_SETTINGS_REF(diag.hc_compare_dump), std::string(), Parse::Text,
-       kClaimAll, {}, true},
+       kClaimAll, true},
       {"gpu1_whole_layers", ZEROMOE_SETTINGS_REF(tun.gpu1_whole_layers), std::string(), Parse::Text,
-       claims_for(Family::Qwen), {}, false},
+       claims_for(Family::Qwen), false},
       {"mtp_draft_vocab", ZEROMOE_SETTINGS_REF(tun.mtp_draft_vocab), std::string(), Parse::Text,
-       claims_for(Family::Qwen), {}, false},
+       claims_for(Family::Qwen), false},
       {"assist_cost_us", ZEROMOE_SETTINGS_REF(tun.assist_cost_us), std::string(), Parse::Text,
-       claims_for(Family::Glm, Family::NemoChonk), {}, false},
+       claims_for(Family::Glm, Family::NemoChonk), false},
       {"dense_requant", ZEROMOE_SETTINGS_REF(tun.dense_requant), std::string(), Parse::Text,
-       claims_for(Family::Qwen), {}, false},
+       claims_for(Family::Qwen), false},
       {"remote_experts", ZEROMOE_SETTINGS_REF(tun.remote_experts), std::string(), Parse::Text,
-       claims_for(Family::Qwen), {}, false},
+       claims_for(Family::Qwen), false},
       {"remote_expert_set", ZEROMOE_SETTINGS_REF(tun.remote_expert_set), std::string(), Parse::Text,
-       claims_for(Family::Qwen), {}, false},
+       claims_for(Family::Qwen), false},
       {"offload_mirror", ZEROMOE_SETTINGS_REF(tun.offload_mirror), std::string(), Parse::Text,
-       claims_for(Family::Glm), {}, false},
+       claims_for(Family::Glm), false},
       {"offload_store", ZEROMOE_SETTINGS_REF(tun.offload_store), std::string(), Parse::Text,
-       claims_for(Family::Glm), {}, false},
+       claims_for(Family::Glm), false},
       {"offload_model", ZEROMOE_SETTINGS_REF(tun.offload_model), std::string(), Parse::Text,
-       claims_for(Family::Glm), {}, false},
+       claims_for(Family::Glm), false},
   };
   return t;
 }
@@ -676,94 +652,20 @@ inline const std::vector<Override> &family_overrides() {
 
 namespace detail {
 
-inline bool present(const char *v) { return v && v[0]; }
-
-// Ling runs the shared GLM graph. It inherits the Glm alias namespace and
-// family defaults. The link is one-directional: a Glm run never sees Ling's
-// family overrides.
-inline bool alias_applies(const Alias &a, Family fam) {
-  if (a.all || a.only == fam) return true;
-  return family_inherits(fam, a.only);
-}
-
-// Whether this family's resolver reads the field's TOML key or env aliases.
+// Whether this family's resolver reads the field's TOML key and option.
 // This is wider than `applies` for shared-graph knobs: a Ling run that uses
 // that graph resolves them through Family::Ling even though the adapter list
-// credits the Glm row. A field with no aliases is gated by its claims.
+// credits the Glm row.
 template<class T> inline bool reads(const Field<T> &f, Family fam) {
   return applies(f, fam) ||
          (family_inherits(fam, Family::Glm) && applies(f, Family::Glm));
 }
 
-inline void read_long(const Field<long> &f, Family fam, const EnvView &env, Resolved<long> &out) {
-  bool found = false, any_on = false;
-  for (const Alias &a : f.aliases) {
-    if (!alias_applies(a, fam))
-      continue;
-    const char *v = env(a.env);
-    switch (f.parse) {
-    case Parse::FlagOn:
-      if (present(v)) {
-        if (!found) out.origin = a.env;
-        found = true;
-        any_on = any_on || v[0] == '1';
-      }
-      break;
-    case Parse::FlagUnlessOff:
-      if (present(v)) {
-        out.value = v[0] == '0' ? 0 : 1;
-        out.src = Source::Env; out.origin = a.env;
-        return;
-      }
-      break;
-    case Parse::TriState:
-      if (present(v)) {
-        out.value = v[0] != '0';
-        out.src = Source::Env; out.origin = a.env;
-        return;
-      }
-      break;
-    case Parse::EqualsOne:
-      if (present(v)) {
-        out.value = std::strcmp(v, "1") == 0 ? 1 : 0;
-        out.src = Source::Env; out.origin = a.env;
-        return;
-      }
-      break;
-    case Parse::IntAtoi:
-      if (present(v)) {
-        out.value = std::atoi(v);
-        out.src = Source::Env; out.origin = a.env;
-        return;
-      }
-      break;
-    case Parse::IntStrict:
-      if (present(v)) {
-        char *end = nullptr;
-        errno = 0;
-        const long n = std::strtol(v, &end, 10);
-        if (end != v && *end == '\0' && errno == 0) {
-          out.value = n;
-          out.src = Source::Env; out.origin = a.env;
-        }
-        return; // a malformed value keeps the previous layer, as before
-      }
-      break;
-    default:
-      break;
-    }
-  }
-  if (found) {
-    out.value = any_on ? 1 : 0;
-    out.src = Source::Env;
-  }
-}
-
 } // namespace detail
 
-// Resolves defaults -> family overrides -> TOML -> legacy env -> CLI. Errors (redundant or reasonless
+// Resolves defaults -> family overrides -> TOML -> CLI. Errors (redundant or reasonless
 // overrides, unknown fields) are appended to *err, one per line.
-inline ResolvedSettings resolve_settings(Family fam, const EnvView &env, std::string *err = nullptr,
+inline ResolvedSettings resolve_settings(Family fam, std::string *err = nullptr,
                                          const ConfigValues &config = {},
                                          const CliValues &cli = {}) {
   ResolvedSettings r;
@@ -813,31 +715,7 @@ inline ResolvedSettings resolve_settings(Family fam, const EnvView &env, std::st
     }
   }
 
-  for (const auto &f : long_fields())
-    detail::read_long(f, fam, env, f.ref(r));
-  for (const auto &f : real_fields()) {
-    for (const Alias &a : f.aliases) {
-      if (!detail::alias_applies(a, fam)) continue;
-      if (const char *v = env(a.env); detail::present(v)) {
-        auto &s = f.ref(r);
-        s.value = std::strcmp(v, "auto") == 0 ? -1.0 : std::atof(v);
-        s.src = Source::Env; s.origin = a.env;
-        break;
-      }
-    }
-  }
-  for (const auto &f : text_fields()) {
-    for (const Alias &a : f.aliases) {
-      if (!detail::alias_applies(a, fam)) continue;
-      if (const char *v = env(a.env); detail::present(v)) {
-        auto &s = f.ref(r);
-        s.value = v; s.src = Source::Env; s.origin = a.env;
-        break;
-      }
-    }
-  }
-  // CLI values share the canonical setting parser and apply last, above
-  // compatibility environment aliases and TOML.
+  // CLI values share the canonical setting parser and apply last, above TOML.
   each_field([&](const auto &f) {
     const auto it = cli.find(f.name);
     if (it == cli.end() || !detail::reads(f, fam)) return;
@@ -852,18 +730,6 @@ inline ResolvedSettings resolve_settings(Family fam, const EnvView &env, std::st
       note(message);
     }
   });
-  each_field([&](const auto &f) {
-    for (const Alias &a : f.aliases) {
-      if (!detail::alias_applies(a, fam) || !detail::present(env(a.env))) continue;
-      std::string message = std::string(a.env) + " is a legacy override; use graph_" +
-                            f.name + " in TOML or " + cli_option(f.name);
-      if (cli.contains(f.name))
-        message += " (CLI takes precedence)";
-      else if (config.contains(f.name))
-        message += " (legacy environment takes precedence over TOML)";
-      r.warnings.push_back(std::move(message));
-    }
-  });
   return r;
 }
 
@@ -872,7 +738,7 @@ inline bool validate_config(const ConfigValues &values, const std::vector<Family
   ConfigValues merged = values;
   for (const auto &[name, value] : cli) merged[name] = value;
   // The list is the model's active adapters (plus Other for shared knobs), not
-  // its alias namespace: Ling's shared-graph runs list Glm, native runs do not.
+  // everything it reads: Ling's shared-graph runs list Glm, native runs do not.
   for (const auto &entry : merged) {
     const std::string &name = entry.first;
     bool known = false, supported = false;
@@ -886,13 +752,12 @@ inline bool validate_config(const ConfigValues &values, const std::vector<Family
   }
   if (!error.empty()) return false;
   for (Family family : families)
-    resolve_settings(family, [](const char *) -> const char * { return nullptr; }, &error, merged);
+    resolve_settings(family, &error, merged);
   return error.empty();
 }
 
 inline long prefill_chunk_value(const Resolved<long> &chunk, long engine_chunk, long family_fallback) {
-  if (chunk.src == Source::Env ||
-      ((chunk.src == Source::Toml || chunk.src == Source::Cli) && chunk.value > 0))
+  if ((chunk.src == Source::Toml || chunk.src == Source::Cli) && chunk.value > 0)
     return chunk.value;
   if (engine_chunk > 0) return engine_chunk;
   return chunk.value > 0 ? chunk.value : family_fallback;
@@ -914,7 +779,7 @@ template<class T> inline std::string setting_value(const Field<T> &f, const T &v
 
 inline std::string settings_reference() {
   std::string out = "Advanced graph settings (root TOML keys, before [[gpus]]).\n"
-                    "Precedence: defaults < family < TOML < legacy environment < CLI.\n"
+                    "Precedence: defaults < family < TOML < CLI.\n"
                     "These are not required setup switches. Use the model recipe first.\n"
                     "Families listed below resolve a value for each setting; Ling's shared\n"
                     "GLM graph inherits the glm defaults.\n"
@@ -925,12 +790,9 @@ inline std::string settings_reference() {
     out += "\n  Family defaults:";
     for (Family fam : kFamilies) {
       if (!detail::reads(f, fam)) continue;
-      auto defaults = resolve_settings(fam, [](const char *) -> const char * { return nullptr; });
+      auto defaults = resolve_settings(fam);
       out += " " + std::string(family_name(fam)) + "=" + setting_value(f, f.ref(defaults).value);
     }
-    out += "\n  Legacy env:";
-    for (const auto &a : f.aliases) out += " " + std::string(a.env);
-    if (f.aliases.empty()) out += " (none)";
     out += "\n  CLI: " + cli_option(f.name);
     out += '\n';
   });

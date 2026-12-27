@@ -50,11 +50,6 @@ def main() -> None:
                         help="temporary process cap for this safe run (50..100 GB)")
     parser.add_argument("--native-reference", action="store_true",
                         help="run the host reference path for a paired trace")
-    parser.add_argument("--native-f32-graph", action="store_true",
-                        help="use the native F32 quant hook in graph kernels while keeping native prefill")
-    parser.add_argument("--quantized-graph", action="store_true",
-                        help="run graph expert/dense matmuls on the quantized kernels "
-                             "instead of the exact-F32 parity hook (speed mode)")
     parser.add_argument("--trace-layer", type=int,
                         help="save native/graph activations for one layer")
     parser.add_argument("--trace-pos", type=int, default=0,
@@ -94,19 +89,14 @@ def main() -> None:
               args.emergency_available_gib)
     env = dict(os.environ,
                CUDA_VISIBLE_DEVICES="0,1", NVIDIA_TF32_OVERRIDE="0",
-               LD_LIBRARY_PATH=str(args.backend.resolve()),
-               ZEROMOE_DEEPSEEK_V41_GPU_PREFILL="0" if args.native_reference else "1",
-               ZEROMOE_DEEPSEEK_V41_CACHE_MOE_GRAPH="0" if args.native_reference else "1",
-               ZEROMOE_DEEPSEEK_V41_NATIVE_F32_GRAPH="0" if args.native_reference else "1")
-    if args.native_f32_graph:
-        env["ZEROMOE_DEEPSEEK_V41_NATIVE_F32_GRAPH"] = "1"
-    if args.quantized_graph:
-        env["ZEROMOE_DEEPSEEK_V41_NATIVE_F32_GRAPH"] = "0"
+               LD_LIBRARY_PATH=str(args.backend.resolve()))
+    graph = "0" if args.native_reference else "1"
     if args.trace_layer is not None:
         trace_dir = output / "trace"
         trace_dir.mkdir(parents=True, exist_ok=True)
     print("starting model run", flush=True)
     command = [str(args.binary.resolve()), "--config", str(run_config),
+               "--graph-gpu-prefill", graph, "--graph-cache-moe-graph", graph,
                "--raw-prompt", "--predict", str(args.ngen)]
     if args.trace_layer is not None:
         command.extend(["--trace-dir", str(trace_dir),

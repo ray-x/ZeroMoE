@@ -3478,3 +3478,45 @@ That comparison also showed that ZeroMoE sent Ling's `<role>` tags as plain text
 llama.cpp, following ZeroMoE's 200 tokens, has the same first choice at 193 steps and ZeroMoE's token as its second choice at the other 7 (`docs/models/ling31-flash.md`).
 
 Tests on host B (before the Ling fix): 36 of 40 pass and the native suite passes. `inkling2_attention`, `inkling2_stack`, `cluster_coro` and `server_tests` fail, and four test programs do not build, all as on master.
+
+### ZeroMoE vs Strata on DeepSeek V4.1 Flash 1214, long replies (Host A, 2026-12-27)
+
+ZeroMoE `868cb68f` (clean build) against Strata `464a7bde8` (its latest commit that day), RTX 3090 + RTX 5060 Ti, PCIe gen 3, 125 GiB RAM, CPU governor `performance`.
+The same 107 prompt tokens (a request for a Three.js page), greedy, context 16,384, no draft model, each engine until the model ended its reply. One run per cell, one engine at a time on an
+otherwise idle machine. The Engram table (1214, IQ4_NL) was read over NFS from host B by both.
+
+- ZeroMoE: `--model`, `--engram-model`, `--ctx-size 16384 --predict 14000 --serve`, no config file, no survey; key formats `f8_e4m3`, `fp4_e4m3` and `mxfp4`; the CPU computed no experts.
+- Strata: `--gpus 0,1 --gpu-mode split --max-context 16384 --dspark off`; its CPU computed 29 (IQ1_S) and 48 (IQ1_M) experts per token.
+
+| Model | Engine | prompt | reply tokens | decode tok/s |
+|---|---|---|---|---|
+| GSQ-RCO IQ1_S | ZeroMoE | 2.14 s | 6,122 | 30.22 |
+| GSQ-RCO IQ1_S | Strata | 4.07 s | 5,665 | 26.82 |
+| UD-IQ1_M | ZeroMoE | 2.69 s | 11,711 | 20.56 |
+| UD-IQ1_M | Strata | 5.46 s | 11,318 | 17.94 |
+
+ZeroMoE by 1,000 tokens, IQ1_S: 27.8, 30.2, 32.2, 33.0, 30.4 tok/s. UD-IQ1_M: between 19.4 and 22.8, without a trend.
+
+On 2026-12-26, with hand-written configs without re-pinning, ZeroMoE reached 22.70 and 23.02 tok/s (IQ1_S) and 17.35 (UD-IQ1_M). It now loads 17.0 instead of 39.5 experts per token from RAM
+(UD-IQ1_M: 30.0 instead of 51.4): re-pinning is on, and the expert cache on the RTX 3090 is 16.1 instead of 12.5 GB (15.1 for UD-IQ1_M). Strata was as fast as the day before (26.77 and 17.73).
+
+The replies are not the same text: greedy, but the two UD-IQ1_M replies split after 367 characters. Three of the four pages work (scene drawn, moving, drag and zoom). **ZeroMoE's UD-IQ1_M page
+stays black**: the model argues with itself in code comments and closes the script without an animation loop. Its page of the day before, from the same prompt, does draw. 47% of that page is
+comments, and 40% of Strata's.
+
+**Is ZeroMoE less accurate? No difference found.** UD-IQ1_M read the same 3,806 tokens in both engines (ZeroMoE: decode with forced tokens; Strata: `--score`), same GPUs, Engram table and versions:
+
+| Text | tokens | loss ZeroMoE | loss Strata | same top token | KL |
+|---|---|---|---|---|---|
+| page written by Strata with IQ1_S | 1,300 | 0.2258 | 0.2298 | 98.8% | 0.0015 |
+| page written by ZeroMoE with IQ1_S | 1,300 | 0.2289 | 0.2292 | 99.2% | 0.0016 |
+| `docs/design/model-family-framework.md` | 1,099 | 2.4427 | 2.4441 | 95.7% | 0.0089 |
+| all | 3,699 | 0.8855 | 0.8875 (difference 0.0019 +- 0.0016) | 98.0% | 0.0037 |
+
+No token's loss differs by more than 2. Strata also read the black page and scored its last 1,500 tokens (positions 10,318 to 11,818): it picks ZeroMoE's token at 99.0% of them, and where the
+script closes too early, closing it is its most likely next step as well. The black page is this model file's behavior, not a ZeroMoE error. Not compared: llama.cpp, IQ1_S, a second text at long context.
+
+All pages so far (26 and 27 December, same prompt, tested in a browser): UD-IQ1_M works in 2 of ZeroMoE's 4 finished replies and in both of Strata's, GSQ-RCO IQ1_S in 3 of 4 and in both. Two of
+ZeroMoE's three broken pages predate its tokenizer fix. That is too few pages to rank the engines.
+
+Results: `build_mtp_results/2026-12-27-strata-compare/` (pages, replies and scripts) and `2026-12-27-score-compare/` (`result.txt`, `result-end.txt`, scripts); logs and logits deleted.

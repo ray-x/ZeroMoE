@@ -160,7 +160,6 @@ bool source_configuration_matches(const FullGraph &source, const FullGraph &cand
 bool prepare_expert_source_only(FullGraph &g, const char *tag);
 ggml_tensor *load_full_weight(FullGraph &g, ggml_context *ctx, const std::string &name, bool device_expert, bool routed_expert = false);
 bool packed_gate_up_meta(const StreamingEngine &engine, int layer, PackedGateUpMeta *out);
-double full_graph_resident_gb(const char *name);
 size_t graph_host_live_bytes(const StreamingEngine &engine);
 std::string partial_usage_path(const FullGraph &g);
 PartialExpertLayer *partial_layer(FullGraph &g, int layer);

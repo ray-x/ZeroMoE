@@ -24,6 +24,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 
 #if defined(__APPLE__)
@@ -138,6 +139,26 @@ inline const char *path(const char *name) {
   return v && v[0] ? v : nullptr;
 }
 
+// Every ZEROMOE_* variable set in the process environment.
+inline std::map<std::string, std::string> set_variables() {
+  static constexpr std::string_view kPrefix = "ZEROMOE_";
+#if defined(__APPLE__)
+  char **process_env = *_NSGetEnviron();
+#elif defined(_WIN32)
+  char **process_env = _environ;
+#else
+  char **process_env = environ;
+#endif
+  std::map<std::string, std::string> out;
+  for (char **e = process_env; e && *e; ++e) {
+    const std::string_view entry(*e);
+    const size_t eq = entry.find('=');
+    if (entry.substr(0, kPrefix.size()) == kPrefix && eq != std::string_view::npos)
+      out[std::string(entry.substr(0, eq))] = entry.substr(eq + 1);
+  }
+  return out;
+}
+
 // Prints the effective configuration once per `tag`. `consulted_only=false`
 // also lists every ZEROMOE_* variable the graph code never read (a typo or
 // a knob owned by another module, or one the graph reads later).
@@ -150,22 +171,7 @@ inline void log_effective(const char *tag, bool include_unread = true) {
       return;
   }
   const auto consulted = Registry::get().snapshot();
-  std::map<std::string, std::string> in_env;
-#if defined(__APPLE__)
-  char **process_env = *_NSGetEnviron();
-#elif defined(_WIN32)
-  char **process_env = _environ;
-#else
-  char **process_env = environ;
-#endif
-  for (char **e = process_env; e && *e; ++e) {
-    if (std::strncmp(*e, "ZEROMOE_", 10) != 0)
-      continue;
-    const char *eq = std::strchr(*e, '=');
-    if (!eq)
-      continue;
-    in_env[std::string(*e, static_cast<size_t>(eq - *e))] = eq + 1;
-  }
+  const auto in_env = set_variables();
   LOG_INFO("[GRAPH-CONFIG] %s: %zu ZEROMOE_* variable(s) set, %zu knob(s) "
            "consulted so far\n",
            tag, in_env.size(), consulted.size());

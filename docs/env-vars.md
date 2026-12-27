@@ -3,8 +3,9 @@
 ZeroMoE is configured with a [config file and command-line options](configuration.md), not with environment variables. The variables below are for the API key,
 for comparing runs, and for tracing. They are read when the process starts, or when the traced step runs; set them before starting `zeromoe`.
 
-Older scripts and notes use many other `ZEROMOE_*` names. The engine ignores those without a message. Their replacements, where there is one, are
-`graph_*` settings (`zeromoe --help-settings`).
+Older scripts and notes use many other `ZEROMOE_*` names. The engine ignores those. For Qwen and GLM models, the `[GRAPH-CONFIG]` lines in the log list
+every `ZEROMOE_*` variable that is set and mark those nothing has read so far. Their replacements, where there is one, are `graph_*` settings
+(`zeromoe --help-settings`).
 
 ## Normal use
 
@@ -45,10 +46,10 @@ To write the raw logits of normal decoding, use the option `--graph-decode-logit
 | `ZEROMOE_QWEN4EXP_HOTSET_GROW_OFF` | Qwen: keep the planned number of experts in VRAM instead of filling space left at decode time, so that two runs hold the same ones. |
 | `ZEROMOE_PROBE_DUMP` | Write data for `bench/next_layer_probe_fit.py`, a study of predicting the next layer's experts. |
 
-DeepSeek V4.1 (`ZEROMOE_DSV41_*`), DFlash2 (`ZEROMOE_DFLASH2_*`) and the MLX engine have more trace and reference switches. They are documented where they are read:
+DeepSeek V4.1 (`ZEROMOE_DSV41_*`) and the MLX engine (`ZEROMOE_MLX_*`) have more trace and reference switches. They are documented where they are read:
 
 ```bash
-git grep -n -E 'ZEROMOE_(DSV41|DFLASH2)_' -- core models
+git grep -n -E 'ZEROMOE_(DSV41|MLX)_' -- core models backends
 ```
 
 ## Build options

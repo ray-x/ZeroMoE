@@ -26,7 +26,7 @@ cd "$root"
 MODEL=${GLM_MODEL:?set GLM_MODEL to the model file or first shard}
 STORE=${GLM_STORE:?set GLM_STORE to the expert-store file}
 USAGE=${GLM_USAGE:-$root/docs/ssd-offload/data/glm53flash_usage_combined_old_plus_survey5.txt}
-TOML_SRC=${GLM_TOML:-$root/configs/testing/glm53flash_AJ_IQ2XXS_spread_offload.toml}
+TOML_SRC=${GLM_TOML:?set GLM_TOML to a GLM-5.3-Flash config with model_path and log_path}
 PROMPT='Explain how a mixture-of-experts transformer routes tokens, in a few clear paragraphs.'
 
 wait_idle() {
@@ -70,18 +70,17 @@ if model_count != 1 or log_count != 1:
     raise SystemExit("config must contain one model_path and one log_path")
 Path(sys.argv[2]).write_text(text)
 PY
-  local env=(ZEROMOE_GLM5NEXT_ALLOC_FLOOR_MIB=512
-             CUDA_VISIBLE_DEVICES=0
-             ZEROMOE_DECODE_LOGITS_DUMP="$out/$tag.logits"
+  local env=(CUDA_VISIBLE_DEVICES=0
              ZEROMOE_GENERATED_TOKEN_FILE="$out/$tag.tokens")
-  local graph_args=(--graph-offload-first-layer 3 --graph-offload-ddr-gib 32
+  local graph_args=(--graph-alloc-floor-mib 512 --graph-decode-logits-dump "$out/$tag.logits"
+                    --graph-offload-first-layer 3 --graph-offload-ddr-gib 32
                     --graph-offload-pinned-fraction 0.5
                     --graph-offload-store "$STORE" --graph-offload-model "$MODEL"
                     --graph-offload-usage-file "$USAGE" --graph-offload-async 1)
   case $arm in
     lru) ;;
-    prefetch) env+=(ZEROMOE_GLM5NEXT_PILOT_STAGE=1 ZEROMOE_GLM5NEXT_PILOT_PREFETCH=4); graph_args+=(--graph-pilot-copy 0) ;;
-    stage) env+=(ZEROMOE_GLM5NEXT_PILOT_STAGE=1) ;;
+    prefetch) graph_args+=(--graph-pilot-stage 1 --graph-pilot-prefetch 4 --graph-pilot-copy 0) ;;
+    stage) graph_args+=(--graph-pilot-stage 1) ;;
     lane) graph_args+=(--graph-early-ready 1) ;;  # CPU lane (step 4); baseline binary ignores it
   esac
   printf '%s\n:q\n' "$PROMPT" | env "${env[@]}" \

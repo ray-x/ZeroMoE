@@ -56,7 +56,7 @@ def parse_override(value: str) -> tuple[str, str]:
 
 def parse_env_overrides(values: list[str]) -> dict[str, str]:
     reserved = {
-        "CUDA_VISIBLE_DEVICES", "ZEROMOE_DECODE_LOGITS_DUMP",
+        "CUDA_VISIBLE_DEVICES",
         "ZEROMOE_GENERATED_TOKEN_FILE", "ZEROMOE_TEACHER_FORCE_TOKEN_FILE",
     }
     result = {}
@@ -298,10 +298,10 @@ def main() -> int:
                 if args.context is not None:
                     overrides = [*overrides, f"context_size={args.context}"]
                 cfg_text = make_config(base, name, log_path, args.tokens, topk, usage,
-                                       args.prefill_usage_file, overrides)
+                                       args.prefill_usage_file,
+                                       [*overrides, f"graph_decode_logits_dump={json.dumps(str(logits_path.resolve()))}"])
                 toml_path.write_text(cfg_text)
                 env = common_env.copy()
-                env["ZEROMOE_DECODE_LOGITS_DUMP"] = str(logits_path)
                 env["ZEROMOE_GENERATED_TOKEN_FILE"] = str(generated_path)
                 if forced:
                     env["ZEROMOE_TEACHER_FORCE_TOKEN_FILE"] = str(token_file)

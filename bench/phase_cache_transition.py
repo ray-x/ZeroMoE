@@ -66,7 +66,6 @@ def prepare(model, model_path, directory, isolate_assist=False, gpu0_cache_gb=No
     if model == "mimo":
         text = (ROOT / "configs/bench/mimo26_flash_gsq_rco_3bit_ingraph_dual.toml").read_text()
         profile = ROOT / "bench/profiles/mimo26_combined.usage"
-        env.update(ZEROMOE_DISABLE_ROUTER_BF16="1")
         graph_cli = ["--graph-offload-ddr-gib", "100",
                      "--graph-offload-usage-file", str(profile),
                      "--graph-prefill-chunk", "512"]
@@ -78,7 +77,7 @@ def prepare(model, model_path, directory, isolate_assist=False, gpu0_cache_gb=No
         graph_cli = [
             "--threads", "10",
             "--graph-dynamic-cache", "0",
-            "--graph-gpu-assist", "3",
+            "--graph-gpu-assist-slots", "3",
             "--graph-gpu-assist2-slots", "1",
             "--graph-early-ready", "1",
             "--graph-offload-first-layer", "4",
@@ -94,7 +93,7 @@ def prepare(model, model_path, directory, isolate_assist=False, gpu0_cache_gb=No
         ]
         cap = 95
         if isolate_assist:
-            graph_cli += ["--graph-gpu-assist", "0",
+            graph_cli += ["--graph-gpu-assist-slots", "0",
                           "--graph-gpu-assist2-slots", "0"]
             text = "# phase-validation: adaptive GPU assist disabled in both reference and candidate\n" + text
     text, n_model = re.subn(
@@ -113,15 +112,14 @@ def prepare(model, model_path, directory, isolate_assist=False, gpu0_cache_gb=No
     text = re.sub(r"^pin_file = .*", f'pin_file = "{profile}"', text, flags=re.M)
     config = directory / "test.toml"
     config.write_text(text)
-    return env, config, cap
+    return env, config, cap, graph_cli
 
 
 def run_case(args, name, cache_mib, prompts, teacher_source=None, gpu0_cache_gb=None):
     directory = args.output / name
     directory.mkdir(parents=True, exist_ok=True)
-    env, config, cap = prepare(args.model, args.model_path, directory, args.isolate_assist, gpu0_cache_gb)
-    env.update(ZEROMOE_DECODE_LOGITS_DUMP=str(directory / "current.bin"),
-               ZEROMOE_GENERATED_TOKEN_FILE=str(directory / "current.tokens"))
+    env, config, cap, graph_cli = prepare(args.model, args.model_path, directory, args.isolate_assist, gpu0_cache_gb)
+    env.update(ZEROMOE_GENERATED_TOKEN_FILE=str(directory / "current.tokens"))
     if teacher_source:
         teacher = directory / "teacher"
         teacher.mkdir()
@@ -130,6 +128,7 @@ def run_case(args, name, cache_mib, prompts, teacher_source=None, gpu0_cache_gb=
         env["ZEROMOE_TEACHER_FORCE_REQUEST_DIR"] = str(teacher)
     command = [str(ROOT / "scripts/run_capped.sh"), "--limit-gb", str(cap), "--", str(args.binary),
                "--config", str(config), "--predict", str(args.ngen), "--temp", "0", "--log-file", str(directory / "engine.log"),
+               "--graph-decode-logits-dump", str(directory / "current.bin"),
                "--graph-phase-cache-mib", str(cache_mib), "--graph-phase-cache-reserve-mib", "512",
                *graph_cli]
     samples = []
@@ -235,7 +234,7 @@ def main():
         control = args.control_output.resolve()
         check = args.output / "control-config-check"
         check.mkdir()
-        _, config, _ = prepare(args.model, args.model_path, check, args.isolate_assist)
+        _, config, _, _ = prepare(args.model, args.model_path, check, args.isolate_assist)
         if config.read_text() != (control / "test.toml").read_text():
             raise AssertionError("reused control has a different model/workload configuration")
         for index in range(2):

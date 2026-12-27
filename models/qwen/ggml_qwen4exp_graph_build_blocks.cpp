@@ -117,16 +117,6 @@ ggml_tensor *build_gdn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
   diag("gdn_decay", glog);
   ggml_tensor *beta = ggml_sigmoid(ctx, beta_raw);
   diag("gdn_beta", beta);
-  // GDN sub-phase split (ZEROMOE_QWEN4EXP_DECODE_MARKERS=1): 4 extra marker
-  // nodes per GDN layer at slots 1000+5*layer+k so the attention phase can be
-  // attributed to projections / conv+norm / recurrent core / output projection.
-  const int gdn_slot = 1000 + 6 * layer;
-  const bool gdn_split = g.decode_mode && g.decode_markers_enabled;
-  if (gdn_split &&
-      !build_decode_timing_marker(g, beta, "gdn_sub_proj", gdn_slot + 0))
-    return nullptr;
-
-
   // Materialize the transpose first so the concat sees two contiguous inputs.
   // Concatenating the *view* (ggml_concat(hist, transpose(qkv), 0)) made the
   // generic concat_non_cont kernel walk the transposed source with a stride,
@@ -138,14 +128,8 @@ ggml_tensor *build_gdn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
   if (!conv_in)
     return nullptr;
   diag("gdn_conv_in", conv_in);
-  if (gdn_split &&
-      !build_decode_timing_marker(g, conv_in, "gdn_sub_prep", gdn_slot + 1))
-    return nullptr;
   ggml_tensor *conv = ggml_silu(ctx, ggml_ssm_conv(ctx, conv_in, w_conv));
   diag("gdn_conv", conv);
-  if (gdn_split &&
-      !build_decode_timing_marker(g, conv, "gdn_sub_conv", gdn_slot + 2))
-    return nullptr;
   const size_t row = ggml_row_size(GGML_TYPE_F32, g.conv_dim);
   ggml_tensor *q =
       ggml_view_4d(ctx, conv, g.gdn_hd, g.Hk_gdn, g.S, 1,
@@ -189,9 +173,6 @@ ggml_tensor *build_gdn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
   diag("gdn_q_norm", q);
   diag("gdn_k_norm", k);
   diag("gdn_v", v);
-  if (gdn_split &&
-      !build_decode_timing_marker(g, k, "gdn_sub_norm", gdn_slot + 3))
-    return nullptr;
   glog = ggml_reshape_4d(ctx, glog, 1, g.Hv_gdn, g.S, 1);
   beta = ggml_reshape_4d(ctx, beta, 1, g.Hv_gdn, g.S, 1);
   diag("gdn_state_in", state_in);
@@ -245,9 +226,6 @@ ggml_tensor *build_gdn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
   }
   diag("gdn_output", gdn);
   diag("gdn_core", core);
-  if (gdn_split &&
-      !build_decode_timing_marker(g, core, "gdn_sub_core", gdn_slot + 4))
-    return nullptr;
   // *state_out is kept in the op's own NATIVE layout (ne[0]=k, ne[1]=v; see
   // the gdn_state_transpose_host comment above) because the full-graph
   // decode self-loop feeds this same tensor straight back into
@@ -292,9 +270,6 @@ ggml_tensor *build_gdn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur,
   ggml_tensor *out_input = ggml_reshape_2d(ctx, gated, g.value_dim, g.S);
   ggml_tensor *out = ggml_mul_mat(ctx, w_out, out_input);
   diag("gdn_output_projection", out);
-  if (gdn_split &&
-      !build_decode_timing_marker(g, out, "gdn_sub_out", gdn_slot + 5))
-    return nullptr;
   ggml_tensor *history_view =
       ggml_view_3d(ctx, conv_in, g.d_conv - 1, g.conv_dim, 1,
                    conv_in->nb[1], conv_in->nb[2],

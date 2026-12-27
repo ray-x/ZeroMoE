@@ -20,7 +20,6 @@
 #include "inkling2_graph.hpp"
 #include "inkling2_draft_checkpoint.hpp"
 #include "qwen4exp_graph_mtp.hpp"
-#include "dflash2_draft.hpp"
 #include "qwen/ggml_qwen4exp_graph.hpp"
 #include "glm_graph_mtp.hpp"
 #include "nemochonk_graph_mtp.hpp"
@@ -1296,87 +1295,6 @@ const bool token_loop_diag_enabled =
                                : 0.0)
                        << "ms\n";
     check_hidden_finite("after prefill", hidden_states.data(), hidden_states.size());
-    // DFlash2 drafter acceptance probe: teacher-forced over the prompt using the
-    // taps the graph published (ZEROMOE_DFLASH2_TAPS). Reports per-position
-    // acceptance so the p2 >= 0.55 onboarding gate can be decided.
-    // DFlash2 generated-stream acceptance harness: the tap rows of the prompt
-    // (from the prefill graph) plus one row per generated token, so the
-    // teacher-forced probe runs over the target's own greedy stream instead of
-    // prompt text.
-    const char *df2_stream = std::getenv("ZEROMOE_DFLASH2_STREAM_PROBE");
-    std::vector<float> df2_taps;
-    std::vector<int> df2_toks;
-    if (std::getenv("ZEROMOE_DFLASH2_TAPS") && !prompt_ids.empty()) {
-      std::vector<float> tap_rows;
-      const int D = (int)engine.model_file.architecture_config.hidden;
-      if (qwen4exp_read_dflash2_taps(5, D, tap_rows)) {
-        zeromoe::dflash2::ProbeStats st;
-        std::string perr;
-        if (zeromoe::dflash2::probe_acceptance(tap_rows.data(), 5, D, prompt_ids, st, perr)) {
-          const double n = st.positions ? double(st.positions) : 1.0;
-          double tpp = 1.0;
-          LOG_INFO("[DFLASH2-PROBE] positions=%ld draft_ms=%.2f p1..p7 = %.3f %.3f %.3f %.3f %.3f %.3f %.3f",
-                   st.positions, st.positions ? st.ms_sum / double(st.positions) : 0.0,
-                   st.accepted[0] / n, st.accepted[1] / n, st.accepted[2] / n,
-                   st.accepted[3] / n, st.accepted[4] / n, st.accepted[5] / n,
-                   st.accepted[6] / n);
-          for (int k = 0; k < 7; ++k) tpp += st.accepted[k] / n;
-          LOG_INFO(" tokens/pass~%.2f\n", tpp);
-          LOG_INFO("[DFLASH2-ORACLE] slot k: top1/top4/top16 (truth rank) =");
-          for (int k = 0; k < 7; ++k)
-            LOG_INFO(" %d:%.3f/%.3f/%.3f (mean rank %.1f)", k + 1,
-                     st.topk[k][0] / n, st.topk[k][1] / n, st.topk[k][2] / n,
-                     st.rank_sum[k] / n);
-        } else {
-          LOG_WARN("[DFLASH2-PROBE] %s\n", perr.c_str());
-        }
-      } else {
-        LOG_WARN("[DFLASH2-PROBE] no taps captured\n");
-      }
-      // Gold-context check: the drafter's restricted head on the target's own
-      // pre-head hidden must reproduce the target's greedy next token.
-      std::vector<float> head_rows;
-      const bool have_head = qwen4exp_read_dflash2_head_in(D, head_rows);
-      if (have_head) {
-        if (const char *hp = std::getenv("ZEROMOE_DFLASH2_HEAD_IN_DUMP")) {
-          if (FILE *hf = std::fopen(hp, "wb")) {
-            std::fwrite(head_rows.data(), sizeof(float), head_rows.size(), hf);
-            std::fclose(hf);
-          }
-        }
-      }
-      if (have_head) {
-      // Gold reference: same position, target's own logits argmax vs our head.
-      std::vector<int32_t> tgt_am;
-      if (qwen4exp_read_dflash2_argmax(tgt_am) && !head_rows.empty() &&
-          head_rows.size() >= tgt_am.size() * (size_t)D) {
-        long am = 0, an = 0;
-        std::string aerr;
-        if (zeromoe::dflash2::probe_gold_vs_argmax(head_rows.data(), head_rows.size() / (size_t)D, D, tgt_am, am, an, aerr))
-          LOG_INFO("[DFLASH2-GOLD-ARGMAX] rows=%ld head_match=%.3f\n", an,
-                   an ? double(am) / double(an) : 0.0);
-        else
-          LOG_WARN("[DFLASH2-GOLD-ARGMAX] %s\n", aerr.c_str());
-      }
-      }
-      if (have_head &&
-          head_rows.size() >= prompt_ids.size() * (size_t)D) {
-        long gm = 0, gn = 0;
-        std::string gerr;
-        if (zeromoe::dflash2::probe_gold_head(head_rows.data(), D, prompt_ids, gm, gn, gerr))
-          LOG_INFO("[DFLASH2-GOLD] positions=%ld head_match=%.3f\n", gn,
-                   gn ? double(gm) / double(gn) : 0.0);
-        else
-          LOG_WARN("[DFLASH2-GOLD] %s\n", gerr.c_str());
-      } else {
-        LOG_WARN("[DFLASH2-GOLD] no head_in captured\n");
-      }
-      if (df2_stream && !tap_rows.empty() && tap_rows.size() >= prompt_ids.size() * 5 * (size_t)D) {
-        df2_taps.assign(tap_rows.begin(),
-                        tap_rows.begin() + prompt_ids.size() * 5 * (size_t)D);
-        df2_toks = prompt_ids;
-      }
-    }
     // Snapshot the end-of-prompt state for the next request. Saved AFTER
     // prefill and before any decode token, so the cache always corresponds to
     // exactly this prompt -- decode writes dense KV at positions >= N and
@@ -2063,17 +1981,6 @@ const bool token_loop_diag_enabled =
         engine.full_graph_argmax_target = nullptr;
         if (!engine.qwen4exp_full_graph_failure.empty())
             return;
-        // DFlash2 stream probe: row j must be the taps of the forward whose
-        // input was token j at position j. Read them right after that forward;
-        // reading before it returned the previous position's taps (one-row lag).
-        if (df2_stream) {
-          std::vector<float> row;
-          if (qwen4exp_read_dflash2_taps(5, D, row) && row.size() >= 5 * (size_t)D &&
-              df2_toks.size() == (size_t)pos) {
-            df2_taps.insert(df2_taps.end(), row.begin(), row.begin() + 5 * (size_t)D);
-            df2_toks.push_back(next_token);
-          }
-        }
         if (hc_active && !engine.full_graph_output_ready && !engine.qwen4exp_full_graph_output_ready &&
             !engine.glm5next_full_graph_output_ready &&
             !engine.deepseek_v4_full_graph_output_ready)
@@ -2132,48 +2039,6 @@ const bool token_loop_diag_enabled =
                      diag_vramlog_delta_ms,
                      diag_loop_iter_ms - diag_preproc_ms - diag_embed_ms - token_wall_ms - diag_vramlog_delta_ms);
         }
-    }
-
-    if (df2_stream && df2_toks.size() > 48 && df2_taps.size() >= df2_toks.size() * 5 * (size_t)D) {
-      zeromoe::dflash2::ProbeStats st;
-      std::string perr;
-      if (zeromoe::dflash2::probe_acceptance(df2_taps.data(), 5, D, df2_toks, st, perr)) {
-        const double n = st.positions ? double(st.positions) : 1.0;
-        double tpp = 1.0;
-        for (int k = 0; k < 7; ++k) tpp += st.accepted[k] / n;
-        LOG_INFO("[DFLASH2-STREAM] positions=%ld draft_ms=%.2f p1..p7 = %.3f %.3f %.3f %.3f %.3f %.3f %.3f tokens/pass~%.2f",
-                 st.positions, st.ms_sum / n, st.accepted[0] / n, st.accepted[1] / n,
-                 st.accepted[2] / n, st.accepted[3] / n, st.accepted[4] / n,
-                 st.accepted[5] / n, st.accepted[6] / n, tpp);
-        {
-          std::string ids;
-          const size_t n_prompt = prompt_ids.size();
-          for (size_t k = n_prompt; k < df2_toks.size() && k < n_prompt + 16; ++k) {
-            ids += std::to_string(df2_toks[k]);
-            ids += " ";
-          }
-          LOG_INFO("[DFLASH2-STREAM-TOKENS] first generated: %s", ids.c_str());
-        }
-        {
-          // Rounds a real speculative loop would take over the generated part
-          // only (first anchor = first generated token), per draft-depth cap.
-          std::string line;
-          for (int cap : {1, 2, 3, 4, 5, 7}) {
-            long rounds = 0;
-            const double tpr = zeromoe::dflash2::simulate_rounds(st, prompt_ids.size(), cap, &rounds);
-            char buf[64];
-            std::snprintf(buf, sizeof(buf), " cap%d=%.3f(%ld)", cap, tpr, rounds);
-            line += buf;
-          }
-          LOG_INFO("[DFLASH2-STREAM-ROUNDS] generated-only tokens/round (rounds):%s", line.c_str());
-        }
-        LOG_INFO("[DFLASH2-STREAM-ORACLE] slot top1/top4/top16/outside-vocab:");
-        for (int k = 0; k < 7; ++k)
-          LOG_INFO(" %d:%.3f/%.3f/%.3f/%.3f", k + 1, st.topk[k][0] / n,
-                   st.topk[k][1] / n, st.topk[k][2] / n, st.outside[k] / n);
-      } else {
-        LOG_WARN("[DFLASH2-STREAM] %s", perr.c_str());
-      }
     }
 
     if (inkling_follow_blocks)

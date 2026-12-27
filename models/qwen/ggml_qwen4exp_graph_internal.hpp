@@ -93,7 +93,6 @@ inline bool full_graph_decode_enabled_for_engine(const StreamingEngine &engine) 
 struct Qwen4ExpCudaHostNodeContext;
 struct Qwen4ExpGpuStageContext;
 struct Qwen4ExpUsageTrackContext;
-struct Qwen4ExpMarkerContext;
 struct Qwen4ExpHostNodeCpuExecutionGuard;
 struct Qwen4ExpHostNodeCpuActivityGuard;
 struct FullGraph;
@@ -216,10 +215,6 @@ ggml_tensor *hc_combine(FullGraph &g, ggml_context *ctx, ggml_tensor *residual, 
 ggml_tensor *build_shared(FullGraph &g, ggml_context *ctx, ggml_tensor *cur, int layer, ggml_tensor *gate, ggml_tensor *up, ggml_tensor *down, ggml_tensor *scalar_gate);
 void gdn_state_transpose_host(float *dst, const float *src, int hd, int Hv);
 ggml_tensor *build_gdn(FullGraph &g, ggml_context *ctx, ggml_tensor *cur, int layer, ggml_tensor *w_qkv, ggml_tensor *w_gate, ggml_tensor *w_alpha, ggml_tensor *w_beta, ggml_tensor *w_dt, ggml_tensor *w_a, ggml_tensor *w_conv, ggml_tensor *w_norm, ggml_tensor *w_out, ggml_tensor *hist_in, ggml_tensor *state_in, ggml_tensor **state_out, ggml_tensor **hist_out);
-// Diagnostic decode marker (owner: ZEROMOE_QWEN4EXP_DECODE_MARKERS=1); no-op
-// when disabled. Also used inside build_gdn for the GDN sub-phase split.
-bool build_decode_timing_marker(FullGraph &g, ggml_tensor *src,
-                                const char *name, int slot);
 ggml_tensor *build_full_attention(FullGraph &g, ggml_context *ctx, ggml_tensor *cur, int layer, ggml_tensor *w_q, ggml_tensor *w_k, ggml_tensor *w_v, ggml_tensor *w_qn, ggml_tensor *w_kn, ggml_tensor *w_o, ggml_tensor **k_cache, ggml_tensor **v_cache);
 ggml_tensor *build_full_attention_decode( FullGraph &g, ggml_context *ctx, ggml_tensor *cur, int layer, ggml_tensor *w_q, ggml_tensor *w_k, ggml_tensor *w_v, ggml_tensor *w_qn, ggml_tensor *w_kn, ggml_tensor *w_o, ggml_tensor *k_storage, ggml_tensor *v_storage);
 bool prepare_ple_embedding(FullGraph &g, std::vector<float> &embedding, int S, int pos_base, const int *token_ids);
@@ -441,23 +436,6 @@ struct Qwen4ExpUsageTrackContext {
   // Per-layer hot-set membership (empty = layer has no static split).
   std::vector<std::vector<uint8_t>> hot_mask;
   uint64_t token_count = 0;
-};
-
-// Diagnostic-only token-boundary markers (env:
-// ZEROMOE_QWEN4EXP_DECODE_MARKERS=1). Each marker is a one-element CPY node
-// placed at a semantic boundary of the decode graph (LM-head input, logits
-// output); the ggml-cuda host-node weak hook replaces the copy itself with a
-// cudaEventRecord, so the event lands at that node's exact position on the
-// compute stream without copying or changing any value. Reading the two
-// events after the per-token synchronize splits the device side of the token
-// boundary (LM head vs. everything before it vs. the drain that follows) from
-// the host-side setup the host timestamps already cover.
-struct Qwen4ExpMarkerContext {
-  static constexpr uint64_t kMagic = 0x514d41524b455231ull; // "QMARKER1"
-  uint64_t magic = kMagic;
-  const char *name = "";
-  int slot = -1;
-  cudaEvent_t event = nullptr;
 };
 
 struct Qwen4ExpHostNodeCpuExecutionGuard {
@@ -805,17 +783,6 @@ std::vector<std::tuple<int, ggml_tensor *>> layer_input_taps;
   cudaEvent_t stage_compute_start_event = nullptr;
   cudaEvent_t stage_compute_end_event = nullptr;
   ggml_tensor *stage_route_ids = nullptr;
-
-  // Diagnostic decode token-boundary markers -- see Qwen4ExpMarkerContext.
-  // All null/false and zero-cost when ZEROMOE_QWEN4EXP_DECODE_MARKERS is unset.
-  bool decode_markers_enabled = false;
-  std::vector<std::unique_ptr<struct Qwen4ExpMarkerContext>> decode_markers;
-  // Host-recorded positions on the graph stream: immediately before the graph
-  // replay is submitted, and immediately after the scheduler synchronize
-  // returns. Together with the marker events they give the device span of the
-  // replay and the drain that the host waits through after submitting.
-  cudaEvent_t decode_submit_event = nullptr;
-  cudaEvent_t decode_sync_event = nullptr;
 
   // Decode graphs reuse state buffers from a source graph while keeping
   // each ggml tensor handle local to its own context.

@@ -46,6 +46,9 @@ A cost of a few µs per layer is ~1% of the window. Count per-layer operations, 
 
 ## How to find these (measurement playbook)
 
+`ZEROMOE_QWEN4EXP_DECODE_MARKERS` and `ZEROMOE_QWEN4EXP_COLD_FUSED_TIMING` were removed on 2026-12-27; the last commit that has them
+is `8e648dae`. The `nsys` steps still work.
+
 - **Lane breakdown:** `ZEROMOE_QWEN4EXP_DECODE_MARKERS=1` prints `[QWEN4EXP-WINDOW-LANES] wait/cpu/gap` and
   `[QWEN4EXP-WINDOW-TAIL]`. `gap` is host time from one lane exit to the next lane start. It contains the merge
   upload, the scheduler and the next graph launch.
@@ -186,9 +189,8 @@ These were deleted once their A/B was settled. The kept behaviour is the default
     device wait node, the epoch and doorbell kernels, and the CUDA driver-library link.
   - Kept: its fork export kernel, now in `kernels/math/zm_lane_export.cu`.
 
-The diagnostics stay: probe and tensor dumps, `ZEROMOE_QWEN4EXP_DECODE_MARKERS`, `ZEROMOE_TARGET_HEAD_SUBSET_VERIFY`,
-`ZEROMOE_TREE_PROBE`, the DFlash2 onboarding harness (`ZEROMOE_DFLASH2_CHECK`, `_DRAFT`, `_TARGET`, `_VOCAB`, `_TAPS`,
-`_STREAM_PROBE`), and the profiling switches.
+The Qwen probe dumps (`ZEROMOE_QWEN4EXP_PROBE_*`) stay. Removed on 2026-12-27: the decode markers, the CPU expert timing, the
+output head check (`ZEROMOE_TARGET_HEAD_SUBSET_VERIFY`, `_SUPPORT_DUMP`) and the DFlash2 onboarding harness (`ZEROMOE_DFLASH2_*`).
 
 ## Remaining headroom (not done)
 

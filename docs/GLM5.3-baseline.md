@@ -24,7 +24,8 @@ with a 74 GiB pool. Prefill 12.4-13.5 tok/s on the 426-token prompt (target 10).
 ## 2. Configuration
 
 Config file: `configs/bench/glm53/glm53_dsa_core5060_retarget.toml` (`host_ram_gb = 100.0`, `ram_pinned_budget_gb = 80.0`, `freeze_usage_stats = true`, global_topn pin strategy).
-Environment recipe (set by `bench/glm53/run_ab.sh` + `run_dsa_graph2gpu.sh`):
+Environment recipe of the time. These variables no longer exist; the settings that replaced them are in
+[models/glm53.md](models/glm53.md):
 
 | Variable | Value | Role |
 |---|---|---|
@@ -114,8 +115,6 @@ asynchronous eviction (46), balanced drive split (-12%), larger 3090 hot set (do
 
 ## 7. Reproduce
 
-    bench/glm53/run_ab.sh <tag> ZEROMOE_GLM5NEXT_GPU1_HOT_GIB=22 OFFLOAD_DDR_GIB=64 NGEN=80 \
-      ZEROMOE_GLM5NEXT_PILOT_PREFETCH=3 ZEROMOE_GLM5NEXT_PILOT_STAGE=3 \
-      ZEROMOE_GLM5NEXT_MODEL_DIRECT=1 # ZEROMOE_OFFLOAD_RETARGET is on by default
+    bench/glm53/run_ab.sh <tag> gpu1-hot-gib=22 offload-ddr-gib=64 pilot-prefetch=3 pilot-stage=3   # NGEN=80 is the default
 
 Check `nvidia-smi`/`pgrep` first (`bench/glm53/preflight.sh` does it), run under `systemd-run --scope -p MemorySwapMax=0`, and judge text coherence as well as tok/s.

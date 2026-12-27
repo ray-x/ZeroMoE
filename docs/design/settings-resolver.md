@@ -6,7 +6,7 @@ CPU threads use the process-wide `-t/--threads` option. Profile pins and capabil
 remain design proposals. User-facing behavior and commands: [configuration guide](../configuration.md).
 The sections below describe the broader target design, not all shipped behavior.
 Code: `models/graph/graph_settings.hpp`
-(pure), `graph_settings_global.hpp` (real env/CLI binding + `[SETTINGS]` log), `tests/test_graph_settings.cpp`. Detail for rollout steps 0–1 of
+(pure), `graph_settings_global.hpp` (process-wide values + `[SETTINGS]` log), `tests/test_graph_settings.cpp`. Detail for rollout steps 0–1 of
 `docs/design/model-family-framework.md` (§4.2, §5). Assumes the sparse-pin proposal: a profile stores
 only measured fields, everything else follows live defaults, and a version-plus-hash drift check
 guards it. If the R4 owner rejects that, §7 gives the fallback. Extends `docs/execution-profile-spec.md`
@@ -188,17 +188,15 @@ a rebase pass over all profiles.
 ## 9. Step 1 as built
 
 * Migrated: MiMo graph settings and Ling's graph-specific settings are now canonical TOML/CLI fields;
-  their family-prefixed environment aliases were removed. GLM aliases remain and apply to Ling when
-  it uses the shared GLM graph.
+  their environment aliases were removed, and later those of the other families.
 * `Family` names the model, not the graph implementation. `Family::Glm` covers GLM-5.x and
-  GLM-DSA; `Family::Ling` inherits Glm family defaults and aliases because Ling's shared graph
+  GLM-DSA; `Family::Ling` inherits Glm family defaults because Ling's shared graph
   uses the GLM implementation. Ling no longer has duplicate `ZEROMOE_LING_*` graph-tuning aliases.
-* Capability is declared per field (`Field::claims`), not inferred from aliases. TOML acceptance
+* Capability is declared per field (`Field::claims`). TOML acceptance
   uses the model's active adapter list: a Ling run that uses the shared graph lists `Family::Glm`,
-  while the native Ling graph does not claim the GLM offload knobs. Alias visibility for
-  TOML/env resolution is tracked separately (`detail::reads`).
-* Remaining environment aliases keep their old parse (strict strtol, atoi, on-unless-0). These aliases
-  are being retired in favor of the canonical TOML/CLI surface.
+  while the native Ling graph does not claim the GLM offload knobs. Which settings a family
+  resolves is tracked separately (`detail::reads`).
+* The environment is not a source any more: the alias table, `EnvView` and `Source::Env` were removed on 2026-12-27.
 * Not migrated: the `ZEROMOE_MIMO2_INGRAPH_MOE` / `_FULL_GRAPH` gates (feature gates, not tunables),
   GLM's other ~45 knobs, Ling's retired native/hybrid graph gates (removed 2026-10-29), `ZEROMOE_LING_NO_*_CACHE_ALIAS`.
 * Ling's chunk: TOML/CLI value wins; otherwise the engine's prefill batch or 2048. The default stays

@@ -16,11 +16,12 @@ for r in $(seq 1 "$rounds"); do
   for arm in $order; do
     t=${tag}_${arm}_$r
     if [ "$arm" = A ]; then extra=($a); else extra=($b); fi
-    extra+=(ZEROMOE_DECODE_LOGITS_DUMP="$out/$t.logits" ZEROMOE_GENERATED_TOKEN_FILE="$out/$t.tokens")
+    extra+=(--graph-decode-logits-dump "$out/$t.logits" ZEROMOE_GENERATED_TOKEN_FILE="$out/$t.tokens")
     echo "== $t: ${extra[*]}"; "$here/glm_decode_profile.sh" "$bin" "$t" "${extra[@]}" | tail -1
   done
 done
 for r in $(seq 1 "$rounds"); do
+  [ -s "$out/${tag}_A_$r.logits" ] || { echo "round $r: no logits written, nothing compared"; continue; }
   cmp -s "$out/${tag}_A_$r.logits" "$out/${tag}_B_$r.logits" && cmp -s "$out/${tag}_A_$r.tokens" "$out/${tag}_B_$r.tokens" \
     && echo "round $r: logits+tokens IDENTICAL" || echo "round $r: DIFFER"
 done

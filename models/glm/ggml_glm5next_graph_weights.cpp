@@ -178,15 +178,6 @@ bool packed_gate_up_meta(const StreamingEngine &engine, int layer,
   return true;
 }
 
-double full_graph_resident_gb(const char *name) {
-  const char *v = zeromoe::graphcfg::env(name);
-  if (!v || !v[0])
-    return 0.0;
-  char *end = nullptr;
-  const double gb = std::strtod(v, &end);
-  return end != v && *end == '\0' && gb > 0.0 ? gb : 0.0;
-}
-
 size_t graph_host_live_bytes(const StreamingEngine &engine) {
   size_t total = 0;
   const auto add = [&total](size_t bytes) {

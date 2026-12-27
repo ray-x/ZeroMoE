@@ -52,77 +52,11 @@ class Draft final : public zeromoe::spec::Drafter {
   void reset() override;
   bool draft(int anchor_token, int anchor_pos, DraftResult &out) override;
 
-  // Gold-context check: output_norm -> restricted head -> argmax on an external
-  // D-wide hidden state (e.g. the target's own pre-head hidden).
-  bool head_argmax(const float *hidden_D, int &token);
-
-  // The last block's post-output_norm hidden, [D, block slots] row-major per
-  // slot (slot 0 first). Diagnostic for comparing with the target's own hidden.
-  bool last_hidden(std::vector<float> &out);
-
-  // The last block's restricted-head logits, [n_sub, block slots] row-major per
-  // slot. Used by the acceptance probe for oracle@k and per-slot ranks.
-  bool last_logits(std::vector<float> &out, int &n_sub);
-
-  // Index of a full-vocabulary token in the restricted draft vocabulary, or -1
-  // when the token is outside it (the head cannot propose it).
-  int sub_index(int token) const;
-
   struct Impl;
 
  private:
   explicit Draft(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
 };
-
-// Teacher-forced acceptance probe (harness for the p2 gate). `taps` holds
-// rows * n_taps * n_embd floats, row i being position i's taps. For every
-// position it injects the taps, drafts a block from tokens[i] and compares the
-// block against tokens[i+1..]. Loads the drafter from ZEROMOE_DFLASH2_DRAFT /
-// ZEROMOE_DFLASH2_TARGET (and ZEROMOE_DFLASH2_VOCAB) once.
-struct ProbeStats {
-  long positions = 0;
-  // Prefix-consistent acceptance at depth k: slot k matched AND every earlier
-  // slot matched. accepted[k] is the count at depth k (0-based slot index).
-  long accepted[8] = {0};
-  // Oracle bounds: is the true token of slot k inside the restricted head's top
-  // 1 / 4 / 16? topk[k][j] counts slot k with the truth at rank <= {1,4,16}.
-  long topk[8][3] = {{0}};
-  // Sum of the true token's rank per slot (for a mean-rank diagnostic).
-  long rank_sum[8] = {0};
-  // Truth outside the restricted draft vocabulary entirely: no candidate set can
-  // contain it, so this is a hard ceiling of the vocab restriction.
-  long outside[8] = {0};
-  double ms_sum = 0.0;  // total draft() wall time, for the per-round cost
-  // Accepted chain length (0..block_size) of the block drafted from anchor
-  // position i, for every position with a truth; -1 where none was measured.
-  // Used to simulate speculative rounds (each round jumps chain + 1).
-  std::vector<int> chain_len;
-};
-
-// Simulated greedy speculative decoding over positions [first, chain_len.size()):
-// each round drafts from the current anchor, accepts min(chain, max_draft)
-// proposals plus the target's own token. Returns tokens per round (verify
-// pass); rounds_out receives the round count.
-double simulate_rounds(const ProbeStats &stats, size_t first, int max_draft,
-                       long *rounds_out = nullptr);
-bool probe_acceptance(const float *taps, int n_taps, int n_embd,
-                      const std::vector<int> &tokens, ProbeStats &stats,
-                      std::string &err);
-
-// Gold-context check: apply the drafter's restricted head to the target's own
-// pre-head hidden states (head_in, one n_embd row per position) and compare the
-// argmax with the next token. A high rate exonerates the head gather and the
-// vocabulary mapping, leaving the taps/block as the suspects.
-bool probe_gold_head(const float *head_in, int n_embd,
-                     const std::vector<int> &tokens, long &matches, long &n,
-                     std::string &err);
-
-// Gold reference without the prompt-text confound: compare the drafter's
-// restricted head on the target's pre-head hidden against the target's own
-// logits argmax for the same position(s).
-bool probe_gold_vs_argmax(const float *head_in, size_t head_rows_n, int n_embd,
-                          const std::vector<int32_t> &target_argmax,
-                          long &matches, long &n, std::string &err);
 
 }  // namespace zeromoe::dflash2

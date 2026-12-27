@@ -123,16 +123,9 @@ struct GraphCore {
   // position back to its token id before the sampler sees it.
   std::vector<int32_t> head_subset_ids;
   // DFlash2 drafter taps: the D-wide hyper-connection-mixed layer input at the
-  // requested layers, published as graph outputs when ZEROMOE_DFLASH2_TAPS is set.
+  // draft's target layers, published as graph outputs when a DFlash2 draft is loaded.
   std::vector<std::pair<int, ggml_tensor *>> dflash2_taps;
-  // Target pre-head hidden (post output_norm) for the DFlash2 gold-context check.
-  ggml_tensor *dflash2_head_in = nullptr;
-  ggml_tensor *dflash2_argmax = nullptr;   // target's own logits argmax (gold ref)
   ggml_tensor *greedy_argmax = nullptr;    // S=1 decode: logits argmax for greedy plain decode
-  // Diagnostic (ZEROMOE_TARGET_HEAD_SUBSET_VERIFY=1): the full-vocabulary head
-  // built beside the subset head, so the window can prove the subset rows are
-  // bit-identical on the same inputs.
-  ggml_tensor *head_verify_logits = nullptr;
   ggml_tensor *attn_mask = nullptr;      // [S, S], causal mask
   ggml_tensor *decode_indices = nullptr; // [1], I32 KV row
   ggml_tensor *positions = nullptr;      // [S], I32 token positions

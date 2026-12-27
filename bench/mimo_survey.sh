@@ -14,7 +14,7 @@ MODE=${1:?survey|eval|long} PROFILE=${2:?profile path}
 BIN=${3:-./build/zeromoe}
 CONFIG=configs/bench/mimo26_flash_gsq_rco_3bit_ingraph_dual.toml
 BASE_PROFILE=.zeromoe_usage_mimo26_gsq_rco3
-COMMON=(ZEROMOE_DISABLE_ROUTER_BF16=1 CUDA_VISIBLE_DEVICES=0,1)
+COMMON=(CUDA_VISIBLE_DEVICES=0,1)
 mkdir -p logs
 case $MODE in
   survey)
