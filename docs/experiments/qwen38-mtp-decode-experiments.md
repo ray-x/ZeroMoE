@@ -116,6 +116,7 @@ Verdict: **adopted** (in the code), **rejected** (measured, reverted), **kept of
 | Curated draft vocabulary (`graph_mtp_draft_vocab`, Speedy's 106,299-id list, §27.25) | +2-4%; acceptance unchanged on the suite | adopted (bench config) | Target verifies every token, so output cannot change |
 | Variable-width verify windows (1-4 tokens chosen by draft confidence, §27.33) | 77.77 -> 74.02 / 74.90 tok/s | rejected | Narrowing loses tokens on cycles that would have accepted; the 4-token sibling graph needs about 1.9 GiB of hot set |
 | Draft prompt window (`graph_mtp_prompt_window`, draft catches up on only the last N prompt tokens) | Prefill draft cost bounded | adopted | |
+| Top-p without sorting the vocabulary (2026-12-27, `core/top_p.hpp`): one vectorised pass, then a sort of the few tokens that can belong to the set | Temperature 0.7, 3 drafts, UD-Q2_0, RTX 3090, 200 tokens: story 65.4 -> 49.1 ms per cycle (35.8 -> 45.0 tok/s), btree 56.0 -> 42.7 (43.9 -> 55.5). 0.66 ms per call against 22.7 ms for a full sort of 248,320 tokens | adopted | No effect at temperature 0 |
 
 ## What is left, and what to expect
 

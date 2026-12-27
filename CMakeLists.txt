@@ -156,6 +156,13 @@ add_executable(mtp_speculation_test EXCLUDE_FROM_ALL
 target_include_directories(mtp_speculation_test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/models/graph ${CMAKE_CURRENT_SOURCE_DIR}/models/spec)
 
+add_executable(top_p_test EXCLUDE_FROM_ALL tests/test_top_p.cpp)
+target_include_directories(top_p_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/core)
+if(NOT MSVC)
+    target_compile_options(top_p_test PRIVATE -fopenmp-simd)
+endif()
+add_test(NAME top_p COMMAND top_p_test)
+
 add_executable(block_speculation_test EXCLUDE_FROM_ALL
     tests/test_block_speculation.cpp)
 target_include_directories(block_speculation_test PRIVATE
