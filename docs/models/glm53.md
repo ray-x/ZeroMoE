@@ -239,6 +239,19 @@ holds all its experts, so decode reads nothing from disk. Decode **3.7-3.8 tok/s
 two single-host placements also differ). Logit-level parity across placements is not measured yet.
 Evidence: `build_mtp_results/2026-11-24-glm53-two-host/`.
 
+## Started from the model path (2026-12-27)
+
+`zeromoe --model /path/to/GLM-5.3-GGUF-align` sets itself up: dense layers on the faster GPU, the most used experts in the VRAM of both, a RAM pool that
+leaves 24 GiB free, and the rest read from the drive one layer ahead. On the same 80 tokens the same placement with a batch of 63 decodes as fast as the recipe
+below (1.66 tok/s each, host A). The setup uses batches of 512 instead, which costs some of that (1.3-1.7 tok/s expected, not timed) but reads a
+1,430-token prompt in two minutes. Numbers and logs: `configs/bench/perf-baselines.md`, "GLM 5.3 (the full model) from its model path".
+
+- **The recipe reads long prompts one token at a time.** Its batch defaults to 63 and batching starts at 64: add `graph_prefill_chunk = 128` or `-ub 512`.
+- **The recipe needs its script.** Without `--graph-offload-usage-file` it starts with no experts in VRAM (1.01 tok/s).
+- **Fastest on one machine:** the store of cold experts on a second NVMe drive (`--graph-offload-store`, split reads; 1.86 against 1.72 tok/s on 2026-11-24).
+  It is a 51 GiB file, so the automatic setup does not create or look for it.
+- `graph_pilot_copy = true` could hang or use a stale expert until the fix of 2026-12-27 (`models/graph/copy_pool.hpp`).
+
 ## Canonical recipe
 
 ```bash

@@ -1,3 +1,4 @@
+#include <tuple>
 // Native test harness: tests_config (split from tests/native/main_test.cpp).
 #include "native_tests.hpp"
 
@@ -51,7 +52,41 @@ bool test_qwen_prefill_state_handoff_config() {
              config.qwen4exp_prefill_state_handoff ==
                  (setting.find("true") != std::string::npos);
     }
-    EngineConfig::write_sample(config_path);
+    // kv_cache_type: the trained formats, one format for every part, or one per part.
+    for (const auto &[line, window, index] : {std::tuple{"", "f8_e4m3", "mxfp4"}, std::tuple{"kv_cache_type = \"turboquant5\"\n", "turboquant5", "turboquant5"},
+                                              std::tuple{"kv_cache_type = \"f8_e4m3/turboquant5/iq4_nl\"\n", "f8_e4m3", "iq4_nl"}}) {
+        std::ofstream(config_path) << "model_path = \"/test/model.gguf\"\n" << line << "[advanced]\nmem_guard_warn_mb = 12345\npin_threshold = 3\n";
+        EngineConfig config;
+        ok = config.load(config_path) && config.dsv41_kv_window_format == window && config.dsv41_kv_index_format == index &&
+             config.mem_guard_warn_mb == 12345 && config.pin_threshold == 8 && ok;  // a retired name is ignored
+    }
+    std::ofstream(config_path) << "model_path = \"/test/model.gguf\"\nkv_cache_type = \"f8_e4m3/mxfp4\"\n";
+    EngineConfig two_parts;
+    ok = !two_parts.load(config_path) && ok;
+    std::ofstream(config_path) << "model_path = \"/test/model.gguf\"\nmoe_cache_cpu_share = 0.25\nspec_dflash2_gate = 0.38\n"
+                                  "graph_mtp_cpu_experts = true\nmtp_draft_device = 1\n";
+    EngineConfig kept;  // a file that does not name an automatic value must not reset it
+    ok = kept.load(config_path, [](EngineConfig &c) {
+             c.qwen4exp_option_b_selected_layers = {3, 4, 5};
+             c.qwen4exp_option_b_global_top_k = 99;
+             c.prefill_batch_tokens = 1234;
+         }) && kept.qwen4exp_option_b_selected_layers.size() == 3 && kept.qwen4exp_option_b_global_top_k == 99 &&
+         kept.prefill_batch_tokens == 1234 && ok;
+    EngineConfig overrides;
+    ok = overrides.load(config_path) && overrides.moe_cache_cpu_share == 0.25 && overrides.spec_draft_p_min == 0.38 &&
+         overrides.spec_draft_cpu_moe == 1 && overrides.mtp_draft_device == 1 && ok;
+    for (const char *name : {"spec_draft_device", "mtp_draft_device", "dspark_device"}) {
+        std::ofstream(config_path) << "model_path = \"/test/model.gguf\"\n" << name << " = 1\n";
+        EngineConfig draft;
+        ok = draft.load(config_path) && draft.mtp_draft_device == 1 && ok;
+    }
+    for (const char *line : {"moe_cache_cpu_share = 1.5\n", "spec_draft_p_min = 1.0\n", "spec_draft_cpu_moe = \"maybe\"\n"}) {
+        std::ofstream(config_path) << "model_path = \"/test/model.gguf\"\n" << line;
+        EngineConfig wrong;
+        ok = !wrong.load(config_path) && ok;
+    }
+    ok = zeromoe::is_user_setting("context_size") && !zeromoe::is_user_setting("mem_guard_warn_mb") && zeromoe::is_retired_setting("pin_threshold") && ok;
+    EngineConfig::write_starter(config_path);
     EngineConfig sample;
     ok = sample.load(config_path) && !sample.qwen4exp_prefill_state_handoff && ok;
     std::remove(config_path);

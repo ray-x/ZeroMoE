@@ -3,8 +3,30 @@
 - **Arch / family:** `qwen4exp` → `Qwen4Exp`. 48 layers, hybrid Gated-DeltaNet + full attention,
   low-rank hyper-connections, PLE n-gram embedding, 512-expert softmax-gated MoE + shared expert.
 - **Model:** `/path/to/models/qwen3.8-flash-next/UD-IQ1_M/Qwen3.8-Flash-Next-UD-IQ1_M-00001-of-00003.gguf`
-- **Placement (split 22/26):** 22 layers GPU-resident, 26 layers CPU (`cpu_affinity_layers`),
-  `qwen4exp_cpu_gpu_overlap = true`.
+- **Placement (split 22/26):** 22 layers GPU-resident, 26 layers CPU (`cpu_affinity_layers`).
+  CPU and GPU layers overlap (always on).
+
+## Starting without a config
+
+`zeromoe --model <file>` is enough (RTX 3090 + RTX 5060 Ti, both PCIe 3.0, 6-core CPU, one run each unless noted, 2026-12-26; only the 3090 is used). Prompt of about 1,550 tokens, 128 forced tokens.
+
+| File | Setup | Prompt tok/s | Decode tok/s |
+|---|---|---|---|
+| UD-Q2_0 | model path only | 391-400 | 47.8-50.4 (4 runs) |
+| UD-Q2_0 | `configs/bench/qwen38-flash-q2_0exps-plain.toml` | 418-434 | 50.3-51.6 |
+| UD-IQ3_XXS | model path only | 305 | 37.5 |
+
+With the MTP draft `mtp-Qwen3.8-Flash-Next-shared-Q4_K_M.gguf` (3 draft tokens; UD-Q2_0, 1,569-token prompt, 200 tokens of the same text, greedy, one run
+each, 2026-12-27; without a draft 52.0 tok/s and 4.6 s to the first token):
+
+| Draft | First token after | Decode tok/s |
+|---|---|---|
+| on the RTX 3090 (automatic) | 6.2-6.3 s | 57.7-58.6 |
+| on the RTX 3090, its experts on the CPU (`--spec-draft-cpu-moe`) | 7.5 s | 59.3 |
+| on the RTX 5060 Ti (`--spec-draft-device 1`) | 7.9 s | 59.6 |
+| on the RTX 5060 Ti, its experts on the CPU | 8.7 s | 57.7 |
+
+Decode is the same within noise, so the draft stays where the prompt is fastest.
 
 ## Canonical recipe (decode baseline)
 
@@ -33,8 +55,7 @@ VRAM workspace.
 
 ## Tricks applied (why)
 
-- **Split 22/26** instead of all-GPU: the 24 GiB card cannot hold all 48 layers; CPU overlaps GPU
-  via `qwen4exp_cpu_gpu_overlap`.
+- **Split 22/26** instead of all-GPU: the 24 GiB card cannot hold all 48 layers; CPU overlaps GPU.
 - **10 threads, not 12:** the CPU part is barrier-bound; a thread sharing a core with another
   process stalls the whole pool (`docs/qwen-decode-baselines-2026-10-16.md` §"Why 10 threads").
 
@@ -81,7 +102,7 @@ engine.
 plain / 18-57 MTP on host A (linux 6.18.60 LTS, driver 620.70.06): the decode CPU threadpool pinned one worker to every
 logical CPU, and the spinning decode thread, CUDA threads and four prefetch workers polling every 200 us preempted
 them (2,000+ involuntary switches per worker per 20 s; lane CPU mean 17-31 ms/token against a 1.1 ms median). The
-pool now leaves two logical CPUs free (`qwen4exp_decode_cpu_threads`, 0 = logical - 2) and idle prefetch workers
+pool now leaves two logical CPUs free (logical - 2) and idle prefetch workers
 block instead of polling. Unmodified configs, 5 reps + warmup: plain **58.63, 59.87** (2 x 5 reps, 54.72-60.89), MTP **65.93** (60.29-66.27)
 at 28 cycles (34.7 ms/cycle; the Nov 14 run was 35.1 ms/cycle at 25 cycles on a different free-running text).
 Logs: `build_mtp_results/2026-11-26-qwen38-mtp-regression/fix-{plain,mtp}/`. Current baseline with environment, MTP

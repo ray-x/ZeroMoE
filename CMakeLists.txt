@@ -91,6 +91,9 @@ add_test(NAME memory_reserve COMMAND memory_reserve_test)
 add_executable(link_balance_test tests/test_link_balance.cpp)
 target_include_directories(link_balance_test PRIVATE models/graph)
 add_test(NAME link_balance COMMAND link_balance_test)
+add_executable(miss_balance_test tests/test_miss_balance.cpp)
+target_include_directories(miss_balance_test PRIVATE models/graph)
+add_test(NAME miss_balance COMMAND miss_balance_test)
 add_executable(copy_pool_test tests/test_copy_pool.cpp)
 target_include_directories(copy_pool_test PRIVATE models/graph)
 target_link_libraries(copy_pool_test PRIVATE Threads::Threads)
@@ -990,6 +993,9 @@ if(GGML_CUDA)
     add_executable(zeromoe
         core/main.cpp
         core/engine_runner.cpp
+        core/engine_runner_facts.cpp
+        core/hardware_facts.cpp
+        core/auto_setup.cpp
         core/engine_runner_model.cpp
         core/engine_runner_cache.cpp
         core/engine_runner_dense.cpp
@@ -1335,6 +1341,19 @@ add_executable(vram_dynamic_slot_plan_test EXCLUDE_FROM_ALL
 target_include_directories(vram_dynamic_slot_plan_test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME vram_dynamic_slot_plan COMMAND vram_dynamic_slot_plan_test)
+
+# Finding a model's companion files by name.
+add_executable(sidecar_files_test EXCLUDE_FROM_ALL tests/test_sidecar_files.cpp)
+target_include_directories(sidecar_files_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME sidecar_files COMMAND sidecar_files_test)
+
+# Expert surveys the automatic setup falls back to.
+set_source_files_properties(core/auto_setup.cpp PROPERTIES COMPILE_DEFINITIONS "ZEROMOE_SURVEY_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/data/usage\"")
+
+# Automatic setup: the plan for described machines.
+add_executable(auto_setup_test EXCLUDE_FROM_ALL tests/test_auto_setup.cpp)
+target_include_directories(auto_setup_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME auto_setup COMMAND auto_setup_test)
 
     if(ZEROMOE_USE_GGML_CUDA)
         add_executable(phase_alias_numerics_test EXCLUDE_FROM_ALL tests/test_phase_alias_numerics.cpp)

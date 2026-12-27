@@ -118,6 +118,7 @@ std::expected<void, std::string> EngineRunner::validate_expert_placement() {
   LOG_STREAM_INFO() << execution_scope << " prefill="
                     << prefill_policy.reason << "; decode="
                     << decode_policy.reason << "\n";
+  if (graph_owns_experts) return {};  // the warnings below are about the engine's own cache, which this graph does not use
 
   const bool mixed = vram_slots > 0 && ram_slots > 0 &&
                      vram_slots < total_slots;

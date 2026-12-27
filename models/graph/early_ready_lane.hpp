@@ -12,6 +12,7 @@
 // Owned by the graph builder of whichever model uses it (Qwen4Exp Option-B,
 // GLM5NEXT SSD offload). Optional extras (next-layer prediction, VRAM staging)
 // are Qwen-only and left null elsewhere.
+#include "miss_balance.hpp"
 #include "weak_symbol.hpp"
 #include <algorithm>
 #include <cmath>
@@ -955,7 +956,12 @@ struct EarlyReadyLane {
     int32_t assisted[2][8];
     int n_assisted[2] = {0, 0};
     int64_t assist_launch_us[2] = {0, 0}, cpu_graph_us = 0;
-    if ((n_tok == 1 || (assist_window_ok && n_rows <= 256)) && expert_planes && n_owned > 1 &&
+    const double cpu_share = zeromoe::graph::moe_cache_cpu_share();
+    // The only missing expert of a layer goes to the CPU, unless a copy is faster than the CPU or the user asks for copies.
+    const bool copy_single = cpu_share >= 0.0 ? cpu_share < 1.0
+                                              : balanced_assist && ((assists[0].graph && balance_cost_us[1] < balance_cost_us[0]) ||
+                                                                    (assists[1].graph && balance_cost_us[2] < balance_cost_us[0]));
+    if ((n_tok == 1 || (assist_window_ok && n_rows <= 256)) && expert_planes && n_owned > (copy_single ? 0 : 1) &&
         (assists[0].graph || assists[1].graph)) {
       const auto is_pending = [&](int32_t e) {
         for (int32_t p : pending) if (p == e) return true;
@@ -966,13 +972,15 @@ struct EarlyReadyLane {
       for (int j = 0; j < n_owned; ++j) n_ready += !is_pending(owned[j]);
       int cursor = n_owned - 1;
       int taken = 0;
-      if (balanced_assist) {
+      if (balanced_assist || cpu_share >= 0.0) {
         // Greedy makespan: pending (still loading) and unpinned experts stay on the CPU.
         int load[3] = {n_owned - n_ready, 0, 0};
         for (; cursor >= 0; --cursor) {
           if (is_pending(owned[cursor])) continue;
           int best = 0;
           double best_t = (load[0] + 1) * balance_cost_us[0];
+          if (cpu_share >= 0.0)  // the user's share decides between CPU and copy, the costs only between the GPUs
+            best_t = zeromoe::graph::cpu_share_takes(cpu_share, load[0], n_owned - 1) ? 0.0 : 1.0e300;
           for (int a = 0; a < 2; ++a) {
             Assist &A = assists[a];
             if (!A.graph || n_assisted[a] >= std::min(A.slots, 8)) continue;

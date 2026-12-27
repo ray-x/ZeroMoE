@@ -375,18 +375,20 @@ void qwen4exp_graph_mtp_prefill_begin(StreamingEngine &engine) {
   }
 
   qwen4exp_mtp::Options options;
-  options.device = engine.gpu_device_id >= 0 ? engine.gpu_device_id : 0;
+  options.device = engine.draft_device();
   options.capacity = engine.max_t;
   // Two draft rows per submission only at depth 1: there the rebuild is almost
   // always exactly (catch-up, next proposal), so one replay covers it. At depth
   // >= 2 the drafting rows are sequential and a wider graph only pads them.
   options.tokens = engine.mtp_draft_tokens >= 2 ? 1 : 2;
   options.device_budget = qwen4exp_mtp_draft_budget_bytes(engine, options.capacity);
+  options.cpu_experts = engine.draft_cpu_experts;
+  options.cpu_threads = engine.omp_max_threads;
   constexpr size_t kDecodeAdmissionHeadroom = size_t{1} << 30;
   size_t free_bytes = 0, total_bytes = 0;
-  if (cudaSetDevice(options.device) != cudaSuccess ||
-      cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess ||
-      free_bytes < options.device_budget + kDecodeAdmissionHeadroom) {
+  const bool measured = cudaSetDevice(options.device) == cudaSuccess && cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess;
+  cudaSetDevice(engine.model_device());  // the draft may live on another GPU
+  if (!measured || free_bytes < options.device_budget + kDecodeAdmissionHeadroom) {
     LOG_INFO("[MTP-GRAPH-PREFETCH] skipped: free=%.2f GiB, need at least %.2f GiB "
              "for draft budget plus decode-graph headroom; build will run after prefill\n",
              static_cast<double>(free_bytes) / (1024.0 * 1024.0 * 1024.0),
@@ -499,15 +501,18 @@ bool qwen4exp_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
   }
   const auto create_sync = [&]() {
     qwen4exp_mtp::Options options;
-    options.device = engine.gpu_device_id >= 0 ? engine.gpu_device_id : 0;
+    options.device = engine.draft_device();
     options.capacity = max_position;
     options.tokens = engine.mtp_draft_tokens >= 2 ? 1 : 2;
     options.device_budget = qwen4exp_mtp_draft_budget_bytes(engine, options.capacity);
+    options.cpu_experts = engine.draft_cpu_experts;
+    options.cpu_threads = engine.omp_max_threads;
     // The engine outlives this call; the draft only borrows it.
     std::shared_ptr<StreamingEngine> borrowed(std::shared_ptr<void>(), &engine);
     const auto draft_setup_started = std::chrono::steady_clock::now();
     error.clear();
     runtime = qwen4exp_mtp::create(borrowed, options, error);
+    cudaSetDevice(engine.model_device());  // the draft may live on another GPU
     factory_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - draft_setup_started).count();
     if (runtime) runtime_ms = runtime->memory().total_setup_ms;
@@ -724,11 +729,12 @@ bool qwen4exp_graph_dflash2_run(StreamingEngine &engine, RAMSafetyManager &ram_m
     std::string load_err;
     for (const auto &shard : engine.model_file.shard_paths) {
       draft = zeromoe::dflash2::Draft::load(engine.dflash2_model_path, shard,
-                                            engine.gpu_device_id >= 0 ? engine.gpu_device_id : 0,
+                                            engine.draft_device(),
                                             load_err, engine.dflash2_vocab,
                                             engine.dflash2_weights);
       if (draft) break;
     }
+    cudaSetDevice(engine.model_device());  // the draft may live on another GPU
     if (!draft) {
       error = "DFlash2 draft load failed: " + load_err;
       return false;

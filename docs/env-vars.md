@@ -56,17 +56,17 @@ decode default to the graph; placement uses TOML `graph_device_expert_layers` /
 
 | Variable | Set to | Effect |
 | --- | --- | --- |
-| ~~`ZEROMOE_QWEN4EXP_FULL_GRAPH`~~ | removed | Full-graph prefill is the default. TOML `qwen4exp_full_graph = false` is the only opt-out; set the decode key false too for a fully layered fallback. |
-| ~~`ZEROMOE_QWEN4EXP_FULL_GRAPH_DECODE`~~ | removed | Full-graph decode is the default. TOML `qwen4exp_full_graph_decode = false` keeps graph prefill and selects layered decode. |
+| ~~`ZEROMOE_QWEN4EXP_FULL_GRAPH`~~ | removed | The full graph is always used for prefill. |
+| ~~`ZEROMOE_QWEN4EXP_FULL_GRAPH_DECODE`~~ | removed | The full graph is always used for decode. |
 | `ZEROMOE_QWEN4EXP_PREFILL_CHUNK` | Removed 2026-10-30 | Use llama.cpp-compatible `-ub/--ubatch-size` or TOML `prefill_batch_tokens`; the default remains whole-prompt prefill. |
-| `ZEROMOE_QWEN4EXP_PREFILL_OP_OFFLOAD` | Removed 2026-10-30 | Use shared TOML `graph_prefill_op_offload` or `--graph-prefill-op-offload`; the Qwen family default remains on. |
+| `ZEROMOE_QWEN4EXP_PREFILL_OP_OFFLOAD` | Removed 2026-10-30 | Use shared TOML `graph_prefill_op_offload` or `--graph-prefill-op-offload`; unset, Qwen copies experts to the GPU for prompt batches of 256 tokens or more. |
 | `ZEROMOE_QWEN4EXP_PREFILL_DEVICE_STATE` | unset | With TOML `qwen4exp_prefill_state_handoff = true`, set to `0` to keep zero-state inputs on host and upload them for prefill. This lower-VRAM fallback is disabled for prompt-cache/MTP and incompatible staging paths. |
-| `ZEROMOE_GGML_GPU_ROUTER` | Removed 2026-10-30 | Use TOML `moe_ggml_gpu_router`; this Qwen4Exp-only switch selects GPU router/top-k, while `false` keeps the host router. |
-| `ZEROMOE_GDN_PROJ_GGML` | Removed 2026-10-30 | Use TOML `gdn_proj_ggml = true` to enable fused GDN projections. The per-call CPU/GGML fallback remains. |
-| `ZEROMOE_GDN_FULL_GGML` | Removed 2026-10-30 | Use TOML `gdn_full_ggml = true` for the full GDN GGML graph; it requires `gdn_proj_ggml = true`. |
-| `ZEROMOE_HC_GGML` | Removed 2026-10-30 | Use TOML `hc_ggml = true` to select the Qwen4Exp GGML HC path; the CPU implementation remains the default and fallback. |
+| `ZEROMOE_GGML_GPU_ROUTER` | Removed 2026-10-30 | Always on for Qwen 3.8. |
+| `ZEROMOE_GDN_PROJ_GGML` | Removed 2026-10-30 | Always on for Qwen 3.8. |
+| `ZEROMOE_GDN_FULL_GGML` | Removed 2026-10-30 | Always on for Qwen 3.8. |
+| `ZEROMOE_HC_GGML` | Removed 2026-10-30 | Always on for Qwen 3.8. |
 | `ZEROMOE_QWEN_CPU_THREADS` | Removed 2026-10-29 | Use the shared `-t/--threads` option for CPU work across models. |
-| `ZEROMOE_QWEN4EXP_HOST_NODE` | off | Use the host-node CPU/GPU schedule (`flag_on`). Measured in [runtime-settings.md](runtime-settings.md). |
+| `ZEROMOE_QWEN4EXP_HOST_NODE` | off | Has no effect since `qwen4exp_cpu_offload` was removed (it was slower: [runtime-settings.md](runtime-settings.md)). |
 | `ZEROMOE_QWEN_HOST_NODE_THREADS` | Removed 2026-10-29 | Host-node CPU workers now share the global `-t/--threads` limit. |
 | `ZEROMOE_CUDA_SCHEDULE` | `auto` (`blocking` when `ZEROMOE_QWEN4EXP_HOST_NODE=1`) | CUDA synchronisation: `auto`, `blocking` or `spin`. Other values select the default. |
 | `ZEROMOE_QWEN4EXP_EXPERT_PROMOTION` | Removed 2026-10-30 | Use TOML `expert_promotion` (`off`/`observe`/`on`); graph-native MTP enables promotion automatically. |

@@ -28,6 +28,7 @@ enum class DecodeMissStrategy : int {
   H2D = 0,
   Cpu = 1,
   Split = 2,
+  Balance = 3,  // miss_balance.hpp: the CPU or the GPU link that would finish first
 };
 
 inline std::optional<DecodeMissStrategy>
@@ -35,6 +36,7 @@ parse_decode_miss_strategy(std::string_view value) {
   if (value == "h2d") return DecodeMissStrategy::H2D;
   if (value == "cpu") return DecodeMissStrategy::Cpu;
   if (value == "split") return DecodeMissStrategy::Split;
+  if (value == "balance") return DecodeMissStrategy::Balance;
   return std::nullopt;
 }
 
@@ -44,6 +46,7 @@ inline bool decode_miss_uses_cpu(DecodeMissStrategy strategy,
   case DecodeMissStrategy::H2D: return false;
   case DecodeMissStrategy::Cpu: return true;
   case DecodeMissStrategy::Split: return (ddr_miss_ordinal & 1U) == 0;
+  case DecodeMissStrategy::Balance: return false;  // the caller asks MissBalance
   }
   return false;
 }

@@ -195,8 +195,8 @@ is **off by default, because it does not pay**: with expert swapping it is betwe
 spec_type = "draft-mtp"
 spec_draft_model = "/path/to/mtp-NemoChonk-Flash-422B-A24B-Preview-MXFP4.gguf"
 spec_draft_n_max = 1
-# graph_mtp_cpu_experts = true   # draft experts in DDR: 1.2 GiB instead of 6.8 GiB of VRAM, 7 ms instead of 3.5 ms per draft pass
-# mtp_draft_device = 1           # default: the second GPU
+# spec_draft_cpu_moe = true   # draft experts in DDR: 1.2 GiB instead of 6.8 GiB of VRAM, 7 ms instead of 3.5 ms per draft pass
+# spec_draft_device = 1           # default: the second GPU
 ```
 
 **With expert swapping** (same six prompts x 200 tokens, draft on the second GPU, one value per launch):
@@ -306,6 +306,18 @@ Dense weights, hot experts, the RAM pool and the MTP draft are read with `O_DIRE
 `models/graph/direct_weight_loader.hpp`). Before, about 28 GiB of mapped file pages stayed in memory while the 96 GiB pool filled, and the memory guard
 stopped 4 of 6 launches from host A's local disk. Now 5 of 5 start there in about 50 s with 12 GiB free. The MTP draft was still loaded through a mapping
 at first, which stopped one of two launches on host B; with direct reads 3 of 3 start.
+
+## Starting without a config (2026-12-27)
+
+`zeromoe --model <file>` sets up what `configs/nemochonk-flash.toml` sets by hand, with a context of 16,384 instead of 8,192 tokens and the expert
+survey from `data/usage/nemochonk-flash.usage`. The cost split between CPU and GPU comes from the measured machine: "250,500,500" us on host B
+with the RTX 3090 alone (the config has "280,500,1000"). The CPU part is timed with four experts in one operation; one at a time it came out as 350.
+
+Prompt of 1,466 tokens, 100 tokens, host B, RTX 3090 alone, one run each: 142.6 tok/s prefill and 20.63 tok/s decode, against 150.8 and 20.89 with
+the config. Without automatic setup the same command gave 51.2 and 10.78.
+On host A with both GPUs (RTX 3090 + RTX 5060 Ti), the same prompt and 200 tokens: 158.7 tok/s prefill and 19.48 tok/s decode, one run;
+the lowest free VRAM was 368 MiB on the RTX 3090 and 2,009 MiB on the RTX 5060 Ti. That run still used the older CPU timing ("350,500,900").
+With the new CPU timing, host B, three runs: 131, 145 and 151 tok/s prefill; decode as before (21.1 tok/s without the first step, 21.15 before).
 
 ## Host B notes
 

@@ -28,10 +28,10 @@ public:
                 const bool cpu_lane =
                     zeromoe::graphsettings::active_settings().tun.cache_moe_cpu_cold_decode.value != 0;
                 const int strategy = mode == "h2d" ? 0 : mode == "cpu" ? 1 :
-                                     mode == "split" ? 2 : mode == "auto" ? (cpu_lane ? 2 : 0) : -1;
+                                     mode == "split" ? 2 : mode == "balance" ? 3 : mode == "auto" ? (cpu_lane ? 2 : 0) : -1;
                 if (strategy < 0)
                     throw ApiError(400,
-                        "deepseek_v41_decode_moe_strategy must be auto, h2d, cpu, or split");
+                        "deepseek_v41_decode_moe_strategy must be auto, h2d, cpu, split, or balance");
                 if (strategy != 0 &&
                     zeromoe::graphsettings::active_settings().tun.cache_moe_cpu_cold_decode.value == 0)
                     throw ApiError(400,

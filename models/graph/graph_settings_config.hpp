@@ -1,6 +1,7 @@
 #pragma once
 
 #include "graph_settings.hpp"
+#include <cstdio>
 #include <type_traits>
 
 namespace zeromoe::graphsettings {
@@ -20,6 +21,11 @@ bool collect_config(const Document &doc, ConfigValues &values, std::string &erro
     const auto &value = entry.second;
     if (!key.starts_with("graph_")) continue;
     const auto name = key.substr(6);
+    if (name == "mtp_cpu_experts") continue;  // now the root setting spec_draft_cpu_moe
+    if (is_retired_graph_setting(name)) {
+      std::fprintf(stderr, "[CONFIG] ignored, %s was removed: ZeroMoE always uses its built-in value\n", key.c_str());
+      continue;
+    }
     bool known = false;
     each_field([&](const auto &f) {
       if (name != f.name) return;

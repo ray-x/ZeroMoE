@@ -79,9 +79,7 @@ bool decode_hot_budget(const StreamingEngine &engine, int kv_capacity,
   // Graph-native MTP builds its draft head after the trunk decode graph. Its
   // weights, KV and workspace are a hard 3 GiB budget, so the expert set must
   // leave that much free or the draft build fails after prefill.
-  if (engine.mtp_enabled)
-    out.reserve_bytes = sat_add(out.reserve_bytes,
-                                qwen4exp_mtp_draft_budget_bytes(engine, engine.max_t));
+  out.reserve_bytes = sat_add(out.reserve_bytes, qwen4exp_mtp_reserve_bytes(engine));
   out.reserve_bytes = out.reserve_bytes > qwen4exp_decode_reserve_trim_bytes() ? out.reserve_bytes - qwen4exp_decode_reserve_trim_bytes() : 0;
   // The decode arenas stay allocated while the next request prefills, so the prefill graph's workspace (a near-constant
   // ~1.7 GiB for short chunks with op offload) has to fit beside them. MTP's draft reserve happened to cover it; plain
@@ -376,13 +374,10 @@ void plan_expert_vram_split(FullGraph &g) {
   // measured 91.4 -> 79.3 GiB H2D and 1,081.8 -> 1,205.5 tok/s at 15.6K when
   // the hot set was disabled. Skip it whenever op-offload is the expert path.
   const bool prefill_op_offload =
-      qwen4exp_prefill_op_offload_enabled() &&
+      qwen4exp_prefill_op_offload_for(*g.engine, g.S) &&
       g.engine->qwen4exp_gpu_stage_layers.empty() &&
       !g.engine->qwen4exp_cpu_offload;
-  // Opt-in for measuring whether the current scheduler avoids copying the
-  // resident expert rows again when it stages the cold branch.
-  if (option_b_prefill_phase && prefill_op_offload &&
-      !zeromoe::graphcfg::env("ZEROMOE_QWEN4EXP_EXPERIMENT_PREFILL_SURVEY_OFFLOAD")) {
+  if (option_b_prefill_phase && prefill_op_offload) {
     LOG_INFO("[OPTION-B] prefill hot set skipped: op-offload already copies "
              "the routed experts to the device\n");
     return;
@@ -485,7 +480,7 @@ void plan_expert_vram_split(FullGraph &g) {
         if (probe_dump_active)
           fixed_reserve += kProbeDumpReserve;
         const bool prefill_op_offload =
-            qwen4exp_prefill_op_offload_enabled() &&
+            qwen4exp_prefill_op_offload_for(*g.engine, g.S) &&
             g.engine->qwen4exp_gpu_stage_layers.empty() &&
             !g.engine->qwen4exp_cpu_offload;
         size_t workspace =
@@ -1133,7 +1128,7 @@ void plan_expert_vram_split(FullGraph &g) {
     // The batch workspace is 2.7 MiB/token with GPU op-offload and 8 MiB/token
     // when the cold experts run on the CPU; budgeting the wrong one either
     // starves the batch or wastes VRAM the hotset could use.
-    const bool prefill_op_offload = qwen4exp_prefill_op_offload_enabled();
+    const bool prefill_op_offload = qwen4exp_prefill_op_offload_for(*g.engine, g.S);
     const double workspace = static_cast<double>(
         estimate_prefill_workspace_bytes(g.S, prefill_op_offload));
     if (mem == cudaSuccess && free_b > 0) {

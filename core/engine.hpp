@@ -20,6 +20,7 @@
 #include "memory_guard.hpp"  // MemoryGuard::allocation_blocked() -- see ensure_slab_capacity
 #include "family_ops.hpp" // FamilyOps -- see StreamingEngine::family_ops below
 #include "moe_execution_strategy.hpp"
+#include "miss_balance.hpp"
 #include "dsv4_compressed_attention.hpp" // Dsv4CompressedLayerState -- see StreamingEngine::dsv4_compressed below
 #include <cuda_runtime.h>
 #include <sys/mman.h>
@@ -438,6 +439,7 @@ public:
     // DeepSeek V4.1 DDR-miss mode, reloaded at API request boundaries for
     // strategy A/B tests without rebuilding the model or cache pools.
     std::atomic<int> dsv41_decode_moe_miss_strategy{0};
+    zeromoe::graph::MissBalance miss_balance;  // rates measured at startup; used by the thread that runs the graph
     int dsv41_miss_upload_device = -1;  // preferred CUDA device for decode-miss uploads (-1: round robin)
     bool dsv41_decode_upload_eft = false;  // pick the GPU whose copy_stream finishes the H2D earliest
     int dsv41_decode_cpu_reuse_window = 64;  // decode-token window for CPU-miss reuse logging
@@ -1012,7 +1014,10 @@ public:
     // Graph-native Qwen4Exp MTP (EngineConfig::mtp_graph). Implies
     // qwen4exp_wide_export so the full graph publishes the draft's inputs.
  bool mtp_graph_native = false;
+    bool draft_cpu_experts = false;  // EngineConfig::spec_draft_cpu_moe, resolved
     int mtp_draft_device = -1;  // see EngineConfig::mtp_draft_device
+    int model_device() const { return gpu_device_id >= 0 ? gpu_device_id : 0; }
+    int draft_device() const { return mtp_draft_device >= 0 ? mtp_draft_device : model_device(); }
     // Block-drafter (DFlash2) feature capture. glm_feature_layers lists the trunk layers whose
     // HC-collapsed outputs the graphs export; each position's row is
     // glm_feature_layers.size() * hidden floats, concatenated in listed order.
@@ -1687,7 +1692,7 @@ public:
         int n_layers = model_file.architecture_config.n_layers;
         int n_exp = model_file.architecture_config.n_experts;
         if (n_layers <= 0 || n_exp <= 0) {
-            fprintf(stderr, "[FATAL] unpacked_expert_format=true but architecture_config has "
+            fprintf(stderr, "[WARN] one tensor per expert but architecture_config has "
                             "n_layers=%d n_experts=%d -- cannot validate, refusing to run\n",
                     n_layers, n_exp);
             return false;
@@ -1760,7 +1765,7 @@ public:
                 const GGUFTensor *gM, *uM, *dM;
                 if (!unpacked_expert_geometry(l, e, gb, ub, db, gM, uM, dM)) {
                     if (found == 0) break;  // no experts in this layer at all -- fine, e.g. a dense-only layer
-                    fprintf(stderr, "[FATAL] unpacked_expert_format=true: layer %d expert %d is missing "
+                    fprintf(stderr, "[WARN] one tensor per expert: layer %d expert %d is missing "
                                     "one or more of ffn_{gate,up,down}.%d.weight (found %d/%d experts for "
                                     "this layer before this gap) -- incomplete repack, not a valid "
                                     "'aligned unpacked' model. Stopping before any real read.\n",
@@ -1775,20 +1780,19 @@ public:
                     layer_mixed = true;   // real, expected for a mixed-precision layer -- not fatal
                 }
                 if (!unpacked_expert_is_tight(*gM, *uM, *dM)) {
-                    fprintf(stderr, "[FATAL] unpacked_expert_format=true: layer %d expert %d's "
+                    fprintf(stderr, "[WARN] one tensor per expert: layer %d expert %d's "
                                     "gate/up/down are not physically contiguous on one file (likely split "
                                     "across a repack output-shard boundary) -- a single-DMA read of THIS "
                                     "expert requires it to be tight, regardless of what size any other "
                                     "expert in the layer is. Re-run gguf_tool pack --unpack with a larger "
-                                    "--max-shard-gb so no expert straddles a shard boundary, or set "
-                                    "unpacked_expert_format=false and use the default --align-only packed "
-                                    "format instead. Stopping before any real read.\n",
+                                    "--max-shard-gb so no expert straddles a shard boundary, or use the "
+                                    "default --align-only packed format.\n",
                             l, e);
                     return false;
                 }
             }
             if (found > 0 && found != n_exp) {
-                fprintf(stderr, "[FATAL] unpacked_expert_format=true: layer %d has only %d/%d experts "
+                fprintf(stderr, "[WARN] one tensor per expert: layer %d has only %d/%d experts "
                                 "present -- incomplete repack. Stopping.\n",
                         l, found, n_exp);
                 return false;

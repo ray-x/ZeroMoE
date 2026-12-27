@@ -263,6 +263,9 @@ std::expected<void, std::string> EngineRunner::run() {
     return result;
   if (auto result = load_model(); !result)
     return result;
+  measure_setup_facts();
+  if (config.plan_only)
+    return {};
   if (auto result = resolve_cuda_moe_graph_policy(); !result)
     return result;
   apply_expert_preload_default();
@@ -339,7 +342,6 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
     return std::unexpected(e.what());
   }
   engine.drop_expert_pages = config.drop_pages;
-  engine.unpacked_expert_format = config.unpacked_expert_format;
   engine.prefill_warm_via_prefetcher = config.prefill_warm_via_prefetcher;
   engine.qwen_ram_preload_all_experts = config.ram_preload_all_experts;
   engine.qwen4exp_graph_expert_vram_budget_gb =
@@ -453,10 +455,11 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
   engine.inkling_draft_checkpoint = config.inkling_draft_checkpoint;
   engine.inkling_expert_placement = config.inkling_expert_placement;
   {
-    // "auto": split DDR misses between the CPU lane and uploads when the lane is on, else upload every miss.
+    // "auto": split DDR misses between the CPU lane and uploads when the lane is on, else upload every miss. "balance"
+    // (automatic setup): a miss goes to the CPU or the GPU link that finishes it first.
     const std::string &want = config.deepseek_v41_decode_moe_strategy;
     const bool cpu_lane = zeromoe::graphsettings::active_settings().tun.cache_moe_cpu_cold_decode.value != 0;
-    const int strategy = want == "cpu" ? 1 : want == "split" ? 2 : want == "auto" && cpu_lane ? 2 : 0;
+    const int strategy = want == "cpu" ? 1 : want == "split" ? 2 : cpu_lane && want == "balance" ? 3 : cpu_lane && want == "auto" ? 2 : 0;
     engine.dsv41_decode_moe_miss_strategy.store(strategy, std::memory_order_relaxed);
   }
   engine.dsv41_strategy_test_isolation =
@@ -471,19 +474,6 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
   engine.attn_qabsorb_gpu_max_vram_gb = config.attn_qabsorb_gpu_max_vram_gb;
   engine.attn_score_gpu = config.attn_score_gpu;
   engine.qwen4exp_gdn_conv_gpu = config.qwen4exp_gdn_conv_gpu;
-  engine.qwen4exp_router_pilot = config.qwen4exp_router_pilot;
-  engine.qwen4exp_router_pilot_k = config.qwen4exp_router_pilot_k;
-  engine.qwen4exp_router_pilot_prefetch = config.qwen4exp_router_pilot_prefetch;
-  engine.qwen4exp_router_pilot_prefetch_k =
-      config.qwen4exp_router_pilot_prefetch_k;
-  engine.qwen4exp_router_pilot_prefetch_exclude_layers =
-      config.qwen4exp_router_pilot_prefetch_exclude_layers;
-  engine.qwen4exp_router_pilot_predict_layers =
-      config.qwen4exp_router_pilot_predict_layers;
-  engine.qwen4exp_router_pilot_skip_fully_cached =
-      config.qwen4exp_router_pilot_skip_fully_cached;
-  engine.qwen4exp_router_pilot_skip_prefetch_excluded_layers =
-      config.qwen4exp_router_pilot_skip_prefetch_excluded_layers;
   engine.qwen4exp_decode_ggml_moe = config.qwen4exp_decode_ggml_moe;
   engine.qwen4exp_decode_device_hc = config.qwen4exp_decode_device_hc;
   engine.qwen4exp_decode_batch_stage = config.qwen4exp_decode_batch_stage;
@@ -495,25 +485,7 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
   engine.qwen4exp_cpu_gpu_overlap_max_layers =
       config.qwen4exp_cpu_gpu_overlap_max_layers;
   engine.qwen4exp_cpu_shared_device = config.qwen4exp_cpu_shared_device;
-  engine.qwen4exp_cpu_offload = config.qwen4exp_cpu_offload;
-  engine.qwen4exp_cpu_offload_layers = config.qwen4exp_cpu_offload_layers;
-  std::sort(engine.qwen4exp_cpu_offload_layers.begin(),
-            engine.qwen4exp_cpu_offload_layers.end());
-  engine.qwen4exp_cpu_offload_layers.erase(
-      std::unique(engine.qwen4exp_cpu_offload_layers.begin(),
-                  engine.qwen4exp_cpu_offload_layers.end()),
-      engine.qwen4exp_cpu_offload_layers.end());
-  engine.qwen4exp_cpu_offload_ring_slots =
-      config.qwen4exp_cpu_offload_ring_slots;
-  engine.qwen4exp_gpu_stage_enabled = config.qwen4exp_gpu_stage_enabled;
   engine.qwen4exp_cold_gpu_assist_slots = config.qwen4exp_cold_gpu_assist_slots;
-  engine.qwen4exp_gpu_stage_layers = config.qwen4exp_gpu_stage_layers;
-  std::sort(engine.qwen4exp_gpu_stage_layers.begin(),
-            engine.qwen4exp_gpu_stage_layers.end());
-  engine.qwen4exp_gpu_stage_layers.erase(
-      std::unique(engine.qwen4exp_gpu_stage_layers.begin(),
-                  engine.qwen4exp_gpu_stage_layers.end()),
-      engine.qwen4exp_gpu_stage_layers.end());
   engine.qwen4exp_track_router_usage = config.qwen4exp_track_router_usage;
   LOG_INFO("[CONFIG] qwen4exp_track_router_usage=%s\n",
            engine.qwen4exp_track_router_usage ? "true" : "false");
@@ -533,7 +505,13 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
   engine.mtp_graph_native = config.mtp_graph && config.mtp_enabled;
   engine.qwen4exp_wide_export = engine.mtp_graph_native;
   engine.mtp_draft_device = config.mtp_draft_device;
-  engine.dflash2_config_path = config.dflash2_config_path;
+  engine.draft_cpu_experts = config.spec_draft_cpu_moe > 0;
+  if (config.dflash2_enabled) {  // the draft's own description, when its folder has one
+    const auto path = std::filesystem::path(config.dflash2_model_path).parent_path() / "config.json";
+    std::ifstream in(path);
+    const std::string text((std::istreambuf_iterator<char>(in)), {});
+    if (text.find("target_layer_ids") != std::string::npos) engine.dflash2_config_path = path.string();
+  }
   engine.spec_follow_tokens = config.spec_follow_tokens;
   engine.spec_follow_dump = config.spec_follow_dump;
   engine.mtp_draft_tokens = config.mtp_draft_tokens;
@@ -541,8 +519,8 @@ std::expected<void, std::string> EngineRunner::apply_engine_config() {
   engine.dflash2_model_path = config.dflash2_model_path;
   engine.dflash2_vocab = config.dflash2_vocab;
   engine.dflash2_weights = config.dflash2_weights;
-  engine.dflash2_gate = config.dflash2_gate;
-  engine.mtp_gate = config.mtp_gate;
+  engine.dflash2_gate = engine.mtp_gate = config.spec_draft_p_min;
+  zeromoe::graph::moe_cache_cpu_share() = config.moe_cache_cpu_share;
   engine.prompt_cache = config.prompt_cache;
   return {};
 }

@@ -220,8 +220,8 @@ a rebase pass over all profiles.
   MiMo's configs no longer set `prefill_batch_tokens = 16`, which the MiMo graph used to ignore and which would
   otherwise have capped its chunk at 16.
 * `prefill_op_offload` is now the canonical graph TOML/CLI field for MiMo, the shared GLM/Ling graph, and Qwen.
-  Qwen's family default is on; `prefill_offload_min_tokens` remains MiMo-specific. The Qwen-prefixed offload env
+  Unset, Qwen decides by prompt length (256 tokens or more: on); `prefill_offload_min_tokens` remains MiMo-specific. The Qwen-prefixed offload env
   override was removed on 2026-10-30.
-* Qwen's host-expert prefill offload uses the shared `graph_prefill_op_offload` TOML/CLI field, with a Qwen
-  family default of on. `ZEROMOE_QWEN4EXP_PREFILL_OP_OFFLOAD` was removed on 2026-10-30; setting the field to
+* Qwen's host-expert prefill offload uses the shared `graph_prefill_op_offload` TOML/CLI field; unset, the
+  prompt length decides. `ZEROMOE_QWEN4EXP_PREFILL_OP_OFFLOAD` was removed on 2026-10-30; setting the field to
   false keeps host-resident experts on CPU during prefill.

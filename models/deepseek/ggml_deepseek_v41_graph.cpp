@@ -228,6 +228,8 @@ void v41_profile_log_threads(const char *tag) {
 
 struct V41DecodeLaneStats {
   uint64_t layers = 0, misses = 0, cpu_experts = 0, cpu_jobs = 0;
+  uint64_t layers_with[7] = {}, cpu_in[7] = {};  // layers with 0, 1, ... 5, 6 or more misses, and their CPU experts
+  uint64_t copies[zeromoe::graph::MissBalance::kMaxGpus] = {};  // demand copies to each GPU
   double worker_ms = 0.0, merge_wait_ms = 0.0;
   // CPU time of the routing node (v41_cache_routes_node): routing/slot lookup, miss uploads, payload write.
   double node_route_ms = 0.0, node_upload_ms = 0.0, node_payload_ms = 0.0;
@@ -1546,6 +1548,7 @@ struct V41CacheMoeSite {
   float *cpu_output_data = nullptr;
   size_t cpu_output_elements = 0;
   double cpu_job_ms = 0.0;
+  size_t cpu_job_bytes = 0;
   double cpu_read_ms = 0.0;  // SSD reads at the start of the lane job (part of cpu_job_ms)
   size_t cpu_read_experts = 0;
   size_t cpu_ggml_grouped_experts = 0;
@@ -1614,6 +1617,7 @@ void v41_lane_signal(unsigned *flag, unsigned value) {
 }
 // Adds one finished decode lane job to the DSV41-DECODE-LANE totals.
 void v41_count_lane_job(const V41CacheMoeSite &site) {
+  if (!site.cpu_read_experts) site.g->engine->miss_balance.learn_cpu(site.cpu_job_ms, site.cpu_job_bytes);
   auto &st = g_v41_decode_lane_stats;
   ++st.cpu_jobs;
   st.cpu_experts += site.cpu_experts.size();
@@ -1940,6 +1944,13 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   auto write_event_for = [](const MoEExpertBlock *b) -> cudaEvent_t {
     return (b && b->write_pending_inflight) ? b->pending_write_event : nullptr;
   };
+  const auto expert_bytes = [](const MoEExpertBlock &b) {
+    return b.gate_proj.meta.size_bytes + b.up_proj.meta.size_bytes + b.down_proj.meta.size_bytes;
+  };
+  const auto steady_ns = [] {
+    return (double)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  };
+  site.cpu_job_bytes = 0;
   auto serve_cpu_miss = [&](int expert, bool lane_read_only) {
     site.cpu_experts.push_back(expert);
     cpu_routed[(size_t)expert] = 1;
@@ -1970,6 +1981,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
           "DeepSeek CPU decode miss lost its pinned DDR source: layer=" +
           std::to_string(site.layer) + " expert=" +
           std::to_string(expert));
+    if (g.decode_mode) site.cpu_job_bytes += expert_bytes(*miss_block);
     cpu_spill_pins.blocks[(size_t)expert] =
         ram_pins.take((size_t)expert);
   };
@@ -2069,7 +2081,7 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
   std::vector<int> lane_read_ids;
   if (g.decode_mode && site.S == 1 && site.cpu_cold_graph &&
       static_cast<zeromoe::deepseek_graph::DecodeMissStrategy>(
-          e.dsv41_decode_moe_miss_strategy.load(std::memory_order_relaxed)) ==
+          e.dsv41_decode_moe_miss_strategy.load(std::memory_order_relaxed)) >=
           zeromoe::deepseek_graph::DecodeMissStrategy::Split) {
     std::vector<int> ddr;
     for (int id : load_ids) {
@@ -2605,6 +2617,14 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
           cpu_miss = lane_read[(size_t)expert] != 0 ||
               (lane_read_ids.empty() && zeromoe::deepseek_graph::decode_miss_uses_cpu(
                   strategy, decode_ddr_miss_ordinal++));
+          if (strategy == zeromoe::deepseek_graph::DecodeMissStrategy::Balance && lane_read_ids.empty() &&
+              ram_pins.blocks[(size_t)expert]) {
+            const size_t bytes = expert_bytes(*ram_pins.blocks[(size_t)expert]);
+            const double now = steady_ns();
+            const int gpu = e.miss_balance.best_gpu(site.pools.size(), [&](size_t b) { return site.pools[b].device; }, bytes, now);
+            cpu_miss = e.miss_balance.cpu_is_first(gpu, site.pools.size(), bytes, now);
+            if (cpu_miss) e.miss_balance.give_cpu(bytes, now);
+          }
           if (!cpu_miss && !lane_read_ids.empty()) ++g_v41_decode_lane_stats.read_layer_ddr_misses;
         }
         if (cpu_miss) {
@@ -2648,31 +2668,16 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
           ram->ram_pin(*block);
           ram_pins.blocks[(size_t)expert] = block;
         }
-        const size_t bytes = block->gate_proj.meta.size_bytes + block->up_proj.meta.size_bytes +
-                             block->down_proj.meta.size_bytes;
+        const size_t bytes = expert_bytes(*block);
         // Round robin over the pools, unless a decode miss has a preferred upload GPU (deepseek_miss_upload_device): a slower link
         // (this host's x8 5060 Ti) makes every second upload slower. A full preferred pool still falls back to any GPU below.
         const int round_robin = site.pools[(size_t)(gpu_misses++ % site.pools.size())].device;
         int preferred = g.decode_mode && e.dsv41_miss_upload_device >= 0 ? e.dsv41_miss_upload_device : round_robin;
-        static double decode_eft_drain_ns[8] = {};
-        double decode_eft_now_ns = 0.0;
-        auto decode_eft_bw = [&](size_t b) -> double {
-          return (site.pools[b].backend == g.cuda) ? 12.2 : 6.8;  // bytes/ns (Gen3 x16 / x8)
-        };
-        if (g.decode_mode && e.dsv41_decode_upload_eft && site.pools.size() > 1) {
-          decode_eft_now_ns = (double)std::chrono::duration_cast<std::chrono::nanoseconds>(
-              std::chrono::steady_clock::now().time_since_epoch()).count();
-          size_t best_b = 0;
-          double best_finish = 1e30;
-          for (size_t b = 0; b < site.pools.size() && b < 8; ++b) {
-            const double finish = std::max(decode_eft_drain_ns[b], decode_eft_now_ns) +
-                                  (double)bytes / decode_eft_bw(b);
-            if (finish < best_finish) {
-              best_finish = finish;
-              best_b = b;
-            }
-          }
-          preferred = site.pools[best_b].device;
+        const bool finish_first = g.decode_mode && (e.dsv41_decode_upload_eft ||
+            e.dsv41_decode_moe_miss_strategy.load(std::memory_order_relaxed) == (int)zeromoe::deepseek_graph::DecodeMissStrategy::Balance);
+        const double upload_now_ns = finish_first ? steady_ns() : 0.0;
+        if (finish_first && site.pools.size() > 1) {
+          preferred = e.miss_balance.best_gpu(site.pools.size(), [&](size_t b) { return site.pools[b].device; }, bytes, upload_now_ns);
         } else if (g.decode_mode && topo->vram_swap_active) {
           // Keep most decode uploads on the fast link while periodically
           // rotating the other GPU's size-class dynamic slots too, so both
@@ -2736,16 +2741,9 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
             }
           }
           if (loc && upload_was_already_ready) ram_pins.release((size_t)expert);
-          if (loc && g.decode_mode && e.dsv41_decode_upload_eft && !upload_was_already_ready) {
-            for (size_t b = 0; b < site.pools.size() && b < 8; ++b) {
-              if (site.pools[b].device == loc->gpu_id) {
-                decode_eft_drain_ns[b] =
-                    std::max(decode_eft_drain_ns[b], decode_eft_now_ns) +
-                    (double)bytes / decode_eft_bw(b);
-                break;
-              }
-            }
-          }
+          if (loc && g.decode_mode && loc->gpu_id >= 0 && loc->gpu_id < (int)std::size(g_v41_decode_lane_stats.copies))
+            ++g_v41_decode_lane_stats.copies[loc->gpu_id];
+          if (loc && finish_first && !upload_was_already_ready) e.miss_balance.give_gpu(loc->gpu_id, bytes, upload_now_ns);
           if (loc) {
             if (!g.decode_mode && site.S > 1) note_prefill_upload_device(loc->gpu_id);
             if (admission_attempt) {
@@ -3389,6 +3387,8 @@ void v41_cache_routes_node(ggml_tensor *dst, const ggml_tensor *src,
     auto &st = g_v41_decode_lane_stats;
     ++st.layers;
     st.misses += (uint64_t)misses;
+    ++st.layers_with[std::clamp(misses, 0, 6)];
+    st.cpu_in[std::clamp(misses, 0, 6)] += site.cpu_experts.size();
     st.node_route_ms += ms(start, routed);
     st.node_upload_ms += ms(routed, uploaded);
     st.node_payload_ms += ms(uploaded, done);
@@ -5310,6 +5310,11 @@ void v41_decode_lane_stats_log_and_reset(uint64_t tokens) {
              (unsigned long long)s.cpu_experts, (unsigned long long)s.cpu_jobs, s.worker_ms, s.merge_wait_ms,
              s.misses / n, s.cpu_experts / n, s.merge_wait_ms / n,
              s.cpu_experts ? s.worker_ms / (double)s.cpu_experts : 0.0);
+    const auto share = [&](int k) { return 100.0 * (double)s.layers_with[k] / (double)s.layers; };
+    LOG_INFO("[DSV41-DECODE-LANE] misses per layer: none %.1f%%, 1 %.1f%%, 2 %.1f%%, 3 %.1f%%, 4 %.1f%%, 5 %.1f%%, 6+ %.1f%%\n",
+             share(0), share(1), share(2), share(3), share(4), share(5), share(6));
+    LOG_INFO("[DSV41-DECODE-LANE] CPU experts per token in layers with 1 miss %.2f, 2 %.2f, 3 %.2f, 4+ %.2f; copies per token: GPU 0 %.2f, GPU 1 %.2f\n",
+             s.cpu_in[1] / n, s.cpu_in[2] / n, s.cpu_in[3] / n, (s.cpu_in[4] + s.cpu_in[5] + s.cpu_in[6]) / n, s.copies[0] / n, s.copies[1] / n);
     LOG_INFO("[DSV41-DECODE-LANE-READS] read_jobs=%llu read_experts=%llu read_ms=%.1f read_job_ms=%.1f "
              "ddr_misses_to_gpu=%llu (per token: reading jobs %.2f, SSD experts %.2f, reading %.2f ms, rest of lane "
              "%.2f ms)\n",

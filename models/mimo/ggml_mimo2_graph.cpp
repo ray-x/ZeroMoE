@@ -150,7 +150,9 @@ bool configure_ingraph_moe(StreamingEngine &e, ModelState &m) {
   opt.device = e.gpu->get_core_device();
   const int dev1 = e.gpu->get_core_device() == 0 ? 1 : 0;
   const auto &st = zeromoe::graphsettings::settings_for(zeromoe::graphsettings::Family::MiMo2);
-  m.gpu1 = st.tun.use_gpu1.value
+  const auto &gpus = e.gpu->topology.devices;
+  const bool has_dev1 = std::any_of(gpus.begin(), gpus.end(), [&](const auto &d) { return d.id == dev1 && d.role != GpuRole::Unused; });
+  m.gpu1 = st.tun.use_gpu1.value && has_dev1
                ? static_cast<ggml_backend_t>(ggml_shared_backend(dev1)) : nullptr;
   if (m.gpu1) {
     m.desc1 = ggml_backend_alloc_buffer(m.gpu1, 1 << 20);
@@ -177,7 +179,7 @@ bool configure_ingraph_moe(StreamingEngine &e, ModelState &m) {
   prof.async_loads = true;
   const int assist_slots = int(st.tun.gpu_assist_slots.value);
   // Page-locked arena slots let the DMA engine read host experts directly: needed for the GPU
-  // assist ring and for op-offloaded prefill copies. `graph_offload_pin=false` disables it.
+  // assist ring and for op-offloaded prefill copies.
   if (assist_slots > 0 || st.tun.offload_pin.value) {
     prof.pin_for_dma = true;
     prof.pin_fn = [](void *ptr, size_t bytes) {

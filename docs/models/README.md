@@ -21,10 +21,10 @@ decode throughput, peak memory, and the selected strategy**.
 | MiniCPM5 15B-A2.5B | `MiniCPM5` (`minicpm5_moe`) | IQ2_M | 202 – 203 (3090) | [`minicpm5-15b.toml`](../../configs/minicpm5-15b.toml) | [`minicpm5-15b.md`](minicpm5-15b.md) |
 | NemoChonk Flash 422B-A24B (Mistral 5 Flash Preview) | `NemoChonk` (`nemochonk`) | GSQ-RCO IQ2_XXS | 16.3 – 16.4 (3090, + 2080 Ti) | [`nemochonk-flash.toml`](../../configs/nemochonk-flash.toml) | [`nemochonk-flash.md`](nemochonk-flash.md) |
 
-New to the project? [`configs/starter.toml`](../../configs/starter.toml) sets only
-`model_path` and lets the engine size VRAM and host RAM automatically. Use the
-per-model profiles above once that first run works; they carry hardware-specific
-placement and backend choices and are not portable defaults.
+New to the project? `zeromoe --model <file>` sets itself up for every model above except Inkling 2 Small,
+which needs its profile. [`configs/starter.toml`](../../configs/starter.toml) does the same
+from a file. The per-model profiles carry placement and backend choices for one machine and are not portable
+defaults. Results without a config: [README](../../README.md#run-a-model).
 
 ## Baseline provenance
 

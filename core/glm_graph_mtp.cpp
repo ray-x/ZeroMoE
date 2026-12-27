@@ -97,12 +97,10 @@ bool glm_graph_mtp_run(StreamingEngine &engine, RAMSafetyManager &ram_mgr,
   }
 
   glm5next_mtp::Options options;
-  options.device = engine.mtp_draft_device >= 0
-                       ? engine.mtp_draft_device
-                       : (engine.gpu_device_id >= 0 ? engine.gpu_device_id : 0);
+  options.device = engine.draft_device();
   // Rounded up so the kept draft (below) fits the next request too; its K/V is ~2.5 KB per position.
   options.capacity = std::min(std::max(engine.max_t, max_position), (max_position + 511) / 512 * 512);
-  options.cpu_experts = zeromoe::graphsettings::active_settings().tun.mtp_cpu_experts.value != 0;
+  options.cpu_experts = engine.draft_cpu_experts;
   options.cpu_threads = engine.omp_max_threads;
   options.device_budget = glm5next_mtp::draft_budget_bytes(engine, options.capacity, options.cpu_experts);
   if (!options.device_budget) {

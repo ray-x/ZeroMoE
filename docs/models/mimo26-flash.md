@@ -341,3 +341,19 @@ iowait 35 %) and ~40 s of compute. In decode the GPUs wait on the CPU cold-exper
 only 1.25 GiB at a 512-token prefill (compute and copy buffers 1.19 GiB); 5060 Ti cache 14.5 GB, 1.6 GiB free. Experts
 hold about 70 % of VRAM. Decode-route coverage vs experts in VRAM (surveyed): 3,239 -> 66.6 %, 3,519 -> 69.5 %, 4,000 -> 73.9 %,
 5,000 -> 81.7 %, 6,500 -> 90.2 % (estimated decode 16 / 17 / 18.5 / 22 / 27 tok/s on a 26 ms fixed + 36 ms cold model).
+
+## Starting without a config (2026-12-27)
+
+`zeromoe --model <file>` is enough: survey `data/usage/mimo-2.6-flash.usage` (the combined profile), the hottest experts in VRAM, all others in
+a RAM pool that is filled at startup and leaves 20 GiB free, prompt batches of 2,048 tokens. The VRAM kept free grows with the context (235 KB
+per token; default context 16,384). GSQ-RCO 3-bit, host B, RTX 3090 only, 1,702-token prompt, 100 tokens, each prompt run twice:
+
+| Prompt batches | expert cache | prefill tok/s | decode tok/s |
+|---|---|---|---|
+| 512 | 13.6 GB | 59.4, 59.4 | 14.24, 14.35 |
+| 2,048 (automatic) | 12.0 GB | 169, 171 | 14.18, 14.27 |
+
+Checked again on 2026-12-27 after more settings became automatic: 164 tok/s prefill, 14.02 decode, the same output (one run).
+
+No expert was read from the disk after the start; at least 1.4 GB of VRAM stayed free. The start takes about 4 minutes from host B's SATA SSD.
+Not tested: the automatic setup with a second GPU, and the output against a reference with these settings.

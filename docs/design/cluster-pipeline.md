@@ -424,7 +424,7 @@ number in `configs/bench/perf-baselines.md` once measured.
 ## 9. Configuration
 
 ```toml
-cluster_split_layer = 24    # implemented (phase 2): in-process split check; 0 = off
+# --cluster-split-layer 24 (command line only) # implemented (phase 2): in-process split check; 0 = off
 # Planned for phase 3 (flat root keys, before the first [[gpus]] table, like every other engine key):
 # cluster_role = "master"            # or "worker"
 # cluster_peer = "10.0.0.2:7600"     # loopback dev: "127.0.0.1:7600"; worker: cluster_listen = same
@@ -481,7 +481,7 @@ cache sizing and GPU list; the handshake checks only the model identity and spli
      `deepseek_v41_decode_range_prepare/run` (explicit buffers, `DsvRangeIO`) and
      `deepseek_v41_split_decode_prepare/run`, which compose the two ranges exactly like the unsplit run and
      leave the same end-of-token engine state (`hc_stream_buf`, `hc_pending_pre_mix`).
-   * Switch: `cluster_split_layer = N` (root TOML key) or `--cluster-split-layer N`; `DeepSeekV41GraphModel`
+   * Switch: `--cluster-split-layer N`; `DeepSeekV41GraphModel`
      routes decode through the split pair when set. Default 0 = unchanged production path.
    * Gate: `scripts/check_split_decode.sh` runs the same prompt with forced tokens unsplit and split,
      with `--trace-dir`, and `tools/compare_trace_dirs.py` requires every traced tensor (per-layer input,

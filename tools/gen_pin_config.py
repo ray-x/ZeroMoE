@@ -76,9 +76,7 @@ def main():
           f"under global_topn.")
     print(f"cpu_affinity_layers = {cpu_layers}")
     print()
-    print('pin_strategy = "global_topn"')
     print(f"pinned_vram_capacity = {args.budget}")
-    print(f"pin_global_floor_per_layer = {floor}")
     print()
     print("# Flattest layers (excluded, sent to CPU) and their would-be coverage cost:",
           file=sys.stderr)

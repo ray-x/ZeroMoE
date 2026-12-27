@@ -19,25 +19,18 @@ ram_preload_all_experts = false
 ram_pinned_budget_gb = 0.0
 ram_cache_total_experts = 0
 freeze_usage_stats = true
-pin_topk_per_layer = 0
 pinned_vram_capacity = 0
 pin_vram_lru_fraction = 0.0
 pin_ram_fraction = 0.0
 use_active_layer_area = false
 
 direct_io = false
-io_uring = false
 drop_pages = false
 omp_max_threads = 10
-expert_fetch_threads = 4
-prefetch_worker_threads = 2
 
 # Token routing and any prefill-layer CUDA ops must use the same physical GPU
 # selected by the full-graph memory planner.
 moe_ggml_device = 1
-moe_ggml_mul_mat_id = true
-moe_gpu_accum = true
-expert_gpu_activation = true
 
 [[gpus]]
 device_id = 1

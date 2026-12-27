@@ -126,6 +126,7 @@ void CUDART_CB qwen4exp_cuda_host_node_arm_direct_workers( void *user_data);
 bool prefill_state_handoff_enabled();
 bool prefill_device_state_inputs_enabled(const StreamingEngine &engine);
 bool qwen4exp_prefill_op_offload_enabled();
+bool qwen4exp_prefill_op_offload_for(const StreamingEngine &engine, int S);
 int env_device_expert_layers();
 bool env_device_expert_trailing();
 bool env_layer_timing_enabled();

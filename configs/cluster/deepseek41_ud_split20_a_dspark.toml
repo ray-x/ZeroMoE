@@ -13,7 +13,6 @@ graph_gpu_prefill = true
 graph_cache_moe_graph = true
 graph_cache_moe_decode = true
 graph_cache_moe_async_upload = true
-graph_cache_moe_async_bounce_upload = false
 # UD: per-layer slots leave ~40 spare per layer, too few for a long prefill; cold prefill experts run in extra GPU rounds.
 graph_cache_moe_cpu_cold = true
 # Two hosts: keep h2d decode and no prefill rounds/helpers. Measured 2026-12-14 (ccf3a9cc, GSQ-RCO IQ2_XXS, host A
@@ -26,7 +25,6 @@ graph_cache_moe_cpu_cold_decode = false
 deepseek_v41_decode_moe_strategy = "h2d"
 # UD mixes 8 row sizes (594-1640 B): one shared slot stride would be their LCM, 22 GB. Per-layer slots instead.
 deepseek_v41_strategy_test_isolation = false
-graph_full_graph_decode = true
 graph_engram_storage_mode = 1
 graph_engram_cache_mb = 128
 log_level = "INFO"
@@ -37,14 +35,11 @@ top_p = 1.0
 prompt_cache = false
 drop_pages = true
 direct_io = false
-io_uring = true
 host_ram_gb = 100.0  # run-pair caps host A at 100 GB
 host_ram_startup_margin_gib = 8.0
 graph_mem_guard_floor_mb = 8192
-host_pressure_watchdog_floor_mb = 1024
 mem_guard_warn_mb = 16384
 mem_guard_stop_mb = 8192
-mem_guard_poll_ms = 500
 mem_guard_swapout_mib_s = 128.0
 ram_cache_total_experts = 0
 ram_preload_all_experts = true
@@ -57,52 +52,20 @@ full_moe_host_headroom_gb = 8.0
 ram_pinned_budget_gb = 80.0
 freeze_usage_stats = true
 omp_max_threads = 10
-attn_score_threads = 8
 pin_file = "configs/bench/deepseek_v41_ud_iq1m1214_decode_pins.txt"
 prefill_pin_file = ""
 cpu_affinity_layers = []
-cpu_offload_max_experts = 6
-ram_cache_layer_adaptive = false
-moe_ggml_mul_mat_id = false
-pin_strategy = "global_topn"
-pin_global_floor_per_layer = 1
-pin_topk_per_layer = 0
 pin_vram_lru_fraction = 0.0
 pin_ram_fraction = 1.0
-pin_global_tiers = true
 pinned_vram_capacity = 4000
-prefetch_worker_threads = 6
-expert_fetch_threads = 10
-prefetch_attn_pilot = false
-prefetch_pilot_k_adaptive = true
-prefetch_pilot_k_adaptive_threshold = 0.50
-prefetch_pilot_k_adaptive_min_samples = 30
-promote_hit_threshold = 3
-pin_threshold = 8
-active_layer_capacity = 64
 use_active_layer_area = false
-move_on_promotion = true
-expert_gpu_activation = true
-moe_gpu_accum = true
-decode_async_prewarm_max_batch = 3
 decode_async_prewarm_mode = "off"
-active_layer_upload_worker_threads = 2
-ram_vram_promote_top_k = 2
-ram_vram_promote_layer_gate = true
-ram_vram_promote_layer_gate_threshold = 0.65
-ram_vram_promote_layer_gate_min_samples = 30
-ram_vram_promote_layer_gate_top_fraction = 0.3
-speculative_promote_to_active_layer = true
-ram_vram_promote_adaptive = false
-vram_evict_demote_to_ram = false
 cluster_layer_lo = 0
 cluster_layer_hi = 20
 
 # Gradual decode-time re-pinning (DDR keeps every expert of this host's range) and the long-session eviction bonus:
 # forced long-document plain decode 26.7 -> 28.9 tok/s (2026-11-24). Were ZEROMOE_REPIN*/ZEROMOE_EVICT_FREQ_BONUS.
 expert_repin = true
-expert_repin_swaps = 4
-expert_repin_min_hits = 2
 expert_evict_freq_bonus = 4096
 
 # Kept at the values this profile was measured with (DeepSeek defaults changed 2026-12-13: auto/split, 7 rounds, 18 helper slots).

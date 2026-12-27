@@ -1,24 +1,75 @@
 # Configuring ZeroMoE
 
-Start with [`configs/starter.toml`](../configs/starter.toml) for a first run: it
-sets only `model_path` and a small context, leaving VRAM and host-RAM sizing to
-the engine. Once a model runs, move to the matching model recipe in `configs/`
-and change the paths, memory budgets, GPU topology and context size for your
-machine; keep its measured backend choices unless you are benchmarking. No
-"fast/balanced" preset silently changes numerical or memory policy.
+Most runs need no configuration: `zeromoe --model <file>` reads the model file, measures the machine and sets up the rest.
+`--plan` shows the result without running it. [`configs/starter.toml`](../configs/starter.toml) is the same with a file.
 
-The starter's `[[gpus]].device_id = -1` asks the engine to auto-select the
-visible CUDA device with the strongest capacity/performance score (VRAM × SMs ×
-clock × compute capability). An explicit CUDA ordinal always overrides this.
-The selected device and score are logged; preflight failure does not silently
-move the model to a lower-capacity card. `omp_max_threads = 0` leaves CPU
-parallelism automatic: the process uses at least 80% of the logical CPUs allowed by its affinity mask
-(10 threads on this 12-logical-thread host). Record the effective process and graph-lane thread counts from the log for
-benchmark comparisons, and check load before running on a shared host.
+What decides the setup, and what you may want to choose:
 
-```bash
-echo "Hello" | ./build/zeromoe --config configs/starter.toml
-```
+| Decided by the machine or the model (measured, not set) | Yours to choose |
+| --- | --- |
+| VRAM and generation of each GPU | `model_path` / `--model` |
+| PCIe copy speed of each GPU, measured at startup | `context_size` / `-c` |
+| CPU speed on this model's experts, measured at startup (DDR speed is part of it) | `host_ram_gb` / `--ram`: use at most this much RAM |
+| Free RAM | `--device 0,1`: use only these GPUs; `--main-gpu`: only this one |
+| Expert size, count and layers, dense size | `omp_max_threads` / `-t`: CPU threads |
+| Which experts are used most | sampling, reply length, speculative decoding, server options |
+| Where missed experts run, and the experts of a draft model | overrides for both: `moe_cache_cpu_share`, `spec_draft_cpu_moe` |
+
+Rules:
+
+* A key you write always wins over the automatic value.
+* The table below has all the settings meant for users; every other key is **advanced**. Put those under `[advanced]`, so that the file
+  shows what replaces ZeroMoE's own choice. ZeroMoE names them at the start when it would have set itself up.
+* A default that depends on the machine or on taste keeps an override, with llama.cpp's name where it has one (table below). Only
+  internal tuning values are advanced or gone.
+* A config with a `[[gpus]]` table is a manual setup: memory budgets and placement are then yours. The profiles in `configs/`
+  work this way.
+* `--model` alone is enough for DeepSeek V4.1 Flash, Qwen 3.8 Flash, Qwen4-35B, Qwen 3.6, Ornith, GLM-5.3 Flash, Ling 3.1 Flash, MiMo V2.6
+  Flash, NemoChonk Flash, MiniCPM5 and Inkling 2 Mini. For other models use their profile from `configs/`.
+* All other thread counts follow `omp_max_threads`. Unset, ZeroMoE leaves CPU threads free for the main thread.
+
+| Setting | Default |
+| --- | --- |
+| `model_path` | required |
+| `engram_model_path` | DeepSeek V4.1: found next to the model |
+| `context_size` | 16,384 tokens |
+| `host_ram_gb` | what the model needs, as far as it is free |
+| `vram_reserve` | planned per GPU |
+| `omp_max_threads` | the CPU's threads minus a few for the main thread |
+| `prefill_batch_tokens` | prompt tokens per batch, by model: 2,048 to 4,096; smaller saves VRAM |
+| `moe_cache_cpu_share` | `"auto"`: the measured CPU and PCIe speeds split the experts that are not in VRAM; `0` copies all to a GPU, `1` computes all on the CPU |
+| `kv_cache_type` | `"auto"`: the format the model was trained with (DeepSeek V4.1) |
+| `pin_file` | the expert use remembered for this model, else a shipped survey |
+| `spec_draft_model`, `spec_type`, `spec_draft_n_max` | off; naming the draft file turns it on |
+| `spec_draft_cpu_moe` | `"auto"`: experts of an MTP draft on the CPU when that costs less time than the VRAM they free saves; its dense layers stay on the GPU |
+| `spec_draft_p_min` | `0` (off); Qwen: stop drafting below this probability |
+| `spec_draft_device` | GPU of the draft, for every kind (MTP, DFlash2, DSpark): the model's GPU; NemoChonk and DSpark take the second one |
+| `max_new_tokens`, `temperature`, `top_p`, `top_k`, `repeat_penalty`, `system_prompt`, `enable_thinking`, `reasoning_effort`, `prompt_cache` | sampling and reply defaults |
+| `cluster_serve`, `cluster_connect` | one host |
+| `log_path`, `log_level` | no file, `INFO` |
+
+The list lives in `core/user_settings.hpp`.
+
+The same choices in llama.cpp:
+
+| llama.cpp | ZeroMoE option | Setting |
+| --- | --- | --- |
+| `-c, --ctx-size` | same | `context_size` |
+| `-t, --threads` | same | `omp_max_threads` |
+| `-ub, --ubatch-size` | same | `prefill_batch_tokens` |
+| `-dev, --device` | same | - |
+| `-mg, --main-gpu` | `--main-gpu` (only this GPU) | - |
+| `--fit-target` | - | `vram_reserve` |
+| `-ctk`, `-ctv` | - | `kv_cache_type` |
+| `--moe-cache-cpu-share` | same | `moe_cache_cpu_share` |
+| `-md, --spec-draft-model`, `--spec-type`, `--spec-draft-n-max` | same | `spec_draft_model`, `spec_type`, `spec_draft_n_max` |
+| `-cmoed, --spec-draft-cpu-moe` | same, and `--no-spec-draft-cpu-moe` | `spec_draft_cpu_moe` |
+| `--spec-draft-p-min` | same | `spec_draft_p_min` |
+| `-devd, --spec-draft-device` | same | `spec_draft_device` |
+| `-ngl`, `-cmoe`, `-ncmoe`, `-ts`, `--moe-cache-mib`, `--moe-cache-fit` | - | planned from the free VRAM; `[advanced]` or `[[gpus]]` for a manual setup |
+
+`moe_cache_cpu_share` acts on DeepSeek V4.1, GLM-5.3 Flash, MiMo V2.6 Flash and NemoChonk Flash. All but DeepSeek copy at most two or three
+experts per layer to the first GPU and one to the second, so the CPU computes the rest even with a share of 0. Other models compute every expert that is not in VRAM on the CPU.
 
 ## Choose the right surface
 
@@ -58,7 +109,7 @@ ZeroMoE/model-specific.
 | Log file and verbosity | `--log-file`, `--verbosity` | same |
 | Prompt logging | `--log-prompts-dir PATH` | same option name; writes one prompt-token-ID file per request for attention replay |
 | Server alias and key | `--alias`, `--api-key` | same; the key environment variable remains `ZEROMOE_API_KEY` |
-| Speculative MTP | `--spec-type`, `--spec-draft-model`, `--spec-draft-n-max` | same names; ZeroMoE currently supports `none` and `draft-mtp` |
+| Speculative MTP | `--spec-type`, `--spec-draft-model`, `--spec-draft-n-max` | same names; the draft file alone is enough, ZeroMoE reads the method from it (`none`, `draft-mtp`, `dflash2`, `dspark`) |
 
 For multi-GPU ZeroMoE runs, use the recipe's `[[gpus]]` tables. Those tables
 also assign dense/MoE roles and per-device cache budgets; they do not have a
@@ -77,9 +128,9 @@ treated as ordinary tuning switches:
 | Expert residency and offload | `graph_device_expert_layers`, `moe_cache_gb`, `graph_offload_*` | Separate DDR source, pinned DMA arena, VRAM expert cache, and graph placement |
 | Usage and pin profiles | `pin_file`, `prefill_pin_file`, `graph_offload_usage_file`, `graph_usage_record_file` | Create/consume route-frequency profiles to choose resident experts |
 | Per-device MoE topology | `[[gpus]]` roles, cache sizes, reservations, and active-layer pools | Assigns trunk, hotset, and expert-cache responsibilities per GPU |
-| Expert-storage I/O | `direct_io`, `io_uring`, `drop_pages` | Selects ZeroMoE's expert-slab I/O path; no direct llama.cpp CLI equivalent |
+| Expert-storage I/O | `direct_io`, `drop_pages` | Selects ZeroMoE's expert-slab I/O path; no direct llama.cpp CLI equivalent |
 | Expert pack files | `expert_pack_gate_up`, `expert_pack_down` | 4 KiB-aligned second copy of the routed experts, see below |
-| Inkling DSpark draft | `inkling_draft_checkpoint` | Inkling-2-Small draft safetensors: exact draft-follow (`docs/models/inkling2-small.md`) |
+| Inkling DSpark draft | `spec_draft_model` | Inkling-2-Small draft safetensors: exact draft-follow (`docs/models/inkling2-small.md`) |
 | Inkling expert placement | `inkling_expert_placement` | TSV map of experts kept on the GPUs |
 | Host resource safety | `host_ram_gb`, memory guard and pinned-memory budgets | Bounds ZeroMoE's host expert tier and startup admission |
 | Phase reuse | `graph_phase_cache_mib`, `graph_phase_cache_reserve_mib` | Optional decode-hot expert allocation with explicit phase lifetime |

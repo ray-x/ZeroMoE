@@ -6,6 +6,11 @@
 - **Placement:** no-copy offload graph; 72 GiB DDR pool, 3.0 + 12.5 GiB GPU caches, 3700 pinned
   VRAM slots, GPU assist 3 + assist2 1.
 
+## Starting without a config
+
+`zeromoe --model <file>` is enough (RTX 3090 + RTX 5060 Ti, both PCIe 3.0, 6-core CPU, one run each on 2026-12-26). AD-IQ1_S, prompt of 1,574 tokens, 128 forced tokens: prompt 80-82 tok/s, decode
+6.3-6.4 tok/s. The shipped usage survey comes from a very short chat, so a survey of your own work (`<model>.usage` beside the model) should do better.
+
 ## Canonical recipe (short decode, 32 tokens)
 
 ```bash
@@ -43,7 +48,7 @@ Metric: `[REQUEST-DECODE-OUTPUT]` (first output to last output), *not* the shutd
 ## Gotchas
 
 - Host RAM is the limit on a 125 GiB box: the routed experts are 114.9 GiB. Since 2026-12-13 the dense host copies
-  (14.4 GiB) are freed once the graph's device owner holds them (`free_dense_host_copies`, default on), which leaves
+  (14.4 GiB) are freed once the graph's device owner holds them, which leaves
   room for a ~100 GiB DDR pool (`--graph-offload-ddr-gib 100`, `host_ram_gb = 118`): 1.0 miss per token, 7.73 tok/s on
   6 prompts x 128 tokens against 5.71 at 64 GiB (`configs/bench/perf-baselines.md`). The recipe below still uses 72
   GiB, and `run.sh` refuses `host_ram_gb` above MemAvailable - 21.5 GiB.

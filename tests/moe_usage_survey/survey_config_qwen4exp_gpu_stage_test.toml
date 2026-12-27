@@ -38,16 +38,13 @@ raw_prompt = false
 enable_thinking = false
 
 direct_io = false
-io_uring = false
 drop_pages = true
 
 host_ram_gb = 100
 ram_preload_all_experts = true
 ram_pinned_budget_gb = 45.0
 pinned_vram_capacity = 128
-expert_fetch_threads = 10
 omp_max_threads = 12
-prefetch_worker_threads = 4
 
 # SURVEY: dedicated usage files, not the frozen 7-prompt tuning file the
 # scratch original ships with. freeze_usage_stats=false so this 106-prompt
@@ -57,40 +54,15 @@ prefill_pin_file   = "/path/to/ZeroMoE/tests/moe_usage_survey/zeromoe_usage_surv
 freeze_usage_stats = false
 
 
-qwen4exp_cpu_gpu_overlap = true
-qwen4exp_cpu_gpu_overlap_max_layers = 0
 
-qwen4exp_decode_device_hc = true
-qwen4exp_decode_ggml_moe = true
-qwen4exp_cpu_ggml_moe = true
-qwen4exp_cpu_strided_grouped = true
-qwen4exp_cpu_fused_grouped = true
-moe_ggml_mul_mat_id = true
-moe_ggml_shared_expert = true
-moe_ggml_planar_copies = true
-moe_ggml_gpu_router = true
 moe_ggml_device = 0
-qwen4exp_cpu_shared_device = true
-hc_ggml = true
-gdn_full_ggml = true
-gdn_proj_ggml = true
-qwen4exp_gdn_conv_gpu = true
-dense_bf16_prefill_gemm = true
-dense_bf16_kquant = true
-moe_gpu_accum = true
-expert_gpu_activation = true
 
 use_active_layer_area = true
-active_layer_capacity = 10
-decode_async_prewarm = false
-prefetch_pilot_k = 10
 pin_vram_lru_fraction = 0.1
 pin_ram_fraction = 0.9
 
 # GPU staging test: all 26 host-resident layers (device_expert_layers=22
 # trailing via env -- layers 0-25 are host-resident).
-qwen4exp_gpu_stage_enabled = true
-qwen4exp_gpu_stage_layers = [0]
 
 [[gpus]]
 device_id = 0

@@ -3,6 +3,7 @@
 // a former local became an EngineRunner member of the same name.
 #include <filesystem>
 #include "draft_vocab.hpp"
+#include "sidecar_files.hpp"
 #include "glm_graph_dflash2.hpp"
 #include "engine_runner.hpp"
 #include "qwen/dflash2_config.hpp"
@@ -20,6 +21,17 @@ std::expected<void, std::string> EngineRunner::load_model() {
   if (!engine.model_file.load_header(model_path)) {
     return std::unexpected(
         "Failed to parse GGUF file or map descriptor tree structure");
+  }
+  if (config.engram_model_path.empty() && detect_model_family(engine.model_file) == ModelFamily::DeepSeek_V41 &&
+      !engine.model_file.tensors.count("per_layer_token_embd.weight") &&
+      std::none_of(engine.model_file.tensors.begin(), engine.model_file.tensors.end(), [](const auto &t) {
+        return t.first.find("engram_embd") != std::string::npos;
+      })) {
+    config.engram_model_path = zeromoe::find_engram_file(model_path);
+    if (config.engram_model_path.empty())
+      return std::unexpected("this DeepSeek V4.1 file needs its Engram table (<model name>-engram-<type>.gguf): put it in the "
+                             "model's folder or the one above, or pass --engram-model <file>");
+    LOG_INFO("[AUTO] Engram table found: %s\n", config.engram_model_path.c_str());
   }
   if (!config.engram_model_path.empty()) {
     if (detect_model_family(engine.model_file) != ModelFamily::DeepSeek_V41) {
@@ -467,45 +479,14 @@ std::expected<void, std::string> EngineRunner::load_model() {
                                     al_gpus);
   }
 
-  // unpacked_expert_format is an explicit performance contract (single
-  // combined DMA per expert) -- validate it holds for the WHOLE model
-  // now, before any real generation work (or any expert data read) ever
-  // starts, rather than let it fail unpredictably mid-run or silently
-  // degrade. architecture_config.n_layers/n_experts is only populated as
-  // of build_model_graph above, so this is the earliest point the check
-  // can run. See StreamingEngine::sanity_check_unpacked_format for what
-  // gets validated and why a violation is fatal rather than a fallback.
-  if (engine.unpacked_expert_format && !engine.sanity_check_unpacked_format()) {
-    return std::unexpected(
-        "unpacked_expert_format=true but the model failed the aligned-unpacked "
-        "sanity check -- see the [FATAL] line(s) above for exactly which "
-        "layer/expert failed and why. Refusing to start rather than silently "
-        "fall back to the slow path this flag exists to avoid.");
-  }
-  // The other direction of the same mismatch: unpacked_expert_format is
-  // OFF, but the model itself is genuinely in the per-expert layout --
-  // a real, measured incident (see CLAUDE.md): this silently disables
-  // BOTH io_uring Phase B batching and the VRAM-shadow bypass fast path
-  // for the entire run with zero visible error, showing up only as 100%
-  // "layer-not-packed" on the (easy-to-miss) Decode-thread io_uring
-  // batches shutdown line and a disk= figure that exceeds its own
-  // containing expert= wall-clock window. Warn-only, not a hard refusal
-  // like the block above -- the run can still complete correctly here,
-  // just slowly, so there's no contract violation to refuse over.
-  if (!engine.unpacked_expert_format && engine.looks_like_unpacked_format()) {
-    LOG_STREAM_WARN()
-        << "[WARN] This model appears to be in the per-expert (\"unpacked\") "
-           "tensor "
-           "format (gguf_tool verify would report 'Expert format: per-expert' "
-           "for "
-           "it), but unpacked_expert_format is not set -- io_uring batching "
-           "and the "
-           "VRAM-shadow bypass fast path will BOTH be silently disabled for "
-           "this "
-           "entire run, forcing every dispatch through the slow, unbatched "
-           "fallback "
-           "path. Set unpacked_expert_format=true in your config to use the "
-           "single-DMA fast path this format is built for. See CLAUDE.md.\n";
+  // One tensor per expert instead of one per layer: read each expert with a single request, if the file is laid out for it.
+  if (engine.looks_like_unpacked_format()) {
+    engine.unpacked_expert_format = true;
+    if (!engine.sanity_check_unpacked_format()) {
+      engine.unpacked_expert_format = false;
+      LOG_WARN("[MODEL] one tensor per expert, but not laid out for single reads (see above): experts are read slowly. "
+               "Repack the file with tools/gguf_tool\n");
+    }
   }
 
   return {};

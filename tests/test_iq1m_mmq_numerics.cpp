@@ -4,7 +4,8 @@
 //    (8 * (v + delta)), so CUDA must match float64 to ~1e-6 (float accumulation only).
 //  * ordinary inputs: reports the CUDA and CPU errors (activation rounding, ~1e-2).
 // Also checks the decode-size batch (4 tokens, MMVQ) and that a negative id zeroes its output row.
-//   build: cmake --build <build> --target iq1m_mmq_numerics_test; run: [EXACT_INPUTS=1] <build>/iq1m_mmq_numerics_test
+// Then half of the experts are masked out, as in the extra prefill rounds: masked rows must be zero, the others as exact as before.
+//   build: cmake --build <build> --target iq1m_mmq_numerics_test; run: [EXACT_INPUTS=1] <build>/iq1m_mmq_numerics_test [q1_0]
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
@@ -64,12 +65,13 @@ static double rel_l2(const std::vector<float> &a, const std::vector<float> &b) {
   return std::sqrt(d / (n > 0 ? n : 1));
 }
 
-int main() {
+int main(int argc, char **argv) {
   ggml_backend_t cuda = ggml_backend_cuda_init(0), cpu = ggml_backend_cpu_init();
   if (!cuda || !cpu) { std::fprintf(stderr, "no CUDA/CPU backend\n"); return 2; }
   ggml_backend_cpu_set_n_threads(cpu, 8);
   const bool exact = std::getenv("EXACT_INPUTS") != nullptr;
-  const ggml_type type = GGML_TYPE_IQ1_M;
+  const ggml_type type = argc > 1 && !std::strcmp(argv[1], "q1_0") ? GGML_TYPE_Q1_0 : GGML_TYPE_IQ1_M;
+  std::printf("%s\n", ggml_type_name(type));
   const int64_t experts = 8;
   const int topk = 6;
   std::mt19937 rng(11);
@@ -107,6 +109,17 @@ int main() {
       const double eg = rel_l2(gpu, ref), ec = rel_l2(cpuo, ref);
       std::printf("%-20s T=%-4lld CUDA %.3e  CPU %.3e  CPU-vs-CUDA %.3e  inactive row zero: %s\n", s.name, (long long)T, eg, ec,
                   rel_l2(cpuo, gpu), zero ? "yes" : "NO");
+      std::vector<int32_t> half = ids;
+      for (auto &id : half) if (id >= experts / 2) id = -1;
+      const auto part = run(cuda, type, s, experts, w, half, topk, x, T);
+      bool masked_zero = true;
+      for (size_t r = 0; r < half.size(); ++r)
+        for (size_t n = r * size_t(s.N); half[r] < 0 && n < (r + 1) * size_t(s.N); ++n) masked_zero &= part[n] == 0.0f;
+      // Masking regroups the rows, which may change the order of the float additions, nothing more.
+      const double em = rel_l2(part, reference(s, wd, half, topk, x, T));
+      std::printf("%-20s T=%-4lld half of the experts masked: CUDA %.3e  masked rows zero: %s\n", s.name, (long long)T, em,
+                  masked_zero ? "yes" : "NO");
+      if (!masked_zero || !(em <= (exact ? 1e-5 : 5e-2))) { std::printf("   KERNEL ERROR\n"); ++failures; }
       if (!zero || !std::isfinite(eg) || (exact ? eg > 1e-5 : eg > 5e-2)) { std::printf("   KERNEL ERROR\n"); ++failures; }
     }
   }

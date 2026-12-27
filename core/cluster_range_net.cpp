@@ -47,15 +47,18 @@ namespace {
 
 using namespace zeromoe::net;
 
+// spec_draft_device; by itself the DSpark draft takes the second GPU, or the only one.
+int dspark_draft_device(const EngineConfig &config) {
+  int gpus = 0;
+  if (config.mtp_draft_device >= 0) return config.mtp_draft_device;
+  return cudaGetDeviceCount(&gpus) == cudaSuccess && gpus > 1 ? 1 : 0;
+}
+
 // While this host waits for the other one during DSpark decode, keep every visible GPU at working clocks with one
 // spinning thread per GPU: an idle GPU drops its clocks within the ~40 ms wait and the next pass (and the draft,
-// 8.0 -> 6.0 ms on the 2080 Ti) starts slower. On by default for DSpark; ZEROMOE_GPU_KEEP_WARM_US overrides the span
-// (0 disables).
+// 8.0 -> 6.0 ms on the 2080 Ti) starts slower. Only with DSpark.
 bool g_dspark_active = false;
-int keep_warm_us() {
-  static const int override_us = [] { const char *v = std::getenv("ZEROMOE_GPU_KEEP_WARM_US"); return v && v[0] ? std::atoi(v) : -1; }();
-  return override_us >= 0 ? override_us : (g_dspark_active ? 50000 : 0);
-}
+int keep_warm_us() { return g_dspark_active ? 50000 : 0; }
 void keep_gpus_warm() {
   const int us = keep_warm_us();
   if (us <= 0) return;
@@ -296,7 +299,7 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
   // The verify pass whose acceptance the master has not told us yet (pending_S == 0: none).
   int pending_pos = -1, pending_S = 0, prepared_mask = 0;
   // DSpark draft on this host (dspark_draft, dspark_target = target shard with token_embd/output,
-  // dspark_device = CUDA ordinal). With a draft the worker decides acceptance itself: it commits each
+  // spec_draft_device = its GPU). With a draft the worker decides acceptance itself: it commits each
   // verify pass at once, feeds the committed positions' taps to the draft and drafts the next block. Every RESULT
   // then carries, in its carry bytes after the HC carry: accepted count, block_size drafts, block_size confidences.
   std::unique_ptr<zeromoe::spec::Drafter> draft;
@@ -313,7 +316,7 @@ std::expected<void, std::string> EngineRunner::run_net_worker() {
   long draft_calls = 0;
   if (!config.dspark_draft.empty() && dsv41) {
     const char *dp = config.dspark_draft.c_str();
-    const int dv = config.dspark_device;
+    const int dv = dspark_draft_device(config);
     std::string why;
     const auto t_load = Clock::now();
     draft = zeromoe::spec::make_drafter({.kind = "dspark", .draft_path = config.dspark_draft, .target_path = config.dspark_target,
@@ -1019,7 +1022,7 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
     }
     const double cost_draft = config.dspark_draft_ms;
     constexpr int B = 5;
-    // dspark_master_draft = <draft.gguf> (+ dspark_target shard, dspark_device): the draft runs
+    // dspark_master_draft = <draft.gguf> (+ dspark_target shard, spec_draft_device): the draft runs
     // on this host; the worker (dspark_send_taps = true) returns the committed rows' taps instead of drafts.
     std::unique_ptr<zeromoe::spec::Drafter> mdraft;
     double m_draft_ms = 0, m_inject_ms = 0;
@@ -1027,7 +1030,7 @@ std::expected<void, std::string> EngineRunner::run_net_master() {
     long m_calls = 0;
     if (!config.dspark_master_draft.empty()) {
       const char *dp = config.dspark_master_draft.c_str();
-      const int dv = config.dspark_device;
+      const int dv = dspark_draft_device(config);
       std::string why;
       mdraft = zeromoe::spec::make_drafter({.kind = "dspark", .draft_path = config.dspark_master_draft, .target_path = config.dspark_target,
                                             .device = dv, .resident_experts_file = config.dspark_resident_experts,

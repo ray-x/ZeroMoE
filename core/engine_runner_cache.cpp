@@ -347,9 +347,7 @@ if (graph_mode && qwen_hybrid_graph_placement && graph_model) {
   qwen_cpu_ram_cache =
       !graph_mode && config.qwen4exp_cpu_ggml_moe &&
       engine.family_ops.family == ModelFamily::Qwen4Exp &&
-      (!config.cpu_affinity_layers.empty() ||
-       (config.qwen4exp_cpu_offload &&
-        !config.qwen4exp_cpu_offload_layers.empty())) &&
+      (!config.cpu_affinity_layers.empty()) &&
       config.ram_preload_all_experts;
   ram_graph_cache = graph_ram_cache || qwen_cpu_ram_cache;
   if (engine.family_ops.family == ModelFamily::Qwen4Exp &&

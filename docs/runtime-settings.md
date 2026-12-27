@@ -7,6 +7,8 @@ interleaved repetitions. Methodology and raw results: `tests/option_b_split_reve
 
 ## `ZEROMOE_QWEN4EXP_HOST_NODE`
 
+**History only:** the settings it needs (`qwen4exp_cpu_offload*`) were removed on 2026-12-26 because it was slower. The variable has no effect.
+
 | | |
 |---|---|
 | Values | `1` enables. Unset or anything else = off (only the first character `1` counts). |
