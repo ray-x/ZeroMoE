@@ -47,6 +47,7 @@ struct Context {
   int threads = 1;           // thread-private buffers exist for this many threads
   ggml_vec_dot_t gate_dot = nullptr, up_dot = nullptr, down_dot = nullptr;
   ggml_from_float_t quant_gu = nullptr, quant_down = nullptr;
+  const zeromoe::iq2planes::Block *const *copies = nullptr;  // [expert]
   std::vector<uint8_t> xq;   // [thread][S][xq_row] private copies of the quantized layer input
   std::vector<uint8_t> aq;   // [slot][aq_row] quantized activation per routed slot (shared between phases)
   std::vector<float> act;    // [slot][FF] SwiGLU output before quantization (phase 1 -> quantize step)
@@ -185,14 +186,21 @@ void run(ggml_tensor *dst, int ith, int nth, void *userdata) {
       const int ei = u / chunks1, r0 = (u % chunks1) * kSubRows;
       const char *gbase = static_cast<const char *>(gate->data) + experts[ei] * gate->nb[2] + r0 * gate->nb[1];
       const char *ubase = static_cast<const char *>(up->data) + experts[ei] * up->nb[2] + r0 * up->nb[1];
+      const zeromoe::iq2planes::Block *copy = c.copies ? __atomic_load_n(&c.copies[experts[ei]], __ATOMIC_ACQUIRE) : nullptr;
       for (int n = 0; n < exp_count[ei]; ++n) {
         const int j = exp_slots[ei][n], t = j / topk;
         const uint8_t *xt = xq + static_cast<size_t>(t) * c.xq_row;
         float g[kSubRows], uu[kSubRows];
-        for (int i = 0; i < kSubRows; i += c.gate_rows)
-          c.gate_dot(D, &g[i], sizeof(float), gbase + i * gate->nb[1], gate->nb[1], xt, 0, c.gate_rows);
-        for (int i = 0; i < kSubRows; i += c.up_rows)
-          c.up_dot(D, &uu[i], sizeof(float), ubase + i * up->nb[1], up->nb[1], xt, 0, c.up_rows);
+        if (copy) {
+          const int blocks = D / 256;
+          zeromoe::iq2planes::dot(D, g, copy + static_cast<size_t>(r0) * blocks, xt, kSubRows);
+          zeromoe::iq2planes::dot(D, uu, copy + static_cast<size_t>(FF + r0) * blocks, xt, kSubRows);
+        } else {
+          for (int i = 0; i < kSubRows; i += c.gate_rows)
+            c.gate_dot(D, &g[i], sizeof(float), gbase + i * gate->nb[1], gate->nb[1], xt, 0, c.gate_rows);
+          for (int i = 0; i < kSubRows; i += c.up_rows)
+            c.up_dot(D, &uu[i], sizeof(float), ubase + i * up->nb[1], up->nb[1], xt, 0, c.up_rows);
+        }
         ggml_vec_swiglu_f32(kSubRows, c.act.data() + static_cast<size_t>(j) * FF + r0, g, uu);
       }
     }
@@ -234,7 +242,7 @@ void run(ggml_tensor *dst, int ith, int nth, void *userdata) {
 
 ggml_tensor *build(ggml_context *ctx, std::shared_ptr<Context> &owner, ggml_tensor *x, ggml_tensor *ids,
                    ggml_tensor *w, ggml_tensor *remap, ggml_tensor *mask, ggml_tensor *gate, ggml_tensor *up,
-                   ggml_tensor *down, int max_threads) {
+                   ggml_tensor *down, int max_threads, const zeromoe::iq2planes::Block *const *copies) {
   const int D = int(gate->ne[0]), FF = int(gate->ne[1]);
   const int topk = int(ids->ne[0]), S = int(ids->ne[1]);
   if (!supported(gate, up, down, topk, S) || x->ne[0] != D || x->ne[2] != S) return nullptr;
@@ -254,6 +262,10 @@ ggml_tensor *build(ggml_context *ctx, std::shared_ptr<Context> &owner, ggml_tens
   c->down_dot = down_traits->vec_dot;
   c->quant_gu = ggml_get_type_traits_cpu(c->gu_atype)->from_float;
   c->quant_down = ggml_get_type_traits_cpu(c->down_atype)->from_float;
+  if (zeromoe::iq2planes::supported(gate->type)) {
+    if (c->gu_atype == GGML_TYPE_Q8_K) c->quant_gu = zeromoe::iq2planes::quantize_q8k;
+    if (gate->type == up->type) c->copies = copies;
+  }
   if (!c->quant_gu || !c->quant_down || c->rows1 > kMaxRows1) return nullptr;
   c->xq_row = ggml_row_size(c->gu_atype, D);
   c->aq_row = ggml_row_size(c->down_atype, FF);

@@ -65,6 +65,9 @@ inline size_t qwen4exp_decode_reserve_trim_bytes() {
 // decode graph then select the same set.
 void qwen4exp_full_graph_fit_global_hot_set(StreamingEngine &engine);
 
+// Once all experts are in RAM: makes faster copies of them for the CPU, in the background (setting cpu_expert_copies_gib).
+void qwen4exp_start_cpu_expert_copies(StreamingEngine &engine);
+
 // Device bytes the one-token decode graph's state arena will allocate for
 // `kv_capacity` attention rows: F32 KV for the full-attention layers, the GDN
 // recurrent state and convolution history for the recurrent layers, and the

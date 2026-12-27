@@ -2614,6 +2614,9 @@ std::expected<void, std::string> EngineRunner::preload_experts() {
       LOG_STREAM_INFO() << "[GRAPH-RAM] post-preload: " << ready << "/" << allocated
                         << " arena layer(s) have the required expert-ID"
                            " mapping and host tensor views\n";
+#ifdef ZEROMOE_USE_GGML_CUDA
+      if (engine.family_ops.family == ModelFamily::Qwen4Exp) qwen4exp_start_cpu_expert_copies(engine);
+#endif
     }
   }
 

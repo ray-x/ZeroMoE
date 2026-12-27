@@ -196,6 +196,8 @@ size_t expert_soft_bytes_allocated(const FullGraph &owner);
 std::string device_expert_single_key(const void *host, size_t bytes, const std::string &source_tag);
 void *alloc_registered_host(FullGraph &g, size_t bytes);
 void plan_expert_vram_split(FullGraph &g);
+// Faster RAM copies of `layer`'s experts for the CPU: [expert], null entries where there is none yet; null without copies at all.
+const zeromoe::iq2planes::Block *const *cpu_expert_copies(FullGraph &g, int layer);
 size_t full_expert_source_bytes(const StreamingEngine &engine, int layer_limit = -1);
 bool preloaded_ram_expert_source(FullGraph &g, const std::string &name, const GGUFTensor &meta, void *&ptr, size_t &bytes, size_t &expert_stride, size_t &arena_bytes);
 int device_expert_resident_layer_count(const FullGraph &g);

@@ -5,6 +5,7 @@ cache_moe_cpu_cold=0
 cache_moe_cpu_cold_decode=1
 cache_moe_decode=0
 cache_moe_graph=0
+cpu_expert_copies_gib=-1
 decode_reserve_trim_mib=0
 decode_topk=0
 dense_requant=
