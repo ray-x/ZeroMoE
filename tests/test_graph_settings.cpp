@@ -144,13 +144,12 @@ int main(int argc, char **argv) {
     ConfigValues values;
     error.clear();
     CHECK(collect_config(cpu_toml::parse(
-        "graph_early_ready_skip_all_hot = true\ngraph_offload_pin = false\n"  // both were removed: skipped with a warning
-
         "graph_prefill_op_offload = \"auto\"\ngraph_offload_ddr_gib = \"auto\"\n"
         "graph_offload_usage_file = \"/tmp/usage\"\n"), values, error));
     r = resolve_settings(Family::MiMo2, env_of({}), nullptr, values);
     CHECK(r.tun.prefill_op_offload.value == -1 && r.tun.offload_ddr_gib.value == -1);
     CHECK(r.tun.offload_usage_file.value == "/tmp/usage");
+    CHECK(!collect_config(cpu_toml::parse("graph_offload_pin = false\n"), values, error));  // no such setting: refused
   }
   for (Family f : {Family::Other, Family::MiMo2, Family::Glm, Family::Ling}) {
     auto defaults = resolve_settings(f, env_of({}));
@@ -376,8 +375,6 @@ int main(int argc, char **argv) {
     error.clear();
     CHECK(validate_config({{"offload_store", "pool.gguf"}}, {Family::Other, Family::Ling, Family::Glm}, error));
   }
-  for (const char *name : retired_graph_settings())
-    each_field([&](const auto &f) { CHECK(std::string(name) != f.name); });
   // 5. Defaults table vs the checked-in snapshot (a default change shows up in review).
   if (argc > 1) {
     std::ifstream in(argv[1]);

@@ -2,8 +2,6 @@
 // file and the machine; the other keys it knows are for hand-made setups, tests and benchmarks, by habit under [advanced].
 #pragma once
 
-#include "retired_settings.hpp"
-
 #include <algorithm>
 #include <string>
 #include <vector>
@@ -28,19 +26,11 @@ inline bool is_user_setting(const std::string &name) {
   return std::any_of(std::begin(kUserSettings), std::end(kUserSettings), [&](const char *key) { return name == key; });
 }
 
-// Earlier names of user settings; they still work.
-inline bool is_old_name(const std::string &name) {
-  for (const char *key : {"mtp_draft_device", "dspark_device", "graph_mtp_cpu_experts", "spec_mtp_gate", "spec_dflash2_gate", "dspark_model_path",
-                          "inkling_draft_checkpoint", "dspark_draft_vocab", "dspark_master_draft", "cluster_layer_lo", "cluster_layer_hi"})
-    if (name == key) return true;
-  return false;
-}
-
-// The settings in `table` that are not user settings, sorted, separated by ", ".
+// The settings in `table` that ZeroMoE has and that are not user settings, sorted, separated by ", ".
 template <class Table> std::string advanced_settings_in(const Table &table) {
   std::vector<std::string> names;
   for (const auto &[key, value] : table.values)
-    if (!is_user_setting(key) && !is_old_name(key) && !is_retired_setting(key)) names.push_back(key);
+    if (!is_user_setting(key) && (key.starts_with("graph_") || table.asked.count(key))) names.push_back(key);
   std::sort(names.begin(), names.end());
   std::string text;
   for (const auto &name : names) text += (text.empty() ? "" : ", ") + name;

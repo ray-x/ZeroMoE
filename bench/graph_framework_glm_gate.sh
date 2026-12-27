@@ -75,7 +75,7 @@ PY
              ZEROMOE_DECODE_LOGITS_DUMP="$out/$tag.logits"
              ZEROMOE_GENERATED_TOKEN_FILE="$out/$tag.tokens")
   local graph_args=(--graph-offload-first-layer 3 --graph-offload-ddr-gib 32
-                    --graph-offload-pinned-fraction 0.5 --graph-offload-policy lru
+                    --graph-offload-pinned-fraction 0.5
                     --graph-offload-store "$STORE" --graph-offload-model "$MODEL"
                     --graph-offload-usage-file "$USAGE" --graph-offload-async 1)
   case $arm in

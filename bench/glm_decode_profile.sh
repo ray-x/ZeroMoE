@@ -60,7 +60,7 @@ printf '%s\n:q\n' "$PROMPT" | env \
   systemd-run --user --scope -q -p MemoryMax=${GLM_MEMMAX:-80G} -p MemorySwapMax=0 \
   "$bin" --ignore-eos --config "$out/$tag.toml" "${thread_args[@]}" \
   --graph-offload-first-layer 3 --graph-offload-ddr-gib 32 \
-  --graph-offload-pinned-fraction 0.5 --graph-offload-policy lru \
+  --graph-offload-pinned-fraction 0.5 \
   --graph-offload-store "$STORE" --graph-offload-model "$MODEL" \
   --graph-offload-usage-file "$USAGE" --graph-offload-async 1 \
   "${graph_args[@]}" "${verbosity_args[@]}" --predict "${NGEN:-48}" > "$out/$tag.stdout" 2>&1

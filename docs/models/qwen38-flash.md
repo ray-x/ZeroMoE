@@ -133,7 +133,7 @@ Frozen baseline (3 passes per cell, medians, tok/s; details and caveats in `conf
 Gotchas:
 
 - `expert_promotion` (formerly `qwen4exp_expert_promotion`, now rejected at startup) defaults to `auto`: on when MTP is on, off otherwise; an explicit `on`/`observe`/`off` wins. The plain-decode baseline sets it to `"on"` explicitly. Without promotion MTP drops to 77 / 66 / 57 / 50 / 70 / 32.
-- The old `mtp_*` TOML keys were renamed: `spec_type = "draft-mtp"`, `spec_draft_model`, `spec_draft_n_max`. The old names are rejected at startup.
+- The old `mtp_*` TOML keys were renamed: `spec_type = "draft-mtp"`, `spec_draft_model`, `spec_draft_n_max`. The old names are ignored with a warning.
 - The MTP-specific alternating run favored six graph CPU threads over ten for that batched-window workload. Keep six as an explicit MTP override; ordinary full-graph decode now inherits the affinity-based automatic policy (10 of 12 logical CPUs on this host).
 - `ZEROMOE_*` graph switches from the earlier recipes (`..._FULL_GRAPH`, `..._GRAPH_PRELOAD_LAYERS`) are gone; placement comes from the TOML keys above.
 

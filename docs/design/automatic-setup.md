@@ -174,7 +174,7 @@ explicit setting always wins and is marked `(set by you)`; if it is clearly slow
 
 Each step ends in a commit and is compared with the recorded baseline using forced tokens; a drop above 3% stops the step.
 
-1. **Remove keys. 174 done** (`core/retired_settings.hpp`; reasons in [settings-review.md](settings-review.md)). Most are constants now, so the compiler
+1. **Remove keys. Done** (reasons in [settings-review.md](settings-review.md)). Most are constants now, so the compiler
    finds code that still writes them. What a model family or the thread count decides is set in `settle()` (`core/auto_setup.cpp`), for
    automatic and hand-written setups alike.
 2. **Facts and `--plan`. Done** (`core/hardware_facts.cpp`, `core/engine_runner_facts.cpp`): every MoE start on a GPU prints the measurements, which
@@ -201,7 +201,7 @@ Each step ends in a commit and is compared with the recorded baseline using forc
    VRAM they leave saves, from the measured CPU and PCIe speed and the usage survey. The dense part stays on the GPU.
    For Qwen, a prompt batch below 256 tokens keeps its RAM experts on the CPU (68 tokens: 1.8 s against 3.7 s); a longer one copies them to
    the GPU (712 tokens: 3.7 s against 8.5 s).
-6. **Merge the keys** of section 6. Old names keep working for one release, with one warning that names the new setting; then they go.
+6. **Merge the keys** of section 6. Done; the old names were read with a warning for one merge (`aad46ae7`) and are gone now.
 
 Known issue, still open for configs with `[[gpus]]` that set no residency keys: the default preload keeps one DDR copy, so it runs out of free swap buffers and allocates new ones while decoding
 (2026-12-26, IQ1_S, 105-token prompt and 150 tokens: DDR grew from 10,660 to 10,764 experts, above the planned size).
