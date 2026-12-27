@@ -13,8 +13,8 @@ It is not a drop-in replacement for every agent client; see
 
 | Engine | Models that can be served |
 | --- | --- |
-| CUDA (`zeromoe`) | DeepSeek V4.1 Flash, GLM 5.3, GLM 5.3 Flash, Ling 3.1 Flash, MiMo V2.6 Flash, Qwen 3.8 Flash, Qwen4-35B, Qwen 3.6, Ornith 1.5. Tool calls: the Qwen models and Ornith only |
-| CPU (`zeromoe_cpu`) | GGUF models of the generic Qwen MoE backend, such as Qwen 3.6. Not safetensors |
+| CUDA (`zeromoe`) | DeepSeek V4.1 Flash, GLM 5.3, GLM 5.3 Flash, Ling 3.1 Flash, MiMo V2.6 Flash, Qwen 3.8 Flash, Qwen4-35B, Ornith 1.5. Tool calls: the Qwen models and Ornith only |
+| CPU (`zeromoe_cpu`) | GGUF models of the generic Qwen MoE backend (`qwen35moe`). Not safetensors |
 
 MiniCPM5, NemoChonk Flash and Inkling 2 have no chat template in the server yet. It
 stops at the start with "API serving has no chat template for this model".
